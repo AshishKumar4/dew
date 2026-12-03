@@ -167,6 +167,17 @@ def site_environment(site: re.Match | None) -> dict[str, str]:
             wire.DRAWN_ON: ci.run_keys.cpu_class()}
 
 
+def judging(python: str, name: str, site: re.Match | None, row: str, seconds: float) -> dict:
+    """A task's row's timings, its own `seconds` under `row`; a judge's, beside its pooling, what its map
+    tasks' records say they paid (`site_costs`) and the CPU classes of the draws it pooled (`site_classes`),
+    where known, which the queue grades a red site on."""
+    if not (site and site["start"] is None):
+        return {"timings": {row: seconds}}
+    classes = ci.site_classes(python, name, site["test"])
+    return {"timings": {row: seconds, **ci.site_costs(python, name, site["test"])},
+            **({"draw_classes": classes} if classes else {})}
+
+
 def asked(site: re.Match | None) -> dict[str, bool]:
     """A row's ask for more, where its task is a check-1 site's judge that asked for its later map tasks
     (`ask_later`): armada runs them and it judges again (its `more`); nothing else."""
@@ -594,16 +605,8 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                     "ynn_switched": ci.grading.ynn_switched(own), "cells": ci.grading.flow_cells(own),
                     # The task's resident peak, its tests' bound of their memory (`task_peak`).
                     **({"peak": peak} if peak is not None else {}),
-                    # A judge's, beside its pooling, what its map tasks' records say they paid
-                    # (`site_costs`).
-                    "timings": {ci.row(python, name, group if site or variant.startswith(ci.prepares.PREPARE)
-                                       else ""): seconds,
-                                  **(ci.site_costs(python, name, site["test"])
-                                     if site and site["start"] is None else {})},
-                    # A judge's, the CPU classes of the draws it pooled (`site_classes`), where known.
-                    **({"draw_classes": classes} if site and site["start"] is None
-                       and (classes := ci.site_classes(python, name, site["test"])) else {}),
-                    **cause, **ci.asked(site),
+                    **judging(python, name, site, ci.row(python, name, group if site or variant.startswith(
+                        ci.prepares.PREPARE) else ""), seconds), **cause, **ci.asked(site),
                     **ci.later_judged(site)})
     ran = judged(ran) if judged else ran
     out.write_text(json.dumps({"rows": rows + ran}))
