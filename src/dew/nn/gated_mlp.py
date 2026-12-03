@@ -339,7 +339,7 @@ WIDE_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
 WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS)
 """One wide interleaved gate+up product with a narrowed split-epilogue and plain down (`wide_products`)."""
 
-FUSED_CELLS: dict[tuple[str, tuple | None], tuple[Kernel[GatedCase], str]] = {
+FUSED_CELLS: dict[tuple[str | None, tuple | None], tuple[Kernel[GatedCase], str]] = {
     ("sm90", ("NVIDIA GH200 480GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
               (), (Residual.GATED_PRODUCT,))): (FUSED, "M-AL-15"),
 }
