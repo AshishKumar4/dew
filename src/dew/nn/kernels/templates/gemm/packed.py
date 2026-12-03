@@ -254,11 +254,6 @@ def weight_format(name: str, layout: WindowLayout = WINDOW) -> PackedWeightForma
     raise ValueError(f"unsupported packed weight format {name!r}; expected 'ternary' or 'window'")
 
 
-def packed_group_depth(fmt: str) -> int:
-    """Depth covered by one group of packed format `fmt`."""
-    return weight_format(fmt).group_depth
-
-
 def packed_blocks(fmt: str, depth: int) -> int:
     """The sixteen-word blocks `depth` depths of packed format `fmt` stream a column (`words_{q}`)."""
     desc = weight_format(fmt)

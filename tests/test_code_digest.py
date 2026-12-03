@@ -417,8 +417,18 @@ from dew.objectives.lm import LMObjective
 from dew.objectives.residuals import Residuals
 from dew.objectives.supervised import Supervised
 from dew.optim import Adam, OptimConfig, Optax
+from dew._stated import Unestablished
 from dew.training import Trainer
 from dew.training.rungs import _code
+from user_rung import (
+    computed,
+    helped,
+    helped_by_default,
+    helped_held,
+    through_module,
+    through_module_by_default,
+    through_module_held,
+)
 
 
 class Fitted(Residuals):
@@ -443,39 +453,126 @@ elsewhere = OptimConfig(optimizer=Optax(path="__main__:factory"), lr=1e-3)
 pathed = dataclasses.replace(configured, optimizer_source=elsewhere)
 whole = [whole_digest()]
 launch = op_provenance(TritonForward(score_mod=Capped(30.0)), {})
+
+
+def keyed(settings, modules, step=None):
+    try:
+        return "whole" if _code(settings, modules, step) == whole else "scoped"
+    except Unestablished:
+        return "unestablished"
+
+
 print(json.dumps({"lm": _code(configured, lm.program_key(), None),
-                  "opaque": [_code(handed, lm.program_key(), None) == whole,
-                             _code(pathed, lm.program_key(), None) == whole,
-                             _code(dataclasses.replace(configured, objective=Fitted()), (), None) == whole,
-                             _code(dataclasses.replace(configured, objective=criterion), (), None) == whole],
+                  "helped": _code(configured, lm.program_key(), helped),
+                  "held": [_code(configured, lm.program_key(), step)
+                           for step in (helped_held, helped_by_default)],
+                  "steps": [keyed(configured, lm.program_key(), step)
+                            for step in (computed, through_module, through_module_held,
+                                         through_module_by_default)],
+                  "opaque": [keyed(handed, lm.program_key()), keyed(pathed, lm.program_key()),
+                             keyed(dataclasses.replace(configured, objective=Fitted()), ()),
+                             keyed(dataclasses.replace(configured, objective=criterion), ())],
                   "launch": provenance_code("dew.nn.kernels.templates.report", launch) == whole,
                   "capped": provenance_code("dew.nn.kernels.templates.report", provenance([Capped(30.0)]))}))
 """
 
 
+USER_STEPS = """
+import dew._rung_computed as computing
+import dew._rung_helper as helpers
+import user_rung_more
+
+
+def helped(*arguments):
+    return helpers.helper(*arguments)
+
+
+def computed(*arguments):
+    return computing.helper(*arguments)
+
+
+def through_module(*arguments):
+    return user_rung_more.helper(*arguments)
+
+
+def _closing(held):
+    def step(*arguments):
+        return held.helper(*arguments)
+    return step
+
+
+helped_held = _closing(helpers)
+through_module_held = _closing(user_rung_more)
+
+
+def helped_by_default(*arguments, held=helpers):
+    return held.helper(*arguments)
+
+
+def through_module_by_default(*arguments, held=user_rung_more):
+    return held.helper(*arguments)
+"""
+"""A user's custom steps, each calling through a module alias: a helper of Dew's, one of Dew's that imports by
+a computed name, and one of the user's own; read as a global, and a helper of Dew's or the user's held in a
+closure's cell or as a default."""
+
+
 def test_a_rung_records_code_is_its_step_its_objective_and_its_models_and_none_else(tmp_path):
     """A rung record keys on the code that builds its step (`dew.training.rungs._code`), not every file of
     Dew's, as the compiler hands it the run's settings: a file no step's code imports leaves an LM's whose
-    optimizer is a config alike, and its model's module moves it. A step whose code no value names keys on
-    all of Dew's: an optimizer handed in as a transformation or named by an import path outside Optax, a
-    user's objective (a model-free `Residuals`'s subclass), and one of Dew's holding a user's criterion.
-    Every file's digest made each rung test's CI key every file of Dew's (22% of the suite's rows). A hook
+    optimizer is a config alike, and its model's module moves it. An optimizer handed in as a transformation
+    and one of Dew's objectives holding a user's criterion key on the code they run (`dew._code.reached`:
+    Optax's and the user's own, their release and their identity's); a factory an import path names outside
+    Optax that is the user's, and a user's objective class with no source to state, keep no record
+    (Unestablished), never keyed on every file (train 1598: 1,823 rows ran again for one kernel's edit;
+    at 794 files, 22% of the suite's rows). A hook
     of a class of Dew's (`Capped`), keyed by every file before, keys on its class's module: an edit there
     moves its code, an unrelated file's leaves it; a launch holding it (a Triton forward's score hook,
-    `op_provenance`) holds it prepared, its runner a function, and keys on all of Dew's as before."""
+    `op_provenance`) holds it prepared, its runner a function, and keys on all of Dew's as before. A user's
+    step keys on what the modules it reads run, a global's or one its closure's cell or a default holds (rows
+    15198, 15210): a helper of Dew's it calls through a module's alias, whose edit moves it; and it keeps no
+    record where one calls a module of the user's, whose calls nothing ties, or a module of Dew's importing
+    by a computed name, which no closure bounds (never all of
+    Dew's)."""
     tree = tmp_path / "src"
     for name in ("dew", "_dew_torch"):
         shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
     package = tree / "dew"
+    (package / "_rung_helper.py").write_text("def helper(x):\n    return x\n")
+    (package / "_rung_computed.py").write_text(
+        "import importlib\n\n\ndef helper(name):\n    return importlib.import_module(name)\n")
+    (tree / "user_rung_more.py").write_text("def helper(x):\n    return x\n")
+    (tree / "user_rung.py").write_text(USER_STEPS)
 
     def codes(*edits: Path) -> dict:
         return _edited_run(RUNG_CODE, tree, tmp_path, edits)
 
     (package / "_spare_rung.py").write_text("")
     before = codes()
-    assert before["opaque"] == [True, True, True, True] and before["launch"]
+    assert before["opaque"] == ["scoped", "unestablished", "unestablished", "scoped"] and before["launch"]
+    assert before["steps"] == ["unestablished"] * 4
     assert codes(package / "_spare_rung.py") == before
+    helped = codes(package / "_rung_helper.py")
+    assert helped["helped"] != before["helped"] and helped["lm"] == before["lm"]
+    assert all(after != earlier for after, earlier in zip(helped["held"], before["held"], strict=True))
     hooked = codes(package / "nn" / "kernels" / "templates" / "attention.py")
     assert hooked["capped"] != before["capped"]
     model = codes(package / "nn" / "backbones" / "causal_transformer.py")
     assert model["lm"] != hooked["lm"]
+
+
+def test_a_quantized_models_code_is_the_class_it_wraps_and_its_spec():
+    """A model `Quantization.apply` made, an instance of Qwix's subclass of its class (a wrapper's class,
+    `dew.registry.WrapperClass`), runs the class it wraps under its spec: the code a step running it reads
+    is that class's module and the spec's (`dew._code.reached`), none of it unread, so its run keeps its
+    rung record (an int8 training step's recorded plan read none: the Qwix class's code read as nothing it
+    holds states)."""
+    from dew._code import reached
+    from dew.quantization import Quantization
+    from dew.registry import models
+
+    plain = models.build("causal_transformer", vocab_size=32, emb_features=16, num_layers=1, num_heads=2,
+                         mlp_features=32, max_seq_len=8)
+    modules, unread = reached([Quantization(patterns=(".*_proj",)).apply(plain)])
+    assert not unread, unread
+    assert {type(plain).__module__, "dew.quantization"} <= modules, sorted(modules)

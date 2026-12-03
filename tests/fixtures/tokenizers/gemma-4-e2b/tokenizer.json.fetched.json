@@ -1,0 +1,11 @@
+{
+ "bytes": 32157288,
+ "kind": "release",
+ "license": "apache-2.0",
+ "origin": "release",
+ "path": "tokenizer.json",
+ "reference": "google/gemma-4-E2B@433813a669639fd7eaa83155828e9000ed357d53/tokenizer.json",
+ "repo": "google/gemma-4-E2B",
+ "revision": "433813a669639fd7eaa83155828e9000ed357d53",
+ "sha256": "9cad58a1ba9824a35574be51e8c9dcc2164a662cdfe56b1b008e06a231f80f0b"
+}
