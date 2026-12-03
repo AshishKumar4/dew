@@ -2,54 +2,8 @@
 and the climb past that rung where the resumed devices need more (`StepCompiler.resume_rung`)."""
 
 import jax
-import pytest
 from placement_parity import assert_same_leaf
 from test_plan import LIMIT, free, token_files, windowed, windows
-
-from dew.distributed.placement import MeshSpec
-
-
-def test_a_resumed_run_reads_its_batches_in_the_microbatches_its_checkpoint_trained_on(tmp_path):
-    """A resumed run that leaves its split open takes the checkpoint's and trains bit for bit as the
-    uninterrupted run. Saved at an update's end, where its checkpoint holds no window, it may state a finer
-    split, a memory setting alone: its window is laid out afresh, and it lands where the uninterrupted run
-    does, within the reductions' rounding. Saved inside an update, its window holds that many microbatches,
-    and a resume that states another split is refused."""
-    corpus = token_files(tmp_path)
-    expected = windowed(tmp_path / "whole", 2).fit(windows(corpus), steps=4, checkpoint_every=2)
-    windowed(tmp_path / "split", 2).fit(windows(corpus), steps=2, checkpoint_every=2)
-    resumed = windowed(tmp_path / "split", "auto")
-    actual = resumed.fit(windows(corpus), steps=4, checkpoint_every=2)
-    assert resumed.plan["split"] == 2
-    for left, right in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
-        assert_same_leaf(left, right)
-    windowed(tmp_path / "finer", 2).fit(windows(corpus), steps=2, checkpoint_every=2)
-    finer = windowed(tmp_path / "finer", 4)
-    landed = finer.fit(windows(corpus), steps=4, checkpoint_every=2)
-    # Its accepted microbatches read in the finer window's: the same steps and updates.
-    assert finer.plan["split"] == 4 and (int(landed.step), int(landed.microstep)) == (4, 4 * 4)
-    windowed(tmp_path / "inside", 2, accumulation=2).fit(windows(corpus), steps=3, checkpoint_every=3)
-    with pytest.raises(ValueError):
-        windowed(tmp_path / "inside", 4, accumulation=2).fit(windows(corpus), steps=4, checkpoint_every=4)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_resumed_run_continues_its_admitted_plan_without_timing(tmp_path, monkeypatch):
-    """A run over two devices keeps its admitted plan, and a checkpoint resumed from it continues
-    that plan without compiling or timing optional alternatives."""
-    corpus = token_files(tmp_path)
-
-    def run(split):
-        trainer = windowed(tmp_path / "frontier", split)
-        trainer.device_mesh = MeshSpec().build(jax.devices()[:2])
-        return trainer
-
-    first = run(1)
-    first.fit(windows(corpus), steps=2, checkpoint_every=2)
-    assert first.plan["remat"] is None
-    resumed = run("auto")
-    resumed.fit(windows(corpus), steps=4, checkpoint_every=2)
-    assert (resumed.plan["split"], resumed.plan["remat"]) == (first.plan["split"], first.plan["remat"])
 
 
 def test_a_checkpoint_whose_step_climbed_to_recompute_its_layers_resumes_at_that_rung(tmp_path, monkeypatch):

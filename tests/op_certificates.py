@@ -156,37 +156,6 @@ def truncated(value, fmt: Format) -> np.ndarray:
     return _quantized(value, fmt, 0.0)
 
 
-def exact_add(a, b, fmt: Format) -> np.ndarray:
-    """RN(a + b) in `fmt` for values of a format no wider than fp32."""
-    return rounded(*two_sum(np.asarray(a, np.float64), np.asarray(b, np.float64)), fmt)
-
-
-def exact_mul(a, b, fmt: Format) -> np.ndarray:
-    """RN(a·b) in `fmt`: the product of two fp32 values is exact in float64 (48 bits)."""
-    product = np.asarray(a, np.float64) * np.asarray(b, np.float64)
-    return rounded(product, np.zeros_like(product), fmt)
-
-
-def exact_fma(a, b, c, fmt: Format) -> np.ndarray:
-    """RN(a·b + c) in `fmt`, one rounding: the exact product, then TwoSum with c."""
-    return rounded(*two_sum(np.asarray(a, np.float64) * np.asarray(b, np.float64), np.asarray(c, np.float64)),
-                   fmt)
-
-
-def exact_div(a, b, fmt: Format) -> np.ndarray:
-    """RN(a/b) in `fmt`. A quotient of two p-bit values is never a midpoint at precision p, and
-    float64's correctly rounded quotient has more than 2p + 2 bits, so rounding it again is exact
-    (Figueroa, 1995)."""
-    quotient = np.asarray(a, np.float64) / np.asarray(b, np.float64)
-    return rounded(quotient, np.zeros_like(quotient), fmt)
-
-
-def exact_cast(value, fmt: Format) -> np.ndarray:
-    """RN of an exact value (float64, fp32 or bf16) in `fmt`."""
-    value = np.asarray(value, np.float64)
-    return rounded(value, np.zeros_like(value), fmt)
-
-
 def fraction_rounded(value: fractions.Fraction, fmt: Format) -> float:
     """Round to nearest even in `fmt` of an exact rational, by exact arithmetic: the reference the
     float64 oracle is checked against."""
@@ -274,24 +243,6 @@ def exact_sum(terms: np.ndarray, axis: int) -> np.ndarray:
     moved = np.moveaxis(np.asarray(terms, np.float64), axis, -1)
     flat = moved.reshape(-1, moved.shape[-1])
     return np.array([math.fsum(row) for row in flat]).reshape(moved.shape[:-1])
-
-
-def mismatches(native, oracle, fmt: Format) -> np.ndarray:
-    """Where a native value is not bit for bit its oracle, in the native format's own bits: signed
-    zeros and infinities compared as bits, and a NaN on either side a mismatch."""
-    dtype = DTYPES[fmt.name]
-    native = np.asarray(native).astype(dtype)
-    oracle = np.asarray(oracle, np.float64).astype(dtype)
-    bits = np.uint32 if fmt.name == "float32" else np.uint16
-    return (native.view(bits) != oracle.view(bits)) | np.isnan(native.astype(np.float64)) | np.isnan(
-        oracle.astype(np.float64))
-
-
-def _decided(low: np.ndarray, high: np.ndarray, fmt: Format) -> tuple[np.ndarray, np.ndarray]:
-    """RN in `fmt` of each end of an enclosure of the exact value, and where the ends agree, so the
-    rounding of every value between them is that one (round to nearest is monotone)."""
-    lower, upper = exact_cast(low, fmt), exact_cast(high, fmt)
-    return lower, (lower == upper) | (np.isnan(lower) & np.isnan(upper))
 
 
 @contextlib.contextmanager
@@ -396,15 +347,6 @@ f·(_LN2_HI + _LN2_LO) is within 2^-99 of f·ln 2: r is within 2^-98 of f·ln 2,
 exp(r) within 2^-97.9 relative, and the same series and exact scaling by 2^rint(x) follow."""
 
 
-def ln2_enclosure(terms: int = 110) -> tuple[fractions.Fraction, fractions.Fraction]:
-    """Exact rationals around ln 2 = 2 atanh(1/3) = 2 Σ (1/3)^(2k+1) / (2k+1): the series to `terms`
-    terms, and that plus a bound on the rest, 2 (1/3)^(2n+1) / (2n+1) / (1 - 1/9) for n = `terms`."""
-    third = fractions.Fraction(1, 3)
-    partial = 2 * sum(third ** (2 * k + 1) / (2 * k + 1) for k in range(terms))
-    rest = 2 * third ** (2 * terms + 1) / (2 * terms + 1) / (1 - third ** 2)
-    return partial, partial + rest
-
-
 def _exp_series(reduced_hi, reduced_lo, k):
     """exp(r)·2^k for the double-double r, |r| <= 0.347, by its Taylor series in double-double."""
     def constant(value):
@@ -493,25 +435,3 @@ def exp2_rounded(x, fmt: Format) -> np.ndarray:
     return result
 
 
-def rsqrt_rounded(x, fmt: Format) -> np.ndarray:
-    """RN(1/sqrt(x)) in `fmt` for positive values of a format no wider than fp32, exactly: float64's
-    1/sqrt rounds twice, so it is within 2^-51 of the exact value relative to it, and an element whose
-    enclosure straddles a midpoint m of `fmt` is decided by the sign of m²·x - 1 in exact rationals."""
-    x = np.asarray(x, np.float64)
-    estimate = 1 / np.sqrt(x)
-    margin = 2.0 ** -51
-    result, decided = _decided(estimate * (1 - margin), estimate * (1 + margin), fmt)
-    for index in np.flatnonzero(~decided & np.isfinite(estimate) & (x > 0)):
-        value = float(x.flat[index])
-        below = float(exact_cast(estimate.flat[index] * (1 - margin), fmt))
-        above = below + float(_quantum(np.asarray(below), fmt))
-        midpoint = (fractions.Fraction(below) + fractions.Fraction(above)) / 2
-        side = midpoint * midpoint * fractions.Fraction(value) - 1
-        # 1/sqrt(x) > m exactly when m²·x < 1; a tie (m²·x = 1) goes to the even neighbour.
-        if side < 0:
-            result.flat[index] = above
-        elif side > 0:
-            result.flat[index] = below
-        else:
-            result.flat[index] = float(fraction_rounded(midpoint, fmt))
-    return result

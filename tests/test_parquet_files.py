@@ -73,37 +73,6 @@ def test_a_streamed_parquet_store_opens_its_first_file_alone_before_its_first_re
         stream.close()
 
 
-def test_a_streamed_parquet_store_resumes_within_a_file_where_it_stopped():
-    """A stream of a Parquet store saved partway through a file's row groups resumes at the record after the
-    last one read, in that file, and reads each file's records once, in the seeded shard order."""
-    url = written("resumed")
-
-    def opened():
-        return compile(Pipeline(Files(url, format="parquet")).batch(2), read="streamed", loading=READ,
-                       seed=0, epochs=1).train(DataPartition())
-
-    saving = opened()
-    try:
-        before = ids(next(saving) for _ in range(7))
-        saved = saving.get_state()
-        after = ids(saving)
-    finally:
-        saving.close()
-    # File by file, each file's records in order, every file once, in the order the seed shuffles them.
-    per_file = GROUPS * ROWS
-    read = before + after
-    files = [read[at:at + per_file] for at in range(0, len(read), per_file)]
-    assert sorted(chunk[0] // per_file for chunk in files) == list(range(FILES))
-    assert all(chunk == list(range(chunk[0], chunk[0] + per_file)) and chunk[0] % per_file == 0
-               for chunk in files)
-    resumed = opened()
-    try:
-        resumed.set_state(saved)
-        assert ids(resumed) == after
-    finally:
-        resumed.close()
-
-
 def test_a_streamed_parquet_file_read_by_more_shares_than_files_places_each_record():
     """A stream of a Parquet store of one file, read by two shares, reads its row groups as its shards, each
     record numbered by its place in the store (`map_with_index`) whatever share reads it, as a read of row

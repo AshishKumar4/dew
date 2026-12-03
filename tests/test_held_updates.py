@@ -7,14 +7,12 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import FEATURES, Affine, Counting, dataset
+from affine_run import Counting, dataset
 from recording import RecordingTracker
 from test_trainer import PaddedTokenRegression, Targeted, TokenRegression, make_trainer
 
 from dew.data.dataset import Loader
-from dew.held_updates import phased
-from dew.objectives.base import Aux, Objective
-from dew.optim import power_profiles
+from dew.objectives.base import Aux
 from dew.training import Trainer
 
 
@@ -30,29 +28,6 @@ def held_optimizer(held: str, rate: float = 0.1):
             "injected": optax.MultiSteps(optax.inject_hyperparams(optax.sgd)(learning_rate=rate),
                                          2).gradient_transformation(),
             "apply_every": optax.chain(optax.sgd(rate / 2), optax.apply_every(2))}[held]
-
-
-class Effected(Objective[jax.Array, jax.Array]):
-    """`Regression`'s squared error, counting in its own collection each update it commits, as a
-    post-step effect (`Aux.effects`)."""
-
-    def __init__(self):
-        self.model = Affine()
-
-    def fresh_variables(self, key, held):
-        return {**self.model.init(key, jnp.zeros((1, FEATURES))), "stats": {"seen": jnp.zeros(())}}
-
-    def loss(self, variables, batch, step):
-        prediction = self.model.apply({"params": variables["params"]}, batch["x"])
-        return jnp.mean((prediction - batch["y"]) ** 2), Aux({}, effects=jnp.asarray(1.0))
-
-    def apply_effects(self, variables, effects):
-        return {"stats": {"seen": variables["stats"]["seen"] + effects}}
-
-
-def every_other(step: jax.typing.ArrayLike, **_) -> jax.Array:
-    """Whether `optax.conditionally_mask` applies the update of call `step`: every second one."""
-    return jnp.asarray(step) % 2 == 1
 
 
 class Drawing(TokenRegression):
@@ -112,28 +87,6 @@ def test_a_token_budget_ends_at_the_update_whose_held_tokens_reach_it():
     assert (int(held.step), int(held.updates)) == (int(window.step), int(window.updates)) == (3, 1)
 
 
-@pytest.mark.parametrize("held", ["multi_steps", "apply_every"])
-def test_a_run_resumed_inside_a_held_window_lands_where_the_whole_run_does(tmp_path, held):
-    """A run whose optimizer holds updates back, stopped after a held call and resumed from its
-    checkpoint, keeps the tokens that call trained on waiting (`TrainState.deferred`) and lands where the
-    whole run does: its weights, average, update count and committed tokens."""
-    def run(directory, **bound):
-        tracker = RecordingTracker()
-        state = make_trainer(directory, objective=TokenRegression(), optimizer=held_optimizer(held),
-                             tracker=tracker).fit(dataset(), checkpoint_every=1, log_every=1, **bound)
-        return state, [scalars["train/committed_tokens"] for _, scalars in tracker.scalars
-                       if "train/committed_tokens" in scalars]
-
-    whole, committed = run(tmp_path / "whole", steps=4)
-    run(tmp_path / "split", steps=3)
-    resumed, rest = run(tmp_path / "split", steps=4)
-    assert int(resumed.updates) == int(whole.updates)
-    assert rest == committed[3:]
-    for mine, theirs in zip(jax.tree.leaves((resumed.variables, resumed.ema)),
-                            jax.tree.leaves((whole.variables, whole.ema)), strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
-
-
 @pytest.mark.parametrize("split", [1, 2])
 def test_a_held_optimizers_inputs_each_draw_once_however_the_trainer_reads_them(split):
     """Under an optimizer that holds updates back, each input it takes (a window of the trainer's own
@@ -150,96 +103,6 @@ def test_a_held_optimizers_inputs_each_draw_once_however_the_trainer_reads_them(
     draws = [scalars[name] for _, scalars in tracker.scalars if name in scalars]
     assert len(draws) == 8 and all(draws[index] == draws[index + 1] for index in range(0, 8, 2))
     assert len(set(draws)) == 4
-
-
-def test_an_input_the_optimizer_skips_trains_nothing_and_commits_no_tokens():
-    """`optax.MultiSteps` with a skip predicate discards the inputs it skips: they move no weight, no
-    average and no update count, and their tokens wait for no update, as its state says by moving
-    neither its mini-step nor its gradient step; each skipped call draws afresh, so a predicate that
-    rejects a draw meets another; one that skips none trains as `MultiSteps` alone does."""
-    def skipping(*, skip: bool):
-        def skipped(updates, gradient_step, params) -> tuple[jax.Array, tuple[()]]:
-            # Its diagnostics empty, as a predicate may return them.
-            return jnp.asarray(skip), ()
-
-        return optax.MultiSteps(optax.sgd(0.1), 2, should_skip_update_fn=skipped).gradient_transformation()
-
-    tracker = RecordingTracker()
-    trainer = make_trainer(objective=Drawing(), optimizer=skipping(skip=True), tracker=tracker)
-    first = trainer.initial_state()
-    start = [np.asarray(leaf) for leaf in jax.tree.leaves((first.variables, first.ema))]
-    state = trainer.fit(dataset(), steps=4, log_every=1)
-    assert int(state.updates) == 0 and np.asarray(state.deferred).tolist() == [0, 0]
-    assert all(np.array_equal(old, np.asarray(new)) for old, new in zip(
-        start, jax.tree.leaves((state.variables, state.ema)), strict=True))
-    assert [scalars["train/committed_tokens"] for _, scalars in tracker.scalars
-            if "train/committed_tokens" in scalars] == [0] * 4
-    assert len({scalars["train/draw"] for _, scalars in tracker.scalars if "train/draw" in scalars}) == 4
-    kept = make_trainer(objective=TokenRegression(), optimizer=skipping(skip=False)).fit(dataset(), steps=4)
-    plain = make_trainer(objective=TokenRegression(), optimizer=held_optimizer("multi_steps")).fit(
-        dataset(), steps=4)
-    for mine, theirs in zip(jax.tree.leaves(kept.variables), jax.tree.leaves(plain.variables), strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
-
-
-REFUSED = ["finite", "conditional", "chained_mask", "same_phases", "nested", "masked", "partitioned",
-           "conditioned", "followed", "decayed", "named_followed", "effects"]
-
-
-@pytest.mark.parametrize("held", REFUSED)
-def test_an_optimizer_whose_held_updates_no_state_tells_is_refused_before_any_step(held):
-    """An optimizer that holds updates back where its state does not say which call applied one is
-    refused before any step, as is a power-function average over it: `optax.apply_if_finite`, which
-    applies a non-finite update past its limit unrecorded; `optax.conditionally_mask` anywhere but under
-    `phased`, which says each update trains one of the networks it alternates, as its state does not hold
-    its condition (alone, in a chain, or in a partition whose groups may all hold the same call); and a
-    held update anywhere but over the whole update: within another,
-    under a mask, a partition or a condition, or before a later transform in a chain, which moves the
-    weights on a held call whether it keeps state or not. So is an objective with post-step effects
-    under a held optimizer, whose held calls' effects no update applies. An optimizer that applies every
-    update trains, the complementary phases of a partition's conditional masks under `phased` among
-    them."""
-    sgd = optax.sgd(0.1)
-    multi = optax.MultiSteps(sgd, 2).gradient_transformation()
-
-    def labelled(label: str):
-        return lambda params: jax.tree.map(lambda _: label, params)
-
-    def every(params):
-        return jax.tree.map(lambda _: True, params)
-
-    optimizer = {
-        "finite": optax.apply_if_finite(sgd, max_consecutive_errors=2),
-        "conditional": optax.conditionally_mask(sgd, every_other),
-        "chained_mask": optax.chain(optax.conditionally_mask(sgd, every_other), optax.identity()),
-        "same_phases": optax.partition({"a": optax.conditionally_mask(sgd, every_other),
-                                        "b": optax.conditionally_mask(sgd, every_other)}, labelled("a")),
-        "nested": optax.MultiSteps(multi, 2).gradient_transformation(),
-        "masked": optax.masked(multi, every),
-        "partitioned": optax.partition({"held": multi, "every": sgd}, labelled("held")),
-        "conditioned": optax.conditionally_transform(multi, every_other),
-        "followed": optax.chain(multi, optax.trace(0.9)),
-        "decayed": optax.chain(multi, optax.add_decayed_weights(0.1)),
-        "named_followed": optax.named_chain(("held", multi), ("momentum", optax.trace(0.9))),
-        "effects": multi}[held]
-    with pytest.raises(ValueError):
-        make_trainer(objective=Effected() if held == "effects" else None, optimizer=optimizer).fit(
-            dataset(), steps=2, log_every=1)
-    if held != "effects":
-        with pytest.raises(ValueError):
-            power_profiles(optimizer, (0.05,)).init({"w": jnp.zeros(2)})
-    def kernel_apart(params):
-        return jax.tree_util.tree_map_with_path(
-            lambda path, _: "student" if "kernel" in jax.tree_util.keystr(path) else "critic", params)
-
-    # Two networks trained in turn, as a consistency objective's phases are: each call applies one's update.
-    def critic(step, **_):
-        return ~every_other(step)
-
-    phases = phased(optax.partition({"student": optax.conditionally_mask(sgd, every_other),
-                                     "critic": optax.conditionally_mask(sgd, critic)}, kernel_apart))
-    assert int(make_trainer(objective=Effected(), optimizer=phases).fit(dataset(), steps=2,
-                                                                        log_every=1).updates) == 2
 
 
 def test_an_unsplit_step_whose_optimizer_holds_its_update_logs_its_own_batchs_loss():

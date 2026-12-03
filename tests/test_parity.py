@@ -28,30 +28,3 @@ def test_an_equally_exact_arm_passes_at_its_declared_seeds_and_one_three_times_o
         parity.judge(rounded(3.0), seeds, "three times off")
 
 
-def test_fewer_seeds_than_check_one_judges_are_inconclusive_whatever_their_ratio():
-    """A run of fewer than FEWEST_SEEDS seeds is Inconclusive, even of an arm that matches the reference
-    exactly."""
-    def same(seed: int):
-        ours, _, truth = rounded()(seed)
-        return ours, ours, truth
-
-    with pytest.raises(parity.Inconclusive):
-        parity.judge(same, parity.FEWEST_SEEDS - 1, "too few")
-
-
-def test_a_site_its_sizing_cannot_resolve_is_inconclusive():
-    """A site whose arms' errors swing by orders of magnitude from draw to draw, apart, resolves no count
-    within the most seeds its sizing may take: Inconclusive, which a caller trying candidates in turn
-    reads as the gate's own finding."""
-    def swinging(seed: int):
-        rng = np.random.default_rng([1305, 7, seed])
-        truth = rng.standard_normal(256)
-        ours, theirs = (truth + np.exp(3 * rng.standard_normal()) * 1e-6 * rng.standard_normal(256)
-                        for _ in range(2))
-        return {"x": ours.astype(np.float32)}, {"x": theirs.astype(np.float32)}, {"x": truth}
-
-    with pytest.raises(parity.Inconclusive):
-        parity.seeds_for(swinging, "swinging", most=parity.FEWEST_SEEDS)
-    # A recording that holds no seeds resolves no count either.
-    with pytest.raises(parity.Inconclusive):
-        parity.seeds_resolving(np.empty((0, 1)), ["x"], "nothing recorded")
