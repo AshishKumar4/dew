@@ -130,6 +130,37 @@ def test_a_ternary_product_at_a_subnormal_scale_keeps_its_values(quantize, colum
                                       err_msg=f"interpret={interpret}")
 
 
+@pytest.mark.parametrize("columns", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])
+@pytest.mark.parametrize("interpret", [False, True], ids=["xla", "mosaic"])
+def test_a_ternary_matrixs_columns_multiply_as_its_products_columns(interpret, columns):
+    """A ternary matrix's output columns in spans that cut its tiles (5 to 70 and 130 to 161, 96 columns,
+    `TernaryWeights.columns`), its scale one a matrix or one a column, multiplied on the XLA route and the
+    interpreted Mosaic one (its narrower matrix padded to whole tiles and trimmed) are those columns of its
+    whole product, bit for bit, its rows quantized a token at a time alike, each product's route the one asked
+    (row 15047)."""
+    spans = ((5, 70), (130, 161))
+    rng = np.random.default_rng(15047)
+    values = rng.integers(-1, 2, size=(256, 192)).astype(np.float32)
+    scale = np.exp2(np.arange(192) % 5 - 2.0).astype(np.float32) if columns else np.float32(0.5)
+    weights = formats.TernaryWeights.of(values, scale=scale)
+    rows = jnp.asarray(rng.integers(-3, 4, size=(40, 256)), jnp.bfloat16)
+    kernel = "mosaic" if interpret else "xla"
+
+    def product(weights):
+        ctx = generation.chosen(grouped_matmul="mosaic") if interpret else contextlib.nullcontext()
+        with generation.assumed("sm90"), ctx, generation.routes() as routes:
+            got = gemm.ternary_weight_product(rows, weights, out_dtype=jnp.float32,
+                                              interpret_on_cpu=interpret)
+        assert any(route.kernel == kernel for route in routes), (kernel, routes)
+        return np.asarray(got)
+
+    kept = weights.columns(spans)
+    assert kept.shape == (256, 96)
+    whole = product(weights)
+    sliced = np.concatenate([whole[:, start:end] for start, end in spans], -1)
+    np.testing.assert_array_equal(product(kept).view(np.uint32), sliced.view(np.uint32))
+
+
 @pytest.mark.parametrize("order", ["the scaling's tangent", "the product's cotangent"])
 def test_a_packed_products_derivative_at_a_subnormal_scale_keeps_its_values(order):
     """A packed product's derivative at a subnormal scale (`2**-127`), each value IEEE's multiplies give, on

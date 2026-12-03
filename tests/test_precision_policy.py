@@ -976,6 +976,54 @@ def test_a_correctly_rounded_divisions_denominator_derivative_keeps_its_derivati
         assert float(pulled) == expected, cotangent
 
 
+def test_a_correctly_rounded_divisions_denominator_derivative_holds_its_second_order_across_the_range():
+    """`2^-128 / d`'s tangent in `d` under a seed `2^-149`, `-t n / d^2`, at `d = 2^-128` (`-2^-21`): its
+    derivative in `d`, `2 t n / d^3`, is `2^108` forward over forward and pulls a cotangent `2^-135` back to
+    `2^-27` reverse over forward, bit for bit, jitted, where the quotient's own tangent `-2^128` overflowed
+    before the seed brought it back (row 13232's (a) and (b)); and `2^-149 / d`'s tangent under `2^-149` at
+    `d = 2^-149`, moved along `(2, 1)` in its numerator and denominator, is zero, its terms `-2^150` and
+    `2^150` landed in one sum where each overflowed apart (its (c))."""
+    from dew.nn.precision import divided
+
+    seed = np.float32(2.0 ** -149)
+
+    def tangent(n, d):
+        return jax.jvp(lambda d: divided(n, d), (d,), (seed,))[1]
+
+    numerator = denominator = np.float32(2.0 ** -128)
+    assert float(jax.jit(tangent)(numerator, denominator)) == -(2.0 ** -21)
+    def along_d(d):
+        return tangent(numerator, d)
+
+    moved = jax.jit(lambda d: jax.jvp(along_d, (d,), (np.float32(1),))[1])(denominator)
+    assert float(moved) == 2.0 ** 108
+    pulled = jax.jit(lambda d, c: jax.vjp(along_d, d)[1](c)[0])(denominator, np.float32(2.0 ** -135))
+    assert float(pulled) == 2.0 ** -27
+    cancelled = jax.jit(lambda n, d: jax.jvp(tangent, (n, d), (np.float32(2), np.float32(1)))[1])(seed, seed)
+    assert float(cancelled) == 0.0
+
+
+def test_a_balanced_denominator_derivative_rounds_once_at_the_largest():
+    """`n / d`'s tangent in `d`, `-t n / d^2`, at `n = 4 (1.5 - a)` and `d = 1.5 2^-64` under `t = (1.5 + a) /
+    4`, `a = 5 2^-14`, where PyTorch's `(n / d) / d` overflows: `(1 - a^2 / 2.25) 2^128`, below fp32's largest
+    by less than half its ulp, is fp32's largest both ways, rounded once, where the significands' product
+    `2.25 - a^2` rounded to `2.25` before its quotients carried it to the infinity (row 13232's (e))."""
+    from dew.nn.precision import divided
+
+    a = 5 * 2.0 ** -14
+    numerator, denominator = np.float32(4 * (1.5 - a)), np.float32(1.5 * 2.0 ** -64)
+    seed = np.float32((1.5 + a) / 4)
+    largest = float(np.finfo(np.float32).max)
+    _, forward = jax.jvp(lambda d: divided(numerator, d), (denominator,), (seed,))
+    assert float(forward) == -largest
+    _, pull = jax.vjp(lambda d: divided(numerator, d), denominator)
+    assert float(pull(seed)[0]) == -largest
+    # A zero seed's sign through the balanced order (`1 / 2^-100`'s `(n / d) / d` overflows): `-0` in, the
+    # negated `+0` out, as the plain product gives it.
+    _, zero = jax.jvp(lambda d: divided(np.float32(1), d), (np.float32(2.0 ** -100),), (np.float32(-0.0),))
+    assert float(zero) == 0.0 and not np.signbit(np.asarray(zero))
+
+
 @pytest.mark.parametrize("lowered", [0, 3], ids=["plain", "lowered"])
 def test_a_subnormal_beside_a_special_divides_as_ieee_division(lowered):
     """A subnormal operand beside a zero, an infinity or a NaN gives IEEE division's result, either order

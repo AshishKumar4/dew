@@ -200,16 +200,13 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                                   **({"v": run.v, "beta": run.beta, "skip": skip} if gates else {}))
         local, gated = None, [*gated, *walked]
     taken = gated.pop() if run.table is not None else None
-    if call.fuse_scores and _query_key_split(call)[0] == columns:
-        ds, decay_pairs = None, None
-    else:
-        ds, decay_pairs = _scores_back(run.q, run.k, run.corrected, laid_do, *run.prefix, run.taken, run.beta,
-                                       call, scale=run.scale)
-        ds = _grouped_scores(ds, call)
-    turn_loads = run.table.loads if run.table is not None and run.table.turning is not None else None
-    dq, dk, dw, after, leaving, memory = _query_key(run.q, run.k, run.corrected, laid_do, dv2, run.h, dh, ds,
-                                                    *run.prefix, run.taken, run.beta, call,
-                                                    scale=run.scale, turn_loads=turn_loads)
+    # The grouped read's d(C B^T) keeps the scores' diagonal: a full readout's alone, not one apart from its
+    # token's own writes (`Call.apart`), whose diagonal pairs are no scores (row 15195).
+    grouped = (tiles.grouped_read and call.gated_keys and call.limbed and run.scale == 1. and decayed
+               and run.batch == 1 and starts is None and run.table is None and call.given.parts == 1
+               and call.held.parts == 1 and call.group > 1 and not call.apart)
+    read_grads = _read_gradients(run, laid_do, dv2, dh, grouped=grouped)
+    dq, dk, dw, after, leaving, memory, ds, decay_pairs = read_grads
     kept_ = Kept(run, local, dh, dv2, dh0, ds, decay_pairs, dq, dk, dw, after, leaving, memory,
                  *[None] * 7)
     chunks = call.chunks
@@ -327,6 +324,25 @@ def _key_kept_backward(run, operands: tuple, laid_do, dht, tiles: Tiles, starts,
     dreads = (None if d_reads is None or reads is None else run.unlaid(
         d_reads.reshape(rows, heads // call.group, width))[..., :run.key_width].astype(reads.dtype))
     return (*_tabled_gradients(run, grads, taken), None, _entered_gradient(run, taken), dreads), key_kept
+
+
+def _read_gradients(run, do, dv, dh, *, grouped):
+    """Q/K and scalar rate products. The direct SSD grouping and fused Lightning score are
+    independent alternatives to the generic separately stored score gradient."""
+    call = run.call
+    if grouped:
+        from dew.nn.kernels.templates.recurrence.ssd_grouped import read_gradients
+        return read_gradients(run, do, dh)
+    if call.fuse_scores and _query_key_split(call)[0] == call.value_width:
+        ds, pairs = None, None
+    else:
+        ds, pairs = _scores_back(run.q, run.k, run.corrected, do, *run.prefix, run.taken, run.beta,
+                                 call, scale=run.scale)
+        ds = _grouped_scores(ds, call)
+    loads = run.table.loads if run.table is not None and run.table.turning is not None else None
+    grads = _query_key(run.q, run.k, run.corrected, do, dv, run.h, dh, ds, *run.prefix, run.taken,
+                       run.beta, call, scale=run.scale, turn_loads=loads)
+    return *grads, ds, pairs
 
 
 def _read_decay_gradient(run, after, leaving, memory, pairs, after_w, decay_w):

@@ -47,10 +47,17 @@ class Normed:
     (`output_launch`'s `sides`)."""
 
     statistic: Callable
-    fn: Callable
+    fn: Callable | None
     axes: tuple[tuple[str, ...], ...]
     reads: tuple[int, ...]
     read: str
+
+    @property
+    def emits(self) -> bool:
+        """Whether the epilogue emits its rows' totals (`templates.hooks.RowHook` of no `fn`): its blocks
+        stored as computed, its statistic of each as stored, and each row's total a `[heads, rows]` fp32
+        output beside the output (`_output_walk`)."""
+        return self.fn is None
 
     @classmethod
     def of(cls, hook, read: str) -> "Normed":
@@ -256,12 +263,13 @@ def _normed_read(normed: Normed, family, carry, *, steps: int, bv: int, columns,
     `fn` with the rows' totals (`carry`'s first) and its block of the sides, stored to the output (`refs`'
     first): the one block carried, or each read back from the rows' shared tile, each thread the entries it
     wrote."""
-    out_ref = refs[0]
+    out_ref, apply = refs[0], normed.fn
+    assert apply is not None, "an emitting epilogue reads no row back (`Normed.emits`)"
     every = tuple(range(len(normed.axes)))
     for block in range(steps):
         row = carry[1] if steps == 1 else family.tile_of(rows.at[block])
         sides = _sides(normed, family, refs, place, block, bv, every)
-        normalized = normed.fn(row.astype(jnp.float32), carry[0], *sides)
+        normalized = apply(row.astype(jnp.float32), carry[0], *sides)
         family.stored([normalized.astype(out_ref.dtype)], [out_ref.at[columns(block)]], smem=landing["out"])
 
 
@@ -301,6 +309,24 @@ def _output_walk(normed: Normed | None, family, views: dict, produced, *, prolog
 
         return mosaic.Walk(views, step, steps=steps, prologue=prologue)
     norm = normed
+    if norm.emits:
+        def emitting_step(index, slots, carry, accumulators, loaded=None):
+            # The chunk's rows whole (an epilogue's one block of rows), stored, its statistic the norm's of
+            # what it stored (the layer's own norm reads the stored output).
+            found: list = []
+            produced(index, slots, loaded, lambda rows, out: found.append(out))
+            (out,) = found
+            out = out.astype(refs[0].dtype)
+            family.stored([out], [refs[0].at[columns(index)]], smem=landing["out"])
+            sides = _sides(norm, family, refs, place, index, bv, norm.reads)
+            return (carry[0] + norm.statistic(out.astype(jnp.float32), *sides),), accumulators
+
+        def emitted(carry, sums):
+            span, head = place
+            family.stored([carry[0]], [refs[-1].at[head, span]], smem=landing["totals"])
+
+        return mosaic.Walk(views, emitting_step, steps=steps, prologue=prologue,
+                           carry=(family.as_row(family.zeros((chunk,))),), read=emitted)
     epilogue = {"steps": steps, "bv": bv, "refs": refs, "rows": rows, "place": place}
 
     def normed_step(index, slots, carry, accumulators, loaded=None):
@@ -325,22 +351,36 @@ def _columns(span, first: int, bv: int, block):
 
 def _output_refs(refs, normed: Normed | None) -> tuple:
     """The output launch's refs past its write gate's, `(skip's, outputs)`: the skip's (none or one), then
-    the output's, and under an epilogue (`normed`) each side's, as `output_launch` passes and returns them
-    (`_normed_step`'s `refs`)."""
+    the output's, and under an epilogue (`normed`) each side's, then an emitting one's totals
+    (`Normed.emits`), as `output_launch` passes and returns them (`_normed_step`'s `refs`)."""
     if normed is None:
         return refs[:-1], (refs[-1],)
-    sides = len(normed.axes)
-    skip_ref, ours = refs[:-(sides + 1)], refs[-(sides + 1):]
-    side_refs, out_ref = ours[:sides], ours[sides]
-    return skip_ref, (out_ref, *side_refs)
+    sides, outputs = len(normed.axes), 1 + normed.emits
+    skip_ref, ours = refs[:-(sides + outputs)], refs[-(sides + outputs):]
+    side_refs, out_refs = ours[:sides], ours[sides:]
+    return skip_ref, (out_refs[0], *side_refs, *out_refs[1:])
 
 
 def _normed_staging(normed: Normed | None, chunk: int, bv: int, value_width: int, staging: tuple) -> tuple:
     """`output_launch`'s staging with its epilogue's (`normed`): the head's whole value rows read back across
-    the steps a staged tile of their own where a row is more than one block (a row of one block carried)."""
-    if normed is None or bv == value_width:
+    the steps a staged tile of their own where a row is more than one block (a row of one block carried), an
+    emitting one's none (`Normed.emits`: its blocks stored as computed)."""
+    if normed is None or normed.emits or bv == value_width:
         return staging
     return (*staging, swizzling.staged((value_width // bv, chunk, bv), jnp.dtype(normed.read)))
+
+
+def _output_types(call: Call, bv: int, out_dtype, normed: Normed | None) -> tuple:
+    """`output_launch`'s outputs' types and its stores' landing tiles: the output `[R, HV * Dv]` in
+    `out_dtype`, landed a block of `Call.pair` rows and a value block at a time, and an emitting epilogue's
+    rows' totals `[HV, R]` fp32 (`Normed.emits`), landed a chunk's rows at a time (an epilogue's chunk one
+    block of rows, `chunk_forward.kept_forward`'s `after`)."""
+    out_type = jax.ShapeDtypeStruct((call.rows, call.heads * call.value_width), out_dtype)
+    landing = {"out": ((call.pair, bv), out_dtype)}
+    if normed is None or not normed.emits:
+        return out_type, landing
+    return ((out_type, jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32)),
+            {**landing, "totals": ((call.chunk,), jnp.float32)})
 
 
 def _paired_output(call: Call, slots, loaded: tuple, staged: Sequence, beta_ref, entered, store: Callable, *,
@@ -395,7 +435,8 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
     step holds (there the corrected ones). A `normed` call's rows leave through its row hook, its `sides`
     laid over the output's `[R, HV * Dv]` as their axes say (`_normed_step`, `_normed_staging`). The memories
     `h` are read as `Call.entered` gives them: a limbed call's leading limb alone. A decay a head's chunk
-    walked a block of `Call.pair` rows at a time (`_paired_output`), its operands read once."""
+    walked a block of `Call.pair` rows at a time (`_paired_output`), its operands read once. An emitting
+    epilogue's (`Normed.emits`) returns its rows' totals `[HV, R]` fp32 beside the output."""
     chunk, pair, blocks = call.chunk, call.pair, call.pair_blocks
     paired = blocks * (blocks + 1) // 2
     assert skip is None or call.gated_keys, "a skip reads the values a call whose keys take the gate holds"
@@ -464,14 +505,13 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
                             landing=landing)
 
     streamed, staging = _output_streams(call, bv)
-    out_type = jax.ShapeDtypeStruct((call.rows, call.heads * value_width), out_dtype)
+    out_type, landing = _output_types(call, bv, out_dtype, normed)
     # The chunk's scores once (the intra launch's under a decay a key dimension), then each value block's
     # memory and local products, a decay a head's a block of pairs each up to the diagonal: the model's.
     local = (2 * chunk * chunk * value_width if call.per_key
              else 2 * pair * pair * paired * (width + value_width))
     model = local + 2 * chunk * width * value_width
     staging = _normed_staging(normed, pair, bv, value_width, staging)
-    landing = {"out": ((pair, bv), out_dtype)}
     swizzle = None if call.per_key else _output_swizzle(call, bv, staging, landing, normed=normed is not None)
     keys = None if swizzle is None else {f"keys{p}": swizzle for p in range(call.given.parts)}
     # Its kernel named `recurrence_output` as the profiles and the gate know it (`launch_kernel` names a
