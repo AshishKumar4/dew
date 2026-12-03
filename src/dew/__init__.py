@@ -8,9 +8,12 @@ decoders and datasets load what they need when they are built.
 
 `import dew` does set XLA flags, before anything it imports loads jaxlib, so
 they hold for every XLA runtime the process loads (`dew._devices.flags_hold`):
-one everywhere and, when JAX's CUDA plugin is installed, two more.
+two everywhere but a TPU's and, when JAX's CUDA plugin is installed, two more.
 `--xla_allow_excess_precision=false` makes XLA round values declared in a
-narrow dtype such as bf16 where the program rounds them. On CUDA,
+narrow dtype such as bf16 where the program rounds them,
+`--xla_cpu_experimental_ynn_fusion_type=-individual_dot` sums a CPU's single
+dot products with XLA's own dot, not YNNPACK's, which rounds them further
+from exact (not on a TPU, whose libtpu reads XLA_FLAGS too). On CUDA,
 `--xla_gpu_enable_allocator_spatial_partitioning=false` keeps a preallocated
 GPU pool in one piece for a step's temporaries, and
 `--xla_backend_extra_options=-nvptx-prec-divf32=2` divides fp32 to the nearest

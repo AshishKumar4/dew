@@ -484,6 +484,19 @@ TENSOR_CORE_COMMIT = "llvm.nvvm.tcgen05.commit"
 """The LLVM intrinsics a tensor-core commit arrives at a barrier by (`llvm.call_intrinsic`'s `intrin`):
 `.cg1` and `.cg2`, multicast or not."""
 
+_PREDICATED_COMMIT = "@$1 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$0];"
+
+
+def _commit(operation: ir.Operation) -> tuple[ir.Value, ir.Value | None] | None:
+    """The barrier address and optional issuing predicate of Mosaic's tensor-core commit."""
+    if (operation.name == "llvm.call_intrinsic"
+            and ir.StringAttr(operation.attributes["intrin"]).value.startswith(TENSOR_CORE_COMMIT)):
+        return operation.operands[0], None
+    if (operation.name == "llvm.inline_asm"
+            and ir.StringAttr(operation.attributes["asm_string"]).value == _PREDICATED_COMMIT):
+        # The single-CTA form encodes the shared pointer as an integer (via llvm.ptrtoint).
+        return operation.operands[0], operation.operands[1]
+    return None
 
 
 def unsynced_commits(module: bytes) -> list[str]:
@@ -598,11 +611,12 @@ class _Walk:
             return waited | {barrier}
         if self.syncs(operation):
             return frozenset()
-        if (name == "llvm.call_intrinsic"
-                and ir.StringAttr(operation.attributes["intrin"]).value.startswith(TENSOR_CORE_COMMIT)):
-            barrier = _barrier(operation.operands[0], self.arguments)
-            if any(_aliases(barrier, each) for each in waited):
-                self.unsynced.add(barrier)
+        if (commit := _commit(operation)) is not None:
+            address, predicate = commit
+            if predicate is None or _value(predicate, self.thread) != 0:
+                barrier = _barrier(address, self.arguments)
+                if any(_aliases(barrier, each) for each in waited):
+                    self.unsynced.add(barrier)
             return waited
         if name == "func.call":
             callee = ir.FlatSymbolRefAttr(operation.attributes["callee"]).value
@@ -723,9 +737,7 @@ def _value(value: ir.Value, thread: _Thread | None) -> int | None:
 def _commits(operation: ir.Operation) -> bool:
     """Whether `operation` holds a tensor-core commit (`TENSOR_CORE_COMMIT`): a kernel with none has none
     to walk to."""
-    return any((inner.operation.name == "llvm.call_intrinsic"
-               and ir.StringAttr(inner.operation.attributes["intrin"]).value.startswith(TENSOR_CORE_COMMIT))
-               or _commits(inner.operation)
+    return any(_commit(inner.operation) is not None or _commits(inner.operation)
                for each in operation.regions for block in each.blocks for inner in block.operations)
 
 

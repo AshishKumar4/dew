@@ -139,6 +139,34 @@ def test_a_grouped_gemm_holds_every_order(edge):
 
 
 @pytest.mark.parametrize("edge", EDGES)
+def test_a_normed_product_holds_every_order(edge):
+    """A pre-norm's RMS norm and its projection as one product (`normed_product`, its derivative the norm's
+    and the projection's through `generation.linear_tangent`), each family's rounding order: every order
+    runs in the rows, the norm's weight and the matrix, finite wherever float64 is a normal float32 and
+    wherever the plain norm times the matrix is, at values whose products near float32's ends."""
+    from dew.nn.kernels.normed_product import normed_product
+
+    def inputs(seed: int, scale: float) -> tuple:
+        (cotangent,) = normal_draw([151, seed], (6, 4))
+        return (normal_draw([149, seed], (6, 16), (16,), (16, 4), scale=scale),
+                normal_draw([150, seed], (6, 16), (16,), (16, 4), scale=scale), cotangent)
+
+    for offset, after_cast in ((False, True), (True, False)):
+        def fused(rows, scale, matrix, offset=offset, after_cast=after_cast):
+            return normed_product(rows, scale, matrix, epsilon=1e-6, scale_offset=offset,
+                                  scale_after_cast=after_cast, out_dtype=rows.dtype)
+
+        def plain(rows, scale, matrix, offset=offset):
+            wide = rows.astype(jnp.result_type(rows.dtype, jnp.float32))
+            normed = wide * jax.lax.rsqrt(jnp.mean(wide * wide, axis=-1, keepdims=True) + 1e-6)
+            return (normed * (1 + scale if offset else scale)) @ matrix
+
+        assert_drawn_contract(fused, inputs, EDGES[edge],
+                              f"a normed product ({'1 + w' if offset else 'w'}) {edge}", truth_fn=plain,
+                              plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
 def test_matrices_side_by_side_hold_every_order(edge):
     """`gemm.gemm` of matrices side by side (`beside`: the rows' products with each, each its own output,
     its custom derivative the grouped GEMM's, through `generation.linear_tangent`): every order runs in the
@@ -1663,6 +1691,11 @@ def test_a_ternary_weight_product_holds_every_order(edge):
     weights = formats.TernaryWeights.of(raw_w, scale=jnp.float32(0.75))
     (x,) = normal_draw(1465, (64, 256), scale=1.0)
     (dx,) = normal_draw(1466, (64, 256), scale=1.0)
+    # Once rounded to bf16, each tangent entry is a small multiple of 1/32. Ternary products and
+    # all their partial sums (and the final 3/4 scale) are then exact in float32 in any order.
+    # Keep a non-bf16 residual to exercise the tangent's required operand rounding.
+    lattice = jnp.clip(jnp.round(dx * 32), -255, 255) / 32
+    dx = lattice + jnp.where(lattice != 0, jnp.float32(2**-17), jnp.float32(0))
     # Independent integer-dot forward oracle and unquantized STE activation + scale tangent oracles.
     w_bf16 = weights.unscaled(jnp.bfloat16)
     x_f32 = x.astype(jnp.float32)
@@ -1673,8 +1706,7 @@ def test_a_ternary_weight_product_holds_every_order(edge):
     dot_int = jax.lax.dot(x_int, w_bf16, preferred_element_type=jnp.float32)
     prod_int = prec.divided(dot_int, jnp.float32(127.0))
     fwd_oracle = prec.twice_scaled(prod_int, peak[:, None], weights.scale)
-    x_tan_oracle = jax.lax.dot(dx.astype(jnp.bfloat16), w_bf16,
-                               preferred_element_type=jnp.float32) * weights.scale
+    x_tan_oracle = (np.asarray(lattice, np.float64) @ np.asarray(w_bf16, np.float64)) * 0.75
     s_tan_oracle = prec.twice_scaled(prod_int, peak[:, None], jnp.float32(1.0))
     for kernel in ("mosaic", "xla"):
         with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),

@@ -17,6 +17,7 @@ import pytest
 import ring_protocol
 from gathered_walks import gathered_kernel, tile_value
 from generation_support import COMPILES_ON_CPU
+from jax.experimental import pallas as pl
 from ring_protocol import Event, Violation, _Splat, explore, programs
 from test_mosaic_toolkit import _multiplying
 
@@ -53,11 +54,61 @@ SEGMENT_CASES = [
 """One walk's six steps in one segment or adjacent segments, including empty and short segments."""
 
 
+class _Rewriting(mosaic_sm90.Wgmma):
+    """The wgmma family with its producer rewriting a step's slots behind its loads
+    (`mosaic.Family.rewrite_producer`), as a launch choosing the rewrite runs it."""
+
+    rewrite_producer = 120
+
+
+REWRITING = _Rewriting()
+
+REWRITTEN_CASES = [
+    case for case in ring_protocol.configurations(
+        stages=(1, 2, 3, 4), consumers=(1, 2), tiles=((3,), (2, 0, 3)), in_flight=(0, 1),
+        unrolled=BOUNDS["unrolled"])
+    if case["in_flight"] < case["stages"]]
+"""A rewritten ring's configurations: its producer's lag (its slots less two) none, one and two."""
+
+
+def _ROWS(consumers: int) -> tuple[int, int]:
+    """A consumer's share of a slot's rows, as a cooperative tile's left operand is split."""
+    return (BLOCK[0] // consumers, BLOCK[1])
+
+
+def _rewriting(family, names: tuple, wg, consumers: int, *, fenced: bool):
+    """A walk's step that rewrites consumer `wg`'s rows of its first stream's slots a step ahead
+    (`Slots.opened` at its range's first step, `Slots.following` where more follow, each write published by
+    `plgpu.commit_smem` where `fenced`) and multiplies its own rows of its own slot (`Slots.own`) by its
+    second stream's slot into its one accumulator."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    rows = BLOCK[0] // consumers
+    mine = pl.ds(wg * rows, rows)
+
+    def rewrite(slot) -> None:
+        slot[mine, :] = slot[mine, :] * 2
+        if fenced:
+            plgpu.commit_smem()
+
+    def step(index, slots, carry, accumulators):
+        del index
+        (acc,) = accumulators
+        left = names[0]
+        pl.when(slots.first)(lambda: rewrite(slots.opened(left)))
+        acc = family.products(acc, slots.own(left).at[mine, :], slots[names[1]])
+        pl.when(slots.more)(lambda: rewrite(slots.following(left)))
+        return carry, (acc,)
+
+    return step
+
+
 @functools.cache
 def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: bool,
            streams: tuple = ("a",), pingpong: bool = False, empty_active: bool = False, joined: bool = False,
            among: bool = False, once: bool = False, fed: bool = False, split: int | None = None,
-           products: bool = False, deferred: bool = False):
+           products: bool = False, rewritten: bool = False, ahead: bool = False, fenced: bool = True,
+           deferred: bool = False):
     """The ring family's persistent walk at the configuration over a ring of each of `streams`, each step
     reading its slot of each, its two consumers taking alternate tiles whole where `pingpong` (each slot
     released by its tile's owner alone), a tile of no steps active where `empty_active` (its turn taken, its
@@ -67,11 +118,16 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
     first consumer loading every ring where `fed` (`mosaic_sm90.FED`: no producer), each tile's steps two
     adjacent segments cut at `split` where given (`PersistentWalk`'s segments, their bounds traced), each
     step a warpgroup product of its first two streams' slots into its accumulator where `products` (its
-    reads the product's, asynchronous until a wait retires it), and where `deferred` a second product, of
-    its first stream's slot and its last stream's slot of the step before, issued at the step's start and
-    the last step's drained after the walk (`RingFamily._walked`'s `deferred`, FlashAttention 3's PV): each
-    warpgroup's program and the barriers' arrivals (`ring_protocol.programs`)."""
-    family = mosaic_sm90.FED if fed else mosaic_sm90.WGMMA
+    reads the product's, asynchronous until a wait retires it), each step's slots rewritten by the producer
+    behind its loads where `rewritten` (`rings.loads_rewritten`: a read and a write of each, fenced and
+    published), each consumer rewriting its rows of its first stream's slots a step ahead where `ahead`
+    (`RingFamily.walk`'s `reads_ahead`: its own slot at its range's first step, the next step's as its
+    product runs, each write fenced by `plgpu.commit_smem` where `fenced`, its product reading its own
+    rows), and where `deferred` a second product, of its first stream's slot and its last stream's slot of
+    the step before, issued at the step's start and the last step's drained after the walk
+    (`RingFamily._walked`'s `deferred`, FlashAttention 3's PV): each warpgroup's program and the barriers'
+    arrivals (`ring_protocol.programs`)."""
+    family = REWRITING if rewritten else mosaic_sm90.FED if fed else mosaic_sm90.WGMMA
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     names = streams  # the streams' names, not their allocations' keys (a joined pair's one)
 
@@ -100,6 +156,11 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
 
                 stepped = _multiplying(family, *names[:2], interpret=False) if products else step
                 shapes = (BLOCK,) if products else ()
+                if ahead:
+                    stepped = _rewriting(family, names, wg, consumers, fenced=fenced)
+                    shapes = (_ROWS(consumers),)
+                    walk(stepped, None, shapes, reads_ahead=names[:1])
+                    return
                 if deferred:
                     def stepped(index, slots, carry, accumulators):
                         del index
@@ -127,9 +188,16 @@ def walked(stages: int, consumers: int, tiles: tuple, in_flight: int, unrolled: 
             def finish(*_, **__):
                 pass
 
+            def prepared(tile, index, slots):
+                del tile, index
+                for name in names:
+                    slots[name][0, 0] = slots[name][0, 0] + 1
+
             family.persist(walked_streams, (len(tiles),), schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=(), interpret=False, in_flight=in_flight,
-                           unrolled=unrolled, pingpong=pingpong, once=held_streams)
+                           unrolled=unrolled, pingpong=pingpong, once=held_streams,
+                           **({"prepared": prepared, "producer": REWRITING.rewrite_producer}
+                              if rewritten else {}))
 
         ringed = family.streams(dict.fromkeys(streams, (BLOCK, jnp.bfloat16)), stages,
                                 1 if pingpong else consumers, joined=streams if joined else ())
@@ -198,6 +266,68 @@ def test_two_rings_drained_together_hold_every_property_in_every_interleaving(ca
     loads = sum(event.kind == "load" for event in threads[-1])
     assert loads == len(STREAMS) * sum(case["tiles"])
     assert explore(threads, arrivals) > 0
+
+
+@pytest.mark.parametrize("products", [False, True], ids=["read", "products"])
+@pytest.mark.parametrize("case", REWRITTEN_CASES, ids=[
+    f"stages{c['stages']}-consumers{c['consumers']}-tiles{c['tiles']}-inflight{c['in_flight']}"
+    f"-{'unrolled' if c['unrolled'] else 'stepped'}" for c in REWRITTEN_CASES])
+def test_a_ring_its_producer_rewrites_behind_its_loads_holds_every_property_in_every_interleaving(case,
+                                                                                                 products):
+    """Two rings whose every step's slots the producer rewrites behind its loads (`rings.loads_rewritten`,
+    step j once step j + lag is issued), its consumers waiting for each step's publish in its loads' place
+    and reading its slots or taking a warpgroup product of them: every interleaving explored, each property
+    held (no read before the rewrite's write lands, no refill before it is read), the producer loading and
+    rewriting every step."""
+    threads, arrivals = walked(**case, streams=STREAMS, rewritten=True, products=products)
+    producer = threads[-1]
+    steps = sum(case["tiles"])
+    assert sum(event.kind == "load" for event in producer) == len(STREAMS) * steps
+    assert sum(event.kind == "write" for event in producer) == len(STREAMS) * steps
+    assert explore(threads, arrivals) > 0
+
+
+def test_a_rewrite_published_before_its_write_is_caught():
+    """The producer's first publish of a rewritten step moved before the step's writes: a consumer may read
+    the slot before the rewrite lands, which the checker gives."""
+    threads, arrivals = walked(3, 1, (3,), 0, unrolled=False, streams=STREAMS, rewritten=True)
+    producer = threads[-1]
+    write = _first(producer, "write")
+    publish = _first(producer, "arrive", after=write)
+    reordered = list(producer)
+    published = reordered.pop(publish)
+    reordered.insert(write, published)
+    with pytest.raises(Violation) as found:
+        explore([*threads[:-1], reordered], arrivals)
+    assert found.value.kind == "unordered"
+
+
+REWRITTEN_AHEAD = list(ring_protocol.configurations(
+    stages=(2, 3, 4), consumers=(1, 2), tiles=((3,), (2, 0, 3)), in_flight=(0,), unrolled=(False, True)))
+"""A ring read a step ahead's configurations: two slots and more (the next step's beside its own), one and two
+consumers each rewriting its share of the rows, no step's products in flight past it."""
+
+
+@pytest.mark.parametrize("case", REWRITTEN_AHEAD, ids=[
+    f"stages{c['stages']}-consumers{c['consumers']}-tiles{c['tiles']}-"
+    f"{'unrolled' if c['unrolled'] else 'stepped'}" for c in REWRITTEN_AHEAD])
+def test_a_ring_its_consumers_rewrite_a_step_ahead_holds_every_property_in_every_interleaving(case):
+    """Each consumer rewriting its rows of the next step's slot as its own step's warpgroup product runs
+    (`RingFamily.walk`'s `reads_ahead`, `Slots.following`; its own slot at its range's first step,
+    `Slots.opened`), its product reading its own rows (`Slots.own`): every interleaving explored, each
+    property held: no rewrite before its slot lands or after another consumer could refill it, no product
+    reading rows its consumer wrote unfenced."""
+    threads, arrivals = walked(**case, streams=STREAMS, ahead=True)
+    assert explore(threads, arrivals) > 0
+
+
+def test_a_rewrite_ahead_its_product_reads_unfenced_is_caught():
+    """The same walk with no fence between a consumer's rewrite and the product that reads it
+    (`plgpu.commit_smem` left out): the product may read the rows as they were, which the checker gives."""
+    threads, arrivals = walked(3, 1, (3,), 0, unrolled=False, streams=STREAMS, ahead=True, fenced=False)
+    with pytest.raises(Violation) as found:
+        explore(threads, arrivals)
+    assert found.value.kind == "unfenced"
 
 
 LOGITS = mosaic.Product("a", "s", left="o", ahead=True)
@@ -1185,7 +1315,7 @@ def test_inlined_row_copies_into_a_slots_first_rows_hold_their_reads_alone(rows,
 
     def body(source_gmem, table_gmem, out_gmem):
         def scoped(ring):
-            refs = (plgpu.RefType(), plgpu.RefType(), plgpu.RefType(transforms))
+            refs = (mosaic.READ, mosaic.READ, plgpu.RefType(transforms))
             plgpu.inline_mgpu(arg_types=refs)(gathered_rows.RowCopies(128))(source_gmem, table_gmem,
                                                                            ring.at[0, 0:8])
             plgpu.inline_mgpu()(gathered_rows.CommitGroup())()

@@ -163,7 +163,7 @@ def test_a_stack_in_host_memory_writes_what_its_caller_opens_as_a_resident_one_d
     resident stack's, on a first call and on a second reading the first's state."""
     model = source.model
     ids = jnp.asarray(ROWS["rows"][0])[:, :6]
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+    host = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind="pinned_host")
 
     def hosted(path, leaf):
         names = [getattr(key, "key", str(key)) for key in path]

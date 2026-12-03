@@ -274,7 +274,6 @@ def _thunk_protos(serialized: bytes) -> list[tuple[str, bytes]]:
     from jax._src.thunky import thunky
 
     found: list[tuple[str, bytes]] = []
-    thunky._check_thunky_available()
     context = thunky.make_ir_context()
     with context:
         module = thunky._thunky.jax_executable_to_mlir(serialized, context)
