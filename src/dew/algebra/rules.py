@@ -128,8 +128,15 @@ def unit(term: Term) -> Unit: ...
 
 @function
 def positive_scale(term: Term) -> Unit: ...
-"""Holds where a term is a scalar literal past zero: a scale by it keeps every comparison, so a maximum or a
-minimum of a scaled value is the scaled maximum or minimum (`_linear`)."""
+"""Holds where a term is a scalar literal past zero: a scaled exponential's walk reads it (`derive`'s
+`exp(c (x - b))`)."""
+
+
+@function
+def normal_scale(term: Term) -> Unit: ...
+"""Holds where a term is a scalar literal of a normal positive value: a scale by it keeps every comparison
+(no flushing multiply reads it as zero), so a maximum or a minimum of a scaled value is the scaled maximum or
+minimum (`_extrema`)."""
 
 
 @function
@@ -456,6 +463,9 @@ bounded form where the total is at least one: under a total below one `exp(x - m
 normal range where the folded exponent does not (at `x - m = -95` and `t = exp(-10)` the fold gives 1.2e-37
 and the quotient a flushed zero), which a declaration of such totals measures at dev time (§1.5) and
 refuses."""
+_POSITIVE = Drawn(((64, 1024), ()), scale=lambda rng, shape, drawn: (
+    rng.standard_normal(shape) * 10.0 ** rng.uniform(-3, 3, shape) if shape
+    else np.exp(rng.standard_normal(shape))))
 _ROW_SCALED = Drawn(((64, 1024), (64,), (64, 1024)))
 
 
@@ -769,6 +779,38 @@ def _linear() -> tuple[RuleFamily, ...]:
         *made(a.binary("mul", sum_of, multiplied), scaled)),),
         (lambda x, s: jnp.sum(s[:, None] * x, -1), lambda x, s: s * jnp.sum(x, -1), _SCALED)))
     return (*families, *_scale_lifts())
+
+
+def _extrema() -> tuple[RuleFamily, ...]:
+    """A positive scalar's scale out of a maximum and a minimum (`UNDIFFERENTIATED`'s): the same element
+    wins, with its one rounding, so the values are the same bits (`fl(c x)`'s order is `x`'s for a finite
+    `c > 0`; -inf stays -inf, a NaN propagates); the ties a rounding of `c x` forms its derivative would
+    share, which the elements' own derivative does not (commit 144efb77d), so only forms no derivative
+    reads take it."""
+    x, a, t = vars_("x a t", Term)
+    axes = var("axes", Vec[i64])
+    laid, multiplied, summed = vars_("laid multiplied summed", i64)
+    scalar = Vec[i64].empty()
+    families = []
+    # A positive scale out of a maximum or a minimum: the scaled elements' order is the elements', so the
+    # reduced element is one, its one rounding of `c x` the result's; a scale broadcast to the operand's
+    # shape (a scalar's) leaves the reduced value's as a scalar's.
+    for reduced, extremum, named in (("max", jnp.max, "maximum"), ("min", jnp.min, "minimum")):
+        out_of = []
+        for scaled in (lambda c: x.binary("mul", c, multiplied), lambda c: c.binary("mul", x, multiplied)):
+            out_of += [
+                rule(eq(t).to(scaled(a).reduce(reduced, axes, summed)), normal_scale(a), plain(multiplied),
+                     eq(shape(a)).to(scalar)).then(
+                    union(t).with_(x.reduce(reduced, axes, summed).binary("mul", a, multiplied))),
+                rule(eq(t).to(scaled(a.shaped("broadcast_in_dim", laid)).reduce(reduced, axes, summed)),
+                     normal_scale(a), plain(multiplied), eq(shape(a)).to(scalar),
+                     eq(shape(x)).to(shape(a.shaped("broadcast_in_dim", laid)))).then(
+                    union(t).with_(x.reduce(reduced, axes, summed).binary("mul", a, multiplied))),
+            ]
+        families.append(RuleFamily(f"a positive scale out of a {named}", tuple(out_of), (
+            lambda x, c, extremum=extremum: extremum(x * c, -1),
+            lambda x, c, extremum=extremum: extremum(x, -1) * c, _POSITIVE)))
+    return tuple(families)
 
 
 def _scale_lifts() -> tuple[RuleFamily, ...]:
@@ -1119,13 +1161,31 @@ def firing(sets: tuple[Rules, ...], region: terms.Region) -> tuple[Rules, ...]:
 
 
 def instances() -> Mapping[str, Instance]:
-    """Every registered rule written as JAX, by its set's name and its own (`Rules.instances`): the
-    qualification inventory its accuracy test holds each right side to its left side over."""
-    return {f"{rules.name}: {name}": instance for rules in RULES.values()
+    """Every qualified rule written as JAX (`qualified`'s sets), by its set's name and its own
+    (`Rules.instances`): the qualification inventory its accuracy test holds each right side to its left side
+    over."""
+    return {f"{rules.name}: {name}": instance for rules in qualified().values()
             for name, instance in rules.instances.items()}
 
 
-_SOURCED: dict[str, Rules] = dict(RULES)
+def qualified() -> Mapping[str, Rules]:
+    """Every set this module's source declares, by name: the registry's (`RULES`, the program pass's) and
+    those only a derivation takes (`UNDIFFERENTIATED`), each qualified by its rewrites' instances."""
+    return _SOURCED
+
+
+UNDIFFERENTIATED = Rules.declared(
+    "undifferentiated extrema", "exact", _extrema(),
+    "docs/design/algebra.md §1; M-NA-95b (GH200 causal d128 forward, B2 S8192 32/8: 142.9M FMULs against "
+    "FA3's 72.5M, a multiply a logit feeding only the row's maximum); values bit-identical "
+    "(tests/test_attention_derived.py)")
+"""The rewrites a derivation takes where nothing differentiates its forms
+(`derive.Reduction.undifferentiated`: a template's own walk, whose backward is the template's): never the
+program pass's, whose programs JAX may differentiate after it, where an extremum's rounded ties share its
+cotangent (`_extrema`)."""
+
+armed(UNDIFFERENTIATED)
+_SOURCED: dict[str, Rules] = {**RULES, UNDIFFERENTIATED.name: UNDIFFERENTIATED}
 """Each rule set this module's source registers, by name, as it registered it: what a stored derivation
 keys on by name (`sourced`). A registered set is immutable: its ruleset is built once from its families'
 immutable rules (`Rules.declared`), and code that changes a built set's ruleset is unsupported."""
