@@ -24,12 +24,14 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import os
 import sys
 import threading
-from collections.abc import Collection, Mapping, Sequence
+import types
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 
 from dew._cache import VERSION_FILE, keep, kept_beside, read_kept
@@ -204,6 +206,58 @@ def provenance(values: Sequence[object]) -> frozenset[str] | None:
         return None
     modules = {(part if isinstance(part, type) else type(part)).__module__ for part in parts}
     return frozenset(module for module in modules if _path(module) is not None)
+
+
+def reached(values: Sequence[object]) -> tuple[frozenset[str], tuple[Callable, ...]]:
+    """The modules of Dew's whose code `values` can run, and the callables among them whose code none of
+    these reads: each value they hold (`_held`) a class's own module, an instance's class's, and a callable's
+    what it runs. A function its own module (its code, and every module of Dew's that module imports, which
+    the names it reads are) with the values its closure's cells and its defaults hold; a bound method its
+    receiver and its function; a wrapper what it wraps (a `functools.partial`'s function and arguments, a
+    wrapped function's `__wrapped__`, a wrapper's class the class it wraps and its wrapper's spec, as
+    `Quantization.apply` makes one); a builtin its receiver. A callable that holds none of these (an
+    instance of a library's class with no function to read) is among the second, its code none of Dew's
+    states: what reads a step's code keys none on it (`dew.training.rungs`). A library's module and a user's
+    own are no module of Dew's: its release, or its code as an identity states it, states it."""
+    from dew.registry import wrapper_layers
+
+    modules: set[str] = set()
+    unread: list[Callable] = []
+    seen: set[int] = set()
+    pending = list(values)
+    while pending:
+        for part in _held(pending.pop()):
+            if id(part) in seen:
+                continue
+            seen.add(id(part))
+            kind = part if isinstance(part, type) else type(part)
+            modules.add(kind.__module__)
+            # A wrapper's class (`dew.registry.WrapperClass`: Qwix's subclass a `Quantization` makes) runs the
+            # class it wraps under its wrapper's spec: each layer's spec a value it holds, the class within
+            # its code.
+            kind, layers = wrapper_layers(kind)
+            pending.extend(layer._dew_wrapper() for layer in layers)
+            modules.add(kind.__module__)
+            if isinstance(part, type) or not callable(part) or stated_class(kind):
+                continue
+            if isinstance(part, types.FunctionType):
+                modules.add(part.__module__)
+                for cell in part.__closure__ or ():
+                    # A cell its function has yet to fill holds nothing.
+                    with contextlib.suppress(ValueError):
+                        pending.append(cell.cell_contents)
+                pending.extend([*(part.__defaults__ or ()), *(part.__kwdefaults__ or {}).values()])
+            elif isinstance(part, types.MethodType):
+                pending.extend([part.__self__, part.__func__])
+            elif isinstance(part, functools.partial):
+                pending.extend([part.func, *part.args, *part.keywords.values()])
+            elif isinstance(part, types.BuiltinFunctionType | types.BuiltinMethodType):
+                pending.extend([] if isinstance(part.__self__, types.ModuleType) else [part.__self__])
+            elif (inner := inspect.unwrap(part)) is not part:
+                pending.append(inner)
+            else:
+                unread.append(part)
+    return frozenset(module for module in modules if _path(module) is not None), tuple(unread)
 
 
 def _slots(kind: type) -> tuple[str, ...]:
