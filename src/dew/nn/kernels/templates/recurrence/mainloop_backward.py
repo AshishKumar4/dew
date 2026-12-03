@@ -1435,13 +1435,14 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
             value_column = functools.partial(column, width=call.value_block)
 
             summed, column_sums = summed_issuer(tuple(staging), call)
+            issuer = Issuer(call)
             ds, pairs = algebra.scores_gradient(
                 functools.partial(column, "queries", given), functools.partial(column, "keys", given),
                 width // call.block, functools.partial(value_column, "values", held),
                 functools.partial(value_column, "out", given), blocks, gate, low, scale, grads.dtype,
-                Issuer(call).summed, laid=laid,
+                issuer.summed, laid=laid,
                 column_scale=family.columns_of(beta_ref.at[h, span]) if call.gated_keys else None,
-                apart=call.apart)
+                value_issue=issuer if max(given.parts, held.parts) > 2 else None, apart=call.apart)
             # The pairs' sum before the scores' gradient's store, so an fp32 call's parts form after the
             # pairs are gone.
             decay_ref.at[h, span][...] = algebra.summed_pairs(pairs, summed, column_sums)
