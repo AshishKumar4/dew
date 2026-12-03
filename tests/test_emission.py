@@ -269,9 +269,6 @@ def _waits(body, *scratch, warpgroups: int = 1) -> tuple:
                                                                  "wg").roles)
 
 
-_TRIPLED_ROW: list = []
-
-
 def _read_twice(product, z):
     """`product + z` times `product`: one multiply's output read by an add and by a multiply."""
     return (product + z) * product

@@ -187,26 +187,6 @@ def test_a_tpu_grouped_gemm_states_its_cost_to_the_flop_count():
     assert (flops.model, flops.hardware, flops.unsized) == (2 * GMM, 3 * GMM, 0)
 
 
-def _experts_lowered(generation: str, implementation: str):
-    """An expert layer's bf16 forward and backward, as a MoE step runs them, lowered for `generation`."""
-    from dew.nn.moe import ExpertMLP
-
-    experts = ExpertMLP(num_experts=8, hidden_features=128, out_features=64, implementation=implementation,
-                        dtype=jnp.bfloat16)
-    x = jax.ShapeDtypeStruct((256, 64), jnp.bfloat16)
-    indices = jnp.asarray(np.arange(512).reshape(256, 2) % 8, jnp.int32)
-    weights = jnp.full((256, 2), 0.5, jnp.float32)
-    variables = jax.eval_shape(lambda: experts.init(jax.random.key(1), jnp.zeros(x.shape, x.dtype), weights,
-                                                    indices))
-
-    def loss(variables, x):
-        return experts.apply(variables, x, weights, indices).astype(jnp.float32).sum()
-
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ('data',)), generation)
-    with assumed(generation), jax.sharding.use_abstract_mesh(mesh):
-        return jax.jit(jax.value_and_grad(loss)).trace(variables, x).lower(lowering_platforms=('cuda',))
-
-
 def _expert_layer_step(rows: int):
     """An expert layer's loss and its arguments over `rows` tokens, top-2 of 8 experts: its grouped GEMM
     launches' rows are the routed slots, two a token."""
@@ -395,29 +375,6 @@ def test_a_fused_epilogues_intermediates_never_reach_global_memory(generation):
     assert not any(wide in operands + results for _, _, operands, results in operations)
     memory = kernel_compile.lowered_for(fuser.fuse(fused), args, generation).compile().memory_analysis()
     assert memory is not None and memory.temp_size_in_bytes < rows * width * 4, memory
-
-
-def _mamba2_lowered(generation: str):
-    """A bf16 Mamba-2 layer's forward and backward, as a hybrid's step runs them, lowered for
-    `generation` after its launches are settled as the trainer settles a step's (`tuning.tune`, which
-    lowers it with every launch's description and reads them back)."""
-    from dew.nn.kernels import tuning
-    from dew.nn.mixers.mamba2 import Mamba2
-
-    layer = Mamba2(emb_features=128, num_heads=4, head_dim=64, state_size=64, chunk_size=64,
-                   dtype=jnp.bfloat16)
-    x = jax.ShapeDtypeStruct((2, 128, 128), jnp.bfloat16)
-    variables = jax.eval_shape(lambda: layer.init(jax.random.key(1), jnp.zeros(x.shape, x.dtype)))
-
-    def loss(variables, x):
-        return jnp.asarray(layer.apply(variables, x)).astype(jnp.float32).sum()
-
-    def lower():
-        return jax.jit(jax.value_and_grad(loss)).trace(variables, x).lower(lowering_platforms=('cuda',))
-
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ('data',)), generation)
-    with assumed(generation), jax.sharding.use_abstract_mesh(mesh):
-        return tuning.tune(lower)
 
 
 def _mamba1_lowered(generation_name: str, layers: int = 1):

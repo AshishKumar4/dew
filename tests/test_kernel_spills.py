@@ -1190,18 +1190,6 @@ def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read
     assert found.failure(232448, 0) is not None
 
 
-class SpillingFirst(Uncounted):
-    """`Uncounted` with the grouped forward's own candidates, its space the tile its derivation takes and a
-    paired product's widest, 128 x 256 at two stages, which spills in every compile (two accumulators of 128
-    registers a thread): a launch whose tuner meets a spilling candidate beside one that holds."""
-
-    def candidate(self, ba, config, target):
-        return super(Uncounted, self).candidate(ba, config, target)
-
-    def _get_autotuning_configs(self, ba):
-        return {ba.heuristics_config, widest(ba.heuristics_config)}
-
-
 def widest(derived):
     """`derived`'s paired product at its widest, 128 x 256 at two stages (`SpillingFirst`)."""
     columns = derived.grid_block_n * derived.block_n

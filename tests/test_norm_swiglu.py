@@ -352,46 +352,6 @@ def a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses(without_deterministic_o
     assert {device for value in (*eager, *jitted) for device in value.devices()} == {cpu}
 
 
-def fused_function(name, fused: bool):
-    """A fused kernel's function by `name`, the kernel's where `fused` (called itself, `fused_seam`), else
-    its public function's XLA arithmetic, over (x, other, scale) or (gate, up), its operands
-    `fused_operands`: each of the norms, the inverse-rounded one and a gated one without a weight
-    ('weightless') among them, and both SiLU products."""
-    if name == "swiglu":
-        return fused_swiglu() if fused else gated_product("swiglu", implementation="xla")
-    if name == "packed":
-        product = fused_packed() if fused else packed_gated_product("swiglu", implementation="xla")
-        return lambda gate, up: product(jnp.stack([gate, up], -2))
-    if name == "unweighted":
-        return lambda x, other, scale: (fused_unweighted(1e-6)(x) if fused else
-                                        norms.unweighted_rmsnorm(x, 1e-6, implementation="xla"))
-    if name in ("rms", "stream"):
-        # The rms norm offsets its weight and rounds before it; the stream does neither.
-        rounded = name == "rms"
-
-        def seam(x, other, scale):
-            branch = None if rounded else other
-            if fused:
-                return fused_seam(1e-5, x.dtype, offset=rounded, after_cast=rounded)(x, branch, scale)
-            return stream_rms_normalized(x, branch, scale, 1e-5, x.dtype, scale_offset=rounded,
-                                         scale_after_cast=rounded, fp32_statistics=True, implementation="xla")
-
-        return (lambda x, other, scale: seam(x, other, scale)[1]) if rounded else seam
-    return lambda x, other, scale: (fused_gated(1e-6, x.dtype, "silu")(x, other, scale) if fused else
-                                    gated_rms_normalized(x, other, scale, 1e-6, x.dtype, "silu",
-                                                         implementation="xla"))
-
-
-def fused_operands(name, dtype, draw: int = 0):
-    """`fused_function(name)`'s operands at `dtype`, a bf16 weight where the norm takes one."""
-    first, second = (jax.random.normal(drawn_key(index, draw), (4, 96)).astype(dtype) for index in (76, 77))
-    if name in ("swiglu", "packed"):
-        return first, second
-    if name == "weightless":
-        return first, second, None
-    return first, second, (0.7 + 0.2 * jax.random.normal(drawn_key(79, draw), (96,))).astype(jnp.bfloat16)
-
-
 # Same-session c53, A100-SXM4-40GB, Liger 0.8.4 / torch 2.11.0+cu130:
 # dew-aux-c53-norm-swiglu-20261010-job-1, result.json, accuracy shape [257,127].
 

@@ -267,69 +267,6 @@ def _witness(keys: list[float], values: list[list[float]], douts: list[list[floa
     return (query, key, _channel(values), _channel(douts), hooks, spans), expected
 
 
-def _witnesses(name: str) -> list[tuple]:
-    """`name`'s calls (`WITNESSES`), each with and without a bias the rows share where both are finite."""
-    sharing = (False, True)
-    match name:
-        case "a row beside one at fp32's largest":
-            # Row A's values at fp32's largest take its values beneath a shift (`attention.value_shift`),
-            # row B's `[0, 2^-120]` none: its weights 1/2, `dS = [-2^5, 2^5]`, its dQ `2^5` (keys `[0, 1]`),
-            # where one shift for the call took its 2^-120 beneath 2^-248 and gave 0.
-            return [_witness([0.0, 1.0], [[2.0 ** 127, 2.0 ** 127], [0.0, 2.0 ** -120]],
-                             [[2.0 ** 127], [2.0 ** 127]], [[0.0, 0.0]],
-                             {"query": [[0.0], [32.0]], "key": [[0.0, 0.0]] * 2,
-                              "value": [[2.0 ** 126, 2.0 ** 126]] * 2,
-                              "bias": [[-32.0, 32.0]] if shared else [[0.0, 0.0], [-32.0, 32.0]]},
-                             shared=shared) for shared in sharing]
-        case "rows at their own scales":
-            # Row A's `dO V` past fp32's largest by one binade (a shift of 1), row B's within it (none):
-            # each row's bias gradient `[-2^119, 2^119]` at its own scale, the shared one their sum.
-            return [_witness([0.0, 0.0], [[2.0 ** 126, 2.0 ** 126 + 2.0 ** 120], [0.0, 1.0]],
-                             [[2.0], [2.0 ** 121]], [[0.0, 0.0]],
-                             {"query": [[0.0]] * 2, "key": [[0.0, 0.0]] * 2,
-                              "value": [[1.0, 1.0], [2.0 ** 120, 2.0 ** 120]],
-                              "bias": [[-(2.0 ** 120), 2.0 ** 120]] if shared
-                                      else [[-(2.0 ** 119), 2.0 ** 119]] * 2},
-                             shared=shared) for shared in sharing]
-        case "rows past fp32 that cancel":
-            # Each row's bias gradient `±2^252` past fp32's largest, opposite: the shared one's sum 0,
-            # where each row's raised first was `±inf` and their sum NaN.
-            return [_witness([0.0, 0.0], [[0.0, 2.0 ** 127], [0.0, -(2.0 ** 127)]],
-                             [[2.0 ** 127], [2.0 ** 127]], [[0.0, 0.0]],
-                             {"query": [[0.0]] * 2, "key": [[0.0, 0.0]] * 2,
-                              "value": [[2.0 ** 126, 2.0 ** 126]] * 2, "bias": [[0.0, 0.0]]}, shared=True)]
-        case "an empty query of cotangent inf":
-            # A query the bias empties, its cotangent inf, beside a visited one of cotangent 0, values at
-            # fp32's largest: the launch's cotangent there 0 (`attention.launch_cotangent`) before its
-            # shift, so every gradient 0, where its inf took the row beneath a shift of 257 and its
-            # restoring factors inf.
-            return [_witness([0.0, 0.0], [[2.0 ** 127, 2.0 ** 127]] * 2, [[0.0, np.inf]] * 2,
-                             [[0.0, 0.0], [-np.inf, -np.inf]],
-                             {"query": [[0.0, 0.0]] * 2, "key": [[0.0, 0.0]] * 2,
-                              "value": [[0.0, 0.0]] * 2, "bias": [[0.0, 0.0]] * 2}, shared=True)]
-        case "rows that cancel to a subnormal":
-            # Each row's bias gradient normal and unshifted, `±2^-125` and `±(2^-125 + 2^-132)`, opposite:
-            # the shared one's sum `±2^-132`, a subnormal, which fp32's sum flushed on XLA's CPU.
-            return [_witness([0.0, 0.0], [[0.0, 2.0 ** -123], [2.0 ** -123 + 2.0 ** -130, 0.0]],
-                             [[1.0], [1.0]], [[0.0, 0.0]],
-                             {"query": [[0.0]] * 2, "key": [[0.0, 0.0]] * 2, "value": [[0.5, 0.5]] * 2,
-                              "bias": [[2.0 ** -132, -(2.0 ** -132)]] if shared
-                                      else [[-(2.0 ** -125), 2.0 ** -125],
-                                            [2.0 ** -125 + 2.0 ** -132, -(2.0 ** -125 + 2.0 ** -132)]]},
-                             shared=shared) for shared in sharing]
-        case "keys beside an inf cotangent's":
-            # Row A sees key 0 alone under a cotangent of inf (a shift of 257), row B keys 1 and 2 (`[0, 1]`
-            # under 1, its bias gradient there `[-1/4, 1/4]`): row A's 0 at the keys it does not see raised
-            # is 0, so the shared bias's sum there is row B's, where `0 * 2^128 * 2^129` was NaN. Row A's own
-            # gradients, an inf cotangent's, are checked by none.
-            return [_witness([0.0, 0.0, 0.0], [[2.0 ** 127, 0.0, 0.0], [0.0, 0.0, 1.0]], [[np.inf], [1.0]],
-                             [[0.0, 0.0, 0.0]],
-                             {"query": [[None], [0.0]], "key": [[None] * 3, [0.0] * 3],
-                              "value": [[None] * 3, [0.0, 0.5, 0.5]], "bias": [[None, -0.25, 0.25]]},
-                             shared=True, bounds={"lengths": [1, 3], "starts": [0, 1]})]
-    raise KeyError(name)
-
-
 WITNESSES = ["a row beside one at fp32's largest", "rows at their own scales", "rows past fp32 that cancel",
              "an empty query of cotangent inf", "rows that cancel to a subnormal",
              "keys beside an inf cotangent's"]

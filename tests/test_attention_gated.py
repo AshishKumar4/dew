@@ -255,18 +255,6 @@ def _centred(axis: int = -1):
     return centred
 
 
-CONTEXTS = {("sm90", False): 10.0, ("sm80", False): 15.0, ("sm90", True): 14.0}
-"""What `_read_context`'s hook multiplies an output by in each context: 2 on an sm90, 3 elsewhere, times 5
-where its code is chosen for a GPU, 7 where it is interpreted on this CPU."""
-
-
-def _read_context(out):
-    """An output hook that reads what it is traced for (the GPU, `generation.gpu_target`, and the platform
-    its code is chosen for, `generation.backend`): `out` times its context's factor (`CONTEXTS`)."""
-    sm90 = generation.gpu_target().generation == "sm90"
-    return out * (2.0 if sm90 else 3.0) * (5.0 if generation.backend() == "gpu" else 7.0)
-
-
 def test_a_calls_pricing_and_emission_read_one_program_of_its_hook():
     """A closure hook (none held past its call) in a pinned H100 forward 64 wide at its 64 x 64 tile, traced
     as the forward lowers: its program, which the launch's plan (`forward_block_plan`) and its epilogue

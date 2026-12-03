@@ -190,9 +190,3 @@ def _scaled(bias, scale):
     return bias * scale
 
 
-@_scaled.defjvp
-def _scaled_jvp(primals, tangents):
-    (bias, scale), (dbias, dscale) = primals, tangents
-    return _scaled(bias, scale), dbias * scale + bias * dscale
-
-
