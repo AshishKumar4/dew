@@ -281,12 +281,11 @@ def staged_after(after: Callable | None, stages, index, store: Callable) -> None
 
 
 def query_swizzle(family: mosaic.Family) -> int | None:
-    """The swizzle a forward stages its query block at, the left operand of its logits' product: the
-    narrowest where its family loads operands into registers (`Family.operands_in_registers`), 8-row tiles
-    32 bytes wide, so a load of the block's fragments one instruction deep (16 of a 16-bit row) is a whole
-    tile and its 8 rows' 16-byte reads take every bank once, where a plain block's 256-byte rows take one
-    bank group 8 times; layout inference's otherwise (`swizzling.staged`). The query is written once a
-    tile."""
+    """The swizzle a forward stages its query block at, the left operand of its logits' product: the narrowest
+    where its family loads operands into registers (`Family.operands_in_registers`), 8-row tiles 32 bytes
+    wide, so a load of the block's fragments one instruction deep (16 of a 16-bit row) is a whole tile and its
+    8 rows' 16-byte reads take every bank once, where a plain block's 256-byte rows take one bank group 8
+    times; layout inference's otherwise (`swizzling.staged`). The query is written once a tile."""
     return swizzling.NARROWEST_SWIZZLE_BYTES if family.operands_in_registers else None
 
 
@@ -467,11 +466,10 @@ class _Issuing(NamedTuple):
 
 def issued_into(family: mosaic.Family, acc, parts, rhs, interpret: bool, *,
                 shape: tuple[int, int] | None = None):
-    """`acc`, or a fresh fp32 accumulator of `shape` where None, with each of `parts`' products with `rhs`,
-    a tile in shared memory, issued into it in place (`operands.Issuer`'s carried accumulator), each part's
-    left operand in registers and formed as it is taken (`algebra.formed_parts`); an fp16 part's
-    (`product.Scaled`) its own accumulator, restored by its row's power of two (`algebra.restored`) and
-    added in."""
+    """`acc`, or a fresh fp32 accumulator of `shape` where None, with each of `parts`' products with `rhs`, a
+    tile in shared memory, issued into it in place (`operands.Issuer`'s carried accumulator), each part's left
+    operand in registers and formed as it is taken (`algebra.formed_parts`); an fp16 part's (`product.Scaled`)
+    its own accumulator, restored by its row's power of two (`algebra.restored`) and added in."""
     issuer = operands.Issuer(_Issuing(family, interpret), {"part": 1}, restored=algebra.restored)
     right = operands.Parts((rhs,), rhs.dtype)
     products = (("part", part, right) for part in parts)
@@ -539,13 +537,12 @@ def _padded(queries: int, keys: int, config: Tiles | BackwardTiles) -> tuple[int
 def launch_scope(family: mosaic.Family, allocations: tuple, reducing_warpgroups: int, *, reduces: bool = True,
                  products: tuple | None = None, over_rings: bool = False,
                  values: tuple[dict, tuple] | None = None) -> resources.Scope:
-    """A launch's `allocations` (`(scoped, streams)`, `Family.scoped`'s, and those it scopes after its
-    walks where it has them, `after_walks`) by lifetime (`Family.lifetimes`), its issuer's product scratch
-    where its `products` take one (`Family.product_held`, its tensor memory's addresses
-    `Issuer.product_addresses`), its issuer's scratch values where `values` are given
-    (`Issuer.value_scratch`: TPU VMEM live tiles, row 10965), with the algebra's reductions' scratch where it
-    `reduces` (a launch reducing its scores, weights or cotangents across warps) and its
-    `reducing_warpgroups`' scratch (`resources.Scope`)."""
+    """A launch's `allocations` (`(scoped, streams)`, `Family.scoped`'s, and those it scopes after its walks
+    where it has them, `after_walks`) by lifetime (`Family.lifetimes`), its issuer's product scratch where its
+    `products` take one (`Family.product_held`, its tensor memory's addresses `Issuer.product_addresses`), its
+    issuer's scratch values where `values` are given (`Issuer.value_scratch`: TPU VMEM live tiles, row 10965),
+    with the algebra's reductions' scratch where it `reduces` (a launch reducing its scores, weights or
+    cotangents across warps) and its `reducing_warpgroups`' scratch (`resources.Scope`)."""
     scoped, streams, *after = allocations
     after_walks = tuple(after[0]) if after else ()
     scratch = () if values is None else family.value_scratch(*values)
@@ -837,8 +834,7 @@ def _score_jaxprs(score_mod, params: tuple, tile: tuple[int, int], *,
 
 TILE_SIDES = (32, 64, 128, 192, 256)
 """The sides a program's score tile may take, at every shape of which a hook's legality traces it
-(`transposable`): a consumer's share of a slot's queries (32 of a 64-row slot, `split_queries`) among
-them."""
+(`transposable`): a consumer's share of a slot's queries (32 of a 64-row slot, `split_queries`) among them."""
 
 
 def score_places(hooks: Hooks | None) -> tuple[bool, bool]:
@@ -970,12 +966,11 @@ def _varies(function: Callable, *arguments: jax.ShapeDtypeStruct) -> bool:
 
 
 def transposable(hooks: Hooks) -> bool:
-    """Whether the score hook and its pullback run on a tile held keys first (`[bk, bq]`, the dK/dV
-    program's) as written for the reference's `[bq, bk]` (`layout.transposed`): traced, never run, at every
-    tile shape a program takes (`TILE_SIDES`), which no operation it has no rule for refuses
-    (`layout.Untransposable`), and at each one entry at a time in the logits and its floating parameters
-    (`_entrywise`), as the slopes the backward multiplies its cotangents by assume
-    (`attention_gradient.scored`)."""
+    """Whether the score hook and its pullback run on a tile held keys first (`[bk, bq]`, the dK/dV program's)
+    as written for the reference's `[bq, bk]` (`layout.transposed`): traced, never run, at every tile shape a
+    program takes (`TILE_SIDES`), which no operation it has no rule for refuses (`layout.Untransposable`), and
+    at each one entry at a time in the logits and its floating parameters (`_entrywise`), as the slopes the
+    backward multiplies its cotangents by assume (`attention_gradient.scored`)."""
     if not callable(hooks.score.fn):
         return True
     params = param_types(hooks.score.sides)
@@ -1624,17 +1619,22 @@ class _Program[T: (Tiles, BackwardTiles)]:
     """Where a forward's values are its keys' leading columns (`MosaicForward.in_key`), the first of the key
     columns its value tile views in the key slot; None where it streams its values."""
     training: bool = False
-    """Whether this launch is a training/backward walk where padding query rows must never see unmasked
-    interior tiles."""
+    """Whether this launch is a training/backward walk, its padding rows seeing no unmasked interior tile."""
     block_plan: "BlockPlan | None" = None
     """A forward launch's one plan of its output hook and value columns (`forward_block_plan`), built where
     its kernel is (`attention_mosaic_forward._launched`), which its epilogue reads."""
 
     @property
     def ahead(self) -> bool:
-        """Whether it issues a product a step ahead of its read: the logits, where it issues each key
-        tile's a step before its softmax reads them (`attention_mosaic_forward.logits_ahead`, row 5368)."""
-        return bool(mosaic.ahead_streams(self.products))
+        """Whether it issues its logits a step before its softmax reads them, on a family keeping its products
+        in tensor memory (`attention_mosaic_forward.logits_ahead`, row 5368)."""
+        return bool(mosaic.ahead_streams(self.products)) and scopes_products(self.family)
+
+    @property
+    def deferred(self) -> bool:
+        """Whether it defers each step's weighted values to the next step's start, on a register family
+        (FlashAttention 3's PV under the next softmax, `attention_mosaic_forward._deferred_step`)."""
+        return bool(mosaic.ahead_streams(self.products)) and not scopes_products(self.family)
 
     def parted(self, tile, rows: int):
         """`tile` as the parts its products take (`operands.Parts`, each `rows` rows of it, an fp32 tile's),
