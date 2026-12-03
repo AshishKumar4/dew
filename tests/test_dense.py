@@ -10,6 +10,7 @@ biased bf16 projection's output is as close to float64 as torch's.
 
 import contextlib
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -553,7 +554,7 @@ def _bound(layer, params, x) -> list:
     with generation.chosen(grouped_matmul="mosaic"):
         calls = kernel_calls(lowered_for(layer.apply, shapes, "sm90"))
     return [typed for call in calls if call.kind == "mosaic_gpu" for typed in call.signature[0]
-            if typed == ((width,), "f32")]
+            if typed[1] == "f32" and math.prod(typed[0]) == width and typed[0][-1] == width]
 
 
 BOUNDARY = 257

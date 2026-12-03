@@ -212,7 +212,7 @@ def _agree(projections: Sequence[nn.Module], *, widths: bool) -> bool:
 
 def _stored_dtypes(projection: nn.Module) -> tuple:
     """The dtypes `projection` stores its kernel and bias in, None for a leaf it holds none of."""
-    names = ('kernel', 'bias') if getattr(projection, 'use_bias', False) else ('kernel',)
+    names = ('kernel', 'bias') if projection.use_bias else ('kernel',)
     leaves = (projection.get_variable('params', name) if projection.has_variable('params', name) else None
               for name in names)
     return tuple(None if leaf is None else getattr(meta.unbox(leaf), 'dtype', None) for leaf in leaves)
