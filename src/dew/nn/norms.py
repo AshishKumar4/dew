@@ -34,7 +34,7 @@ from .precision import (
     rms_weighted,
     rounded_to,
 )
-from .sharding import LogicalAxes, constrain, declared, explicit_spec, placed_like, whole_along
+from .sharding import LogicalAxes, constrain, declared, explicit_spec, whole_along
 
 
 class NormSite(enum.StrEnum):
@@ -790,14 +790,12 @@ def _grouped(norm: OutputNorm, out, totals, z, weight, dtype):
     wide = at_least_fp32(out.dtype)
     activate = GATE_ACTIVATIONS[norm.activation]
     gate = z.astype(wide)
-    rows = like = gated_rows(norm, out.astype(wide), gate, activate=activate)
-    # The statistic's input (the gated rows, which a split output or gate splits, or the totals) split over
-    # its heads by an Explicit axis that cuts a group: its heads whole while their groups are formed, the
-    # result placed back as the gated rows were.
-    cut = _cuts_groups(rows if totals is None else totals, -2 if totals is None else -1, groups)
-    if cut and totals is None:
-        rows = whole_along(rows, rows.ndim - 2)
-    elif cut:
+    rows = gated_rows(norm, out.astype(wide), gate, activate=activate)
+    # The gated rows (which a split output or gate splits) split over their heads by an Explicit axis that
+    # cuts a group: each head's sums of squares gathered whole, not its values, which keep their placement.
+    if totals is None and _cuts_groups(rows, -2, groups):
+        totals = jnp.sum(jnp.square(rows), axis=-1)
+    if totals is not None and _cuts_groups(totals, -1, groups):
         totals = whole_along(totals, totals.ndim - 1)
     if totals is None:
         # The heads split into their groups, then a group's values joined: two reshapes, each of which an
@@ -809,6 +807,5 @@ def _grouped(norm: OutputNorm, out, totals, z, weight, dtype):
         inverse = rms_of_total(total, norm.heads * width, norm.epsilon)[1]
     inverse = jnp.repeat(inverse.reshape(*lead, groups), norm.heads, axis=-1)[..., None]
     weight = jnp.broadcast_to(weight, (heads, width))
-    normed = gated_norm_rows(norm, rows, inverse, gate, weight, dtype, activate=activate)
-    return placed_like(normed, like) if cut else normed
+    return gated_norm_rows(norm, rows, inverse, gate, weight, dtype, activate=activate)
 
