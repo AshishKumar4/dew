@@ -36,7 +36,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     tile_values,
     value_columns,
 )
-from dew.nn.programs import branches, called, flattened
+from dew.nn.programs import branches, called, equations, flattened
 
 
 def _fused_held(logits: tuple, dtype, *, dropped: bool) -> list:
@@ -559,6 +559,19 @@ def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chun
     return best
 
 
+def _prologue_program(block_q: int, width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
+                      dtypes: tuple[str, ...], widths: tuple[int, ...]) -> jax_core.ClosedJaxpr:
+    """A query prologue's program on a tile of `block_q` rows, its positions and its parameters, each a tile
+    of its own columns (a width's the query's), as a consumer runs it (`_prologued`)."""
+    def shape(kind: Kind, columns: int) -> tuple[int, ...]:
+        return () if kind is Kind.HEAD else (block_q, columns if kind is Kind.OUTPUT else width)
+
+    params = [jax.ShapeDtypeStruct(shape(kind, columns), kept)
+              for kind, kept, columns in zip(kinds, dtypes, widths, strict=True)]
+    return jax.make_jaxpr(hook)(jax.ShapeDtypeStruct((block_q, width), dtype),
+                                jax.ShapeDtypeStruct((block_q, 1), jnp.int32), *params)
+
+
 def prologue_registers(family: mosaic.Family, block_q: int, width: int, dtype, hook: Callable,
                        kinds: tuple[Kind, ...], dtypes: tuple[str, ...], widths: tuple[int, ...]) -> int:
     """The registers a consumer's query prologue holds before its walk
@@ -566,15 +579,23 @@ def prologue_registers(family: mosaic.Family, block_q: int, width: int, dtype, h
     width and dtype of its own value, including the positions and the prologue's parameters, each a tile of
     its own columns (a width's the query's) held from where the prologue first reads it, where the consumer
     loads it (`peak_hook_tiles`' `late`)."""
-    def shape(kind: Kind, columns: int) -> tuple[int, ...]:
-        return () if kind is Kind.HEAD else (block_q, columns if kind is Kind.OUTPUT else width)
-
-    params = [jax.ShapeDtypeStruct(shape(kind, columns), kept)
-              for kind, kept, columns in zip(kinds, dtypes, widths, strict=True)]
-    closed = jax.make_jaxpr(hook)(jax.ShapeDtypeStruct((block_q, width), dtype),
-                                  jax.ShapeDtypeStruct((block_q, 1), jnp.int32), *params)
-    late = tuple(range(2, 2 + len(params)))
+    closed = _prologue_program(block_q, width, dtype, hook, kinds, dtypes, widths)
+    late = tuple(range(2, 2 + len(kinds)))
     return resources.live_registers(family, [], peak_hook_tiles(closed.jaxpr, (block_q, None), late=late))
+
+
+TRIGONOMETRIC = (lax.sin_p, lax.cos_p, lax.tan_p)
+"""The operations whose exact lowering reduces a large argument through a local array of each thread
+(libdevice's slow trigonometric range reduction), which no register count holds: an H100's forward under a
+prologue computing its angles' sines spilled about 3,000 bytes at every config its registers admitted."""
+
+
+def reduces_through_memory(width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
+                           dtypes: tuple[str, ...], widths: tuple[int, ...]) -> bool:
+    """Whether a query prologue computes a trigonometric function (`TRIGONOMETRIC`), which a consumer
+    holding it would spill: a rotation's angles a kernel takes are a table's (`rope.rotation_prologue`)."""
+    closed = _prologue_program(64, width, dtype, hook, kinds, dtypes, widths)
+    return any(equation.primitive in TRIGONOMETRIC for equation in equations(closed.jaxpr))
 
 
 DQ_ROWS = 7

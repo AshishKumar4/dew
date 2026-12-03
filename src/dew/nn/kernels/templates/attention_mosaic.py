@@ -141,7 +141,11 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     walked_unit,
     whole_tiles,
 )
-from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters, ForwardRegisters
+from dew.nn.kernels.templates.attention_mosaic_registers import (
+    BackwardRegisters,
+    ForwardRegisters,
+    reduces_through_memory,
+)
 from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles, uses_anchor_key
 from dew.nn.kernels.templates.base import Template
 from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side
@@ -1615,6 +1619,9 @@ def _holds_prologue(op: MosaicForward, args: tuple, residuals: Kept) -> bool:
         # training forward of heads under 128 wide too: holding it, an A100's Qwen3-shaped d64 training step
         # compiled 26 MiB (9.8%) more temp than its eager one, past parity, where d128's held 6.2% less
         # (M-NA-111).
+        return False
+    if reduces_through_memory(op.query_width, op.query_dtype, op.query_mod, op.query_kinds, op.query_dtypes,
+                              op.query_widths):
         return False
     target = generation.gpu_target()
 
