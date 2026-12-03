@@ -837,8 +837,9 @@ def _emitted(by_module: Mapping[str, Sequence[_Chosen]]
             continue
         bound = {}
         for found, name in named.items():
-            call = _component_sharing.bound_call(shared[name], factored,
-                                                 tuple(arg.shape for arg in found.operands))
+            # A shape-general form's call binds no extent of its case (`_Chosen.shaped`).
+            call = None if not found.shaped else _component_sharing.bound_call(
+                shared[name], factored, tuple(arg.shape for arg in found.operands))
             if call is not None:
                 bound[found] = call
         needed = {name for found, name in named.items() if found not in bound}

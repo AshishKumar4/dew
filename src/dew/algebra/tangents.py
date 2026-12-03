@@ -249,7 +249,7 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     where none is kept) and the reduced ones, each value of the primals' shape laid alike and each other
     one (the reduction's, its reduced dims kept or not) at the kept axes. Operands of a dtype its forms
     were not generated for (a float8) are worked in at least float32, as the sites' values are, and its
-    tangent rounded back."""
+    tangent rounded back; float64's, the precision truths are taken in, is the truth's own (`_truth`)."""
     values, structure = jax.tree.flatten(value)
     forms = _forms(name)
 
@@ -260,7 +260,10 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     def form(*operands) -> tuple:
         if _generated.found(forms, operands, policy(), TARGET) is not None:
             return run(operands)
-        work = tuple(operand.astype(jnp.promote_types(operand.dtype, jnp.float32)) for operand in operands)
+        if any(jnp.dtype(operand.dtype) == jnp.float64 for operand in operands):
+            return _truth(name, operands, len(values))
+        work = tuple(operand.astype(jnp.float32) if jnp.issubdtype(operand.dtype, jnp.floating) else operand
+                     for operand in operands)
         return tuple(leaf.astype(of.dtype) for leaf, of in zip(run(work), values, strict=True))
 
     if layout == "elementwise":
@@ -301,6 +304,21 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
         return jnp.expand_dims(leaf, reduced) if jnp.ndim(of) == rank else leaf
 
     return jax.tree.unflatten(structure, [back(leaf, of) for leaf, of in zip(found, values, strict=True)])
+
+
+def _truth(name: str, operands: Sequence, values: int) -> tuple:
+    """The derived tangent `name`'s truth at `(*primals, *directions, *values)` laid as its form reads them:
+    its meaning's own JAX derivative, or its stated truth where that rounds the tangent away
+    (`dew.algebra.tangent_meanings`)."""
+    from dew.algebra import tangent_meanings
+
+    count = (len(operands) - values) // 2
+    primals, directions = tuple(operands[:count]), tuple(operands[count:2 * count])
+    if (stated := tangent_meanings.TRUTHS.get(name)) is not None:
+        found = stated(*primals, *directions)
+    else:
+        found = jax.jvp(tangent_meanings.MEANINGS[name], primals, directions)[1]
+    return tuple(jax.tree.leaves(found))
 
 
 def _mapped(form: Callable, count: int) -> Callable:
