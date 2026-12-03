@@ -322,11 +322,13 @@ def test_a_folded_vmap_calls_its_hook_at_each_calls_own_rows(site):
         return gemm.gemm(x, w, out_dtype=jnp.float32, interpret_on_cpu=True,
                          **{site: Hook(_scaled_rows, (Side(side, axes),))})
 
+    # Its values on the template folded; its gradients' products (fp32 cotangents, which the template
+    # refuses) on the route each selects, folded alike.
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        mapped, pull = jax.vjp(jax.vmap(hooked), x, side)
-        grads = pull(jnp.ones_like(mapped))
+        mapped = jax.vmap(hooked)(x, side)
         each = jnp.stack([hooked(x[i], side[i]) for i in range(3)])
-        each_grads = [jax.vjp(hooked, x[i], side[i])[1](jnp.ones((64, 64), jnp.float32)) for i in range(3)]
     np.testing.assert_array_equal(np.asarray(mapped), np.asarray(each))
+    grads = jax.vjp(jax.vmap(hooked), x, side)[1](jnp.ones((3, 64, 64), jnp.float32))
+    each_grads = [jax.vjp(hooked, x[i], side[i])[1](jnp.ones((64, 64), jnp.float32)) for i in range(3)]
     for got, want in zip(grads, zip(*each_grads, strict=True), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.stack([np.asarray(g) for g in want]))
