@@ -73,6 +73,10 @@
    "comparisons": 8,
    "lane": "Training"
   },
+  "tests/test_codecs.py": {
+   "comparisons": 1,
+   "lane": "Models, Serving & RL"
+  },
   "tests/test_config.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
