@@ -31,6 +31,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 
+from dew.nn import programs
 from dew.nn.float_bits import TWO_FACTOR_REACH
 from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.templates import (
@@ -1249,11 +1250,22 @@ def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, 
         shared_row, shared_head = shared_place(ref.shape, row, head)
         return algebra.expand(family.rows_of(ref.at[shared_row, shared_head, pl.ds(first, rows)]), tile)
 
-    positions = (first + jnp.arange(rows, dtype=jnp.int32))[:, None]
-    params = (param(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True))
+    params = tuple(param(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True))
+    # Its rows' positions where the prologue reads them: built and unread, Mosaic GPU infers no layout for
+    # their iota, and the kernel does not lower (a width-weighted prologue on an H100, row 15127).
+    positions = ((first + jnp.arange(rows, dtype=jnp.int32))[:, None] if _reads_positions(mod, tile, params)
+                 else jnp.zeros((rows, 1), jnp.int32))
     taken = mod(tile, positions, *params).astype(q_smem.dtype)
     q_smem[...] = taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype)
     family.published()
+
+
+def _reads_positions(mod: Callable, tile: jax.Array, params: tuple) -> bool:
+    """Whether a query prologue `mod` reads its rows' positions (its second operand), traced at `tile`'s
+    and `params`' shapes."""
+    shaped = [jax.ShapeDtypeStruct(jnp.shape(value), jnp.result_type(value)) for value in (tile, *params)]
+    closed = jax.make_jaxpr(mod)(shaped[0], jax.ShapeDtypeStruct((tile.shape[0], 1), jnp.int32), *shaped[1:])
+    return closed.jaxpr.invars[1] in programs.read_by(closed.jaxpr, closed.jaxpr.outvars)
 
 
 def _stream_dtype(view: tuple):
