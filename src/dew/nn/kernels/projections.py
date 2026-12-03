@@ -1056,7 +1056,7 @@ def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype,
               rounded_once: bool = False) -> Hook | None:
     """The epilogue a whole dense product `lhs @ rhs` adds `bias` in, the one decision `dot_general`'s
     dispatch and a read of its columns (`dew.nn.dense.column_product`) both take: its hook (`bias_epilogue`)
-    where the product launches (`launched`) on a kernel taking an epilogue (`gemm.epilogue_capable`: not a
+    where the product launches (`launches`) on a kernel taking an epilogue (`gemm.epilogue_capable`: not a
     named CUTLASS, nor XLA's route, where the bias is added after the product as before). None where the
     run's low-precision recipe takes the
     product (it adds its bias by its own rule, a once-rounded one in the caller's fp32 sums that quantize), a
@@ -1073,10 +1073,10 @@ def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype,
     if hook is None:
         return None
     # The rows and kernel as the launch reads them: whole (`launched_whole`), so placed nowhere, as
-    # `launched` decides on them; a mesh's placement of the whole operands is no launch's.
+    # `launches` decides on them; a mesh's placement of the whole operands is no launch's.
     rows, kernel = (jax.ShapeDtypeStruct(shape, each.dtype)
                     for shape, each in (((math.prod(lhs.shape[:-1]), lhs.shape[-1]), lhs), (rhs.shape, rhs)))
-    if not (launched(rows, kernel, out_dtype, precision)
+    if not (launches(rows, kernel, out_dtype, precision, whole=True)
             and epilogue_capable(rows, kernel, out_dtype=out_dtype, precision=precision)):
         return None
     return hook
