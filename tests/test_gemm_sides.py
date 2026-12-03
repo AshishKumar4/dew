@@ -445,7 +445,7 @@ def test_epilogue_capable_answers_for_the_epilogue_a_call_hands_it(kernel, x64, 
 
     rows = jax.ShapeDtypeStruct((ROWS, DEPTH), jnp.bfloat16)
     matrix = jax.ShapeDtypeStruct((DEPTH, WIDTH), jnp.bfloat16)
-    hook = bias_epilogue(jax.ShapeDtypeStruct((WIDTH,), jnp.bfloat16), WIDTH, jnp.bfloat16)
+    hook = bias_epilogue(jnp.zeros((WIDTH,), jnp.bfloat16), WIDTH, jnp.bfloat16)
     with (jax.enable_x64(new_val=x64), generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
           generation.routes() as found):
         assert gemm.epilogue_capable(rows, matrix, out_dtype=jnp.bfloat16, epilogue=hook) is capable
