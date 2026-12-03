@@ -223,6 +223,16 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         value = acc if isinstance(acc, jax.Array) else plgpu.wgmma_accumulator_load(acc, wait_n=pending)
         return super().read(value, first=first, columns=columns)
 
+    def deferred_products(self, acc, lhs: jax.Array, rhs):
+        # Issued and committed, not retired: the caller writes `lhs`'s registers again only after a wait
+        # retires it (FlashAttention 3's P, converted again after `warpgroup_wait<0>`), so no instruction
+        # rewrites a wgmma's operand in flight.
+        if launches.interpreting():  # the launch's (`launches.interpreting`)
+            return self.register_products(acc, (lhs,), rhs)
+        mosaic.committed()
+        plgpu.wgmma(acc, lhs, rhs)
+        return acc
+
     def register_products(self, acc, parts, rhs):
         if not launches.interpreting():  # the launch's (`launches.interpreting`)
             for formed in parts:
