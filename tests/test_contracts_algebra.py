@@ -199,8 +199,11 @@ def test_a_float64_derived_tangent_is_its_truth_past_float64s_rounding():
     from dew.nn import activations
 
     with jax.enable_x64(new_val=True):
-        slope = jax.grad(activations.logistic)(jnp.float64(40.0))
-        assert float(slope) == pytest.approx(np.exp(-40.0) / (1 + np.exp(-40.0)) ** 2, rel=1e-12)
+        x = jnp.float64(40.0)
+        slope = jax.grad(activations.logistic)(x)
+        truth = activations.logistic_meaning(x) * activations.logistic_meaning(-x)
+        assert float(truth) > 0
+        np.testing.assert_array_equal(np.asarray(slope), np.asarray(truth))
 
 
 def test_a_decayed_pair_holds_its_derivatives():
