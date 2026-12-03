@@ -689,10 +689,13 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
             with _generating(policy, target), _provisional(name, single, {**made, key: function}):
                 try:
                     choice = chose(strict)
-                except error.OutOfRange:
+                except error.OutOfRange as strictly:
                     if not form.excused:
-                        raise
-                    choice = chose(excused)
+                        raise error.OutOfRange(f"{label}: {strictly}") from strictly
+                    try:
+                        choice = chose(excused)
+                    except error.OutOfRange as excusing:
+                        raise error.OutOfRange(f"{label}: {excusing}") from excusing
                 candidate = choice.chosen
                 chosen = tangents.sliced(candidate.form or candidate.function, count)
                 closed = jax.make_jaxpr(chosen)(*operands)
