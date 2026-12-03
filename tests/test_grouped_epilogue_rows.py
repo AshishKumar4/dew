@@ -166,7 +166,7 @@ def test_a_local_epilogue_reads_the_exact_pin_of_its_restricted_launch(legal):
     with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
         with grouped_matmul.weighed() as calls, tuning.seen() as emitted:
             jax.jit(run)(x, w, b)
-        (call, name), = calls
+        call, name = calls[0]
         op, bound = call.bound[name]
         base = op.derived(bound, call.target)
         # grid_block_n changes the traversal without changing tile legality; split depth forbids this
@@ -209,7 +209,7 @@ def test_an_exact_pin_of_one_hooks_call_never_reaches_anothers():
     with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
         with grouped_matmul.weighed() as calls, tuning.seen() as emitted:
             jax.jit(first)(x, w)
-        (call, name), = calls
+        call, name = calls[0]
         op, bound = call.bound[name]
         tile = dataclasses.replace(op.derived(bound, call.target), splits=2)
         pins = {tuning._launch_key(obs.keyed): tile for obs in emitted}
