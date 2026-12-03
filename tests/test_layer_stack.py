@@ -21,7 +21,15 @@ import selection_margins
 from arm_arithmetic import float64_held, unrewritten
 from flax import linen as nn
 from model_support import attending, flat_tree, largest_difference, stepped_decode, steps_from, unrolled
-from reference_error import FEWEST_SEEDS, GateFailure, as_given, assert_as_exact, widened, without_ynn
+from reference_error import (
+    FEWEST_SEEDS,
+    GateFailure,
+    as_given,
+    assert_as_exact,
+    seeds_for,
+    widened,
+    without_ynn,
+)
 from rounding_bound import rounding_scale
 from sharded import assert_sharded
 from token_support import token_rows
@@ -792,11 +800,15 @@ def test_a_pipeline_of_delta_nets_split_over_the_sequence_leaves_the_stage_axis_
     def draw(seed):
         return (np.random.default_rng([0x5EA, seed]).integers(0, VOCAB, size=(BATCH, 17)).astype(np.int32),)
 
+    piped = stepped(model, variables, MeshSpec(stage=2, sequence=2), 4)
+    plain = stepped(model, variables, MeshSpec())
+    truth = stepped(twin, wide, MeshSpec(), devices=jax.devices("cpu")[:1])
+    label = "delta nets piped over the sequence"
     with nn.logical_axis_rules((("activation_heads", "stage"), *DEFAULT_RULES)):
-        assert_as_exact(stepped(model, variables, MeshSpec(stage=2, sequence=2), 4),
-                        stepped(model, variables, MeshSpec()), draw, "delta nets piped over the sequence",
-                        seeds=FEWEST_SEEDS,
-                        truth_fn=stepped(twin, wide, MeshSpec(), devices=jax.devices("cpu")[:1]))
+        # The draws its paired verdict needs, sized as it judges them (`seeds_for`): the fewest a site takes
+        # left it Inconclusive under jax 0.12.1's schedule of the pipeline.
+        seeds = seeds_for(plain, draw, label, truth_fn=truth, dew_fn=piped)
+        assert_as_exact(piped, plain, draw, label, seeds=seeds, truth_fn=truth)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -827,7 +839,7 @@ def test_a_host_resident_key_sharing_stack_keeps_layer_states_through_cached_dec
     tokens = jnp.asarray([[1, 2, 3, 4, 5, 6]], jnp.int32)
     variables = nn.unbox(model.init(jax.random.key(0), tokens))
     assert any(count > 1 for _, count in model.bind(variables).groups)
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+    host = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind="pinned_host")
     on_host = {**variables, "params": {
         name: jax.device_put(tree, host) if name.startswith("layers_") else tree
         for name, tree in variables["params"].items()}}
@@ -877,7 +889,7 @@ def test_a_scanned_stack_in_host_memory_reads_and_writes_its_callers_state_as_a_
     variables = {**variables, "moe": jax.tree.map(lambda bias: bias + 4.0 * (jnp.arange(bias.shape[-1]) % 3),
                                                   variables["moe"])}
     assert any(count > 1 for _, count in model.bind(variables).groups)
-    host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+    host = jax.sharding.make_single_device_sharding(jax.devices()[0], memory_kind="pinned_host")
     layers = {name: jax.device_put(tree, host) for name, tree in variables["params"].items()
               if name.startswith("layers_")}
     on_host = {**variables, "params": {**variables["params"], **layers}}

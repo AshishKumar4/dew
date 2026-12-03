@@ -20,9 +20,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from deepseek_v41_support import TINY
-from model_support import attending, decode_through
+from model_support import attending, decode_through, float64_twin
 from quantized_basis import dequantized_in_own_basis
-from reference_error import as_given, assert_as_exact, distance
+from reference_error import as_given, assert_as_exact, distance, widened
 
 from dew.nn.deepseek_v4 import DRAFT_CONTEXT, DeepseekV4Attention, DSparkAttention
 from dew.nn.inputs import MixerCall, ModelInputs
@@ -140,7 +140,6 @@ def test_the_decode_ops_draft_what_dspark_drafts_over_the_history(source):
     a float32 one to clear it beside a float64 one to judge it (ledger 4374)."""
     import selection_margins
     from arm_arithmetic import Truth, widened
-    from model_support import float64_twin
 
     from dew.sampling.text import decode_ops, prefill_state
 
@@ -314,26 +313,35 @@ def uncached_window_steps(module, variables, hidden, quantized: str):
     return module.apply(variables, hidden, method=lambda m, x: steps(m, x))
 
 
+WINDOW_CACHE_SEEDS = 8
+"""A quantized window cache's decode against the computation in the own basis: one function in two
+programs, whose errors from float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
+
+
 @pytest.mark.parametrize("quantized", ["int8", "float8_e4m3fn"])
 def test_a_quantized_window_cache_decodes_what_dequantizing_in_the_own_basis_computes(quantized):
     """A sliding V4 layer's quantized window cache, its shared head stored as keys and values
     and its keys read back plain, held to no cache at all: each step as the layer computes it
     over the head dequantized in its own basis (`dequantized_in_own_basis`, plain jnp from the
-    layout's rule), bit for bit. Dropping the plain read-back leaves the int8 keys in their
+    layout's rule), on par (check 1). Dropping the plain read-back leaves the int8 keys in their
     rotated basis and moves every step off this computation, where a paged-against-compact
     comparison at one format reads them back plain on both arms."""
     module = DeepseekV4Attention(emb_features=32, num_heads=2, head_dim=16, q_lora_rank=8, o_groups=1,
                                  o_lora_rank=8, rope_dim=8, sliding_window=3, max_seq_len=16,
                                  kv_cache=KVCache(quantized=quantized))
-    hidden = jax.random.normal(jax.random.key(7), (2, 6, 32))
-    variables = {"params": module.init(jax.random.key(3), hidden[:, :1],
+    variables = {"params": module.init(jax.random.key(3), jnp.zeros((2, 1, 32)),
                                        MixerCall(decode=True))["params"]}
-    decoded = np.asarray(jax.jit(
-        lambda variables, hidden: decode_through(module, variables, hidden, prefill=1)[0])(variables, hidden))
-    own = np.asarray(jax.jit(
-        lambda variables, hidden: uncached_window_steps(module, variables, hidden, quantized))(
-        variables, hidden))
-    np.testing.assert_array_equal(decoded, own)
+    wide, held = float64_twin(module), widened(variables)
+
+    def draw(seed):
+        return (jax.random.normal(jax.random.key(seed), (2, 6, 32)),)
+
+    # The cached decode and the computation in the own basis are two programs: check 1, from the latter's
+    # float64 twin.
+    assert_as_exact(lambda hidden: decode_through(module, variables, hidden, prefill=1)[0],
+                    lambda hidden: uncached_window_steps(module, variables, hidden, quantized), draw,
+                    f"a {quantized} window cache's decode", seeds=WINDOW_CACHE_SEEDS,
+                    truth_fn=lambda hidden: uncached_window_steps(wide, held, hidden, quantized))
 
 
 DRAFTING = DSparkAttention(emb_features=32, num_heads=2, head_dim=16, q_lora_rank=8, o_groups=1,

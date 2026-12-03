@@ -69,15 +69,19 @@ def test_its_taps_and_draft_are_on_par_with_the_releases(source, site, dtype, le
     before it (`logits`), in fp32 and in bf16 (the release's own dtype, where every rounding point of the
     draft's arithmetic shows: its fused adds and norms, its attention's scores and weights, its taps'
     weights, its logits' sum before their cap), on par with transformers' taps and vLLM's draft over them
-    at that dtype from their float64 run's (check 1, the recording's), Dew's own float64 run the truth."""
+    at that dtype from their float64 run's (check 1, the recording's), Dew's own float64 run the truth.
+    FP32 draws clear the release's expert selection margins so this compares rounding, not branch jumps."""
     model, variables = source.model, source.variables
     narrow = source if dtype == 'float32' else Pretrained.load(TINY, dtype=dtype)
     wide, held = model.clone(dtype=jnp.float64), widened(variables)
     truth_of = jax.jit(lambda inputs: drafted(wide, held, inputs)[leaf])
     seeds = declared_seeds(RECORDED)[site]
+    stored = recording(RECORDED)
+    def drawn(seed):
+        return draw(int(stored['draft.draw_keys'][seed])) if site == 'draft' else draw(seed)
     recorded, reference, truth = indexed_recording(
-        recording(RECORDED), site, seeds, truth_fn=lambda inputs: {leaf: truth_of(inputs)},
-        inputs_of=draw, leaves=(leaf,))
+        stored, site, seeds, truth_fn=lambda inputs: {leaf: truth_of(inputs)}, inputs_of=drawn,
+        leaves=(leaf,))
     run = jax.jit(lambda inputs: drafted(narrow.model, narrow.variables, inputs)[leaf])
     assert_as_exact(lambda index, inputs: {leaf: run(inputs)}, reference, recorded,
                     f'Inkling 2 draft ({dtype})', seeds=seeds, truth_fn=truth)

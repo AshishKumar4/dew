@@ -23,7 +23,7 @@ import pytest
 import torch
 from flax import linen as nn
 from map_judge import marked_seeds
-from model_support import Digits, attending, compiled_apply, decoder, flat_tree, stepped_outputs
+from model_support import Digits, assert_forwards_alike, attending, decoder, flat_tree, stepped_outputs
 from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
 from serving_support import Served, assert_served_as_exact
 
@@ -331,6 +331,11 @@ def test_the_blocks_train_beside_an_adapter_with_the_source_frozen(source, tmp_p
         np.testing.assert_array_equal(np.asarray(kept[path]), np.asarray(leaf), err_msg=path)
 
 
+BESIDE_SOURCE_SEEDS = 8
+"""Blocks attached beside a whole source, their gates zero, against the source: one function in two
+programs, whose errors from float64 pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
+
+
 @attending("reference")
 def test_the_blocks_train_beside_a_whole_source_where_it_is_not_frozen(source):
     """With `frozen=False` the blocks join an unsplit source's weights, which all train beside them, a
@@ -344,9 +349,13 @@ def test_the_blocks_train_beside_a_whole_source_where_it_is_not_frozen(source):
     assert {path for path in held if not crossing(path)} == set(own)
     for path, leaf in own.items():
         np.testing.assert_array_equal(np.asarray(held[path]), np.asarray(leaf), err_msg=path)
-    tokens = jnp.arange(8, dtype=jnp.int32)[None] % 256
-    np.testing.assert_array_equal(np.asarray(compiled_apply(attached.model, attached.variables, tokens)),
-                                  np.asarray(compiled_apply(source.model, source.variables, tokens)))
+
+    def draw(seed):
+        return (jax.random.randint(jax.random.key(seed), (1, 8), 0, 256),)
+
+    assert_forwards_alike(lambda tokens: attached.model.apply(attached.variables, tokens),
+                          (source.model, source.variables), draw, "blocks beside a whole source",
+                          seeds=BESIDE_SOURCE_SEEDS)
     lora = LoRA(rank=2, modules=("q_proj",))
     later = attached.adapt(lora, key=1)
     earlier = source.adapt(lora, key=1).with_cross_attention(cross, key=0, frozen=False)

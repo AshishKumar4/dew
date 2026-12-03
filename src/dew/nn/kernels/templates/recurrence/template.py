@@ -340,6 +340,12 @@ def trained_form(delta: bool, rounded: bool, dtype, *, per_key: bool, wide: bool
                                                                    wide=wide)
 
 
+def _narrowest(*operands) -> jnp.dtype:
+    """The narrowest of `operands`' own dtypes (None among them skipped), which the rule's cotangents
+    return to (`mainloop_backward.gradients`' retry)."""
+    return min((jnp.dtype(x.dtype) for x in operands if x is not None), key=lambda d: float(jnp.finfo(d).max))
+
+
 def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
                 max_segments: int | None = None, scale: float | None = None, delta: bool = True,
                 wide: bool = False, family=None, bound: float | None = None,
@@ -379,6 +385,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     dtype = jnp.result_type(query, key, value)
     device, interpret = mainloop.issued(dtype)
     issuing = family or device
+    narrowest = _narrowest(query, key, value, g, beta, reads)
     query, key, value = (x.astype(dtype) for x in (query, key, value))
     reads = None if reads is None else reads.astype(dtype)
     # The delta rule's write gate in the operands' dtype, as fla's layer holds it; without the delta rule the
@@ -444,7 +451,8 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
             *grads, dh0, dskip, dentries, dreads = mainloop_backward.gradients(
                 query, key, value, g, beta, state, out_grad, final_grad, starts=starts, firsts=firsts,
                 scale=scale, inverse=inverse, kept=kept, skip=skip, forked=table, reads=reads,
-                decayed=decayed, **{name: value for name, value in forms.items() if name != "wide"}, **run)
+                decayed=decayed, narrowest=narrowest,
+                **{name: value for name, value in forms.items() if name != "wide"}, **run)
         # A forked call's given memories' gradient its table's first, its slots' none.
         tabled_grads = None if table is None else dataclasses.replace(table, given=dh0, loads=None, rows=None,
                                                                        stores=None, entries=dentries)
@@ -891,11 +899,24 @@ class Mosaic(base.Template[mainloop.Tiles]):
         their derivation refuses (`_chunked`). The 4B training forward's output walk took ten
         certifications of an H100's start to its share from the top down, two from the least through its
         statement's share (row 6743). Past its ladder's foot, a launch takes a program fewer a
-        multiprocessor, its producer at the least and its ladder run again there (`_stepped`)."""
+        multiprocessor, its producer at the least and its ladder run again there (`_stepped`). The walk
+        `rungs` takes a compile at a time (`_ladder`), here whole."""
+        return [tiles, *self._ladder(ba, tiles, target)][-1]
+
+    def _ladder(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget
+                ) -> Iterator[mainloop.Tiles]:
+        """Each rung from `tiles` while a compile refused the one before it (`_refused_kernels`), the kernels
+        it refused stepped (`_stepped`), read as each rung is asked for: the one refusal walk `_settled`
+        takes whole and `rungs` a compile at a time, a rung's refusals recorded before the next is asked
+        (`tuning.KernelOp._climbed`). Stepped by its base's spilled kernels at every rung, the 4B's training
+        step on an sm100 under JAX 0.12.1.post4, its output launch alone refused at its producers' 104
+        registers, stepped its reverse launch's producer too, up a ladder of six configs no earlier process
+        had certified, where `_settled` took the output launch a program fewer (the post4 pin's warm
+        start)."""
         while (spilled := _refused_kernels(self, ba, tiles, target)) and (
                 stepped := self._stepped(ba, tiles, spilled, target)) is not None:
             tiles = stepped
-        return tiles
+            yield tiles
 
     def emitted(self, config: Hashable, kernel: str) -> Hashable:
         """What `kernel` reads of `config` as it is emitted: all of it but the other launches' producers and
@@ -914,16 +935,12 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """The tiles a refused `config`'s spilling launches step through (`_stepped`): each one's consumers'
         statement's share first, then its producer's top, then a setmaxnreg step lower a rung past the stated
         share, and past its foot a program fewer a multiprocessor
-        with its producer's ladder run again, each planned as it is asked for: the ladder `_settled` takes a
-        compile at a time, which certification asks in turn, the first that holds taken
-        (`tuning.KernelOp._climbed`)."""
-        if not self._typed(config):
-            return
-        target = generation.gpu_target()
-        spilled, rung = _refused_kernels(self, ba, config, target), config
-        while spilled and (stepped := self._stepped(ba, rung, spilled, target)) is not None:
-            rung = stepped
-            yield rung
+        with its producer's ladder run again, each planned as it is asked for: `_settled`'s walk
+        (`_ladder`) a compile at a time, which certification asks in turn, the first that holds taken
+        (`tuning.KernelOp._climbed`). Each rung steps the kernels its own compile refused, so the walk a
+        later process takes from stored refusals is the one the first process took."""
+        if self._typed(config):
+            yield from self._ladder(ba, config, generation.gpu_target())
 
     def _stepped(self, ba: tokamax.BoundArguments, joined: mainloop.Tiles, spilled: frozenset[str],
                  target: generation.GpuTarget) -> mainloop.Tiles | None:

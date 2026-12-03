@@ -31,7 +31,7 @@ import pytest
 from affine_run import Replaying
 from flax import linen as nn
 from interop_support import extract_fixture, tiny_pipeline
-from model_support import attending, compiled_apply, flat_tree
+from model_support import assert_forwards_alike, attending, flat_tree
 from reference_error import as_given, assert_as_exact, indexed_recording, recording, widened
 from safetensors.numpy import load_file
 from tool_support import run_from
@@ -240,6 +240,11 @@ def test_a_source_fine_tunes_through_its_own_adapted_bundle(decoder, reference, 
     assert objective.pipeline(state, processor=other).processor is other
 
 
+FRESH_ADAPTER_SEEDS = 8
+"""A fresh adapter's forward against its base's: one function in two programs, whose errors from float64
+pair draw by draw, resolved at the fewest seeds (`FEWEST_SEEDS`)."""
+
+
 def host_buffers(tree) -> dict[int, int]:
     """Every host array of `tree` by the address of its memory, with its bytes."""
     return {leaf.__array_interface__["data"][0]: leaf.nbytes for leaf in jax.tree.leaves(tree)
@@ -391,9 +396,14 @@ def test_a_fresh_adapter_is_the_identity_and_matches_by_suffix(decoder, referenc
                                     ("params", "layers_1", "self_attn", "q_proj"),
                                     ("params", "layers_1", "mlp", "up_proj")}
     assert {target.alpha for target in adapter.targets.values()} == {6.0}
-    tokens = jnp.asarray(reference["input_ids"])
-    np.testing.assert_array_equal(np.asarray(compiled_apply(adapter.model, variables, tokens)),
-                                  np.asarray(compiled_apply(decoder.model, decoder.variables, tokens)))
+    shape = np.shape(reference["input_ids"])
+
+    def draw(seed):
+        return (jax.random.randint(jax.random.key(seed), shape, 0, decoder.model.vocab_size),)
+
+    assert_forwards_alike(lambda tokens: adapter.model.apply(variables, tokens),
+                          (decoder.model, decoder.variables), draw, "a fresh adapter's forward",
+                          seeds=FRESH_ADAPTER_SEEDS)
     a = variables["params"]["layers_1"]["mlp"]["up_proj"]["lora_A"]
     assert a.shape == (64, 3) and 0 < float(jnp.abs(a).max()) <= 1 / 8
     assert not bool(jnp.any(variables["params"]["layers_1"]["mlp"]["up_proj"]["lora_B"]))

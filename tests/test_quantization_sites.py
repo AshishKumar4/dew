@@ -25,6 +25,7 @@ from interop_support import (
 )
 from model_support import attending, scanning, stacked
 from reference_error import GateFailure, Inconclusive, as_given, assert_as_exact
+from serving_support import assert_same_draws
 
 import dew
 from dew.interop import Pretrained
@@ -218,20 +219,15 @@ def test_a_generation_over_the_loaded_tree_packs_under_its_one_scale_in_the_call
     generated = dew.pipeline(str(directory), dtype=jnp.float32)(ids, 3, key=0).host()
     assert generated.lengths[0] == 3 and np.isfinite(generated.raw_log_probs).all()
     # Members scaled apart quantize their input each at its own scale (row 4401): the tree prepared to
-    # serve computes the logits the loaded tree's members do apart, bit for bit, and a generation over the
-    # loaded tree draws what one over the prepared tree draws.
+    # serve computes the logits the loaded tree's members do apart, on par (check 1: `apart` scans its
+    # identical layers while the prepared tree packs only the second, leaving its layers unrolled, two
+    # programs), and a generation over the loaded tree draws what one over the prepared tree draws.
     apart = scaled_apart(loaded)
-    full = reference["ids"].astype(np.int32)
-    # Compile both applies: `apart` scans its identical layers while the prepared tree packs only the
-    # second, leaving its layers unrolled, so an unjitted call would compare compiled scan against eager.
-    compiled = jax.jit(loaded.model.apply)
-    np.testing.assert_array_equal(
-        np.asarray(compiled(inference_projections(loaded.model, apart), full)),
-        np.asarray(compiled(apart, full)))
-    drawn, expected = (task(ids, 3, key=0).host() for task in (
-        borrowed.bind(apart), borrowed.bind(inference_projections(loaded.model, apart))))
-    np.testing.assert_array_equal(drawn.tokens, expected.tokens)
-    np.testing.assert_array_equal(drawn.raw_log_probs, expected.raw_log_probs)
+    prepared = inference_projections(loaded.model, apart)
+    assert_view(lambda ids: loaded.model.apply(prepared, ids), loaded.model, apart, reference,
+                "the prepared tree of members scaled apart")
+    drawn, expected = (task(ids, 3, key=0).host() for task in (borrowed.bind(apart), borrowed.bind(prepared)))
+    assert_same_draws(drawn, expected)
     assert np.isfinite(drawn.raw_log_probs).all()
 
 

@@ -350,6 +350,11 @@ class _PerLayerOverHidden(nn.Module):
         return (self.layer(streams, ids, call) - streams).reshape(batch, length, width)
 
 
+FORKED_GRADIENT_SEEDS = {"permuted": 128, "one token each": 128, "tree": 64}
+"""Check 1's declared seeds for the per-layer embedding's gradients over forks by layout (`forks_support`),
+sized by `seeds_for` on armada."""
+
+
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_the_per_layer_embedding_reads_each_documents_chain_over_forks(layout):
     """Qwen4-Exp's per-layer embedding over documents that continue another (`dew.batch.Forks`) gives each
@@ -360,7 +365,8 @@ def test_the_per_layer_embedding_reads_each_documents_chain_over_forks(layout):
                                           kernel_size=3, dilation=2, use_bias=True))
     hidden = jnp.ones((1, 4, 16), jnp.float32)
     variables = module.init(jax.random.key(0), hidden, MixerCall())
-    assert_forks_as_own_rows(module, variables, 16, layout, "the per-layer embedding")
+    assert_forks_as_own_rows(module, variables, 16, layout, "the per-layer embedding",
+                             gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
 
 
 def _cached_fork_block():
