@@ -247,13 +247,15 @@ def rotated(turned: Callable, lo, hi, first, stages: int) -> tuple:
 
 class Loop(NamedTuple):
     """A loop a walk runs in turn (`Family.accumulated`): `step(index, carry, accumulators)` from `lo` to
-    `hi`, then `then()` once inside the walk's scope where it is given (a ring segment's products done and
-    its slots given back before the next segment's steps wait for them, `ring_family.RingFamily._walked`)."""
+    `hi`, then, where given, `finish(carry, accumulators) -> (carry, accumulators)` (a deferred walk's
+    drain) and `then()` inside the walk's scope (a segment's products done and slots given back,
+    `ring_family.RingFamily._walked`)."""
 
     step: Callable
     lo: Any
     hi: Any
     then: Callable[[], None] | None = None
+    finish: Callable | None = None
 
 
 def looped[C](segments, start: C, accumulators: tuple) -> C:
@@ -266,6 +268,8 @@ def looped[C](segments, start: C, accumulators: tuple) -> C:
             return step(index, carry, accumulators)[0]
 
         carry = lax.fori_loop(loop.lo, loop.hi, stepped, carry)
+        if loop.finish is not None:
+            carry = loop.finish(carry, accumulators)[0]  # its accumulators refs, issued into in place
         if loop.then is not None:
             loop.then()
     return carry
@@ -1246,6 +1250,8 @@ class Issuer[Accumulator](abc.ABC):
         for loop in segments:
             both = lax.fori_loop(loop.lo, loop.hi, lambda index, both, step=loop.step: step(index, *both),
                                  both)
+            if loop.finish is not None:
+                both = loop.finish(*both)
             if loop.then is not None:
                 loop.then()
         return both
@@ -1442,6 +1448,10 @@ class Issuer[Accumulator](abc.ABC):
         """`acc` with `parts`' products with `rhs` issued into it in place, each part's left operand in
         registers, `parts` an iterable that may form each as it is taken
         (`attention_algebra.formed_parts`)."""
+
+    def deferred_products(self, acc: Accumulator, lhs: jax.Array, rhs) -> Accumulator:
+        """`register_products` of `lhs` with `rhs`, retired by a later `settled` (a deferred walk's)."""
+        return self.register_products(acc, (lhs,), rhs)
 
     @abc.abstractmethod
     def rescaled_products(self, acc: Accumulator, scale, parts, rhs, interpret: bool) -> Accumulator:
