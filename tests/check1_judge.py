@@ -155,9 +155,59 @@ def _pooled_draws(label: str, references: int):
 
 def _judged_pooled(label: str, verdict: Verdict) -> None:
     """A judge's verdict on site `label` (POOL): its map tasks' pooled draws (`_pooled_draws`) judged by
-    `verdict`, the leaves of narrow rows read off its first draw."""
+    `verdict`, the leaves of narrow rows read off its first draw. Where that verdict leaves a pool its map
+    tasks drew on several host classes undecided (Inconclusive), each class is judged alone over its own
+    draws (`_by_class`), and the site passes where every class resolves and passes: the check's draws are
+    one arithmetic's, which a pool of classes is not (train 1598's decision step over a scanned context
+    backbone, on par on an EPYC 7713 alone and on a 9684X alone, Inconclusive pooled, its scalar gate's
+    ulp-sized errors shifted between the classes). A class short of its stage's draws, or not passing
+    alone, keeps the pooled verdict; a pooled decided failure (GateFailure) is the site's, never judged by
+    class (Main, 2026-12-03)."""
     drawn_for, refused = _pooled_draws(label, len(verdict.labels))
-    _verdicts(drawn_for, verdict, _narrow(drawn_for(0)(0, 1)), lambda: refused)
+    try:
+        _verdicts(drawn_for, verdict, _narrow(drawn_for(0)(0, 1)), lambda: refused)
+    except Inconclusive:
+        classes = _by_class(label, len(verdict.labels))
+        if len(classes) < 2 or not all(_passes_alone(host, drawn, verdict, refused)
+                                       for host, drawn in classes.items()):
+            raise
+        logger.info("%s: undecided pooled over host classes %s, each passing alone", label, sorted(classes))
+
+
+def _by_class(label: str, references: int) -> dict[str, Callable]:
+    """Site `label`'s draws by the host class its map tasks ran on (`map_judge.host_class`), each class's
+    joined in seed order and read from its first as seed 0 on (`drawn_for(index)(start, stop)`, as
+    `_pooled_draws`'), refused (PoolRefused) past the draws the class holds."""
+    pieces: dict[str, list] = {}
+    for _, _, payload in pooled_units(label):
+        pieces.setdefault(str(payload.get("host")), []).append(payload)
+
+    def read(host: str, payloads: list):
+        joined = [functools.reduce(_Draws.joined, (payload["draws"][index] for payload in payloads))
+                  for index in range(references)]
+        held = len(joined[0].mine)
+
+        def drawn_for(index: int):
+            def drawn(start, stop):
+                if stop > held:
+                    raise PoolRefused(f"{label} on {host}: its stage draws seeds {start} to {stop}; the "
+                                      f"class drew {held}", held)
+                return joined[index].between(start, stop)
+            return drawn
+        return drawn_for
+    return {host: read(host, payloads) for host, payloads in pieces.items()}
+
+
+def _passes_alone(host: str, drawn_for: Callable, verdict: Verdict, refused) -> bool:
+    """Whether one host class's draws (`_by_class`) pass `verdict`'s check on their own, its labels named
+    with the class (its findings and its stage lines, `_logged`): a class short of a stage's draws does
+    not."""
+    named = dataclasses.replace(verdict, labels=tuple(f"{label} on {host}" for label in verdict.labels))
+    try:
+        _verdicts(drawn_for, named, _narrow(drawn_for(0)(0, 1)), lambda: refused)
+    except (GateFailure, Inconclusive, PoolRefused):
+        return False
+    return True
 
 
 def judged_from_records(test: str) -> bool:
