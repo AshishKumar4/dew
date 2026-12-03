@@ -100,6 +100,52 @@ def test_the_derived_forward_is_on_par_with_xlas(base2, mask, split):
                     f"derived attention {mask} {'merged' if split else 'walked'}", seeds=16)
 
 
+FACTOR = float(np.float32(0.0883883 * np.log2(np.e)))
+"""A d128 call's factor, its scale times log2(e) as the fold rounds it (`Forward.factor`)."""
+
+
+def _scaled_walk(*, undifferentiated: bool):
+    """The fold's derived forms over raw products times `FACTOR` (`declaration`'s `factor`), with the
+    rewrites only undifferentiated forms take or without them, each tile's maxima, totals and sums."""
+    declared = dataclasses.replace(algebra.declaration(base2=True, factor=FACTOR),
+                                   undifferentiated=undifferentiated)
+    forms = derive.derive(declared, accurate=False, saturation=SATURATION)
+
+    def run(products, value):
+        values = {"logits": products, "values": value}
+        states, state = [], forms.init(shaped(tiles(values, 0)))
+        for tile in range(KEYS // TILE):
+            state = forms.step(state, tiles(values, tile))
+            states.append(state)
+        return states
+
+    return run
+
+
+def test_an_undifferentiated_fold_takes_its_tiles_maxima_once_a_row_to_the_same_bits():
+    """Attention's forward forms, which nothing differentiates, take a tile's maximum over its raw products
+    and scale it once a row (`rules.UNDIFFERENTIATED`, FA3's arithmetic): no product's scaled copy feeds the
+    maximum, so its multiply is the exponent's alone (M-NA-95b), and every state of the walk is the same bits
+    as the forms without it, masked keys at -inf and a row of no key included."""
+    logits, value = draw(7)
+    seen = MASKS["padded"]() & MASKS["causal"]()
+    products = jnp.where(seen, logits, -jnp.inf).at[3].set(-jnp.inf)
+    once = jax.jit(_scaled_walk(undifferentiated=True))(products, value)
+    each = jax.jit(_scaled_walk(undifferentiated=False))(products, value)
+    for step, (ours, theirs) in enumerate(zip(once, each, strict=True)):
+        for mine, other in zip(jax.tree.leaves(ours), jax.tree.leaves(theirs), strict=True):
+            np.testing.assert_array_equal(np.asarray(mine), np.asarray(other), err_msg=f"step {step}")
+    program = jax.make_jaxpr(_scaled_walk(undifferentiated=True))(products, value).jaxpr
+    tile = (ROWS, TILE)
+    made = {out: equation for equation in program.eqns for out in equation.outvars}
+    maxima = [equation for equation in program.eqns if equation.primitive is jax.lax.reduce_max_p
+              and tuple(equation.invars[0].aval.shape) == tile]
+    assert maxima
+    for equation in maxima:
+        producer = made.get(equation.invars[0])
+        assert producer is None or producer.primitive is not jax.lax.mul_p, producer
+
+
 def sliced_walk(mask: str, merged: bool):
     """The template's forms (a folding call's) over each key tile as a slice of its own, the
     slices' states stacked and merged at once (`algebra.merged`, a split decode's combine) or folded a merge
