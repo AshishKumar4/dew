@@ -617,9 +617,14 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
     rows = next((a.shape[0] for a in tables if a is not None), ba['tokens'].shape[0])
     def bind(name, columns, dtype, accumulators, unit):
         hook = getattr(hooks, name)
-        if hook is None or _program(hook) is not None or _declared_local(hook):
-            return hook
         restored, named = getattr(hooks, name + '_broadcast'), getattr(hooks, name + '_axes')
+        # A declared hook is bound as it is only where its sides reach it at their own shapes: a side the
+        # launch gives back its dimensions of one across the tile's extent (`hooks._unsqueezed`) reaches it
+        # at another, so its whole program is restricted (row 15229: `a + b.sum(0)` of a `[1, width]` side
+        # summed each tile row's copy).
+        if (hook is None or _program(hook) is not None
+                or (_declared_local(hook) and not any(restored or ()))):
+            return hook
         axes: list[tuple] = [(0, 1)] * accumulators
         inputs = [jax.ShapeDtypeStruct((rows, columns), dtype)] * accumulators
         for i, (side, names) in enumerate(zip(ba.get(name+'_operands', ()), named, strict=True)):
