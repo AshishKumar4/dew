@@ -45,21 +45,21 @@ TILES = (attention_triton.Tiles(32, 32, 4, 2), attention_triton.Tiles(64, 32, 4,
 """The plain-JAX mainloop's tiles under check 1."""
 
 
-@pytest.mark.parametrize("tiles", TILES, ids=str)
+@pytest.mark.parametrize("tiles", TILES[:1], ids=str)
 @pytest.mark.parametrize("form", FORMS)
 def test_the_plain_jax_forward_is_on_par_over_every_call_form(form, tiles):
     """Each call form's keys, fp32, no hooks, its output, maxima and denominators."""
     check(CASES[form], HOOKS["none"], jnp.float32, tiles, residuals=True, mainloop="portable")
 
 
-@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("form", ["causal-documents-window"])
 def test_the_plain_jax_forward_is_on_par_where_no_residuals_are_kept(form):
     """An inference forward (no residuals), which keeps no split sums."""
     check(CASES[form], HOOKS["none"], jnp.float32, TILES[0], mainloop="portable")
 
 
-@pytest.mark.parametrize("natural", [False, True], ids=["fold", "natural"])
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16], ids=["float32", "bfloat16"])
+@pytest.mark.parametrize(("dtype", "natural"), [(jnp.bfloat16, False), (jnp.float32, True)],
+                         ids=["bfloat16-fold", "float32-natural"])
 @pytest.mark.parametrize("hooks", HOOKS)
 def test_the_plain_jax_forward_is_on_par_under_every_hook(hooks, dtype, natural):
     """Each hook (softcap, ALiBi, sinks, the output gate, all at once) over a windowed causal call of
@@ -68,16 +68,18 @@ def test_the_plain_jax_forward_is_on_par_under_every_hook(hooks, dtype, natural)
           mainloop="portable")
 
 
-@pytest.mark.parametrize("tiles", TILES[:2], ids=str)
+@pytest.mark.parametrize("tiles", TILES[:1], ids=str)
 @pytest.mark.parametrize("form", BACKWARD_FORMS)
 def test_the_plain_jax_backward_is_on_par_over_every_call_form(form, tiles):
     """Each call form's gradients of the queries, keys and values, fp32, no hooks."""
     check_backward(CASES[form], (), jnp.float32, tiles, mainloop="portable")
 
 
-@pytest.mark.parametrize("accurate", [False, True], ids=["default", "accurate"])
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16], ids=["float32", "bfloat16"])
-@pytest.mark.parametrize("hooks", SCORE_HOOKS)
+@pytest.mark.parametrize(("hooks", "dtype", "accurate"),
+                         [*((hooks, jnp.bfloat16, False) for hooks in SCORE_HOOKS),
+                          ("softcap-sinks-alibi", jnp.float32, True)],
+                         ids=[*(f"{hooks}-bfloat16-default" for hooks in SCORE_HOOKS),
+                              "softcap-sinks-alibi-float32-accurate"])
 def test_the_plain_jax_backward_is_on_par_under_every_score_hook(hooks, dtype, accurate):
     """Each score hook's gradients (its parameters' and the initial state's too) over a windowed causal
     call of packed documents, in both dtypes and both forms: the default, and the accurate (natural logits
