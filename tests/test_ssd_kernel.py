@@ -1155,18 +1155,21 @@ def test_turned_tpu_forked_load_large_cotangent_stays_finite():
     assert np.all(np.isfinite(np.asarray(dgiven)))
 
 
-def test_the_tpu_ssd_chunk_sums_its_reads_before_its_carry_joins():
+@pytest.mark.parametrize(('first', 'second', 'carry'), [(1, -1, 1), (1, 1, -1)],
+                         ids=['reads-cancel', 'carry-cancels'])
+def test_the_tpu_ssd_chunk_sums_its_reads_before_its_carry_joins(first, second, carry):
     """The TPU SSD's chunk backward (`ssd._chunk_backward`, the TPU route's kernel body) with no decay: reads
-    `+2^127` and `-2^127` at tokens 8 and 0 (one 8-row tile each) cancel among themselves before the leaving
-    state's cotangent `2^127` joins them, the entering memory's gradient `2^127` exactly, where seeded with
-    the carry the first read overflowed (row 15306)."""
+    of `2^127` at tokens 8 and 0 (one 8-row tile each) and the leaving state's cotangent `2^127`, of the
+    given signs, sum to the entering memory's gradient `2^127` exactly: reads that cancel do so before the
+    carry joins them, where seeded with the carry the first read overflowed (row 15306), and reads of one
+    sign past fp32's range come back with the carry that cancels them."""
     from dew.nn.kernels import ssd
 
     big = np.float32(2.0 ** 127)
     x = jnp.zeros((64, 16), jnp.float32)
     reader = x.at[(0, 8), 8].set(1.)
-    d_out = x.at[8, 0].set(big).at[0, 0].set(-big)
-    d_next = jnp.zeros((16, 16), jnp.float32).at[0, 8].set(big)
+    d_out = x.at[8, 0].set(first * big).at[0, 0].set(second * big)
+    d_next = jnp.zeros((16, 16), jnp.float32).at[0, 8].set(carry * big)
     *_, d_state = jax.jit(ssd._chunk_backward)(x, x, reader, jnp.zeros(64, jnp.float32),
                                                jnp.zeros((16, 16), jnp.float32), d_out, d_next)
     assert float(d_state[0, 8]) == big, d_state[0, 8]
