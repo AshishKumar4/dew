@@ -788,8 +788,9 @@ class KernelOp(tokamax.Op):
         decode's streamed tile): the first whose kernels hold, `decided` uncertified where `offered` steps
         back to that already-decided terminal offer (recorded as stepped), or None where nothing is offered
         past the refused. An offer of a refused config again (its legality reads no refusal) has it kept, its
-        program's compile left to read it (`report.settled`). A pinned or a tuned pick is a measured
-        choice, not certified here: its program's compile reads it."""
+        program's compile left to read it (`report.settled`), and where its derivation offers it so
+        (`keeps`), no program traced or lowered afresh for it (`report.keep_refusal`). A pinned or a tuned
+        pick is a measured choice, not certified here: its program's compile reads it."""
         offered = offered or functools.partial(self.remaining, ba)
         seen = set()
         while config not in seen and (spilling := report.certified(self, ba, config)):
@@ -810,6 +811,8 @@ class KernelOp(tokamax.Op):
             if decided is not None and stepped == decided:
                 return decided
             config = stepped
+        if config in seen and self.keeps(ba, config):
+            report.keep_refusal(self, ba, config)
         return config
 
     def ladder(self, ba: tokamax.BoundArguments, config: Hashable) -> tuple[Hashable, ...]:
@@ -850,6 +853,21 @@ class KernelOp(tokamax.Op):
         """The config the launch's derivation offers `ba` now, its refusals read (`_get_heuristics_config`'s);
         None where it offers none (a template's, `Template.remaining`)."""
         return self._get_heuristics_config(ba)
+
+    def keeps(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
+        """Whether the launch's derivation offers `config` again past its refusal, so no program is traced or
+        lowered afresh for it (`report.keep_refusal`): none, unless an op whose derivation reads its operands'
+        shapes alone states it (`offered_again`, `norm_swiglu._Rows`'). A settle asks it after the trace that
+        bound `ba` ended, where a derivation reading its operands' values (a grouped GEMM's group sizes) would
+        read that trace's tracers (test_compile_ahead's: UnexpectedTracerError)."""
+        return False
+
+    def offered_again(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
+        """`keeps` for an op whose derivation reads its operands' shapes alone: no rung above `config`
+        (`rungs`) and no ladder below it (`ladder`) to step to, and what it offers now (`remaining`, its
+        refusals read) `config` itself, as a block no refusal is read for offers it."""
+        return (next(iter(self.rungs(ba, config)), None) is None and not self.ladder(ba, config)
+                and self.remaining(ba) == config)
 
     def emitted(self, config: Hashable, kernel: str) -> Hashable:
         """What the kernel named `kernel` reads of `config` as it is emitted, its identity's part beside its
@@ -1672,6 +1690,29 @@ path (`_verdicts_path`: a compile target's in the compilation cache the process 
 the store holds them (`encoded`)."""
 
 
+_READ_AT: dict[tuple[int, str], int | None] = {}
+"""The modification time each store was at as a cache of it (`_VERDICTS`, `_CHOICES`) last read or wrote it,
+by that cache and the store's path: a store another writer changed since (a shared cache's bundle merged into
+it, tests/remote_cache.py) is read again (`_current`)."""
+
+
+def _modified(path: str) -> int | None:
+    """`path`'s modification time in nanoseconds, None where no store is there yet: a store is replaced whole
+    (`write_atomically`), never removed."""
+    return os.stat(path).st_mtime_ns if os.path.exists(path) else None
+
+
+def _current(cache: dict[str, dict[str, _records.JSON]], path: str, key_field: str, value_field: str
+             ) -> dict[str, _records.JSON]:
+    """`cache`'s entries of the store at `path`, read from it where `cache` holds none or the store changed
+    since it was read (`_READ_AT`), under `_LOADING`."""
+    if path not in cache or _READ_AT.get((id(cache), path)) != _modified(path):
+        read_at = _modified(path)
+        cache[path] = _indexed_entries(_stored(path), key_field, value_field)
+        _READ_AT[(id(cache), path)] = read_at
+    return cache[path]
+
+
 _KEPT_IN: contextvars.ContextVar[str | None] = _cache.untraced(
     contextvars.ContextVar("verdicts_kept_in", default=None))
 """The directory a block keeps the verdicts in in place of the compilation cache's (`verdicts_kept_in`)."""
@@ -1714,9 +1755,7 @@ def _stored_entry(cache: dict[str, dict[str, _records.JSON]], key_field: str, va
     try:
         if found is None:
             with _LOADING:
-                if path not in cache:
-                    cache[path] = _indexed_entries(_stored(path), key_field, value_field)
-                found = cache[path].get(key)
+                found = _current(cache, path, key_field, value_field).get(key)
         if found is None:
             return None
         if sealed:
@@ -1748,9 +1787,9 @@ def _store_entries(cache: dict[str, dict[str, _records.JSON]], key_field: str, v
         added = [{key_field: key, value_field: value} for key, value in written.items()]
         write_atomically(dest, json.dumps({"target": target, "data": [*kept, *added]}))
         with _LOADING:
-            if dest not in cache:
-                cache[dest] = _indexed_entries(kept, key_field, value_field)
-            cache[dest].update(written)
+            # The store as written, read again only where another writer changes it (`_current`).
+            cache[dest] = _indexed_entries([*kept, *added], key_field, value_field)
+            _READ_AT[(id(cache), dest)] = _modified(dest)
 
 
 def stored_verdict(target: str, key: str) -> Rebuilt | None:

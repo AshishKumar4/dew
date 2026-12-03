@@ -93,7 +93,6 @@ A model defined where no import path reaches it, in `__main__` or inside a funct
 
 A model written in Flax NNX trains through Flax's own bridge, `flax.nnx.bridge.ToLinen`, which turns an NNX module into a Linen one with its parameters, its other state (a `BatchNorm`'s `batch_stats`) and its random streams (the `dropout` stream an objective passes to `apply`). The bridge runs the module's `__call__`, which is all `DiffusionObjective` calls on a denoiser: `bridge.ToLinen(MyDenoiser, args=(channels,))` is the model. `LMObjective` reads a model's logits by its `logits` method where it has one and by its own forward otherwise (`dew.nn.protocols.forward_method`), so an NNX language model whose `__call__` returns its logits trains through the bridge too; a Linen class over the bridge only states what `LMObjective` asks of a token model beside them, such as `causal`:
 
-<!-- not run: a fragment; MyNNXLanguageModel and vocab_size are your NNX model's -->
 ```python
 from flax.nnx import bridge
 

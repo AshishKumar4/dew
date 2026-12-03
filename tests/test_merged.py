@@ -342,7 +342,7 @@ def test_a_padded_merge_compiles_as_one_launch(name, cases):
     compile-only Ampere, Hopper and Blackwell GPUs in one process per GPU, pinned where Pallas Triton serves
     a generation unpinned (`_mosaic_served`), across: value widths 80, 96,
     100, 128 and 192 (predicated coalesced GMEM loads/stores); a `jax.vmap` batch of three splits (beside
-    nothing but the one transpose that folds it, every launch typed by `assembled.launched_thunks`);
+    nothing but the one transpose that folds it, every launch typed by `assembled.executable_thunks`);
     `merged_finished` with and without `Initial`, and of a call that reads a row of no mass NaN (row 14204);
     and long splits of 64 and 256 slices (row 8439)."""
     from fla_gdn_support import KernelCase

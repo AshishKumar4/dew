@@ -3,14 +3,19 @@ token budget after steps that drop the rows that do not fit, so its order is eac
 read each its own stream (`dew.data.dataset.StepPhases`), opened at the step the phase before it ends, its
 position saved and resumed as its own; every batch says the phase it was read in (`dew.batch.PHASE`)."""
 
+import contextlib
 import dataclasses
 import itertools
+import json
+import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import phase_device_worker
 import pytest
 from affine_run import FEATURES, Affine
 from test_chain_compile import Tokens
@@ -24,11 +29,13 @@ from test_data_mixtures import (
     taken,
 )
 
+from dew import _position
 from dew.batch import PHASE, VALID_ROWS, Phase
-from dew.data import Memory, Phase as DataPhase, Steps, mix, phases
+from dew.data import Memory, Phase as DataPhase, Steps, Tokens as Committed, mix, phases
 from dew.data.compile import compile
-from dew.data.dataset import Checkpointable, Closeable, DataPartition
-from dew.data.pipeline import Pipeline
+from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader, Ramp, StepPhases
+from dew.data.pipeline import DeviceStep, Pipeline
+from dew.data.ramp import RampedStream, ramped
 from dew.mesh import LayoutRefused
 from dew.objectives.base import Aux, Objective
 from dew.training import Checkpoints, Layout, Trainer, TrainerAdvanced
@@ -740,6 +747,62 @@ def test_a_corpus_a_phase_reads_a_prefix_of_continues_in_the_next_where_the_pref
     assert taken(loader.train(DataPartition()), 3) == [[1000, 1001], [1002, 1003], [1004, 1005]]
 
 
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_corpus_read_through_two_passes_of_a_prefix_continues_in_the_next_phase_at_each_pass_of_it(read):
+    """One corpus of eight records its first phase reads two passes of the first two of (`take(2).repeat()`),
+    a step of two each, and its next phase reads whole, repeated: each pass of the prefix is its records in
+    that pass of the whole, so the next phase reads the first pass on from its third record and the second
+    pass past its first two, every record of each pass trained once (row 15073: the prefix's four rows were
+    four places of the whole, and the next phase read on from its fifth record, its third and fourth never
+    trained)."""
+    rows = Memory(Indexed(1, 8))
+    loader = compile(phases(DataPhase(Pipeline(rows, name="a").take(2).repeat().batch(2), Steps(2)),
+                            DataPhase(Pipeline(rows, name="a").repeat().batch(2))), read=read, loading=READ)
+    assert taken(loader.train(DataPartition()), 9) == [
+        [1000, 1001], [1000, 1001], [1002, 1003], [1004, 1005], [1006, 1007], [1002, 1003], [1004, 1005],
+        [1006, 1007], [1000, 1001]]
+
+
+@pytest.mark.parametrize("read", ["memory", "indexed"])
+def test_a_corpus_read_through_prefixes_spelled_otherwise_continues_at_the_pass_each_left(read):
+    """One corpus of eight records read two passes of its first two (`take(2)`), then one pass of them
+    spelled `take(4).take(2)`, which reads the same two a pass, then whole: the second phase reads the third
+    pass of the two, the fewest any of its bounds keeps, and the whole read then trains the rest of each of
+    the three passes and the fourth from its start (review of row 15073: by its first bound's four, the
+    second phase read the second pass again, and the whole read the first pass's third and fourth as
+    trained)."""
+    rows = Memory(Indexed(1, 8))
+    loader = compile(phases(DataPhase(Pipeline(rows, name="a").take(2).repeat().batch(2), Steps(2)),
+                            DataPhase(Pipeline(rows, name="a").take(4).take(2).repeat().batch(2), Steps(3)),
+                            DataPhase(Pipeline(rows, name="a").repeat().batch(2))), read=read, loading=READ)
+    rest = [[1002, 1003], [1004, 1005], [1006, 1007]]
+    assert taken(loader.train(DataPartition()), 13) == [[1000, 1001]] * 3 + rest * 3 + [[1000, 1001]]
+
+
+@pytest.mark.parametrize(("bounds", "steps", "expected"), [
+    # The first three of the first four a pass, four rows (a pass and a row of the second), then whole.
+    ((4, -1), 2, [[1000, 1001], [1002, 1000], [1003, 1004], [1005, 1006], [1007, 1001], [1002, 1003]]),
+    # All but one of a take of more than it holds: seven a pass, eight rows, then whole from the eighth.
+    ((12, -1), 4, [[1000, 1001], [1002, 1003], [1004, 1005], [1006, 1000], [1007, 1001], [1002, 1003]]),
+], ids=["of a take", "of a take past its records"])
+def test_a_corpus_read_through_a_take_of_all_but_one_continues_past_each_record_it_read(bounds, steps,
+                                                                                        expected):
+    """One corpus of eight records read through a take of all but one of what reaches it, after a take of
+    four or of twelve, past its first pass, then whole: the whole read goes on at the first record of its
+    first pass the bound left and passes over those of its second pass the bound read, each record of each
+    pass trained once (review of row 15073: a bound that keeps all but some of what reaches it keeps those
+    that reach it less them, of the whole's records where a bound before keeps more, not a count of its
+    own)."""
+    rows = Memory(Indexed(1, 8))
+    bounded = Pipeline(rows, name="a")
+    for bound in bounds:
+        bounded = bounded.take(bound)
+    whole = Pipeline(rows, name="a").repeat().batch(2)
+    loader = compile(phases(DataPhase(bounded.repeat().batch(2), Steps(steps)), DataPhase(whole)),
+                     read="indexed", loading=READ)
+    assert taken(loader.train(DataPartition()), len(expected)) == expected
+
+
 def _texts(stream, steps: int) -> list[list[int]]:
     """The one-token records of each of `steps` batches of `stream`, by their token."""
     return [np.asarray(batch["text"])[:, 0].tolist() for batch in itertools.islice(stream, steps)]
@@ -870,3 +933,686 @@ def test_a_phase_continuing_a_corpus_under_a_repeat_its_phases_share_reads_it_on
     loader = compile(read_as, read=read, loading=READ)
     steps = taken(loader.train(DataPartition()), 3)
     assert all(1000 <= record < 1016 for step in steps[1:] for record in step), steps
+
+
+def tagged(row: dict) -> dict:
+    """`row` as the second phase reads it, its id ten thousand on."""
+    return {**row, "id": row["id"] + 10_000}
+
+
+def ramped_phases(case: str, until: int) -> Loader:
+    """Two phases under a batch ramp from two records a step to four over the first eight: one corpus read
+    in batches of four, the second phase's records tagged (`tagged`), the first until `until` steps; or, for
+    `case` "mix", four corpora mixed in turn until `until` steps, then the third alone."""
+    if case == "mix":
+        members = [Pipeline(Memory(Indexed(tag, 64)), name=name) for tag, name in enumerate("abcd", start=1)]
+        first, second = mix(members).batch(4), members[2].batch(4)
+    else:
+        corpus = Pipeline(Memory(Indexed(1, 64)), name="a")
+        first, second = corpus.batch(4), corpus.map(tagged).batch(4)
+    loader = compile(phases(DataPhase(first, until=Steps(until)), DataPhase(second)), read="memory",
+                     loading=READ)
+    return ramped(loader, Ramp(start=2, increment=2, samples=8))
+
+
+def read_steps(build, state: bytes | None, steps: int, processes: int = 1) -> tuple[list, list[bytes]]:
+    """`steps` global steps a pool of `processes` reads from `state` (None, the start), each its records' ids
+    in the global order and its phase, and the position after it, which every share saves alike."""
+    shares = [build(DataPartition(index, processes)) for index in range(processes)]
+    for share in shares:
+        assert isinstance(share, RampedStream)
+        if state is not None:
+            share.set_state(state)
+    read, saved = [], []
+    for _ in range(steps):
+        batches = [next(share) for share in shares]
+        ids = (batch["id"] for batch in batches)
+        rows = [int(value) for held in zip(*ids, strict=True) for value in held]
+        assert len({batch[PHASE].index for batch in batches}) == 1
+        read.append((rows, batches[0][PHASE].index))
+        states = {share.get_state() for share in shares}
+        assert len(states) == 1
+        saved.append(states.pop())
+    return read, saved
+
+
+@pytest.mark.parametrize(("case", "until", "expected", "shortened"), [
+    # Ending inside the ramp's first stage, two records into a batch of four its order read: the phase's
+    # last step cut out of that batch, the rest of it none of the run's; the second phase reads the corpus
+    # on from record six, two a step until the ramp's eighth record, then four. A step shorter, the first
+    # phase ends at record four, and a restart after the third step reads the second from there, two a step.
+    ("corpus", 3, [([1000, 1001], 0), ([1002, 1003], 0), ([1004, 1005], 0), ([11006, 11007], 1),
+                   ([11008, 11009, 11010, 11011], 1), ([11012, 11013, 11014, 11015], 1)],
+     ([11004, 11005], 1)),
+    # Ending where the ramp reaches the run's batch, at its eighth record; a step shorter, at record six, and
+    # a restart after the fourth step reads the second phase from there, four a step.
+    ("corpus", 4, [([1000, 1001], 0), ([1002, 1003], 0), ([1004, 1005], 0), ([1006, 1007], 0),
+                   ([11008, 11009, 11010, 11011], 1), ([11012, 11013, 11014, 11015], 1)],
+     ([11006, 11007, 11008, 11009], 1)),
+    # The mix's first step draws one record of each of its first two corpora, none of the third, which the
+    # second phase reads from its first (its batch of four drew one of each).
+    ("mix", 1, [([1000, 2000], 0), ([3000, 3001], 1), ([3002, 3003], 1), ([3004, 3005], 1),
+                ([3006, 3007, 3008, 3009], 1)], None),
+], ids=["inside a stage", "with the ramp", "a corpus the steps drew none of"])
+def test_phases_under_a_ramp_end_after_the_ramps_steps(case, until, expected, shortened):
+    """Phases under a batch ramp (`ramped_phases`): the first ends after its steps as the ramp cuts them,
+    not after that many batches of four, and the second reads its corpora on from the records the first
+    read, at the ramp's own stage, no step reading two phases' records (row 5401). One process or two read
+    those steps, every share saving one position after each: its records, the phases it finished with
+    their ends, no restart's shift. Saved after any step, a read resumes there exactly, the phase of each
+    step its own, and saved again once restored, before a read, it is the same place (not that of the
+    batch start a resume reopens its phase at). A restart at a step (the relaxed contract, `restarted`)
+    reads the phase the run stands in again from its start, at the ramp's own steps. A run whose first
+    phase ends before a saved position refuses it, and restarts there in its second phase; a ramp over
+    phases of other batches is refused. An epoch of the first phase's corpus takes the ramp's steps: eight
+    records two a step, then four a step (the review of 415455000f, F7: it took the phases' batch's)."""
+    loader = ramped_phases(case, until)
+    build = loader.train
+    if case == "corpus":
+        assert loader.epoch_steps() == 8 // 2 + (64 - 8) // 4
+    read, saved = read_steps(build, None, len(expected))
+    assert read == expected
+    assert read_steps(build, None, len(expected), processes=2)[0] == expected
+    end = sum(len(rows) for rows, phase in expected if phase == 0)
+    for steps, state in enumerate(saved[:-1], start=1):
+        place = _position.read(state)
+        finished = expected[steps - 1][1]
+        assert place.records == sum(len(rows) for rows, _ in expected[:steps])
+        assert [record for _, record in place.completed] == [end] * finished and place.origin == 0
+        for processes in (1, 2):
+            assert read_steps(build, state, len(expected) - steps, processes)[0] == expected[steps:]
+        restored = build(DataPartition())
+        assert isinstance(restored, RampedStream)
+        restored.set_state(state)
+        assert restored.get_state() == state
+        restarting = build(DataPartition())
+        assert isinstance(restarting, RampedStream)
+        again, _ = read_steps(build, restarting.restarted(steps), len(expected) - steps)
+        assert [(len(rows), phase) for rows, phase in again] == [(len(rows), phase)
+                                                                 for rows, phase in expected[steps:]]
+        reread = [row for rows, phase in again if phase == finished for row in rows]
+        assert reread == [row for rows, phase in expected if phase == finished for row in rows][:len(reread)]
+        assert ([step for step in again if step[1] != finished]
+                == [step for step in expected[steps:] if step[1] != finished])
+    if shortened is not None:
+        # Its first phase a step shorter: the position after that phase's last step stands past its end.
+        shorter = ramped_phases(case, until - 1).train
+        refusing = shorter(DataPartition())
+        assert isinstance(refusing, RampedStream)
+        with pytest.raises(_position.PlanChanged):
+            refusing.set_state(saved[until - 1])
+        restarting = shorter(DataPartition())
+        assert isinstance(restarting, RampedStream)
+        assert read_steps(shorter, restarting.restarted(until), 1)[0] == [shortened]
+    corpus = Pipeline(Memory(Indexed(1, 64)), name="a")
+    other = compile(phases(DataPhase(corpus.batch(4), until=Steps(until)), DataPhase(corpus.batch(8))),
+                    read="memory", loading=READ)
+    with pytest.raises(TypeError):
+        ramped(other, Ramp(start=2, increment=2, samples=8)).train(DataPartition())
+
+
+def test_a_ramped_last_phase_of_a_short_order_ends_with_its_records():
+    """A phase of one step of a corpus, then a last phase of one record read once (`repeat(1)`) in batches
+    of four kept short (`drop_remainder=False`), under a batch ramp from two records a step: the last phase's
+    step holds its one record and a repeat marked as none, and the read ends there, on one process or two,
+    no step of repeats alone after it (as a ramp over one order ends at its records, `Loader.order_records`;
+    the review of 5c671b04e4, F3)."""
+    corpus, last = Pipeline(Memory(Indexed(1, 64)), name="a"), Pipeline(Memory(Indexed(5, 1)), name="e")
+    loader = compile(phases(DataPhase(corpus.batch(4), until=Steps(1)),
+                            DataPhase(last.repeat(1).batch(4, drop_remainder=False))), read="memory",
+                     loading=READ)
+    build = ramped(loader, Ramp(start=2, increment=2, samples=8)).train
+    for processes in (1, 2):
+        shares = [build(DataPartition(index, processes)) for index in range(processes)]
+        steps = [[next(share) for share in shares] for _ in range(2)]
+        held = [[(int(row), bool(valid)) for batch in step
+                 for row, valid in zip(batch["id"], batch.get(VALID_ROWS, [True] * len(batch["id"])),
+                                       strict=True)] for step in steps]
+        assert sorted(held[0]) == [(1000, True), (1001, True)]
+        assert sorted(row for row, valid in held[1] if valid) == [5000] and len(held[1]) == 2
+        for share in shares:
+            with pytest.raises(StopIteration):
+                next(share)
+
+
+def assert_trained_by_their_phases(report: dict) -> None:
+    """Each run of `phase_device_worker.runs` landed where plain SGD in NumPy lands over the batches its
+    phases read, each through its own phase's device step (`phase_device_worker.expected`: exact, every sum
+    the run takes exact in float32), and each run stopped and resumed where the run nobody stopped did."""
+    whole = {name: np.asarray(value) for name, value in report["whole"].items()}
+    expected = phase_device_worker.expected(list(whole))
+    assert_same(whole, {name: value.astype(np.float32) for name, value in expected.items()}, "NumPy's steps")
+    for run in (name for name in report if name.startswith("resumed")):
+        assert_same({name: np.asarray(value) for name, value in report[run].items()}, whole, run)
+
+
+@pytest.mark.parametrize("host", [False, True], ids=["devices", "host"])
+def test_phases_ending_in_their_own_device_steps_each_train_through_their_own(tmp_path, host):
+    """Three phases of batches of one shape, the first and the last ending in one device step that reads `a`
+    and crops `x`, the middle one in a step that reads `b` and keeps `x` whole: each phase's steps train
+    through its own device step, the step's variables on the devices or the host, as NumPy's steps over the
+    same batches do, two steps compiled for the three phases; stopped on either side of the first boundary,
+    the run resumes where the run nobody stopped lands (the pool's run, a field a phase's step reads placed
+    for it alone: `test_phases_ending_in_their_own_device_steps_each_train_through_their_own_in_a_pool`)."""
+    from recording import RecordingTracker
+
+    from dew.telemetry.records import StepCompiled
+
+    tracker = RecordingTracker()
+    report = phase_device_worker.runs(tmp_path, host=host, stops=() if host else phase_device_worker.STOPS,
+                                      tracker=tracker)
+    assert_trained_by_their_phases(report)
+    assert len([value for _, value in tracker.artifacts if isinstance(value, StepCompiled)]) == 2
+
+
+def test_phases_ending_in_their_own_device_steps_each_train_through_their_own_in_a_pool(tmp_path):
+    """The run of three phases ending in their own device steps on two processes, each placing its share of
+    each batch's rows, the next batches prefetched as each step runs: a batch of the next phase is placed
+    for its own phase's step, whose field the step before it never read, so each phase trains as NumPy's
+    steps do, the run nobody stopped and each run stopped on either side of the first boundary alike."""
+    from process_support import run_pool
+
+    for report in run_pool("phase_device_fit", tmp_path / "pool", 2,
+                           script=Path(phase_device_worker.__file__)):
+        assert_trained_by_their_phases(report)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Holds:
+    """A row step that states each row holds `field`, one value a row (`Declares`), which its chain then fixes
+    (`Loader.fields`)."""
+
+    field: str
+
+    def declared(self, facts):
+        from dew.data.facts import shaped
+
+        return shaped(facts, self.field, [])
+
+    def __call__(self, row):
+        return row
+
+
+def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through_its_own_steps(tmp_path):
+    """Two phases whose chains fix other fields, the second's holding `b` and no `a`, the field the first
+    one's device step reads: each phase's batches are held to their own chain's fields (`Produced`), the run
+    compiling the second phase's step at its boundary, as no step planned over the first's fields is of its
+    key; the second phase's step compiled ahead, as its caller asks, is laid out over the first batch its own
+    reader delivers (`later_phases`, `phase_batch`), holding `b` and no `a`; and a run stopped inside the
+    second phase and resumed checks its state against the batch it reads through the second phase's device
+    step, landing where the run nobody stopped lands."""
+    from dew.training.ahead import first_step_batch, later_phases, phase_key, step_batch
+
+    first = Memory({name: phase_device_worker.columns(0)[name] for name in ("x", "a")},
+                   identity="first").map(_Holds("a"), identity="holds-a@1").repeat().batch(8)
+    second = Memory({name: phase_device_worker.columns(1)[name] for name in ("x", "b")},
+                    identity="second").map(_Holds("b"), identity="holds-b@1").repeat().batch(8)
+    data = compile(phases(DataPhase(first.map(phase_device_worker.Scaled()), Steps(2)),
+                          DataPhase(second.map(phase_device_worker.Shifted()))), read="indexed", loading=READ)
+
+    def run(name: str) -> Trainer:
+        return checkpointed_trainer(phase_device_worker.Pooled(), 0.1, tmp_path / name)
+
+    whole = run("whole").fit(data, steps=5, log_every=100, checkpoint_every=None)
+    run("resumed").fit(data, steps=3, log_every=100, checkpoint_every=1)
+    resumed = run("resumed").fit(data, steps=5, log_every=100, checkpoint_every=None)
+    assert int(resumed.step) == 5
+    assert_same(parameters(whole), parameters(resumed), "resumed inside the second phase")
+
+    ahead, share = run("ahead"), DataPartition()
+    batch = first_step_batch(ahead, data, 5)
+    ((later, _, delivered),) = later_phases(ahead, data, share, 0, phase_key(ahead, share, batch)[0])
+    assert later == 1 and "b" in delivered and "a" not in delivered
+    state, _, _ = ahead.place()
+    ahead.phase_passes.at(delivered)
+    stepped = step_batch(ahead, delivered, share)
+    assert np.isfinite(float(ahead.compile(state, stepped)(state, stepped)[1]))
+
+
+def test_a_batch_is_placed_by_the_step_of_the_phase_it_was_read_in():
+    """Two phases' batches of one placed shape, a step compiled for the first phase's alone, which reads `a`
+    and not `b`: placement finds that step's mask by the phase a batch says it was read in, before it sets
+    the batch's host fields apart, so the first phase's batch leaves `b` on the host and the second's,
+    whose step has not compiled, is placed whole (`FitRun.placing`), whatever phase the loop stands in."""
+    from dew.distributed.batches import batch_signature, shard_batch, split_fields
+    from dew.training import MeshSpec
+    from dew.training._fit import FitRun
+    from dew.training.distributed import step_reads
+    from dew.training.phase_passes import PhasePasses
+    from dew.training.startup import Startup
+
+    mesh = MeshSpec().build()
+    rows = jax.device_count()
+    held = {name: phase_device_worker.columns(0)[name][:rows] for name in ("x", "a", "b")}
+    first, second = {**held, PHASE: Phase(0)}, {**held, PHASE: Phase(1)}
+    selected = PhasePasses(phase_device_worker.Pooled())
+    selected.read([(phase_device_worker.Scaled(),), (phase_device_worker.Shifted(),)])
+    device, _ = split_fields(shard_batch(mesh, first))
+    # A step's arguments as the trainer's: the moving state, the frozen tree, then the batch.
+    step = jax.jit(lambda state, frozen, batch, part: state + frozen + part + jnp.sum(
+        batch["x"][:, :2] * batch["a"][:, None, None]))
+    compiled = step.lower(jnp.zeros(()), jnp.zeros(()), device, jnp.int32(0)).compile()
+    # Published as the trainer publishes it, under the key of the step the loop selected for its batch.
+    run, signature = FitRun(0.0, Startup()), batch_signature(device)
+    selected.at(first)
+    run.reads[selected.key(signature)] = step_reads(compiled, signature)
+    kept, whole = (shard_batch(mesh, batch, run.placing(selected)) for batch in (first, second))
+    assert isinstance(kept["b"], np.ndarray) and isinstance(kept["a"], jax.Array)
+    assert all(isinstance(whole[name], jax.Array) for name in held)
+    assert kept[PHASE] == Phase(0) and whole[PHASE] == Phase(1)
+
+
+def committed_phases(first: int = 10**6, second: int = 10**6 + 1, *, elastic: bool = False):
+    """Three phases on the committed-token clock sharing `SHARED`, read each on its own stream (`StepPhases`):
+    the first with another corpus, its draws shuffled within windows of six after the mix, to `first`
+    committed tokens; the second with a third corpus, to `second`; the last with a fourth, on; each read
+    elastically where asked (`Pipeline.elastic`)."""
+    opening = mix([SHARED, member(2, endless=True)], weights=(0.5, 0.5)).shuffle(1, streamed=6)
+    middle = mix([SHARED, member(5, endless=True)], weights=(0.5, 0.5))
+    closing = mix([SHARED, member(3, endless=True)], weights=(0.25, 0.75))
+    if elastic:
+        opening, middle, closing = opening.elastic(), middle.elastic(), closing.elastic()
+    return phases(DataPhase(opening.batch(tokens=128), Committed(first)),
+                  DataPhase(middle.batch(tokens=128), Committed(second)), DataPhase(closing.batch(tokens=64)))
+
+
+@pytest.mark.parametrize("shares", [1, 2])
+def test_phases_on_the_committed_token_clock_read_per_share_end_where_a_commit_reaches_them(shares):
+    """Phases on the committed-token clock read per share, ended at the step whose commit reaches the first's
+    and the second's tokens at once, from the position that step's batch left, after the share had read two
+    batches past it (`StepPhases.ending`, as the trainer ends them): on every share the second phase reads
+    nothing, the third reads on, and each draw of the shared corpus the share trained is trained once
+    across the boundary, none lost to the batches read past it, whatever each share's own draws; the ended
+    position, saved again before any read, resumes as the read it was ended on; and it is refused by phases
+    that ended the second at other tokens, where the first's position before the end restores under them."""
+    from dew._position import STEP_PHASES, PlanChanged
+
+    loader = compile(committed_phases(), read="indexed", loading=READ)
+    held: list[list[int]] = []
+    for index in range(shares):
+        share = DataPartition(index, shares)
+        with own_streams(loader, share) as stream:
+            before, _ = read(loader, 4, stream)
+            place = stream.get_state()
+            read(loader, 2, stream)  # read past the step the run's commit ends the phases at, never trained
+        with own_streams(loader, share) as ending:
+            ended = ending.ending(ending.ending(place))
+            after, _ = read(loader, 20, ending)
+        saved = json.loads(ended)[STEP_PHASES]
+        assert [saved[name] for name in ("phase", "steps", "ends", "tokens")] == [2, 4, [4, 4],
+                                                                                   [10**6, 10**6 + 1]]
+        assert {phase for _, phase in before} == {Phase(0)} and {phase for _, phase in after} == {Phase(2)}
+        with own_streams(loader, share) as resumed:
+            resumed.set_state(ended)
+            assert json.loads(resumed.get_state()) == json.loads(ended), "saved again before any read"
+            assert read(loader, 20, resumed)[0] == after
+            # Rewound to the boundary on the stream that read on past it, it reads the third phase again.
+            resumed.set_state(ended)
+            assert read(loader, 20, resumed)[0] == after
+        first, _, last = shared_by_phase(first_pass(before + after, len(KEPT) // shares - 4))
+        assert first and last and not set(first) & set(last)
+        held.append(first + last)
+        with own_streams(compile(committed_phases(second=10**6 + 2), read="indexed", loading=READ),
+                         share) as moved, pytest.raises(PlanChanged):
+            moved.set_state(ended)
+        earlier = compile(committed_phases(first=10**5, second=10**5 + 1), read="indexed", loading=READ)
+        with own_streams(earlier, share) as before_its_end:
+            before_its_end.set_state(place)
+        # No reader's position inside a phase it has read, or at a boundary that states no tokens its
+        # finished phases ended by: damaged, whatever its plan.
+        inside, untokened = json.loads(place), json.loads(ended)
+        inside[STEP_PHASES]["position"] = None
+        del untokened[STEP_PHASES]["tokens"]
+        for damage in (inside, untokened):
+            with own_streams(loader, share) as damaged, pytest.raises(_position.MalformedPosition):
+                damaged.set_state(json.dumps(damage).encode())
+    trained = sorted(itertools.chain(*held))
+    assert len(trained) == len(set(trained))
+    if shares == 1:
+        assert trained == KEPT[:len(trained)]
+
+
+@contextlib.contextmanager
+def own_streams(loader, share: DataPartition) -> Iterator[StepPhases]:
+    """`loader`'s training read of `share`, phases read each on its own stream, closed after."""
+    stream = loader.train(share)
+    assert isinstance(stream, StepPhases)
+    try:
+        yield stream
+    finally:
+        stream.close()
+
+
+def shared_by_phase(batches) -> tuple[list[int], list[int], list[int]]:
+    """The ids of `SHARED` each of three phases of `batches` trains, in order."""
+    by_phase: tuple[list[int], list[int], list[int]] = ([], [], [])
+    for ids, phase in batches:
+        by_phase[phase.index].extend(row for row in ids if row // 1000 == 1)
+    return by_phase
+
+
+def assert_switched_where_committed(report: dict) -> None:
+    """A run of `phase_device_worker.token_runs`: its commit at its step `reach` reached both its first and
+    its second phase's tokens, so its saved position ended both there, the second reading nothing; it landed
+    where phases switching from its first to its last at that step on the step clock land, and each run
+    stopped before, at or after that step and resumed where the run nobody stopped landed, bit for bit; one
+    resumed by phases whose first ends at tokens its commits had passed starts its data again, the first
+    phase ended where it resumes, not a step later."""
+    reach, end, committed = report["reach"], report["end"], report["committed"]
+    assert committed[reach - 2] < end - 1 <= end <= committed[reach - 1]
+    # Resumed by phases whose first ends past where the run's commits stood, its data started again there.
+    assert report["moved"]["ends"][0] == report["moved"]["stop"]
+    # Resumed exactly at that step: by phases whose third, which it never read, mixes another corpus; and
+    # refused by phases whose first ends at other tokens, or whose second, which it passed, reads otherwise.
+    assert report["swapped"][0] == report["swapped"][1]
+    assert len(report["refused"]) == 2
+    assert report["saved"]["ends"] == [reach, reach] and report["saved"]["tokens"] == [end - 1, end]
+    whole = {name: np.asarray(value) for name, value in report["whole"].items()}
+    assert_same(whole, {name: np.asarray(value) for name, value in report["switched"].items()},
+                "the schedule against phases switching where its commits did")
+    for run in (name for name in report if name.startswith("resumed")):
+        assert_same({name: np.asarray(value) for name, value in report[run].items()}, whole, run)
+
+
+@pytest.mark.parametrize("accumulation", [1, 2])
+def test_phases_on_the_committed_token_clock_read_per_share_train_as_phases_switching_where_commits_did(
+        tmp_path, accumulation):
+    """Three phases on the committed-token clock read each on its own stream, sharing a corpus, the first
+    ending in a device step that reads `a`, the others in one that reads `b`, whose second ends a token after
+    the first: the step whose commit reaches the first's tokens ends both, under updates of one or two steps,
+    and the run lands where phases switching at that step on the step clock land; stopped an update before
+    it, at it, or an update after it, and resumed, it lands where the run nobody stopped does, its start
+    reading the batch of the phase it reads on in, through that phase's device step, its input named from
+    it (`Committing`) (`phase_device_worker.token_runs`)."""
+    assert_switched_where_committed(phase_device_worker.token_runs(tmp_path, accumulation))
+
+
+def test_phases_on_the_committed_token_clock_read_per_share_switch_together_in_a_pool(tmp_path):
+    """`phase_device_worker.token_runs` on two processes, each reading its own share, so each share's draws
+    stand apart: every process ends its phases at the step the pool's commit reaches their tokens, and lands
+    where phases switching there do, resumed or not."""
+    from process_support import run_pool
+
+    script = Path(phase_device_worker.__file__)
+    for report in run_pool("token_phase_fit", tmp_path / "pool", 2, script=script):
+        assert_switched_where_committed(report)
+
+
+def assert_made_where_entered(report: dict) -> None:
+    """A process's runs of `phase_device_worker.lazy_runs`: the run of two steps made the first phase's reader
+    alone; the run of seven, saving every two steps, made each phase's it entered once, in order, the second's
+    among them, none made again after it left it; a pool refused phases another process reads otherwise at
+    its start, having made none of its later phases' readers."""
+    assert report["short"] == {"step": 2, "made": [0]}
+    long = report["long"]
+    assert long["step"] == 7 and long["made"][:2] == [0, 1] and long["made"] == sorted(set(long["made"]))
+    if "refused" in report:
+        assert report["refused"]["error"] is not None and set(report["refused"]["made"]) <= {0}
+
+
+def test_a_run_of_phases_read_per_share_makes_a_phases_reader_where_it_enters_it(tmp_path):
+    """A run of three phases read each on its own stream, each phase's reader its loader's own made through
+    a factory the test lists (`phase_device_worker.made_where_entered`): where the phases end and what they
+    read are their loaders' statements (`Loader.stated`), so a run of two steps makes no later phase's
+    reader, and a run that enters the second makes its reader once there and the first's not again, saving
+    every two steps (`phase_device_worker.lazy_runs`)."""
+    assert_made_where_entered(phase_device_worker.lazy_runs(tmp_path))
+
+
+def test_a_pool_of_phases_read_per_share_agrees_what_each_reads_before_it_makes_their_readers(tmp_path):
+    """`phase_device_worker.lazy_runs` on two processes: the pool agrees what every phase reads off their
+    loaders' statements, with no later phase's reader made, so each process's runs make the readers of the
+    phases it enters alone; and phases whose third reads another corpus on each process are refused at the
+    start, none of their later phases' readers made."""
+    from process_support import run_pool
+
+    script = Path(phase_device_worker.__file__)
+    for report in run_pool("lazy_phase_fit", tmp_path / "pool", 2, script=script):
+        assert "refused" in report
+        assert_made_where_entered(report)
+
+
+def test_a_phases_loader_states_what_its_opened_read_states(tmp_path):
+    """Each phase's loader states, before its reader is made, what that reader states once made
+    (`Loader.stated`): its identity and where it ends, read per share and in one global order, ending and
+    endless, through a host step, on one share and on each of two."""
+    from dew.data.dataset import stream_ends, stream_identity
+
+    records = {"x": np.arange(64.0)}
+    loaders = [*compile(shared_phases(), read="indexed", loading=READ).phases,
+               *compile(committed_phases(), read="streamed", loading=READ).phases,
+               compile(Memory(records, identity="global").batch(8), read="indexed", loading=READ),
+               compile(Memory(records, identity="endless").repeat().batch(8).map(phase_device_worker.handed),
+                       read="indexed", loading=READ)]
+    shares = (DataPartition(), DataPartition(0, 2), DataPartition(1, 2))
+    for loader, share in itertools.product(loaders, shares):
+        assert loader.stated is not None
+        reader = loader.train(share)
+        try:
+            assert loader.stated(share) == (stream_identity(reader), stream_ends(reader)), (loader, share)
+        finally:
+            if isinstance(reader, Closeable):
+                reader.close()
+
+
+def test_phases_read_per_share_around_one_in_one_order_resume_on_their_own_shares_as_read(tmp_path):
+    """Two processes reading phases each on its own stream, the first per share and the third continuing the
+    corpus they share from each share's own draws, around a second read in one global order: a position
+    saved inside the second phase holds each share's draws apart, so read back as a checkpoint reads it each
+    share resumes its own and reads on as the read nobody stopped does, through the third phase, and a share
+    of one process is refused it as a topology another than the one that wrote it
+    (`phase_positions_worker`)."""
+    import phase_positions_worker
+    from process_support import run_pool
+
+    reports = run_pool("mixed_order_positions", tmp_path / "pool", 2,
+                       script=Path(phase_positions_worker.__file__))
+    assert reports[0]["whole"][-1][1] == 2, "the read reaches its third phase"
+    assert reports[0]["whole"] != reports[1]["whole"], "the shares read apart"
+    for report in reports:
+        assert "refused" not in report, report.get("refused")
+        assert report["head"] + report["rest"] == report["whole"]
+        assert report["one process"] == ["topology"]
+
+
+@pytest.mark.parametrize("elastic", [False, True], ids=["per share", "elastic"])
+def test_phases_on_the_token_clock_saved_at_a_boundary_resume_on_another_process_count_where_elastic(
+        tmp_path, elastic):
+    """Two processes reading phases on the committed-token clock, ended at the step whose commit reaches the
+    first's and the second's tokens and saved there, the third read nothing of: read back as a checkpoint
+    reads it, each process's share resumes its own, and a share of one process resumes it where every phase
+    read elastically, reading on in the third phase, and is refused it as another topology where the first
+    was read per share (`phase_positions_worker.boundary_positions`)."""
+    import phase_positions_worker
+    from process_support import run_pool
+
+    mode = "elastic_boundary_positions" if elastic else "boundary_positions"
+    reports = run_pool(mode, tmp_path / "pool", 2, script=Path(phase_positions_worker.__file__))
+    for report in reports:
+        assert report["own"]
+        assert report["one process"] == ([2, 2] if elastic else ["topology"])
+
+
+def test_a_boundary_rewound_on_a_stream_that_read_past_it_keeps_its_own_process_count():
+    """A phase read per share, then one read in one global order, on the committed-token clock, ended after
+    three steps: the boundary's position, holding no reader's, is its share's (`dew._position.translates`),
+    as the per-share phase it left was; rewound to it on the stream that read a batch of the global phase,
+    and saved again before any read, it is the same position, its share's still, not the global reader's it
+    retired."""
+    from dew._position import translates
+
+    middle = Pipeline(Memory(Indexed(7, 64)), name="middle").repeat().batch(8)
+    loader = compile(phases(DataPhase(source(1), Committed(10**6)), DataPhase(middle)), read="indexed",
+                     loading=READ)
+    with own_streams(loader, DataPartition()) as stream:
+        read(loader, 3, stream)
+        place = stream.get_state()
+    with own_streams(loader, DataPartition()) as stream:
+        boundary = stream.ending(place)
+        read(loader, 1, stream)
+        stream.set_state(boundary)
+        resaved = stream.get_state()
+    assert json.loads(resaved) == json.loads(boundary) and not translates(resaved)
+
+
+class _RejectedOn(phase_device_worker.Pooled):
+    """`phase_device_worker.Pooled` whose loss is not finite on a batch holding the record `rejected`, as a
+    dynamic loss scale rejects an overflowing step."""
+
+    def __init__(self, rejected: int):
+        super().__init__()
+        self.rejected = rejected
+
+    def loss(self, variables, batch, step):
+        loss, aux = super().loss(variables, batch, step)
+        return jnp.where(jnp.any(batch["id"] == self.rejected), jnp.inf, loss), aux
+
+
+def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_of_other_device_steps_begins():
+    """Two phases of one batch under a batch ramp, the second cropping no positions where the first crops
+    to two, beginning at step 2 while the ramp still reads eight rows: a rejected step 0 leaves step 1
+    alone in its window, which the second phase's first step drops as a stage of its own begins there
+    (`RampedStream.stages`, `PhasedStream.staged_at`), so no update is made through step 2, steps 2 and 3
+    make one and 4 and 5, of sixteen rows, the next, no update pooling two programs' microbatches."""
+    def chain(tag: int, step: DeviceStep) -> Pipeline:
+        # Each phase's records its own, so the rejected record is the first phase's alone.
+        columns = {name: phase_device_worker.columns(tag, 64, tag)[name] for name in ("x", "a", "b", "id")}
+        return Memory(columns, identity=f"corpus{tag}").repeat().batch(16).map(step)
+
+    def data() -> Loader:
+        return ramped(compile(phases(DataPhase(chain(0, phase_device_worker.Scaled()), Steps(2)),
+                                     DataPhase(chain(1, phase_device_worker.Shifted()))),
+                              read="indexed", loading=READ), Ramp(start=8, increment=8, samples=32))
+
+    stream = data().train(DataPartition(window=2))
+    assert isinstance(stream, RampedStream)
+    try:
+        first = next(stream)
+    finally:
+        stream.close()
+    def trainer() -> Trainer:
+        return Trainer(_RejectedOn(int(first["id"][0])), optax.sgd(0.125), key=jax.random.key(0),
+                       accumulation=2, advanced=TrainerAdvanced(dynamic_scale=True,
+                                                                layout=Layout(min_shard=1, tolerance=1.0)))
+
+    # Through step 2, no update: step 1's window was dropped where the second phase began.
+    assert int(trainer().fit(data(), steps=3, log_every=100).updates) == 0
+    state = trainer().fit(data(), steps=6, log_every=100)
+    assert (int(state.step), int(state.updates)) == (6, 2)
+
+
+def test_each_later_phase_planned_off_the_loop_is_the_step_its_boundary_takes_whatever_its_rows():
+    """Three phases on one process, the first cropping `x`, the second and the third shifting it with one
+    step object, at eight rows and then sixteen: each later phase's step is planned on a thread of its own,
+    over the run's first batch laid out at its rows (`laid_like`), by its own key, its batch's shapes beside
+    its pass count and device steps (`LaterPlans`, `phase_key`), and each boundary takes the executable
+    planned for it, the loop's thread compiling none of
+    those programs once the planning began, the planning thread joined as the fit returns (row 5400: a plan
+    kept by its program alone served the second phase's rows, the third compiling at its boundary)."""
+    heard: list[tuple[str, str | None]] = []
+
+    def compiled(event: str, seconds: float, **fields) -> None:
+        if event == "/jax/core/compile/backend_compile_duration":
+            heard.append((threading.current_thread().name, fields.get("fun_name")))
+
+    def chain(tag: int, step: DeviceStep, rows: int) -> Pipeline:
+        columns = {name: phase_device_worker.columns(tag, 64, tag)[name] for name in ("x", "a", "b", "id")}
+        return Memory(columns, identity=f"corpus{tag}").repeat().batch(rows).map(step)
+
+    shifted = phase_device_worker.Shifted()
+    data = compile(phases(DataPhase(chain(0, phase_device_worker.Scaled(), 8), Steps(2)),
+                          DataPhase(chain(1, shifted, 8), Steps(4)), DataPhase(chain(2, shifted, 16))),
+                   read="indexed", loading=READ)
+    trainer = Trainer(phase_device_worker.Pooled(), optax.sgd(0.125), key=jax.random.key(0),
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+    jax.monitoring.register_event_duration_secs_listener(compiled)
+    try:
+        assert int(trainer.fit(data, steps=6, log_every=100).step) == 6
+    finally:
+        jax.monitoring.unregister_event_duration_listener(compiled)
+    off = [index for index, (thread, _) in enumerate(heard) if thread.startswith("dew-later-phases")]
+    assert off, "the later phases' steps are planned off the loop"
+    assert not [thread for thread in threading.enumerate() if thread.name.startswith("dew-later-phases")]
+    planned = {name for thread, name in heard if thread.startswith("dew-later-phases")}
+    assert [name for thread, name in heard[off[0]:]
+            if not thread.startswith("dew-later-phases") and name in planned] == []
+
+
+class _Gate:
+    """A gate the test holds: what is asked through it (`asked`) waits until it opens (`opened`), as a stream
+    that has not sent its next record, or a host step waiting on a store, does."""
+
+    def __init__(self):
+        self.asked, self.opened = threading.Event(), threading.Event()
+
+    def passed(self) -> None:
+        self.asked.set()
+        self.opened.wait()
+
+
+def _gated_rows(gate: _Gate | None, tag: int) -> Callable[[], Iterator[dict]]:
+    """An iterator factory of `phase_device_worker.columns`' rows, endless, each through `gate` if given."""
+    columns = {name: phase_device_worker.columns(tag, 64, tag)[name] for name in ("x", "a", "b")}
+
+    def rows() -> Iterator[dict]:
+        for index in itertools.count():
+            if gate is not None:
+                gate.passed()
+            yield {name: column[index % 64] for name, column in columns.items()}
+
+    return rows
+
+
+@dataclasses.dataclass(frozen=True)
+class _GatedStep:
+    """A host step that waits on its `gate` before it hands its batch on."""
+
+    gate: _Gate
+
+    def __call__(self, batch):
+        self.gate.passed()
+        return batch
+
+
+@pytest.mark.parametrize("fed", ["iterator", "host step"])
+def test_a_run_ending_before_a_phase_that_waits_reads_none_of_it_and_returns(fed):
+    """Two phases, the second ending in other device steps and waiting on a gate the test holds before it
+    hands anything, fed by an iterator that waits on it, or by records in memory through a host step that
+    does; a phase the run of two steps never enters: the run runs no reader, source or step of it, its step
+    planned off the loop over the first batch laid out at its rows (`laid_like`), so it returns, leaving no
+    planning thread; a plan that read the phase's own first batch would have waited on the gate, holding
+    the run's end."""
+    from dew.data import from_iter
+
+    gate = _Gate()
+    first = from_iter(_gated_rows(None, 0)).batch(8).map(phase_device_worker.Scaled())
+    if fed == "iterator":
+        second = from_iter(_gated_rows(gate, 1)).batch(8)
+    else:
+        second = Memory({name: phase_device_worker.columns(1, 64, 1)[name] for name in ("x", "a", "b")},
+                        identity="gated").repeat().batch(8).map(_GatedStep(gate))
+    data = compile(phases(DataPhase(first, Steps(100)),
+                          DataPhase(second.map(phase_device_worker.Shifted()))), loading=READ)
+    trainer = Trainer(phase_device_worker.Pooled(), optax.sgd(0.125), key=jax.random.key(0),
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+    returned, steps = threading.Event(), []
+
+    def fit() -> None:
+        try:
+            steps.append(int(trainer.fit(data, steps=2, log_every=100).step))
+        finally:
+            returned.set()
+            gate.asked.set()
+
+    running = threading.Thread(target=fit)
+    running.start()
+    try:
+        gate.asked.wait()
+        read = not returned.is_set()
+    finally:
+        # Opened whichever came first, so a run that waits on it ends too.
+        gate.opened.set()
+        running.join()
+    assert not read, "the run ran a reader of the phase it never entered"
+    assert steps == [2]
+    assert not [thread for thread in threading.enumerate() if thread.name.startswith("dew-later-phases")]

@@ -1,5 +1,6 @@
 """A run whose looped model runs a count of passes a phase of its data (`PhasePasses`, `Trainer`'s
-`phase_passes`): each phase's step compiled with its own count over the one state.
+`phase_passes`): each phase's step compiled with its own count over the one state, and the device steps
+each phase's batch runs inside it (`PhasePasses.devices`), read off the phase a batch says it was read in.
 
 A curriculum over a looped model's depth grows its pass count as its data moves on, one or two passes
 while it learns the task's shape, more once it can use them. Each phase's step is the objective's own with
@@ -17,7 +18,7 @@ import itertools
 import math
 from collections.abc import Collection, Hashable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from typing import ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 import numpy as np
 from flax import linen as nn
@@ -26,6 +27,9 @@ from dew._records import JSON
 from dew.batch import PHASE, Batch
 from dew.nn.protocols import Looped, Looping
 from dew.objectives.base import Objective
+
+if TYPE_CHECKING:
+    from dew.data.pipeline import DeviceStep
 
 
 class Holding[L, E](Protocol):
@@ -62,9 +66,16 @@ def trained_counts(saved: list[JSON], counts: list[JSON]) -> list[JSON]:
     return [None if held is None else count for held, count in zip(saved, counts, strict=False)]
 
 
-def _phase(batch: Batch) -> int:
-    """The phase `batch` was read in: its host `PHASE`'s index, 0 where its data has none."""
+def phase_of(batch: Batch) -> int:
+    """The phase `batch` was read in: its host `PHASE`'s index, 0 where its data has none (a loader's that
+    marks no phase, its one phase's)."""
     return batch[PHASE].index if PHASE in batch else 0
+
+
+def _identity(steps: Sequence[DeviceStep]) -> tuple[int, ...]:
+    """What tells a phase's device steps apart (`PhasePasses.devices`): each step's object, as a program that
+    runs them is kept by (`Objective.program`'s `holds`), since a step is compared by no value of its own."""
+    return tuple(map(id, steps))
 
 
 def _horizons[L, E](objective: Objective[L, E]) -> tuple[int | None, ...]:
@@ -99,7 +110,8 @@ def _passed(module: nn.Module, passes: int, trained: int | None) -> nn.Module:
 class PhasePasses[L, E]:
     """The run's own objective (`base`), a pass count a phase of its data (`counts`, none where every step
     runs the objective's own), the count the step being compiled runs (`current`, None for the
-    objective's own), and the objective at each count a step was built at (`objective_for`)."""
+    objective's own), the objective at each count a step was built at (`objective_for`), and the device
+    steps each phase's batches run (`devices`) and the step being compiled runs (`device`)."""
 
     base: Objective[L, E]
     counts: tuple[int, ...] = ()
@@ -120,6 +132,21 @@ class PhasePasses[L, E]:
     (reviews of train 1490's P-F3, train 1504's F4); a cooldown's, an ahead compile's or an inspection's
     batch none (`at`). Those whose counts a checkpoint records (`training_record`'s `trained`), as its
     data's position holds the run to the phases it read alone (`dew.data.dataset.PhasedStream`)."""
+    devices: tuple[tuple[DeviceStep, ...], ...] = ((),)
+    """The device steps the step of a batch runs on it before its loss
+    (`dew.data.dataset.Loader.each_device`, `read`): each phase's, by index, where the phases run other
+    objects; else the one set every batch's runs. A phase's steps key its programs (`program`), so phases
+    running the same objects share one, and a run of one set keys its programs as a run of none does."""
+    firsts: tuple[int, ...] = (0,)
+    """Each phase's first phase that runs the same device step objects (`devices`), which keys their
+    programs (`program`)."""
+    device: tuple[DeviceStep, ...] = ()
+    """The device steps of the step being compiled (`at`): those of the phase its batch was read in (`steps`),
+    which its trace, its inputs' shapes, a host step's forward and the trace's key run."""
+    first: int = 0
+    """The first phase that runs the step being compiled's device steps (`firsts`, `at`)."""
+    phase: int = 0
+    """The data phase the batch of the step being compiled was read in (`at`)."""
 
     @classmethod
     def of(cls, objective: Objective[L, E], stated: Sequence[int] | None,
@@ -175,16 +202,44 @@ class PhasePasses[L, E]:
         """The count of the phase `batch` was read in (its host `PHASE`, phase 0 where its data has none);
         None where the run states no counts; the cap where it draws one per microbatch, whatever phase its
         data reads. A phase past the counts is refused, naming both."""
+        return self._count_at(phase_of(batch))
+
+    def _count_at(self, phase: int) -> int | None:
+        """`count` of a batch of phase `phase`."""
         if self.sampled is not None:
             return self.sampled.cap
         if not self.counts:
             return None
-        phase = _phase(batch)
         if phase >= len(self.counts):
             raise ValueError(f"a batch of the run's phase {phase} meets phase_passes of {len(self.counts)} "
                              "phase(s): one count a phase")
         return self.counts[phase]
 
+    def steps(self, batch: Batch) -> tuple[DeviceStep, ...]:
+        """The device steps of the phase `batch` was read in (`devices`, its host `PHASE`, phase 0 where its
+        data has none), the one set where every phase runs it."""
+        return self._selected(phase_of(batch))[1]
+
+    def _selected(self, phase: int) -> tuple[int | None, tuple[DeviceStep, ...], int]:
+        """What the step of a batch of phase `phase` runs, read once off the phase: its count (`count`), its
+        device steps (`devices`), and the first phase that runs them (`firsts`), which keys its program
+        (`program`). A phase past the run's phases is refused, naming both."""
+        passes = self._count_at(phase)
+        if len(self.devices) == 1:
+            return passes, self.devices[0], 0
+        if phase >= len(self.devices):
+            raise ValueError(f"a batch of the run's phase {phase} meets device steps of {len(self.devices)} "
+                             "phase(s): its data states them a phase")
+        return passes, self.devices[phase], self.firsts[phase]
+
+    def read(self, phased: Sequence[tuple[DeviceStep, ...]]) -> None:
+        """Takes the device steps of each phase of a run's data (`Loader.each_device`), the one set where
+        every phase's are the same objects (`devices`), each phase's first phase that runs its objects
+        (`firsts`), and the first phase's as the step's until a batch says its own (`at`)."""
+        held = [_identity(steps) for steps in phased]
+        firsts = tuple(held.index(identity) for identity in held)
+        self.devices, self.firsts = (tuple(phased[:1]), (0,)) if not any(firsts) else (tuple(phased), firsts)
+        self.device, self.first = self.devices[0], 0
     def training_record(self, objective: Objective[L, E], *, trained: Collection[int] | None = None
                         ) -> dict[str, JSON]:
         """What a run's steps compute beside its model, as a checkpoint records it and a resume holds it to
@@ -224,24 +279,26 @@ class PhasePasses[L, E]:
         return None if self.sampled is None else [self.objective_for(count)
                                                   for count in range(1, self.sampled.cap + 1)]
 
-    def begins(self, passes: Collection[int | None]) -> bool:
-        """Whether the step being compiled (`current`) begins a phase whose count no step the run compiled
-        ran (`passes`, each such step's count, None for the objective's own), past the run's first: a step
-        planned afresh, at its own count's split, where the run is at an update's end
-        (`Trainer._planned_afresh`)."""
-        return self.current is not None and bool(passes) and self.current not in passes
+    def begins(self, programs: Collection[Hashable]) -> bool:
+        """Whether the step being compiled (`program`) begins a phase whose count and device steps no step the
+        run compiled ran (`programs`, each such step's `program`), past the run's first: a step planned
+        afresh, at its own split, where the run is at an update's end (`Trainer._planned_afresh`); never in a
+        run whose phases differ in neither."""
+        return self.program is not None and bool(programs) and self.program not in programs
 
     def at(self, batch: Batch) -> int | None:
-        """The count of the phase `batch` was read in (`count`), taken as the step being compiled's
-        (`current`)."""
-        self.current = self.count(batch)
+        """The count of the phase `batch` was read in (`count`) and its device steps (`steps`), taken as the
+        step being compiled's (`current`, `device`): the one place a step's phase is read before it is
+        built."""
+        self.phase = phase_of(batch)
+        self.current, self.device, self.first = self._selected(self.phase)
         return self.current
 
     def took(self, batch: Batch) -> int | None:
         """`at`, for a batch the fit's main loop steps its state on: the phase it was read in held as
         trained (`trained`) besides."""
         if self.counts and self.sampled is None:
-            self.trained = self.trained | {_phase(batch)}
+            self.trained = self.trained | {phase_of(batch)}
         return self.at(batch)
 
     def began(self, *, handed: bool) -> None:
@@ -257,14 +314,35 @@ class PhasePasses[L, E]:
                 self.trained |= {index for index, count in enumerate(counts) if count is not None}
 
     def key(self, signature: Hashable) -> Hashable:
-        """The compiled step's key for a batch's `signature`: with the count it runs, one program a count."""
-        return self.key_at(signature, self.current)
+        """The compiled step's key for a batch's `signature`: with what it runs beside it (`program`), one
+        program a count and a set of device steps."""
+        return self.key_at(signature, self.program)
+
+    def key_of(self, batch: Batch, signature: Hashable) -> Hashable:
+        """`key` of the step of `batch` itself, of `signature`, read off the phase its host fields say it was
+        read in rather than the step being compiled's: the step a batch read ahead of the loop's is placed
+        for (a prefetch worker's, `dew.training._fit.FitRun.placing`), and a later phase's as the loop
+        keys it (`dew.training.ahead.phase_key`)."""
+        passes, _, first = self._selected(phase_of(batch))
+        return self.key_at(signature, self._program(passes, first))
+
+    @property
+    def program(self) -> Hashable:
+        """What the step being compiled runs beside its batch (`current`, `first`; `_program`), which keys
+        it (`key`) and the plan kept for it (`dew.training.compiler.StepCompiler._plan_key`)."""
+        return self._program(self.current, self.first)
+
+    def _program(self, passes: int | None, first: int) -> Hashable:
+        """What a step at `passes` (None for the objective's own) running the device steps phase `first`
+        runs first does beside its batch: its count, with that phase where the phases run other steps
+        (`devices`), not its own, so a phase of the same steps and count is the same program."""
+        return passes if len(self.devices) == 1 else (passes, first)
 
     @staticmethod
-    def key_at(signature: Hashable, passes: int | None) -> Hashable:
-        """The key of a step at `passes` (None for the objective's own) for a batch's `signature` (`key`), a
-        later phase's as the loop keys it (`dew.training.ahead.later_phases`)."""
-        return signature if passes is None else (signature, passes)
+    def key_at(signature: Hashable, program: Hashable) -> Hashable:
+        """The key of a step running `program` (`program`; None for the objective's own, of one set of device
+        steps) for a batch's `signature`."""
+        return signature if program is None else (signature, program)
 
     def run(self, objective: Objective[L, E], passes: int) -> None:
         """Run `objective`'s looped modules `passes` times, each keeping its other choices, the rest as is."""
@@ -288,25 +366,25 @@ class PhasePasses[L, E]:
             for holder in holders:
                 holder.objective = self.base
 
-    def apart(self, passes: int) -> PhasePasses[L, E]:
-        """These counts with their step at `passes` over an objective of its own: `base`'s copy at that
-        count, kept by no one else (`built` holds none of it), which a compile off the loop builds and
-        climbs its step's rungs on (`dew.training.ahead.LaterPlans`) while the loop's objectives stay as
-        they are."""
-        objective = self.base.substituted(_counted(self.base, passes, self.horizons))
+    def apart(self, phase: int) -> PhasePasses[L, E]:
+        """These counts with their step at phase `phase`'s count and device steps over an objective of its
+        own: `base`'s copy at that count (at its own where the run states none; at the cap of a run drawing
+        its count per microbatch, whose policy it keeps, `sampled`), kept by no one else (`built` holds none
+        of it), which a compile off the loop builds and climbs its step's rungs on
+        (`dew.training.ahead.LaterPlans`) while the loop's objectives stay as they are."""
+        passes, device, first = self._selected(phase)
+        # A copy whatever its count, whose rungs the compile off the loop climbs in place (`Planned.at`).
+        modules = ([entry.module for entry in self.base.program_key()] if passes is None
+                   else _counted(self.base, passes, self.horizons))
+        objective = self.base.substituted(modules)
         return PhasePasses(objective, self.counts, passes, dict.fromkeys(self.counts, objective),
-                           self.horizons)
+                           self.horizons, sampled=self.sampled, devices=self.devices, firsts=self.firsts,
+                           device=device, first=first)
 
-    def begun(self, first: int, phases: Sequence[int]) -> list[int]:
-        """Those of `phases` whose step is planned at its boundary, after the run's `first` phase: each the
-        first of a pass count no phase before it ran (`begins`), one plan a count."""
-        seen = {self.counts[first]}
-        begun = []
-        for phase in phases:
-            if self.counts[phase] not in seen:
-                seen.add(self.counts[phase])
-                begun.append(phase)
-        return begun
+    @property
+    def phased(self) -> bool:
+        """Whether its phases' steps differ by their counts (`counts`) or their device steps (`devices`)."""
+        return bool(self.counts) or len(self.devices) > 1
 
     def objective_for(self, passes: int | None) -> Objective[L, E]:
         """The run's objective (`base`, at the last phase's count) at `passes` (a phase's `count`, the

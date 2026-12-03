@@ -29,6 +29,7 @@ from tool_support import load
 from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.dit import TextContext
+from dew.nn.hyper_connections import HyperConnection
 from dew.nn.protocols import Recomputing
 from dew.registry import models
 
@@ -128,7 +129,7 @@ arm, torch's included, leaves it as noise (ledger 1856). Over 64 drawn 2x2 comb 
 the row's size and float32's error is 2.2e-5 of it at the median and 6.5e-4 at most, where at the
 release's setting they sit up to 9.8e5 apart (armada IG1856cfg; 2 iterations at 1e-3 agree within
 2.0e-11 but keep one alternation fewer, 5 iterations at 1e-2 already part by 1.9e-8). The release's
-setting keeps a finiteness check, its truth beyond float64 (ledger 1864)."""
+setting holds check 1 against a truth that forms each comb past float64 (`_exact_comb`, ledger 1864)."""
 
 
 def judged(model):
@@ -260,6 +261,133 @@ def test_a_checkpoints_top_rung_steps_its_forward_as_it_does(name):
 def test_a_covering_checkpoints_top_rung_steps_its_gradient_as_it_does(name):
     source = loaded(name)
     _steps_its_gradient(name, source.model, source.variables, (tokens(name),), method="logits")
+
+
+COMB_DIGITS = 60
+"""The decimal digits `_exact_comb` holds a comb and its pullback in: past the release's `hc_eps` times the
+Sinkhorn residual's derivative (1e-23 of a gradient's row, ledger 1856) by thirty orders, so its one rounding
+to float64 is the truth's error."""
+RELEASE_SEEDS = 8
+"""Check 1's declared seeds for the hyper-connections' member's top rung at its release's Sinkhorn
+(`test_a_covering_checkpoints_top_rung_steps_its_release_setting_as_it_does`), sized paired by `seeds_for` on
+armada's CPU."""
+
+
+def _exact_combs(next_fun, args, kwargs, context):
+    """Each hyper-connection site's comb (`HyperConnection.comb`) formed past float64 (`_exact_comb`), at its
+    own setting, every other call of a module's as it is (`flax.linen.intercept_methods`)."""
+    if isinstance(context.module, HyperConnection) and context.method_name == "comb":
+        spec = context.module.spec
+        return _exact_comb(*args, spec.hc_sinkhorn_iters, spec.hc_eps)
+    return next_fun(*args, **kwargs)
+
+
+def _exact_comb(logits, iters: int, eps: float):
+    """`HyperConnection.comb` of float64 `logits` `[..., H, H]` as real numbers: each row's
+    softmax plus `eps` and the `iters` alternating normalisations taken in mpmath at COMB_DIGITS on the host,
+    its value and its pullback (the unrolled iterations' exact reverse derivative) each rounded to float64
+    once (ledger 1864: at the release's setting a layer of copied streams takes its comb logits' gradient
+    from `hc_eps` times the derivative of the Sinkhorn residual, which float64's softmax pullback and
+    column sums leave below their resolution, JAX's and torch's float64 2x apart)."""
+    shape = jax.ShapeDtypeStruct(logits.shape, logits.dtype)
+
+    @jax.custom_vjp
+    def comb(logits):
+        return jax.pure_callback(functools.partial(_comb_value, iters=iters, eps=eps), shape, logits,
+                                 vmap_method="broadcast_all")
+
+    def forward(logits):
+        return comb(logits), logits
+
+    def backward(logits, cotangent):
+        return (jax.pure_callback(functools.partial(_comb_pullback, iters=iters, eps=eps), shape, logits,
+                                  cotangent, vmap_method="broadcast_all"),)
+
+    comb.defvjp(forward, backward)
+    return comb(logits)
+
+
+def _comb_steps(logits, iters: int, eps):
+    """One `[H, H]` comb's steps in mpmath (`_exact_comb`): its softmax's rows, and at each normalisation,
+    the columns first, whether it divides columns, the matrix it divides and the sums it divides by, `eps`
+    in each; and the comb they leave."""
+    import mpmath
+
+    exponentials = [[mpmath.exp(mpmath.mpf(float(value))) for value in row] for row in logits]
+    softmax = [[value / mpmath.fsum(row) for value in row] for row in exponentials]
+    matrix = [[value + eps for value in row] for row in softmax]
+    size = len(matrix)
+    steps = []
+    for columns in [True] + [False, True] * (iters - 1):
+        if columns:
+            sums = [mpmath.fsum(matrix[i][j] for i in range(size)) + eps for j in range(size)]
+        else:
+            sums = [mpmath.fsum(matrix[i]) + eps for i in range(size)]
+        steps.append((columns, matrix, sums))
+        matrix = [[matrix[i][j] / sums[j if columns else i] for j in range(size)] for i in range(size)]
+    return softmax, steps, matrix
+
+
+def _comb_value(logits, *, iters: int, eps: float) -> np.ndarray:
+    """Each comb of `logits` (`_comb_steps`), rounded to float64 once."""
+    import mpmath
+
+    logits = np.asarray(logits, np.float64)
+    out = np.empty(logits.shape, np.float64)
+    with mpmath.workdps(COMB_DIGITS):
+        for at in np.ndindex(logits.shape[:-2]):
+            _, _, matrix = _comb_steps(logits[at], iters, mpmath.mpf(eps))
+            out[at] = [[float(value) for value in row] for row in matrix]
+    return out
+
+
+def _comb_pullback(logits, cotangent, *, iters: int, eps: float) -> np.ndarray:
+    """Each comb's pullback of `cotangent` to its logits through its steps in reverse (`_comb_steps`), rounded
+    to float64 once: through `m / s`, `s` the sums along an axis, `g / s` less `sum(g m) / s^2` over the
+    entries each sum divides; through the softmax, `p (g - sum p g)` along each row (`eps` a constant)."""
+    import mpmath
+
+    logits, cotangent = np.asarray(logits, np.float64), np.asarray(cotangent, np.float64)
+    out = np.empty(logits.shape, np.float64)
+    with mpmath.workdps(COMB_DIGITS):
+        for at in np.ndindex(logits.shape[:-2]):
+            softmax, steps, _ = _comb_steps(logits[at], iters, mpmath.mpf(eps))
+            size = len(softmax)
+            pulled = [[mpmath.mpf(float(value)) for value in row] for row in cotangent[at]]
+            for columns, matrix, sums in reversed(steps):
+                if columns:
+                    taken = [mpmath.fsum(pulled[i][j] * matrix[i][j] for i in range(size)) / sums[j] ** 2
+                             for j in range(size)]
+                else:
+                    taken = [mpmath.fsum(pulled[i][j] * matrix[i][j] for j in range(size)) / sums[i] ** 2
+                             for i in range(size)]
+                pulled = [[pulled[i][j] / sums[j if columns else i] - taken[j if columns else i]
+                           for j in range(size)] for i in range(size)]
+            for i, (row, pulls) in enumerate(zip(softmax, pulled, strict=True)):
+                mean = mpmath.fsum(p * g for p, g in zip(row, pulls, strict=True))
+                out[at][i] = [float(p * (g - mean)) for p, g in zip(row, pulls, strict=True)]
+    return out
+
+
+@attending("reference")
+def test_a_covering_checkpoints_top_rung_steps_its_release_setting_as_it_does():
+    """The hyper-connections' member's top rung at its release's Sinkhorn (hc_eps 1e-6, 20 iterations), whose
+    comb logits' gradient on a layer of copied streams lies below float64's resolution (`RESOLVED_SINKHORN`),
+    steps as the model does: check 1 of its gradient, each parameter its own leaf, against the model's own
+    step, the truth the float64 twin's with each comb formed from its logits past float64 (`_exact_comb`)
+    (ledger 1864)."""
+    name = GRADIENT_COVERING["hyper-connections"][0]
+    source = loaded(name)
+    variables, top, record, twin, wide = _against_its_twin(source.model, source.variables)
+
+    def truth(*drawn):
+        with nn.intercept_methods(_exact_combs):
+            return _stepped(twin, wide, drawn, method="logits")
+
+    assert_as_exact(lambda *drawn: _stepped(top, variables, drawn, method="logits"),
+                    dew_path(lambda *drawn: _stepped(source.model, variables, drawn, method="logits")),
+                    lambda seed: _redrawn((tokens(name),), seed),
+                    f"gradient at the release's Sinkhorn at {record}", seeds=RELEASE_SEEDS, truth_fn=truth)
 
 
 CONTINUUM_SEEDS = 8

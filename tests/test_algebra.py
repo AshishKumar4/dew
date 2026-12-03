@@ -138,7 +138,7 @@ def test_each_rule_holds_its_rounding_class_on_its_adversarial_families():
     (check 1) on every one; a `reorders` rule's is finite wherever its left side is and exactly zero wherever
     its left side is."""
     for name, (left, right, draw) in algebra.rules.instances().items():
-        rounding = algebra.rules.RULES[name.split(": ", 1)[0]].rounding
+        rounding = algebra.rules.qualified()[name.split(": ", 1)[0]].rounding
         written, made = jax.jit(left), jax.jit(right)
         for family, drawn in draw.adversarial().items():
             if rounding != "reorders":
@@ -180,13 +180,14 @@ def test_exp2_check_2_does_not_admit_flushing_a_normal_or_landing_overflow_finit
 
 
 def test_every_registered_rule_set_is_qualified_by_instances_of_its_own():
-    """The qualification inventory is the registry's (`rules.instances`): every registered set's instances
-    name it, every set has some, and a set registered with none is refused, so no set enters the pass
-    unqualified and no instance stands for a rule the registry does not hold."""
+    """The qualification inventory is the declared sets' (`rules.instances`, `rules.qualified`: the
+    registry's and those only a derivation takes): every set's instances name it, every set has some, and a
+    set registered with none is refused, so no set enters the pass or a derivation unqualified and no instance
+    stands for a rule no set holds."""
     from dew.algebra import rules
 
     named = {name.split(": ", 1)[0] for name in rules.instances()}
-    assert named == set(rules.RULES)
+    assert named == set(rules.qualified())
     with pytest.raises(ValueError):
         rules.register(rules.Rules.declared("unqualified", "exact", (), ""))
 
@@ -198,9 +199,10 @@ def test_each_rewrite_of_a_registered_set_is_declared_with_its_instance():
     left side over, is every family's."""
     from dew.algebra import rules
 
-    declared = {f"{sets.name}: {family.name}" for sets in rules.RULES.values() for family in sets.families}
+    declared = {f"{sets.name}: {family.name}" for sets in rules.qualified().values()
+                for family in sets.families}
     assert set(rules.instances()) == declared
-    assert all(family.rules for sets in rules.RULES.values() for family in sets.families)
+    assert all(family.rules for sets in rules.qualified().values() for family in sets.families)
 
 
 def test_a_compensated_sums_residual_survives_a_rewritten_program():

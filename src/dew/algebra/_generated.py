@@ -35,6 +35,26 @@ class Forms:
 
     single: bool
     cases: Mapping[tuple, Callable[..., tuple]]
+    shaped: bool = True
+    """Whether a case is keyed by its operands' shapes and dtypes (`case_of`), else by their dtypes alone
+    (`dtypes_of`): a derived tangent's form, printed over its operands' own extents in its layout
+    (`dew.algebra.tangents`), runs at every shape of it."""
+
+
+def dtypes_of(operands: Sequence) -> tuple:
+    """A shape-general form's key: its operands' dtypes, by name, each with its rank (`float32[2]`)."""
+    return tuple(f"{jnp.dtype(value.dtype).name}[{len(value.shape)}]" for value in operands)
+
+
+def _key(forms: Forms, operands: Sequence) -> tuple:
+    return case_of(operands) if forms.shaped else dtypes_of(operands)
+
+
+def placed_like(value):
+    """`value`'s placement on an explicit mesh, as a broadcast beside it takes it; None elsewhere (a form's
+    broadcast unplaced, as traced): `printed.formed`'s `borrow_placement`."""
+    sharding = jax.typeof(value).sharding
+    return None if sharding.mesh.empty else sharding
 
 
 def table_name(name: str) -> str:
@@ -49,17 +69,17 @@ def table(module: ModuleType, name: str) -> Forms:
 
 
 def found(forms: Forms, operands: Sequence, policy: str, target: str) -> Callable[..., tuple] | None:
-    """The checked form for `operands`' exact policy, target, shape and dtype key, one lookup; None for
-    operands of no generated ABI (`refused`) or a case the table does not hold."""
+    """The checked form for `operands`' exact policy, target and case key (`Forms.shaped`), one lookup;
+    None for operands of no generated ABI (`refused`) or a case the table does not hold."""
     if refused(operands) is not None:
         return None
-    return forms.cases.get((policy, target, case_of(operands)))
+    return forms.cases.get((policy, target, _key(forms, operands)))
 
 
 def call(forms: Forms, operands: tuple, policy: str, target: str):
-    """Run only the checked form for the exact policy, target, shape and dtype key, as its function
+    """Run only the checked form for the exact policy, target and case key (`Forms.shaped`), as its function
     returns."""
-    outputs = forms.cases[policy, target, case_of(operands)](*operands)
+    outputs = forms.cases[policy, target, _key(forms, operands)](*operands)
     return outputs[0] if forms.single else outputs
 
 
