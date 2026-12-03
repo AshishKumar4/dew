@@ -34,7 +34,7 @@ from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _facts, _stated, algebra, communicators
-from dew._devices import deviceless, xla_flag
+from dew._devices import deviceless, run_flag
 from dew._facts import Facts, stated, traced_fact
 from dew._stated import Unestablished
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
@@ -76,13 +76,32 @@ def compiler_options() -> dict[str, Option]:
     """The XLA options a program Dew compiles takes beyond its target's (`report.targeted`, where a GEMM's
     backend is chosen from the program's own dots and the device it compiles for), for its
     `jax.jit(..., compiler_options=)`: those `compiled_with` holds open, each but those the run's
-    XLA_FLAGS sets itself. JAX takes compiler options on a program's outermost jit alone, so a module's
-    own jitted method runs under the options of the program that calls it. It reads no device: a process
-    may form a program's options before it joins its peers (`jax.distributed.initialize`)."""
-    options: dict[str, Option] = {}
-    for opened in _COMPILED_WITH.get():
-        options.update({name: value for name, value in opened.items() if xla_flag(name) is None})
-    return options
+    XLA_FLAGS sets itself (`run_flag`: Dew's own policy setting there none of them). JAX takes compiler
+    options on a program's outermost jit alone, so a module's own jitted method runs under the options of
+    the program that calls it. It reads no device: a process may form a program's options before it joins
+    its peers (`jax.distributed.initialize`)."""
+    return merged(*({name: value for name, value in opened.items() if run_flag(name) is None}
+                     for opened in _COMPILED_WITH.get()))
+
+
+DISABLED_PASSES = "xla_disable_hlo_passes"
+"""XLA's option naming the passes a program compiles without, a comma-separated list (`merged`)."""
+
+
+def merged(*options: Mapping[str, Option] | None) -> dict[str, Option]:
+    """`options` in order, a later one's value of an option over an earlier one's, but for the passes a
+    program compiles without (`DISABLED_PASSES`), to which each adds its own: a step's
+    (`dew.training.memory.COLLECTIVES`' rematerialization) beside the compile seam's (`compiled_with`: the
+    accuracy gate's fusion), neither dropping the other. The union never re-enables a pass: a later option
+    adds passes to those disabled and removes none."""
+    found: dict[str, Option] = {}
+    for given in options:
+        for name, value in (given or {}).items():
+            if name == DISABLED_PASSES and name in found:
+                passes = (*str(found[name]).split(","), *str(value).split(","))
+                value = ",".join(dict.fromkeys(each for each in passes if each))
+            found[name] = value
+    return found
 
 
 type Placements = (Sharding | Format | None | tuple[Placements, ...] | Mapping[str, Placements]
@@ -1716,7 +1735,7 @@ def program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option] | No
     `dew.inference.serving_kernel.decode_programs`, their own options as `step`) or a simulator's, but those
     whose owner keeps them: an objective's (`Objective.program`, for what runs its modules, a rollout over an
     environment included), and a closure's or a bound method's a run makes (`owned_program`)."""
-    options = {**compiler_options(), **(step or {})}
+    options = merged(compiler_options(), step)
     return _program(
         function, tuple(sorted(options.items())),
         static_argnums=arguments.get("static_argnums"),
@@ -1780,8 +1799,7 @@ def owned_program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option
     Dew's: its caller holds it, and it goes with its caller's last reference. A closure or a bound method
     a run makes (its placement's, its host phases') takes this one, as `program`'s process-wide cache
     would keep it and the run it closes over (a trainer, its objective and their arrays) for good."""
-    return OuterProgram(function, compiler_options={**compiler_options(), **(step or {})},
-                        **arguments)
+    return OuterProgram(function, compiler_options=merged(compiler_options(), step), **arguments)
 
 
 def jit[**P, R](function: Callable[P, R], **arguments: Unpack[JitArguments]) -> OuterProgram:

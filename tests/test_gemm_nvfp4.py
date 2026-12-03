@@ -821,7 +821,7 @@ def test_a_bank_carries_its_forms_version_and_a_load_refuses_another(tmp_path):
     with pytest.raises(ValueError):
         other.checked()
     def template(of):
-        where = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+        where = jax.sharding.make_single_device_sharding(jax.devices()[0])
         return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=where), of)
 
     for name, written, refused in (("same", bank, False), ("other", other, True)):
@@ -1295,7 +1295,7 @@ def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
     shape, which the restore checks as it checks a read one (train 1390's review)."""
     from dew.checkpoints import Checkpoints
 
-    where = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    where = jax.sharding.make_single_device_sharding(jax.devices()[0])
 
     def template(of):
         return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=where), of)

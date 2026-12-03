@@ -33,7 +33,7 @@ import numpy as np
 from flax import linen as nn
 from flax.core import FrozenDict, freeze, unfreeze
 from flax.traverse_util import flatten_dict, unflatten_dict
-from jax.sharding import NamedSharding, PartitionSpec, SingleDeviceSharding
+from jax.sharding import NamedSharding, PartitionSpec, is_single_device_sharding, make_single_device_sharding
 
 from dew.batch import FROZEN, PACKED_FROZEN, Variables, merge, select, thaw, under
 from dew.nn.protocols import Adapted, ProjectionGroup, Serving
@@ -264,7 +264,7 @@ def _through_host(leaves: Sequence[jax.Array], joined: Callable[[list[np.ndarray
     for leaf in leaves:
         leaf.delete()
     return jax.make_array_from_single_device_arrays(shape, sharding, [
-        jax.device_put(part, SingleDeviceSharding(device, memory_kind=sharding.memory_kind))
+        jax.device_put(part, make_single_device_sharding(device, memory_kind=sharding.memory_kind))
         for device, part in placed.items()], dtype=leaves[0].dtype)
 
 
@@ -312,7 +312,7 @@ def _handed_rows(rows: Sequence, shape: tuple[int, ...]):
 def _leading_whole(sharding: jax.sharding.Sharding, count: int) -> jax.sharding.Sharding:
     """`sharding` with `count` leading dimensions it leaves whole before its own: a run's stacked leaf's
     placement from its rows' (`_handed_rows`)."""
-    if isinstance(sharding, SingleDeviceSharding):
+    if is_single_device_sharding(sharding):
         return sharding
     if isinstance(sharding, NamedSharding):
         return NamedSharding(sharding.mesh, PartitionSpec(*(None,) * count, *sharding.spec),

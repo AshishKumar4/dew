@@ -255,11 +255,17 @@ def column_local(hook) -> bool:
     tiles' dimensions of one given back (`_unsqueezed`, across whatever columns its tile has)."""
     from dew.nn.kernels import tuning
 
+    from .quantized import QuantizedRows
+
     while not isinstance(hook, ColumnLocal):
         if isinstance(hook, tuning.Prepared):
             hook = hook.source
         elif isinstance(hook, functools.partial) and hook.func is _unsqueezed:
             hook = hook.args[0]
+        elif isinstance(hook, QuantizedRows):
+            # A recipe's quantizing epilogue reads its format's blocks whole, column-local where its
+            # activation is none or declared so (`quantized.nvfp4_epilogue`).
+            return hook.activation is None or column_local(hook.activation)
         else:
             return False
     return True
@@ -345,11 +351,24 @@ def hooks_lower(ba, dtype, target) -> bool:
     128-wide tiles: the primitives a hook makes do not depend on its tile's extents."""
     hooks = ba.arguments['hooks']
 
-    def tiles(name, axes_of):
-        return [jax.ShapeDtypeStruct((128,) * len(axes), side.dtype)
-                for side, axes in zip(ba.arguments.get(name, ()), axes_of, strict=True)]
+    from .locality import dense_hook_shape
 
-    return (_lowers(hooks.before(), (jax.ShapeDtypeStruct((128, 128), dtype),),
-                    tiles('prologue_operands', hooks.prologue_axes), target, dtype, epilogue=False)
-            and _lowers(hooks.after(), (jax.ShapeDtypeStruct((128, 128), jnp.float32),) * hooks.accumulators,
-                        tiles('epilogue_operands', hooks.epilogue_axes), target, dtype, epilogue=True))
+    def lower(name, operands, count, kind, *, epilogue):
+        fn = getattr(hooks, name)
+        shape = dense_hook_shape(fn, (128, 128))
+        args = (jax.ShapeDtypeStruct(shape, kind),) * count
+        dims = {'rows': shape[0], 'groups': shape[0], 'depth': shape[1], 'columns': shape[1]}
+        sides = [jax.ShapeDtypeStruct(tuple(dims[a] for a in axes), side.dtype) for axes, side in zip(
+            getattr(hooks, name + '_axes'), ba.arguments.get(operands, ()), strict=True)]
+        tile_hook = hooks.after() if epilogue else hooks.before()
+        return _lowers(tile_hook, args, sides, target, dtype, epilogue=epilogue)
+    from .locality import effective_hooks, epilogue_restriction
+
+    # A grouped call's epilogue no fragment computes is handed its whole output once the route is chosen
+    # (`grouped_matmul._output_launch`): no launch lowers it; one that restricts lowers as it is emitted.
+    handed = (not ba.arguments.get('dense') and hooks.epilogue is not None
+              and epilogue_restriction(ba) is None)
+    hooks = hooks if handed else effective_hooks(ba)
+    return (lower('prologue', 'prologue_operands', 1, dtype, epilogue=False)
+            and (handed or lower('epilogue', 'epilogue_operands', hooks.accumulators, jnp.float32,
+                                 epilogue=True)))

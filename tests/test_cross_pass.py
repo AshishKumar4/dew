@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
+from flax.traverse_util import flatten_dict, unflatten_dict
 from map_judge import marked_seeds
 from model_support import (
     TINY_DECODER,
@@ -27,7 +28,8 @@ from model_support import (
     variables_vjp,
     with_logit_cotangent,
 )
-from reference_error import as_given, assert_as_exact, dew_path, equations, with_gradients
+from recorded_truths import assert_truths_as_recorded
+from reference_error import as_given, assert_as_exact, dew_path, equations, recording, with_gradients
 
 from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -45,12 +47,12 @@ DELTA_NETS = {'linear_attention': {'mixer': {'class': 'gated_delta_net', 'fields
 """Gated delta nets, a hybrid's recurrent layers, whose one input site their mixer reads."""
 
 SEEDS = {"merge": 8, "zero gates": 32, "decode": 32, "packed": 8, "packed gradients": 8, "packed watched": 8,
-         "retrofitted": 8}
+         "retrofitted": 8, "shared cache": 8}
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` on armada (XP-SIZE, the most
 any of a site's cases asked)."""
 
-UNROLLED_SEEDS = {"two": 8, "four": 512, "the last trained": 8, "recomputed": 512, "attention": 512,
-                  "depth residuals": 8, "scanned layers": 128}
+UNROLLED_SEEDS = {"two": 8, "four": 512, "recomputed": 512, "attention": 512, "depth residuals": 8,
+                  "scanned layers": 128}
 """Check 1's declared seeds for each unrolled case, sized by `seeds_for` on armada (XP-SIZE); those of 512
 drawn 128 a map task (`check1_shards`), the scanned layers' 128 drawn 32 a task (237 s whole in train 1156's
 CI, row 10946)."""
@@ -348,8 +350,6 @@ def _without_merges(params):
     pytest.param(("hybrid", {"steps": 2}), UNROLLED_SEEDS["two"], id="two"),
     pytest.param(("hybrid", {"steps": 4}), UNROLLED_SEEDS["four"], id="four",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
-    pytest.param(("hybrid", {"steps": 3, "backprop_steps": 1}), UNROLLED_SEEDS["the last trained"],
-                 id="the last trained"),
     pytest.param(("hybrid", {"steps": 3, "remat": True}), UNROLLED_SEEDS["recomputed"], id="recomputed",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
     pytest.param(("attention", {"steps": 3}), UNROLLED_SEEDS["attention"], id="attention",
@@ -362,7 +362,8 @@ def test_a_loop_passing_messages_computes_its_passes_unrolled(case, seeds, reque
     stack's own spans (`_messages_by_hand`): its logits and every parameter's gradient, the prelude's and
     the merges' among them, on par in float64 (check 1), its later passes traced alone (two), scanned
     (four), cut where `backprop_steps` says (its bank held from the gradient, the prelude still training
-    through every pass after the cut) and recomputed (`remat`)."""
+    through every pass after the cut: `test_a_cut_loops_float64_step_is_its_passes_by_hand`) and recomputed
+    (`remat`)."""
     form, loop = case
     looped = decoder(form, **loop)
     draw = with_logit_cotangent(gated_draw(looped, salt=0xC402), VOCAB, 0xC403 + loop["steps"])
@@ -375,10 +376,126 @@ def test_a_loop_passing_messages_computes_its_passes_unrolled(case, seeds, reque
     marked = request.node.get_closest_marker("check1_shards")
     assert_as_exact(_results(looped.apply), by_hand(jnp.float32), draw, name,
                     seeds=marked_seeds(request) if marked else seeds, truth_fn=by_hand(jnp.float64))
-    if loop.get("backprop_steps"):
-        variables, ids, cotangent = draw(0)
-        gradients = _results(looped.apply)(variables, ids, cotangent)["gradients"]["params"]
-        assert np.any(np.asarray(gradients["layers_0"]["mlp"]["down_proj"]["kernel"]) != 0)
+
+
+CUT = {"steps": 3, "backprop_steps": 1}
+"""A hybrid's loop cut where `backprop_steps` says: three passes, the last trained, its bank held from the
+gradient before it, the prelude still training through it."""
+
+CUT_TRUTHS = Path(__file__).resolve().parent / "fixtures" / "cross_pass" / "cut_truths.npz"
+"""The cut loop's passes by hand (`cut_passes`), their float64 truth recorded alone at a few draws
+(tools/cross_pass_truths.py)."""
+
+CUT_TRUTHS_LABEL = "cross pass cut"
+"""The site's name in its truths recording."""
+
+CUT_CERTIFIED_SEEDS = 2
+"""The draws the cut loop's step is certified on (check 2): each a whole step, one primitive at a time."""
+
+CUT_PART_SEEDS = 256
+"""Check 1's declared seeds for the cut loop's resolving part (`cut_part`), sized by `seeds_for` on armada
+(a 9684X)."""
+
+
+def cut_draw():
+    """The cut hybrid loop (`CUT`) and its draws by name, as a truths recording keeps them: its variables by
+    path (`variables/<path>`), its tokens (`ids`) and a cotangent on its logits (`cotangent`), the gates
+    drawn off zero as the unrolled cases draw theirs."""
+    looped = decoder("hybrid", **CUT)
+    draw = with_logit_cotangent(gated_draw(looped, salt=0xC402), VOCAB, 0xC403 + CUT["steps"])
+
+    def named(seed):
+        variables, ids, cotangent = draw(seed)
+        held = flatten_dict(variables, sep="/")
+        return {**{f"variables/{path}": np.asarray(leaf) for path, leaf in held.items()},
+                "ids": np.asarray(ids), "cotangent": np.asarray(cotangent)}
+    return looped, named
+
+
+def cut_passes(looped):
+    """The cut loop's passes unrolled by hand from the stack's own spans (`_messages_by_hand`), in float64."""
+    wide = looped.clone(dtype=jnp.float64)
+    return lambda variables, ids: wide.apply(variables, ids, method=_messages_by_hand)
+
+
+def cut_leaves(forward):
+    """`forward`'s logits and every parameter's gradient under the drawn cotangent (`_results`), on a named
+    draw's inputs (`cut_draw`), each float input widened to float64, by name: a truths recording's leaves,
+    traced as the recorded truth's certifier traces them."""
+    run = _results(forward)
+
+    def leaves(inputs):
+        with jax.enable_x64(new_val=True):
+            wide = {name: jnp.asarray(value, jnp.float64)
+                    if jnp.issubdtype(jnp.result_type(value), jnp.floating) else jnp.asarray(value)
+                    for name, value in inputs.items()}
+            variables = unflatten_dict({name.removeprefix("variables/"): leaf for name, leaf in wide.items()
+                                        if name.startswith("variables/")}, sep="/")
+            return flatten_dict(run(variables, wide["ids"], wide["cotangent"]), sep="/")
+    return leaves
+
+
+@attending("reference")
+def test_a_cut_loops_float64_step_is_its_passes_by_hand():
+    """A hybrid loop passing messages, cut where `backprop_steps` says (`CUT`), at gates drawn off zero: its
+    float64 logits and every parameter's gradient are its passes' unrolled by hand (`cut_passes`), their
+    recorded float64 truth's at each recorded draw, each leaf within float64's rounding of the step
+    (`assert_truths_as_recorded`): the cut's function. Its prelude still trains through the pass after the
+    cut. Its float32 run holds no check 1 whole: there Dew's program equals its passes compiled unrewritten
+    bit for bit, and its passes compiled as written land apart from both by draw, layer 2's backward into
+    layer 1 amplifying each program's rounding 3 to 5 times, their log ratios spreading 0.57 past the 0.4
+    the tail test sees at, at every size tried (row 15084); its step is certified element by element
+    (`test_a_cut_loops_step_certifies_element_by_element`) and its resolving part held by check 1
+    (`test_a_cut_loops_part_is_on_par_with_its_passes_by_hand`)."""
+    looped, draw = cut_draw()
+    truth = cut_leaves(looped.clone(dtype=jnp.float64).apply)
+    assert_truths_as_recorded(recording(CUT_TRUTHS), CUT_TRUTHS_LABEL, truth)
+    assert np.any(np.asarray(truth(draw(0))["gradients/params/layers_0/mlp/down_proj/kernel"]) != 0)
+
+
+def test_a_cut_loops_step_certifies_element_by_element(monkeypatch):
+    """The cut loop's float32 step (`CUT`), its logits and every parameter's gradient under a drawn
+    cotangent, run one primitive at a time, every element of every operation within its own operation's
+    certified bound (check 2), the program the library runs on every platform, without the test lane's
+    wide CPU arithmetic."""
+    from certified import assert_certified
+
+    from dew.nn import precision
+
+    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
+    looped = decoder("hybrid", **CUT)
+
+    def step(variables, ids, cotangent):
+        return with_gradients(lambda variables: looped.apply(variables, ids))(variables, cotangent)
+
+    draw = with_logit_cotangent(gated_draw(looped, salt=0xC402), VOCAB, 0xC403 + CUT["steps"])
+    assert_certified(step, draw, "cut loop's step", seeds=CUT_CERTIFIED_SEEDS)
+
+
+def cut_part(results):
+    """The part of the cut loop's results (`_results`') whose float32 errors resolve: its logits and the
+    gradients of its head (the final norm's and the unembedding's). Every gradient before the head is left
+    undecided at 512 seeds, the loop's block's as its prelude's and its merges'."""
+    return {name: leaf for name, leaf in flatten_dict(results, sep="/").items()
+            if name == "logits" or name.split("/")[2] in ("norm", "lm_head")}
+
+
+@attending("reference")
+def test_a_cut_loops_part_is_on_par_with_its_passes_by_hand():
+    """The cut loop's (`CUT`) logits and its head's gradients (`cut_part`), on par with its passes unrolled by
+    hand (`_messages_by_hand`) in float64 (check 1): the part its float32 errors resolve
+    (`test_a_cut_loops_float64_step_is_its_passes_by_hand`)."""
+    looped = decoder("hybrid", **CUT)
+    draw = with_logit_cotangent(gated_draw(looped, salt=0xC402), VOCAB, 0xC403 + CUT["steps"])
+
+    def by_hand(dtype):
+        run = _results(lambda variables, ids: looped.clone(dtype=dtype).apply(
+            variables, ids, method=_messages_by_hand))
+        return lambda *inputs: cut_part(run(*inputs))
+
+    loop = _results(looped.apply)
+    assert_as_exact(lambda *inputs: cut_part(loop(*inputs)), by_hand(jnp.float32), draw,
+                    "hybrid cut, its part", seeds=CUT_PART_SEEDS, truth_fn=by_hand(jnp.float64))
 
 
 @attending("reference")
@@ -399,37 +516,50 @@ def test_a_loop_passing_messages_decodes_as_it_prefills():
                     truth_fn=prefixes_forward(looped.clone(dtype=jnp.float64), 4))
 
 
+def _traced(fn, **_):
+    """`fn` as it is, no program of its own: a truth's step, which the gate compiles whole."""
+    return fn
+
+
+def _prefilled(model, layers: dict[str, str], compiled=_traced):
+    """`model`'s prefill of a draw's tokens from a fresh cache (`decode_steps`, each program `compiled`
+    compiles: an arm's `without_ynn`, as the gate compiles two Dew arms): its logits and, for each name of
+    `layers`, the float entries of the cache layer it names."""
+    made, step = decode_steps(model, compiled)
+
+    def prefilled(variables, ids):
+        logits, cache = step(variables, made(variables, ids.shape[0]), ids)
+        return {"logits": logits, **{name: [leaf for leaf in jax.tree.leaves(cache[layer])
+                                            if jnp.issubdtype(leaf.dtype, jnp.floating)]
+                                     for name, layer in layers.items()}}
+    return prefilled
+
+
 @attending("reference")
 @pytest.mark.parametrize("form", ["hybrid", "periodic"])
 def test_a_shared_cache_prefills_as_a_cache_a_pass_does(form):
     """A hybrid decoder passing messages over four passes, its gates drawn off zero, prefills with one
     cache its passes share (`shared_cache`, each pass starting from the cache the step found) what it
-    prefills with a cache a pass, bit for bit: the bank crosses its scanned passes as it crosses them
+    prefills with a cache a pass, on par in float64 (check 1 between two layouts of one model's cache, its
+    two programs rounding apart on an AVX2 host): the bank crosses its scanned passes as it crosses them
     apart, its block's layers one at a time or a periodic run of two periods (`PipelineStage`); and the
-    shared cache it leaves holds, layer by layer, its last pass's entries, those the cache a pass keeps
-    of its last pass (`pass_offset`), and the prelude's alike."""
+    hybrid's shared cache it leaves holds, layer by layer, its last pass's entries, those the cache a pass
+    keeps of its last pass (`pass_offset`), and the prelude's alike."""
     from dew.nn.backbones.looping import pass_offset
 
-    models = [decoder(form, steps=4, shared_cache=shared) for shared in (True, False)]
-    variables, ids = gated_draw(models[0], salt=0xC407)(0)
-    prefilled, caches = [], []
-    for model in models:
-        made, step = decode_steps(model)
-        logits, cache = step(variables, made(variables, ids.shape[0]), ids)
-        prefilled.append(np.asarray(logits))
-        caches.append(cache)
-    np.testing.assert_array_equal(*prefilled)
-    if form == "periodic":
-        return
-    shared, apart = caches
-    loop = models[1].loop
+    shared, apart = (decoder(form, steps=4, shared_cache=shared) for shared in (True, False))
+    loop = apart.loop
     first, end = loop.layers
-    offset = pass_offset(loop, models[1].num_layers, loop.steps - 1)
-    named = {f"layers_{index}": f"layers_{index}" for index in range(first)} | {
+    offset = pass_offset(loop, apart.num_layers, loop.steps - 1)
+    named = ({f"layers_{index}": f"layers_{index}" for index in range(first)} | {
         f"layers_{first + index}": f"layers_{offset + index}" for index in range(end - first)}
-    for kept, last in named.items():
-        for one, other in zip(jax.tree.leaves(shared[kept]), jax.tree.leaves(apart[last]), strict=True):
-            np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=kept)
+        if form == "hybrid" else {})
+    from reference_error import without_ynn
+
+    assert_as_exact(as_given(_prefilled(shared, {name: name for name in named}, without_ynn)),
+                    as_given(_prefilled(apart, named, without_ynn)), gated_draw(shared, salt=0xC407),
+                    f"{form} shared cache", seeds=SEEDS["shared cache"],
+                    truth_fn=_prefilled(apart.clone(dtype=jnp.float64), named))
 
 
 def _packed_for_the_plain_decoder(looped):

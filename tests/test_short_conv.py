@@ -344,6 +344,11 @@ def test_a_document_that_enters_a_history_convolves_as_if_it_followed_it(taps):
         begin += length
 
 
+FORKED_GRADIENT_SEEDS = {"permuted": 32, "one token each": 32, "tree": 32}
+"""Check 1's declared seeds for LFM2's gated short convolution's gradients over forks by layout
+(`forks_support`), sized by `seeds_for` on armada."""
+
+
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_documents_that_continue_another_convolve_after_their_chain_as_their_own_rows_do(layout):
     """LFM2's gated short convolution over forks (`dew.batch.Forks`) gives each document's tokens, and the
@@ -354,7 +359,8 @@ def test_documents_that_continue_another_convolve_after_their_chain_as_their_own
 
     mixer = GatedShortConv(emb_features=8, kernel=3)
     variables = jax.jit(mixer.init)(jax.random.key(0), jnp.ones((1, 4, 8), jnp.float32))
-    assert_forks_as_own_rows(mixer, variables, 8, layout, "short conv")
+    assert_forks_as_own_rows(mixer, variables, 8, layout, "short conv",
+                             gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
 
 
 

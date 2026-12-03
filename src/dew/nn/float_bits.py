@@ -147,6 +147,23 @@ def _sign_bit_nan(dtype) -> bool:
     return bool(np.isnan(np.asarray(1 << (bits - 1), f"uint{bits}").view(dtype).astype(np.float32)))
 
 
+def next_up(x: jax.Array) -> jax.Array:
+    """`x`'s neighbour toward +inf (`numpy.nextafter(x, inf)`), an integer step of its bits: -0 read as +0,
+    whose word plus one is the least positive subnormal, a negative value's word one less and any other's one
+    more; +inf and a NaN themselves. Mosaic GPU's Warpgroup semantics lower no `nextafter` (upstream's, which
+    Dew's JAX build carries no rule for since 0.12.1). No test of zero beside the sign's one word: XLA:CPU's
+    LLVM folds a word's test for either zero into a float comparison with zero, which its flush to zero reads
+    a subnormal as (jax 0.12.1: every subnormal stepped as zero)."""
+    limits = jnp.finfo(x.dtype)
+    words = _raw_word(x)
+    unsigned = words.dtype.type
+    sign = unsigned(1 << (limits.bits - 1))
+    words = jnp.where(words == sign, unsigned(0), words)
+    stepped = jnp.where(words >= sign, words - unsigned(1), words + unsigned(1))
+    infinity = unsigned(((1 << limits.nexp) - 1) << limits.nmant)
+    return jnp.where(jnp.isnan(x) | (words == infinity), x, jax.lax.bitcast_convert_type(stepped, x.dtype))
+
+
 def split_bits(dtype) -> tuple[type, int, int]:
     """A float's significand split for `precision.two_product`'s `bit_split` and `aligned_sum`'s digits: its
     unsigned bits' type, the mask keeping its high part and the low bits masked, `p - floor(p / 2)` of its

@@ -974,8 +974,8 @@ def digest_placement(words) -> jax.sharding.Sharding | None:
         return jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(),
                                           memory_kind=placed.memory_kind)
     if placed is not None:
-        return placed if isinstance(placed, jax.sharding.SingleDeviceSharding) else None
-    return jax.sharding.SingleDeviceSharding(jax.local_devices()[0]) if isinstance(
+        return placed if jax.sharding.is_single_device_sharding(placed) else None
+    return jax.sharding.make_single_device_sharding(jax.local_devices()[0]) if isinstance(
         words, jax.ShapeDtypeStruct) else None
 
 

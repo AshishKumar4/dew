@@ -407,6 +407,11 @@ CHUNK_COLUMNS = 64
 """The accumulator columns an epilogue reads out of tensor memory at once: 64 fp32 registers a thread of its
 warpgroup, the GEMM epilogue's chunk (`chunk_columns`)."""
 
+LOAD_COLUMNS = 32
+"""The fewest accumulator columns an epilogue reads out of tensor memory at once (`chunks`' `columns`): one
+`tcgen05.ld` of 32 columns into its layout, a hook holding several tiles a chunk sharing `CHUNK_COLUMNS`'
+registers among them (`Tcgen05Issuer.shared_chunk`)."""
+
 
 class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
     """tcgen05's issuer and home: products issued by one warp into fp32 accumulators in tensor memory
@@ -469,18 +474,22 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
     def chunk_columns(self, columns: int) -> int:
         return min(columns, CHUNK_COLUMNS)
 
+    def shared_chunk(self, columns: int, held: int) -> int:
+        # A chunk's registers (`CHUNK_COLUMNS` fp32 a thread) shared among the tiles its hook holds of it.
+        return max(LOAD_COLUMNS, self.chunk_columns(columns) // max(held, 1))
+
     def column_registers(self, columns: int, dtype) -> int:
         # An epilogue chunk's columns of the vector held at once (`chunk_columns`), in the epilogue's layout.
         return super().column_registers(self.chunk_columns(columns), dtype)
 
     def chunks(self, accumulators: tuple, columns: int | None = None) -> Iterator[tuple[int, tuple]]:
-        del columns  # read out a chunk at a time whatever its hook takes (`hook_columns`, its read-out's)
         # Each chunk's columns read from each accumulator's tensor memory (`read`) as its consumer asks for
         # it, after the chunk before it is stored: read all at once, every load was in flight together and a
         # thread held the tile's whole row, ptxas's least spill-free cap 144 at 128 columns and 208 at 192
-        # where a chunk's model holds 112 (the compile gate's caps scan, EM-least).
+        # where a chunk's model holds 112 (the compile gate's caps scan, EM-least). Fewer where its hook
+        # takes fewer (`columns`, `gemm.pricing.hook_chunk`: a narrower stated staging's), never more.
         width = accumulators[0].shape[1]
-        columns = self.chunk_columns(width)
+        columns = self.chunk_columns(width) if columns is None else min(columns, self.chunk_columns(width))
         for first in range(0, width, columns):
             yield first, tuple(self.read(acc, first=first, columns=columns) for acc in accumulators)
 
@@ -541,7 +550,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
                        ) -> tuple[C, tuple]:
         # The accumulators stay in tensor memory, out of the loops' carries: a step's products add onto them
         # but at the walk's first step, which a flag the loops carry tells. A loop's index is no step's
-        # counter where the walk takes a rotation of its ring a trip (`mosaic.stepping`: the rotation's), so
+        # counter where the walk takes a rotation of its ring a trip (`rings.stepping`: the rotation's), so
         # an index against the first step's counter restarted the sum at every rotation of a tile past the
         # first whose steps no rotation's end meets (a 576-deep product at four stages lost its second
         # tile's first three steps).
@@ -1296,7 +1305,7 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         for acc, value in zip(accumulators, initial, strict=True):
             plgpu.async_store_tmem(_tensor_memory(acc), self.zeros(acc.shape) if value is None else value)
         plgpu.commit_tmem()
-        carry = mosaic.looped(segments, start, accumulators)
+        carry = rings.looped(segments, start, accumulators)
         return carry, tuple(_read(_tensor_memory(acc)) for acc in accumulators)
 
     def _awaited(self, acc: Accumulator) -> Accumulator:
