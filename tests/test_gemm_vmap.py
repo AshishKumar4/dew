@@ -221,6 +221,12 @@ def test_vmap_unfolded_named_triton_lowers_for_cuda():
     assert shaped.shape == (b, m, n)
 
 
+def _bias_hooked(w, epilogue, x, bias):
+    """`x @ w` in float32, `epilogue` adding a `[1, width]` bias side, the template interpreted on a CPU."""
+    return gemm.gemm(x, w, epilogue=Hook(epilogue, (Side(bias, (None, "columns")),)), out_dtype=jnp.float32,
+                     interpret_on_cpu=True)
+
+
 def _shaped_bias(acc, b):
     """A bias epilogue branching on its side's shape: `acc + b` for a `[1, width]` side, `acc + 2 b` else."""
     return acc + b.astype(acc.dtype) if b.shape[0] == 1 else acc + 2 * b.astype(acc.dtype)
@@ -237,9 +243,7 @@ def test_a_vmapped_dense_products_bias_epilogue_keeps_its_hooks_signature():
     bias = jnp.asarray(draw.integers(-3, 4, (3, 1, 64)), jnp.float32)
     dy = jnp.asarray(draw.integers(-3, 4, (3, 64, 64)), jnp.float32)
 
-    def hooked(x, bias):
-        return gemm.gemm(x, w, epilogue=Hook(_shaped_bias, (Side(bias, (None, "columns")),)),
-                         out_dtype=jnp.float32, interpret_on_cpu=True)
+    hooked = functools.partial(_bias_hooked, w, _shaped_bias)
 
     def plain(x, bias):
         return jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32)) + bias
@@ -289,9 +293,7 @@ def test_a_vmap_over_rows_and_one_over_a_bias_call_the_hook_at_its_own_rows():
     w = jnp.asarray(draw.integers(-3, 4, (128, 64)), jnp.bfloat16)
     bias = jnp.asarray(draw.integers(-3, 4, (3, 1, 64)), jnp.float32)
 
-    def hooked(x, bias):
-        return gemm.gemm(x, w, epilogue=Hook(_rows_shaped, (Side(bias, (None, "columns")),)),
-                         out_dtype=jnp.float32, interpret_on_cpu=True)
+    hooked = functools.partial(_bias_hooked, w, _rows_shaped)
 
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         nested = jax.vmap(jax.vmap(hooked, in_axes=(None, 0)), in_axes=(0, None))(x, bias)
