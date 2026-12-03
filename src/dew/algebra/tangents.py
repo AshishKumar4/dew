@@ -270,13 +270,11 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     values, structure = jax.tree.flatten(value)
     forms = _forms(name)
 
-    def run(operands) -> tuple:
-        found = _generated.call(forms, operands, policy(), TARGET)
-        return (found,) if forms.single else tuple(found)
-
     def form(*operands) -> tuple:
-        if _generated.found(forms, operands, policy(), TARGET) is not None:
-            return run(operands)
+        # Keyed by its operands' dtypes and ranks alone: a placed or weakly typed operand runs the same
+        # arithmetic (the generated ABI's refusals are a written program's, `_generated.refused`).
+        if (entry := forms.cases.get((policy(), TARGET, _generated.dtypes_of(operands)))) is not None:
+            return tuple(entry(*operands))
         if any(jnp.dtype(operand.dtype) == jnp.float64 for operand in operands):
             return _truth(name, operands, len(values))
         raise KeyError(f"no generated form of {name} for operands of {_generated.dtypes_of(operands)}")
