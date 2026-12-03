@@ -1468,8 +1468,12 @@ def scores_gradient(queries: TileLoad, keys: TileLoad, columns: int, values: Til
     # accumulated onto them lost their bits to a tensor core's truncation, the keys' gradient of an fp32
     # rated call 1.548 times the reference's distance from float64 on a GH200, 1.312 apart (row 15301,
     # REC-15301-mechanism-gh200).
-    ds = (summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)]) if value_issue is None
-          else value_issue("values_ds", [(out_grads(j), values(j).T) for j in range(blocks)]))
+    ds = summed([Blocks("values_ds", out_grads, lambda j: values(j).T, blocks)])
+    if value_issue is not None:
+        # Where the leading products alone pass fp32's range that their corrections bring back, the single
+        # accumulator's interleaved sum, finite where its order keeps it so (review of row 15301's fix).
+        split = value_issue("values_ds", [(out_grads(j), values(j).T) for j in range(blocks)])
+        ds = jnp.where(jnp.isfinite(split), split, ds)
     if column_scale is not None:
         ds = ds * column_scale[None, :]
     column_gate, column_low = (gate, low) if laid is None else laid
