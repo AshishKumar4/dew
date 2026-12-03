@@ -907,7 +907,9 @@ actual capacity still governs which compiler and training plans fit; it is not c
   algebra's and the templates' test derivations it priced no template's form below greedy's and took twice its
   time, so greedy stays the default. The test suite holds each derivation's greedy choice to the exact optimum
   (`dew._cache.Passes.checked`); a declaration greedy prices dearer is refused there until it is extracted
-  exactly (`derive.Reduction.exact`).
+  exactly (`derive.Reduction.exact`). Attention's forward over raw products times a positive factor is one:
+  greedy kept the maximum over the scaled logits, whose multiply the exponent shares, above the optimum that
+  takes the raw maximum scaled once a row (`rules.UNDIFFERENTIATED`, M-NA-95b).
 - A price states itself as levels compared in order (`extract.Linear`). Each level is the larger of its
   pieces, each a sum over the chosen nodes, and its nodes' largest peak (a span), plus what the nodes add
   beside it. A schedule's seconds are exactly such a level (`Schedule.pieces`, `spanned`), and its tiebreak

@@ -128,8 +128,9 @@ def unit(term: Term) -> Unit: ...
 
 @function
 def positive_scale(term: Term) -> Unit: ...
-"""Holds where a term is a scalar literal past zero: a scale by it keeps every comparison, so a maximum or a
-minimum of a scaled value is the scaled maximum or minimum (`_extrema`)."""
+"""Holds where a term is a scalar literal of a normal positive value: a scale by it keeps every comparison
+(no flushing multiply reads it as zero), so a maximum or a minimum of a scaled value is the scaled maximum or
+minimum (`_extrema`)."""
 
 
 @function
@@ -1154,10 +1155,17 @@ def firing(sets: tuple[Rules, ...], region: terms.Region) -> tuple[Rules, ...]:
 
 
 def instances() -> Mapping[str, Instance]:
-    """Every registered rule written as JAX, by its set's name and its own (`Rules.instances`): the
-    qualification inventory its accuracy test holds each right side to its left side over."""
-    return {f"{rules.name}: {name}": instance for rules in (*RULES.values(), UNDIFFERENTIATED)
+    """Every qualified rule written as JAX (`qualified`'s sets), by its set's name and its own
+    (`Rules.instances`): the qualification inventory its accuracy test holds each right side to its left side
+    over."""
+    return {f"{rules.name}: {name}": instance for rules in qualified().values()
             for name, instance in rules.instances.items()}
+
+
+def qualified() -> Mapping[str, Rules]:
+    """Every set this module's source declares, by name: the registry's (`RULES`, the program pass's) and
+    those only a derivation takes (`UNDIFFERENTIATED`), each qualified by its rewrites' instances."""
+    return _SOURCED
 
 
 UNDIFFERENTIATED = Rules.declared(
@@ -1170,6 +1178,7 @@ UNDIFFERENTIATED = Rules.declared(
 program pass's, whose programs JAX may differentiate after it, where an extremum's rounded ties share its
 cotangent (`_extrema`)."""
 
+armed(UNDIFFERENTIATED)
 _SOURCED: dict[str, Rules] = {**RULES, UNDIFFERENTIATED.name: UNDIFFERENTIATED}
 """Each rule set this module's source registers, by name, as it registered it: what a stored derivation
 keys on by name (`sourced`). A registered set is immutable: its ruleset is built once from its families'
