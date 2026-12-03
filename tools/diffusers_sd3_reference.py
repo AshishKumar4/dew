@@ -33,7 +33,7 @@ os.environ["JAX_PLATFORMS"] = "cpu"
 
 import numpy as np
 import torch
-from diffusers_reference_helpers import recording, restore_transformers_names
+from diffusers_reference_helpers import recording, restore_transformers_names, written
 from scheduler_cases import FLOW_CONFIGS, flow_arguments, flow_walk
 
 BASE = dict(sample_size=16, patch_size=2, in_channels=4, num_layers=2, attention_head_dim=8,
@@ -196,10 +196,7 @@ def main(destination: str) -> None:
                           "default_guidance": defaults["guidance_scale"].default}
     np.savez_compressed(root / "sd3_pipeline.npz", allow_pickle=False, **pipeline)
     np.savez_compressed(root / "sd3_flow.npz", allow_pickle=False, **flow)
-    np.savez_compressed(root / "sd3_transformer.npz", allow_pickle=False, **arrays)
-    (root / "sd3_transformer.json").write_text(json.dumps(record, indent=1) + "\n")
-    size = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
-    print(f"{root}: {size / 1e6:.2f} MB, {len(CASES)} cases")
+    written(root, "sd3_transformer", arrays, record, len(CASES))
 
 
 def reload(directory: str, recorded: str) -> None:
