@@ -117,8 +117,9 @@ class StaticTuple:
 @dataclasses.dataclass(frozen=True)
 class Switch:
     """A choice of a body by a value the program computes (`lax.cond`'s equation, a range rescue run only
-    where a tile needs it): `lax.switch` of its index over its branches, each printed as a function of its
-    operands nested where it is chosen, which no other form shares (`_component_sharing` factors calls)."""
+    where a tile needs it): `lax.switch` of its index over its branches, each a function of its operands
+    printed before the function choosing it and named after it (`Body.render`); no call another form shares
+    (`_component_sharing` factors calls)."""
 
     index: Operand
     branches: tuple[tuple[str, Body], ...]
@@ -136,7 +137,8 @@ class Binding:
     unpack: bool = False
     constant: bool = False
 
-    def lines(self) -> list[str]:
+    def lines(self, scope: str = "") -> list[str]:
+        """Its lines in the function `scope`, after which a switch names its branches (`Body.render`)."""
         names = ", ".join(self.targets)
         if self.unpack and len(self.targets) == 1:
             names += ","
@@ -149,10 +151,9 @@ class Binding:
                 return [*lhs, *wrapped("    ) = " + callee, arguments, ")")]
             return wrapped(head + callee, arguments, ")")
         if isinstance(self.value, Switch):
-            nested = [f"    {line}" for name, body in self.value.branches for line in body.render_lines(name)]
-            choices = _tuple(name for name, _ in self.value.branches)
-            return [*nested, *wrapped(head + "lax.switch(", [expression(self.value.index), choices,
-                                                              *map(expression, self.value.operands)], ")")]
+            choices = _tuple(f"{scope}_{label}" for label, _ in self.value.branches)
+            return wrapped(head + "lax.switch(", [expression(self.value.index), choices,
+                                                  *map(expression, self.value.operands)], ")")
         if self.constant and isinstance(self.value, Literal):
             assert isinstance(self.value.dtype, str)
             held = np.frombuffer(self.value.data, np.dtype(self.value.dtype)).reshape(self.value.shape)
@@ -167,15 +168,17 @@ class Body:
     outputs: tuple[Operand, ...]
 
     def render(self, name: str) -> str:
-        return "\n".join(self.render_lines(name)) + "\n"
-
-    def render_lines(self, name: str) -> list[str]:
+        """Its text as the function `name`, each branch a switch of it chooses (`Switch`) a function printed
+        before it, named `name` and the branch's label."""
+        branches = "".join(body.render(f"{name}_{label}") + "\n\n" for statement in self.statements
+                           if isinstance(statement, Binding) and isinstance(statement.value, Switch)
+                           for label, body in statement.value.branches)
         lines = wrapped(f"def {name}(", list(self.inputs), "):")
         for statement in self.statements:
-            lines.extend([statement] if isinstance(statement, str) else statement.lines())
+            lines.extend([statement] if isinstance(statement, str) else statement.lines(name))
         lines.extend(wrapped("    return (", list(map(expression, self.outputs)),
                              ",)" if len(self.outputs) == 1 else ")"))
-        return lines
+        return branches + "\n".join(lines) + "\n"
 
 
 def _callee(callee: str | Ref | Primitive) -> str:
@@ -391,23 +394,26 @@ def _body(printer: _Printer, jaxpr: jcore.Jaxpr, uses: _SumUses | None) -> None:
 
 def _switch(printer: _Printer, equation: jcore.JaxprEqn) -> None:
     """A `cond` equation printed as `lax.switch` of its index (`Switch`), each branch a function of the
-    operands printed in a printer of its own that names on from this one's count, so no name of a branch
-    shadows one of the function around it, whose inputs' extents it reads (`dimensions`)."""
+    operands printed by a printer of its own and labelled by this one's count; where this one reads extents
+    off its inputs (`formed`'s `borrow_shapes`), a branch reads them off its own."""
     index, *operands = equation.invars
     branches = []
     for branch in equation.params["branches"]:
         # A branch is its jaxpr (JAX 0.12.2's), or a closed one with its constants.
         jaxpr = getattr(branch, "jaxpr", branch)
-        inner = _Printer(dimensions=printer.dimensions, placed=printer.placed, rows=printer.rows,
-                         count=printer.count)
+        inner = _Printer()
         inputs = [inner.fresh("x") for _ in jaxpr.invars]
         inner.names.update(zip(jaxpr.invars, inputs, strict=True))
+        if printer.dimensions:
+            for var, arg in zip(jaxpr.invars, inputs, strict=True):
+                for axis, extent in enumerate(_shaped(var).shape):
+                    if isinstance(extent, int) and extent > 1:
+                        inner.dimensions.setdefault(extent, Extent(Ref(arg), axis))
         for var, value in zip(jaxpr.constvars, getattr(branch, "consts", ()), strict=True):
             inner.names[var] = inner.fresh("c")
             inner.lines.append(Binding((inner.names[var],), _literal(value), constant=True))
         _body(inner, jaxpr, None)
         outputs = tuple(inner.operand(atom) for atom in jaxpr.outvars)
-        printer.count = inner.count
         branches.append((printer.fresh("branch"), Body(tuple(inputs), tuple(inner.lines), outputs)))
     chosen = Switch(printer.operand(index), tuple(branches), tuple(map(printer.operand, operands)))
     targets = [printer.fresh() for _ in equation.outvars]
