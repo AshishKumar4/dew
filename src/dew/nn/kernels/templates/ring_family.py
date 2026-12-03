@@ -27,6 +27,7 @@ from dew.nn.kernels.templates.mosaic import (
     kernel,
     stepped,
     stepping,
+    sure_commits,
 )
 from dew.nn.kernels.templates.rings import (
     JOINED,
@@ -365,10 +366,10 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         steps, walked = scheduled.steps, jnp.where(scheduled.active, scheduled.steps, 0)
         streams = self._tile_streams(rings, counter, walked, scheduled.views, wg)
 
-        def walk(step, start, shapes, *, initial=None):
+        def walk(step, start, shapes, *, initial=None, products=()):
             segments = persistent.at_counter(persistent.segmented(step, steps, walked), counter)
             return self.walk(streams, segments, start, shapes, interpret, in_flight=in_flight,
-                             initial=initial, unrolled=unrolled)
+                             initial=initial, unrolled=unrolled, products=products)
 
         acquire, release = once if once is not None else (None, None)
         return persistent.PersistentWalk(walk, acquire=acquire, release=release)
@@ -410,24 +411,32 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         if not 0 <= in_flight < stages:
             raise ValueError(f"a walk keeps fewer steps' products in flight than its rings' {stages} slots, "
                              f"none or some, not {in_flight}")
-        if ahead and (in_flight or stages < ahead_stages(products)):
+        if ahead and stages < ahead_stages(products):
             raise ValueError(f"a walk reading {ahead} a step ahead holds two steps' slots of rings of "
-                             f"{stages}, and keeps no product in flight past its step ({in_flight})")
+                             f"{stages}")
+        # A step's products in flight past it counted by the groups every run of it commits (`sure_commits`)
+        # where it issues one ahead under its guard (`Slots.more`, `Issuer.scored`): a count of the next
+        # step's logits, which the last step issues none of, left the step before's products in flight as
+        # its slots were given back. FlashAttention 3's PV running on under the next step's logits and
+        # softmax (`warpgroup_wait<1>`), its values' slot given back a step later.
+        counted = sure_commits if ahead else commits
+
         def given(turn: Turn, *, release: bool = False) -> None:
-            # `turn`'s slots given back (`release`: here, a step its products ran past), then `freed`.
+            # `turn`'s slots given back (`release`: here, a step its products ran past, but the streams it
+            # read ahead, given back by the step), then `freed`.
             if release:
-                released(streams, turn)
+                released(streams, turn, ahead)
             if freed is not None:
                 freed(turn.counter)
 
         def turned(step, lo, hi, index, turn: Turn, carry, accumulators, *, before: int = 0):
             slots = Slots(streams, turn, ahead, more=index + 1 < hi, first=index == lo)
-            groups = commits()
+            groups = counted()
             carry, accumulators = step(index, slots, carry, accumulators)
             # The step's product groups (its completion tokens): a step `in_flight` back is done once no
             # more than this step's groups times `in_flight` are pending, however many products a step
             # issues (a walk's steps are one function each, their groups alike).
-            groups = commits() - groups
+            groups = counted() - groups
             if not in_flight:
                 # The step's products done before its slots are given back.
                 self.settled()

@@ -1817,13 +1817,12 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
                 block: int, table: jax.Array | None = None, *, query_block: int | None = None,
                 by_position: bool = False, widths: Callable[[int], int] = power_of_two,
                 pad_score: Callable = padded_side) -> PaddedCall:
-    """A call's one padding for every mainloop of the template (`PaddedCall`): its queries and keys at
-    whole `block`s (a backend's largest tile), its queries at whole `query_block`s instead where a launch
-    walks no key block of its own over them (an inference forward's), its head widths at powers of two
-    (`widths`; a TMA family's `head_width`), its spans an interval a query unless the caller's programs
-    read them `by_position` (`KeySpans.per_span`). A paged call's (`table`, its page table) `key` and
-    `value` are its pools `[KV, P, page, D]`, flattened, padded in their widths alone: its keys are its
-    table's slots, whole blocks where its page is."""
+    """The operands shared by a mainloop's launches. Keys and values fill whole `block`s; queries fill
+    `query_block`s where given and the same blocks as the keys otherwise; score sides by `pad_score` (a
+    backend's layout). Head widths round up under `widths` (a TMA family's `head_width`), the spans an
+    interval a query unless the caller's programs read them `by_position` (`KeySpans.per_span`). A paged
+    call's (`table`, its page table) `key` and `value` are its pools `[KV, P, page, D]`, flattened, padded
+    in their widths alone: its keys are its table's slots, whole blocks where its page is."""
     queries, width = query.shape[1], query.shape[3]
     page = None if table is None else key.shape[2]
     keys, value_width = (key.shape[1] if table is None else table.shape[1] * key.shape[2]), value.shape[-1]
