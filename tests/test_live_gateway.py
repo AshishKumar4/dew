@@ -60,6 +60,7 @@ class Plain(LimitedMappingKernelManager):
         return "plain.Relaunching"
 '''
 """The gateway's mapping manager with the isolation left out: a guest's needs root, its uids and mounts."""
+OBSERVED = 2.0
 """Seconds a kernel's removal may take to be seen after its shutdown: the kernel's cleanup and removal from
 the manager, a poll's 0.1 s and the HTTP call that reads it."""
 

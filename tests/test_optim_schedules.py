@@ -19,9 +19,11 @@ import pytest
 from dew.optim import OneCycle, post_step_order, stepped
 from dew.training import TrainerAdvanced
 
+EPOCHS, PER_EPOCH = 6, 2
 MOMENTUM = OneCycle(peak_value=0.85, init_value=0.95, end_value=0.95)
 """torch's Adam beta1 cycle under `OneCycleLR(cycle_momentum=True)`."""
 
+WEIGHT_DECAY = 1e-2
 """The reference run's kernel decay (tools/torch_optim_reference.py)."""
 
 

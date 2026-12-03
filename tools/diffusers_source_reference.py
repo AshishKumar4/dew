@@ -141,7 +141,8 @@ def grid_times(scheduler, case: Case) -> np.ndarray:
 
 def built(module: ModuleType, case: Case, dtype: torch.dtype):
     """The scheduler a walk at `dtype` steps: the unmodified library class at float32, through its public
-    interface alone, and at float64 the class's independent oracle (tools/float64_schedulers.py), every table its own in float64 (testing.md, row 13738)."""
+    interface alone, and at float64 the class's independent oracle (tools/float64_schedulers.py), every
+    table its own in float64 (testing.md, row 13738)."""
     if dtype == torch.float64:
         return ORACLES[case.scheduler](torch.float64, **case.config)
     return getattr(module, case.scheduler)(**case.config)
@@ -327,13 +328,13 @@ def brownian(module: ModuleType, case: Case, x_T: torch.Tensor) -> Brownian:
 
 
 def sde(destination: Path) -> None:
-    """Each DPMSolverSDE case's unmodified float32 walk over the seeds check 1 draws (`record_case`), from a seed's x_T at the
-    scheduler's `init_noise_sigma` (`recorded_inputs.normals`), its latent after each step and the VJP of
-    its last against the seed's cotangent through the whole walk (`scheduler_cases.walked`), the library run
-    untouched under autograd; beside the inputs, the answers its Brownian tree gives that walk, drawn apart
-    from it (`brownian`): the oracle's float32 walk on them the reference, its float64 walk the truth (row
-    13738), the oracle's VJP among them, which Dew's VJP is held to as float64 truth (train 1505's F3: the
-    library's own was never asked)."""
+    """Each DPMSolverSDE case's unmodified float32 walk over the seeds check 1 draws (`record_case`), from a
+    seed's x_T at the scheduler's `init_noise_sigma` (`recorded_inputs.normals`), its latent after each step
+    and the VJP of its last against the seed's cotangent through the whole walk (`scheduler_cases.walked`),
+    the library run untouched under autograd; beside the inputs, the answers its Brownian tree gives that
+    walk, drawn apart from it (`brownian`): the oracle's float32 walk on them the reference, its float64 walk
+    the truth (row 13738), the oracle's VJP among them, which Dew's VJP is held to as float64 truth (train
+    1505's F3: the library's own was never asked)."""
     import diffusers
 
     sys.path.insert(0, str(FIXTURES.parents[1]))

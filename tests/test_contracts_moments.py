@@ -42,6 +42,11 @@ def test_the_weighted_moments_walk_holds_every_order(orders, placement):
     _weighted_contract(orders, placement, EDGES)
 
 
+def _value_gradient(result):
+    value, _ = result
+    return value
+
+
 def _weighted_contract(orders, placement, edges, *, result_leaf=None):
     x, _, w = normal_draw(9045, (2, 8), (2, 8), (2, 8))
     dx, _, dw = normal_draw(9046, (2, 8), (2, 8), (2, 8))

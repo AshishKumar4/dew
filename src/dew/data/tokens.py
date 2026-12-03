@@ -127,8 +127,9 @@ def packed_window(chunks: Sequence[Batch], window: int) -> Batch:
     (`PackedWindows`), with one pair of segment ids and positions named after
     the first field.
 
-    It is grain's assembly, not grain's own packer, whose public form lays a twelve-chunk window in 3.6 ms on armada's CPUs where this
-    takes 35 us, and an indexed read assembles a window a read (rows 1873, 1064).
+    It is grain's assembly, not grain's own packer, whose public form lays a twelve-chunk window in
+    3.6 ms on armada's CPUs where this takes 35 us, and an indexed read assembles a window a read
+    (rows 1873, 1064).
     """
     laid = PackedWindows(chunks[0], dict.fromkeys(chunks[0], window), (next(iter(chunks[0])),), 1)
     for chunk in chunks:

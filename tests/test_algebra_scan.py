@@ -426,6 +426,27 @@ def valued(draw_fn):
     return drawn
 
 
+def kimi_draw_float16(seed):
+    """As `kimi_draw`, each key's decay's exponent in float16 (a narrow gate's own dtype)."""
+    q, k, v, g, beta = kimi_draw(seed)
+    return q, k, v, g.astype(jnp.float16), beta
+
+
+RESETTING = {
+    "ssd": (update, readout, OPERANDS, (STATE, WIDTH), draw, ("x", "dt", "B", "C"),
+            {"rate": jnp.float32(RATE), "skip": jnp.float32(SKIP)}),
+    "gated_delta": (gated_delta, gated_readout, GATED, (KEY, VALUE), gated_draw, tuple(GATED), {}),
+    "gated_delta_base2": (functools.partial(gated_delta, exponential=jnp.exp2), gated_readout, GATED,
+                          (KEY, VALUE), gated_draw, tuple(GATED), {}),
+    "kimi_delta": (kimi_delta, gated_readout, KIMI, (KEY, VALUE), kimi_draw, tuple(GATED), {}),
+    "kimi_delta_float16": (kimi_delta, gated_readout, KIMI, (KEY, VALUE), kimi_draw_float16, tuple(GATED),
+                           {}),
+    "delta_before": (delta_before, gated_readout, GATED, (KEY, VALUE), gated_draw, tuple(GATED), {}),
+    "delta_before_per_key": (delta_before, gated_readout, KIMI, (KEY, VALUE), kimi_draw, tuple(GATED), {}),
+    "rwkv7": (rwkv_erase, rwkv_readout, RWKV, (KEY, VALUE), rwkv_draw, tuple(RWKV), {}),
+    "rwkv7_per_key": (rwkv_erase, rwkv_readout, RWKV_KEYED, (KEY, VALUE),
+                      functools.partial(rwkv_draw, per_key=True), tuple(RWKV), {}),
+}
 """Each rule a reset walk is derived for: its update and readout, operands, state, draw, token operands and
 constants. A decay in base 2, and exponents in float16, whose partials' sum of several resets passes its
 largest; corrections reading the state a token enters (`delta_before`), a reset's zero, through the decays
@@ -435,6 +456,38 @@ a token back."""
 READING = {"after": "", "before": ", reading the state entering each token",
            "apart": ", reading apart from its group's writes"}
 """A reset site's label's suffix for where its tokens read the state (`Scan.reads`)."""
+
+
+@functools.cache
+def resetting(rule: str, reads: str = "after"):
+    """`rule`'s chunk forms with a reset operand (`first`), each token reading the state after it or entering
+    it (`reads`), its token scan whose state each reset token zeroes before its update, and each as a
+    function of the resets and the token operands."""
+    update_fn, readout_fn, declared, shape, _, names, constants = RESETTING[rule]
+    operands = {**declared, "first": ("time",)}
+    forms = scan.derive_scan(scan.Scan(update_fn, readout_fn, operands, walked="time",
+                                       state=(shape, jnp.float32), reset="first", reads=reads),
+                             saturation=SATURATION)
+
+    def values(first, tokens):
+        return {**dict(zip(names, tokens, strict=True)), **constants, "first": first}
+
+    def chunked(given, index):
+        return {name: value[index * CHUNK:(index + 1) * CHUNK] if operands[name][:1] == ("time",) else value
+                for name, value in given.items()}
+
+    def tokens_run(first, *tokens):
+        def one(h, token):
+            first_t, *xs = token
+            named = {**dict(zip(names, xs, strict=True)), **constants}
+            entering = jnp.where(first_t, jnp.zeros((), h.dtype), h)
+            h = update_fn(entering, **named)
+            return h, readout_fn(entering if reads == "before" else h, **named)
+
+        final, outputs = jax.lax.scan(one, jnp.zeros(shape, tokens[0].dtype), (first, *tokens))
+        return outputs, final
+
+    return forms, values, chunked, tokens_run
 
 
 def _cast(h, g, b, v, q):

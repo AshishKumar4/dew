@@ -559,6 +559,10 @@ def _set_name(action) -> str:
     return action.call.callable.ident.name
 
 
+MADE = [(name, index, rule) for name, index, rule in RULES
+        if any(kind == "set" and _set_name(action) == "log2_bound" for kind, action in _parts(rule)[2])]
+
+
 """The powers of two each term's stated magnitude takes in turn (`log2_bound`)."""
 
 
@@ -628,6 +632,57 @@ class Traced(Evaluated):
             lower, operand, upper = values
             return lax.clamp(lower, operand, upper)
         return super()._method(name, values)
+
+
+def _power(expr, rule, powers: dict, evaluated: Evaluated) -> int:
+    """A stated power's value: each term's `log2_bound` its assigned power, `log2_of(n)` `ceil(log2 n)`."""
+    inner = expr.expr if isinstance(expr, decl.TypedExprDecl) else expr
+    if isinstance(inner, decl.LitDecl):
+        return inner.value
+    if isinstance(inner, decl.UnboundVarDecl):
+        return _power(_binding(rule, inner.name), rule, powers, evaluated)
+    ref, args = inner.callable, inner.args
+    if isinstance(ref, decl.MethodRef):
+        values = [_power(arg, rule, powers, evaluated) for arg in args]
+        return {"__add__": sum, "max": max}[ref.method_name](values)
+    if ref.ident.name == "log2_bound":
+        return powers[args[0].expr.name]
+    if ref.ident.name == "log2_of":
+        return max(int(evaluated.value(args[0])) - 1, 0).bit_length()
+    if ref.ident.name == "sum_length":
+        reduced = _inner(args[0])
+        operand, axes = evaluated.value(reduced.args[0]), evaluated.value(reduced.args[2])
+        return max(math.prod(np.shape(operand)[axis] for axis in axes) - 1, 0).bit_length()
+    if ref.ident.name == "contracted_length":
+        # The elements each output of the product sums: its left operand's contracted axes.
+        product = _inner(args[0])
+        (contracting, _), _ = evaluated.value(product.args[2])["dimension_numbers"]
+        length = math.prod(np.shape(evaluated.value(product.args[0]))[axis] for axis in contracting)
+        return max(length - 1, 0).bit_length() + _mode_power(evaluated.value(product.args[2]))
+    if ref.ident.name == "mode_power":
+        return _mode_power(evaluated.value(args[0]))
+    raise TypeError(ref.ident.name)
+
+
+def _mode_power(params) -> int:
+    """The powers a product of `params` adds for its mode, as the engine reads it
+    (`terms.contraction_slack`) of fp32 operands; a mode whose rounding nothing states admits no rule."""
+    slack = terms.contraction_slack(params.get("precision"), jnp.float32, jnp.float32)
+    if slack is None:
+        raise Inadmissible("a product of a mode whose rounding nothing states")
+    return slack
+
+
+def _binding(rule, name: str):
+    """The expression a rule's condition binds `name` to."""
+    for fact in rule.body:
+        if isinstance(fact, decl.ExprFactDecl):
+            continue
+        left, right = (fact.left, fact.right) if hasattr(fact, "left") else fact.exprs
+        inner = left.expr if isinstance(left, decl.TypedExprDecl) else left
+        if isinstance(inner, decl.UnboundVarDecl) and inner.name == name:
+            return right
+    raise KeyError(name)
 
 
 def _sets_name(rule, target: str) -> bool:

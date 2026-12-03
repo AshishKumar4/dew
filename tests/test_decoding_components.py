@@ -12,12 +12,14 @@ is vLLM's own `apply_penalties` (`vllm/model_executor/layers/utils.py` at
 v0.30.0), run as published by tools/vllm_penalty_reference.py.
 """
 
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from reference_error import recording
 from transformers.generation.logits_process import EncoderRepetitionPenaltyLogitsProcessor
 
 from dew.sampling import decoding
@@ -106,5 +108,8 @@ def test_prompt_repetition_penalty_reads_only_the_prompt(penalty):
     # Each score one float32 product or quotient by the inverted penalty, the reference's own operation
     # on the same values, or left as it is: the same numbers bit for bit.
     np.testing.assert_array_equal(got, want)
+
+
+PENALTIES = recording(Path(__file__).resolve().parent / "fixtures" / "decoding" / "penalties.npz")
 
 

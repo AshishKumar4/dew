@@ -53,6 +53,7 @@ def changed(written, held, at: str = "") -> list[str]:
     return [] if written == held else [at]
 
 
+WRAPPERS = [("diffusion_gemma", "text"), ("dew.nn.multimodal:MultimodalTransformer", "language_model")]
 """Models that wrap a decoder in a field they declare, by alias and by import path."""
 
 

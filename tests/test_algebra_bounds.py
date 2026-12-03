@@ -130,6 +130,14 @@ def _corners(dtype, bound: int | None) -> np.ndarray:
     return np.asarray(sorted(value for value in picked if low <= value <= high), dtype)
 
 
+def _claimed(fn, operands, bounds) -> int | None:
+    """The bound the region states for `fn`'s output over `operands` declared at `bounds`."""
+    closed = jax.make_jaxpr(fn)(*operands)
+    declared = {index: 2.0 ** bound for index, bound in enumerate(bounds) if bound is not None}
+    region = terms.region(closed, declared)
+    return region.magnitudes.get(terms.key(region.outputs[0])) if region.outputs[0] is not None else None
+
+
 def _reach(dtype) -> float:
     """The output dtype's largest power of two, past which a float's claim may be infinite."""
     dtype = jnp.dtype(dtype)

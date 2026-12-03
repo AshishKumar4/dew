@@ -239,6 +239,8 @@ def _chunk(expr, chunk: dict, bound: dict):
     raise TypeError(f"no value of {name}")
 
 
+VARIABLES = {"given": (TOKENS, VALUES), "other": (TOKENS, KEYS), "left": (TOKENS, VALUES),
+             "right": (KEYS, VALUES)}
 """Each chunk identity's variable's shape: a solve's given values and the left operand of a product with
 the entering state, a pair's parts; a solve's `lower` strictly lower."""
 

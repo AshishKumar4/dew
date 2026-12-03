@@ -6,7 +6,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_as_exact
+from arm_arithmetic import float64_held, stored_as
+from reference_error import as_given, assert_as_exact, over_windows, windows
 
 from dew.parity import FEWEST_SEEDS, GateFailure
 
@@ -50,15 +51,150 @@ def dequantized(x, weight):
     return (x / jnp.asarray(3, x.dtype)) @ weight
 
 
+def dequantized_declared(x, weight):
+    """`dequantized` as its truth states it: the division in float64, declared float32's."""
+    return stored_as(x / 3, jnp.float32) @ weight
+
+
+def dropped_out(x, weight):
+    """The product with the entries a float32 uniform draw keeps, as a dropout draws its mask in float32 in
+    every mode: the draw's arithmetic decides, and rounds no value an output reads."""
+    kept = jax.random.uniform(jax.random.key(5430), (16, 8), jnp.float32) < 0.75
+    return jnp.where(kept, x @ weight, 0)
+
+
 def turned(seed):
     """Rows and the weight as complex numbers, each a float32 pair."""
     x, weight = drawn(seed)
     return x * jnp.complex64(1 + 2j), weight * jnp.complex64(3 - 1j)
 
 
+def drawn_beside(x, weight):
+    """The product, and beside it a float32 draw scaled in float32."""
+    draw = jax.random.uniform(jax.random.key(5430), (16, 8), jnp.float32)
+    return x @ weight, draw * jnp.float32(0.5) + jnp.float32(0.25)
+
+
+def dropped_out_by_a_call(x, weight):
+    """One call gives the product and the draw; the draw is read only by a comparison."""
+    product, draw = jax.jit(drawn_beside)(x, weight)
+    return jnp.where(draw < 0.5, product, 0)
+
+
+def dropped_out_past_a_barrier(x, weight):
+    """The product and the draw cross one barrier; the draw is read only by a comparison."""
+    product, draw = jax.lax.optimization_barrier(drawn_beside(x, weight))
+    return jnp.where(draw < 0.5, product, 0)
+
+
+def through_a_kernel(x, weight):
+    """The product of rows a native kernel gains: the kernel computes in float32 and stores at its
+    output's width."""
+    from jax.experimental import pallas as pl
+
+    def kernel(rows, out):
+        out[...] = jnp.tanh(rows[...].astype(jnp.float32)).astype(out.dtype)
+
+    gained = pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype), interpret=True)(x)
+    return gained @ weight
+
+
+def weighed_by_a_call(x, weight):
+    """The same call, its draw read as a value."""
+    product, draw = jax.jit(drawn_beside)(x, weight)
+    return product * draw.astype(product.dtype)
+
+
+def dropped_out_by_a_scan(x, weight):
+    """Each row's product from a scan's step, which gives a float32 draw beside it, read only by a
+    comparison."""
+    def step(carry, row):
+        return carry, (row @ weight, jnp.tanh(row.astype(jnp.float32)[:8]) * jnp.float32(0.5))
+
+    _, (products, draws) = jax.lax.scan(step, 0, x)
+    return jnp.where(draws < 0, products, 0)
+
+
+def weighed_by_a_carry(x, weight):
+    """A scan whose float32 carry, never returned, weighs each later row's product."""
+    def step(carry, row):
+        return carry + jnp.tanh(row.astype(jnp.float32)[:8]), (row @ weight) * carry.astype(row.dtype)
+
+    return jax.lax.scan(step, jnp.zeros(8, jnp.float32), x)[1]
+
+
+def with_a_dropped_value(x, weight):
+    """The float64 product beside an fp32 one nothing reads."""
+    jnp.tanh(x.astype(jnp.float32) @ weight.astype(jnp.float32))
+    return x @ weight
+
+
+def fixed_float32(x, weight):
+    """A model of a fixed float32 dtype: whatever it is given, it computes in fp32."""
+    return jnp.asarray(x, jnp.float32) @ jnp.asarray(weight, jnp.float32)
+
+
+def computed_narrow(x, weight):
+    """An fp32 product widened at the end: float64 by its dtype, fp32 by its values."""
+    return fixed_float32(x, weight).astype(jnp.float64)
+
+
+def with_its_place(x, weight):
+    """The product and the place of each row's largest value, an integer leaf."""
+    return {"sum": x @ weight, "most": jnp.argmax(x @ weight, -1)}
+
+
+def with_no_history(x, weight):
+    """The product beside a leaf of no entries, float32 by its declaration."""
+    return {"sum": x @ weight, "history": jnp.zeros((16, 0, 8), jnp.float32)}
+
+
+def in_numpy(dtype):
+    """The product computed on the host in `dtype`."""
+    return lambda x, weight: np.asarray(x, dtype) @ np.asarray(weight, dtype)
+
+
+def two_leaves(narrow):
+    """A wide leaf beside one computed as `narrow` computes."""
+    return lambda x, weight: {"wide": x @ weight, "other": narrow(x, weight)}
+
+
+NULL = {
+    "the reference on widened inputs": (product, drawn, None),
+    "a float64 formula of its own": (product, drawn, lambda x, weight: jnp.einsum("rd,dw->rw", x, weight)),
+    "parameters held in float64": (closing, held, lambda x: x @ float64_held(WEIGHT)),
+    "parameters left float32, read exactly": (closing, held, None),
+    "a leaf of no entries in float32": (with_no_history, drawn, None),
+    "a stated rounding": (rounded, drawn, None),
+    "a stated rounding's entries selected and negated": (selected, drawn, None),
+    "a format's own division, declared": (dequantized, drawn, dequantized_declared),
+    "a decision drawn in float32": (dropped_out, drawn, None),
+    "a decision a call draws beside a value": (dropped_out_by_a_call, drawn, None),
+    "a decision a scan's step draws beside a value": (dropped_out_by_a_scan, drawn, None),
+    "a decision whose draw crosses a barrier beside a value": (dropped_out_past_a_barrier, drawn, None),
+    "complex operands, widened to complex128": (product, turned, None),
+    "an fp32 value no output reads": (product, drawn, with_a_dropped_value),
+    "an integer leaf beside": (with_its_place, drawn, None),
+    "a NumPy truth in float64": (product, drawn, as_given(in_numpy(np.float64))),
+}
 """Truths that are float64's: each site's arm (Dew's and the reference alike), its draw and its truth (None:
 the reference on the inputs widened)."""
 
+INJECTED = {
+    "a model of a fixed float32 dtype as its own truth": (fixed_float32, drawn, None, ""),
+    "an fp32 product widened at the end": (product, drawn, computed_narrow, ""),
+    "one leaf of two computed in fp32": (two_leaves(product), drawn, two_leaves(computed_narrow),
+                                         "['other']"),
+    "one leaf of two left float32": (two_leaves(product), drawn, two_leaves(fixed_float32), "['other']"),
+    "a weight drawn and applied in fp32": (product, drawn, lambda x, weight: (x @ weight) * (
+        1 + jax.random.uniform(jax.random.key(5430), (16, 8), jnp.float32) * 0).astype(jnp.float64), ""),
+    "a call's fp32 draw read as a value": (product, drawn, weighed_by_a_call, ""),
+    "a scan's fp32 carry weighing a later step": (product, drawn, weighed_by_a_carry, ""),
+    "a native kernel's result": (product, drawn, through_a_kernel, ""),
+    "a NumPy truth in float32": (product, drawn, as_given(in_numpy(np.float32)), ""),
+    "an fp32 product widened at the end, over windows": (over_windows(product), windows(drawn, 2),
+                                                         over_windows(computed_narrow), ""),
+}
 """Truths that are a second fp32 run, each with the leaf its refusal names."""
 
 
