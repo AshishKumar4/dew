@@ -23,8 +23,9 @@ from data_support import Fetched, WideDraw, listed
 from dew import _position
 from dew.batch import VALID_ROWS
 from dew.data.compile import compile
-from dew.data.dataset import DataPartition, Loading, Ramp, ramped
+from dew.data.dataset import DataPartition, Loading, Ramp
 from dew.data.pipeline import Pipeline, Rejected
+from dew.data.ramp import ramped
 from dew.data.sources import Files, Memory
 
 READ = Loading(workers=0, threads=4, read_buffer=4)

@@ -115,6 +115,10 @@ class Reduction:
     carries itself: only a declaration that states its rescale walks scaled weights, `WALKING_SCALED`),
     which the walk's rescale evaluates by where given (attention's accurate form's `carried`, its exponent's
     rounding compensated); None for the plain exponential of the difference."""
+    undifferentiated: bool = False
+    """Whether nothing differentiates its forms (a template's own walk, whose backward is the template's), so
+    its derivation takes the rewrites only such forms may (`rules.UNDIFFERENTIATED`: a positive scale out of
+    an extremum, the same bits, whose rounded ties a derivative would share)."""
 
 
 # The facts the derivation reads (§6.3), each registered from a parameter's own values or saturated by
@@ -932,6 +936,10 @@ def _derived(declaration: Reduction, names: tuple[str, ...], walked_axes: Mappin
     with recording() as facts:
         closed, region = _traced(declaration, names, shapes)
     admitted = rules.admitted(accurate)
+    # The fast class's alone: an accurate form holds its largest weight by a comparison of its scaled logits
+    # (`softmax_of`'s `held`), so its scaled tile is formed anyway and its maximum's taken from it at no cost.
+    if declaration.undifferentiated and not accurate and rules.admits(rules.UNDIFFERENTIATED):
+        admitted = (*admitted, rules.UNDIFFERENTIATED)
     tile = _traced_tile(declaration, names, walked_axes, shapes, closed, region, accurate, saturation, began,
                         facts)
     classed = None if classes is None else _classed(tile, admitted, classes)

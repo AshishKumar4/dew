@@ -2066,7 +2066,7 @@ def stocked() -> Mapping[str, tuple[jcore.Primitive, Mapping]]:
     # An abstract scalar: the pass reads a jit's trace after it is made, where a process compiling for a
     # device it does not hold (a compile-only GPU) places no array.
     scalar = jax.ShapeDtypeStruct((), jnp.float32)
-    traced = jax.make_jaxpr(lambda a: (a / a, a - a, a + a, a * a, jnp.maximum(a, a), jnp.exp(a),
+    traced = jax.make_jaxpr(lambda a: (a / a, a - a, a + a, a * a, -a, jnp.maximum(a, a), jnp.exp(a),
                                        jnp.log1p(a), jnp.expm1(a), jax.lax.rsqrt(a),
                                        jax.lax.integer_pow(a, -1),
                                        *(a.astype(narrow).astype(jnp.float32) for narrow in WIDENED)))(scalar)

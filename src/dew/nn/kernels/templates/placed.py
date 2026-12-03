@@ -212,10 +212,11 @@ class Tcgen05Placed(Tcgen05Rings):
         refs = tuple(turn[name == WEIGHTS] for turn in self._scoped()[LOGITS][role])
         return tuple(Accumulator(ref, tuple(ref.shape), dtype=ref.dtype) for ref in refs)
 
-    def scored(self, declared: mosaic.Product, lhs, index, slots, shape: tuple[int, int]) -> jax.Array:
+    def scored(self, declared: mosaic.Product, lhs, index, slots, shape: tuple[int, int], *, pending: int
+               ) -> jax.Array:
         # The issuer's logits of the step (`issuing`), awaited at its turn and read in tensor memory's own
-        # layout from its turn's accumulator.
-        del lhs, index, shape
+        # layout from its turn's accumulator, its signal exact whatever is in flight (`pending`).
+        del lhs, index, shape, pending
         scored, _, _ = self._signals()
         scored.wait(scored.turn(slots.n))
         return self.read(self._turns(declared.into)[slots.turn], layout=TMEM)
@@ -280,12 +281,14 @@ class Tcgen05Placed(Tcgen05Rings):
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                unrolled: bool = False, products: Sequence[mosaic.Product] = ()
-                ) -> tuple[C, tuple]:
+                unrolled: bool = False, products: Sequence[mosaic.Product] = (), deferred: Sequence[str] = (),
+                drain: Callable | None = None) -> tuple[C, tuple]:
         # The consumer's walk of its one segment: no ring of its own (the issuer reads them, `issuing`), each
         # step at its ordinal (its signals' turn), its first peeled from the rest (it awaits no sums before it
         # and rescales none), the rest two a trip (its tiles' turns constants), an even count's last alone;
         # each marked (`mosaic.stepped`); then the last step's weighted values awaited.
+        if deferred or drain is not None:
+            raise NotImplementedError(f"{self.name} issues its products on a role: none deferred")
         del streams, first, in_flight, unrolled, products
         ((step, lo, hi),) = mosaic.stepped(segments)
         count = hi - lo
@@ -757,13 +760,15 @@ class Tcgen05Walked(Tcgen05Placed):
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
-                unrolled: bool = False, products: Sequence[mosaic.Product] = ()
-                ) -> tuple[C, tuple]:
+                unrolled: bool = False, products: Sequence[mosaic.Product] = (), deferred: Sequence[str] = (),
+                drain: Callable | None = None) -> tuple[C, tuple]:
         # A compute warpgroup's steps of the walk's one segment, those whose ordinal is its own among the
         # `consumers` (its role `mosaic.ROLE`), a trip the steps of `TURNS` in turn that are its (each turn a
         # constant: a traced turn picks no allocation), each at its ordinal (its signals' turn), past the
         # walk's end not taken (`rings.taken`), and marked (`mosaic.stepped`); then the issuer's last
         # products awaited (`finished`), whose sums the epilogue reads, zeros where the walk has no step.
+        if deferred or drain is not None:
+            raise NotImplementedError(f"{self.name} issues its products on a role: none deferred")
         del streams, first, in_flight, unrolled, products
         segments = list(mosaic.stepped(segments))
         if not segments:

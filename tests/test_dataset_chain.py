@@ -1159,13 +1159,14 @@ def test_a_rendered_prompt_kept_to_its_length_counts_the_start_it_removed():
 
 
 def test_a_character_filter_and_caption_dropout_keep_and_empty_their_records():
-    """text.MinChars keeps the texts of at least its count of characters, and text.Dropped empties
-    a kept record's caption by the record's own draw: none at p=0, every one at p=1, and at any p
-    the same captions on every pass."""
+    """A filter of texts of at least five characters keeps those, and text.Dropped empties a kept record's
+    caption by the record's own draw: none at p=0, every one at p=1, and at any p the same captions on
+    every pass."""
     records = [{"text": "x" * size, "caption": f"a photo {size}", "id": size} for size in range(12)]
 
     def captions(p):
-        chain = Memory(records).filter(text.MinChars(5)).random_map(text.Dropped(p=p))
+        chain = (Memory(records).filter(lambda row: len(str(row["text"])) >= 5, reason="too_short")
+                 .random_map(text.Dropped(p=p)))
         return {int(row["id"]): str(row["caption"]) for row in chain}
 
     assert captions(0.0) == {size: f"a photo {size}" for size in range(5, 12)}

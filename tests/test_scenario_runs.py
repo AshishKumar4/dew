@@ -73,17 +73,39 @@ class Scenario:
     `LAID`)."""
 
     axes: Mapping[str, tuple]
-    run: Callable[[Mapping, Path], None]
+    run: Callable[[Mapping, Path], None] | None = None
+    """A cell's run of its own, held to its claims; None where the cell's run is its training (`trained`),
+    held to `claims`."""
     trained: Callable[[Mapping, Path], Recorded | Called] | None = None
     sampled: str | None = None
     sampled_from: str = "run"
     laid: tuple[str, ...] | None = None
     admits: Callable[[dict], bool] | None = None
     apart: tuple[str, ...] = ()
+    claims: Callable[[Mapping, Path], None] | None = None
+    """What a cell's trained run is held to, read from its run directory, where its run is its training (`run`
+    None); none past its training's own."""
 
     def cells(self) -> list[dict]:
         """The scenario's cells: a covering set of what it admits (`scenario_contract.covering`)."""
         return covering(self.axes, self.admits)
+
+    def held(self, cell: Mapping, root: Path) -> None:
+        """A cell's run under `root` held to its claims: its own run (`run`), else its training's, its
+        directory held to `claims`."""
+        if self.run is not None:
+            self.run(cell, root)
+            return
+        assert self.trained is not None
+        run, _ = self.trained(cell, root).trained()
+        if self.claims is not None:
+            self.claims(cell, run)
+
+    @property
+    def trains_alone(self) -> bool:
+        """Whether a cell's run is its training (`run` None): a first cell's is the resume claim's
+        uninterrupted run, held to `claims` there, never trained again apart."""
+        return self.run is None
 
     def firsts(self) -> list[dict]:
         """The cells where the scenario holds the claims a run of its own shows: its first cell at each value
@@ -148,10 +170,9 @@ def dense_lm_trained(cell: Mapping, root: Path) -> Recorded:
                     cell["devices"])
 
 
-def dense_lm(cell: Mapping, root: Path) -> None:
-    """Build a decoder, train it and reload its run: every step's gradient finite (`assert_steps_finite`), and
-    the reloaded task generating what its final checkpoint's model generates."""
-    run, _ = dense_lm_trained(cell, root).trained()
+def dense_lm(cell: Mapping, run: Path) -> None:
+    """A decoder built and trained, its run reloaded: every step's gradient finite (`assert_steps_finite`),
+    and the reloaded task generating what its final checkpoint's model generates."""
     assert_steps_finite(scalars(run).items(), "dense LM")
     assert_generates_as_its_checkpoint(run)
 
@@ -251,13 +272,12 @@ def pretrained_trained(cell: Mapping, root: Path) -> Recorded:
                     settings(cell, root, {**EVALUATED, "max_new_tokens": "4"}), cell["devices"])
 
 
-def pretrained(cell: Mapping, root: Path) -> None:
-    """Load a published decoder, fine-tune it and reload the run: every step's gradient finite, and its task
+def pretrained(cell: Mapping, run: Path) -> None:
+    """A published decoder loaded and fine-tuned, its run reloaded: every step's gradient finite, and its task
     generating what its checkpoint generates; served quantized after training (PTQ, weight-only) where the
     cell serves so, its continuation its float64 forward's (`assert_served_as_its_forward`)."""
     from dew.quantization import Quantization
 
-    run, _ = pretrained_trained(cell, root).trained()
     assert_steps_finite(scalars(run).items(), "pretrained fine-tuning")
     assert_generates_as_its_checkpoint(run)
     if cell["quantization"] == "ptq":
@@ -321,11 +341,10 @@ def diffusion_sampled(cell: Mapping, run: str) -> np.ndarray:
     return np.asarray(dew.pipeline(run)([PROMPT], 4, key=0, **steps).host().tokens)
 
 
-def diffusion_lm(cell: Mapping, root: Path) -> None:
-    """Train a masked or block diffusion LM and reload its run to a sampler: every step's gradient finite,
+def diffusion_lm(cell: Mapping, run: Path) -> None:
+    """A masked or block diffusion LM trained, its run reloaded to a sampler: every step's gradient finite,
     and its sample keeping its prompt; a masked LM's leaving no position masked, and a block LM's what a
     generation over its final checkpoint's tree samples (export then reload is identical)."""
-    run, _ = diffusion_lm_trained(cell, root).trained()
     assert_steps_finite(scalars(run).items(), f"{cell['objective']} diffusion LM")
     tokens = diffusion_sampled(cell, str(run))
     assert list(tokens[0, :len(PROMPT)]) == PROMPT
@@ -405,10 +424,9 @@ def hybrid_trained(cell: Mapping, root: Path) -> Recorded:
                     cell["devices"])
 
 
-def hybrid(cell: Mapping, root: Path) -> None:
-    """Train a decoder of the cell's recurrent mixer and decode it from its run: every step's gradient finite,
+def hybrid(cell: Mapping, run: Path) -> None:
+    """A decoder of the cell's recurrent mixer trained, decoded from its run: every step's gradient finite,
     and its task generating what its checkpoint generates."""
-    run, _ = hybrid_trained(cell, root).trained()
     assert_steps_finite(scalars(run).items(), f"a {cell['mixer']} decoder")
     assert_generates_as_its_checkpoint(run)
 
@@ -424,10 +442,9 @@ def distributed_trained(cell: Mapping, root: Path) -> Recorded:
                     settings(cell, root, {**EVALUATED, "max_new_tokens": "4", **moe, **mesh}), 2)
 
 
-def distributed(cell: Mapping, root: Path) -> None:
-    """Train a dense decoder or a mixture of experts over a mesh, its experts sharded where the cell shards
+def distributed(cell: Mapping, run: Path) -> None:
+    """A dense decoder or a mixture of experts trained over a mesh, its experts sharded where the cell shards
     them: every step's gradient finite and its run reloading."""
-    run, _ = distributed_trained(cell, root).trained()
     assert_steps_finite(scalars(run).items(), f"a {cell['model']} decoder over {cell['mesh']}")
     assert_generates_as_its_checkpoint(run)
 
@@ -439,10 +456,9 @@ def imaged(cell: Mapping, run: str) -> np.ndarray:
     return np.asarray(dew.pipeline(run)("", steps=2, key=0).host().images)
 
 
-def diffusion(cell: Mapping, root: Path) -> None:
-    """Train an image model, checkpointing it, and reload its run: every step's gradient finite, and the
+def diffusion(cell: Mapping, run: Path) -> None:
+    """An image model trained and checkpointed, its run reloaded: every step's gradient finite, and the
     reloaded pipeline sampling what a pipeline over its final checkpoint's tree samples."""
-    run, _ = called("diffusion_trained")(cell, root).trained()
     assert_steps_finite(scalars(run).items(), "diffusion training")
     task = dew.pipeline(str(run))
     restored = task.bind(Checkpoints(str(run)).variables())
@@ -451,12 +467,6 @@ def diffusion(cell: Mapping, root: Path) -> None:
 
 
 # --- representation learning --------------------------------------------------------------------------------
-
-def jepa(cell: Mapping, root: Path) -> None:
-    """Representation learning: a JEPA encoder trained and its representations read, in a process of the
-    cell's devices (`jepa_trained`)."""
-    called("jepa_trained")(cell, root).trained()
-
 
 # --- online post-training -----------------------------------------------------------------------------------
 
@@ -484,11 +494,10 @@ def online_rl_trained(cell: Mapping, root: Path) -> Recorded | Called:
                     trust=(rl_support.__name__,))
 
 
-def online_rl(cell: Mapping, root: Path) -> None:
-    """Language or diffusion RL: collect rollouts, score them, update the policy, as a user runs it (`dew
+def online_rl(cell: Mapping, run: Path) -> None:
+    """Language or diffusion RL: rollouts collected, scored and the policy updated, as a user runs it (`dew
     train`, or Dew's API): every step's gradient finite. The run's scalars show no estimator, so which method
     it ran is not read here (the methods' own tests hold each)."""
-    run, _ = online_rl_trained(cell, root).trained()
     assert_steps_finite(scalars(run).items(), f"online {cell['method']}")
 
 
@@ -686,29 +695,30 @@ PRECISIONS = ("32-true", "bf16-mixed")
 SCENARIOS: Mapping[str, Scenario] = {
     "Dense language-model pretraining": Scenario(
         {"precision": PRECISIONS, "rows": ("padded", "packed"), "memory": (None, "full"), "devices": (1, 2),
-         "read": ("memory", "indexed", "streamed")}, dense_lm, dense_lm_trained, "generated", laid=()),
+         "read": ("memory", "indexed", "streamed")}, trained=dense_lm_trained, sampled="generated", laid=(),
+        claims=dense_lm),
     "Pretrained fine-tuning": Scenario(
         {"precision": PRECISIONS, "adapter": ("full", "lora"), "quantization": (None, "qat", "ptq"),
-         "devices": (1, 2)}, pretrained, pretrained_trained, "generated", laid=()),
+         "devices": (1, 2)}, trained=pretrained_trained, sampled="generated", laid=(), claims=pretrained),
     "Diffusion language models": Scenario(
         {"objective": tuple(DIFFUSION_LMS), "precision": PRECISIONS, "rows": ("padded", "packed", "windows"),
-         "devices": (1, 2)}, diffusion_lm, diffusion_lm_trained, "diffusion_sampled", admits=windowed,
-        apart=("objective",)),
+         "devices": (1, 2)}, trained=diffusion_lm_trained, sampled="diffusion_sampled", admits=windowed,
+        apart=("objective",), claims=diffusion_lm),
     "Hybrid and state-space models": Scenario(
         {"mixer": recurrent(), "precision": PRECISIONS, "rows": ("padded", "packed"), "devices": (1, 2)},
-        hybrid, hybrid_trained, "generated", laid=("mixer",)),
+        trained=hybrid_trained, sampled="generated", laid=("mixer",), claims=hybrid),
     "Distributed training": Scenario(
-        {"model": ("dense", "moe"), "mesh": ("fsdp", "expert"), "precision": PRECISIONS}, distributed,
-        distributed_trained, "generated", laid=()),
+        {"model": ("dense", "moe"), "mesh": ("fsdp", "expert"), "precision": PRECISIONS},
+        trained=distributed_trained, sampled="generated", laid=(), claims=distributed),
     "Diffusion training": Scenario(
         {"precision": PRECISIONS, "quantization": (None, "qat"), "memory": (False, "full"),
-         "devices": (1, 2)}, diffusion, called("diffusion_trained"), "imaged"),
+         "devices": (1, 2)}, trained=called("diffusion_trained"), sampled="imaged", claims=diffusion),
     "Representation learning": Scenario(
-        {"precision": PRECISIONS, "devices": (1, 2), "read": ("memory", "indexed", "streamed")}, jepa,
-        called("jepa_trained")),
+        {"precision": PRECISIONS, "devices": (1, 2), "read": ("memory", "indexed", "streamed")},
+        trained=called("jepa_trained")),
     "Online post-training": Scenario(
-        {"method": (*LANGUAGE_RL, *DIFFUSION_RL), "precision": PRECISIONS, "devices": (1, 2)}, online_rl,
-        online_rl_trained, apart=("method",)),
+        {"method": (*LANGUAGE_RL, *DIFFUSION_RL), "precision": PRECISIONS, "devices": (1, 2)},
+        trained=online_rl_trained, apart=("method",), claims=online_rl),
     "Generation and serving": Scenario(
         {"serving": SERVING, "precision": PRECISIONS,
          "quantization": (None, *typing.get_args(QuantizedDtype)), "prompts": PROMPTS}, serving,
@@ -728,13 +738,17 @@ def _named(cell: Mapping) -> str:
 
 
 CELLS = [pytest.param(name, cell, id=f"{name}-{_named(cell)}")
-         for name, scenario in SCENARIOS.items() for cell in scenario.cells()]
+         for name, scenario in SCENARIOS.items() for cell in scenario.cells()
+         if not (scenario.trains_alone and cell in scenario.firsts())]
+"""Every scenario's cells but the first cells of one whose run is its training (`Scenario.trains_alone`): the
+resume claim's uninterrupted run is theirs, held to their claims there
+(`test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled_programs`)."""
 
 
 @pytest.mark.parametrize(("name", "cell"), CELLS)
 def test_a_scenarios_cell_holds_the_contracts_its_flow_touches(name, cell, tmp_path):
     """One cell of a scenario's covering set: its run at the cell's settings, held to its claims."""
-    SCENARIOS[name].run(cell, tmp_path)
+    SCENARIOS[name].held(cell, tmp_path)
 
 
 def first(name: str) -> dict:
@@ -761,11 +775,15 @@ def test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled
     where the scenario samples its trained run, a repeated run reuses its compiled programs, sampling
     (`samples_from_its_cached_programs`), over that uninterrupted run, where a test of its own trained the
     run again first (row 10137's cut). The sampling's first process starts beside the runs, its imports run
-    while they train (`sampling_process`)."""
+    while they train (`sampling_process`). Where the cell's run is its training (`Scenario.trains_alone`),
+    the uninterrupted run is the cell's, held to its claims here (`Scenario.claims`), its cell trained no
+    second time apart (each first cell's run, 14 to 31 s, trained once more by the cell test)."""
     scenario = SCENARIOS[name]
     samples = scenario.sampled is not None and scenario.sampled_from == "run"
     with sampling_process(MODULE) if samples else contextlib.nullcontext() as sampling:
         whole = assert_resumes_onto_its_uninterrupted_run(scenario.trained(cell, tmp_path), tmp_path)
+        if scenario.trains_alone and scenario.claims is not None:
+            scenario.claims(cell, whole)
         if sampling is not None:
             samples_from_its_cached_programs(name, cell, whole, tmp_path, first=sampling)
 

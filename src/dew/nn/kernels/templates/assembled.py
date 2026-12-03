@@ -8,7 +8,8 @@ import dataclasses
 import math
 import re
 import struct
-from collections.abc import Collection
+from collections.abc import Callable, Collection
+from typing import TYPE_CHECKING
 
 import jax
 from google.protobuf import empty_pb2
@@ -16,6 +17,9 @@ from google.protobuf.message import DecodeError
 from google.protobuf.unknown_fields import UnknownFieldSet
 from jax.extend import mosaic_gpu as mosaic_gpu_records
 from jax.extend.mlir import ir
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates.report import Launch
 
 from dew.nn.kernels.templates.sass import (
     reconfigured,
@@ -135,6 +139,11 @@ class Binary:
     """XLA uniquification suffix (`__1`) where a second cubin shares `(kernel, launch)`; None otherwise."""
     spilled: int | None = None
     """The bytes ptxas spilled for it (its record's `spilled_bytes`); None where its record states none."""
+    modelled: int | None = None
+    """The registers a consumer thread holds as the model of the launch that traced it stated them
+    (`report.RegisterModel.registers`), read as its launch was certified, so a refusal read back from a stored
+    verdict states it as the certification's own does (`report.Miss.modelled`); None where its launch stated
+    none or no certification read it."""
 
     spills = property(lambda self: spilled_bytes(self.frame, self.spilled))
     """The bytes it spills a thread (`spilled_bytes`)."""
@@ -149,6 +158,14 @@ class Binary:
     def refused(self) -> bool:
         """Whether its config is refused for it (`refuses`)."""
         return refuses(self.spills, [note.code for note in self.notes])
+
+    def with_model(self, traced: "Callable[[str], Launch | None]") -> "Binary":
+        """This binary with the registers its launch's model stated for its kernel (`modelled`), where
+        `traced` (`report.traced`) knows the launch, else as its record kept them: certification keeps them
+        in the verdict it stores, so a refusal read back from a warm store states what a cold one's does."""
+        stated = None if self.launch is None else traced(self.launch)
+        model = None if stated is None else stated.kernels.get(self.kernel)
+        return self if model is None else dataclasses.replace(self, modelled=model.registers)
 
 
 def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: bool = False) -> list[Binary]:
@@ -226,7 +243,7 @@ def _decode_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool, spill
 
 def carried(serialized: bytes, decoded: bool = False, spills: bool = False) -> list[Binary]:
     """`binaries`' reading of an executable as XLA serializes it (a program's, or a kernel's compiled alone,
-    `report.compiled_alone`)."""
+    `lowered.compiled_alone`)."""
     return _decode_entries(carried_entries(_thunk_protos(serialized)), decoded=decoded, spills=spills)
 
 def custom_kernels(executable: jax.stages.Compiled) -> list[tuple[str, bytes, int]]:
@@ -238,15 +255,6 @@ def custom_kernels(executable: jax.stages.Compiled) -> list[tuple[str, bytes, in
         raise ValueError("a compiled program with no runtime executable launches no kernel to read")
     return [(name, *kernel) for name, proto in _thunk_protos(runtime.serialize())
             if (kernel := custom_kernel(proto)) is not None]
-
-
-def launched_thunks(executable: jax.stages.Compiled) -> list[str]:
-    """Every thunk `executable` launches, in order, by its kernel's name (`_thunk_protos`): XLA's own (a
-    fusion of one operation's `wrapped_<operation>`) beside the custom kernels, a run's every launch."""
-    runtime = executable.runtime_executable()
-    if runtime is None:
-        raise ValueError("a compiled program with no runtime executable launches no kernel to read")
-    return [name for name, _ in _thunk_protos(runtime.serialize())]
 
 
 def launched_kernels(executable: jax.stages.Compiled) -> list[tuple[str, int]]:
