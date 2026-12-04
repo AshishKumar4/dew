@@ -300,8 +300,8 @@ def quantize_with(model: nn.Module, provider: QuantizationProvider, *,
     for name in methods:
         setattr(layer, name, _keyed(getattr(layer, name), trace))
     # The class's identity, which its model's name and module (Qwix's class carries them) do not state: the
-    # class it quantizes and what its methods trace under (`dew._stated`'s "quantized class").
-    layer._dew_quantized_trace = trace
+    # classes it quantizes and what its methods trace under (`dew._stated`'s "made class").
+    layer._dew_made = (quantize_with, (layer.__bases__, trace))
     return quantized
 
 

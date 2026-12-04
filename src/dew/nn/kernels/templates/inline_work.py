@@ -22,7 +22,7 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, func
 from jax.typing import DTypeLike
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates.cost import Work, most, repeated
 
 LANES = 128
@@ -152,8 +152,8 @@ def _origin(origin: int, element: jnp.dtype) -> int:
 def _capability() -> tuple[int, int]:
     """The CUDA capability a count reads code for: the GPU the trace runs for, else the interpreted target's
     (`generation.interpreted_target`); `Uncounted` where neither is a CUDA GPU."""
-    capability = (generation.capability(generation.gpu_target().generation)
-                  or generation.capability(generation.interpreted_target().generation))
+    capability = (targets.capability(generation.gpu_target().generation)
+                  or targets.capability(generation.interpreted_target().generation))
     if capability is None:
         raise Uncounted("an inline Mosaic GPU body counted for no CUDA capability, its process's nor the "
                         "interpreted target's")

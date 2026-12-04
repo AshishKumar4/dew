@@ -31,7 +31,7 @@ from dew._cache import ALGEBRA
 from dew._facts import Held
 from dew.algebra import carry, cost, engine, extract, fusion, records, rules, setting, terms, walks
 from dew.nn.derivatives import Activation, Algebra, KernelGlue, Surrogate, marked_call_p
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.programs import (
     called,
     control_flow,
@@ -1210,7 +1210,7 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
     return closed if body.made is None else body.made
 
 
-def priced(closed: jcore.Jaxpr, target: generation.GpuTarget) -> cost.Seconds:
+def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
     """`closed` as XLA's fusion runs it on `target`: the equations its outputs read (`_read`: none it leaves
     dead) as terms (`terms.region`) in their e-graph (`engine.graphed`), extracted greedily at XLA's schedule
     (`cost.fused`), which on a graph no rule rewrote is the program as written, each shared value priced

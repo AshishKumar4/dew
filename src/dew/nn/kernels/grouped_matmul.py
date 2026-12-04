@@ -34,7 +34,7 @@ import jax.numpy as jnp
 
 from dew import _cache
 
-from . import generation, selection, tuning
+from . import generation, selection, targets, tuning
 from .generation import INHERENT
 from .grouped_cells import (
     BEHIND,
@@ -131,7 +131,7 @@ SUPPORTS = (
           "kernels see whole arrays", row='ledger 1306'),
     _Need('product', lambda case: case.product.refusal is None, lambda case: case.product.refusal or '',
           row='ledger 1295'),
-    _Need('step_sums', lambda case: not (case.product.promoted and generation.tpu(case.call.target)),
+    _Need('step_sums', lambda case: not (case.product.promoted and targets.tpu(case.call.target)),
           lambda case: f"{case.call.target.generation}'s MXUs add within a step, which no measurement states "
                        "IEEE", row=INHERENT),
     _Need('extents', lambda case: 0 not in case.extents, "the call has no rows, depth or width",
@@ -343,9 +343,9 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     kind = Kind(bool(options['dense']), made, fp8=fp8, gathered=gathered, scattered=scattered,
                 matrix=matrix_of, formed=formed_by is not None, epilogued=epilogued_by is not None,
                 together=together is not None, span=None if found is None else found.span)
-    cuda = generation.capability(call.target.generation)
+    cuda = targets.capability(call.target.generation)
     floor = cuda is not None and cuda[0] * 10 + cuda[1] >= generation.BF16_GPU
-    placed = generation.tpu(call.target) or floor
+    placed = targets.tpu(call.target) or floor
     # A pair, matrices side by side or chained products: Mosaic GPU's launch alone takes them
     # (`_mosaic_takes`).
     return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None)

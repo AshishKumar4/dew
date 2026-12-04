@@ -42,6 +42,7 @@ from dew.data.dataset import Loader
 from dew.interop.pretrained import Pretrained
 from dew.lora import Adapter, LoRA
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.dense import Dense
 from dew.nn.inputs import DenoisingCondition
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
@@ -775,3 +776,53 @@ def _same_files(ours: Path, theirs: Path) -> None:
         assert (ours / name).read_bytes() == (theirs / name).read_bytes(), name
 
 
+class Projection(nn.Module):
+    """One plain Dense projection, the site an adapter targets (`proj`)."""
+
+    features: int
+
+    @nn.compact
+    def __call__(self, x):
+        return Dense(self.features, name="proj")(x)
+
+
+def test_an_adapted_models_step_is_stated_and_its_prepare_holds_it(tmp_path, monkeypatch):
+    """An adapted model's class is one `dew.lora` makes for its adapter, carrying the call that made it, so a
+    training step closing over the model is stated (`dew._stated.stated`, as a prepare names an arm,
+    `truths_ahead.arm_role`): alike for the same adapter of the same model built again, as a GPU tier part's
+    run builds its own after its prepare, and apart for another rank, so no run takes one adapter's compiled
+    step for another's; and a part's prepare compiles it ahead (`ahead_arm`), where it was refused as a class
+    its module holds under no name of its own, and a prepare held none of an adapted model's programs (row
+    15376)."""
+    import model_flows
+    import tier_wire
+    from arm_store import armed
+    from generation_support import node_target, node_topology
+    from reference_error import ahead_arm
+    from truths_ahead import CompiledTruths, arm_role, prepared
+
+    plain = Projection(8)
+    x = np.ones((4, 16), np.float32)
+    variables = plain.init(jax.random.key(0), x)
+
+    def adapted(rank: int):
+        adapter = LoRA(rank=rank, modules=("proj",)).apply(plain, variables, key=1)
+        return adapter.model, jax.tree.map(np.asarray, adapter.variables)
+
+    def trained(model):
+        def step(variables, x):
+            def loss(params):
+                return jnp.sum(model.apply({**variables, "params": params}, x) ** 2)
+            return jax.grad(loss)(variables["params"])
+        return jax.jit(step)
+
+    (model, factors), (again, _), (other, _) = adapted(2), adapted(2), adapted(4)
+    first, rebuilt, ranked = (arm_role("dew", trained(each), "an adapted model's step")
+                              for each in (model, again, other))
+    assert first is not None and first == rebuilt != ranked, (first, rebuilt, ranked)
+    monkeypatch.setenv(model_flows.TOPOLOGY, str(node_topology(tmp_path / "topology.bin", gpu="sm90")))
+    monkeypatch.setenv(tier_wire.PREPARE, "1")
+    with prepared(tmp_path / "store", stamp="a", target=node_target()):
+        ahead_arm(trained(model), "an adapted model's step")(factors, x)
+    store = CompiledTruths(tmp_path / "store", prepare=False, stamp="a")
+    assert store.holds(armed("an adapted model's step"))

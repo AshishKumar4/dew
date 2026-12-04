@@ -32,7 +32,7 @@ from test_attention_triton import SCORE_HOOKS, score_hooks
 
 from dew._devices import cuda_builds
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
     assembled,
     attention as template,
@@ -57,7 +57,7 @@ FAMILY_GPUS = ("sm80", "sm86", "sm90", "sm100", "sm120")
 """One GPU of each family's distinct facts, the hooked and cached gate cells' (row 12438): an A100's mma.sync
 at 164 KiB of shared memory, an A10's at 99 KiB, an H100's wgmma, a B200's tcgen05, consumer Blackwell's;
 an L4 (sm89) is an A10's family and shared memory for every 16-bit call the gates compile
-(`generation.GpuTarget`), so its hookless cells alone are its own."""
+(`targets.GpuTarget`), so its hookless cells alone are its own."""
 
 
 BACKWARD_GATED = gate_generations(tpu=True, needs=lambda family, architecture: (
@@ -164,7 +164,7 @@ def _least_beyond(op, ba, generation_name: str):
     holds one: the least the model says its launches stage."""
     with generation.assumed(generation_name):
         target = generation.gpu_target()
-        own = generation.shared_budget(target)
+        own = targets.shared_budget(target)
 
     def derived(factor: float):
         grown = dataclasses.replace(target, shared_limit=int(own * factor))
@@ -270,7 +270,7 @@ decode-only gate)."""
 
 
 def _int8_derives(query, cache, scales, positions: int, keys: int, rows: int,
-                  target: generation.GpuTarget) -> bool:
+                  target: targets.GpuTarget) -> bool:
     """Fast model-only derivation check for int8 decode at pytest collection time (rows 11724, 11883,
     11898-11900, 11923-11932): avoids invoking ptxas certification (`attention_decode.planned`) on every CI
     shard during module import; full certified planning runs inside the test itself."""

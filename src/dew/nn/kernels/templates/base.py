@@ -16,7 +16,7 @@ import tokamax
 
 from dew import _cache
 from dew._facts import Held
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import report, resources
 
 DERIVATIONS_HELD = 4096
@@ -37,7 +37,7 @@ def _derived_once(derive: Callable) -> Callable:
     and planner candidate after reads that once (row 4259: the GEMM's tile, derived at every check, took 36
     s of a Qwen3.5-4B step's compile_ahead)."""
     @functools.wraps(derive)
-    def derived(self, ba: tokamax.BoundArguments, target: generation.GpuTarget):
+    def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget):
         key = (derive, report.derivation_inputs(self, ba, target), _cache.NUMERICS.value,
                _cache.ALGEBRA.value, _cache.KERNEL_CHOICES.value)
         return _cache.holding(_DERIVED, key, lambda: derive(self, ba, target), DERIVATIONS_HELD)
@@ -63,13 +63,13 @@ class Template[Config: Hashable](tuning.KernelOp):
         if "derived" in vars(cls):
             cls.derived = _derived_once(vars(cls)["derived"])
 
-    def derived(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> Config | None:
+    def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Config | None:
         """The one config the launch generates for `ba` on `target`, from the device's and its family's
         facts and the call's extents (docs/design/kernel-templates.md §7), None where it generates none
         for the call."""
         raise NotImplementedError(f"{type(self).__name__} generates no config")
 
-    def staged_bytes(self, ba: tokamax.BoundArguments, config: Config, target: generation.GpuTarget) -> int:
+    def staged_bytes(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget) -> int:
         """The shared memory, in bytes, a program of the launch of `ba` stages at `config` on `target`, whose
         family sets how a compiler lays it out (a warpgroup MMA's operands, a pipeline's stages)."""
         raise NotImplementedError(f"{type(self).__name__} declares no staged bytes")
@@ -87,21 +87,21 @@ class Template[Config: Hashable](tuning.KernelOp):
         return resources.facts().thread_registers
 
 
-    def eligible(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
+    def eligible(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         """Whether the implementation runs the call `ba` on `target` (its dtypes, its widths, the
         target's facts): every one does unless it says otherwise."""
         return True
 
-    def legal(self, ba: tokamax.BoundArguments, config: Config, target: generation.GpuTarget) -> bool:
+    def legal(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget) -> bool:
         """Whether a program of the launch of `ba` at `config` fits a block of `target`
-        (`generation.shared_budget`), a compile of this process having found it spill nothing and its
+        (`targets.shared_budget`), a compile of this process having found it spill nothing and its
         warpgroup MMAs unserialized (`report.refused`): its registers and its products' issue are the
         assembler's verdict (`tuning`'s certification, a program's compile, `report.settled`), not a
         model's, and a generated kernel spills nothing."""
         return (self.staged_bytes(ba, config, target) <= self.program_shared(config, target)
                 and not report.refused(self, ba, config, target))
 
-    def ranks_alone(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
+    def ranks_alone(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         """Whether the launch's derivation takes its ranking's first legal config for `ba` on `target`
         (`takes`): where a receipt measured the ranking's first faster than the config its register model
         proposes (M-FS-15). Else the model proposes (`held`): today's pick, which no receipt has moved. A
@@ -109,14 +109,14 @@ class Template[Config: Hashable](tuning.KernelOp):
         del ba, target
         return False
 
-    def takes(self, ba: tokamax.BoundArguments, config: Config, target: generation.GpuTarget) -> bool:
+    def takes(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget) -> bool:
         """Whether the launch's derivation takes `config` for `ba` on `target`: a legal config (`legal`) it
         proposes (`proposes`). The model proposes and the assembler decides: a config it proposes that spills
         or whose warpgroup MMAs ptxas serializes is refused by the compile that finds it, and the
         derivation steps past it (`report.refused`)."""
         return self.legal(ba, config, target) and self.proposes(ba, config, target)
 
-    def proposes(self, ba: tokamax.BoundArguments, config: Config, target: generation.GpuTarget, *,
+    def proposes(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget, *,
                  held: Callable[[], bool] | None = None) -> bool:
         """Whether the derivation offers `config` for `ba` on `target` to its legality: any config where the
         call ranks alone (`ranks_alone`), else one its register model holds on `target` (`held`, or the
@@ -127,13 +127,13 @@ class Template[Config: Hashable](tuning.KernelOp):
         with generation.as_target(target):
             return self.held(ba, config) if held is None else held()
 
-    def program_shared(self, config: Config, target: generation.GpuTarget) -> int:
+    def program_shared(self, config: Config, target: targets.GpuTarget) -> int:
         """The shared memory a program of the launch at `config` may stage on `target`: a block's
-        (`generation.shared_budget`), where one program runs on a multiprocessor at a time."""
+        (`targets.shared_budget`), where one program runs on a multiprocessor at a time."""
         del config
-        return generation.shared_budget(target)
+        return targets.shared_budget(target)
 
-    def fits(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> tuple[Config, ...]:
+    def fits(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[Config, ...]:
         """The config the launch takes on `target` where it is legal there (`legal`): its generated one
         (`derived`); none where it is not, which an implementation's eligibility reads."""
         config = self.derived(ba, target)
@@ -157,12 +157,12 @@ class Template[Config: Hashable](tuning.KernelOp):
         """Whether register estimate `registers` fits `config`'s `register_budget` (None fits any)."""
         return registers is None or registers <= self.register_budget(config)
 
-    def offering(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> tuple[Config, ...]:
+    def offering(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[Config, ...]:
         """The configs the launch offers the call `ba` on `target`, in its order, its refusals read: those
         that fit (`fits`), unless the launch states its own."""
         return self.fits(ba, target)
 
-    def fitting(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> tuple[Config, ...]:
+    def fitting(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[Config, ...]:
         """The configs the launch offers (`offering`). A call it offers none raises (`unfitted`): the
         template's own requirements refuse the call before it reaches a launch."""
         fits = self.offering(ba, target)
@@ -170,16 +170,16 @@ class Template[Config: Hashable](tuning.KernelOp):
             raise self.unfitted(ba, target)
         return fits
 
-    def unfitted(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> "Unfitted":
+    def unfitted(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> "Unfitted":
         """Why the launch offers the call `ba` no config on `target`: what its derived config stages where its
         threads hold their registers, against the budget; None where it derives none or they do not."""
         derived = self.derived(ba, target)
         with generation.as_target(target):
             staged = (None if derived is None or not self.held(ba, derived)
                       else self.staged_bytes(ba, derived, target))
-        return Unfitted(type(self).__name__, staged, generation.shared_budget(target), target.generation)
+        return Unfitted(type(self).__name__, staged, targets.shared_budget(target), target.generation)
 
-    def launch_target(self) -> generation.GpuTarget:
+    def launch_target(self) -> targets.GpuTarget:
         """The target the launch derives its configs for: the GPU in effect, unless the launch states its
         own."""
         return generation.gpu_target()
@@ -268,7 +268,7 @@ class Call:
     whether each runs the call (`Template.eligible`), asked once."""
 
     bound: Mapping[str, tuple[Template, tokamax.BoundArguments]]
-    target: generation.GpuTarget
+    target: targets.GpuTarget
     _eligible: dict[str, bool] = dataclasses.field(default_factory=dict, compare=False, repr=False)
 
     def implementation(self, name: str) -> Template:

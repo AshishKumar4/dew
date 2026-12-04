@@ -23,7 +23,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.xla_metadata import set_xla_metadata
 
-from dew.nn.kernels import generation, launches
+from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     axes,
     emission,
@@ -121,7 +121,7 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         # Its accumulator and each step's product beside it, both fp32 values Mosaic TPU holds in VMEM: the
         # scoped VMEM's of them (`value_scratch`), the derivation's planner then fitting its rings beside.
         _one(consumers)
-        return generation.shared_budget(generation.gpu_target()) // (VALUES * 4)
+        return targets.shared_budget(generation.gpu_target()) // (VALUES * 4)
 
     def value_scratch(self, blocks: dict, outputs: tuple, *, summed: tuple = (), held: tuple = ()) -> tuple:
         """VMEM scratch stand-ins for the operand `blocks` a product holds once more beside its rings (a left
@@ -268,7 +268,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # any dividing the contraction (a grid step's fixed cost spread over the deepest its VMEM holds): to
         # the deepest whose rings, at a role's rows of each operand, the scoped VMEM holds, the derivation's
         # planner then fitting each tile's.
-        budget = generation.shared_budget(generation.gpu_target())
+        budget = targets.shared_budget(generation.gpu_target())
         deepest = budget // (STAGES * 2 * self.role_rows * jnp.dtype(dtype).itemsize)
         return tuple(128 << shift for shift in range(max(0, (deepest // 128).bit_length() - 1), -1, -1))
 

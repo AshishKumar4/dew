@@ -16,7 +16,7 @@ from flax.typing import Dtype, PrecisionLike
 
 from dew.nn import programs
 from dew.nn.float_bits import widened_exactly
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.precision import (
     accumulated,
     asks_default_precision,
@@ -49,7 +49,7 @@ def eight(dtype) -> bool:
 
 
 _MODES = {"16bit": "flops", "tf32": "tf32_flops", "8bit": "fp8_flops", "fp32": "operations"}
-"""The `templates.cost.Work` field a product's mode's FLOPs are told in (`generation.Architecture`'s modes;
+"""The `templates.cost.Work` field a product's mode's FLOPs are told in (`targets.Architecture`'s modes;
 IEEE fp32 is the CUDA cores')."""
 
 TPU_PASSES = {"DEFAULT": 1, "HIGH": 3, "HIGHEST": 6}
@@ -78,7 +78,7 @@ no form is cheaper for taking it (`dew.algebra.cost.cheaper`), its price never a
 
 
 def product_mode(precision: jax.lax.PrecisionLike, lhs_dtype, rhs_dtype,
-                 target: generation.GpuTarget) -> tuple[str, int]:
+                 target: targets.GpuTarget) -> tuple[str, int]:
     """The `Work` field a product of operands of those dtypes at `precision` on `target` is told in
     (`_MODES`), and the passes it multiplies in: where `precision` names a dot algorithm, on a TPU its
     bfloat16 passes where XLA:TPU compiles it, else none it runs (`TPU_ALGORITHMS`, `_UNRUN`), elsewhere
@@ -92,7 +92,7 @@ def product_mode(precision: jax.lax.PrecisionLike, lhs_dtype, rhs_dtype,
     through `emission.operation_work`) and a chunk form's (`dew.algebra.cost.product_work`); a TPU kernel
     body's product is its counter's own (`emission._Counting`), whose passes Mosaic TPU's lowering decides."""
     arithmetic = programs.dot_arithmetic(precision, lhs_dtype, rhs_dtype)
-    if arithmetic is not None and generation.tpu(target):
+    if arithmetic is not None and targets.tpu(target):
         named = programs.canonical_precision(precision)
         taken = TPU_ALGORITHMS.get(named) if isinstance(named, jax.lax.DotAlgorithmPreset) else None
         return (_MODES["16bit"], TPU_PASSES[taken]) if taken is not None else (_UNRUN, 1)
@@ -105,7 +105,7 @@ def product_mode(precision: jax.lax.PrecisionLike, lhs_dtype, rhs_dtype,
         return _MODES["16bit"], 1
     if all(eight(dtype) for dtype in dtypes):
         return _MODES["8bit"], 1
-    if dtypes == {jnp.dtype(jnp.float32)} and generation.tpu(target):
+    if dtypes == {jnp.dtype(jnp.float32)} and targets.tpu(target):
         named = precision_names(effective_precision(precision)) or {"DEFAULT"}
         return _MODES["16bit"], max(TPU_PASSES[name] for name in named)
     if dtypes == {jnp.dtype(jnp.float32)} and asks_default_precision(precision, configured=True):

@@ -33,6 +33,7 @@ from dew.nn.kernels import (
     grouped_matmul,
     grouped_mosaic,
     grouped_quantized,
+    targets,
     tuning,
 )
 from dew.nn.kernels.templates import assembled, bundles, copies, report, resources, swizzling
@@ -1167,7 +1168,7 @@ def test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem(
 
     device = compile_only_tpus(TPU_TOPOLOGIES[tpu])[0]
     target = generation.gpu_target(device.device_kind)
-    assert (target.generation, generation.tpu(target)) == (tpu, True), device.device_kind
+    assert (target.generation, targets.tpu(target)) == (tpu, True), device.device_kind
     placed = NamedSharding(Mesh(np.array([device]), ("x",)), PartitionSpec())
 
     def compiles(rows: int, **options) -> bool:
@@ -1881,12 +1882,12 @@ def test_a_derivation_for_a_target_reads_that_targets_refusals():
 
     launch = grouped_matmul.MosaicGmm()
     arguments = _grouped_call(launch)
-    b200 = generation.TARGETS["sm100"]
+    b200 = targets.TARGETS["sm100"]
     with report.refusals():
         # The B200's identity of the launch, as a B200's certification records its refusal.
         with generation.assumed(b200):
             identity, *_ = report.derivation_inputs(launch, arguments, b200)
-        with generation.assumed(generation.TARGETS["sm90"]):
+        with generation.assumed(targets.TARGETS["sm90"]):
             tile = launch.derived(arguments, b200)
             report.refuse([(identity, tile, {"dew_gmm"})])
             assert launch.derived(arguments, b200) != tile, tile

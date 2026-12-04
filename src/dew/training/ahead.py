@@ -76,15 +76,12 @@ from dew._stated import Unestablished, traceback_frames
 from dew.batch import Batch, Variables
 from dew.nn.kernels import options
 from dew.nn.kernels.generation import (
-    GpuTarget,
     assumed,
     built_target,
-    capability,
     compile_only_gpus,
     device_target,
     gpu_target,
     positive_memory,
-    tpu,
 )
 from dew.nn.kernels.options import (
     OuterProgram,
@@ -98,6 +95,7 @@ from dew.nn.kernels.options import (
     taking,
 )
 from dew.nn.kernels.selection import Unlowerable
+from dew.nn.kernels.targets import GpuTarget, capability, tpu
 from dew.nn.kernels.templates import assembled, report
 from dew.nn.sharding import Link
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory, step_flops

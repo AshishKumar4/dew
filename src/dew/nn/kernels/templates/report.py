@@ -33,7 +33,7 @@ from dew._code import op_provenance, provenance_code
 from dew._devices import deterministic_ops_requested, deviceless, xla_flag
 from dew.algebra import records
 from dew.algebra.records import RECORDS_HELD
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import assemblers, lowerings
 from dew.nn.kernels.templates.assembled import (
     SERIALIZED,
@@ -305,7 +305,7 @@ class Miss:
         return " and ".join(reasons) or "is refused"
 
 
-def _identity(op, arguments: "tokamax.BoundArguments", target: "generation.GpuTarget | None") -> str:
+def _identity(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarget | None") -> str:
     """A launch's identity apart from its config, the same in every process: its op as its picks name it
     (`tuning._identity`) and its arguments exactly, its arrays by their own shapes and dtypes (no key's
     bucket: two launches a key shares compile two kernels), its hooks, the op's and its arguments', by what
@@ -510,7 +510,7 @@ def refusals_of(identity: str) -> frozenset[tuple[Hashable, frozenset[Refused]]]
         return found
 
 
-def refusals_at(op, arguments: "tokamax.BoundArguments", target: "generation.GpuTarget | None"
+def refusals_at(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarget | None"
                 ) -> frozenset[tuple[Hashable, frozenset[Refused]]]:
     """Each config a compile of this process refused `op`'s launch of `arguments` on `target` at, with the
     kernels refused there and their roles (`refusals_of` of its identity, its cached snapshot as is): the one
@@ -527,7 +527,7 @@ def _refused_kernels(found: frozenset[tuple[Hashable, frozenset[Refused]]], conf
 
 
 def refused(op, arguments: "tokamax.BoundArguments", config: Hashable,
-            target: "generation.GpuTarget | None") -> bool:
+            target: "targets.GpuTarget | None") -> bool:
     """Whether a compile of this process refused `op`'s launch of `arguments` at `config` on `target`: a
     kernel of it spilled or serialized its warpgroup MMAs (`refused_at`). A template's legality reads it, so
     its derivation takes the next config."""
@@ -535,7 +535,7 @@ def refused(op, arguments: "tokamax.BoundArguments", config: Hashable,
 
 
 def refused_at(op, arguments: "tokamax.BoundArguments", config: Hashable,
-               target: "generation.GpuTarget | None") -> frozenset[str]:
+               target: "targets.GpuTarget | None") -> frozenset[str]:
     """The names of `op`'s kernels a compile of this process refused at `config` for `arguments` on `target`
     (`Binary.refused`: spilling, or their warpgroup MMAs serialized): a launch of several kernels (a
     recurrence's forward and backward walks) steps the one refused."""
@@ -548,7 +548,7 @@ def names(kernels: Iterable[Refused]) -> frozenset[str]:
 
 
 def spilled_in(op, arguments: "tokamax.BoundArguments", config: Hashable,
-               target: "generation.GpuTarget | None") -> dict[str, tuple[str, ...]]:
+               target: "targets.GpuTarget | None") -> dict[str, tuple[str, ...]]:
     """The roles each of `op`'s kernels a compile refused at `config` for `arguments` spilled in, as its
     refusal states them (`Refused`), by kernel name: what a launch's ladder steps it by (row 6744). A kernel
     whose roles its compile left unread is absent; one read and spilling none (its warpgroup MMAs serialized
@@ -721,7 +721,7 @@ class _AsideLaunch:
     device: Hashable
     stored: str | None
     reporting: list[tuple]
-    target: "generation.GpuTarget"
+    target: "targets.GpuTarget"
     """The GPU it was queued for, its identity's (`_identity`), which its derivation is read for as it
     settles (`_offered_again`), whatever GPU is in effect as the block drains."""
     kernels: Future | None = None
@@ -1150,7 +1150,7 @@ def _traced_for(device) -> bool:
     FS-ASIDE-EVERY80C) certifies its launch in turn, the launch traced for the device (`_lowered_launch`)."""
     from jax.experimental.mosaic.gpu import utils as mosaic_utils
 
-    capability = generation.capability(generation.device_target(device).generation)
+    capability = targets.capability(generation.device_target(device).generation)
     if capability is None:  # no GPU's: a TPU's launches lower for the device the trace names
         return True
     arch = mosaic_utils.get_arch()
@@ -1269,7 +1269,7 @@ def _verdict_key(identity: str, config: Hashable, reverse: bool, provenance: fro
     from dew.nn.kernels.tuning import encoded
 
     def stated() -> tuple | None:
-        kinds = ("mosaic_gpu", "triton") if generation.capability(target) else ()
+        kinds = ("mosaic_gpu", "triton") if targets.capability(target) else ()
         if (assembling := assemblers.named(kinds)) is None:
             return None
         return (provenance_code(__name__, provenance), assembling, _verdict_fields(), identity,
@@ -2125,7 +2125,7 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     return options
 
 
-def triton_wrong(lowered: jax.stages.Lowered, target: generation.GpuTarget) -> bool:
+def triton_wrong(lowered: jax.stages.Lowered, target: targets.GpuTarget) -> bool:
     """Whether XLA's Triton GEMM computes one of `lowered`'s own dots (a kernel's products are its custom
     call's) wrong on `target`, as the program states each dot, whatever stated it:
     a product of an int8 operand, which it computes as two or four times the product (openxla/xla#51016)

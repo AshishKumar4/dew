@@ -26,7 +26,7 @@ from jax.experimental.mosaic.gpu import fragmented_array as fa
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir.dialects import vector as vector_dialect
 
-from dew.nn.kernels import generation, short_conv, tuning
+from dew.nn.kernels import generation, short_conv, targets, tuning
 from dew.nn.kernels.templates import cost, mosaic, outputs, scan
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.precision import compensated_add, compensated_sum, logistic_and_slope, logistic_value
@@ -380,7 +380,7 @@ def backward(x, taps, bias, valid, documents, dy, *, activation: bool, family: m
                      tokens=span(length, rows, channels // lanes(((channels, None),), x.dtype), target))
 
 
-def span(length: int, rows: int, programs: int, target: generation.GpuTarget) -> int:
+def span(length: int, rows: int, programs: int, target: targets.GpuTarget) -> int:
     """The tokens a backward program of a call of `rows` rows of `length` tokens walks, `programs` a row's
     channels taking: whole walks of the forward's (`_tokens`), as many a program as leave the fewest programs
     that fill the device's multiprocessors once, at the most each holds of one warpgroup at a thread's most
