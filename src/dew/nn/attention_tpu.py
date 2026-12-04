@@ -4,6 +4,7 @@ older pallas flash kernel behind it for the masks splash cannot carry (`tpu_atte
 
 import functools
 import math
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -12,10 +13,12 @@ from .attention_kernels import SPLASH_LANES
 from .attention_masks import repeat_kv_heads, structural_mask
 from .attention_parallel import four_dimensional, on_attention_shards, shard_heads
 from .documents import document_ids
-from .kernels.templates import attention as template
 from .precision import asks_default_precision, at_precision
 from .sharding import SCORES
 from .visibility import window_sides
+
+if TYPE_CHECKING:
+    from .kernels.templates import attention as template
 
 # How much of an explicit boolean mask splash will carry. The array is read
 # on the host while the executable is built and its unresolved blocks are
@@ -124,7 +127,7 @@ def splash_attention(query, key, value, descriptor, *, softcap, sinks, segment_i
 
 
 def splash_mask_descriptor(q_len: int, kv_len: int, heads: int, causal: bool,
-                           sliding_window: int | None, mask, *, spans: template.KeySpans | None = None):
+                           sliding_window: int | None, mask, *, spans: "template.KeySpans | None" = None):
     """Build splash's mask for one call, or None when splash cannot describe it.
 
     CausalMask and LocalMask are comparisons the kernel evaluates per block, so
@@ -206,7 +209,7 @@ def _span_mask_cls():
     return _SpanMask
 
 
-def _span_structural(spans: template.KeySpans):
+def _span_structural(spans: "template.KeySpans"):
     """Build one per-head Splash `Mask` directly from static single-row `KeySpans` without materializing a
     dense `[Q, K]` `NumpyMask` (row 956), or None when `spans` are traced, multi-batch, or carry document
     ids."""

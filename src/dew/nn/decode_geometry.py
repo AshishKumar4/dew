@@ -8,11 +8,28 @@ import jax
 import jax.numpy as jnp
 
 from .kernels import generation
-from .kernels.templates.attention import grouped_rows, ungrouped_rows
 from .precision import at_least_fp32, float32_einsum, operand_precision
 
 FOLDED_PAIRS = 16
 """Most query positions times key heads `folded_attention` takes."""
+
+
+def grouped_rows(query: jax.Array, kv_heads: int) -> jax.Array:
+    """`query` `[B, T, H, D]` as `[B, T·G, KV, D]` over its `kv_heads` key heads, `G = H // KV`: row `t·G + g`
+    query head `k·G + g` of position `t`, so a key head's query heads are rows of its one walk over its keys
+    (a decode step's grouped query, which both decode kernels take, row 4135)."""
+    batch, positions, heads, width = query.shape
+    group = heads // kv_heads
+    rows = query.reshape(batch, positions, kv_heads, group, width).transpose(0, 1, 3, 2, 4)
+    return rows.reshape(batch, positions * group, kv_heads, width)
+
+
+def ungrouped_rows(out: jax.Array, heads: int) -> jax.Array:
+    """`grouped_rows`' inverse on an output `[B, T·G, KV, Dv]`: `[B, T, H, Dv]`."""
+    batch, rows, kv_heads, width = out.shape
+    group = heads // kv_heads
+    shaped = out.reshape(batch, rows // group, group, kv_heads, width).transpose(0, 1, 3, 2, 4)
+    return shaped.reshape(batch, rows // group, heads, width)
 
 
 def folds(query, key, bias, mask, causal, sliding_window) -> bool:
