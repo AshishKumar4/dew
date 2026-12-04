@@ -60,7 +60,7 @@ def red_as(kind: str, nodes: list[str]) -> dict:
     return {"kind": kind, "failed": nodes}
 
 
-def exit_red(code: int, cases: list[ET.Element], own: list[ET.Element], deselected: bool,
+def exit_red(code: int | None, cases: list[ET.Element], own: list[ET.Element], deselected: bool,
              name: str, reached: str | None = None) -> list[str]:
     """Why pytest's exit `code` reddens file `name`'s row, whose own cases are `own` among the process's
     `cases`, and every one of whose tests the selection set aside where `deselected`. pytest exits 1 for
@@ -68,6 +68,8 @@ def exit_red(code: int, cases: list[ET.Element], own: list[ET.Element], deselect
     a written report untrustworthy, so every row it holds is red, as does an exit 1 no failed case explains
     (a late hook's os._exit): its tests ran in a process that failed. A file whose every test the selection
     set aside has no report however pytest exits, another file's failure among the task's included."""
+    if code is None:
+        return ["pytest has not exited after the bounded stop"]
     failed = any(case.find(kind) is not None for case in cases for kind in ("failure", "error"))
     if code == 1 and cases and not failed:
         return ["the process ended 1 after its tests passed"]
@@ -79,7 +81,7 @@ def exit_red(code: int, cases: list[ET.Element], own: list[ET.Element], deselect
 
 
 def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: Mapping[str, int],
-           reported: bool, returncode: int, expired: float | None, running: str | None, started: bool = True,
+           reported: bool, returncode: int | None, expired: float | None, running: str | None, started: bool = True,
            reached: str | None = None) -> tuple[list[str], list[tuple[ET.Element, str, ET.Element]], dict]:
     """Test file `name`'s grade in its task (ci.py's `tested`): what makes its row red, its failed cases, and
     what turned it red (`red_as`). `own` its cases of the task's JUnit `cases`, `counted` its collection,
