@@ -527,12 +527,16 @@ def the_layer_is_as_exact_under_the_template(packed: bool, held: str | None, *, 
 
         return mixed
 
+    # The layer's variables one fixed init for every draw (its key and zero input the same each draw), made
+    # once: a draw's init compiled the layer's scan anew, ten of a cell's compiles.
+    initialized = functools.cache(
+        lambda: layer.init(jax.random.key(1), jnp.zeros((2, length, LAYER["emb_features"]), dtype)))
+
     def draws(seed):
         keys = jax.random.split(jax.random.key(seed))
         x = jax.random.normal(keys[0], (2, length, LAYER["emb_features"])).astype(dtype)
         out = (2, length if held is None else length - length // 2, LAYER["emb_features"])
-        variables = layer.init(jax.random.key(1), jnp.zeros((2, length, LAYER["emb_features"]), dtype))
-        return variables, x, jax.random.normal(keys[1], out).astype(dtype)
+        return initialized(), x, jax.random.normal(keys[1], out).astype(dtype)
 
     truth = layer.clone(dtype=jnp.float64)
     assert_as_exact(run_to_run(jax.jit(with_gradients(run(layer, template=True))), ATOMIC),
