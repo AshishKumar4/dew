@@ -69,7 +69,7 @@ class Cases:
     families (`families`, by name: the gate's cancellation, wide ranges, near-equal operands and one-key rows
     as the declaration's domain holds them), each judged on its own (`judged`); the seeds its check 1 judges
     over; the policies it is generated for (`POLICIES`); and the targets it is priced for
-    (`dew.algebra.cost.target`'s names)."""
+    (`dew.algebra.setting.target`'s names)."""
 
     operands: tuple[tuple[jax.ShapeDtypeStruct, ...], ...]
     draw: Draw

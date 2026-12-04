@@ -86,7 +86,7 @@ from egglog import (
 )
 from jax.extend import core as jcore
 
-from dew.algebra import cost, engine, extract, records, terms
+from dew.algebra import cost, engine, extract, records, setting, terms
 from dew.algebra.cost import Work
 from dew.algebra.forms import Program, Refused, aval
 
@@ -1194,7 +1194,7 @@ def _work(node: Chunk, extents: Extents, shape_of, precision: jax.lax.PrecisionL
     loop iteration's, measured with its kernels)."""
     c, k, v, d = extents.tokens, extents.keys, extents.values, extents.decay_keys
     r = c // extents.readout_stride
-    product = functools.partial(cost.product_work, precision=precision)
+    product = functools.partial(cost.product_work, precision=precision, on=setting.target())
     kept = cost.kept
 
     if terms.args_of(node, Chunk.loop) is not None or terms.args_of(node, Chunk.plain) is not None:

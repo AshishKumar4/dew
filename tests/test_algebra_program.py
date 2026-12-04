@@ -18,7 +18,7 @@ from reference_error import assert_as_exact, assert_computes_the_oracle
 from test_algebra import cheaper_spliced, rows, two_sums
 
 from dew import algebra
-from dew.algebra import cost, engine, program, terms
+from dew.algebra import cost, engine, program, setting, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options
 from dew.nn.kernels.templates import cost as kernel_cost, report
@@ -181,7 +181,7 @@ def test_a_clamp_is_priced_as_a_maximum_and_a_minimum_of_its_operand_read_once()
     own, its output read again and none of its arithmetic counted (row 7286)."""
     def priced(fn):
         region = terms.region(jax.make_jaxpr(fn)(jnp.ones((64, 128), jnp.float32)))
-        return written_price(region, cost.fused(cost.target("sm90"))).work
+        return written_price(region, cost.fused(setting.target("sm90"))).work
 
     plain = priced(jnp.tanh)
     clamped = priced(lambda x: jax.lax.clamp(np.float32(-0.5), jnp.tanh(x), np.float32(0.5)))
@@ -655,7 +655,7 @@ def test_a_functions_work_is_the_units_the_kernels_counter_names(function, expon
     units, an erf and an expm1 on the CUDA cores (XLA's polynomial; CUDA's expm1f, FMAs alone), where the
     algebra's own table charged all four as exponentials (base review 05bd9f77b F2)."""
     region = terms.region(jax.make_jaxpr(function)(jnp.ones((64, 64), jnp.float32)))
-    price = written_price(region, cost.fused(cost.target("sm90")))
+    price = written_price(region, cost.fused(setting.target("sm90")))
     assert price.work.exponentials == exponentials, price.work
 
 

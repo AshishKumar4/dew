@@ -33,7 +33,7 @@ import numpy as np
 from jax.sharding import PartitionSpec as P
 
 from dew import _cache
-from dew.algebra import derive, scan
+from dew.algebra import scan, setting
 from dew.algebra.derive import FORMS_HELD
 from dew.algebra.scan import Reads
 from dew.batch import document_firsts
@@ -1104,7 +1104,7 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
                      for part in forked.turning)))
         walk = _walk_once(facts, width=width, recomputed=recomputed_memory(), held=held,
                           documents=forked.loads.shape[1], added=forked.adds is not None,
-                          turned=forked.turning is not None, context=derive.context())
+                          turned=forked.turning is not None, context=setting.context())
         outputs, final = _rows_local(walk, value)(operands, walked)
         out = jnp.moveaxis(outputs.reshape(*outputs.shape[:2], -1, read), 1, 2)
         return out[:, :length].astype(dtype), final
@@ -1114,7 +1114,7 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
                             if state is None else state.astype(work), *varying)
 
     outputs, final = _walk_once(facts, width=width, recomputed=recomputed_memory(), held=0,
-                                context=derive.context())(operands, entering)
+                                context=setting.context())(operands, entering)
     out = outputs.reshape(*outputs.shape[:2], -1, read)
     return jnp.moveaxis(out[:, :, :length], 1, 2).astype(dtype), final
 
@@ -1188,7 +1188,7 @@ def _walk_once(facts: tuple, *, width: int, recomputed: bool, held: int, context
     nested program (`dew.nn.nested`), traced once for equal shapes within a trace (`jax.jit`'s cache, keyed
     on the function and its operands' types) and compiled by the enclosing program, the latest `FORMS_HELD`
     kept. Keyed on every fact the walk reads: its declaration's, `width`, `recomputed`, `held`, `documents`
-    `added` and `turned` (`_walk`'s), and `context`, what the forms' derivation reads (`derive.context`: the
+    `added` and `turned` (`_walk`'s), and `context`, what the forms' derivation reads (`setting.context`: the
     target, numerics, precision and checks a split is priced and traced under), which the walk reads no
     other way: JAX's trace cache keys on none of Dew's, and the split one context derives is no other's.
     Traced at every call, each layer's walk took 0.65 s of a trace again (jsf-gdn-layers: 8 equal layers'
@@ -1603,7 +1603,7 @@ def transferred(query, key, value, g, beta, starts=None, *,
     facts = _walk_facts(delta=True, scale=1.0, per_key=g.ndim == 4, width=width, columns=width, work=work,
                         reset=starts is not None)
     _, transfer = _walk_once(facts, width=width, recomputed=recomputed_memory(), held=0,
-                             context=derive.context())(operands, identity)
+                             context=setting.context())(operands, identity)
     return transfer
 
 

@@ -83,7 +83,7 @@ from dew.algebra.derive_moments import (
 )
 from dew.algebra.forms import Refused, inlined
 from dew.algebra.terms import Term
-from dew.nn.kernels import generation
+from dew.nn.kernels.targets import GpuTarget
 
 Axes = tuple[str, ...]
 
@@ -759,24 +759,6 @@ class _Forms:
     """Central second-moment reductions carrying a companion zero-mass scale slot (`moment_scale`)."""
 
 
-def context() -> tuple:
-    """What a derivation reads where it runs beside its declaration and shapes, the key of every derivation a
-    declaration holds (`walks.derive`'s forms, beside the rule sets its numerics admit,
-    `rules.admitted_names`; `scan.derive_scan`'s carry splits): forms traced under one abstract mesh hold its
-    avals in their literals (a sharded step's bound under a local one's mesh refused to lower), and are priced
-    for one target's pricing facts (`cost.pricing_key`), under one run's numerics and precision, with 64-bit
-    values on or off, and under each of JAX's promotion modes (rank and dtype): what a
-    declaration's trace may read of JAX's numerics, not the device a trace is assumed for (its capacity
-    priced apart, `cost.pricing_key`).
-    The extractor oracle may be on or off (`Passes.checked`), and the pass may leave out a registered set
-    of rules (`Passes.without`, a receipt's arm, which shares no derivation or recognition with another arm).
-    Identity-keyed collections (`dew._cache.KERNEL_ROUTES`, `KERNEL_SEEN`) are not part of this key:
-    they are new in each lowering, which would derive again and grow the cache without end."""
-    return (jax.sharding.get_abstract_mesh(), cost.pricing_key(cost.target()), generation.numerics(),
-            jax.config.jax_default_matmul_precision, jax.config.jax_enable_x64,
-            jax.config.jax_numpy_rank_promotion, jax.config.jax_numpy_dtype_promotion, ALGEBRA.value.checked,
-            ALGEBRA.value.without, ALGEBRA.value.dev)
-
 FORMS_HELD = 64
 """The derived forms one declaration keeps, its least recently traced dropped past them: a process's distinct
 meshes, targets, numerics and tile shapes, each a saturation's seconds to derive again."""
@@ -809,11 +791,12 @@ def _traced(declaration: Reduction, names: tuple[str, ...], shapes: Mapping) -> 
 
 
 def _derived(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
-             shapes: Mapping, accurate: bool, saturation: engine.Saturation,
-             classes: collections.OrderedDict | None = None) -> _Forms:
-    """The forms at one tile's `shapes` (the module's account): its class's (`_classed`: the forms derived at
-    the class's canonical sizes, held in `classes` by the class, bound at these), where a caller holds its
-    classes, else stored or derived afresh (`_held`)."""
+             shapes: Mapping, accurate: bool, saturation: engine.Saturation, *, context: tuple,
+             target: GpuTarget, classes: collections.OrderedDict | None = None) -> _Forms:
+    """The forms at one tile's `shapes` (the module's account), derived in `context` (what the caller read
+    where it runs, `setting.context`, which keys them) and priced for `target` (`setting.target`): its
+    class's (`_classed`: the forms derived at the class's canonical sizes, held in `classes` by the class,
+    bound at these), where a caller holds its classes, else stored or derived afresh (`_held`)."""
     began = time.perf_counter()
     with recording() as facts:
         closed, region = _traced(declaration, names, shapes)
@@ -823,7 +806,7 @@ def _derived(declaration: Reduction, names: tuple[str, ...], walked_axes: Mappin
     if declaration.undifferentiated and not accurate and rules.admits(rules.UNDIFFERENTIATED):
         admitted = (*admitted, rules.UNDIFFERENTIATED)
     tile = _traced_tile(declaration, names, walked_axes, shapes, closed, region, accurate, saturation, began,
-                        facts)
+                        facts, context, target)
     classed = None if classes is None else _classed(tile, admitted, classes)
     return classed if classed is not None else _held(tile, admitted)[0]
 
@@ -844,6 +827,10 @@ class _Tile:
     began: float
     facts: Facts
     """The facts the tile's trace read (`_facts.recording`): what a class its own sizes seed holds."""
+    context: tuple
+    """What its caller read where it runs (`setting.context`), which keys its forms."""
+    target: GpuTarget
+    """The device its forms are priced for (`setting.target`), whose pricing facts `context` holds."""
     traced: tuple[int, int, int]
     """The region's tables as traced, before a derivation appends to them: its parameters, literals and
     shapes (`_traced_tile`)."""
@@ -863,10 +850,11 @@ class _Tile:
 
 def _traced_tile(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
                  shapes: Mapping, closed: jcore.Jaxpr, region: terms.Region, accurate: bool,
-                 saturation: engine.Saturation, began: float, facts: Facts) -> _Tile:
+                 saturation: engine.Saturation, began: float, facts: Facts, context: tuple,
+                 target: GpuTarget) -> _Tile:
     """A tile of `region` as traced (`_Tile`), its tables counted before any derivation appends to them."""
     return _Tile(declaration, names, walked_axes, shapes, closed, region, accurate, saturation, began, facts,
-                 (len(region.params), len(region.literals), len(region.shapes)))
+                 context, target, (len(region.params), len(region.literals), len(region.shapes)))
 
 
 def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict | None]:
@@ -884,13 +872,13 @@ def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict 
         names, tuple(sorted(tile.walked_axes.items())),
         tuple((n, tuple(shapes[n][0]), np.dtype(shapes[n][1]).name) for n in names), tile.accurate,
         (tile.saturation.growth, tile.saturation.depth), declaration.walked, declaration.exponent,
-        tuple(sorted(declaration.ranges.items())), declaration.exact, declaration.rescale is None, context(),
-        extract.oracle() if ALGEBRA.value.checked else None))
+        tuple(sorted(declaration.ranges.items())), declaration.exact, declaration.rescale is None,
+        tile.context, extract.oracle() if ALGEBRA.value.checked else None))
     if name is not None and (
             read := stored.loaded(name, tile.region, tile.assembled(), rescaled=tile.rescaled)) is not None:
         return read
     made = _derived_afresh(declaration, names, tile.walked_axes, tile.closed, tile.region, admitted,
-                           tile.saturation, tile.began)
+                           tile.saturation, tile.began, tile.target)
     if name is None:
         records.record_stored("unstorable")
         return made, None
@@ -899,7 +887,7 @@ def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict 
 
 def _derived_afresh(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int], closed,
                     region: terms.Region, admitted: tuple[rules.Rules, ...], saturation: engine.Saturation,
-                    began: float) -> _Forms:
+                    began: float, target: GpuTarget) -> _Forms:
     """The forms of `region`, `declaration` traced (`closed`) at one tile, derived by saturation and
     extraction (`_derived`'s, where no store holds them), on a fresh e-graph whose rule sets, the ones its
     saturations run, are declared once a thread (`engine.fresh_graph`)."""
@@ -908,14 +896,14 @@ def _derived_afresh(declaration: Reduction, names: tuple[str, ...], walked_axes:
     with engine.fresh_graph(derivation.walking, own.plain, rules.FACTS, derivation.shapes, own.floored,
                              derivation.decoupled.ruleset, *(sets.ruleset for sets in admitted)) as graph:
         return _derived_on(graph, declaration, names, walked_axes, closed, region, admitted, saturation,
-                           began, derivation)
+                           began, derivation, target)
 
 
 def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
                 walked_axes: Mapping[str, int], closed, region: terms.Region,
                 admitted: tuple[rules.Rules, ...], saturation: engine.Saturation, began: float,
-                derivation: _DerivationSchedule) -> _Forms:
-    """`_derived_afresh`'s forms, derived on `graph`."""
+                derivation: _DerivationSchedule, target: GpuTarget) -> _Forms:
+    """`_derived_afresh`'s forms, derived on `graph`, priced for `target`."""
     bound = _register(graph, region, closed, names, walked_axes, moments=derivation.moments)
 
     def ref(term: Term) -> Term:
@@ -953,7 +941,7 @@ def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
     declared = Term.bundle(Vec[Term](*declared_roots) if declared_roots else Vec[Term].empty())
     bundle = Term.bundle(Vec[Term](*roots) if roots else Vec[Term].empty())
     graph.register(declared, bundle)
-    schedule = cost.walk(cost.target())
+    schedule = cost.walk(target)
     _, before = extract.cheapest(graph, declared, cost.model(region, schedule))
     floors = _floors(graph, region, reductions)
     facts = seq(rules.FACTS.saturate(), derivation.shapes.saturate(), derivation.walking.saturate(),
@@ -1220,7 +1208,7 @@ def _classed(tile: _Tile, admitted: tuple[rules.Rules, ...], classes: collection
     class's contract, `rules.sourced`)."""
     if not rules.sourced(admitted):
         return None
-    parts = (context(), tuple(sets.name for sets in admitted))
+    parts = (tile.context, tuple(sets.name for sets in admitted))
     shaped = _shape_of(tile.closed, tile.region, parts)
     sizes = None if shaped is None else _canonical(shaped.sizes)
     if shaped is None or sizes is None:
@@ -1269,7 +1257,7 @@ def _class_record(tile: _Tile, admitted: tuple[rules.Rules, ...], parts: Hashabl
         if traced_there is None or traced_there.key != shaped.key or traced_there.sizes != sizes:
             return None
         there = _traced_tile(tile.declaration, tile.names, tile.walked_axes, shapes, closed, region,
-                             tile.accurate, tile.saturation, began, {})
+                             tile.accurate, tile.saturation, began, {}, tile.context, tile.target)
     made, record = _held(there, admitted)
     if there is tile:
         own.append(made)
@@ -1292,7 +1280,7 @@ def _checked(record: Mapping, back: Mapping[int, int], tile: _Tile,
     canonical sizes stated, mapped); `Diverged` otherwise."""
     closed, region = _traced(tile.declaration, tile.names, tile.shapes)
     own = _traced_tile(tile.declaration, tile.names, tile.walked_axes, tile.shapes, closed, region,
-                       tile.accurate, tile.saturation, tile.began, tile.facts)
+                       tile.accurate, tile.saturation, tile.began, tile.facts, tile.context, tile.target)
     made, fresh = _held(own, admitted)
     if fresh is None:
         try:
