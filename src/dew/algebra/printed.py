@@ -381,7 +381,7 @@ def _body(printer: _Printer, jaxpr: jcore.Jaxpr, uses: _SumUses | None) -> None:
         for var, named in zip(equation.outvars, outputs, strict=True):
             printer.names[var] = named
         operands = tuple(printer.operand(atom) for atom in equation.invars)
-        keywords = tuple((key, _rank_free(printer, key, value)
+        keywords = tuple((key, _rank_free(printer, key, value) or _ended(printer, equation, key, value)
                           or (_layout(printer, value) if key in _EXTENTS else _parameter(value)))
                          for key, value in equation.params.items())
         if (printer.placed is not None and primitive is lax.broadcast_in_dim_p
@@ -449,6 +449,22 @@ def _rank_free(printer: _Printer, key: str, value) -> Call | None:
     if key in _EXTENTS and value == (shape[0], *(1,) * (len(shape) - 1)):
         return Call("_generated.kept", (ref,))
     return None
+
+
+def _ended(printer: _Printer, equation: jcore.JaxprEqn, key: str, value) -> Layout | None:
+    """A slice's limits where it borrows extents (`formed`'s `borrow_shapes`): each that is its operand's
+    extent on its axis read off the operand (`operand.shape[axis]`), a slice to the end at whatever extent,
+    so forms alike but for it print alike (a range rescue's branch at each width a case takes, printed once,
+    `generate._hoisted`); None for any other parameter."""
+    if not printer.dimensions or equation.primitive is not lax.slice_p or key != "limit_indices":
+        return None
+    (operand,) = equation.invars
+    ended = [limit == extent for limit, extent in zip(value, _shaped(operand).shape, strict=True)]
+    if not isinstance(operand, jcore.Var) or not any(ended):
+        return None
+    ref = printer.operand(operand)
+    return Layout(tuple(Extent(ref, axis) if end else limit
+                        for axis, (limit, end) in enumerate(zip(value, ended, strict=True))))
 
 
 def _layout(printer: _Printer, value) -> Operand:
