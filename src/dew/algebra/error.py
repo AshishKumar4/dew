@@ -289,20 +289,11 @@ def _valued(region: terms.Region[terms.Term], consts, chosen: dict[Hashable, ter
     return valued
 
 
-TRITON_ALGORITHMS = tuple(preset for preset in jax.lax.DotAlgorithmPreset
-                          if preset.supported_lhs_types is not None
-                          and preset is not jax.lax.DotAlgorithmPreset.F64_F64_F64)
-"""The dot algorithms Pallas's Triton lowering runs as named (`_dot_general_lowering`): TF32's one and three
-passes and IEEE fp32 as `tt.dot`'s input precisions, each 16-bit one as its operands' own product, and a bf16
-split of fp32 operands (X3, X6, X9) as its parts' bf16 products; of those naming their operand types, it
-refuses fp64's (the default and the FP8 ones name none)."""
-
-
 def triton_dot_precision(rows: int, depth: int, columns: int, dtype, *,
                          ieee: bool = False) -> jax.lax.DotAlgorithmPreset:
-    """Cheapest Triton dot algorithm (`TRITON_ALGORITHMS`) at least as exact as the dtype's native 16-bit
-    product or fp32's TF32 / IEEE (`ieee`) product (`at_least`, `product_precision`,
-    rows 5473, 11878)."""
+    """Cheapest Triton dot algorithm (`programs.TRITON_ALGORITHMS`) at least as exact as the dtype's native
+    16-bit product or fp32's TF32 / IEEE (`ieee`) product (`at_least`, `product_precision`, rows 5473,
+    11878)."""
     operand = jnp.dtype(dtype)
     if operand == jnp.float32:
         asked = (jax.lax.DotAlgorithmPreset.F32_F32_F32 if ieee
@@ -312,7 +303,7 @@ def triton_dot_precision(rows: int, depth: int, columns: int, dtype, *,
         if asked is None:
             raise ValueError(f"Triton dot products take fp32 or 16-bit float operands, not {operand}")
     return product_precision(rows, depth, columns, operand, admits=at_least(asked, operand),
-                             stated=TRITON_ALGORITHMS)
+                             stated=programs.TRITON_ALGORITHMS)
 
 
 def triton_dot(a: jax.Array, b: jax.Array, *, ieee: bool = False) -> jax.Array:
@@ -321,22 +312,15 @@ def triton_dot(a: jax.Array, b: jax.Array, *, ieee: bool = False) -> jax.Array:
     return jnp.dot(a, b, preferred_element_type=jnp.float32, precision=precision)
 
 
-MOSAIC_TPU_ALGORITHMS = {jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3: jax.lax.Precision.HIGH,
-                         jax.lax.DotAlgorithmPreset.F32_F32_F32: jax.lax.Precision.HIGHEST}
-"""The dot algorithms Pallas's Mosaic TPU lowering runs, each by the precision that names it
-(`_dot_general_lowering_rule`: `HIGH` its `contract_precision<bf16x3>`, `HIGHEST` its `<fp32>`); it takes
-no algorithm itself, and the default precision names none."""
-
-
 def mosaic_tpu_fp32_precision(m: int = 64, k: int = 64, n: int = 64) -> jax.lax.Precision:
-    """Cheapest Mosaic TPU fp32 dot precision (`MOSAIC_TPU_ALGORITHMS`) at least as exact as IEEE fp32
-    (`at_least`, `product_precision`, rows 5473, 11879)."""
+    """Cheapest Mosaic TPU fp32 dot precision (`programs.MOSAIC_TPU_ALGORITHMS`) at least as exact as IEEE
+    fp32 (`at_least`, `product_precision`, rows 5473, 11879)."""
     wide = jnp.dtype(jnp.float32)
     chosen = product_precision(
         m, k, n, wide,
         admits=at_least(jax.lax.DotAlgorithmPreset.F32_F32_F32, wide),
-        stated=MOSAIC_TPU_ALGORITHMS)
-    return MOSAIC_TPU_ALGORITHMS[chosen]
+        stated=programs.MOSAIC_TPU_ALGORITHMS)
+    return programs.MOSAIC_TPU_ALGORITHMS[chosen]
 
 
 def mosaic_tpu_dot_precision(lhs_dtype, rhs_dtype, m: int, k: int, n: int) -> jax.lax.Precision:
