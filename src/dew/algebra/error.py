@@ -16,7 +16,7 @@ import jax
 import jax.numpy as jnp
 from egglog import DagCostModel, Vec, union
 
-from dew.algebra import cost, engine, extract, printed, rules, terms, walks
+from dew.algebra import cost, engine, extract, printed, rules, setting, terms, walks
 from dew.nn import programs
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product
@@ -83,7 +83,7 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     a product in range where another is not)."""
     closed, shaped = jax.make_jaxpr(function, return_shape=True)(*operands)
     region = terms.region(closed)
-    facts = cost.target()
+    facts = setting.target()
     timed = cost.model(region, cost.fused(facts))
     admitted = rules.admitted(accurate=False, dev=True)
     tree = jax.tree.structure(shaped)
@@ -231,14 +231,14 @@ def product_precision(rows: int, depth: int, columns: int, dtype, *,
     one where it is (row 5473; docs/design/algebra.md §1.5). None admitted is refused: the site asked more
     than any stated algorithm gives, and no cheaper one is taken in its place."""
     operand = jax.numpy.dtype(dtype)
-    target = cost.target()
+    target = setting.target()
     runs_as = _lowered(programs.dot_algorithms(operand), stated, target)
     schedule = cost.fused(target)
 
     def seconds(preset: jax.lax.DotAlgorithmPreset) -> tuple[float, ...]:
         # Work no rate prices last, as `cost.cheaper` weighs it: no seconds price it, so none makes its
         # algorithm cheaper.
-        work = cost.product_work(rows, depth, columns, dtype=operand, precision=runs_as[preset])
+        work = cost.product_work(rows, depth, columns, dtype=operand, precision=runs_as[preset], on=target)
         return sum(schedule.unpriced(work)), *cost.Seconds(work, schedule).key
 
     for preset in sorted(runs_as, key=seconds):

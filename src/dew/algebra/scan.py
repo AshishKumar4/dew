@@ -54,7 +54,19 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._cache import ALGEBRA
-from dew.algebra import carry, contraction, cost, derive, engine, linear_scan, ratios, scaled, terms, windows
+from dew.algebra import (
+    carry,
+    contraction,
+    cost,
+    derive,
+    engine,
+    linear_scan,
+    ratios,
+    scaled,
+    setting,
+    terms,
+    windows,
+)
 from dew.algebra.forms import Derived, Refused, aval, environment, evaluate, scalar_case_batch
 from dew.nn import float_bits, sharding
 from dew.nn.derivatives import Protected, contracted, declared_tangent
@@ -215,13 +227,13 @@ def derive_scan(declaration: Scan, *, saturation: engine.Saturation,
     shape, dtype = _keyed_state(declaration)
 
     # The token's affine map by its operands' types and what its derivation reads where it runs
-    # (`derive.context`: the mesh, the target, the numerics, the matmul precision its products' parameters
+    # (`setting.context`: the mesh, the target, the numerics, the matmul precision its products' parameters
     # hold), its e-graph saturated once for each, the latest `derive.FORMS_HELD` kept.
     decomposed: collections.OrderedDict = collections.OrderedDict()
 
     def affine_of(chunk: Mapping):
         tokens = _token_types(declaration, names, chunk)
-        return _cache.holding(decomposed, (tokens, derive.context()), lambda: linear_scan.parts(
+        return _cache.holding(decomposed, (tokens, setting.context()), lambda: linear_scan.parts(
             *_traces(declaration, names, tokens), saturation), derive.FORMS_HELD)
 
     # A walk's decay and state carried in its chunks' accumulation (`parts`' float32 at least; a float64
@@ -297,7 +309,7 @@ def _prepare_chunk(declaration: Scan, names: Sequence[str], shape: tuple[int, in
         # A split is priced and traced in its own target, precision, numerics and mesh.
         avals = tuple(jax.ShapeDtypeStruct(v.shape, v.dtype, weak_type=jax.typeof(v).weak_type)
                       for v in given)
-        key = (derive.context(), affine.update, affine.readout, extents, avals)
+        key = (setting.context(), affine.update, affine.readout, extents, avals)
         split = _cache.holding(splits, key, lambda: _split(
             declaration, names, chunk, affine, form, tuple(held), avals,
             jax.ShapeDtypeStruct(shape, carried), extents.tokens, saturation), splits_held)
@@ -900,7 +912,7 @@ def _form(extents: linear_scan.Extents, corrected: bool,
     prices the forms (`cost.pricing_key`, `cost.product_work`): different prices require a new derivation. Its
     products are priced at the precision they run at (`_portable`'s, IEEE float32 whatever the configured
     one), so the configured precision is no fact of the form."""
-    return _derived_form(extents, corrected, cost.pricing_key(cost.target()), ALGEBRA.value.checked,
+    return _derived_form(extents, corrected, cost.pricing_key(setting.target()), ALGEBRA.value.checked,
                          saturation)
 
 

@@ -50,7 +50,7 @@ from jax import lax
 from jax.custom_batching import custom_vmap
 
 from dew import _cache
-from dew.algebra import derive, engine, linear_scan, scaled, terms
+from dew.algebra import derive, engine, linear_scan, scaled, setting, terms
 from dew.algebra.contraction import subnormal_reader_scale
 from dew.algebra.forms import Derived, Refused, scalar_case_batch
 from dew.algebra.scan import (
@@ -92,7 +92,7 @@ def derive_coupled(declaration, *, saturation: engine.Saturation) -> Derived:
             return parts, _bounds(declaration, names, tokens, parts)
 
         parts, (decay, weight) = _cache.holding(
-            decomposed, (tokens, derive.context()), made, derive.FORMS_HELD)
+            decomposed, (tokens, setting.context()), made, derive.FORMS_HELD)
         length = next(chunk[name].shape[axes.index(declaration.walked)] for name, axes in
                       declaration.operands.items() if declaration.walked in axes)
         if math.log2(length) + weight + length * max(decay, 0) >= 127:
