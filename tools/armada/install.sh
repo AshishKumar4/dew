@@ -13,6 +13,9 @@ set -eu
 for python in $(python3 tools/armada/ci.py pythons); do
   uv venv -q --python "$python" ".venv-$python"
   VIRTUAL_ENV=".venv-$python" sh tools/install_environment.sh cpu -q --compile-bytecode
+  # A recorded test may start an isolated Python child. Prepare its standard .pth hook before
+  # the installed environment becomes read-only; the child selects its own checkout's recorder.
+  ".venv-$python/bin/python" -IB -c 'import runpy; runpy.run_path("tools/armada/followed.py")["installed"]()'
   # uv's interpreters ship most of their standard library without pycs (183 of 936 modules on 3.12).
   ".venv-$python/bin/python" -m compileall -q "$(".venv-$python/bin/python" -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')"
   sh tools/armada/compiled.sh ".venv-$python/bin/python"
