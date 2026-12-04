@@ -145,11 +145,11 @@ def test_a_saved_run_records_its_widths_and_a_server_of_it_compiles_its_passes_u
 
 @attending("xla")
 def test_a_release_stating_no_sharing_serves_its_questions_over_one_copy_of_its_state(tmp_path):
-    """A release whose layout states no sharing (as one written before rows shared a state), over a backbone
-    and head that read each question as its own row (a tiny Qwen3.5's letter readout), serves a request's
-    questions over one copy of its state (`Decide.of`, `shared_for`): the rows a task built in code lays,
-    answered bit for bit as the release that states that sharing; one that states a question a row keeps it
-    (row 15393)."""
+    """A release whose layout states no sharing, over a backbone and head that read each question as its own
+    row (a tiny Qwen3.5's letter readout), serves a request's questions over one copy of its state
+    (`Decide.of`, `shared_for`): the rows a task built in code lays, answered bit for bit as a release
+    stating that sharing; saved and loaded again it states no sharing still, the sharing derived again by
+    each reader, not pinned at the server's window; one that states a question a row keeps it (row 15393)."""
     from dataclasses import replace
 
     from real_tokenizers import backbone_reading, real_tokenizer
@@ -171,15 +171,19 @@ def test_a_release_stating_no_sharing_serves_its_questions_over_one_copy_of_its_
     questions = {name: Choice(f"Which {name}?", ["billing", "technical", "sales"])
                  for name in ("team", "queue", "owner")}
     request = [("we were billed twice and the site is down", questions)]
-    stating = PretrainedDecision.of(built)
-    served = Decide.of(replace(stating, layout=objective.stated))
+    unstated = PretrainedDecision.of(built)
+    stating = replace(unstated, layout=built.layout)
+    served = Decide.of(unstated)
     assert served.rows(request) == built.rows(request)
     [[shared]] = served.rows(request)
     assert len(shared.questions) == len(questions)
     answers, stated = served(*request[0]), Decide.of(stating)(*request[0])
     for name in questions:
         np.testing.assert_array_equal(answers[name].probabilities, stated[name].probabilities)
-    apart = Decide.of(replace(stating, layout=replace(objective.stated, shared_state=1)))
+    served.save_pretrained(tmp_path / "release")
+    reloaded = Decide.from_pretrained(tmp_path / "release")
+    assert reloaded.declared == objective.stated and reloaded.rows(request) == built.rows(request)
+    apart = Decide.of(replace(unstated, layout=replace(objective.stated, shared_state=1)))
     assert [len(row.questions) for row in apart.rows(request)[0]] == [1] * len(questions)
 
 

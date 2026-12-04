@@ -75,7 +75,7 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
     across the runs."""
     if len(runs) < 2:
         raise ValueError(f"an average is of two or more runs, got {len(runs)}")
-    from dew._coordination import agreed
+    from dew._coordination import agreed, from_every_process
     from dew.distributed.host import place_leaf
 
     means: list = []
@@ -106,8 +106,13 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
             leaf = leaves[index]
             if placement is not None and not (isinstance(leaf, jax.Array) and leaf.sharding == placement):
                 leaves[index] = jax.device_put(leaf, placement)
-        agreed(f"averaging {entry[0]}", functools.partial(_taken_in, means, leaves, firsts, count, entry[0],
-                                                          read[0][0]))
+        refused = agreed(f"averaging {entry[0]}", functools.partial(_taken_in, means, leaves, firsts, count,
+                                                                    entry[0], read[0][0]))
+        # A refusal one process's shards found, every process's: each raises it alike (`NotOneModel`), as a
+        # refusal read off the records is raised, where `agreed` would give its peers another error.
+        found = next((said for said in from_every_process(refused) if said is not None), None)
+        if found is not None:
+            raise NotOneModel(found)
         del leaves
         read.append(entry)
     assert structure is not None and model is not None
@@ -134,12 +139,16 @@ def _refuse_another(model: ModelConfig, base: ModelConfig, directory: str, first
                           f"are not one model's to average: {'; '.join(differing)}")
 
 
-def _taken_in(means: list, leaves: list, firsts: list, count: int, directory: str, first: str) -> None:
+def _taken_in(means: list, leaves: list, firsts: list, count: int, directory: str, first: str) -> str | None:
     """`means` with the `count`th run's `leaves` taken in (`_mean_of`), each let go in turn, so the run's
-    tree leaves as the mean takes it."""
+    tree leaves as the mean takes it; the refusal its shards found (`NotOneModel`'s words), else None."""
     for index, leaf in enumerate(leaves):
-        means[index] = _mean_of(means[index], _held(leaf, firsts[index]), count, directory, first)
+        try:
+            means[index] = _mean_of(means[index], _held(leaf, firsts[index]), count, directory, first)
+        except NotOneModel as refusal:
+            return str(refusal)
         leaves[index] = None
+    return None
 
 
 def _held(leaf, sharding):
