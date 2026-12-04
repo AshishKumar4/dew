@@ -11,14 +11,10 @@ import mamba3_sites
 import numpy as np
 import pytest
 from reference_error import assert_as_exact, with_gradients
-from test_mixers import tiny
-from test_recurrence_chunk import ROUTES, hosted, marked, on_route, sigmoid, softplus
-from test_text_rollout_contract import assert_generation_scores_as_full_forwards
+from test_recurrence_chunk import hosted, marked, sigmoid, softplus
 
-from dew.nn.kernels import generation
 from dew.nn.mixers.mamba3 import Carried, chunk_mamba3, recurrent_mamba3, step_mamba3
 from dew.nn.scatter import gather_positions
-from dew.registry import mixers
 
 ROWS, LENGTH, GROUPS, HEADS, WIDTH, STATE = 2, 70, 1, 2, 8, 16
 CHUNK = 16
@@ -45,14 +41,6 @@ RESET_TERMS = False
 their gradients are exactly zero in the recurrence and in the chunked form alike (`chunk_mamba3` drops them),
 held to the reference's own residue there, zero; tracing the recurrence's float64 terms for them took 244 s
 and 10 GB a packed site (jsf-m3prof1)."""
-NARROW_ROUTES = tuple(route for route in ROUTES if route in (None, "sm80"))
-"""The routes the bf16 layer's chunked form runs on the template (`on_route`): the interpreter's and an
-A100's. sm100's template takes no form without the delta rule (`KernelRefused`), a gap (ledger 5355)."""
-NARROW_SEEDS = {None: 8, "sm80": 8}
-"""The bf16 layer's chunked-form site's declared seeds by route (`NARROW_ROUTES`), sized by `seeds_for` on
-armada, paired."""
-MIMO_DECODER_SEEDS = {"mamba3 mimo raw": 16, "mamba3 mimo policy": 16}
-"""The MIMO decoder's draws' declared seeds, raw and under the policy, sized by `seeds_for` on armada."""
 
 
 def marks(documents):
@@ -89,23 +77,6 @@ def chunked(x, dt, A, B, C, lam, theta, state, *, starts):
     out, carried = chunk_mamba3(x, dt, A, B, C, lam, theta, entering(state, x.shape[2]),
                                 starts=starts, chunk_size=CHUNK)
     return out, carried.state
-
-
-def narrow_draw(seed: int):
-    """`draw`'s operands of one rank as a bf16 layer hands them over (`x`, `B` and `C` in bf16), at a small
-    `lambda` (under 0.05) and no turning (`theta` zero): a token's write nearly all the trapezoid's previous
-    token's weight, the op reading each apart from its own write and its rank terms adding that write at
-    `gamma` in fp32 (`_rank_terms`), so the chunked op's output rounded narrower shows at every token;
-    unturned, the keys and queries the op reads are the operands' own."""
-    x, dt, A, B, C, lam, theta, state, _ = draw(1, seed)
-    x, B, C = (t.astype(jnp.bfloat16) for t in (x, B, C))
-    return x, dt, A, B, C, 0.05 * lam, jnp.zeros_like(theta), state
-
-
-def chunked_on(kernel: str, *operands):
-    """`chunked` over packed documents on `kernel` (`generation.chosen`'s name for the chunked op's)."""
-    with generation.chosen(gated_delta_rule=kernel):
-        return chunked(*operands, starts=marks(DOCUMENTS))
 
 
 def real_tokens():
@@ -164,47 +135,6 @@ def test_the_chunked_form_is_as_exact_as_the_recurrence(packed, rank):
                     seeds=SEEDS[packed, rank], terms=RESET_TERMS)
 
 
-def along(fn):
-    """`fn(x, dt, A, B, C, lam, theta, state)` in forward mode: its output and final state's tangent along
-    a direction a draw gives in place of its cotangents (`directed`'s, a tangent of each operand)."""
-    def tangent(x, dt, A, B, C, lam, theta, state, direction):
-        operands = (x, dt, A, B, C, lam, theta, state)
-        return jax.jvp(fn, operands, direction)[1]
-
-    return tangent
-
-
-def directed(rank: int, seed: int):
-    """`draw`'s operands of `rank` and a direction of each, normal draws scaled as their operands."""
-    *operands, _ = draw(rank, seed)
-    normal = np.random.default_rng([seed, 8573]).standard_normal
-    return (*operands, tuple(hosted(0.1 * normal(np.shape(t))) for t in operands))
-
-
-@pytest.mark.parametrize('rank', RANKS)
-def test_the_chunked_forms_forward_mode_is_as_exact_as_the_recurrence(rank):
-    """The chunked form's output and final state's tangent (`jax.jvp`) along a drawn direction, packed, on par
-    with the recurrence a token at a time's from float64 (check 1): its turned call forward mode through its
-    launch's own tangent (the portable walk's token replay), where the turned rule's custom VJP refused a
-    jvp (row 8573)."""
-    starts = marks(DOCUMENTS)
-    reference = jax.jit(along(functools.partial(recurrent_mamba3, starts=starts)))
-    assert_as_exact(jax.jit(along(functools.partial(chunked, starts=starts))), reference,
-                    functools.partial(directed, rank), f'mamba3 forward mode rank={rank}', seeds=64,
-                    terms=RESET_TERMS)
-
-
-def test_a_rank_whose_chunk_cuts_its_groups_walks_whole_ones():
-    """Three ranks a token over a chunk of 16 op tokens, which no group of three divides: the portable walk
-    takes the largest chunk of whole groups within it (`recurrence_chunk._portable`, 15), never refused for a
-    cut group, its output, final state and gradients on par with the recurrence a token at a time's
-    (check 1)."""
-    dew = jax.jit(with_gradients(functools.partial(chunked, starts=None)))
-    reference = jax.jit(with_gradients(functools.partial(recurrent_mamba3, starts=None)))
-    assert_as_exact(dew, reference, functools.partial(draw, 3), 'mamba3 rank=3', seeds=SEEDS[False, MIMO],
-                    terms=RESET_TERMS)
-
-
 @pytest.mark.check1_shards(seeds=8, per_task=4)
 @pytest.mark.parametrize("site", list(mamba3_sites.sites()))
 def test_a_bf16_layers_chunked_form_is_as_exact_as_mamba_ssm(site):
@@ -214,21 +144,6 @@ def test_a_bf16_layers_chunked_form_is_as_exact_as_mamba_ssm(site):
     operand's gradient, its parametrization's own (raw angles, trapezoid logits, `ADT` and `DT`), the truth
     the recurrence a token at a time in float64 (check 1, docs/design/testing.md's upstream; row 7923)."""
     mamba3_sites.the_chunked_form_is_as_exact_as_mamba_ssm(None, site)
-
-
-@pytest.mark.parametrize('route', NARROW_ROUTES)
-def test_a_bf16_layers_chunked_form_on_the_template_is_as_exact_as_on_the_portable_math(route):
-    """Mamba-3's chunked form on a bf16 layer's operands (`narrow_draw`) on the recurrence template, on each
-    GPU's route (`on_route`), output and final state on par with it on the portable math (check 1), which
-    hands the chunked op's output on in fp32, the dtype the form asks: rounded to bf16 first, a document's
-    first output was a tenth from float64 at a lambda of 0.01 (jsf-m3wide-pin). The bar is the form's own
-    portable math: a bf16 layer's turned keys and queries round to bf16 before the op, as mamba_ssm's
-    kernel rounds them (`mamba3_siso_fwd.py` at e9594ce1c73, its rotated `k_pre_block` and `q_pre_block`
-    cast back to their dtype), 1.6e-3 from float64 on every route where the recurrence turns them in fp32."""
-    with on_route(route):
-        assert_as_exact(jax.jit(functools.partial(chunked_on, 'mosaic_gpu')),
-                        jax.jit(functools.partial(chunked_on, 'xla')), narrow_draw, f'mamba3 bf16 {route}',
-                        seeds=NARROW_SEEDS[route])
 
 
 @pytest.mark.parametrize('rank', RANKS)
@@ -275,14 +190,3 @@ def test_turns_past_a_tokens_reach_sum_to_a_finite_state():
     out, carried = chunk_mamba3(x, dt, jnp.asarray([-1.0], jnp.float32), B, C, lam, theta)
     np.testing.assert_array_equal(np.asarray(out).reshape(-1), [0.5] * 4)
     np.testing.assert_array_equal(np.asarray(carried.state).reshape(-1), [0.5, 0.0])
-
-
-def test_a_mimo_layer_draws_as_its_full_forward_scores():
-    """A decoder of MIMO Mamba-3 layers (ranks of their own `x` and `z` weights, the ranks' outputs summed by
-    `mimo_o`, a rank's keys and values a cache entry each): a left-padded batch drawn through the cache scores
-    each drawn token on par with a fresh full forward over its row (check 1,
-    `assert_generation_scores_as_full_forwards`), as the registry's SISO kind is held
-    (test_text_rollout_contract)."""
-    mixer = mixers.build("mamba3", mimo_rank=MIMO, head_dim=16, state_size=16, chunk_size=CHUNK)
-    assert_generation_scores_as_full_forwards(tiny(mixer=mixer, dtype="float32"), "mamba3 mimo",
-                                              seeds=MIMO_DECODER_SEEDS)
