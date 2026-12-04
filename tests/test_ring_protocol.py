@@ -1315,9 +1315,7 @@ def test_inlined_row_copies_into_a_slots_first_rows_hold_their_reads_alone(rows,
 
     def body(source_gmem, table_gmem, out_gmem):
         def scoped(ring):
-            refs = (mosaic.READ, mosaic.READ, plgpu.RefType(transforms))
-            plgpu.inline_mgpu(arg_types=refs)(gathered_rows.RowCopies(128))(source_gmem, table_gmem,
-                                                                           ring.at[0, 0:8])
+            gathered_rows.RowCopies(128).copied(source_gmem, table_gmem, ring.at[0, 0:8])
             plgpu.inline_mgpu()(gathered_rows.CommitGroup())()
             plgpu.wait_gmem_to_smem(0)
             out_gmem[0] = ring[0, rows[0]:rows[1]][0, 0].astype(jnp.float32)
