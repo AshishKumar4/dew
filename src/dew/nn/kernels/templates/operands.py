@@ -17,13 +17,17 @@ from dew.nn.kernels.templates import mosaic, product
 
 
 class Issuing(Protocol):
-    """What an `Issuer` reads of its call: the bundle its products issue by and whether they interpret."""
+    """What an `Issuer` reads of its call: the bundle its products issue by, whether they interpret, and
+    whether a three-part product's terms of one order share an accumulator (`Family.apart`'s `grouped`)."""
 
     @property
     def family(self) -> mosaic.Family: ...
 
     @property
     def interpret(self) -> bool: ...
+
+    @property
+    def grouped_terms(self) -> bool: ...
 
 
 def formed(call: Issuing, value: jax.Array, count: int) -> tuple[jax.Array, ...]:
@@ -323,7 +327,8 @@ class Issuer:
         left = self._operand(lhs, name, rhs)
         right = self._operand(rhs, name, lhs)
         if max(len(left), len(right)) > 2:
-            return family.apart((lhs.shape[0], rhs.shape[1]), left, right, self.call.interpret)
+            return family.apart((lhs.shape[0], rhs.shape[1]), left, right, self.call.interpret,
+                                grouped=self.call.grouped_terms)
         return family.summed((lhs.shape[0], rhs.shape[1]), lambda acc: family.issued(
             acc, left, right, self.call.interpret, support=support))
 
@@ -349,5 +354,5 @@ class Issuer:
         right = self._operand(rhs, name, lhs)
         if max(len(left), len(right)) == 2:
             return family.summed(shape, lambda acc: family.issued(acc, left, right, interpret))
-        return family.apart(shape, left, right, interpret)
+        return family.apart(shape, left, right, interpret, grouped=self.call.grouped_terms)
 

@@ -1213,9 +1213,13 @@ class Mosaic(base.Template[mainloop.Tiles]):
         widest = shallowest = None
         boundary, grouped = _rate_schedule(ba, target, training, chunk)
         local_scores = _local_score_head(ba, target, training)
+        # An accurate call's three-part products by order, an accumulator an order (`Tiles.grouped_terms`):
+        # six fresh sums a product held an fp32 output's registers past its cap on an H100 (row 15347).
+        terms = not ba.arguments.get('rounded', False)
         for width in widths:
             tiles = mainloop.Tiles(block, 1, None if width == block else width, walkers, chunk=chunk,
-                                   rate_boundary=boundary, grouped_read=grouped, local_scores=local_scores)
+                                   rate_boundary=boundary, grouped_read=grouped, local_scores=local_scores,
+                                   grouped_terms=terms)
             if tiles in refused:
                 continue
             launches = self._product_launches(ba, tiles, target, training=training)
