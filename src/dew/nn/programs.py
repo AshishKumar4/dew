@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import enum
 import functools
+import math
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import ModuleType
 from typing import NamedTuple, TypeGuard
@@ -816,6 +817,13 @@ def host_evaluated(primitive, operands: Sequence, params: Mapping) -> list | Non
     return None if any(map(_extended, made)) else made
 
 
+FOLDED_ELEMENTS = 1 << 14
+"""The most entries an integer or boolean array `_host_folded` folds entry by entry, each by the scalars'
+exact rule: an attention mask's plane over a validation's rows and keys (its iota, comparisons, selections
+and conjunctions, `dew.algebra.normal_form`'s fold, row 15369) folds here, and a larger one is bound as
+before."""
+
+
 def _host_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.ArrayLike],
                  params: Mapping[str, object]) -> TypedNdArray | None:
     """`scalar_folded` of `operands` as this host's bind takes them, host literals alone (a device array is
@@ -824,25 +832,62 @@ def _host_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Array
     (`admitted`), and cast to a stated output dtype first as XLA casts an operand before its operation, the
     output a literal of the type the primitive's abstract rule gives it (its dtype and weak type), under no
     mesh as `host_evaluated` binds a constant (its placement none), which a program's next equation binds as
-    the bind's own output. Nothing is traced."""
+    the bind's own output. Integer and boolean arrays of at most FOLDED_ELEMENTS entries fold entry by entry
+    by the same rule over their broadcast entries, and an `iota` of an integer dtype is made as its bind
+    makes it, its counts converted by JAX's own constant-folding rule (`_converted`): no program compiles
+    for a constant mask on any backend, a GPU's where a process runs no CPU (`on_host`). Nothing is
+    traced."""
     # A host literal alone: a device array's value is no constant this host reads without a transfer.
-    if primitive not in SCALAR_FOLDED or any(isinstance(value, jax.Array) for value in operands):
+    if any(isinstance(value, jax.Array) for value in operands):
+        return None
+    if primitive is jax.lax.iota_p:
+        return _iota_folded(params)
+    if primitive not in SCALAR_FOLDED:
         return None
     canonical = [dtypes.canonicalize_value(value) for value in operands]
     # Each at the type JAX's canonical aval states, not NumPy's dispatch on the operand as given.
     types = [jax.typeof(value) for value in canonical]
-    if (held := admitted(canonical, [kind.dtype for kind in types])) is None:
+    if not all(_integral(kind.dtype) for kind in types):
         return None
     with meshless():
         out, _ = primitive.abstract_eval(*types, **params)
-    if params.get("out_dtype") is not None:
+    if params.get("out_dtype") is not None and not _integral(out.dtype):
         # A stated output dtype is the output's (`out`), each operand cast to it first; a float one declined
         # before any cast.
-        if not _integral(out.dtype):
+        return None
+    if not out.shape:
+        if (held := admitted(canonical, [kind.dtype for kind in types])) is None:
             return None
-        held = [_converted(value, out.dtype) for value in held]
-    folded = scalar_folded(primitive, held, params, out.dtype)
-    return None if folded is None else TypedNdArray(np.asarray(folded, out.dtype), out)
+        if params.get("out_dtype") is not None:
+            held = [_converted(value, out.dtype) for value in held]
+        folded = scalar_folded(primitive, held, params, out.dtype)
+        return None if folded is None else TypedNdArray(np.asarray(folded, out.dtype), out)
+    if math.prod(out.shape) > FOLDED_ELEMENTS or not all(isinstance(value, (int, np.generic, np.ndarray))
+                                                         for value in canonical):
+        return None
+    arrays = [np.asarray(value, kind.dtype) for value, kind in zip(canonical, types, strict=True)]
+    if params.get("out_dtype") is not None:
+        arrays = [_converted(value, out.dtype) for value in arrays]
+    entries = []
+    for held in zip(*(np.broadcast_to(array, out.shape).ravel() for array in arrays), strict=True):
+        if (folded := scalar_folded(primitive, held, params, out.dtype)) is None:
+            return None
+        entries.append(folded)
+    return TypedNdArray(np.asarray(entries, out.dtype).reshape(out.shape), out)
+
+
+def _iota_folded(params: Mapping[str, object]) -> TypedNdArray | None:
+    """An `iota`'s output as its bind makes it, of an integer dtype and at most FOLDED_ELEMENTS entries: the
+    counts along its dimension, broadcast over its shape and converted to its dtype as JAX folds a constant's
+    conversion (`_converted`); None for a floating one, which `host_evaluated` binds."""
+    if not _integral(params["dtype"]) or math.prod(params["shape"]) > FOLDED_ELEMENTS:
+        return None
+    with meshless():
+        out = jax.lax.iota_p.abstract_eval(**params)[0]
+    dimension = params["dimension"]
+    counts = np.arange(out.shape[dimension]).reshape(
+        [-1 if axis == dimension else 1 for axis in range(len(out.shape))])
+    return TypedNdArray(np.broadcast_to(_converted(counts, out.dtype), out.shape), out)
 
 
 def admitted(values: Sequence, dtypes: Sequence[jax.typing.DTypeLike]) -> list[np.generic] | None:
@@ -866,16 +911,19 @@ def integral_scalar(value) -> bool:
     return np.ndim(value) == 0 and _integral(np.result_type(value))
 
 
-def _converted(value, dtype: jax.typing.DTypeLike) -> np.generic:
-    """`value` as `dtype` holds it, a scalar: as it is where it is held at `dtype`, else converted as JAX
-    folds a constant's conversion (`convert_element_type`'s constant-folding rule,
-    `partial_eval.const_fold_rules`: NumPy's cast, an integer wrapped at its width), no program traced."""
-    kind = ShapedArray((), np.dtype(dtype))
+def _converted(value, dtype: jax.typing.DTypeLike):
+    """`value` as `dtype` holds it, a scalar or an array of its shape: as it is where it is held at `dtype`,
+    else converted as JAX folds a constant's conversion (`convert_element_type`'s constant-folding rule,
+    `partial_eval.const_fold_rules`: NumPy's cast, an integer wrapped at its width), no program traced. The
+    rule folds a scalar alone; an array takes its cast, NumPy's `astype`, entry for entry the same."""
+    kind = ShapedArray(np.shape(value), np.dtype(dtype))
     if np.result_type(value) == kind.dtype:
-        return np.asarray(value).reshape(-1)[0]
+        return np.asarray(value).reshape(-1)[0] if not kind.shape else np.asarray(value)
+    if kind.shape:
+        return np.asarray(value).astype(kind.dtype)
     folded = partial_eval.const_fold_rules[jax.lax.convert_element_type_p](
         [np.asarray(value)], {"new_dtype": kind.dtype, "weak_type": False, "sharding": None}, [kind])
-    # JAX's rule folds every host scalar of a numeric dtype, none of an extended one, which none admits.
+    # JAX's rule folds every host value of a numeric dtype, none of an extended one, which none admits.
     if folded is None:
         raise TypeError(f"JAX folds no conversion of {value!r} to {kind.dtype}")
     return np.asarray(folded[0]).reshape(-1)[0]
@@ -898,6 +946,9 @@ def scalar_folded(primitive: jcore.Primitive, operands: Sequence[np.generic],
     (`SCALAR_FOLDED`), a parameter it does not read (`_READ`), and a floating or complex output."""
     if (primitive not in SCALAR_FOLDED or not _integral(dtype)
             or any(value is not None for name, value in params.items() if name not in _READ)):
+        return None
+    if primitive is jax.lax.select_n_p and np.result_type(operands[0]) != np.bool_:
+        # A selection by an integer, which past its cases XLA leaves its own; by a predicate, a case each.
         return None
     if primitive is jax.lax.convert_element_type_p:
         return _converted(operands[0], dtype)
@@ -969,6 +1020,7 @@ _SCALAR: dict[jcore.Primitive, Callable[..., int | bool]] = {
     jax.lax.shift_left_p: functools.partial(_shifted, jax.lax.shift_left_p),
     jax.lax.shift_right_arithmetic_p: functools.partial(_shifted, jax.lax.shift_right_arithmetic_p),
     jax.lax.shift_right_logical_p: functools.partial(_shifted, jax.lax.shift_right_logical_p),
+    jax.lax.select_n_p: lambda held, which, *cases: cases[which],
 }
 """Each of `SCALAR_FOLDED`'s primitives over its operands as Python's integers (a boolean's 0 or 1), the
 dtype they are held at first: its result before `scalar_folded` wraps it to the output's dtype."""
