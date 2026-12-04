@@ -38,7 +38,6 @@ from dew.nn.kernels.templates.attention import (
     DQ_GRADS,
     NATURAL,
     TILED,
-    BackwardRows,
     Gradients,
     Hooks,
     Kept,
@@ -86,7 +85,6 @@ from dew.nn.kernels.templates.attention_mosaic_forward import (
     _forward_allocations,
     _plain_walk,
     _training_walk,
-    certified_walk,
     column_slices,
     folded_form,
     forward_block_plan,
@@ -1534,39 +1532,6 @@ def reads_in_key(in_key: bool, key: jax.Array, value: jax.Array, hooks: Hooks | 
             and jnp.dtype(key.dtype).itemsize == 2 and table is None and scales is None)
 
 
-def certified(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
-              *, scale: float | None = None, natural: bool = NATURAL, interpret: bool = False):
-    """The forward's certify form at the tiles its call derives (`MosaicForward.derived`), its walk the plain
-    one (no P·V a step late): those tiles, and `certified_walk`'s output and its state after each of their key
-    tiles. Off in production; tests/attention_witness.py holds each state to one step's enclosure of the one
-    before. A call no config holds raises the reason the forward declines it (`MosaicForward.declined`: an
-    unqualified family's, or the device's block and registers). Its query and key as `forward` takes them,
-    under their prologues where the launch does not take them (`key_prologue_taken`, `_forward_call`)."""
-    key, hooks = key_prologue_taken(key, Hooks() if hooks is None else hooks)
-    op, args = _forward_call(query, key, value, spans, hooks, scale=scale, natural=natural)
-    ba = op.bind(*args, residuals=Kept.NONE, interpret=interpret)
-    target = generation.gpu_target()
-    config = op.derived(ba, target)
-    if config is None:
-        raise ValueError(f"the Mosaic forward declines the call: {op.declined(ba, target)}")
-    family = bundle_of(config, query.dtype, target=target)
-    if family.places_on_role:
-        # Its walk a register family's (each key tile's state stored, `certified_walk`); one whose products a
-        # role issues keeps its sums in that role's memory between the products it is given.
-        raise ValueError(f"the Mosaic forward's certify form stores each key tile's state from registers; "
-                         f"the call derives {family.name}, whose sums its issuer keeps in tensor memory")
-    arguments = ba.arguments
-    registered = op.registered(arguments["query"], arguments["value"], arguments["score_params"], Kept.NONE,
-                               drop=arguments.get("drop"), start=arguments.get("start"))
-    if hooks.query.fn is not None and op.query_mod is None:
-        # A query prologue the launch does not take where it loads the query (`_forward_call`), taken here.
-        query = prologued(query, hooks.query.fn, hooks.query.sides)
-        hooks = dataclasses.replace(hooks, query=NO_HOOK)
-    return config, certified_walk(query, key, value, spans, hooks, scale=op.scale, natural=op.natural,
-                                  tiles=config, interpret=interpret, registered=registered,
-                                  tmem_columns=target.tmem_columns)
-
-
 def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None, *,
                   scale: float | None, natural: bool, out_dtype=None, masked: bool = False,
                   splits: int = 1, table: jax.Array | None = None, sources: jax.Array | None = None,
@@ -1619,7 +1584,7 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
             tuple(param.value for param in hooks.score.sides),
             tuple(param.value for param in hooks.output.sides), hooks.initial, hooks.drop,
             table, sources, scales, tuple(param.value for param in hooks.query.sides))
-    if op.query_mod is not None and not _holds_prologue(op, args, residuals):
+    if op.query_mod is not None and not _holds_prologue(op, args, residuals, op.query_mod):
         taken = dataclasses.replace(hooks, query=NO_HOOK)
         return _forward_call(prologued(query, hooks.query.fn, hooks.query.sides), key, value, spans, taken,
                              scale=scale, natural=natural, out_dtype=out_dtype, masked=masked, splits=splits,
@@ -1628,9 +1593,9 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
     return op, args
 
 
-def _holds_prologue(op: MosaicForward, args: tuple, residuals: Kept) -> bool:
-    """Whether a forward launch keeping `residuals` takes its query prologue where its consumers load the
-    query (`MosaicForward.query_mod`) at the config it derives without it: a neighbour joins a kernel that
+def _holds_prologue(op: MosaicForward, args: tuple, residuals: Kept, prologue: Callable) -> bool:
+    """Whether a forward launch keeping `residuals` takes its query `prologue` (`MosaicForward.query_mod`)
+    where its consumers load the query, at the config it derives without it: a neighbour joins a kernel that
     still holds its residency (kernel-templates.md's hooks), never one whose prologue's registers
     (`ForwardRegisters.prologue`) cost it a consumer or a tile its walk would run (Qwen3's QK-norm and RoPE
     at width 128 on a B200 priced 236 of a consumer's 240 registers, et-prologue-fits), each config as the
@@ -1643,7 +1608,7 @@ def _holds_prologue(op: MosaicForward, args: tuple, residuals: Kept) -> bool:
         # compiled 26 MiB (9.8%) more temp than its eager one, past parity, where d128's held 6.2% less
         # (M-NA-111).
         return False
-    if reduces_through_memory(op.query_width, op.query_dtype, op.query_mod, op.query_kinds, op.query_dtypes,
+    if reduces_through_memory(op.query_width, op.query_dtype, prologue, op.query_kinds, op.query_dtypes,
                               op.query_widths):
         return False
     target = generation.gpu_target()
@@ -2475,35 +2440,6 @@ class CertifiedBackward(MosaicBackward):
     the rows of D they took too (`launch_gradients`'s `certify`). Its class keys its launches apart from
     `MosaicBackward`'s (`report._identity`), so its derivations, refusals and timings are its own, warming no
     production call."""
-
-
-def backward_certified(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
-                       hooks: Hooks | None, dout: jax.Array, *,
-                       residuals: tuple[jax.Array, jax.Array, jax.Array, Split], scale: float | None = None,
-                       natural: bool = NATURAL, accurate: bool = True, interpret: bool = False
-                       ) -> tuple[Gradients, BackwardRows, BackwardTiles]:
-    """The backward's certify form in the form `accurate` names, `backward`'s launches at the tiles its call
-    derives (`MosaicBackward.derived`): their gradients, the rows of D they took (`BackwardRows`), a fused
-    launch's its forward's own (its denominator, D as `split_delta` took it, nothing lost), two launches'
-    the dQ launch's (its own denominator and D refined, `gradient.dq_finish`), and those tiles, which say
-    whether one launch ran or two (`BackwardTiles.fused`). Off in production;
-    tests/attention_witness.py holds each gradient to its enclosure from them. A call no config holds raises
-    the reason the backward declines it (`MosaicBackward.declined`)."""
-    query, key, hooks = prologues_taken(query, key, hooks)
-    op, args = _backward_call(query, key, value, spans, hooks, dout, residuals, scale=scale, natural=natural,
-                              accurate=accurate, certify=True)
-    ba = op.bind(*args, interpret=interpret)
-    target = generation.gpu_target()
-    config = op.derived(ba, target)
-    if config is None:
-        raise ValueError(f"the Mosaic backward declines the call: {op.declined(ba, target)}")
-    kwargs = {name: value for name, value in ba.kwargs.items() if name != "return_residuals"}
-    # Its kernels named and refused as its own launch's (`report.launching`), as a call's are.
-    with report.launching(op, ba, config):
-        def finish(launch, *args, **params) -> tuple[Gradients, BackwardRows]:
-            return gradients(launch, *args, rounded=op.rounded, certify=True, **params)
-        found, rows = op._gradient_call(finish, *ba.args, config=config, certify=True, **kwargs)
-        return found, rows, config
 
 
 def _backward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None,

@@ -11,20 +11,26 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arm_arithmetic import ahead_on_the_host
 from contract_support import (
     EDGES,
     FORWARD_ORDERS,
     INTERPRETED_REMAT,
+    ORDER_SETS,
     assert_contract,
     assert_drawn_contract,
+    contract_draw,
     normal_draw,
 )
+from generation_support import interprets
 from reference_error import Followed, Rounded, as_given, assert_as_exact, widened
 
 from dew.nn import precision
 from dew.nn.blocks import table_rows
-from dew.nn.kernels import formats, gemm, generation, low_rank, projections
+from dew.nn.dense import Dense
+from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
+from dew.quantization import packed_values
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -738,3 +744,588 @@ def test_a_minimal_remat_wide_mlp_holds_every_order(edge):
 
     assert_contract(minimal, primals, direction, cotangent, f"minimal remat wide mlp {edge}",
                     truth_fn=plain, plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_bf16_dot_holds_every_order(edge):
+    """`precision.bf16_dot_general` (the BF16_BF16_F32 algorithm's dot and its cotangent's one rounding
+    to bf16): every order runs, finite wherever float64 is a normal float32, at values whose products
+    near float32's ends."""
+    primals = normal_draw(956, (5, 8), (8, 3), scale=EDGES[edge])
+    direction = normal_draw(957, (5, 8), (8, 3), scale=EDGES[edge])
+    (cotangent,) = normal_draw(958, (5, 3))
+
+    def dot(lhs, rhs):
+        return precision.bf16_dot_general(lhs, rhs, (((1,), (0,)), ((), ())))
+
+    def exact(lhs, rhs):
+        # The operands as the algorithm reads them, rounded to bf16, then multiplied in float64.
+        return jnp.matmul(*(jnp.asarray(jnp.asarray(x, jnp.bfloat16), x.dtype) for x in (lhs, rhs)))
+
+    def plain(lhs, rhs):
+        # The operands rounded to bf16, their products summed in float32 by XLA's own dot.
+        return jnp.matmul(*(jnp.asarray(jnp.asarray(x, jnp.bfloat16), x.dtype) for x in (lhs, rhs)),
+                          preferred_element_type=jnp.float32)
+
+    assert_contract(dot, primals, direction, cotangent, f"a bf16 dot {edge}", truth_fn=exact,
+                    plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_wide_cpu_sum_of_products_holds_every_order(monkeypatch, edge):
+    """`precision.accumulated` in a process running wide CPU arithmetic (`WIDE_CPU_ARITHMETIC`, its own
+    custom derivative of the float64-summed product): every order runs, finite wherever float64 is a
+    normal float32 and wherever XLA's plain product is, at values whose products near float32's ends."""
+    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "1")
+    primals = normal_draw(343, (4, 16), (16, 5), scale=EDGES[edge])
+    direction = normal_draw(344, (4, 16), (16, 5), scale=EDGES[edge])
+    (cotangent,) = normal_draw(345, (4, 5))
+    assert_contract(lambda lhs, rhs: precision.accumulated(jnp.matmul, lhs, rhs), primals, direction,
+                    cotangent, f"a wide CPU sum of products {edge}", plain_fn=jnp.matmul)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_once_rounded_biased_layer_holds_every_order(edge):
+    """A bfloat16 Dense whose bias is stored at fp32 (its product summed in fp32, the bias added and the sum
+    rounded once: `dense._widened`'s declared tangent): every order, in the inputs, the kernel and the bias,
+    finite wherever float64 is a normal float32 and wherever the plain formula (JAX's derivatives of the
+    fp32 product plus the bias, rounded once) is, at values whose products near float32's ends."""
+    layer = Dense(16, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+    primals = normal_draw(634, (8, 16), (16, 16), (16,), scale=EDGES[edge])
+    direction = normal_draw(635, (8, 16), (16, 16), (16,), scale=EDGES[edge])
+    (cotangent,) = normal_draw(636, (8, 16))
+
+    def dense(x, kernel, bias):
+        return layer.apply({"params": {"kernel": kernel, "bias": bias}}, x.astype(jnp.bfloat16))
+
+    def plain(x, kernel, bias):
+        product = jax.lax.dot(x.astype(jnp.bfloat16), kernel.astype(jnp.bfloat16),
+                              preferred_element_type=jnp.float32)
+        return (product + bias).astype(jnp.bfloat16)
+
+    assert_contract(dense, primals, direction, cotangent, f"a once-rounded biased layer {edge}",
+                    plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_biased_sum_holds_every_order(edge):
+    """A product plus its bias as a biased layer adds them (`precision.biased`: the bias spread at fp32, its
+    reverse mode through the rule's dual): every order, in the product and the bias, finite wherever float64
+    is a normal float32 and wherever the plain sum is, at values near float32's ends."""
+    primals = normal_draw(6471, (8, 16), (16,), scale=EDGES[edge])
+    direction = normal_draw(6472, (8, 16), (16,), scale=EDGES[edge])
+    (cotangent,) = normal_draw(6473, (8, 16))
+
+    def plain(product, bias):
+        return product + bias
+
+    assert_contract(precision.biased, primals, direction, cotangent, f"a biased sum {edge}", plain_fn=plain)
+
+
+def test_a_decoded_mxfp8_operand_preserves_its_linear_rule():
+    codes = np.ones((2, 32), jnp.float8_e4m3fn)
+    stored = np.asarray([[0], [127]], np.uint8).view(jnp.float8_e8m0fnu)
+    incoming = np.broadcast_to(np.asarray([[2.0 ** 125], [0.5]], np.float32), codes.shape)
+
+    @jax.jit
+    def orders(values, scales, incoming):
+        def decode(codes):
+            return formats.MxFp8(codes, scales).decoded()
+
+        value, tangent = jax.jvp(decode, (values,), (jnp.ones_like(values),))
+        _, pull = jax.vjp(decode, values)
+        return value, tangent, pull(incoming)[0]
+
+    value, tangent, gradient = orders(codes, stored, incoming)
+    expected = np.broadcast_to(np.asarray([[2.0 ** -127], [1]], np.float32), codes.shape)
+    for found in (value, tangent):
+        np.testing.assert_array_equal(np.asarray(found).view(np.uint32), expected.view(np.uint32))
+    np.testing.assert_array_equal(gradient, np.broadcast_to([[0.25], [0.5]], codes.shape))
+
+    @jax.jit
+    def exact_output(codes):
+        def convert(values):
+            return formats.MxFp8(values, stored).decoded(jnp.int32)
+
+        return jax.jvp(convert, (codes,), (jnp.ones_like(codes),))
+
+    integer, no_tangent = exact_output(codes)
+    np.testing.assert_array_equal(integer, np.broadcast_to([[0], [1]], codes.shape))
+    assert no_tangent.dtype == jax.dtypes.float0
+
+
+def test_decoded_ternary_preserves_its_linear_scale_rule():
+    values = np.tile(np.asarray([[-1, 1], [0, 0], [1, -1], [0, 0]], np.float32), (64, 1))
+    weights = formats.TernaryWeights.of(values, scale=np.ones(2, np.float32))
+    small = np.asarray([2.0 ** -127, -(2.0 ** -127)], np.float32)
+    scale = np.ones_like(small)
+    incoming = np.zeros_like(values)
+    incoming[[0, 2]] = [[1, 2], [4, 8]]
+
+    @jax.jit
+    def orders(scale, direction, incoming):
+        def decoded(scale):
+            return formats.TernaryWeights(weights.words, scale, weights.form).decoded(jnp.float32)
+
+        found, moved = jax.jvp(decoded, (scale,), (direction,))
+        _, pull = jax.vjp(decoded, scale)
+        return found, moved, pull(incoming)[0]
+
+    found, tangent, gradient = orders(scale, small, incoming)
+    np.testing.assert_array_equal(found, values)
+    np.testing.assert_array_equal(np.asarray(tangent).view(np.uint32), (values * small).view(np.uint32))
+    np.testing.assert_array_equal(gradient, [3, -6])
+
+    @jax.jit
+    def exact_output(s):
+        def convert(scale):
+            return formats.TernaryWeights(weights.words, scale, weights.form).decoded(jnp.int32)
+
+        return jax.jvp(convert, (s,), (jnp.ones_like(s),))
+
+    integer, no_tangent = exact_output(scale)
+    np.testing.assert_array_equal(integer, values.astype(np.int32))
+    assert no_tangent.dtype == jax.dtypes.float0
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_blockwise_fp8_projection_holds_every_reverse_order(edge):
+    """`projections.blockwise_fp8_projection` (DeepSeek-V3's blockwise FP8 recipe, its custom VJP the recipe's
+    own FP8 products, declared through `derivatives.declared_derivative` as a surrogate): every reverse order,
+    under a nested jit and a scan, in the rows and the matrices, finite wherever float64 is a normal float32
+    and wherever the plain grouped product (its float64 run the truth) is, at values whose products near
+    float32's ends (row 2513). It takes no forward order: a custom VJP has none."""
+    group_blocks = jnp.asarray([1, 0, 1], jnp.int32)
+    sizes = 128 * group_blocks
+    primals = normal_draw(2513, (256, 128), (3, 128, 128), scale=EDGES[edge])
+    direction = normal_draw(2514, (256, 128), (3, 128, 128), scale=EDGES[edge])
+    (cotangent,) = normal_draw(2515, (256, 128))
+
+    def recipe(rows, matrices):
+        return projections.blockwise_fp8_projection(rows, matrices, group_blocks, out_dtype=rows.dtype)
+
+    def plain(rows, matrices):
+        return jax.lax.ragged_dot(rows, matrices, sizes)
+
+    assert_contract(recipe, primals, direction, cotangent, f"a blockwise fp8 projection {edge}",
+                    truth_fn=plain, plain_fn=plain, without=FORWARD_ORDERS)
+
+
+@pytest.mark.parametrize("chain", ["blockwise fp8", "gated blockwise fp8", "gated delayed nvfp4"])
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_recipe_chain_holds_every_reverse_order(edge, chain):
+    """A recipe chain (an MLP's projections, the down projection's rows quantized in the up projection's
+    epilogue; its custom VJP each projection's own surrogate): `projections.blockwise_chain` ungated through
+    ReLU and gated through SwiGLU (the gate's product read by the up projection's epilogue; rows 8547,
+    12689), and `projections.nvfp4_chain` gated at a delayed recipe's tensor scales, the draw's own largest
+    magnitudes' as a history of this step holds them (row 12721): every reverse order, under a nested jit
+    and a scan, in the rows and every matrix, finite wherever float64 is a normal float32 and wherever the
+    plain product through the activation is, at values whose products near float32's ends. It takes no
+    forward order: a custom VJP has none."""
+    gated = chain.startswith("gated")
+    shapes = ((256, 128), *((1, 128, 256),) * (1 + gated), (1, 256, 128))
+    primals = normal_draw(8547, *shapes, scale=EDGES[edge])
+    direction = normal_draw(8548, *shapes, scale=EDGES[edge])
+    (cotangent,) = normal_draw(8549, (256, 128))
+    activation = _swiglu if gated else jax.nn.relu
+
+    def plain(rows, *matrices):
+        *firsts, down = matrices
+        return activation(*(rows @ matrix[0] for matrix in firsts)) @ down[0]
+
+    rows, *firsts, _ = primals
+    hidden = activation(*(rows @ matrix[0] for matrix in firsts))
+    scales = tuple(projections.delayed_tensor_scale(projections.nvfp4_amax(each)[None])
+                   for each in (rows, hidden))
+
+    def recipe(rows, *matrices):
+        *gate, up, down = matrices
+        options = {"gate": gate[0] if gate else None, "out_dtype": rows.dtype}
+        if chain.endswith("nvfp4"):
+            return projections.nvfp4_chain(rows, up, down, activation, tensor_scales=scales, **options)
+        return projections.blockwise_chain(rows, up, down, activation, **options)
+
+    assert_contract(recipe, primals, direction, cotangent, f"a {chain} chain {edge}", truth_fn=plain,
+                    plain_fn=plain, without=FORWARD_ORDERS)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_an_nvfp4_products_kernels_hold_every_order(edge, kernel="xla"):
+    """`gemm.nvfp4_product` on its selector's `kernel` (`xla` here, the decoded matrix's product; `packed`,
+    the template's mainloop decoding each stage in place through `generation.linear_tangent` as `gemm` is,
+    on an H100 and an A100 in the GPU flow, tests/test_gpu_gemm.py: Mosaic GPU's interpreter runs its kernel
+    through ordered callbacks, which no rematerialization differentiates): every order runs in the rows,
+    finite wherever float64 is a normal float32 and wherever the plain product (the rows times the decoded
+    values times the deferred factor, its float64 run the truth) is, at values whose products near float32's
+    ends (row 3621). The frozen words and scales take no cotangent."""
+    codes = np.random.default_rng(3621).integers(0, 16, size=(256, 64))
+    e2m1 = np.asarray([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    magnitudes = np.where(codes >= 8, -1.0, 1.0) * e2m1[codes & 7]
+    exponents = np.random.default_rng(3622).integers(-2, 3, size=(16, 64))
+    # Packed and decoded on the host where a GPU tier part's prepare runs the cell, its device computing
+    # nothing before the contract's sites (row 12377's class: the H100 and A100 flows' packed cells).
+    with ahead_on_the_host():
+        matrix = formats.NvFp4.of(magnitudes.astype(np.float32),
+                                  np.exp2(exponents).astype(jnp.float8_e4m3fn), 0.5)
+        values = np.asarray(packed_values(matrix))
+    primals = normal_draw(3623, (64, 256), scale=EDGES[edge])
+    direction = normal_draw(3624, (64, 256), scale=EDGES[edge])
+    (cotangent,) = normal_draw(3625, (64, 64))
+
+    def product(rows):
+        with generation.chosen(nvfp4=kernel):
+            return gemm.nvfp4_product(rows, matrix, out_dtype=rows.dtype)
+
+    def plain(rows):
+        return rows @ values.astype(rows.dtype)
+
+    assert_contract(product, primals, direction, cotangent, f"an NVFP4 product's {kernel} kernel {edge}",
+                    truth_fn=plain, plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
+def test_a_portable_grouped_projection_holds_every_order(edge):
+    """`xla_products.portable_projection` (its custom derivative, the rounded operands' products): every
+    order finite wherever float64 is a normal float32 and the masked grouped product as written is. Near the
+    largest its primal overflows a partial sum the masked product does not (ledger 2711), that row's head
+    adds the edge."""
+    from dew.nn.kernels import xla_products
+
+    primals = normal_draw(1564, (8, 16), (3, 16, 4), scale=EDGES[edge])
+    direction = normal_draw(1565, (8, 16), (3, 16, 4), scale=EDGES[edge])
+    (cotangent,) = normal_draw(1566, (8, 4))
+    def projected(rows, matrices):
+        return xla_products.portable_projection(rows, matrices, jnp.asarray(GROUPS), None, None)
+
+    assert_contract(projected, primals, direction, cotangent, f"a portable grouped projection {edge}",
+                    truth_fn=masked_grouped_product, plain_fn=masked_grouped_product)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order(edge):
+    """A custom VJP within a hook a mainloop runs on transposed tiles (`layout.transposed`, its pullback held
+    entry by entry, `_custom.held`): every reverse order, under a nested jit and a scan, finite wherever
+    float64 is a normal float32 and the hook on the tile as its caller holds it is; it takes no forward
+    order, as the call itself does not (ledger 2658)."""
+    from dew.nn.kernels.templates import layout
+
+    (tile,) = normal_draw(108, (6, 4), scale=EDGES[edge])
+    (direction,) = normal_draw(109, (6, 4), scale=EDGES[edge])
+    (cotangent,) = normal_draw(110, (6, 4))
+
+    def plain(tile):
+        return straight_through(tile.T).T
+
+    assert_contract(layout.transposed(straight_through), (tile,), (direction,), cotangent,
+                    f"a transposed hook's custom VJP {edge}", truth_fn=plain, plain_fn=plain,
+                    without=FORWARD_ORDERS)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_gemm_prologue_holds_every_order(edge):
+    """The GEMM template's prologue (`gemm._prologued`, a custom JVP whose tangent is the producer's own,
+    as the fused GEMM hands it, `fused._whole_jvp`): every order finite wherever float64 is a normal float32
+    and the producer as written is."""
+    from dew.nn.kernels.gemm import _prologued
+
+    prologued = _prologued(rms_producer, lambda *primals: lambda *tangents: jax.jvp(
+        rms_producer, primals, tangents)[1])
+    def inputs(seed: int, scale: float) -> tuple:
+        # Each stream salted apart (`normal_draw`'s salt): one seed's cotangent is no other's input.
+        (cotangent,) = normal_draw([396, seed], (6, 16))
+        return (normal_draw([394, seed], (6, 16), (16,), scale=scale),
+                normal_draw([395, seed], (6, 16), (16,), scale=scale), cotangent)
+
+    assert_drawn_contract(prologued, inputs, EDGES[edge], f"a GEMM prologue {edge}", truth_fn=rms_producer,
+                          plain_fn=rms_producer)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_fused_gemm_epilogue_holds_every_order(edge):
+    """The fused GEMM's epilogue (`fused_gemm._declared`): its consumer's arithmetic with each call read
+    through to its body, as the fuser tiles it, its derivative the consumer's as written, a gated product's
+    SwiGLU (`activations.gated_hook`): every order finite wherever float64 is a normal float32 and the plain
+    formula is, where the inlined logistic's own derivative is no number past exp's overflow."""
+    from dew.nn import activations
+    from dew.nn.kernels import fused_gemm
+
+    hook = activations.gated_hook("swiglu")
+
+    def consumer(values, acc):
+        return hook(acc, values[0])
+
+    shape = jax.ShapeDtypeStruct((6, 16), jnp.float32)
+    treedef = jax.tree.structure((shape,))
+    written, inlined, _ = fused_gemm._rewritten_consumer(consumer, (shape,), shape)
+    epilogue = fused_gemm._declared(
+        lambda acc, *tiles: inlined(jax.tree.unflatten(treedef, list(tiles)), acc), written, treedef,
+        jax.tree.structure(shape), shape)
+
+    def plain(gate, up):
+        return jax.nn.silu(gate) * up
+
+    def inputs(seed: int, scale: float) -> tuple:
+        (cotangent,) = normal_draw([399, seed], (6, 16))
+        return (normal_draw([397, seed], (6, 16), (6, 16), scale=scale),
+                normal_draw([398, seed], (6, 16), (6, 16), scale=scale), cotangent)
+
+    assert_drawn_contract(epilogue, inputs, EDGES[edge], f"a fused GEMM epilogue {edge}", truth_fn=plain,
+                          plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_transposed_hooks_custom_derivative_holds_every_order(edge):
+    """A custom JVP within a hook a mainloop runs on transposed tiles (`layout.transposed`, its rule held
+    entry by entry, `_custom`): every order, forward ones too, under a nested jit and a scan, finite wherever
+    float64 is a normal float32 and the hook on the tile as its caller holds it is (ledger 2658: the held
+    rule was a custom VJP whatever the call's own, so it took no forward order)."""
+    from dew.nn.kernels.templates import layout
+
+    (tile,) = normal_draw(105, (6, 4), scale=EDGES[edge])
+    (direction,) = normal_draw(106, (6, 4), scale=EDGES[edge])
+    (cotangent,) = normal_draw(107, (6, 4))
+
+    def plain(tile):
+        return softly_rectified(tile.T).T
+
+    assert_contract(layout.transposed(softly_rectified), (tile,), (direction,), cotangent,
+                    f"a transposed hook's custom derivative {edge}", truth_fn=plain, plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
+def test_a_stored_expert_primal_holds_every_order(edge):
+    """An expert layer's primal over its parameters as stored (`moe._stored_primal`, differentiated over them
+    widened): every order finite wherever float64 is a normal float32 and the run itself is. Near the
+    largest its kernel gradient sums its products in an order that overflows where the run's own does not
+    (ledger 2711), that row's head adds the edge."""
+    from dew.nn import moe
+
+    indices = jnp.zeros((6,), jnp.int32)
+
+    def run(x, indices, parameters, weights):
+        return (x @ parameters["kernel"]) * weights[:, None]
+
+    def stored(x, kernel, weights):
+        return moe._stored_primal(run, x, indices, {"kernel": kernel}, weights)
+
+    def plain(x, kernel, weights):
+        return run(x, indices, {"kernel": kernel}, weights)
+
+    primals = normal_draw(597, (6, 16), (16, 4), (6,), scale=EDGES[edge])
+    direction = normal_draw(598, (6, 16), (16, 4), (6,), scale=EDGES[edge])
+    (cotangent,) = normal_draw(599, (6, 4))
+    assert_contract(stored, primals, direction, cotangent, f"a stored expert primal {edge}", truth_fn=plain,
+                    plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_routers_differentiation_report_holds_every_order(edge):
+    """A fixed router's report of its differentiation (`moe._differentiated`, a custom JVP: its parameters
+    themselves, their tangent passed through) over a router's kernel scaled to the edge: every order finite
+    wherever float64 is a normal float32 and the plain identity is, and every order that differentiates
+    the kernel reports it."""
+    from dew.nn import moe
+
+    reports = []
+    (kernel,) = normal_draw(3211, (8, 4), scale=EDGES[edge])
+    (direction,) = normal_draw(3212, (8, 4), scale=EDGES[edge])
+    (cotangent,) = normal_draw(3213, (8, 4))
+
+    def reported(kernel):
+        return moe._differentiated(functools.partial(reports.append, edge), kernel)
+
+    assert_contract(reported, (kernel,), (direction,), cotangent, f"a router's report {edge}",
+                    plain_fn=lambda kernel: kernel)
+    assert reports
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_an_expert_softmax_holds_every_order(edge):
+    """A router's softmax over its experts (`moe.expert_softmax`, a custom derivative: its value summed once
+    and divided as IEEE divides, its tangent a softmax's, `categorical.softmax_tangent`): every order finite
+    wherever float64 is a normal float32 and the plain formula, jax.nn's softmax as written, is."""
+    from dew.nn import moe
+
+    def plain(logits):
+        return jax.nn.softmax(logits, axis=-1)
+
+    # A seed's router logits over eight experts and their direction at the edge, and a cotangent.
+    assert_drawn_contract(moe.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), EDGES[edge],
+                          f"an expert softmax {edge}", truth_fn=plain, plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_the_fused_router_holds_every_order(edge):
+    """The fused router's choice over a softmax's top three of eight experts (`kernels.router.routed`, a
+    custom derivative whose tangent reads the kernel's own outputs, `categorical.softmax_tangent`;
+    interpreted off a GPU at an H100's facts): the chosen weights renormalized over the chosen and as
+    scored, and every expert's score, every order finite wherever float64 is a normal float32 and the plain
+    formula is (jax.nn's softmax, `lax.top_k` on it, the chosen logits' softmax). Off the mesh alone: its
+    kernel reads whole rows, so a mesh's automatic axis hands a router to XLA's arithmetic
+    (`kernels.router.RouterCase.whole`), whose softmax holds its own contract
+    (`test_an_expert_softmax_holds_every_order`)."""
+    # Natively the target in effect stays, a GPU tier part's prepare's among them.
+    interpreted = interprets()
+
+    def fused(logits):
+        with generation.assumed("sm90", interpreted=True) if interpreted else contextlib.nullcontext():
+            renormalized, _, scores = router.routed(logits, top_k=3, normalized=True)
+            scored, _, _ = router.routed(logits, top_k=3, normalized=False)
+        return jnp.concatenate([renormalized.ravel(), scored.ravel(), scores.ravel()])
+
+    def plain(logits):
+        scores = jax.nn.softmax(logits, axis=-1)
+        _, indices = jax.lax.top_k(scores, 3)
+        chosen = (jax.nn.softmax(jnp.take_along_axis(logits, indices, axis=-1), axis=-1),
+                  jnp.take_along_axis(scores, indices, axis=-1), scores)
+        return jnp.concatenate([leaf.ravel() for leaf in chosen])
+
+    # A seed's logits of three tokens over eight experts and their direction at the edge, and a cotangent of
+    # the three outputs flattened.
+    assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8),)), EDGES[edge],
+                          f"the fused router {edge}", truth_fn=plain, plain_fn=plain,
+                          without=INTERPRETED_REMAT, placement="local")
+
+
+@pytest.mark.parametrize("point", EXTREME_COTANGENTS)
+@pytest.mark.parametrize("softmax", ["expert", "categorical"])
+def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(softmax, point):
+    """A softmax's derivative (`categorical.softmax_tangent`, a router's `moe.expert_softmax` and
+    `categorical.probabilities` alike) at a cotangent near float32's largest (`EXTREME_COTANGENTS`): its first
+    orders finite wherever float64 is a normal float32 and its sums stay in range; and every order, reverse
+    over forward and reverse over reverse among them, wherever the plain formula's is too (train 1455's
+    review: a where's unselected `-inf` made reverse over forward NaN where the plain formula's is finite).
+    Past the first order a probability's own cotangent, `g - sum p g` at the logits' scale, lies past the
+    range where the logits' does not; the softmax's second derivative takes the logits' directions whole,
+    each over its row's binade (`categorical.tangent_at_logits`), so no order forms it (row 14098: reverse
+    over reverse at unequal logits was NaN)."""
+    logits, cotangent = EXTREME_COTANGENTS[point]
+    (direction,) = normal_draw(14087, (1, len(logits)))
+    args = ((jnp.asarray([logits], jnp.float32),), (direction,), jnp.asarray([cotangent], jnp.float32),
+            f"{softmax} softmax's pullback, {point}")
+
+    def plain(x):
+        return jax.nn.softmax(x, axis=-1)
+
+    assert_contract(_softmax(softmax), *args, truth_fn=plain, taking=ORDER_SETS["first orders"])
+    assert_contract(_softmax(softmax), *args, truth_fn=plain, plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", LINEAR_EDGES)
+def test_a_frozen_fp8_product_holds_every_order(edge):
+    """A frozen FP8 kernel's product (`quantization.frozen_fp8_product`, its tangent the decoded kernel's):
+    every order in the input finite wherever float64 is a normal float32 and the product with the kernel its
+    codes decode to (each row's codes times its scale) is, the kernel a unit draw and the input at
+    `LINEAR_EDGES`, so the product itself nears float32's ends: near the largest, the input's block scale
+    applied before the kernel's had overflowed a product that did not (ledger 2715)."""
+    from dew.quantization import FROZEN_FP8, frozen_fp8_leaves
+
+    (kernel,) = normal_draw(475, (16, 8))
+    leaves = frozen_fp8_leaves(kernel)
+    # The forward's [out, in] E4M3 codes times each row's scale, decoded here apart from the product's own.
+    decoded = (jnp.asarray(leaves["fp8_forward"]).astype(jnp.float32)
+               * jnp.asarray(leaves["fp8_forward_scale"]).astype(jnp.float32)).T
+
+    def frozen(x):
+        from dew.quantization import frozen_fp8_product
+
+        return frozen_fp8_product(x, *(leaves[name] for name in FROZEN_FP8))
+
+    def plain(x):
+        return x @ decoded.astype(x.dtype)
+
+    (x,) = normal_draw(476, (5, 16), scale=LINEAR_EDGES[edge])
+    (direction,) = normal_draw(477, (5, 16), scale=LINEAR_EDGES[edge])
+    (cotangent,) = normal_draw(478, (5, 8))
+    assert_contract(frozen, (x,), (direction,), cotangent, f"a frozen FP8 product {edge}", truth_fn=plain,
+                    plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_portable_formed_rule_holds_every_order(edge):
+    """An XLA program whose last operand is a parameter through the rule (`derivatives.portable_formed`:
+    its value and every derivative XLA's of it, its reverse mode's cotangents leaving together): every order,
+    forward and reverse, under a nested jit and a scan, in the rows and the parameter, finite wherever
+    float64 is a normal float32 and wherever the program itself (its float64 run the truth) is, at values
+    near float32's ends."""
+    from dew.nn.derivatives import portable_formed
+
+    primals = normal_draw(6471, (4, 32, 64), (64,), scale=EDGES[edge])
+    direction = normal_draw(6472, (4, 32, 64), (64,), scale=EDGES[edge])
+    (cotangent,) = normal_draw(6473, (4, 32, 64))
+
+    def plain(rows, weight):
+        return jnp.tanh(rows) * weight + rows * rows
+
+    assert_contract(portable_formed(plain), primals, direction, cotangent, f"a portable formed rule {edge}",
+                    plain_fn=plain)
+
+
+def test_an_fp8_codes_product_holds_every_order():
+    """`gemm.fp8_codes_product` (FP8 codes' product through the template's converting launch on an A100,
+    `linear_tangent`, row 8548): every order in its rows, each a draw cast to E4M3, against the codes'
+    exact values' plain product; the frozen matrix takes no cotangent."""
+    (raw,) = normal_draw(8548, (128, 256), scale=1.0)
+    matrix = raw.astype(jnp.float8_e4m3fn)
+    (x,) = normal_draw(8552, (64, 256), scale=1.0)
+    (dx,) = normal_draw(8553, (64, 256), scale=1.0)
+    (cotangent,) = normal_draw(8554, (64, 128))
+
+    from dew.nn.sharding import automatic_axes
+
+    def product(rows):
+        choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(grouped_matmul="mosaic")
+        with choose:
+            return gemm.fp8_codes_product(rows.astype(jnp.float8_e4m3fn), matrix, out_dtype=jnp.float32,
+                                          interpret_on_cpu=True)
+
+    def plain(rows):
+        return jax.lax.dot_general(rows.astype(jnp.float8_e4m3fn).astype(jnp.float32),
+                                   matrix.astype(jnp.float32), (((1,), (1,)), ((), ())),
+                                   precision=jax.lax.Precision.HIGHEST)
+
+    with generation.assumed("sm80"):
+        assert_contract(product, (x,), (dx,), cotangent, "fp8 codes product", truth_fn=plain, plain_fn=plain,
+                        without=INTERPRETED_REMAT)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_window_product_holds_every_order(edge):
+    """`gemm.window_product` (a lossless bfloat16 window decoded in the template's stages, `linear_tangent`,
+    row 5387): every order in its rows finite against the decoded matrix's plain product, interpreted on the
+    template's route, and grouped on XLA's (`xla_products.decoded_dot`'s ragged dot and its declared
+    transpose; its frozen weights take no tangent)."""
+    from dew.nn.kernels import formats
+    from dew.nn.sharding import automatic_axes
+
+    depth = 256
+    weights = normal_draw(5387, (depth, 64), scale=0.02)[0].astype(jnp.bfloat16)
+    window = formats.Bf16Window.of(np.asarray(weights))
+    banked = formats.Bf16Window.of(np.stack([np.asarray(weights), np.asarray(weights)[:, ::-1]]))
+    sizes = jnp.asarray([24, 40], jnp.int32)
+    (x,) = normal_draw(5388, (64, depth), scale=EDGES[edge])
+    (dx,) = normal_draw(5389, (64, depth), scale=EDGES[edge])
+    (cotangent,) = normal_draw(5390, (64, 64))
+
+    def product(rows):
+        choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(grouped_matmul="mosaic")
+        with choose:
+            return gemm.window_product(rows, window, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    def grouped(rows):
+        with generation.chosen(grouped_matmul="xla"):
+            return gemm.window_product(rows, banked, sizes, out_dtype=jnp.float32)
+
+    def plain(rows):
+        return jax.lax.dot(rows.astype(jnp.bfloat16), weights, preferred_element_type=jnp.float32)
+
+    def plain_grouped(rows):
+        rows = rows.astype(jnp.bfloat16)
+        return jnp.concatenate([plain(rows[:24]), jax.lax.dot(rows[24:], weights[:, ::-1],
+                                                              preferred_element_type=jnp.float32)])
+
+    with generation.assumed("sm90"):
+        assert_contract(product, (x,), (dx,), cotangent, f"window product {edge}", truth_fn=plain,
+                        plain_fn=plain, without=INTERPRETED_REMAT)
+        assert_contract(grouped, (x,), (dx,), cotangent, f"grouped window product {edge}",
+                        truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT)
