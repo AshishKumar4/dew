@@ -12,6 +12,9 @@ from pathlib import Path
 import time
 
 THREE_HOURS=3*3600
+# Only fleet type-check tasks read this prefix. GPU record, compiler bundle and
+# native session prefixes have additional readers outside the CI ledger.
+CI_ONLY = ('tools-types',)
 
 
 def trim(store: Path,now:float,readers_after:float):
@@ -46,6 +49,7 @@ def trim(store: Path,now:float,readers_after:float):
 def main():
     p=argparse.ArgumentParser();p.add_argument('root',type=Path);p.add_argument('--readers-after',type=float,required=True);a=p.parse_args()
     if a.root.resolve()!=Path('/lambda/nfs/dew-ci/store'):p.error('only the fleet cache may be trimmed')
-    print(*trim(a.root,time.time(),a.readers_after))
+    now=time.time();counts=[trim(a.root/prefix,now,a.readers_after) for prefix in CI_ONLY]
+    print(sum(n for n,_ in counts),sum(size for _,size in counts))
 
 if __name__=='__main__':main()

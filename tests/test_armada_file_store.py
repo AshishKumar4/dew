@@ -126,6 +126,19 @@ def test_trim_waits_for_every_reader_to_finish_after_supersession(tmp_path):
     assert store.current('row/k')[0]==6
 
 
+def test_shared_gpu_prefixes_are_outside_the_automatic_trim(tmp_path):
+    import time
+    from tools.armada import trim_file_store as janitor
+    store=FileStore(tmp_path)
+    for prefix in ('node-xla','digested','testcache','tools-types'):
+        store.put(prefix+'/k',b'previous');store.put(prefix+'/k',b'current')
+    later=time.time()+janitor.THREE_HOURS+1
+    for prefix in janitor.CI_ONLY:janitor.trim(tmp_path/prefix,later,later)
+    for prefix in ('node-xla','digested','testcache'):
+        assert len([p for p in store.versions(prefix+'/k').iterdir() if p.name.isdigit()])==2
+    assert len([p for p in store.versions('tools-types/k').iterdir() if p.name.isdigit()])==1
+
+
 def test_an_old_etag_never_matches_after_delete_and_recreate(tmp_path):
     store = FileStore(tmp_path)
     store.put("row/key", b"first")
