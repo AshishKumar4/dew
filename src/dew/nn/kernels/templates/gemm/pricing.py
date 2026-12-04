@@ -223,7 +223,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     the pair's columns (`tile_columns`). An exactly summed step (`summed`) of a family that waits on its
     products before their partial's add (`mosaic.Issuer.serial_sums`) then waits that long again: the waited
     product's fixed latency (`GpuTarget.product_latency`) and the add of every accumulator element, an fp32
-    instruction a lane (`Rates.cuda`, two FLOPs a lane)."""
+    instruction a lane (`Rates.cuda`)."""
     rates = unit_cost.rates(target, device=False)
     tensor = _tensor_rate(rates, issued)
     shared = rates.shared
@@ -246,7 +246,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     if not (summed and family.serial_sums):
         return stepped
     fixed, _ = target.product_latency or (0.0, 0.0)
-    added = 0.0 if rates.cuda is None else tiles.block_m * columns / (rates.cuda / 2)
+    added = 0.0 if rates.cuda is None else tiles.block_m * columns / rates.cuda
     return stepped + fixed + added
 
 
