@@ -1193,10 +1193,13 @@ def _kept_certification(key: tuple, op, config: Hashable, reverse: bool, kernels
         kernels = judged[1](kernels)
     for each in stored:
         if each is not None:
-            tuning.store_verdict(verdict_target(device), each, kernels)
+            kernels = tuning.store_verdict(verdict_target(device), each, kernels)
     found = Certification(type(op).__name__, config, reverse, kernels, read, device)
     with _GUARD:
-        found = _CERTIFIED.setdefault(key, found)
+        if found.refused:
+            _CERTIFIED[key] = found
+        else:
+            found = _CERTIFIED.setdefault(key, found)
         lowerings.withdrawn(key)
     if not found.refused:
         _progressed(key)

@@ -1777,7 +1777,7 @@ def _indexed_entries(entries: Sequence, key_field: str, value_field: str) -> dic
 
 
 def _store_entries(cache: dict[str, dict[str, _records.JSON]], key_field: str, value_field: str,
-                   target: str, dest: str, written: Mapping[str, _records.JSON]) -> None:
+                   target: str, dest: str, written: Mapping[str, _records.JSON]) -> dict[str, _records.JSON]:
     """Merge a batch with the current on-disk store under its one writer lock."""
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with filelock.FileLock(dest + '.lock'):
@@ -1797,6 +1797,7 @@ def _store_entries(cache: dict[str, dict[str, _records.JSON]], key_field: str, v
             # The store as written, read again only where another writer changes it (`_current`).
             cache[dest] = _indexed_entries([*kept, *added], key_field, value_field)
             _READ_AT[(id(cache), dest)] = _modified(dest)
+            return cache[dest]
 
 
 def _refuses(payload: _records.JSON) -> bool:
@@ -1821,10 +1822,17 @@ def stored_verdict(target: str, key: str) -> Rebuilt | None:
     return _stored_entry(_VERDICTS, "certified", "verdict", target, key, "certification verdict")
 
 
-def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled.Binary]]) -> None:
+def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled.Binary]]) -> dict:
     """`verdict` stored for the launch `key` names, its kernels assembled for `target` (`_verdicts_path`), as
     the picks are (`encoded`), one writer at a time, the file replaced whole."""
-    _store_entries(_VERDICTS, "certified", "verdict", target, _verdicts_path(target), {key: encoded(verdict)})
+    payload = encoded(verdict)
+    selected = _store_entries(_VERDICTS, "certified", "verdict", target, _verdicts_path(target), {key: payload})[key]
+    if selected is payload:
+        return verdict
+    retained = decoded(selected)
+    if not isinstance(retained, dict):
+        raise Unreadable("a stored certification verdict does not hold kernels")
+    return retained
 
 
 _CHOICES: dict[str, dict[str, _records.JSON]] = {}
