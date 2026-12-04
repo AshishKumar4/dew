@@ -357,8 +357,8 @@ class Rules:
     receipt: str
     families: tuple[RuleFamily, ...] = ()
     """Its rewrites, every rule of its ruleset one of theirs where it is `declared`: a registered set's
-    (`register`); a derivation's own set (`derive.DECOUPLED`, `carry.CARRIED`), whose rules read its readings
-    and never run among the registry's, is qualified by its derivation's tests."""
+    (`register`); a derivation's own set (`derive._sets`' decoupled ones, `carry.CARRIED`), whose rules
+    read its readings and never run among the registry's, is qualified by its derivation's tests."""
     dev: bool = False
     """Whether default compile-time rewriting excludes the set. `enabling_dev` can opt into
     cost-qualified sets; bounded sets require dev-time candidate error measurement."""
@@ -1168,8 +1168,8 @@ def admitted(accurate: bool, *, dev: bool = False, post_ad: bool = False) -> tup
 ARMS: dict[str, Rules] = {}
 """Each derivation's own set a receipt's arm may leave out (`program.passes`' `without`) beside the registered
 sets, by name: one whose derivation still makes a program without it (`carry.CARRIED`: the split's traced
-forms). A derivation's defining set (`derive.DECOUPLED`, a scan's own identities, `linear_scan`'s, which no
-`Rules` holds) makes its program, which no arm has without it, and a dev-time set runs at dev time alone:
+forms). A derivation's defining set (`derive._sets`' decoupled ones, a scan's own identities,
+`linear_scan`'s, which no `Rules` holds) makes its program, which no arm has without it, and a dev-time set runs at dev time alone:
 neither is an arm's."""
 
 
