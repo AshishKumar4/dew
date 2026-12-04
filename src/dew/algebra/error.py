@@ -18,7 +18,7 @@ from egglog import DagCostModel, Vec, union
 
 from dew.algebra import cost, engine, extract, printed, rules, terms, walks
 from dew.nn import programs
-from dew.nn.kernels import generation
+from dew.nn.kernels import targets
 from dew.nn.kernels.templates import product
 
 _log = logging.getLogger(__name__)
@@ -257,7 +257,7 @@ def _lowered(found: Sequence[jax.lax.DotAlgorithmPreset],
     takes no algorithm itself); else XLA's own, every algorithm, but on a TPU target XLA:TPU's alone
     (`product.TPU_ALGORITHMS`), which refuses every other at its compile."""
     if stated is None:
-        runs = product.TPU_ALGORITHMS if generation.tpu(target) else found
+        runs = product.TPU_ALGORITHMS if targets.tpu(target) else found
         return {preset: preset for preset in found if preset in runs}
     named = stated if isinstance(stated, Mapping) else {preset: preset for preset in stated}
     return {preset: named[preset] for preset in found if preset in named}

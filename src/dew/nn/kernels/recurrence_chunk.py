@@ -66,7 +66,7 @@ from dew.nn.sharding import (
     varying_like,
 )
 
-from . import fla_gdn, fla_kda, generation, mamba_ssd, recurrence, recurrence_algebra as algebra
+from . import fla_gdn, fla_kda, generation, mamba_ssd, recurrence, recurrence_algebra as algebra, targets
 from .chunked_launch import Forked, zero_padded
 from .generation import INHERENT, Choice, cuda_at_least
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
@@ -610,7 +610,7 @@ class PortCase:
     `dtype`, the keys' width (`key_width`), its heads' shape: key heads, value heads and the values' width
     (`heads`), the recurrence template's implementations bound to the call (`call`, `templates.base.Call`;
     None where the caller asks of the port alone), the instruction family of the device it runs on
-    (`family`, `generation.family`; None off a GPU) and its generation (`device`, the cells' key), and the
+    (`family`, `targets.family`; None off a GPU) and its generation (`device`, the cells' key), and the
     product it is selected for (`product`:
     'forward' where no gradient is taken, 'training' where one is, `_per_product`), and the recurrence's
     form: whether it is the delta rule (`delta`) and decays (`decayed`), the largest entry of its chunk
@@ -1409,7 +1409,7 @@ def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segm
         # launch's are a value head's each).
         (shard_key,) = shard_shapes((key,), (_shard_specs(value.shape, key.shape[2], g.ndim)[0],))
     device = generation.device_generation() if generation.backend() == 'gpu' else None
-    family = None if device is None else generation.family(device)
+    family = None if device is None else targets.family(device)
     tpu_widths = (_scan_widths(value.shape[-1]), _scan_widths(key.shape[-1]))
     tpu_tables = (0 if forked is None or state is None
                   else forked_tables(state.shape[1], forked.held, forked.entry, product))
@@ -2185,7 +2185,7 @@ def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | 
     if padded:
         widths = (_scan_widths(widths[0]), _scan_widths(widths[1]), chunk_size)
     device = generation.device_generation() if generation.backend() == 'gpu' else None
-    family = None if device is None else generation.family(device)
+    family = None if device is None else targets.family(device)
     held = {} if shards is None else {'shard_heads': (shards[0].shape[2], shards[1].shape[2]),
                                       'extent': Extent(shards[0].shape[0], shards[0].shape[1], packed)}
     tpu = (ssd_kernel_platform(chunk_size, widths[0], widths[1], dtype=at_least_fp32(dtype), tables=tables)
@@ -2421,7 +2421,7 @@ def selective_kernel(x, A, B, C) -> str:
     # has none in a route yet).
     on_gpu = generation.backend() == 'gpu'
     bundled = on_gpu and bundles.of(generation.device_generation(), x.dtype) is not None
-    family = generation.family(generation.device_generation()) if bundled else None
+    family = targets.family(generation.device_generation()) if bundled else None
     case = SelectiveCase(varying=bool(jax.typeof(x).mat.varying), dtype=jnp.dtype(x.dtype),
                          state_dtypes=(jnp.dtype(jnp.result_type(B)), jnp.dtype(jnp.result_type(C))),
                          length=x.shape[1], channels=x.shape[-1], states=A.shape[-1],

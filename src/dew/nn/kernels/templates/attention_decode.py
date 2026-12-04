@@ -35,7 +35,7 @@ from jax.core import ShapedArray
 from dew.algebra import means
 from dew.nn import programs
 from dew.nn.decode_geometry import grouped_rows, ungrouped_rows
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_mosaic,
@@ -80,7 +80,7 @@ def _packed_output_params(params: tuple[Side, ...], *, kv_heads: int) -> tuple[S
 
 
 def serves(query: jax.Array, key: jax.Array, hooks: Hooks | None, *, natural: bool,
-           target: generation.GpuTarget) -> bool:
+           target: targets.GpuTarget) -> bool:
     """Whether a call's inference runs as this work list (`attend`) rather than the template's forward: its
     hooks pack (`packable`), its key heads divide its query heads, its form the fold's (the work list folds,
     its natural rewalk its own), and its packed rows a key head too few for the device's products to bound
@@ -174,7 +174,7 @@ def launched(query: jax.Array, value: jax.Array,
 
 
 def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None, *,
-         scale: float | None, target: generation.GpuTarget, table: jax.Array | None = None,
+         scale: float | None, target: targets.GpuTarget, table: jax.Array | None = None,
          sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
          walk: str = "plain", in_key: bool = False, defer_output: bool = False,
          finished: tuple[Hook, int] | None = None) -> Plan | None:
@@ -201,7 +201,7 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
 
 
 def _plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None, *,
-         scale: float | None, target: generation.GpuTarget, table: jax.Array | None = None,
+         scale: float | None, target: targets.GpuTarget, table: jax.Array | None = None,
          sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
          walk: str = "plain", in_key: bool = False, defer_output: bool = False,
          finished: tuple[Hook, int] | None = None) -> Plan | None:
@@ -300,7 +300,7 @@ def _slice_counts(processors: int, programs: int, most: int) -> list[int]:
 
 
 def _priced_slices(query, key, value, spans: KeySpans, hooks: Hooks | None, single: attention_mosaic.Tiles,
-                   counts: list[int], *, scale: float | None, target: generation.GpuTarget, table, sources,
+                   counts: list[int], *, scale: float | None, target: targets.GpuTarget, table, sources,
                    scales, chosen: Walk, in_key: bool, initial: Initial | None, single_launch: tuple,
                    deferred: bool = False, finished: tuple[Hook, int] | None = None
                    ) -> tuple[int, attention_mosaic.Tiles] | None:
@@ -377,7 +377,7 @@ def launch_programs(rows: jax.Array, config: attention_mosaic.Tiles) -> int:
 
 
 def _merge_seconds(query, value, spans: KeySpans, hooks: Hooks | None, config: attention_mosaic.Tiles,
-                   slices: int, *, staged, scale: float | None, target: generation.GpuTarget,
+                   slices: int, *, staged, scale: float | None, target: targets.GpuTarget,
                    initial: Initial | None, finished: tuple[Hook, int] | None, deferred: bool) -> float:
     """The seconds of a step's merge of its walk's `slices` (`merge_launch_for`: the launch `attend` runs, its
     signature its own) as its block choice prices it (`merged.priced_launch`: its programs' waves); 0 where
@@ -421,7 +421,7 @@ def merge_spec(query, spans: KeySpans, hooks: Hooks | None, *, scale: float | No
 
 
 def merge_launch_for(query, value, spans: KeySpans, hooks: Hooks | None, config: attention_mosaic.Tiles,
-                     slices: int, *, staged, scale: float | None, target: generation.GpuTarget,
+                     slices: int, *, staged, scale: float | None, target: targets.GpuTarget,
                      initial: Initial | None, finished: tuple[Hook, int] | None, deferred: bool
                      ) -> merged.MergeLaunch | None:
     """The merge launch (`merged.MergeLaunch`) a step of the packed `query` rows takes over its walk's
@@ -454,7 +454,7 @@ def merge_launch_for(query, value, spans: KeySpans, hooks: Hooks | None, config:
 
 
 def _streamed(query, key, value, spans: KeySpans, hooks: Hooks | None, *, scale: float | None,
-              target: generation.GpuTarget, table, sources, out_dtype, scales=None, splits: int = 1,
+              target: targets.GpuTarget, table, sources, out_dtype, scales=None, splits: int = 1,
               chosen: Walk = WALKS["plain"], in_key: bool = False):
     """The forward's config for a packed call's launch of the walk `chosen` names (`WALKS`) writing
     `out_dtype` (the query's where None) over `splits` slices, certified at the key tile its walk streams at
@@ -484,7 +484,7 @@ def _stream_op(query, key, value, spans: KeySpans, hooks: Hooks | None, *, scale
     return op, op.bind(*args, residuals=Kept.OUTPUT if out_dtype is not None else Kept.NONE, interpret=False)
 
 
-def _certified_stream(op: attention_mosaic.MosaicForward, ba, target: generation.GpuTarget
+def _certified_stream(op: attention_mosaic.MosaicForward, ba, target: targets.GpuTarget
                       ) -> attention_mosaic.Tiles | None:
     """The config a decode launch of `ba` runs, which its plan pins: the forward's own as certification holds
     it (`taken`: a pin, a tuned pick, else the first derived config whose kernels hold), at the key tile a
@@ -661,7 +661,7 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
     return run, common
 
 
-def priced_step(target: generation.GpuTarget, *, rows: int, queries: int, keys: int, heads: int,
+def priced_step(target: targets.GpuTarget, *, rows: int, queries: int, keys: int, heads: int,
                 kv_heads: int, width: int, dtype, page_size: int | None = None) -> Work | None:
     """A decode step's work as `attend` launches it on `target` (a server's choice between a dense and a paged
     cache, row 7420): `rows` rows of `queries` query positions, `heads` query heads over `kv_heads` key heads

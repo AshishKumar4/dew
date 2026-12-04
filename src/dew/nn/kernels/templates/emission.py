@@ -41,7 +41,7 @@ from jax.experimental.mosaic.gpu import fragmented_array as fragments
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew.nn import derivatives, division, programs
-from dew.nn.kernels import generation, launches, multiprocessor
+from dew.nn.kernels import generation, launches, multiprocessor, targets
 from dew.nn.kernels.templates import (
     inline_work,
     liveness,
@@ -1844,7 +1844,7 @@ def _platform_branch(platforms) -> int:
 
 
 @functools.lru_cache(maxsize=64)
-def _software_division(operands: tuple, target: generation.GpuTarget, forms: str | None) -> Work:
+def _software_division(operands: tuple, target: targets.GpuTarget, forms: str | None) -> Work:
     """A correctly rounded division's software form (`division.software_divide`, XLA's and Mosaic
     GPU's lowering) over operands of `(shape, dtype)` `operands`, traced for `target` (its platform's
     arithmetic chosen as its program's is) and counted as a kernel's body is, through its protected and
@@ -1927,7 +1927,7 @@ def _laid_reduction(layout: fragments.TiledLayout, value, axes: Sequence[int], t
                 shuffles=rounds * words * threads)
 
 
-def _fp32_on_cuda(outputs: Sequence, target: generation.GpuTarget | None, fp32: bool | None = None) -> bool:
+def _fp32_on_cuda(outputs: Sequence, target: targets.GpuTarget | None, fp32: bool | None = None) -> bool:
     """Whether an operation of results `outputs` is an fp32 one on a CUDA multiprocessor (`target`, else the
     process's own), whose forms Dew measured (a division's, XLA's special functions'): `_fp32`, on a CUDA
     target."""
@@ -2013,7 +2013,7 @@ def _static(equation, given: Sequence[bool]) -> bool:
 
 
 def operation_work(primitive, inputs: Sequence, outputs: Sequence, params: Mapping,
-                   target: generation.GpuTarget | None = None, *, forms: Mapping | None = None,
+                   target: targets.GpuTarget | None = None, *, forms: Mapping | None = None,
                    fp32: bool | None = None) -> Work:
     """What one equation of `primitive` computes over operands and results of the avals `inputs` and
     `outputs` (each its shape and dtype), with `params`, on `target` (the process's own, or the one it
@@ -2424,7 +2424,7 @@ def resident_of(kernel) -> int:
     return max(1, held.min_blocks_per_sm)
 
 
-def held_of(kernel, target: generation.GpuTarget) -> int | None:
+def held_of(kernel, target: targets.GpuTarget) -> int | None:
     """The programs a multiprocessor of `target` can hold at once of a Mosaic GPU launch as its plan compiled
     it, by its registers, blocks and threads: as many as its register file holds at the most registers its
     compile lets a thread take (its `min_blocks_per_sm` programs' share, at most a thread's 255,
@@ -2445,7 +2445,7 @@ def held_of(kernel, target: generation.GpuTarget) -> int | None:
         return max(floor, min(registers, held.resident_blocks, held.resident_threads // threads))
 
 
-def resident_at(kernel, planned: int, target: generation.GpuTarget) -> int:
+def resident_at(kernel, planned: int, target: targets.GpuTarget) -> int:
     """The programs a multiprocessor of `target` runs at once of a kernel equation's launch its plan holds
     `planned` of: at most those its compile can hold (`held_of`), where it compiled for fewer (no
     attention launch states its plan's residency, row 14308: an H100's d64 forward at 64 x 64, planned at

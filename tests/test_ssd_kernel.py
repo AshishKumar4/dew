@@ -578,8 +578,9 @@ def test_an_entry_writes_gradient_lowers_for_a_tpu():
     68c63603f F1)."""
     from jax.sharding import AbstractDevice, AbstractMesh, AxisType
 
-    from dew.nn.kernels.generation import TARGETS, assumed
+    from dew.nn.kernels.generation import assumed
     from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.targets import TARGETS
 
     operands, seeded = documents_draw(0)
 
@@ -615,9 +616,10 @@ def test_turned_calls_route_to_tpu_and_lower_for_v5e(case):
     from jax.sharding import AbstractDevice, AbstractMesh, AxisType
     from test_recurrence_chunk import TURNED, entering_documents
 
-    from dew.nn.kernels.generation import TARGETS, assumed
+    from dew.nn.kernels.generation import assumed
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.kernels.recurrence_chunk import Chunk, chunk
+    from dew.nn.kernels.targets import TARGETS
 
     if case == "forked":
         base_op, seeded = _narrowed_entries(TURNED, 0)

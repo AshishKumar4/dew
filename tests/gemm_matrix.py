@@ -37,7 +37,7 @@ from kernel_matrix import AXES
 from reference_error import assert_as_exact, with_gradients
 
 from dew.mesh import DEFAULT_RULES
-from dew.nn.kernels import gemm, generation, grouped_cutlass, grouped_matmul, selection
+from dew.nn.kernels import gemm, generation, grouped_cutlass, grouped_matmul, selection, targets
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.sharding import placing
 
@@ -179,7 +179,7 @@ def _drawn(case: dict[str, str]):
 def _mesh(name: str) -> AbstractMesh:
     """An abstract mesh of one of `name`'s devices, which a GPU's and a TPU's lowering read their target from
     on any host."""
-    if generation.capability(name) is not None:
+    if targets.capability(name) is not None:
         return generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), name)
     device = AbstractDevice(device_kind=generation.gpu_target(name).device_kind, num_cores=1, platform="tpu")
     return AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,), abstract_device=device)

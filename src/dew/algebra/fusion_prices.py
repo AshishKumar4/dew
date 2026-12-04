@@ -18,7 +18,7 @@ from jax._src import config as jax_config
 
 from dew import _cache, _code, _facts
 from dew.algebra import terms
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import report
 
 _log = logging.getLogger(__name__)
@@ -39,7 +39,7 @@ def priced(index: Index, region: Region, identity: tuple, context: tuple,
         return choose()
     target = generation.gpu_target()
     before_names = len(jax_config.trace_context_names())
-    key = _key(index, region, identity, context, target) if generation.capability(target.generation) else None
+    key = _key(index, region, identity, context, target) if targets.capability(target.generation) else None
     if key is None or len(jax_config.trace_context_names()) != before_names:
         return choose()
     found = tuning.stored_choice(target.generation, key)
@@ -55,7 +55,7 @@ def priced(index: Index, region: Region, identity: tuple, context: tuple,
 
 
 def _key(index: Index, region: Region, identity: tuple, context: tuple,
-         target: generation.GpuTarget) -> str | None:
+         target: targets.GpuTarget) -> str | None:
     from dew.nn.kernels.options import price_context
 
     def stated() -> tuple:
@@ -145,7 +145,7 @@ def _plain_parameter(value) -> bool:
 
 
 @functools.lru_cache(maxsize=32)
-def _target(target: generation.GpuTarget) -> str:
+def _target(target: targets.GpuTarget) -> str:
     from dew.nn.kernels.templates.cost import rates
 
     capacity = (target.generation, target.device_kind, target.multiprocessors, target.shared_limit,

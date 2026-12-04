@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import tokamax
 
 from dew._code import op_provenance
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import band, cost, mosaic, report, resources, swizzling
 from dew.nn.kernels.templates.attention import Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
@@ -86,7 +86,7 @@ def _column_blocks_of(family: mosaic.Family, dtype, value_width: int) -> list[in
 
 
 def _planned_stages(family: mosaic.Family, scope_of: Callable[[int], resources.Scope],
-                    target: generation.GpuTarget, *, consumers: int, registers: int | None,
+                    target: targets.GpuTarget, *, consumers: int, registers: int | None,
                     floor: int, most: int, resident: int) -> int:
     """Deepest ring in `[floor, most]` whose `scope_of(stages)` fits `target`'s share at `resident`
     programs per SM via `resources.plan` (rows 10948, 10962, 10993), every register fact `target`'s whatever
@@ -102,9 +102,9 @@ def _planned_stages(family: mosaic.Family, scope_of: Callable[[int], resources.S
     return floor if planned is None else planned[0].stages
 
 
-def _priced(target: generation.GpuTarget) -> generation.GpuTarget:
+def _priced(target: targets.GpuTarget) -> targets.GpuTarget:
     """The facts a derivation's priced choice reads on `target`: its generation's canonical part's
-    (`generation.TARGETS`) at `target`'s size (its multiprocessors and shared memory), as a launch's identity
+    (`targets.TARGETS`) at `target`'s size (its multiprocessors and shared memory), as a launch's identity
     reads it (`report._identity`), so the config a priced choice takes on one part is the one every part of
     its generation and size takes (row 8372: a GH200's own prices took 64-key tiles where the H100's took 128
     and named its kernels apart). A build of a stated part (`training.ahead.BuildTarget.device_kind`) prices
@@ -116,7 +116,7 @@ def _priced(target: generation.GpuTarget) -> generation.GpuTarget:
     reads (kernel-templates.md §6: a part no measurement names states none; Train 1508's F2, a Workstation
     part priced at the Server Edition's L2). The canonical part's other measured facts it reads still (row
     14210)."""
-    canonical = generation.TARGETS.get(target.generation)
+    canonical = targets.TARGETS.get(target.generation)
     if canonical is None:
         return target
     measured = {kind: dataclasses.replace(part, l2_bytes_per_second=None)
@@ -126,7 +126,7 @@ def _priced(target: generation.GpuTarget) -> generation.GpuTarget:
 
 
 def _choice_key(op, ba: tokamax.BoundArguments, candidates: tuple[Tiles, ...] | tuple[BackwardTiles, ...],
-                target: generation.GpuTarget) -> str | None:
+                target: targets.GpuTarget) -> str | None:
     """What decides `op`'s priced choice among `candidates` on `target` (`tuning.stored_choice`: a
     forward's consumer count, a backward's one launch or two), keyed through `report.stored_key`; None where
     the installation has no seal. Every fact `cost.launch_seconds` reads of `target` keys it: a

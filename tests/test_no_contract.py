@@ -126,8 +126,9 @@ def test_a_compiled_tpu_kernels_error_free_transforms_hold_their_operands_behind
     from reference_error import equations
 
     from dew.nn.kernels import launches
-    from dew.nn.kernels.generation import TARGETS, assumed
+    from dew.nn.kernels.generation import assumed
     from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.kernels.targets import TARGETS
     from dew.nn.precision import two_product, two_sum
 
     def body(x_ref, y_ref, out_ref):

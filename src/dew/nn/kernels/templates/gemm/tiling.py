@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, ClassVar
 import jax
 from jax import numpy as jnp
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import base, resources, stores
 
 if TYPE_CHECKING:
@@ -208,7 +208,7 @@ class TilesTemplate(base.Template[Tiles]):
         dtype = self._operand_dtype(ba)
         if report.refused(self, ba, config, target):
             return None
-        groups = bundles.groups(target.generation, dtype, stated=True, tpu=generation.tpu(target))
+        groups = bundles.groups(target.generation, dtype, stated=True, tpu=targets.tpu(target))
         family = next((each for group in groups for each in group if each.name == config.family), None)
         if (family is None or config.cluster > family.cluster or not mosaic_gpu.pair_takes(config, family)
                 or config.splits != 1 or config.pingpong or config.swapped
@@ -224,7 +224,7 @@ class TilesTemplate(base.Template[Tiles]):
     @staticmethod
     def tpu_budgeted(target) -> bool:
         """Whether `target` states its TPU scoped VMEM budget (always True for non-TPU targets)."""
-        return not generation.tpu(target) or target.scoped_vmem is not None
+        return not targets.tpu(target) or target.scoped_vmem is not None
 
     def staged_bytes(self, ba, config: Tiles, target) -> int:
         from . import pricing
@@ -232,7 +232,7 @@ class TilesTemplate(base.Template[Tiles]):
         family = pricing.family_of(config, self._operand_dtype(ba), target)
         return resources.shared_bytes(family, self.launch_of(ba, config, target).scope(config.stages))
 
-    def register_budget(self, config: Tiles, target: generation.GpuTarget | None = None) -> int:
+    def register_budget(self, config: Tiles, target: targets.GpuTarget | None = None) -> int:
         from . import pricing
 
         family = pricing.family_of(config, jnp.bfloat16, self.launch_target() if target is None else target)

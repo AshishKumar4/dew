@@ -1,4 +1,4 @@
-"""A CUDA multiprocessor's facts as Dew's kernels meet them (`generation.Architecture.multiprocessor`): its
+"""A CUDA multiprocessor's facts as Dew's kernels meet them (`targets.Architecture.multiprocessor`): its
 resources (`Multiprocessor`), the range `setmaxnreg` moves a thread's registers in (`RegisterRaises`), and
 the instructions its warps issue for a Mosaic GPU kernel's control primitives (`Control`); each
 architecture's values in `generation`'s table."""

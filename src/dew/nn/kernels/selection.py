@@ -144,7 +144,7 @@ class Kernel[C]:
 @runtime_checkable
 class Celled(Protocol):
     """A case an op with declared cells reads (`Op.declared`): its `cell`, the scope a receipt measures
-    (a template's instruction family, `generation.family`, None outside every family; a standalone
+    (a template's instruction family, `targets.family`, None outside every family; a standalone
     kernel's device generation, `generation.device_generation`) and the kind of call it is, the object
     its op states it by (a GEMM's `grouped_cells.Kind`, a norm's rows' dtype, a recurrence's product)."""
 
@@ -181,9 +181,9 @@ class Op[C]:
     def __post_init__(self) -> None:
         # Each declared cell runs one of the op's kernels, in a scope a device generation or its instruction
         # family states: one that names another, or no scope, matches no call.
-        from . import generation
+        from . import targets
 
-        scopes = {*generation.TARGETS, *map(generation.family, generation.TARGETS)}
+        scopes = {*targets.TARGETS, *map(targets.family, targets.TARGETS)}
         for (scope, _), (kernel, _) in self.declared.items():
             if kernel not in self.kernels or scope not in scopes:
                 raise ValueError(f"{self.choice} declares {kernel.name!r} in {scope!r}, which matches no "
