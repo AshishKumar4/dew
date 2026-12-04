@@ -16,7 +16,8 @@ def test_mirror_survives_interrupted_page_and_refuses_unrelated_writes(tmp_path,
     def pages(source, token, prefix, cursor):
         for i, (key, (tag, body)) in enumerate(objects.items()):
             if i >= int(cursor or 0):
-                yield [{"key": key, "size": len(body), "etag": tag}], str(i + 1) if i + 1 < len(objects) else None
+                next_cursor = str(i + 1) if i + 1 < len(objects) else None
+                yield [{"key": key, "size": len(body), "etag": tag}], next_cursor
 
     broken = {"b"}
 
