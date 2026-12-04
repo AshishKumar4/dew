@@ -11,6 +11,7 @@ biased bf16 projection's output is as close to float64 as torch's.
 import contextlib
 import functools
 import math
+import sys
 
 import jax
 import jax.numpy as jnp
@@ -672,13 +673,30 @@ def test_a_bias_a_mesh_splits_takes_no_epilogue_its_whole_twin_takes():
     assert hooked == [False, True], hooked
 
 
+def _stand_in_cutlass(monkeypatch) -> None:
+    """A dew_cutlass wheel for a CPU's trace (no CPU runs its kernels): its targets, its sm90 build (every
+    Hopper part runs it, `architecture`) and that build's one kernel, what a route to CUTLASS and its launch
+    read of the wheel (`generation.cutlass_built`, `grouped_cutlass.cutlass_tile`)."""
+    import importlib.machinery
+    import types
+
+    kernel = types.SimpleNamespace(tile=(128, 256, 64), stages=4, consumers=256, cluster=2,
+                                   instructions="wgmma")
+    wheel = types.ModuleType("dew_cutlass")
+    vars(wheel).update(
+        __spec__=importlib.machinery.ModuleSpec("dew_cutlass", None, origin="stand-in://dew_cutlass/sm90"),
+        TARGETS=("dew_cutlass_gmm", "dew_cutlass_tgmm"),
+        KERNELS={("sm90", "bfloat16"): kernel, ("sm90", "float32"): kernel}, registered=lambda: None,
+        architecture=lambda major, minor: "sm90" if major == 9 else None)
+    monkeypatch.setitem(sys.modules, "dew_cutlass", wheel)
+
+
 def test_a_biased_layer_under_a_kernel_taking_no_epilogue_reaches_its_bare_cutlass_launch(monkeypatch):
     """A biased bfloat16 Dense whose run names CUTLASS on an H100 (a stand-in wheel's trace,
-    `test_grouped_cutlass._stand_in_cutlass`), which takes no epilogue: its dispatch asks the hooked launch
+    `_stand_in_cutlass`), which takes no epilogue: its dispatch asks the hooked launch
     (`gemm.epilogue_capable`), which CUTLASS is not, and its forward reaches CUTLASS's bare FFI call, which
     reads no bias, the bias added after it, no refusal raised."""
     from reference_error import equations
-    from test_grouped_cutlass import _stand_in_cutlass
 
     from dew.nn.kernels import generation
 
