@@ -118,7 +118,9 @@ def test_a_loop_over_shared_keys_and_values_computes_its_parts_lifetimes():
         return jax.jit(lambda variables, ids, cotangent:
                        with_gradients(lambda v: forward(v, ids))(variables, cotangent))
 
-    drawn = with_logit_cotangent(draw, twice.vocab_size, 0xE94)
+    # Eight rows of sixteen tokens: its head norms' scales sum their gradient over each head's tokens, which
+    # at two rows of twelve left the paired ratio of its key norm's unresolved on 0.12.2.post9.
+    drawn = with_logit_cotangent(model_draw(once, (8, 16), once.vocab_size), twice.vocab_size, 0xE94)
     assert_as_exact(pulled(twice.apply), pulled(unrolled(twice)), drawn, "a sharing loop's backward",
                     seeds=SEEDS["sharing backward"],
                     truth_fn=pulled(unrolled(twice.clone(dtype=jnp.float64))))
