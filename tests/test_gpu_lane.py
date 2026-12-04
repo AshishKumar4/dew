@@ -235,8 +235,8 @@ def overlapping(runs: list[list[str]]) -> int:
     return max(sum(began <= moment < ended for began, ended in spans) for moment, _ in spans)
 
 
-def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_files(ci, tmp_path, monkeypatch,
-                                                                                      cache_worker):
+def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_files(
+        ci, tmp_path, monkeypatch, cache_worker):
     url, stored, _ = cache_worker
     names = gpu_lane_at(tmp_path, monkeypatch, url, 2)
     interpreter(tmp_path, "3.12")
@@ -244,7 +244,8 @@ def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_f
     gib = 2 ** 30
     for name in names:
         key = ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class())
-        stored["/" + key] = json.dumps({"key": None, "depends": [name], "peak": gib, "shares": 0, "pools": 0}).encode()
+        record = {"key": None, "depends": [name], "peak": gib, "shares": 0, "pools": 0}
+        stored["/" + key] = json.dumps(record).encode()
     monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({name: [8 * gib, 25 * gib] for name in names}))
     out = tmp_path / "verdict.json"
     assert ci.gpu_lane("3.12", names, out, cache="off", processes=2, deadline=600.0) == 0
