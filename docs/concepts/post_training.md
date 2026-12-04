@@ -318,7 +318,7 @@ The input dataset yields integer `task_id` rows. Your environment factory receiv
 
 `SubprocessEnvironment(command, limits)`, in `dew.rl.sandbox`, is one environment factory you can use. It starts the argv `command` in its own session and temporary directory and exchanges JSON lines with it. A `reset` message holds the episode identity, and a `step` message holds the action's context, tokens, termination flag and policy step. Each reply has `context`, `status` and `detail`, and an optional number `reward`, the step's reward (`Observation.reward`).
 
-`SandboxLimits` sets RLIMIT_CPU and RLIMIT_AS in the worker, and a wall-clock deadline per session and a message size cap in the parent. On exit, Dew kills the worker's process group, and the worker gets SIGKILL if the parent dies. The worker runs with the caller's OS permissions and has no filesystem or network isolation, so untrusted code needs an outer sandbox. `tests/test_sandbox.py` runs a real worker through round trips, a hang, an exceeded memory limit, a crash, malformed output, parent death and a full `EpisodeCollector` cohort.
+`SandboxLimits` sets RLIMIT_CPU and RLIMIT_AS in the worker, and a wall-clock deadline per session and a message size cap in the parent. On exit, Dew kills the worker's process group, and the worker gets SIGKILL if the parent dies. The worker runs with the caller's OS permissions and has no filesystem or network isolation, so untrusted code needs an outer sandbox. `tests/test_sandbox.py::test_parent_death_kills_the_worker` verifies parent-death cleanup. The former hang, memory-limit, malformed-output and cohort round-trip cases were cut.
 
 `Observation.status` tells apart running, completed, truncated, cancelled and error outcomes. Model EOS ends an action, and the environment decides when the episode ends. A response that hits its token limit without EOS is recorded as truncated and is not sent to a tool. A context longer than `max_prompt_tokens` also truncates the episode, without cutting off the input already recorded. `max_turns` limits the number of model calls.
 
@@ -336,9 +336,9 @@ Each episode records an internal origin identity of the collection that drew it,
 
 Both asyncio and concurrent-futures cancellations raise `EpisodeCancelled` with `CANCELLED` status. The original cancellation object is kept as its `__cause__`, and the environment exits under that original exception before the wrapper is raised. Cancelled observations that the environment returns itself have no source exception.
 
-`tests/test_tool_episodes.py` trains a small policy that samples a call to a square tool, receives the computed result and samples a final answer. It checks categorical gradients on actions only, raw and behavior probabilities, resource cleanup, failures and cancellation, and that Trainer updates match with and without a checkpoint restore. These tests run offline and check the lifecycle and the numbers. They do not show that a remote sandbox works.
+`tests/test_tool_episodes.py` verifies improved answer probability after training and exact checkpoint continuation, and that failures or cancellation leave the committed checkpoint intact. Those are local worker tests, not action-only gradient, full resource cleanup or remote sandbox parity checks.
 
-`tests/test_episode_pool.py` runs two real CPU processes with different episode turn counts. Their actions, likelihoods, packed arrays and updated parameters exactly match a single-process run on the same two global devices. It also runs a tool failure on one rank and a mismatched cohort configuration. Both end on all ranks together, without leaking any open environments.
+`tests/test_episode_pool.py` verifies that inconsistent cohort settings fail before opening environments. The two-process numerical equivalence and one-rank tool failure cases were cut.
 
 The lifecycle matches the responsibilities in [verl BaseTool](https://github.com/volcengine/verl/blob/main/verl/tools/base_tool.py): create, execute, calculate reward and release. verl's [multi-turn guide](https://verl.readthedocs.io/en/latest/sglang_multiturn/multiturn.html) describes assistant-only masks and warns about differences caused by retokenization. Dew keeps each actual model call instead of rebuilding sampled tokens from message deltas. A remote sandbox adapter would also have to handle creation, timeout policy and termination, as the [E2B Python SDK](https://github.com/e2b-dev/E2B/blob/main/packages/python-sdk/e2b/sandbox_sync/main.py) does. Dew bundles neither an E2B client nor a verl runtime adapter. `SubprocessEnvironment` covers only the local case with resource limits. For single-shot verification, `SandboxFleet` with `ContainerRunner` runs each program in a network-less container; see [asynchronous RLVR](#asynchronous-rlvr).
 
@@ -352,7 +352,7 @@ A native row keeps its own `min_global_steps` and `max_global_steps`, and Dew wr
 
 Live, imported and journal-restored draws all go through the same validation (`Draw`): a nonempty context, nonnegative integer token ids (booleans excluded), aligned finite likelihoods, and a termination flag that agrees with the configured EOS. Tokens after EOS are refused. Checking the upper bound against the vocabulary is left to the caller, which knows the model.
 
-`tools/verl_interop_reference.py` writes the fixtures `tests/test_verl_interop.py` reads from verl revision `12ebe0cb4d300c58449fb6c675379e8700015c51`, run in an isolated environment: four rows of verl's `gsm8k_tool_agent_loop.py` parquet and two `AgentLoopOutput` dumps with their `as_dict()` tensors. One is a tool loop with routed experts. The other is a video turn whose `mm_processor_output` comes from `build_sglang_video_payload`. The test imports and re-exports verl's rows unchanged, and checks that packing matches verl's tensor mapping. `presets.prompts` reads the verl parquet's `reward_model.ground_truth`, keeps `tools_kwargs` inside `extra_info`, carries `ability` there too, beside them, for the reward, and reads and drops `agent_name`. Dew does not import torch or verl at runtime.
+`tools/verl_interop_reference.py` records data from verl revision `12ebe0cb4d300c58449fb6c675379e8700015c51`; no current test imports and re-exports its parquet and `AgentLoopOutput` fixtures. `tests/test_chain_boundaries.py::test_prompt_encoding_passes_unread_catalog_fields_through` instead verifies synthetic ground truth, ability and retained unread catalog fields. This is not evidence for verl tensor packing or distributed execution.
 
 ### Episode journal
 
@@ -360,7 +360,7 @@ Set `EpisodeCollector(..., journal=EpisodeJournal("run/episodes"))`, or `Rollout
 
 Recovery restores completed turns with their exact contexts, raw and behavior likelihoods, rewards and environment snapshots. Pending draws are saved before the tool runs and reused after a crash. A completed turn is committed before the next tool call or training update. An external effect that happens between a pending record and its completed commit can run twice, so the environment must use the episode identity and action to make such effects idempotent. The journal does not promise that arbitrary external effects happen exactly once, and it cannot resume in the middle of a tool call.
 
-Use one journal directory per run. Recovery checks task identities, sampling controls, topology, training clocks, the key and a digest of the local policy shards. Computing that digest reads the local weights once per collection. The journal refuses concurrent writers, and refuses a different policy at the same clocks. SQLite commits in FULL synchronous mode keep turn boundaries intact. `tests/test_episode_recovery.py` kills a real two-device training process while a subprocess tool call is pending, restores it, and gets identical sampled actions and updated parameters. Its audit log confirms that each completed square call ran once.
+Use one journal directory per run. Recovery checks task identities, sampling controls, topology, training clocks, the key and a digest of the local policy shards. Computing that digest reads the local weights once per collection. The journal refuses concurrent writers, and refuses a different policy at the same clocks. SQLite commits in FULL synchronous mode keep turn boundaries intact. The earlier SIGKILL/resume and exactly-once tool-call audit test was cut. The remaining `tests/test_episode_recovery.py` case checks how interactors and batched rewards are recorded, not interruption during an active tool call.
 
 ## Asynchronous RLVR
 
@@ -457,7 +457,7 @@ A reward is a `Reward` callable, `(completion, record) -> float`, that the recip
 
 `MathReward()` in `dew.rl.sandbox` reads the last `\boxed{}` answer and compares it with the record's reference as an exact rational, so `0.5`, `1/2` and `\frac{1}{2}` agree. `PromptSource` scores each completion on a thread pool as its draw finishes, so verification overlaps generation and the update.
 
-`tests/test_rollout_scheduler.py` runs a `Trainer` with lag through multi-turn environments on the native server, retries the samples whose sandboxed environments ran past their wall clock, and stops on a non-finite reward. `tests/test_distribution.py` runs the scheduler on a two-process pool against one process (`tests/scheduler_worker.py`). No test exercises `oversample`, `admit` or resume. `tests/test_rollout_sources.py` checks both sources' statuses, Dew's own sandbox past its wall clock, contract errors and cancellation. `tests/test_rollout_servers.py` checks the vLLM and SGLang requests and responses against each engine's wire format, the version of a draw in flight across a push, a safetensors reload read back by `Pretrained.load`, and reloads refused on both engines, by status or by a 200 that says `success: false`.
+`tests/test_examples.py::test_train_rlvr_turns_smoke_trains_through_environment_source` runs a local lagged rollout. `tests/test_rl_methods.py` checks DAPO resumption and admission. The scheduler’s sandbox-deadline, non-finite reward and one-vs-two-process parity tests were cut, as were the vLLM/SGLang wire, in-flight version and safetensors reload witnesses. `tests/test_rollout_servers.py` still exercises emulated NCCL push and refusal.
 
 ## Sessions and packed rows
 
@@ -491,7 +491,7 @@ Without `old_log_probs`, the corrections follow verl's bypass mode. The band and
 | `geometric_mask=(lo, hi)` | Same with the mean k1 | `seq_mean_k1` |
 | `sampling_temperature=T` | Scores sampled ids at temperature `T`, after any softcap, and over their `support_ids` when present | slime `_build_topp_keep_mask` |
 
-Whenever behavior likelihoods are present the loss reports `mismatch/kl`, `mismatch/k3_kl` and `mismatch/ess`, and each mask reports the share of trainable tokens it removed. `tests/test_packed_grpo.py` checks that packed GRPO equals GRPO over the unmerged chains, one call per row, gradients included.
+Whenever behavior likelihoods are present the loss reports `mismatch/kl`, `mismatch/k3_kl` and `mismatch/ess`, and each mask reports the share of trainable tokens it removed. `tests/test_packed_grpo.py::test_packed_grpo_computes_per_call_grpo_on_the_unmerged_chains` checks packed versus unmerged per-call losses and gradients for PPO and CISPO, not GSPO.
 
 Before training a new model family or harness setting, run `tools/audit_template.py template --tokenizer <name>` to see whether its chat template keeps histories append-only, and `tools/audit_template.py sessions traces.jsonl` to measure calls per chain on recorded sessions. The audit takes the sampled turn to be what the template writes for a final assistant turn, so it checks each family's own tool-call and reasoning syntax.
 
@@ -635,7 +635,7 @@ Trained 2 steps in 0:00:02: first step after 1.61 s, then 23.8 step/s
 PPO updates: 2
 ```
 
-`tools/parity_ppo.py` records installed verl's GAE, clipped policy and value losses and autograd gradients at revision `d040717b21af2e23e8e789a3e354cff2394ae2de`. `tests/test_ppo.py` checks those tensors, the complete Objective loss and parameter gradients, and a two-update run that changes the policy and critic weights, lowers the critic error and keeps the policy reference fixed. Removing the critic, KL or policy-clipping term makes the composite reference comparison fail.
+`tools/parity_ppo.py` records verl GAE, clipped policy/value losses and gradients at `d040717b21af2e23e8e789a3e354cff2394ae2de`. The tests comparing those tensors, the full objective and parameter gradients, and critic progress across two updates were cut; the recorder is not a current parity test.
 
 ## Flow-GRPO
 

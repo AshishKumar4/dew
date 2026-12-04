@@ -27,7 +27,7 @@ import jax
 from dew._builds import dew_cache_dir
 from dew._devices import apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
 from dew._facts import Held, recording, replay, still
-from dew._files import is_uri, write_atomically
+from dew._files import is_uri, write_atomically, written_once
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
@@ -123,7 +123,10 @@ def default_compilation_cache_dir() -> str:
     """
     if jax.config.jax_compilation_cache_dir:
         return jax.config.jax_compilation_cache_dir
-    return os.path.join(dew_cache_dir(), 'xla', f"python{sys.version_info.major}.{sys.version_info.minor}")
+    minor = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    if root := os.environ.get("DEW_XLA_CACHE_ROOT"):
+        return os.path.join(root, f"jax-{jax.__version__}", f"jaxlib-{_jaxlib()}", minor)
+    return os.path.join(dew_cache_dir(), 'xla', minor)
 
 
 def kept_beside(name: str, *, variable: str | None = None, configured: bool = False) -> Path | None:
@@ -159,15 +162,20 @@ def read_kept(path: Path) -> JSON | None:
         return None
 
 
-def keep(path: Path, record: JSON, what: str) -> None:
-    """`record` kept at `path`, whole or not at all (`write_atomically`). A directory that cannot be
+def keep(path: Path, record: JSON, what: str, *, once: bool = False) -> None:
+    """`record` kept at `path`, whole or not at all (`write_atomically`), or, `once`, where no record is
+    there alone, never replacing one another process may be reading (`written_once`: a name that states
+    its record's contents, in a directory processes on many machines share). A directory that cannot be
     written, such as a read-only home or a file where the directory would be, keeps nothing: the miss is
     logged naming `what`, and a later process makes the record again."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        write_atomically(path, json.dumps(record, sort_keys=True))
+        (written_once if once else write_atomically)(path, json.dumps(record, sort_keys=True))
     except OSError as refused:
         _log.warning("%s is not kept at %s (%s): a later process makes it again", what, path, refused)
+
+
+_LOCAL_CACHE_LIMIT: int | None = None
 
 
 _UNCACHED = threading.RLock()
@@ -207,8 +215,18 @@ def enable_compilation_cache(path: str):
     from jax.experimental.compilation_cache import compilation_cache
 
     os.makedirs(path, exist_ok=True)
+    global _LOCAL_CACHE_LIMIT
     with _UNCACHED:
         moved = jax.config.jax_compilation_cache_dir not in (None, path)
+        if (root := os.environ.get('DEW_XLA_CACHE_ROOT')) and Path(path).is_relative_to(root):
+            # Retention is a maintenance operation, never a concurrent reader/writer's eviction.
+            if _LOCAL_CACHE_LIMIT is None:
+                _LOCAL_CACHE_LIMIT = jax.config.jax_compilation_cache_max_size
+            jax.config.update('jax_compilation_cache_max_size', -1)
+        elif _LOCAL_CACHE_LIMIT is not None:
+            if jax.config.jax_compilation_cache_max_size == -1:
+                jax.config.update('jax_compilation_cache_max_size', _LOCAL_CACHE_LIMIT)
+            _LOCAL_CACHE_LIMIT = None
         jax.config.update('jax_compilation_cache_dir', path)
         if moved:
             # JAX settles its cache at the process's first compile and keeps it; `reset_cache` forgets

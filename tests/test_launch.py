@@ -91,6 +91,52 @@ def test_a_ranks_lines_reach_the_launch_while_the_rank_runs():
         launch.wait(timeout=60)
 
 
+# Each rank answers for its stacks as a Dew run's ranks do (`faults.owned`), says so in a file, and waits;
+# rank 1, once rank 0 has answered, logs XLA's rendezvous warning of a device thread it has waited for.
+STUCK_RANK = ("import os, pathlib, sys, time\n"
+              "from dew.training import faults\n"
+              "faults.owned()\n"
+              "rank, folder = os.environ['DEW_PROCESS_ID'], pathlib.Path(sys.argv[1])\n"
+              "(folder / f'answered{rank}').write_text('')\n"
+              "while rank == '1' and not (folder / 'answered0').exists():\n"
+              "    time.sleep(0.1)\n"
+              "if rank == '1':\n"
+              "    print('W1203 rendezvous.cc:439] This thread has been waiting for `first call to "
+              "collective operation` for 20 seconds and may be stuck.', file=sys.stderr, flush=True)\n"
+              "time.sleep(600)\n")
+
+
+def test_a_launch_whose_rank_may_be_stuck_writes_every_ranks_stacks(tmp_path):
+    """XLA's warning that a device thread may be stuck, in any rank's output, has the launch write every
+    rank's stacks into its own before XLA aborts the ranks (`StackWatch`): each rank's Python stacks, every
+    thread's, which it writes on its signal (`faults.answers_stacks`), its main thread blocked as one in a
+    collective is; and its native stacks, every OS thread's, read from outside it by the reader it started
+    beside it, the one process it allows to trace it (2026-12-03: a two-node start's ranks waited 40 s at
+    their first collective and were aborted, and nothing named the thread each device waited on)."""
+    launch = launcher("--processes-per-host", "2", "--port", "1", "--",
+                      sys.executable, "-c", STUCK_RANK, str(tmp_path))
+    seen: list[str] = []
+    deadline = time.monotonic() + 120
+
+    def read(rank: int) -> tuple[bool, bool]:
+        lines = [line for line in seen if line.startswith(f"[{rank}] ")]
+        python = any("(most recent call first)" in line for line in lines)
+        native = any(line.startswith(f"[{rank}] native stacks of pid") for line in lines)
+        dumped = [line for line in lines if line.startswith(f"[{rank}] | ")]
+        return python, native and any("<module>" in line for line in dumped)
+
+    try:
+        while not all(all(read(rank)) for rank in (0, 1)):
+            left = max(0.0, deadline - time.monotonic())
+            seen.append(drained(launch).line(len(seen), timeout=left).rstrip())
+    except TimeoutError:
+        pytest.fail(f"both ranks' stacks had not arrived after 120 s: {[read(rank) for rank in (0, 1)]}; "
+                    f"the launch printed {seen[-60:]}")
+    finally:
+        launch.send_signal(signal.SIGTERM)
+        launch.wait(timeout=60)
+
+
 # ssh -tt as the launcher runs it, to a host that is this machine: the remote command runs under a
 # terminal of its own whose input is ssh's, and closing the connection, as ssh exiting does, hangs that
 # terminal up.

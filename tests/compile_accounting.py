@@ -31,6 +31,12 @@ class CompileAccounting:
         monitoring.register_scalar_listener(self.begin)
         monitoring.register_event_duration_secs_listener(self.end)
 
+    def misses(self) -> int:
+        """Completed or in-flight eligible misses in this pytest process, not other workers' cache writes."""
+        with self.lock:
+            return self.eligible - self.hits
+
+
     def cache_event(self, event, **_):
         if os.getpid() != self.pid or not event.startswith(CACHE):
             return

@@ -133,22 +133,23 @@ def test_a_decision_run_started_from_a_native_release_trains_records_it_and_answ
     assert answer.probabilities.shape == (3,) and np.all(answer.probabilities > 0)
 
 
-def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_whose_caches_lack_its_releases(
+def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_releases_and_its_source(
         tmp_path, monkeypatch):
     """A decision run started from a saved decision run (`--pretrained <run>`) reads its tokenizer within its
-    source's release, a key under its training host's Dew cache, which each step's record names beside the
-    saved run that release holds (`RELEASE_SOURCES`, the release's own `HELD_FILE`). Resumed on another host,
-    whose cache lacks it, the run trains on, reading its own release of the source, and every step serves on
-    a third host lacking both, by each reader of a run (`Decide.from_run`, `dew.pipeline`), as it served
-    where it trained: the pin they share writes this host's release of the same saved run
-    (`SavedRun.pinned`, `releases_here`), where the record's paths raised Hugging Face's repo-id error. On a
-    host that lacks the saved run too, a reader of the weights alone (`dew.checkpoints.averaged`) reads them,
-    and a reader that opens the record's paths is refused, naming the saved run. An export of it to a store
-    is refused before its pin writes any release (train 1478's review, P-F3)."""
+    source's release, a key under its training host's Dew cache, and holds that tokenizer's copy itself
+    (`tokenizer_files`, `hold_tokenizer`), so its steps list no release (`RELEASE_SOURCES`): resumed on
+    another host, whose cache lacks it, the run trains on, and every step serves on a third host lacking it,
+    by each reader of a run (`Decide.from_run`, `dew.pipeline`), as it served where it trained. On a host
+    that lacks the saved run too, each step serves still, its tokenizer read from the run (row 15377: the
+    release was rebuilt from the whole saved run first, 30 GB on a fresh host), and a step an earlier save
+    wrote listing the release (`releases_here`) resolves there without the saved run alike; a reader of the
+    weights alone (`dew.checkpoints.averaged`) reads them. An export of it to a store is refused before its
+    pin writes any release (train 1478's review, P-F3)."""
     from dew.checkpoints import averaged
+    from dew.data.text import tokenizer_for
     from dew.decision import Choice, Decide
     from dew.inference.loading import pipeline
-    from dew.interop.saved_sources import HELD_FILE, RELEASE_SOURCES, RELEASES
+    from dew.interop.saved_sources import HELD_FILE, RELEASE_SOURCES, RELEASES, releases_here
 
     def cache(name: str) -> Path:
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / name))
@@ -162,9 +163,13 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_whose_caches
     trained(run, tmp_path, "second", trainer={"checkpoint_final": True})
     second = str(tmp_path / "runs" / "second")
     held = {"run": str(source), "step": SavedRun.pinned(str(source)).step, "ema": None}
-    (release,) = SavedRun.at(second, 1).record[RELEASE_SOURCES]
-    assert Path(release).parent == trained_on
-    assert json.loads((Path(release) / HELD_FILE).read_text()) == held
+    record = SavedRun.at(second, 1).record
+    # Its tokenizer within the source's release, which the run holds a copy of, so it lists no release.
+    (release,) = [path for path in Path(str(record["tokenizer"])).parents if path.parent == trained_on]
+    assert json.loads((release / HELD_FILE).read_text()) == held
+    assert RELEASE_SOURCES not in record
+    # A step as a save before the run held its tokenizer's release apart listed it.
+    listed = {**record, RELEASE_SOURCES: {str(release): held}}
     team = Choice("Which team?", {"billing": "payments", "technical": "outages", "sales": "pricing"})
 
     def answered(task) -> np.ndarray:
@@ -175,8 +180,7 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_whose_caches
     shutil.move(trained_on.parent.parent, tmp_path / "kept")
     resumed_on = cache("resuming_host")
     trained(run, tmp_path, "second", trainer={"steps": 2, "checkpoint_final": True})
-    (later,) = SavedRun.at(second, 2).record[RELEASE_SOURCES]
-    assert Path(later).parent == resumed_on
+    assert RELEASE_SOURCES not in SavedRun.at(second, 2).record
     stepped = answered(Decide.from_run(second, step=2))
     # A third host, lacking both releases: each step serves as it did, by each reader.
     cache("serving_host")
@@ -192,17 +196,21 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_whose_caches
     with pytest.raises(ValueError):
         main(["export", second, "memory://refused-export"])
     assert not exporting.exists() or not any(exporting.iterdir())
-    # A host lacking the saved run too: a reader of the weights alone reads them, and one that opens the
-    # record's paths is refused, naming the saved run.
+    # A host lacking the saved run too: each step serves from the tokenizer the run holds, a step listing
+    # the release resolves without the saved run, and a reader of the weights alone reads them.
     shutil.move(source, tmp_path / "moved")
-    cache("bare_host")
+    bare = cache("bare_host")
+    np.testing.assert_array_equal(answered(Decide.from_run(second, step=1)), served)
+    np.testing.assert_array_equal(answered(pipeline(second, step=2)), stepped)
+    resolved = releases_here(listed, run=second)
+    assert resolved["tokenizer"] == record["tokenizer"]
+    assert tokenizer_for(str(resolved["tokenizer"]), files=resolved["tokenizer_files"],
+                         held=second).pinned.files == record["tokenizer_files"]
+    assert not bare.exists() or not any(bare.iterdir())
     # The run averaged with itself: its weights in fp32.
     soup = averaged([second, second], step=1)
     leaves_alike(soup.variables["params"], jax.tree.map(lambda leaf: np.asarray(leaf, np.float32),
                                                         SavedRun.at(second, 1).variables(ema=None)["params"]))
-    with pytest.raises(FileNotFoundError) as refused:
-        Decide.from_run(second, step=1)
-    assert str(source) in str(refused.value)
 
 
 @attending("xla")
@@ -613,3 +621,43 @@ def test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen(tmp_pat
     assert FROZEN in from_adapted.variables
     factors = sum(leaf.size for leaf in jax.tree.leaves(adapter.variables["params"]))
     assert 0 < sum(leaf.size for leaf in jax.tree.leaves(from_adapted.variables["params"])) == factors
+
+
+def test_a_decision_run_whose_backbone_loops_starts_the_next_from_its_loop_and_refuses_its_export(
+        tmp_path, monkeypatch):
+    """A decision run whose backbone runs a loop no family's layout holds (an implicit loop over its whole
+    stack, its θ a parameter of its own, which Laya's config cannot state) starts a run naming it
+    (`--pretrained <run>`) from its native release as from its task (`PretrainedDecision.of`): the backbone
+    looped as it trained, every parameter the first run's final one, its loop's trained θ among them. Its
+    release bundle is laid out as the decoder the loop repeats, carrying the looped model
+    (`PretrainedDecoder.carrying`), and its export, which would write that decoder without its loop, is
+    refused, the decoder alone being one a family writes. A bundle of a looped backbone was refused as it
+    was built, so no run could start from such a run."""
+    from dew.decision.sources import PretrainedDecision
+    from dew.inference.tasks import saved_model
+    from dew.interop import Pretrained
+    from dew.interop.decoder_parts import ExportRefused
+    from dew.interop.layouts import Unwritable, source_layout
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    loop = Loop(2, implicit=True, step_norm=False)
+    first = dataclasses.replace(decision(tmp_path, drawn=False), loop=loop, calibrate=False)
+    state, _ = trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
+    source = tmp_path / "runs" / "first"
+    looped = saved_model(SavedRun.pinned(str(source)).record, None).build()
+    assert looped.loop == loop and isinstance(source_layout(looped), Unwritable)
+    (theta,) = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(state.variables["params"])
+                if "loop_theta" in jax.tree_util.keystr(path)]
+    assert np.any(np.asarray(theta) != 0)
+    # The run states no loop of its own: its backbone loops as its start does.
+    run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"],
+                                default=dataclasses.replace(first, loop=None))
+    started = run.prepare()
+    assert started.objective.model.backbone.loop == loop
+    leaves_alike(started.objective.init(jax.random.key(0))["params"], state.variables["params"])
+    released = Pretrained.load(str(source))
+    assert isinstance(released, PretrainedDecision) and released.model.loop == loop
+    with pytest.raises(ExportRefused):
+        released.export()
+    assert not isinstance(source_layout(released.model.with_loop(None)), Unwritable)

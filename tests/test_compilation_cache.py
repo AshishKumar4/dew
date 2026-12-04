@@ -1,5 +1,4 @@
-"""A process Dew readies for training keeps JAX's persistent compilation cache under the user's
-cache directory, unless JAX's own switch turns it off (`dew._cache.persist_compilations`)."""
+"""Native JAX cache reuse across fresh interpreters."""
 
 def test_real_persistent_cache_events_distinguish_a_cold_compile_from_a_warm_load(tmp_path):
     import json
@@ -13,15 +12,22 @@ from pathlib import Path
 import jax
 from compile_accounting import CompileAccounting
 observer = CompileAccounting(Path(sys.argv[1]))
+from dew._cache import enable_compilation_cache, default_compilation_cache_dir
+enable_compilation_cache(default_compilation_cache_dir())
+assert jax.config.jax_compilation_cache_max_size == -1
 compiled = jax.jit(lambda x: x * 3 + 7).lower(jax.ShapeDtypeStruct((), 'float32')).compile()
 assert float(compiled(2.0)) == 13
+enable_compilation_cache(str(Path(sys.argv[1]) / 'local'))
+assert jax.config.jax_compilation_cache_max_size == 256
 observer.finish()
 """
     env = {**os.environ, "JAX_PLATFORMS": "cpu", "JAX_ENABLE_COMPILATION_CACHE": "true",
-           "JAX_COMPILATION_CACHE_DIR": str(tmp_path / "cache"),
+           "DEW_XLA_CACHE_ROOT": str(tmp_path / "shared"), "JAX_COMPILATION_CACHE_MAX_SIZE": "256",
            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
-           "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1", "PYTHONPATH": str(Path(__file__).parent)}
+           "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+           "PYTHONPATH": os.pathsep.join(map(str, (Path(__file__).parents[1]/"src", Path(__file__).parent)))}
     receipts = []
+    env.pop("JAX_COMPILATION_CACHE_DIR", None)
     for phase in ("cold", "warm"):
         directory = tmp_path / phase
         subprocess.run([sys.executable, "-c", program, str(directory)], env=env, check=True, timeout=60)

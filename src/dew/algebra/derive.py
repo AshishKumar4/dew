@@ -63,7 +63,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._cache import ALGEBRA, unintercepted
 from dew._facts import Facts, Held, recording, replay
-from dew.algebra import _bind, cost, derive_moments, extract, program, rules, stored, terms
+from dew.algebra import _bind, cost, derive_moments, engine, extract, records, rules, stored, terms
 from dew.algebra.cost import Work
 from dew.algebra.derive_moments import (
     MOMENT_SSA,
@@ -80,7 +80,6 @@ from dew.algebra.derive_moments import (
 from dew.algebra.forms import Accumulated, Added, Derived, Merged, Refused, evaluated, evaluator, inlined
 from dew.algebra.terms import Term
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import report as kernel_report
 
 Axes = tuple[str, ...]
 
@@ -750,7 +749,7 @@ class _Forms:
     outputs: tuple[Term | None, ...]
     walked_leaves: frozenset[int]
     consts: tuple
-    report: program.AlgebraReport
+    report: engine.AlgebraReport
     accumulated: tuple[tuple[Term | None, Term, Term] | None, ...] = ()
     """Each reduction's step as a mainloop's accumulator takes it (`rescaled_by`): its row factor (None for a
     sum that takes no rescale), the tile product's weights and values, extracted with the forms; None for a
@@ -793,10 +792,10 @@ FORMS_HELD = 64
 meshes, targets, numerics and tile shapes, each a saturation's seconds to derive again."""
 
 
-def derive(declaration: Reduction, *, accurate: bool, saturation: program.Saturation) -> Derived:
+def derive(declaration: Reduction, *, accurate: bool, saturation: engine.Saturation) -> Derived:
     """`declaration`'s monoid forms along its walked axis (the module's account), saturated beside the
     engine's sets `accurate` admits under `saturation`'s limits, each tile shape's rewrite in the kernel
-    report (`report.rewrites`); refused (`Refused`) where a form keeps a reading no rule rewrites."""
+    report (`records.rewrites`); refused (`Refused`) where a form keeps a reading no rule rewrites."""
     names = tuple(declaration.operands)
     walked_axes = {name: axes.index(declaration.walked) for name, axes in declaration.operands.items()
                    if declaration.walked in axes}
@@ -810,7 +809,7 @@ def derive(declaration: Reduction, *, accurate: bool, saturation: program.Satura
     def derived_at(keyed: tuple) -> _Forms:
         shapes = {name: (shape, dtype) for name, shape, dtype in keyed}
         made = _derived(declaration, names, walked_axes, shapes, accurate, saturation, classes)
-        kernel_report.record_rewrite(made.report)
+        records.record_rewrite(made.report)
         return made
 
     def forms(shapes: Mapping) -> _Forms:
@@ -939,7 +938,7 @@ def _traced(declaration: Reduction, names: tuple[str, ...], shapes: Mapping) -> 
 
 
 def _derived(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
-             shapes: Mapping, accurate: bool, saturation: program.Saturation,
+             shapes: Mapping, accurate: bool, saturation: engine.Saturation,
              classes: collections.OrderedDict | None = None) -> _Forms:
     """The forms at one tile's `shapes` (the module's account): its class's (`_classed`: the forms derived at
     the class's canonical sizes, held in `classes` by the class, bound at these), where a caller holds its
@@ -970,7 +969,7 @@ class _Tile:
     closed: jcore.Jaxpr
     region: terms.Region
     accurate: bool
-    saturation: program.Saturation
+    saturation: engine.Saturation
     began: float
     facts: Facts
     """The facts the tile's trace read (`_facts.recording`): what a class its own sizes seed holds."""
@@ -993,7 +992,7 @@ class _Tile:
 
 def _traced_tile(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
                  shapes: Mapping, closed: jcore.Jaxpr, region: terms.Region, accurate: bool,
-                 saturation: program.Saturation, began: float, facts: Facts) -> _Tile:
+                 saturation: engine.Saturation, began: float, facts: Facts) -> _Tile:
     """A tile of `region` as traced (`_Tile`), its tables counted before any derivation appends to them."""
     return _Tile(declaration, names, walked_axes, shapes, closed, region, accurate, saturation, began, facts,
                  (len(region.params), len(region.literals), len(region.shapes)))
@@ -1022,20 +1021,20 @@ def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict 
     made = _derived_afresh(declaration, names, tile.walked_axes, tile.closed, tile.region, admitted,
                            tile.saturation, tile.began)
     if name is None:
-        kernel_report.record_stored("unstorable")
+        records.record_stored("unstorable")
         return made, None
     return made, stored.stored(name, made.region, *tile.traced, _encoded(made))
 
 
 def _derived_afresh(declaration: Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int], closed,
-                    region: terms.Region, admitted: tuple[rules.Rules, ...], saturation: program.Saturation,
+                    region: terms.Region, admitted: tuple[rules.Rules, ...], saturation: engine.Saturation,
                     began: float) -> _Forms:
     """The forms of `region`, `declaration` traced (`closed`) at one tile, derived by saturation and
     extraction (`_derived`'s, where no store holds them), on a fresh e-graph whose rule sets, the ones its
-    saturations run, are declared once a thread (`program.fresh_graph`)."""
+    saturations run, are declared once a thread (`engine.fresh_graph`)."""
     derivation = _schedule_for(region, rescaled=declaration.rescale is not None)
     own = _sets()
-    with program.fresh_graph(derivation.walking, own.plain, rules.FACTS, derivation.shapes, own.floored,
+    with engine.fresh_graph(derivation.walking, own.plain, rules.FACTS, derivation.shapes, own.floored,
                              derivation.decoupled.ruleset, *(sets.ruleset for sets in admitted)) as graph:
         return _derived_on(graph, declaration, names, walked_axes, closed, region, admitted, saturation,
                            began, derivation)
@@ -1043,7 +1042,7 @@ def _derived_afresh(declaration: Reduction, names: tuple[str, ...], walked_axes:
 
 def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
                 walked_axes: Mapping[str, int], closed, region: terms.Region,
-                admitted: tuple[rules.Rules, ...], saturation: program.Saturation, began: float,
+                admitted: tuple[rules.Rules, ...], saturation: engine.Saturation, began: float,
                 derivation: _DerivationSchedule) -> _Forms:
     """`_derived_afresh`'s forms, derived on `graph`."""
     bound = _register(graph, region, closed, names, walked_axes, moments=derivation.moments)
@@ -1089,7 +1088,7 @@ def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
     facts = seq(rules.FACTS.saturate(), derivation.shapes.saturate(), derivation.walking.saturate(),
                 _sets().floored.saturate())
     _decoupled_through(graph, region, facts, derivation.decoupled)
-    saturated = program.saturate(graph, region, (*admitted, derivation.decoupled),
+    saturated = engine.saturate(graph, region, (*admitted, derivation.decoupled),
                                  saturation, facts)
     # Each step a rule wrote as a mainloop's accumulator or its own addition takes it, its parts extracted
     # with the forms.
@@ -1110,7 +1109,7 @@ def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
     if parts:
         bundle = Term.bundle(Vec[Term](*roots, *parts))
         graph.register(bundle)
-    chosen, after = program.extracted(graph, bundle, _priced(region, schedule), exact=declaration.exact,
+    chosen, after = engine.extracted(graph, bundle, _priced(region, schedule), exact=declaration.exact,
                                       checked=ALGEBRA.value.checked)
     held = iter(chosen[len(roots):])
     accumulated, added = [], []
@@ -1125,8 +1124,8 @@ def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
                          if not _written(form))
         raise Refused(f"no rule writes {unwritten} in the language: a walked reduction read other than by a "
                       "monoid or a decoupled exponent")
-    report = program.AlgebraReport(region.equations, tuple(saturated.fired), saturated.fired,
-                                   saturated.limits, saturated.iterations, program.node_count(graph),
+    report = engine.AlgebraReport(region.equations, tuple(saturated.fired), saturated.fired,
+                                   saturated.limits, saturated.iterations, engine.node_count(graph),
                                    saturated.limited, before.value, after.value, time.perf_counter() - began)
     extra_pad = (None,) * (len(anchors) + 2 * len(scales))
     count = len(reductions) + len(anchors) + 2 * len(scales)
@@ -1213,7 +1212,7 @@ def _assembled(record: Mapping, *, decoded: stored._Decoded, value: Callable, re
     before, after = value(before), value(after)
     if not all(number is None or isinstance(number, numbers.Real) for number in (*floors, before, after)):
         raise ValueError("an entry whose floors or costs are not numbers")
-    report = program.AlgebraReport(equations, tuple(admitted), dict(fired), tuple(limits), iterations, nodes,
+    report = engine.AlgebraReport(equations, tuple(admitted), dict(fired), tuple(limits), iterations, nodes,
                                    limited, before, after, time.perf_counter() - began, reused=True)
 
     def parts(field: str, sides: tuple[int, ...], arity: int, optional: frozenset[int]) -> tuple:
@@ -1267,8 +1266,8 @@ def _shape_of(closed, region: terms.Region, parts: Hashable) -> _Shape | None:
     """`region`'s structure (`closed`'s, read beside `parts`, held as they are) with each extent past one a
     symbol, numbered as first read, and what the facts a derivation states read of its sizes beside them:
     each symbol's power of two (`rules.log2_of`), the order of their values (a table built in it,
-    `program._products`), each reduction's length's power and whether it counts exactly, and each product's
-    contracted length's power and whether it is at most 256 (`program.reduced`, `program.contracted`, the
+    `engine._products`), each reduction's length's power and whether it counts exactly, and each product's
+    contracted length's power and whether it is at most 256 (`engine.reduced`, `engine.contracted`, the
     facts' own); every other value its own.
     Two regions of one key differ in their sizes alone, and a derivation states of each the same facts but
     for its extents (an extent of none or one its own in the key), each rule reading an extent only as one
@@ -1293,7 +1292,7 @@ def _shape_of(closed, region: terms.Region, parts: Hashable) -> _Shape | None:
     params = [(name, {field: (tuple(symbol(size) for size in value)
                               if field in SIZED_PARAMETERS and value is not None else value)
                       for field, value in values.items()}) for name, values in params]
-    coarse = [(program.reduced(region, term), program.contracted(region, term)) for term, _ in region.shapes]
+    coarse = [(engine.reduced(region, term), engine.contracted(region, term)) for term, _ in region.shapes]
     held = list(sizes)
     stated = terms.plain_key((
         table, outputs, opaque, shaped, params, coarse, [max(size - 1, 0).bit_length() for size in held],
@@ -1404,7 +1403,7 @@ def _class_record(tile: _Tile, admitted: tuple[rules.Rules, ...], parts: Hashabl
     if there is tile:
         own.append(made)
     else:
-        kernel_report.record_rewrite(made.report)
+        records.record_rewrite(made.report)
     if record is not None:
         return record
     try:
@@ -1492,28 +1491,26 @@ def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: t
 
 
 def _param_move_facts(region: terms.Region) -> list:
-    """Build facts for how each parameter in `region.params` moves, reduces, or contracts axes."""
-    int_ = _bind.int_lit
+    """Build facts for how each parameter in `region.params` moves, reduces, or contracts axes, each of
+    indices alone (`_bind.fact`)."""
+    fact = _bind.fact
     facts = []
     for index, (primitive, params) in enumerate(region.params):
-        parameter = int_(index)
         declared = terms.OPERATIONS.get(primitive)
         kind = None if declared is None else declared.kind
         if kind in ("binary", "unary", "comparison", "cast"):
-            facts.append(keeps(parameter))
+            facts.append(fact(keeps, index))
         elif primitive is jax.lax.broadcast_in_dim_p:
             dims = tuple(int(d) for d in params["broadcast_dimensions"])
-            facts.extend(lays(parameter, int_(axis), int_(to)) for axis, to in enumerate(dims))
+            facts.extend(fact(lays, index, axis, to) for axis, to in enumerate(dims))
         elif primitive is jax.lax.transpose_p:
             permutation = list(params["permutation"])
-            facts.extend(lays(parameter, int_(axis), int_(permutation.index(axis)))
-                         for axis in range(len(permutation)))
+            facts.extend(fact(lays, index, axis, permutation.index(axis)) for axis in range(len(permutation)))
         elif primitive in (jax.lax.squeeze_p, jax.lax.reshape_p):
-            facts.extend(lays(parameter, int_(axis), int_(to))
-                         for axis, to in _moved(primitive, params, region, index))
+            facts.extend(fact(lays, index, axis, to) for axis, to in _moved(primitive, params, region, index))
         elif kind == "reduction":
             reduced = {int(axis) for axis in params["axes"]}
-            facts.extend(reduces(parameter, int_(axis), int_(axis - sum(r < axis for r in reduced)))
+            facts.extend(fact(reduces, index, axis, axis - sum(r < axis for r in reduced))
                          for axis in range(_rank_before(region, index, reduced)) if axis not in reduced)
         elif kind == "product":
             (left_contracted, right_contracted), (left_batch, right_batch) = params["dimension_numbers"]
@@ -1523,24 +1520,24 @@ def _param_move_facts(region: terms.Region) -> list:
             right_free = [axis for axis in range(right_rank) if axis not in right_contracted and
                           axis not in right_batch]
             for position, (left, right) in enumerate(zip(left_batch, right_batch, strict=True)):
-                facts.append(left_of(parameter, int_(int(left)), int_(position)))
-                facts.append(right_of(parameter, int_(int(right)), int_(position)))
+                facts.append(fact(left_of, index, left, position))
+                facts.append(fact(right_of, index, right, position))
             left_at = len(left_batch)
             right_at = left_at + len(left_free)
-            facts.extend(left_of(parameter, int_(axis), int_(left_at + position))
+            facts.extend(fact(left_of, index, axis, left_at + position)
                          for position, axis in enumerate(left_free))
-            facts.extend(right_of(parameter, int_(axis), int_(right_at + position))
+            facts.extend(fact(right_of, index, axis, right_at + position)
                          for position, axis in enumerate(right_free))
-            facts.extend(contracts_left(parameter, int_(int(axis))) for axis in left_contracted)
-            facts.extend(contracts_right(parameter, int_(int(axis))) for axis in right_contracted)
+            facts.extend(fact(contracts_left, index, axis) for axis in left_contracted)
+            facts.extend(fact(contracts_right, index, axis) for axis in right_contracted)
     return facts
 
 
 def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes, *,
               moments: bool = True) -> dict[Hashable, Term]:
-    """The facts the rules read that each parameter's own values state (the engine's, `program.stated`, and
+    """The facts the rules read that each parameter's own values state (the engine's, `engine.stated`, and
     the derivation's own), and each input's walked axis."""
-    bound = program.stated(graph, region)
+    bound = engine.stated(graph, region)
     int_ = _bind.int_lit
 
     def ref(term: Term) -> Term:
@@ -1549,11 +1546,8 @@ def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes, *
     facts = _least_facts(region, bound)
     facts.extend(_param_move_facts(region))
     # A scalar anchor's axis (`scales`' -1) is none, through every equation.
-    none = int_(-1)
-    for index in range(len(region.params)):
-        parameter = int_(index)
-        facts.extend((lays(parameter, none, none), reduces(parameter, none, none),
-                      left_of(parameter, none, none), right_of(parameter, none, none)))
+    facts.extend(_bind.fact(moves, index, -1, -1)
+                 for index in range(len(region.params)) for moves in (lays, reduces, left_of, right_of))
     for index in range(len(closed.jaxpr.constvars)):
         leaf = ref(Term.leaf(int_(index)))
         facts.extend((local(leaf), unwalked(leaf)))

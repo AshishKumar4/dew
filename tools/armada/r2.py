@@ -13,8 +13,7 @@ what a failure costs it, and whether to retry. What sends a request is a `Sender
 (`urllib_send`, a connection a request) by default, `KeptSend` (a connection a thread keeps), or the caller's
 own, such as a pooled one, which carries the same protocol.
 
-The standard library alone: tools/armada/ci.py imports it as its sibling and tests/remote_cache.py loads it by
-its path, both before any environment exists to import Dew from."""
+The standard library alone: the result-cache client also runs before a test environment is installed."""
 
 import contextlib
 import http.client
@@ -209,7 +208,7 @@ class _Answer:
 def urllib_send(method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float,
                 until: float | None = None) -> tuple[int, Mapping[str, str], Stream]:
     """The standard library's sender: a connection a request, following no redirect, which a caller that
-    runs before any environment exists (ci.py, remote_cache) can use. Its socket is held from the request
+    runs before any environment exists can use. Its socket is held from the request
     on, so each read of the answer's body waits as long as the `Body` reading it allows; the request whole
     ends by `until` (`_Guard`)."""
     parts = urllib.parse.urlsplit(url)

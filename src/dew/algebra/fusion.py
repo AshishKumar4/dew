@@ -258,27 +258,18 @@ class _BodyAnalysis:
 
 
 class _FitAnalysis:
+    """The fusion's own analyses of a fit's bodies (`fit_analysis`), each by its live owner
+    (`terms.fit_body_owner`): its reboxings share one."""
+
     def __init__(self):
         self.bodies: weakref.WeakKeyDictionary[jcore.Jaxpr, _BodyAnalysis] = weakref.WeakKeyDictionary()
-        self.wrapped: weakref.WeakValueDictionary[tuple, jcore.Jaxpr] = weakref.WeakValueDictionary()
-        self.aliases: weakref.WeakKeyDictionary[jcore.Jaxpr, weakref.ReferenceType[jcore.Jaxpr]] = (
-            weakref.WeakKeyDictionary())
-        self.aval_encodings: dict[int, tuple[Hashable, bytes]] = {}
-
-    def owner(self, body: jcore.Jaxpr) -> jcore.Jaxpr:
-        if (alias := self.aliases.get(body)) is not None and (owner := alias()) is not None:
-            return owner
-        # Attached constants are not in a body's structural digest. Its binders and effects are.
-        key = id(body.eqns), id(body.outvars), id(body.effects), tuple(body.constvars), tuple(body.invars)
-        if (owner := self.wrapped.get(key)) is None:
-            owner = self.wrapped[key] = body
-        self.aliases[body] = weakref.ref(owner)
-        return owner
 
     def of(self, body: jcore.Jaxpr) -> _BodyAnalysis:
+        from dew.algebra import terms
+
         if (found := self.bodies.get(body)) is not None:
             return found
-        owner = self.owner(body)
+        owner = terms.fit_body_owner(body)
         if (found := self.bodies.get(owner)) is None:
             found = self.bodies[owner] = _BodyAnalysis()
         self.bodies[body] = found
@@ -290,24 +281,16 @@ _FIT = _cache.untraced(contextvars.ContextVar[_FitAnalysis | None]("fit_algebra_
 
 @contextlib.contextmanager
 def fit_analysis() -> Iterator[None]:
-    """Share binder-level analysis while a fit lowers alternative rungs of its original trace."""
-    token = _FIT.set(_FitAnalysis())
-    try:
-        yield
-    finally:
-        _FIT.reset(token)
+    """Share binder-level analysis while a fit lowers alternative rungs of its original trace: its keys'
+    (`terms.fitting`) and the fusion's own."""
+    from dew.algebra import terms
 
-
-def fit_body_owner(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
-    """Live owner of a reboxed typed body's structural digest; never used to run the body."""
-    scope = _FIT.get()
-    return jaxpr if scope is None else scope.owner(jaxpr)
-
-
-def fit_aval_encodings() -> dict[int, tuple[Hashable, bytes]] | None:
-    """The current fit's already encoded plain abstract value descriptors, by exact normalized key."""
-    scope = _FIT.get()
-    return None if scope is None else scope.aval_encodings
+    with terms.fitting():
+        token = _FIT.set(_FitAnalysis())
+        try:
+            yield
+        finally:
+            _FIT.reset(token)
 
 
 def _analysis_of(jaxpr: jcore.Jaxpr) -> _BodyAnalysis:

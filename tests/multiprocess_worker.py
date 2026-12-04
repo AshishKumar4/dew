@@ -2339,7 +2339,7 @@ def mode_decision_publish(args) -> dict:
     import jax
     import jax.numpy as jnp
 
-    from dew._coordination import reading_home
+    from dew.collective import reading_home
     from dew.inference import rollouts
     from dew.interop import Pretrained
     from dew.training import Layout, MeshSpec
