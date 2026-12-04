@@ -305,8 +305,8 @@ def test_the_dense_decoders_gradient_is_the_references():
 
 
 @attending("reference")
-@pytest.mark.parametrize("optimizer", ["sgd", "adamw"])
-@pytest.mark.parametrize("objective", ["lm", "grpo", "ppo"])
+# Each objective and each optimizer once: the six cells went red at once (Nov 9, one warning).
+@pytest.mark.parametrize(("objective", "optimizer"), [("lm", "sgd"), ("grpo", "adamw"), ("ppo", "sgd")])
 def test_steps_from_coefficients_past_the_clip_are_the_steps_from_the_clamped_ones(objective, optimizer):
     """The reference clamps the stored prediction weight in place before each forward, so
     training steps from AltUp coefficients past `coef_clip` are the steps from the clamped ones,

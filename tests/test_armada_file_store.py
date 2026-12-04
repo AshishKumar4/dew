@@ -28,8 +28,9 @@ def test_a_file_url_opens_the_filesystem_store_and_it_answers_as_the_worker_does
     store.delete("records/a")
     # A read of a key with none leaves an empty directory (`newest`), which is no key.
     assert store.get("records/a") is None and list(store.keys("records/")) == ["b/c"]
-    with pytest.raises(ValueError, match="no key"):
-        store.get("records/../x")
+    with pytest.raises(ValueError):
+        store.put("records/../x", b"escape")
+    assert store.get("x") is None
 
 
 def test_a_conditional_write_holds_only_on_its_etag_and_a_late_or_replayed_one_never_lands(tmp_path):
@@ -65,7 +66,8 @@ def raced(root: str, writer: int, rounds: int, out: str) -> None:
                                body=json.dumps({"epoch": name}).encode()):
                 won.append((int(tag.strip('"')) + 1 if tag else 1, name))
         except r2.Conflict:
-            pass
+            with store.request("HEAD", "epochs/row") as current:
+                assert int(current.headers["ETag"].strip('"')) > (int(tag.strip('"')) if tag else 0)
     with open(out, "w") as written:
         json.dump(won, written)
 
@@ -90,7 +92,8 @@ def test_racing_writers_in_separate_processes_lose_no_swap_and_take_no_version_t
     assert json.loads(FileStore(tmp_path / "store").get("epochs/row"))["epoch"] == won[-1][1]
     directory = tmp_path / "store" / "epochs" / "row.v"
     kept = os.listdir(directory)
-    assert len([name for name in kept if name.isdigit() and (directory / name).stat().st_size]) <= 2
+    for version,winner in won:
+        assert json.loads((directory/f'{version:012d}').read_bytes())['epoch']==winner
     assert not [name for name in kept if name.startswith(".")]
 
 
@@ -103,6 +106,37 @@ def test_long_keys_and_literal_path_components_round_trip_without_aliasing(tmp_p
     for k in keys:assert store.get(k)==k.encode()
 
 
+
+
+def test_trim_waits_for_every_reader_to_finish_after_supersession(tmp_path):
+    import time
+    from tools.armada.trim_file_store import trim,THREE_HOURS
+    store=FileStore(tmp_path);store.put('row/k',b'first full value');first=store.current('row/k')[1]
+    reader_began=time.time()
+    with first.open('rb') as held:
+        for value in (b'second',b'third',b'current'):store.put('row/k',value)
+        # Hours have elapsed but an older attempt remains alive: nothing it could be reading may go.
+        later=time.time()+THREE_HOURS+10
+        trim(tmp_path,later,reader_began)
+        assert held.read()==b'first full value' and first.exists()
+    trim(tmp_path,later,later)
+    assert not first.exists() and store.get('row/k')==b'current'
+    store.delete('row/k');trim(tmp_path,later,later)
+    with store.request('PUT','row/k',headers={'If-None-Match':'*'},body=b'recreated'):pass
+    assert store.current('row/k')[0]==6
+
+
+def test_shared_gpu_prefixes_are_outside_the_automatic_trim(tmp_path):
+    import time
+    from tools.armada import trim_file_store as janitor
+    store=FileStore(tmp_path)
+    for prefix in ('node-xla','digested','testcache','tools-types'):
+        store.put(prefix+'/k',b'previous');store.put(prefix+'/k',b'current')
+    later=time.time()+janitor.THREE_HOURS+1
+    for prefix in janitor.CI_ONLY:janitor.trim(tmp_path/prefix,later,later)
+    for prefix in ('node-xla','digested','testcache'):
+        assert len([p for p in store.versions(prefix+'/k').iterdir() if p.name.isdigit()])==2
+    assert len([p for p in store.versions('tools-types/k').iterdir() if p.name.isdigit()])==1
 
 
 def test_an_old_etag_never_matches_after_delete_and_recreate(tmp_path):

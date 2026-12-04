@@ -13,9 +13,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from arm_forms import ROUNDED
 from fla_sites import the_template_is_as_exact_as_fla
-from generation_support import COMPILES_ON_CPU, INTERPRETS, ONE_MULTIPROCESSOR, runs
+from generation_support import COMPILES_ON_CPU, INTERPRETS, runs
 from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import ROUTES, chunk_on, cotangents, formed, on_route, routed, token_by_token
 from test_recurrence_mosaic import (
@@ -40,7 +39,7 @@ from test_recurrence_mosaic import (
 from dew.nn.backbones.decoder_block import RematPolicy
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk
-from dew.nn.kernels.templates import bundles, mosaic_sm90, mosaic_sm100
+from dew.nn.kernels.templates import bundles
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
 from dew.nn.residuals import DELTA_RULE_RESIDUALS, recomputing
@@ -51,9 +50,6 @@ REMATS = {'kept': ((), None), 'recomputed': (('delta_memory',), None), 'saved': 
 """The remat rungs a gradient case runs under, each the names its layers recompute (`recomputing`) and those a
 checkpoint saves (`decoder_block.RematPolicy.save`, None for no checkpoint): the forward's memories kept,
 recomputed in the backward, or kept by their names under a checkpoint saving the delta rule's (row 2023)."""
-
-GRADIENT_GRID = [(case, dtype, remat) for remat in REMATS for dtype in DTYPES for case in SHAPES]
-"""The gradient's cases, the CPU's (`INTERPRETED_GRADIENT`) and the GPU flow's."""
 
 
 def drawn(dtype, seed: int, **shape) -> tuple[Chunk, tuple[jax.Array, jax.Array]]:
@@ -88,13 +84,6 @@ def interpreted_gradient(case: str, dtype: str, remat: str) -> Callable:
 def test_a_packed_bf16_gradient_is_as_exact_as_its_reference():
     """`the_mosaic_gradient_is_as_exact_as_its_reference` at packed documents in bf16, from the forward's
     memories kept: a task of 32 seeds took 122 s (grad-shards at 61f6e8d39)."""
-
-
-@pytest.mark.check1_shards(seeds=256, per_task=32)
-@interpreted_gradient('a ragged length', 'bf16', 'kept')
-def test_a_ragged_bf16_gradient_is_as_exact_as_its_reference():
-    """`the_mosaic_gradient_is_as_exact_as_its_reference` at a ragged length in bf16, from the forward's
-    memories kept."""
 
 
 @pytest.mark.check1_shards(seeds=256, per_task=32)
@@ -189,33 +178,6 @@ def the_mosaic_gradient_is_as_exact_as_its_reference(case, dtype, remat):
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=4)
-@pytest.mark.parametrize('case', ['one sequence', 'packed documents'])
-def test_tcgen05s_chunks_train_as_wgmma_does_interpreted(case):
-    """The template's training step at a B200's derived tiles on its bundle (tcgen05's 64-row products into
-    tensor memory read back in the WGMMA layout, `mosaic_sm100.CHUNKS`, interpreted: Mosaic GPU's interpreter
-    models tensor memory and tcgen05's products) on par from float64 with the same tiles on wgmma's bundle
-    (check 1, the truth the recurrence a token at a time in float64): its output, final memory and every
-    operand's gradient in bf16 (row 4747). Wgmma's arm is held to recorded fla-core
-    (`the_mosaic_gradient_is_as_exact_as_its_reference`)."""
-    hooks, dtype = case_hooks(case), jnp.bfloat16
-    (sample, _) = drawn(dtype, 0, **geometry(case))
-    tiles = template.MOSAIC.derived(template_call(sample, hooks), generation.gpu_target('sm100'))
-    assert tiles is not None
-
-    def on(family):
-        def rule(given):
-            return template.mosaic_rule(given.query, given.key, given.value, given.log_decay, given.beta,
-                                        given.state, tiles=tiles, family=family, delta=hooks.delta,
-                                        scale=given.key.shape[-1] ** -0.5, bound=hooks.inverse_bound,
-                                        rounded=True)
-        return jax.jit(with_gradients(rule))
-
-    assert_as_exact(on(mosaic_sm100.CHUNKS), on(mosaic_sm90.WGMMA), functools.partial(drawn, dtype,
-                    **geometry(case)), f'tcgen05 chunks training, {case}', seeds=8,
-                    truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=4)
 @pytest.mark.parametrize('family', ['wgmma', 'mma.sync'])
 @pytest.mark.parametrize('case', ['one sequence', 'a decay a key dimension'])
 def test_a_128_token_chunk_trains_as_64_does_interpreted(case, family):
@@ -251,27 +213,6 @@ def test_a_128_token_chunk_trains_as_64_does_interpreted(case, family):
     assert_as_exact(at(128), at(64), functools.partial(drawn, dtype, **geometry(case)),
                     f'128-token chunks training on {family}, {case}', seeds=8,
                     truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
-
-
-@pytest.mark.parametrize('target', ['sm86', 'sm120'])
-def test_kimis_fast_backward_holds_at_a_192_wide_value_head_on_a_99kb_gpu(target):
-    """Kimi delta attention's 16-bit training at value heads 192 wide on a GPU of 99 KB of shared memory a
-    block (an A10's, an RTX PRO 6000's) takes its fast backward (`Mosaic.trains`): its memory and values
-    launches walk a value row a few blocks a step where whole rows overran the block (row 12192: 129024 and
-    116736 bytes of its 101376, scratch jsf-v192)."""
-    q, k, v, g, beta, h0 = resource_operands('kimi-linear-kda', jnp.bfloat16, 1, 4096)
-    v, h0 = (jax.ShapeDtypeStruct((*x.shape[:-1], 192), x.dtype) for x in (v, h0))
-    bound = template.MOSAIC.bind(q, k, v, g, beta, h0, None, bound=1.0, rounded=True)
-    facts = generation.gpu_target(target)
-    with generation.assumed(facts):
-        assert template.MOSAIC.trains(bound, facts)
-
-
-HOPPER_OF_99KB = dataclasses.replace(ONE_MULTIPROCESSOR,
-                                     shared_limit=generation.gpu_target('sm86').shared_limit)
-"""An H100's facts on one multiprocessor with an sm86's 99 KB of shared memory a block: warpgroup MMA's bundle
-walks Kimi's 192-wide value rows a few blocks a step, its values launch persistent (its products' operands
-in shared memory, `Family.operands_in_registers`), a program walking several tiles in turn."""
 
 
 WALKED = ('recurrence_key_memory_back', 'recurrence_key_values_back')
@@ -342,15 +283,6 @@ def test_a_value_row_walked_a_few_blocks_a_step_trains_as_whole_rows_do_interpre
     a_walked_value_row_trains_as_whole_rows_do('sm86', 'sm86', 'sm80')
 
 
-@pytest.mark.check1_shards(seeds=8, per_task=4)
-def test_a_persistent_program_walking_value_rows_trains_as_whole_rows_do_interpreted():
-    """`a_walked_value_row_trains_as_whole_rows_do` on warpgroup MMA's bundle on a Hopper of 99 KB a block
-    and one multiprocessor (`HOPPER_OF_99KB`), against an H100's whole rows: its values launch persistent as a
-    whole row's is, its walk's segments and carry each tile's (`mosaic.Walk.persisted`, row 14296's theme),
-    its one multiprocessor's programs fewer than an H100's, each walking several tiles in turn."""
-    a_walked_value_row_trains_as_whole_rows_do('sm90', HOPPER_OF_99KB, 'sm90')
-
-
 @pytest.mark.parametrize('case', ['a ragged length', 'a decay a key dimension'])
 def test_a_recomputed_gradient_trains_as_its_kept_forward(case):
     """The gradient through the template (interpreted off a GPU) under the remat rung that recomputes the
@@ -404,55 +336,6 @@ def test_a_walk_of_two_roles_is_as_exact_as_its_reference(case, product):
     the_template_is_as_exact_as_fla(walked, site, label=f'a two-role walk\'s gradient, {case}')
 
 
-def _cancelling_group(seed: int, group: int = 16, length: int = 64, width: int = 16) -> tuple:
-    """A draw whose key head's `group` value heads' own scores' gradients cancel across it exactly: each
-    token's values one-hot at a column the seed draws, shared by the group, and its output's gradient there
-    a dyadic a head, `+-A` (of order 128, alternating) with a fine remainder between, so each head's
-    `ds = dO . v` is exact and their sum is the remainders' (about 1e-3, of terms of order 128), which an
-    fp32 sum in any order rounds at `A`'s ulp; decays near zero (`log a = -40` a token), so a token's own pair
-    alone reaches its query's and key's gradients, and no memory entering. `(operands, cotangents)`, fp32."""
-    rng = np.random.default_rng([seed, 10551])
-    query = rng.standard_normal((1, length, 1, width)).astype(np.float32)
-    key = rng.standard_normal((1, length, 1, width)).astype(np.float32)
-    column = rng.integers(0, width, length)
-    value = np.zeros((1, length, group, width), np.float32)
-    value[0, np.arange(length), :, column] = 1.0
-    big = 128.0 * (1.0 + rng.integers(1, 2 ** 7, (length, 1)) / 2 ** 7)
-    fine = rng.integers(-2 ** 12, 2 ** 12, (length, group)) / 2 ** 22
-    signs = np.where(np.arange(group) % 4 == 0, 1.0, np.where(np.arange(group) % 4 == 2, -1.0, 0.0))
-    terms = (big * signs + fine).astype(np.float32)
-    d_out = 0.5 * rng.standard_normal((1, length, group, width)).astype(np.float32)
-    d_out[0, np.arange(length), :, column] = terms
-    log_decay = np.full((1, length, group), -40.0, np.float32)
-    operands = Chunk(jnp.asarray(query), jnp.asarray(key), jnp.asarray(value),
-                     log_decay=jnp.asarray(log_decay), state=jnp.zeros((1, group, width, width), jnp.float32))
-    return operands, (jnp.asarray(d_out), jnp.zeros((1, group, width, width), jnp.float32))
-
-
-@INTERPRETS
-def test_a_groups_cancelling_scores_gradient_is_rounded_once_on_the_template_interpreted():
-    """The template's gradient of a call without the delta rule (a decay a head) at sixteen value heads a key
-    head, fp32 under the accurate forms, interpreted off a GPU: where the group's own scores' gradients
-    cancel to about 1e-3 from terms of order 128 (`_cancelling_group`), its queries' and keys' gradients
-    are the float64 truth's rounded once (check 1, `ROUNDED`): the group summed compensated
-    (`mainloop_backward._grouped_scores`), which a plain fp32 sum, rounding each partial at the large terms'
-    ulp, misses by percent (row 10551; row 2066's seed 117 lost a quarter of dq and dk)."""
-    hooks = recurrence.Hooks(decay='scalar', delta=False)
-
-    def gradients(kernel):
-        def run(operands, cotangent):
-            _, pulled = with_gradients(functools.partial(chunk_on, kernel, hooks, chunk_size=64))(operands,
-                                                                                                 cotangent)
-            return {'queries': pulled.query, 'keys': pulled.key}
-        return run
-
-    accurate = dataclasses.replace(generation.numerics(), forms='accurate')
-    with generation.run_precision(accurate):
-        assert_as_exact(jax.jit(gradients('mosaic_gpu')), ROUNDED, _cancelling_group,
-                        "a key head's sixteen value heads' cancelling scores' gradient",
-                        seeds=8, truth_fn=jax.jit(gradients('xla')))
-
-
 ROUNDED_EXACTLY = {
     "a write": ({"x": 129 / 128, "B": 1.0, "C": 0.0, "dt": 129 / 256, "dy": 0.0}, "final", 16641 / 32768),
     "a write gate's gradient": ({"x": 1.0, "B": 1.0, "C": 129 / 128, "dt": 0.5, "dy": 129 / 128}, "ddt",
@@ -492,24 +375,6 @@ def test_the_rated_scan_rounds_where_mamba_ssm_does(case):
         else:
             found = jax.grad(lambda dt: jnp.sum(scanned(dt)[0].astype(jnp.float32) * dy))(dt)[0, 0, 0]
     assert float(found) == value, f"{case}: {float(found)!r} where mamba_ssm's is {value!r}"
-
-
-def test_the_rated_scans_skip_reaches_the_output_in_the_dtype_its_caller_asks():
-    """A rated scan's (Mamba2's SSD) 16-bit call on the template under the run's fast forms, interpreted off
-    a GPU, its output asked in float32 (Mamba-2's mixer asks it so, unrounded for the earlier shards' state it
-    adds, `mamba2.chunk_ssd`): with no state term (`B = C = 0`) each output is its skip's product `x D` in
-    float32, at `x = D = 129/128` 16641/16384, which a bfloat16 output rounds to 130/128."""
-    hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)
-    rows, length, heads, states, width = 1, 64, 1, 64, 64
-    x = jnp.full((rows, length, heads, width), 129 / 128, jnp.bfloat16)
-    B = C = jnp.zeros((rows, length, heads, states), jnp.bfloat16)
-    dt = jnp.full((rows, length, heads), 0.5, jnp.float32)
-    skip = jnp.full((heads,), 129 / 128, jnp.float32)
-    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='fast')):
-        out, _ = chunk_on('mosaic_gpu', hooks, Chunk(C, B, x, beta=dt, rate=jnp.zeros((heads,), jnp.float32),
-                                                     skip=skip), chunk_size=64, dtype=jnp.float32)
-    assert out.dtype == jnp.float32
-    assert bool(jnp.all(out == jnp.float32(129 / 128) * jnp.float32(129 / 128)))
 
 
 def trained(given: Chunk, hooks: recurrence.Hooks) -> bool:

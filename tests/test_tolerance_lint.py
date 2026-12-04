@@ -2,6 +2,7 @@
 the inventory of files that still compare floats within a tolerance only shrinks."""
 
 import json
+import os
 import subprocess
 
 import pytest
@@ -201,12 +202,15 @@ def test_the_gate_compares_floats_and_scripts_outside_tests_and_tools_are_not_re
 def test_the_inventory_holds_a_file_at_its_count_and_only_shrinks(lint, tmp_path):
     """A file the inventory holds at its count passes; one that grew reports every comparison; one that
     shrank reports once, until the count comes down, and one with none left is told to remove its
-    entry. Each reading sees the inventory as it is then, in one process."""
+    entry. Each reading sees the inventory as it is then, in one process, its states of one size and one
+    modification time apart (two writes within a clock tick, CI's red)."""
     body = "import numpy as np, pytest\nnp.testing.assert_allclose(a, b)\nassert a == pytest.approx(b)\n"
 
     def findings(count, body=body):
         inventory = {"files": {"tests/test_case.py": {"comparisons": count, "lane": "Kernels"}}}
-        return list(lint.tolerances(_module(lint, tmp_path, "tests/test_case.py", body, inventory)))
+        module = _module(lint, tmp_path, "tests/test_case.py", body, inventory)
+        os.utime(tmp_path / lint.INVENTORY, ns=(1, 1))
+        return list(lint.tolerances(module))
 
     assert findings(2) == []
     assert len(findings(1)) == 2
@@ -361,6 +365,35 @@ def test_only_the_heads_own_rereadings_authorize_a_count_against_its_base(lint, 
     _merged(repo, "main", "lane", _inventory({"tests/test_a.py": 3}), "the lane keeps its 3",
             {"tests/test_a.py": "a = 1\n"})
     assert (lint.Ratchet.RAISES, "HEAD", "tests/test_a.py") in _held(lint.ratchet(repo, "main"))
+
+
+def test_the_base_is_held_along_its_first_parents_and_a_head_by_its_net_change(lint, tmp_path):
+    """Main's published history is held step by step along its first parents and a head by its net change:
+    a lane that dropped an entry, restored it and dropped it again for good is no loosening, as a head or
+    landed, its restoring commit no step of main's (62009f8a8, a test cut's history); a lane whose net change
+    raises a count lands a raise, held at the merge that brought it to main."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    _commit(repo, _inventory({"tests/test_a.py": 1, "tests/test_b.py": 2}), "made",
+            {"tests/test_a.py": "a = 1\n", "tests/test_b.py": "b = 1\n"})
+    subprocess.run(["git", "checkout", "-q", "-b", "cut"], cwd=repo, check=True)
+    subprocess.run(["git", "rm", "-q", "tests/test_a.py"], cwd=repo, check=True)
+    _commit(repo, _inventory({"tests/test_b.py": 2}), "the cut drops a")
+    _commit(repo, _inventory({"tests/test_a.py": 1, "tests/test_b.py": 2}), "the cut restores a",
+            {"tests/test_a.py": "a = 1\n"})
+    subprocess.run(["git", "rm", "-q", "tests/test_a.py"], cwd=repo, check=True)
+    _commit(repo, _inventory({"tests/test_b.py": 2}), "the cut drops a for good")
+    assert list(lint.ratchet(repo, "main")) == []
+    _merged(repo, "cut", "main", _inventory({"tests/test_b.py": 2}), "main lands the cut")
+    assert list(lint.ratchet(repo, "main")) == []
+    subprocess.run(["git", "checkout", "-q", "-b", "raise"], cwd=repo, check=True)
+    _commit(repo, _inventory({"tests/test_b.py": 3}), "the lane raises b")
+    _merged(repo, "raise", "main", _inventory({"tests/test_b.py": 3}), "main lands the raise")
+    landing = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
+                             text=True).stdout.strip()
+    [raised] = [finding for finding in lint.ratchet(repo, "main") if finding.ratchet == lint.Ratchet.RAISES]
+    assert (raised.commit, raised.file) == (landing[:9], "tests/test_b.py")
 
 
 def test_the_ratchet_holds_a_branch_to_its_base_and_refuses_a_shallow_history(lint, tmp_path):

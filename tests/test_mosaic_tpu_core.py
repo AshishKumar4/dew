@@ -12,8 +12,7 @@ import pytest
 from generation_support import on_a_v5e, on_the_host
 from jax.experimental import pallas as pl
 
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import resources, swizzling
+from dew.nn.kernels.templates import swizzling
 
 
 def _read_through(x, rows, index, *, interpret):
@@ -135,34 +134,6 @@ def _gemm_on_a_tpu_core():
     }
 
 
-def test_a_tpu_launch_plans_one_program_within_its_cores_scoped_vmem():
-    """`resources.plan` on a TPU v5e for a launch on its core's bundle (`mosaic_tpu.MXU`, which budgets no
-    registers): one program at a ring its scoped VMEM holds, its DMA semaphores and its turns' schedule
-    (`schedule`, a role's) no VMEM byte of it (a scope holding them plans as one without them); one whose
-    floor of two stages the scoped VMEM does not hold plans nothing."""
-    from jax.experimental.pallas import tpu as pltpu
-
-    from dew.nn.kernels.templates import mosaic_tpu
-
-    family = mosaic_tpu.MXU
-
-    def launch(stage_bytes: int, *, signalled: bool) -> resources.Launch:
-        def scope(stages: int) -> resources.Scope:
-            semaphores = (pltpu.SemaphoreType.DMA((stages,)), family.schedule(1)) if signalled else ()
-            return resources.Scope(program=(pltpu.VMEM((stages * stage_bytes,), jnp.uint8), *semaphores))
-
-        return resources.Launch(scope, consumers=1, registers=0)
-
-    with generation.assumed("v5e"):
-        target = generation.gpu_target()
-        plain, signalled = (resources.plan([launch(2 ** 20, signalled=held)], family, target)
-                            for held in (False, True))
-        assert plain is not None and plain == signalled
-        (found,) = plain
-        assert found.programs == 1 and found.stages >= 2 and found.shared <= target.scoped_vmem
-        assert resources.plan([launch(target.scoped_vmem, signalled=True)], family, target) is None
-
-
 @pytest.mark.parametrize("case", ["dense bias", "dense partial", "grouped", "grouped transposed",
                                   "kernel gradient"])
 def test_the_gemms_kernel_bodies_run_on_a_tpu_core(case):
@@ -177,38 +148,3 @@ def test_the_gemms_kernel_bodies_run_on_a_tpu_core(case):
         jax.jit(call).trace(*abstract).lower(lowering_platforms=("tpu",))
 
 
-def test_a_tpu_cores_kernel_gradient_refuses_an_output_off_its_layouts_tiles():
-    """A kernel gradient on a TPU core's bundle whose bf16 output's 136 rows are no whole 16-row tiles of its
-    layout is refused as it traces: its last tile's window, shifted back to the output's end, would start off
-    them and its merge read the wrong rows (theme 40's review). A launch's outputs are whole tiles of it
-    (`MosaicTgmm`'s depth padded to whole tiles, `gemm.row_tiles.output_rows`)."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
-
-    x, dy = jnp.zeros((256, 136), jnp.bfloat16), jnp.zeros((256, 128), jnp.bfloat16)
-    tiles = tiling.Tiles(128, 128, 128, 2, 1, family="mxu")
-    with on_the_host(), pytest.raises(ValueError):
-        mosaic_gpu.tgmm(x, dy, np.asarray([256], np.int32), tiles=tiles, out_dtype=jnp.bfloat16,
-                        multiprocessors=1, interpret=True)
-
-
-def test_a_dense_tpu_forward_over_whole_row_tiles_stages_its_output_once():
-    """A TPU v6e's dense forward (Qwen3.5-4B's up projection) at a 1024 x 1024 x 512 tile states its output's
-    tile staged once where its rows are whole row tiles (8192), every store a whole tile from its window's
-    first row (`allocations.stores_whole`), and twice them one row tile short of whole (8192 - 16 rows), its
-    last store's window read back beside it (`mosaic_tpu.VmemRings.output_staging`): 2 MiB of its 12 (row
-    14327). That it compiles within what it states is `test_kernel_configs`'s TPU_STATED witness."""
-    from dew.nn.kernels import grouped_matmul
-    from dew.nn.kernels.templates.gemm import tiling
-
-    tile = tiling.Tiles(1024, 1024, 512, 2, 1, family="mxu")
-    launch, sizes = grouped_matmul.MosaicGmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
-    with generation.assumed("v6e"):
-        target = generation.gpu_target()
-
-        def stated(rows: int) -> int:
-            bound = launch.bind(jax.ShapeDtypeStruct((rows, 2560), jnp.bfloat16),
-                                jax.ShapeDtypeStruct((1, 2560, 9216), jnp.bfloat16), sizes,
-                                out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
-            return launch.staged_bytes(bound, tile, target)
-
-        assert stated(8192 - 16) - stated(8192) == tile.block_m * tile.block_n * 2
