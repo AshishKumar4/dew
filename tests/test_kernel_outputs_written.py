@@ -234,17 +234,18 @@ def test_attentions_training_launches_write_every_output_over_an_empty_row():
 
 @pytest.mark.parametrize("tokens", [256, 512])
 def test_the_attention_certify_launch_writes_every_record(tokens):
-    """The attention forward's certify form (`attention_mosaic.certified`, interpreted as an H100's) over a
-    causal call of `tokens` (512, the native witness's draw, tests/attention_witness.py): its records past
-    each query block's walked key tiles hold the empty state its refs start from, so every output it
+    """The attention forward's certify form (`attention_mosaic_certified.certified`, interpreted as an H100's)
+    over a causal call of `tokens` (512, the native witness's draw, tests/attention_witness.py): its records
+    past each query block's walked key tiles hold the empty state its refs start from, so every output it
     declares is written."""
-    from dew.nn.kernels.templates import attention as template, attention_mosaic
+    from dew.nn.kernels.templates import attention as template, attention_mosaic_certified
 
     query, key, value = drawn(*((1, tokens, 2, 64),) * 3)
     spans = template.spans(tokens, tokens, 1, causal=True)
     with generation.assumed("sm90"):
-        assert_written(lambda q, k, v: attention_mosaic.certified(q, k, v, spans, interpret=True)[1],
-                       query, key, value)
+        assert_written(
+            lambda q, k, v: attention_mosaic_certified.certified(q, k, v, spans, interpret=True)[1],
+            query, key, value)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])

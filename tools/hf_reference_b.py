@@ -105,13 +105,6 @@ What lands in tests/fixtures/gemma3n, for tests/test_gemma3n.py:
   stream of four copies, one `Gemma3nTextLaurelBlock`, and one
   `Gemma3nTextMLP` at sparsity 0.95, each on random weights with its
   inputs and outputs.
-
-What lands in tests/fixtures/gemma4, for tests/test_gemma4_moe.py:
-
-- moe.npz: one `Gemma4TextDecoderLayer` feed-forward half on random
-  weights: the residual it reads, the dense MLP's output, the router's
-  weights and choices, and the summed branch output before the block's
-  post_feedforward_layernorm.
 """
 
 import json
@@ -148,7 +141,7 @@ from transformers.models.gemma3n.modeling_gemma3n import (
     Gemma3nTextLaurelBlock,
     Gemma3nTextMLP,
 )
-from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM, Gemma4TextDecoderLayer
+from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM
 from transformers.models.glm4_moe.modeling_glm4_moe import Glm4MoeDecoderLayer, Glm4MoeRMSNorm
 from transformers.models.glm5_next.modeling_glm5_next import (
     Glm5NextPreTrainedModel,
@@ -1035,33 +1028,6 @@ def tiny_gemma4_moe() -> Gemma4ForCausalLM:
     return Gemma4ForCausalLM(gemma4_moe_tiny_config())
 
 
-def write_gemma4_moe_block(directory: Path) -> None:
-    """The feed-forward half of a routed Gemma 4 layer, run the way the
-    layer runs it (modeling_gemma4.py, Gemma4TextDecoderLayer.forward)."""
-    directory.mkdir(parents=True, exist_ok=True)
-    layer = Gemma4TextDecoderLayer(gemma4_moe_tiny_config(), layer_idx=0).eval()
-    scatter_weights(layer, seed=44)
-    generator = torch.Generator().manual_seed(45)
-    residual = torch.randn(2, 6, layer.hidden_size, generator=generator)
-    with torch.no_grad():
-        mlp_out = layer.mlp(layer.pre_feedforward_layernorm(residual))
-        flat = residual.reshape(-1, layer.hidden_size)
-        probabilities, weights, indices = layer.router(flat)
-        routed = layer.experts(layer.pre_feedforward_layernorm_2(flat), indices, weights)
-        output = (layer.post_feedforward_layernorm_1(mlp_out)
-                  + layer.post_feedforward_layernorm_2(routed.reshape(residual.shape)))
-    arrays = {"hidden": residual.numpy(), "mlp_out": mlp_out.numpy(),
-              "router_probabilities": probabilities.numpy(),
-              "router_weights": weights.numpy(), "router_indices": indices.numpy(),
-              "output": output.numpy()}
-    for prefix in ("router", "experts", "pre_feedforward_layernorm_2",
-                   "post_feedforward_layernorm_1", "post_feedforward_layernorm_2"):
-        arrays.update({f"{prefix}.{tensor_name}": tensor.detach().numpy()
-                       for tensor_name, tensor in getattr(layer, prefix).named_parameters()})
-    np.savez(directory / "moe.npz", **arrays)
-    print(f"{directory}: moe block, {sorted(arrays)}")
-
-
 def gemma3n_tiny_config(**replaced) -> Gemma3nTextConfig:
     """Three copies of the residual stream, sparsity on the first two layers,
     widths of 48 and 64, one layer sharing K/V. The per-layer table has as
@@ -1190,7 +1156,6 @@ def write_llama4() -> None:
 
 def write_gemma4_moe() -> None:
     write_tiny("gemma4-moe-tiny", tiny_gemma4_moe())
-    write_gemma4_moe_block(FIXTURES.parent / "gemma4")
 
 
 def write_gemma3n() -> None:

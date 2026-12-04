@@ -17,6 +17,7 @@ from forks_support import LAYOUTS, assert_forks_as_own_rows
 from model_support import attending, decode_through
 from reference_error import (
     assert_as_exact,
+    assert_fp32_reduction_bound,
     declared_seeds,
     indexed_recording,
     recorded_weighing,
@@ -33,6 +34,8 @@ from ssd_support import (
     mamba2_site,
 )
 
+from dew.batch import coordinates
+from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.mixers.mamba2 import chunk_ssd
 
 SEEDED = FIXTURES / "ssd_seeded.npz"
@@ -147,6 +150,260 @@ def test_the_layers_gradient_on_a_tpu_is_as_exact_as_its_portable_math():
     assert_as_exact(jax.jit(with_gradients(run)), jax.jit(with_gradients(portable)), draw,
                     "the Mamba-2 mixer's gradient on a TPU", seeds=64,
                     truth_fn=jax.jit(with_gradients(portable)))
+
+
+def _read_totals(function, *args) -> list[bool]:
+    """Whether the program of `function(*args)` reads each output launch's emitted totals (its second output):
+    an equation reads it, followed out of each call that returns it (`programs.bodies` whose results are the
+    call's), so a wrapper returning it unread counts as no read."""
+    from jax.extend import core
+    from kernel_outputs import LAUNCHES
+
+    from dew.nn import programs
+
+    read: list[bool] = []
+
+    def unread(jaxpr) -> set[int]:
+        # The positions of `jaxpr`'s results that carry totals no equation of it reads.
+        carried = set()
+        for equation in jaxpr.eqns:
+            named = str(equation.params.get("name_and_src_info", equation.params.get("name", "")))
+            if equation.primitive in LAUNCHES and "output" in named and len(equation.outvars) == 2:
+                carried.add(equation.outvars[1])
+            for body in programs.bodies(equation):
+                inner = body.jaxpr if isinstance(body, core.ClosedJaxpr) else body
+                if len(inner.outvars) == len(equation.outvars):
+                    carried |= {equation.outvars[index] for index in unread(inner)}
+        reads = {v for e in jaxpr.eqns for v in e.invars if isinstance(v, core.Var)}
+        read.extend(True for v in carried if v in reads)
+        return {index for index, v in enumerate(jaxpr.outvars) if v in carried and v not in reads}
+
+    read.extend(False for _ in unread(jax.make_jaxpr(function)(*args).jaxpr))
+    return read
+
+
+@pytest.mark.parametrize(("order", "forms"), [("gate_first", "fast"), ("norm_first", "fast"),
+                                             ("gate_first", "accurate")])
+def test_a_grouped_norms_statistics_come_from_its_scans_output_launch(order, forms):
+    """A bf16 Mamba-2 mixer whose gated norm spans groups of two heads (Nemotron-H's `norm_groups`), in each
+    order of gate and norm, its scan on the recurrence template, interpreted, over 300 tokens (a chunk's four
+    blocks of rows each holding tokens, the last chunk ragged) and heads 256 wide (four value blocks of 64),
+    no derivative taken: its output launch emits each head's sums of squares of its rows (`Normed.emits`: a
+    second output, fp32 `[heads, rows]`), the gate-after norm's each the sum of its row's squared stored
+    values, which the mixer's program reads to finish its norm, the mixer's output on par (check 1) with the
+    same mixer's norm after the portable math's scan, the float64 mixer the truth (row 15329: the layer ran
+    its norm after the scan, the launch emitting nothing). Under the accurate forms its skip is added after
+    the launch, so the norm follows it there, the launch emitting nothing, on par alike (train 1631's
+    review of 0734d870478: the epilogue asked before the skip failed the template's planning)."""
+    from kernel_outputs import launched_outputs
+
+    from dew.nn.kernels import generation
+    from dew.nn.mixers.mamba2 import Mamba2
+    from dew.nn.precision import Numerics
+
+    tokens, heads, width = 300, 4, 256
+
+    def layer(dtype):
+        return Mamba2(emb_features=32, num_heads=heads, head_dim=width, state_size=64, n_groups=2,
+                      conv_kernel=4, norm_groups=2, norm_order=order, dtype=dtype)
+
+    def draw(seed):
+        hidden = np.random.default_rng(np.random.SeedSequence([seed, 15329])).standard_normal((1, tokens, 32))
+        hidden = jnp.asarray(hidden, jnp.float32)
+        return layer(jnp.float32).init(jax.random.key(seed), hidden), hidden
+
+    def on(kernel, compute):
+        def run(variables, hidden):
+            with generation.chosen(ssd=kernel), generation.run_precision(Numerics(forms=forms)):
+                return layer(compute).apply(variables, hidden.astype(compute)).astype(hidden.dtype)
+        return run
+
+    assert_as_exact(jax.jit(on("mosaic_gpu", jnp.bfloat16)), jax.jit(on("xla", jnp.bfloat16)), draw,
+                    f"a grouped norm ({order}) finished from its scan's output launch", seeds=16,
+                    truth_fn=jax.jit(on("xla", jnp.float64)))
+    fused = on("mosaic_gpu", jnp.bfloat16)
+    if forms == "accurate":
+        assert _read_totals(fused, *draw(0)) == []
+        return
+    assert _read_totals(fused, *draw(0)) == [True]
+    ((stored, totals),) = [outputs for name, outputs in launched_outputs(fused, *draw(0))
+                           if "output" in name and len(outputs) == 2]
+    # Its rows as the launch lays them, two chunks of 256 (four blocks of a Hopper role's 64 rows each),
+    # padding among them: the tokens' positive, the padding's none.
+    assert totals.shape == (heads, 512) and totals.dtype == np.float32 and np.all(totals >= 0), totals
+    assert np.all((totals > 0).sum(axis=1) == tokens), (totals > 0).sum(axis=1)
+    if order == "norm_first":
+        # Each head's rows' fp32 sum of its stored values' squares (each exact in fp32), the gate read after
+        # the norm: within an fp32 reduction's bound of their float64 sum.
+        squares = np.square(stored.astype(np.float64)).reshape(stored.shape[0], heads, -1).sum(axis=-1).T
+        assert_fp32_reduction_bound(totals, squares, squares, terms=width)
+
+
+def test_a_grouped_norm_after_the_skip_reads_the_scans_output_as_the_portable_math_rounds_it():
+    """Mamba-2's chunked scan (`_chunked`) with a two-head grouped norm, gate after and weight rounded, under
+    the accurate forms: its keys and queries zero, so the output is its skip `D x` alone, exact in either
+    route; the template, its skip added after its launch, the norm after it, bit for bit the portable math's
+    (train 1631's re-review of 8131f5bb427: the norm read the fp32 landing, 0.734375 where the layer's
+    rounding gives 0.73046875)."""
+    from dew.nn import norms
+    from dew.nn.kernels import generation
+    from dew.nn.mixers.mamba2 import _chunked
+    from dew.nn.precision import Numerics
+
+    tokens, heads, width, state = 64, 2, 64, 64
+    x = jnp.ones((1, tokens, heads, width), jnp.bfloat16)
+    keys = jnp.zeros((1, tokens, 1, state), jnp.bfloat16)
+    dt, A, D = jnp.full((1, tokens, heads), 0.5), -jnp.ones(heads), jnp.ones(heads)
+    norm = norms.OutputNorm(0.0, 'silu', read_in='bfloat16', gate_first=False, rounded=True, heads=heads)
+    gate, weight = jnp.ones((1, tokens, heads, width), jnp.bfloat16), jnp.full((heads, width), 1.003)
+
+    def scanned(kernel):
+        with generation.chosen(ssd=kernel), generation.run_precision(Numerics(forms="accurate")):
+            out, _ = _chunked(x, dt, A, keys, keys, D, dtype=jnp.bfloat16, normed=norm, gate=gate,
+                              weight=weight)
+        return np.asarray(out.astype(jnp.float32))
+
+    np.testing.assert_array_equal(scanned("mosaic_gpu"), scanned("xla"))
+
+
+def test_a_grouped_norms_layer_trains_on_the_template_under_the_accurate_forms():
+    """A bf16 Mamba-2 mixer of two-head norm groups, its scan forced onto the recurrence template,
+    interpreted, under the accurate forms: its gradient taken, the template's narrow output read by its norm,
+    finite (train 1631's review of 0734d870478: a grouped norm widened the scan the norm differentiates,
+    which the template's accurate backward refuses, its forward asking the epilogue before its skip)."""
+    from dew.nn.kernels import generation
+    from dew.nn.mixers.mamba2 import Mamba2
+    from dew.nn.precision import Numerics
+
+    layer = Mamba2(emb_features=32, num_heads=4, head_dim=64, state_size=64, n_groups=2, conv_kernel=4,
+                   norm_groups=2, dtype=jnp.bfloat16)
+    hidden = jnp.asarray(np.random.default_rng(1631).standard_normal((1, 64, 32)), jnp.bfloat16)
+    variables = layer.init(jax.random.key(0), hidden)
+
+    def loss(variables):
+        with generation.chosen(ssd="mosaic_gpu"), generation.run_precision(Numerics(forms="accurate")):
+            return jnp.sum(layer.apply(variables, hidden).astype(jnp.float32))
+
+    gradient = jax.jit(jax.grad(loss))(variables)
+    assert all(np.all(np.isfinite(leaf)) for leaf in jax.tree.leaves(gradient))
+
+
+def test_a_masked_rows_readout_reaches_no_grouped_norms_weight_gradient():
+    """An fp32 Mamba-2 mixer of two heads under one norm group, its one token masked out (`valid`), its
+    decays' logs 100 (each head's decay -inf, the masked token's step zero, its readout NaN, -inf * 0): its
+    norm's weight's gradient zero, the readout masked before the norm reads it (train 1631's review of
+    0734d870478: the grouped norm read it unmasked, 0 * NaN in the weight's gradient)."""
+    from dew.nn.mixers.mamba2 import Mamba2
+
+    layer = Mamba2(emb_features=8, num_heads=2, head_dim=4, state_size=4, n_groups=1, conv_kernel=4,
+                   norm_groups=1, dtype=jnp.float32)
+    hidden = jnp.ones((1, 1, 8), jnp.float32)
+    params = layer.init(jax.random.key(0), hidden)["params"]
+    params = {**params, "A_log": jnp.full_like(params["A_log"], 100.0)}
+    call = MixerCall(AttentionMetadata(coordinates=coordinates(valid=jnp.asarray([[False]]))))
+
+    def loss(weight):
+        return jnp.sum(layer.apply({"params": {**params, "norm": {"weight": weight}}}, hidden, call))
+
+    gradient = jax.grad(loss)(params["norm"]["weight"])
+    assert np.all(np.isfinite(gradient)) and not np.any(gradient), gradient
+
+
+def _grouped_layer(dtype):
+    """A Mamba-2 mixer of four 64-wide heads in two norm groups, two heads each (`Mamba2._in_scan`)."""
+    from dew.nn.mixers.mamba2 import Mamba2
+
+    return Mamba2(emb_features=32, num_heads=4, head_dim=64, state_size=16, n_groups=2, conv_kernel=4,
+                  norm_groups=2, dtype=dtype)
+
+
+@pytest.mark.mesh
+def test_a_grouped_norms_layer_trains_with_its_rows_split_over_an_explicit_axis():
+    """The mixer of two-head norm groups, its rows split over an Explicit data axis of two: its output and
+    the gradients of its weights and hidden states on par (check 1) with the same mixer on one device, the
+    float64 mixer the truth (train 1631's re-review of 7873a5d2e3e: the group's reshape split the heads and
+    joined their values at once, which an Explicit mesh refuses where it splits the rows)."""
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,),
+                         devices=jax.devices()[:2])
+    rows = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
+
+    def draw(seed):
+        rng = np.random.default_rng(np.random.SeedSequence([seed, 1631]))
+        hidden, cotangent = (jnp.asarray(rng.standard_normal((2, 32, 32)), jnp.float32) for _ in range(2))
+        return _grouped_layer(jnp.float32).init(jax.random.key(seed), hidden), hidden, cotangent
+
+    def run(dtype):
+        return with_gradients(lambda variables, hidden: _grouped_layer(dtype).apply(
+            variables, hidden.astype(dtype)).astype(hidden.dtype))
+
+    split = jax.jit(run(jnp.float32))
+
+    def on_mesh(variables, hidden, cotangent):
+        with jax.set_mesh(mesh):
+            return jax.device_get(split(variables, jax.device_put(hidden, rows),
+                                        jax.device_put(cotangent, rows)))
+
+    assert_as_exact(on_mesh, jax.jit(run(jnp.float32)), draw,
+                    "a grouped norm's mixer, its rows split over an Explicit axis", seeds=16,
+                    truth_fn=jax.jit(run(jnp.float64)))
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("split", ["rows", "heads", "gate"])
+def test_a_grouped_norm_of_values_an_explicit_axis_splits_is_on_par_with_the_unsplit_norm(split):
+    """The grouped norm (`norms.output_normed` over three groups of two heads) of fp32 values and their gate
+    an Explicit axis of two splits: by their rows, by their heads (three a device, the split cutting a group)
+    or by the gate's heads alone (the values whole, the gated rows split as the gate is): its output and the
+    gradients of the values, the gate and the weight on par (check 1) with the norm unsplit, the float64 norm
+    the truth, the output placed as the gated rows are (train 1631's re-review of 7873a5d2e3e and its confirm
+    of c9b347db13a: a group's reshape refused each split, the last where the values were whole)."""
+    from dew.nn import norms
+
+    spec = jax.sharding.PartitionSpec
+    heads = spec(None, None, "x")
+    values, gate = {"rows": (spec("x"), spec("x")), "heads": (heads, heads), "gate": (spec(), heads)}[split]
+    mesh = jax.make_mesh((2,), ("x",), axis_types=(jax.sharding.AxisType.Explicit,),
+                         devices=jax.devices()[:2])
+    norm = norms.OutputNorm(1e-5, 'silu', gate_first=True, heads=2)
+
+    def draw(seed):
+        rng = np.random.default_rng(np.random.SeedSequence([seed, 15329]))
+        out, z, cotangent = (jnp.asarray(rng.standard_normal((2, 8, 6, 64)), jnp.float32) for _ in range(3))
+        return out, z, jnp.asarray(rng.uniform(0.5, 2.0, (6, 64)), jnp.float32), cotangent
+
+    def normed(dtype):
+        return with_gradients(lambda out, z, weight: norms.output_normed(norm, out, z, weight, dtype, dtype))
+
+    split_fn = jax.jit(normed(jnp.float32))
+
+    def placed(out, z, weight, cotangent):
+        def put(array, where):
+            return jax.device_put(array, jax.sharding.NamedSharding(mesh, where))
+        return put(out, values), put(z, gate), weight, put(cotangent, gate)
+
+    def on_mesh(*inputs):
+        with jax.set_mesh(mesh):
+            return jax.device_get(split_fn(*placed(*inputs)))
+
+    with jax.set_mesh(mesh):
+        inputs = placed(*draw(0))
+        found = split_fn(*inputs)[0]
+        assert jax.typeof(found).sharding.spec == jax.typeof(inputs[1]).sharding.spec, jax.typeof(found)
+    assert_as_exact(on_mesh, jax.jit(normed(jnp.float32)), draw,
+                    f"a grouped norm of values split by their {split}", seeds=8,
+                    truth_fn=jax.jit(normed(jnp.float64)))
+
+
+def test_a_grouped_norms_weight_is_made_where_an_apply_makes_parameters():
+    """The mixer of two-head norm groups applied with every parameter but its norm's weight, making
+    parameters (`mutable`, a parameter key): the weight made as an initialization makes it, ones over its
+    heads' values (train 1631's re-review of 7873a5d2e3e: the scan's norm looked the weight up unmade)."""
+    layer = _grouped_layer(jnp.float32)
+    hidden = jnp.asarray(np.random.default_rng(3).standard_normal((1, 32, 32)), jnp.float32)
+    params = {name: leaf for name, leaf in layer.init(jax.random.key(0), hidden)["params"].items()
+              if name != "norm"}
+    _, made = layer.apply({"params": params}, hidden, rngs={"params": jax.random.key(1)}, mutable=["params"])
+    np.testing.assert_array_equal(made["params"]["norm"]["weight"], np.ones(4 * 64, np.float32))
 
 
 @attending("reference")
