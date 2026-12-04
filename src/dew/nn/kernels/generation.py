@@ -276,7 +276,7 @@ lab verifies on the GPU. 'flash' and 'cudnn' name CUDA libraries."""
 INTERPRETED_GENERATION = "sm90"
 """The generation whose bundles and facts an interpreted launch takes where no GPU is assumed
 (`interpreted_target`): wgmma's, whose producer role, TMA rings and barriers Mosaic GPU's interpreter
-models; the algebra pass prices a CPU process's forms by its facts too (`dew.algebra.cost.target`)."""
+models; the algebra pass prices a CPU process's forms by its facts too (`dew.algebra.setting.target`)."""
 
 
 def interpreted_target() -> GpuTarget:

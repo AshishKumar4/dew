@@ -1,6 +1,6 @@
 """The price of a form (docs/design/algebra.md §6.5): each term's work in the one cost vocabulary
 (`templates.cost.Work`, `work`), from its operands' shapes (`rules.shape`) and its parameters, turned into
-seconds by a schedule over a GPU target's facts (`targets.GpuTarget`, their one owner): XLA's fusion for
+seconds by a schedule over a GPU target's facts (`GpuTarget`, their one owner): XLA's fusion for
 the compile-time pass over a program (`fused`), or a template's tile walk for a form a template's algebra
 takes (`walk`). Each shared value is priced once over the extracted DAG (egglog's `DagCostModel`, extracted
 exactly: `dew.algebra.extract`)."""
@@ -17,31 +17,18 @@ import jax.numpy as jnp
 import numpy as np
 from egglog import DagCostModel, EGraph
 
-from dew._cache import ALGEBRA
 from dew.algebra.extract import Level
 from dew.algebra.rules import BOUND_AS, CONTRACTED, dtype as dtype_fact, param_dtype, shape
 from dew.algebra.terms import RESCALE, Region, Term, args_of, integer, integers, key, text
 from dew.nn import programs
-from dew.nn.kernels import generation, targets
+from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import cost as kernel_cost, operation_work
 from dew.nn.kernels.templates.cost import Work
 from dew.nn.kernels.templates.product_modes import product_mode
 
 
-def target(named: str | None = None) -> targets.GpuTarget:
-    """The device a price is for: the one `named` names, else the algebra pass's (`program.passes`'s
-    target), else the process's own or the one it assumes (`generation.gpu_target`: a GPU no row names its
-    family's and its runtime's facts); a process of no accelerator prices as the interpreted templates'
-    target (`generation.interpreted_target`: an H100's, or the device an interpreted check assumes), as the
-    gate lowers for."""
-    named = named or ALGEBRA.value.target
-    if named is None and generation.backend() not in ("gpu", "tpu"):
-        return generation.interpreted_target()
-    return generation.gpu_target(named)
-
-
 @functools.lru_cache
-def pricing_key(facts: targets.GpuTarget) -> targets.GpuTarget:
+def pricing_key(facts: GpuTarget) -> GpuTarget:
     """A target's Algebra prices, not the allocation capacity used to fit a launch.
 
     Keep the rates, architecture and every other target field; only the memory budget is
@@ -110,16 +97,14 @@ def _shapes(graph: EGraph, operands, held: dict | None) -> list[tuple[int, ...]]
     return known if len(known) == len(shapes) else None
 
 
-def _operation_work(primitive, inputs, outputs, params, on: targets.GpuTarget | None = None,
+def _operation_work(primitive, inputs, outputs, params, on: GpuTarget,
                     fp32: bool | None = None) -> Work:
-    """`operation_work.operation_work`, the kernels' counter's one rule, on `on`, else the process's own or
-    the one it assumes (`generation.gpu_target`)."""
-    return operation_work.operation_work(primitive, inputs, outputs, params,
-                                         generation.gpu_target() if on is None else on, fp32=fp32)
+    """`operation_work.operation_work`, the kernels' counter's one rule, on `on`."""
+    return operation_work.operation_work(primitive, inputs, outputs, params, on, fp32=fp32)
 
 
 def _priced(primitive, params, shapes: list[tuple[int, ...]], made: tuple[int, ...],
-            on: targets.GpuTarget | None = None, dtype=None, *,
+            on: GpuTarget, dtype=None, *,
             in_dtypes: list[np.dtype | None] | None = None) -> Work:
     """Price the traced widths, without borrowing the synthetic vector dtype as evidence of fp32 work."""
     out_dt = VALUE if dtype is None else dtype
@@ -131,7 +116,7 @@ def _priced(primitive, params, shapes: list[tuple[int, ...]], made: tuple[int, .
 
 
 def _elementwise(graph: EGraph, primitive, params, operands, held: dict | None,
-                 on: targets.GpuTarget | None = None, *, parameter=None, predicate: bool = False) -> Work:
+                 on: GpuTarget, *, parameter=None, predicate: bool = False) -> Work:
     """Price the operands' dtype facts and the equation's stated result dtype. A borrowed e-graph cannot
     evaluate the output term in a cost callback, only its supplied operands and parameter index."""
     shapes = _shapes(graph, operands, held)
@@ -152,9 +137,9 @@ def _elementwise(graph: EGraph, primitive, params, operands, held: dict | None,
 
 
 def _product(left: tuple[int, ...], right: tuple[int, ...], params, product,
-             on: targets.GpuTarget | None = None) -> tuple[Work, int]:
+             on: GpuTarget) -> tuple[Work, int]:
     """A product's arithmetic as the kernels' counter prices it (`_operation_work`: its FLOPs in the mode
-    and passes it multiplies in on `on`, else the price's target, `target`), and its result's elements: the
+    and passes it multiplies in on `on`, the price's target), and its result's elements: the
     batch, the left's free axes, the right's free axes, its operands at their dtypes and its result at the
     one it makes (`terms.Product.made`, JAX's own rule: a bfloat16 by a float16 product is bfloat16, which
     NumPy's promotion refused, base review 0b8b7ed98 F1)."""
@@ -165,12 +150,11 @@ def _product(left: tuple[int, ...], right: tuple[int, ...], params, product,
     inputs = [jax.ShapeDtypeStruct(extent, jnp.dtype(dtype))
               for extent, dtype in zip((left, right), product.operands, strict=True)]
     outputs = [jax.ShapeDtypeStruct(extents, product.made)]
-    done = _operation_work(jax.lax.dot_general_p, inputs, outputs, params, on or target())
+    done = _operation_work(jax.lax.dot_general_p, inputs, outputs, params, on)
     return done, math.prod(extents)
 
 
-def work(graph: EGraph, node, region: Region, held: dict | None = None,
-         on: targets.GpuTarget | None = None) -> Work:
+def work(graph: EGraph, node, region: Region, held: dict | None, on: GpuTarget) -> Work:
     """`node`'s work alone (the cost vocabulary, the module's account): its arithmetic the kernels' counter's
     for its primitive (`_operation_work`, the one rule: a product's FLOPs in its mode and passes, a
     reduction's operations an operand element, a special function's exponentials and a conversion's
@@ -189,7 +173,7 @@ def work(graph: EGraph, node, region: Region, held: dict | None = None,
     a reduction's and a product's result written once and read once by its reader (a product's at its
     result's dtype, a reduction's at a vector lane's four bytes an element, `LANE_BYTES`),
     and elementwise work fused into a kernel none, its values in the registers. Priced on `on` (the
-    schedule's target), else the process's."""
+    schedule's target)."""
     # Each branch reads the node's constructor (`terms.args_of`: a reference compared, no argument decoded)
     # and decodes the arguments of the one it is alone: a call no branch prices (a bundle of roots, a vector)
     # decodes none.
@@ -269,13 +253,13 @@ def kept(elements: float, itemsize: float = LANE_BYTES) -> float:
     return 2.0 * elements * itemsize
 
 def product_work(rows: int, depth: int, columns: int, *, count: int = 1, dtype=jnp.float32,
-                 precision: jax.lax.PrecisionLike = None, on: targets.GpuTarget | None = None) -> Work:
+                 precision: jax.lax.PrecisionLike = None, on: GpuTarget) -> Work:
     """`count` products of `[rows, depth] @ [depth, columns]` operands of `dtype` at `precision` (the default
-    where unstated), in the mode and passes they multiply in on `on` (the price's `target` where None;
+    where unstated), in the mode and passes they multiply in on `on` (the price's target,
     `product_modes.product_mode`, the kernels' counter's and `work`'s one rule), each a kernel of XLA's
     fusion, its root, its result of `dtype` kept on chip, written and read (`work`'s products): a chunk
     form's products (`dew.algebra.linear_scan`, at the precision they run at), Dew's fp32 products."""
-    field, passes = product_mode(precision, dtype, dtype, on or target())
+    field, passes = product_mode(precision, dtype, dtype, on)
     held = Work(kernels=float(count), kept_bytes=kept(rows * columns * count, np.dtype(dtype).itemsize))
     return held + kernel_cost.multiplied(field, 2.0 * rows * depth * columns * count * passes)
 
@@ -337,7 +321,7 @@ class Schedule(Protocol):
     (`model`)."""
 
     @property
-    def facts(self) -> targets.GpuTarget: ...
+    def facts(self) -> GpuTarget: ...
 
     def pieces(self, done: Work) -> tuple[float, ...]: ...
 
@@ -368,7 +352,7 @@ class Fused:
     its span at a loop iteration's latency where longer (the work-span model,
     `templates.cost.spanned`); no tie to break."""
 
-    facts: targets.GpuTarget
+    facts: GpuTarget
 
     def pieces(self, done: Work) -> tuple[float, ...]:
         fixed = self.facts.fixed_seconds
@@ -391,7 +375,7 @@ class Fused:
                 kernel_cost.spanned(done, latency)[1], done.kernels if fixed is None else 0.0)
 
 
-def fused(facts: targets.GpuTarget) -> Fused:
+def fused(facts: GpuTarget) -> Fused:
     """XLA's schedule over `facts` (`Fused`)."""
     return Fused(facts)
 
@@ -403,7 +387,7 @@ class Walk:
     Two forms of one overlapped time are told apart by their units' seconds in series (`tiebreak`): the
     lighter leaves its units more of the step another form's work would take."""
 
-    facts: targets.GpuTarget
+    facts: GpuTarget
 
     def pieces(self, done: Work) -> tuple[float, ...]:
         return tuple(kernel_cost.units(done, kernel_cost.rates(self.facts, device=False))[0])
@@ -424,7 +408,7 @@ class Walk:
                 kernel_cost.spanned(done, latency)[1])
 
 
-def walk(facts: targets.GpuTarget) -> Walk:
+def walk(facts: GpuTarget) -> Walk:
     """The template's tile walk's schedule over `facts` (`Walk`)."""
     return Walk(facts)
 
