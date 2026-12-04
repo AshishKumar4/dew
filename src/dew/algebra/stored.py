@@ -35,8 +35,9 @@ all of it has read.
 
 A derivation a key cannot state (a value held by identity, an outer trace's or a device's) or a value the
 codec cannot state is derived afresh and not stored, as is one whose entry cannot be written; an entry that
-fails to open, read or decode is derived afresh past. The extractor's oracle (`Passes.checked`) derives and
-never reaches here. Each outcome is counted in the kernel report (`report.record_stored`)."""
+fails to open, read or decode is derived afresh past. Under the extractor's oracle (`Passes.checked`) an
+entry is one a derivation the oracle held wrote, its key holding the oracle's own inputs
+(`dew.algebra.extract.oracle`). Each outcome is counted in the kernel report (`report.record_stored`)."""
 
 from __future__ import annotations
 
