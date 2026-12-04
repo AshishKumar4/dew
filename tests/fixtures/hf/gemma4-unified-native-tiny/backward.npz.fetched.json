@@ -1,9 +1,10 @@
 {
- "bytes": 43474814,
+ "bytes": 102674822,
  "license": "Apache-2.0",
- "path": "recordings/4a0f866a6569e246d73ab48f1731074703900f4e028f07d09ad4aea5a816788b.npz",
+ "origin": "github",
+ "path": "6778e13d2db5d9a82b8b98515ff91194bc9127676994fc11bd5ad2a53b871d09.npz",
  "reference": "transformers Gemma4 Unified",
- "repo": "dewml/fixtures",
- "revision": "54c3a0767a0ff0aa1597a268e0237993f07af868",
- "sha256": "4a0f866a6569e246d73ab48f1731074703900f4e028f07d09ad4aea5a816788b"
+ "repo": "AshishKumar4/dew-fixtures",
+ "revision": "store-1",
+ "sha256": "6778e13d2db5d9a82b8b98515ff91194bc9127676994fc11bd5ad2a53b871d09"
 }

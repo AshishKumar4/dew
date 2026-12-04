@@ -355,12 +355,12 @@ def cached_functions(source):
 
 
 @attending("reference")
-@pytest.mark.check1_shards(seeds=256, per_task=32)
+@pytest.mark.check1_shards(seeds=512, per_task=32)
 def test_unified_backward_follows_the_recorded_reference(source):
     """The recorded backward: Dew's gradients against transformers' recorded float32 evidence from its
     recorded float64 truth over the recorded seeds (check 1), Dew's own float64 path held to the recorded
-    truth's sketch. Its 256 recorded seeds (`backward.seeds`), both arms over four windows of 32 rows a
-    seed, are one site that CI draws in map tasks of 32 seeds, 61 to 87 s each on armada, and judges
+    truth's sketch. Its 512 recorded seeds (`backward.seeds`, sized paired over 1024 pilots), both arms over
+    four windows of 32 rows a seed, are one site that CI draws in map tasks of 32 seeds, and judges
     pooled: seven groups of its leaves, each a test of its own, ran the draws and the forward seven times
     over, 90 to 220 s each, where the one site takes 404 s in one task (rows 1848, 2787)."""
     ours, _, _, draw = gradient_functions(source)
