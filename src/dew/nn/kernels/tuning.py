@@ -1741,13 +1741,14 @@ def _record_path(directory: str, kind: str, key: str) -> str:
 
 
 def _read_record(directory: str, kind: str, key: str, key_field: str, value_field: str) -> _records.JSON:
-    """The payload the record of `kind` for `key` holds, None where none is written; Unreadable where the
-    record is not one of `key`'s."""
-    try:
-        with open(_record_path(directory, kind, key)) as file:
-            entry = json.load(file)
-    except FileNotFoundError:
+    """The payload the record of `kind` for `key` holds, None where none is written (a record is never
+    removed, so one there is read); Unreadable where the record is not one of `key`'s."""
+    path = _record_path(directory, kind, key)
+    if not os.path.exists(path):
         return None
+    try:
+        with open(path) as file:
+            entry = json.load(file)
     except ValueError as error:
         raise Unreadable(f"the {kind} record of {key!r} is not JSON: {error}") from error
     if not isinstance(entry, dict) or entry.get(key_field) != key or value_field not in entry:
