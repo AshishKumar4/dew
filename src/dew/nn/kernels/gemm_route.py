@@ -17,7 +17,8 @@ from dew.nn.kernels.gemm import _gemm_call
 from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides
 from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks
 from dew.nn.kernels.templates.product import bf16_part_count, declared
-from dew.nn.precision import asks_default_precision, at_least_fp32, exact_products
+from dew.nn.precision import at_least_fp32, exact_products
+from dew.nn.precision_values import asks_default_precision
 
 
 def _one_launch(reached: list, group_sizes, dtype, prologue, options: dict, *, whole: bool) -> tuple | None:

@@ -50,4 +50,4 @@ tool-types-6	"$PYTHON" -m tools.check_tool_types --shard 6/6
 # Main still holds structural copies (ledger 896-1287, 1309), so a checkout is held to adding none to origin/main's,
 # whose history a shallow checkout fetches first; main holds no text copy, so any fails.
 duplicate-text	"$PYTHON" -m tools.duplicates --reading=text $duplicate_roots
-duplicate-structure	sh tools/base_history.sh && "$PYTHON" -m tools.duplicates --reading=structure --base=origin/main $duplicate_roots
+duplicate-structure	sh tools/base_history.sh && "$PYTHON" -m tools.duplicates --reading=structure --base="$BASE" $duplicate_roots

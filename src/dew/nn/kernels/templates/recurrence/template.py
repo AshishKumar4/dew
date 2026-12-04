@@ -26,7 +26,7 @@ import tokamax
 from jax.ad_checkpoint import checkpoint_name
 
 from dew import _cache
-from dew.nn import derivatives, norms
+from dew.nn import derivative_kinds, derivatives, norms
 from dew.nn.kernels import chunked_launch, generation, targets
 from dew.nn.kernels.templates import base, bundles, cost, mosaic, report, resources, sass
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward
@@ -462,7 +462,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
         return (*grads, None if state is None else dh0, None, None, dskip, tabled_grads, dreads, None, None)
 
     rule = derivatives.contracted("test_the_template_rule_holds_its_orders")(
-        derivatives.declared_derivative(derivatives.KernelGlue(), primal, forward, backward))
+        derivatives.declared_derivative(derivative_kinds.KernelGlue(), primal, forward, backward))
     return rule(query, key, value, g, beta, state, starts, firsts, skip, table, reads, gate, weight)
 
 

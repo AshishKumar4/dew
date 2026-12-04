@@ -287,7 +287,7 @@ Each form is priced in time from the device facts Dew already owns, never from f
 - the program model reads `dew.nn.kernels.generation.gpu_target()` (memory bandwidth, dense peaks by precision,
   the part's measured latencies: a kernel's fixed seconds, a loop's and an in-kernel step's), so every process of a pool prices with the same numbers (each given the
   same target: one the pass is told, one a process assumes, or the interpreted templates' on a host of no
-  accelerator, `cost.target`). No price reads
+  accelerator, `setting.target`). No price reads
   links: every registered rule either keeps a reduction's axes and count or joins two reductions into one
   (`joined`; `linear`'s shared operand out of two products), which the device price already prefers, so a
   collective's bytes over `dew.training.distributed.link_figure` would only agree with it. A rule that moves a
@@ -837,7 +837,7 @@ def nameable() -> frozenset[str]: ...        # dew.algebra.program: every regist
   (`ARMS`: the carry split's, which then extracts its traced forms). A derivation's defining set (the
   attention derivation's `decoupled`, a scan's own identities, `linear_scan`'s, which no `Rules` holds)
   makes its program, which no arm has without it, so no arm names it. Every nameable set's saturation reads
-  `admits`, and every derivation keys on the sets left out (`derive.context`), so arms share no derivation.
+  `admits`, and every derivation keys on the sets left out (`setting.context`), so arms share no derivation.
 
 ### 6.5 Cost and extraction
 
@@ -940,7 +940,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   transcendental units, which no primary source states) is priced by none, and a form is cheaper only where it
   takes fewer seconds and no more of that work (`cost.cheaper`), so it is cheaper whatever the rate. A process
   of no accelerator prices as the interpreted templates' H100 (or the device an interpreted check assumes), a GPU no row names by its family's and its
-  runtime's facts (`cost.target`):
+  runtime's facts (`setting.target`):
   - XLA's fusion (`cost.fused`), for the compile-time pass over a program, error-aware extraction and the
     derived scan's carry split (`carry.split`, whose carry runs as a loop XLA lowers, a chunk an iteration, its
     work that reads the state spanning that loop's one iteration, priced at the loop's step,
@@ -1059,7 +1059,7 @@ def rewritten_program(closed: jax.extend.core.Jaxpr, *, saturation: Saturation =
     # a jit's own trace at the compile point, rewritten where the switch is on, its regions written as
     # Dew's kernels where they take them (§2's fusion and recognition); the same inputs, outputs, avals and
     # shardings, and `closed` itself where neither changes it (the numerics read from the trace context, the
-    # prices from `cost.target`)
+    # prices from `setting.target`)
 
 def rewritten(fn: Callable, *, saturation: Saturation = SATURATION, static_argnums=None,
               static_argnames=None, kernels: bool = False) -> Callable: ...
@@ -1310,7 +1310,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   stored across processes in Dew's cache (`dew.algebra.stored`), keyed by everything they read: the
   declaration's traced program (its structural digest and its captured constants), its walked axes, the
   tile's shapes and dtypes, its numerics' class and limits, the context it is priced and traced in
-  (`derive.context`, in a canonical form), the rule sets it saturates with (by name, each as `rules.py`'s
+  (`setting.context`, in a canonical form), the rule sets it saturates with (by name, each as `rules.py`'s
   source registers it), the algebra's code and egglog's and JAX's versions. The program's digest states a
   primitive by its name, so a program is keyed only where each primitive it holds, at every depth, is the
   one JAX binds to that name (`jax.lax`, `jax.extend.core.primitives`): a region tells primitives apart by
@@ -1337,7 +1337,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   the order of their values, each reduction's length's power and whether it counts exactly, each product's
   contracted length's power and whether it is at most 256 (`engine.reduced`, `engine.contracted`, the facts'
   own), and every other value as it is (an extent of none or one, a literal, a bound, a captured constant a
-  host holds) beside what every derivation reads (`derive.context`, 64-bit values and JAX's promotion modes
+  host holds) beside what every derivation reads (`setting.context`, 64-bit values and JAX's promotion modes
   among it); every rule reads an extent only as that (equal to another, ordered, its power), so forms derived
   at one size of a class compute the declaration at every other. A class is taken only under the source's rule
   sets (`rules.sourced`: a set registered at run time states no such contract). Its canonical sizes are the

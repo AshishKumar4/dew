@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn import derivatives
+from dew.nn import derivative_kinds, derivatives
 
 
 def uses_over_rings(family, after_walks: tuple, *, over_rings: bool) -> bool:
@@ -110,7 +110,7 @@ class Decided:
 
     def taken(self) -> jax.Array:
         """Whether some consumer's published verdict takes the walk again, read once every consumer's is: a
-        rare verdict (`derivatives.Rare`), which a count of the kernel's work reads as not taken."""
+        rare verdict (`derivative_kinds.Rare`), which a count of the kernel's work reads as not taken."""
         plgpu.barrier_wait(self.barrier)
         published = (self.words[index] for index in range(self.consumers))
         return rare(self.uniform(functools.reduce(operator.or_, published)) != 0)
@@ -122,12 +122,12 @@ def verdicts(consumers: int) -> dict:
     return {"words": plgpu.SMEM((consumers,), jnp.int32), "barrier": plgpu.Barrier(num_arrivals=consumers)}
 
 
-rare = derivatives.marked(derivatives.Rare(), lambda verdict: verdict)
-"""A verdict a kernel's rare span runs by, marked so (`derivatives.Rare`): a decided walk's second, every
+rare = derivatives.marked(derivative_kinds.Rare(), lambda verdict: verdict)
+"""A verdict a kernel's rare span runs by, marked so (`derivative_kinds.Rare`): a decided walk's second, every
 role's at once."""
 
 
-class Stepwise(derivatives.Rare):
+class Stepwise(derivative_kinds.Rare):
     """A rare decision one role makes alone at a step (`stepwise`), where `rare`'s verdict is every role's at
     once: a role's own order of them is its own, a consumer moving its sums at a step its partner keeps
     them, or after a step it kept them (row 8814)."""

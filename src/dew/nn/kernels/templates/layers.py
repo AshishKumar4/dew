@@ -114,7 +114,7 @@ def _opened(equation: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, tuple, list, Crossin
     crosses: a call's program (`programs.called`) or a platform choice's default branch, its index dropped;
     None where the equation stays a leaf."""
     from dew.algebra import forms
-    from dew.nn import derivatives
+    from dew.nn import derivative_kinds
 
     # Inlining the builtin softmax loses the call origin that lets recognition normalize its maximum.
     if forms.softmax_primal(equation) is not None:
@@ -127,9 +127,9 @@ def _opened(equation: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, tuple, list, Crossin
     if programs.opaque(equation) or (body := programs.called(equation)) is None:
         return None
     primitive = equation.primitive
-    if primitive is derivatives.marked_call_p:
+    if primitive is derivative_kinds.marked_call_p:
         kind = equation.params["kind"]
-        if isinstance(kind, derivatives.Protected):
+        if isinstance(kind, derivative_kinds.Protected):
             return None
         crossing = _marked(kind)
     else:

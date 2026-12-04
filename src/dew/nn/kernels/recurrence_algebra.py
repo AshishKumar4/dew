@@ -27,7 +27,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn import derivatives
+from dew.nn import derivative_kinds, derivatives
 from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2, raised_exactly
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
@@ -359,7 +359,7 @@ def _remembered_tangent(issue, name, primals, tangents):
 
 
 remembered = derivatives.contracted("test_the_chunked_delta_rule_holds_every_order")(
-    derivatives.declared_tangent(derivatives.Protected(), _remembered, _remembered_tangent,
+    derivatives.declared_tangent(derivative_kinds.Protected(), _remembered, _remembered_tangent,
                                  nondiff_argnums=(2, 3)))
 
 

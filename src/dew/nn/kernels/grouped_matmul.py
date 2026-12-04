@@ -55,7 +55,8 @@ from .grouped_mosaic import MosaicGmm, MosaicTgmm, _Mosaic
 from .grouped_triton import Gmm, Tgmm
 from .templates import base
 from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue
-from .templates.product import Product, eight
+from .templates.product import Product
+from .templates.product_modes import eight
 
 
 @dataclasses.dataclass(frozen=True)

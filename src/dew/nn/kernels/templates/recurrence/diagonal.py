@@ -30,7 +30,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn import derivatives
+from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import tuning
 from dew.nn.kernels.templates import mosaic, scan
 from dew.nn.kernels.templates.recurrence import conv, walks
@@ -280,7 +280,7 @@ def _backward_rule(shape: Walk, residuals, cotangents):
 
 
 _scan = derivatives.contracted("test_the_diagonal_scan_holds_its_orders")(
-    derivatives.declared_derivative(derivatives.KernelGlue(), _primal, _forward_rule, _backward_rule,
+    derivatives.declared_derivative(derivative_kinds.KernelGlue(), _primal, _forward_rule, _backward_rule,
                                     nondiff_argnums=(4,)))
 
 

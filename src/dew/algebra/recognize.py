@@ -41,7 +41,7 @@ from dew import _cache
 from dew._facts import Held
 from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, terms
 from dew.algebra.forms import aval
-from dew.nn.derivatives import marked_call_p
+from dew.nn.derivative_kinds import marked_call_p
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
 from dew.nn.programs import (

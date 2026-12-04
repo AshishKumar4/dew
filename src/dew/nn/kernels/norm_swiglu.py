@@ -81,7 +81,8 @@ from jax.experimental.pallas import triton as plgpu
 from jax.extend import core
 
 from dew.mesh import logical_spec
-from dew.nn.derivatives import KernelGlue, contracted, declared_tangent, with_gradients_formed
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, declared_tangent, with_gradients_formed
 from dew.nn.kernels import launches
 
 from .. import programs
