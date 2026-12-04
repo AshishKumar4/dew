@@ -726,6 +726,14 @@ class MosaicForward(_Mainloop[Tiles]):
         if not (family.takes_right(width, config.block_k)
                 and family.takes_right(config.block_k, val_columns)):
             return False
+        # A forward keeping its rows or its split sums walks values 256 wide in blocks of columns on
+        # warpgroup MMA: whole, its launch spilled (an H100's d256 bf16 causal forward keeping its output at
+        # 64 x 64 on two consumers: 16 bytes under ptxas 13, with its consumers' turns or without; 8 under
+        # ptxas 12.9 with them; at 128 columns none under either; main 83c622ee9), where its inference
+        # forward spilled none.
+        if (family.name == "wgmma" and val_columns >= 256
+                and ba.arguments.get("residuals", Kept.NONE) is not Kept.NONE):
+            return False
         # wgmma's P·V depth (`block_k`) must be a multiple of V's swizzle tile (`swizzle_for(val_columns)`):
         # 64 for >=64-column V blocks, 32 for 32-column V blocks (row 6508).
         staged = jnp.bfloat16 if self.parts > 1 else query.dtype

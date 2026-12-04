@@ -1493,9 +1493,11 @@ def test_sm90_fused_and_coop_backward_pipeline_dq_dkv():
                          ids=["infer", "train"])
 def test_sm90_d256_forward_fits_single_launch_without_spills(gen, label, residuals):
     """Rows 5272, 11965, 11990: narrow 32-col TMA epilogue staging lets d256 bf16 causal forward
-    (inference and training) compile at whole-width `columns=None` (including 2-consumer FA3 ping-pong
-    on sm90) with 1 primary launch, 0 spills, and physical scope verified from typed emitted/certification
-    records."""
+    (inference and training) compile at its derived tiles with 0 spills, and an H100's inference forward at
+    whole-width `columns=None` (including 2-consumer FA3 ping-pong) with 1 primary launch, physical scope
+    verified from typed emitted/certification records. An H100's training forward (its output kept) walks
+    its values in blocks of columns, whole width not legal: there it spilled 16 bytes under ptxas 13 and 8
+    under ptxas 12.9 (main 83c622ee9)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import Report, compile_mosaic_kernels, mosaic_failures
 
@@ -1511,12 +1513,15 @@ def test_sm90_d256_forward_fits_single_launch_without_spills(gen, label, residua
         ba = op.bind(*args, residuals=residuals, interpret=False)
         cfg = op.derived(ba, target)
         assert cfg is not None and op.takes(ba, cfg, target), (gen, cfg)
-        whole_cfg = (op.completed(ba, dataclasses.replace(
+        whole = (op.completed(ba, dataclasses.replace(
             cfg, consumers=2, columns=None, relaunch_k=None, relaunch_consumers=None,
             relaunch_columns=None, relaunch_family=None, relaunch_q=None))
             if gen == "sm90" else None)
+        whole_cfg = whole if residuals is template.Kept.NONE else None
         if whole_cfg is not None:
             assert op.takes(ba, whole_cfg, target), (gen, whole_cfg)
+        elif whole is not None:
+            assert not op.takes(ba, whole, target) and cfg.columns is not None, (gen, whole, cfg)
 
         def forward(query, key, value):
             if whole_cfg is not None:
