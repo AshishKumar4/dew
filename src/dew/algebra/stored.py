@@ -127,13 +127,19 @@ def key(closed, region: terms.Region, sets: Sequence[str], parts: Sequence[objec
         digest, opaques = terms.jaxpr_digest(closed, in_process=False)
         interned = _inventory(region)
         stated = None if interned is None else terms.plain_key((list(closed.consts), interned, list(sets),
-                                                                tuple(parts),
-                                  importlib.metadata.version("egglog"), jax.__version__, np.__version__,
-                                  sys.version_info[:2], _code.code_digest("dew.algebra.derive")))
+                                                                tuple(parts), *_versions(),
+                                                                _code.code_digest("dew.algebra.derive")))
     if opaques or stated is None:
         _log.info("a derivation not keyed: a program or part held by identity")
         return None
     return hashlib.blake2b(repr((FORMAT, digest, stated)).encode(), digest_size=20).hexdigest()
+
+
+@functools.cache
+def _versions() -> tuple[str, str, str, tuple[int, ...]]:
+    """egglog's, JAX's, NumPy's and Python's versions (`key`), read once: egglog's package metadata is a
+    millisecond's file reading at each ask."""
+    return importlib.metadata.version("egglog"), jax.__version__, np.__version__, tuple(sys.version_info[:2])
 
 
 def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
@@ -371,8 +377,9 @@ class _Writer:
         if isinstance(argument, f64):
             return ["f", terms.real(argument).hex()]
         if (axes := get_callable_args(argument, Vec[i64])) is not None:
-            # egglog writes a vector typed or not, each a term of its own: kept as written.
-            typed = str(argument) == str(Vec[i64](*axes))
+            # egglog writes a vector typed or not, each a term of its own: kept as written, told by its
+            # declaration (its text is black's formatting of it, 3% of a cold derivation's seconds).
+            typed = terms.key(argument) == terms.key(Vec[i64](*axes))
             return ["v" if typed else "u", [self._argument(axis) for axis in axes]]
         raise Unstated(f"an argument of no stored kind: {str(argument)[:80]}")
 
