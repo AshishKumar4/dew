@@ -1,7 +1,37 @@
 """A process Dew readies for training keeps JAX's persistent compilation cache under the user's
 cache directory, unless JAX's own switch turns it off (`dew._cache.persist_compilations`)."""
 
+def test_real_persistent_cache_events_distinguish_a_cold_compile_from_a_warm_load(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
 
+    program = """import sys
+from pathlib import Path
+import jax
+from compile_accounting import CompileAccounting
+observer = CompileAccounting(Path(sys.argv[1]))
+compiled = jax.jit(lambda x: x * 3 + 7).lower(jax.ShapeDtypeStruct((), 'float32')).compile()
+assert float(compiled(2.0)) == 13
+observer.finish()
+"""
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "JAX_ENABLE_COMPILATION_CACHE": "true",
+           "JAX_COMPILATION_CACHE_DIR": str(tmp_path / "cache"), "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+           "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1", "PYTHONPATH": str(Path(__file__).parent)}
+    receipts = []
+    for phase in ("cold", "warm"):
+        directory = tmp_path / phase
+        subprocess.run([sys.executable, "-c", program, str(directory)], env=env, check=True, timeout=60)
+        receipt, = directory.glob("*.json")
+        receipts.append(json.loads(receipt.read_text()))
+    cold, warm = receipts
+    assert cold["complete"] and warm["complete"]
+    assert cold["cache_misses"] > 0 and warm["cache_hits"] > 0 and warm["cache_misses"] == 0
+    for sample in receipts:
+        assert sample["requests"] >= sample["cache_requests"] == sample["cache_hits"] + sample["cache_misses"]
+        assert sample["compile_or_load_wall_s"] > 0 and sample["cpu_during_compile_or_load_s"] > 0
 
 
 LOWERED = """
