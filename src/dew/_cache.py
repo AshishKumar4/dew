@@ -175,6 +175,9 @@ def keep(path: Path, record: JSON, what: str, *, once: bool = False) -> None:
         _log.warning("%s is not kept at %s (%s): a later process makes it again", what, path, refused)
 
 
+_LOCAL_CACHE_LIMIT: int | None = None
+
+
 _UNCACHED = threading.RLock()
 """Held while the process's cache is set up again (`enable_compilation_cache`) or turned off for a while
 (`uncached`), so neither restores a setting the other made; one thread may do both, nested."""
@@ -212,11 +215,18 @@ def enable_compilation_cache(path: str):
     from jax.experimental.compilation_cache import compilation_cache
 
     os.makedirs(path, exist_ok=True)
+    global _LOCAL_CACHE_LIMIT
     with _UNCACHED:
         moved = jax.config.jax_compilation_cache_dir not in (None, path)
         if (root := os.environ.get('DEW_XLA_CACHE_ROOT')) and Path(path).is_relative_to(root):
             # Retention is a maintenance operation, never a concurrent reader/writer's eviction.
+            if _LOCAL_CACHE_LIMIT is None:
+                _LOCAL_CACHE_LIMIT = jax.config.jax_compilation_cache_max_size
             jax.config.update('jax_compilation_cache_max_size', -1)
+        elif _LOCAL_CACHE_LIMIT is not None:
+            if jax.config.jax_compilation_cache_max_size == -1:
+                jax.config.update('jax_compilation_cache_max_size', _LOCAL_CACHE_LIMIT)
+            _LOCAL_CACHE_LIMIT = None
         jax.config.update('jax_compilation_cache_dir', path)
         if moved:
             # JAX settles its cache at the process's first compile and keeps it; `reset_cache` forgets

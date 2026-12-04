@@ -17,12 +17,15 @@ enable_compilation_cache(default_compilation_cache_dir())
 assert jax.config.jax_compilation_cache_max_size == -1
 compiled = jax.jit(lambda x: x * 3 + 7).lower(jax.ShapeDtypeStruct((), 'float32')).compile()
 assert float(compiled(2.0)) == 13
+enable_compilation_cache(str(Path(sys.argv[1]) / 'local'))
+assert jax.config.jax_compilation_cache_max_size == 256
 observer.finish()
 """
     env = {**os.environ, "JAX_PLATFORMS": "cpu", "JAX_ENABLE_COMPILATION_CACHE": "true",
            "DEW_XLA_CACHE_ROOT": str(tmp_path / "shared"), "JAX_COMPILATION_CACHE_MAX_SIZE": "256",
            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
-           "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1", "PYTHONPATH": str(Path(__file__).parent)}
+           "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES": "-1",
+           "PYTHONPATH": os.pathsep.join(map(str, (Path(__file__).parents[1]/"src", Path(__file__).parent)))}
     receipts = []
     env.pop("JAX_COMPILATION_CACHE_DIR", None)
     for phase in ("cold", "warm"):

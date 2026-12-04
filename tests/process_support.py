@@ -270,7 +270,11 @@ def owned(command: Sequence[str], environment: Mapping[str, str],
     """`command` from the checkout under `environment`, its merged output read as it comes (`drained`), as a
     group its owner holds (tools/armada/child_groups.py's `start`): its lifeline kills it as its owner dies,
     however it dies."""
-    process = groups.start(command, cwd=REPO_ROOT, env=dict(environment), stdout=subprocess.PIPE,
+    environment = dict(environment)
+    if (root := environment.get("DEW_TEST_COLD_ROOT")) and not environment.get("JAX_COMPILATION_CACHE_DIR"):
+        # Parent pytest owns the lifetime of this root, including a child that has to be killed.
+        environment["JAX_COMPILATION_CACHE_DIR"] = tempfile.mkdtemp(dir=root, prefix="worker-")
+    process = groups.start(command, cwd=REPO_ROOT, env=environment, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True)
     _DRAINED[process] = Drained(process, sink)
     return process

@@ -37,13 +37,13 @@ hypothesis.settings.register_profile("dew", derandomize=True, database=None, dea
                                      max_examples=50, print_blob=True)
 hypothesis.settings.load_profile("dew")
 
-# The suite compiles the same kernels every run, on both lanes, in every xdist
 # Ordinary suites share JAX's per-key cache. A cold yardstick starts each interpreter with a fresh
 # directory but can hit what the same process just compiled. Do not export its private directory.
 _accounting = None
 _cold = tempfile.TemporaryDirectory(prefix="dew-cold-jax-") if os.environ.get("DEW_TEST_NO_CACHE") else None
 if _cold is not None:
     os.environ.pop("JAX_COMPILATION_CACHE_DIR", None)
+    os.environ["DEW_TEST_COLD_ROOT"] = _cold.name
     os.environ["JAX_ENABLE_COMPILATION_CACHE"] = "true"
     jax.config.update("jax_enable_compilation_cache", True)
     _cache = _cold.name
@@ -51,7 +51,7 @@ else:
     _cache = default_compilation_cache_dir()
 if _cache:
     enable_compilation_cache(_cache)
-    for _name in ("jax_compilation_cache_max_size", "jax_persistent_cache_min_compile_time_secs",
+    for _name in ("jax_persistent_cache_min_compile_time_secs",
                   "jax_persistent_cache_min_entry_size_bytes", "jax_persistent_cache_enable_xla_caches"):
         os.environ[_name.upper()] = str(getattr(jax.config, _name))
     if _cold is None:
