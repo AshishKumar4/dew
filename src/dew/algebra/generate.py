@@ -998,10 +998,12 @@ def _emitted(by_module: Mapping[str, Sequence[_Chosen]]
            for module, (bodies, named) in per.items()}
     sharing = [module for module, (bodies, _) in per.items()
                if not any(isinstance(body, str) for body in bodies.values())]
-    components = {name: body for module in sharing for name, body in per[module][0].items()
-                  if isinstance(body, printed.Body)}
+    # The branches shared too: two alike but for an extent (a form's at each width) one helper's calls.
+    hoisted = {name: body for body, name in branches.items()}
+    components = {**hoisted, **{name: body for module in sharing for name, body in per[module][0].items()
+                                if isinstance(body, printed.Body)}}
     shared = _component_sharing.shared(components, reserved=declared) if components else {}
-    factored = {**{name: body for body, name in branches.items()},
+    factored = {**{name: shared[name] for name in hoisted},
                 **{name: body for name, body in shared.items() if name not in components}}
     made = {}
     for module, (bodies, named) in per.items():
