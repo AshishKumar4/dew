@@ -46,7 +46,7 @@ class WriteBudget:
         self.lock = threading.Lock()
 
     def put(self, key: str, token: str, body: bytes) -> None:
-        # A different compilation may already be attempting to publish; correctness never needs to wait for it.
+        # Do not wait for an optional publication by another compiler thread.
         if not self.lock.acquire(blocking=False):
             return
         try:
