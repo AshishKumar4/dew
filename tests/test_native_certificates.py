@@ -815,19 +815,26 @@ def cell(check, *args) -> Cell:
                 generation, mosaic="triton" not in args)
 
 
+def _gradient_sums(*, signed: bool) -> list[Cell]:
+    """The kernel gradients' exact sums' cells of `signed` operands, a flow of its own (`FLOWS`)."""
+    return [cell(the_kernel_gradients_exact_sums_certify_natively_a_step_at_a_time, k, g, signed)
+            for k, g in EXACT]
+
+
 FLOWS = {
     "gemm products": lambda: [
         *(cell(the_grouped_gemm_templates_products_certify_natively, k, g, s)
           for k, g in (*PLAIN, *CUTLASS) for s in SIGNED),
         *(cell(fp32_operands_certify_natively_as_products_of_their_tf32_values, k, g, s)
           for k, g in TRITON for s in SIGNED)],
-    "gemm exact sums": lambda: [
-        *(cell(a_depth_step_of_exact_zeros_leaves_the_native_accumulator_bit_identical, k, g)
-          for k, g in EXACT),
-        *(cell(the_kernel_gradients_exact_sums_certify_natively_a_step_at_a_time, k, g, s)
-          for k, g in EXACT for s in SIGNED),
-        *(cell(the_forwards_exact_sums_certify_natively_a_depth_step_at_a_time, k, g, s)
-          for k, g in TRITON for s in SIGNED)],
+    "gemm exact zeros": lambda: [
+        cell(a_depth_step_of_exact_zeros_leaves_the_native_accumulator_bit_identical, k, g)
+        for k, g in EXACT],
+    **{f"gemm gradient sums, {SIGNS[signed]}": functools.partial(_gradient_sums, signed=signed)
+       for signed in SIGNED},
+    "gemm forward sums": lambda: [
+        cell(the_forwards_exact_sums_certify_natively_a_depth_step_at_a_time, k, g, s)
+        for k, g in TRITON for s in SIGNED],
     "gemm faults": lambda: [
         *(cell(the_kernel_gradients_certificate_refuses_a_lost_block_and_a_misrouted_row, k, g)
           for k, g in PLAIN),
@@ -868,7 +875,9 @@ FLOWS = {
 }
 """The flows the native cells run in (`gpu_flow.run_cells`), a family's links each: a GPU part runs each
 flow's cells in one batch, and a prepare's compile of one flow is a task of its own, the whole module's one
-outlasting a prepare's task timeout (Train 1247's P01b, 27 minutes on sm90)."""
+outlasting a prepare's task timeout (Train 1247's P01b, 27 minutes on sm90). A flow's cells prepare in about
+two minutes each on sm90, so none holds more than four: the GEMM's exact sums, thirteen in one flow, left
+seven unprepared at its prepare's cap (767 s, b35940080's task 2061), and are four flows."""
 
 
 @in_parts(FLOWS)

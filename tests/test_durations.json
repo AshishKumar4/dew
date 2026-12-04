@@ -38717,7 +38717,22 @@ null,
 null,
 1836552192
 ],
-"tests/test_native_certificates.py::test_the_native_kernels_certify_on_this_gpu[gemm exact sums]": [
+"tests/test_native_certificates.py::test_the_native_kernels_certify_on_this_gpu[gemm exact zeros]": [
+0.001,
+null,
+1836552192
+],
+"tests/test_native_certificates.py::test_the_native_kernels_certify_on_this_gpu[gemm forward sums]": [
+0.001,
+null,
+1836552192
+],
+"tests/test_native_certificates.py::test_the_native_kernels_certify_on_this_gpu[gemm gradient sums, gaussian]": [
+0.001,
+null,
+1836552192
+],
+"tests/test_native_certificates.py::test_the_native_kernels_certify_on_this_gpu[gemm gradient sums, same sign]": [
 0.001,
 null,
 1836552192
