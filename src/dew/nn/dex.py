@@ -36,8 +36,8 @@ import numpy as np
 from flax.traverse_util import unflatten_dict
 from jax.typing import DTypeLike
 
-from dew._coordination import read_home
 from dew.batch import leaves_by_path
+from dew.collective import read_home
 
 __all__ = ["DEX_COLLECTION", "DEX_CONSTANTS", "DEX_PARAMETERS", "DexStart", "DifferentialExtension",
            "HeadOutputs", "LayerDex", "annealed", "diff_lambda_init", "differential", "folded"]
