@@ -680,8 +680,7 @@ def entries(ci, python: str, timings: dict, target: float, cache: str, stamped: 
     return entries + [
         {"name": f"{python}-prepare-{index}", "python": python, "tests": TOKEN + name, "split": group,
          "rows": [ci.row(python, name, group)], **stamped,
-         "weight": measured.get(ci.row(python, name, group), PREPARE_SECONDS)
-         + (ci.COLD_SECONDS if cache != "on" else 0.0)}
+         "weight": measured.get(ci.row(python, name, group), PREPARE_SECONDS)}
         for index, (name, group) in enumerate(rows_, start=1) if (name, group) not in found]
 
 
@@ -787,8 +786,8 @@ def _before(ci, python: str, name: str, group: str, until: float) -> set[Cell | 
         return UNREAD
     held, row_variant = ci.run_keys.device_class(), group.partition(ci.VARIED)[2]
     place = ci.row_place(ci.row(python, name, ""), held).rpartition("/")[0] + "/"
-    store = ci.r2.Store(os.environ["DEW_XLA_CACHE_URL"], token, "dew-ci-test-cache", timeout=10.0,
-                        send=ci.records.SEND)
+    store = ci.r2.opened(os.environ["DEW_XLA_CACHE_URL"], token, "dew-ci-test-cache", timeout=10.0,
+                         send=ci.records.SEND)
     failures = (ci.r2.R2Error, OSError)
     try:
         cuts = listed_cuts(store, f"{ci.CACHE_PREFIX}-baseline/{commit}/{python}/{place}", row_variant, until)
