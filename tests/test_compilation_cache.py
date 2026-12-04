@@ -36,6 +36,8 @@ observer.finish()
     cold, warm = receipts
     assert cold["complete"] and warm["complete"]
     assert cold["cache_misses"] > 0 and warm["cache_hits"] > 0 and warm["cache_misses"] == 0
+    assert sum(cold["native_misses"].values()) == cold["cache_misses"] and not warm["native_misses"]
+    assert cold["cpu_during_miss_s"] > 0 and warm["cpu_during_hit_s"] > 0
     for sample in receipts:
         assert sample["requests"] >= sample["cache_requests"] == sample["cache_hits"] + sample["cache_misses"]
         assert sample["compile_or_load_wall_s"] > 0 and sample["cpu_during_compile_or_load_s"] > 0
