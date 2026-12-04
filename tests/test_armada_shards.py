@@ -180,10 +180,11 @@ def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_wai
     later, run only where its judge's first judgement asks for them (armada's `later`), and one marked
     shards(units=20, per_task=8) of at most 8 of its 20 units, none later, each its test's own group,
     `<test>.draws-<start>-<stop>`, and one judge waiting on them by their names, whose row is the site's,
-    `<file>#<test>`; the file's own row sets the site aside, weighed and cut without its seconds. A map
-    task weighs what armada measured it at, else its units at the rate of the site's measured map tasks,
-    else the target; the judge, its row's pooling as armada measured it, else the target; a cold plan weighs
-    them alike, the fleet's measure being of the runs as they ran."""
+    `<file>#<test>`; the file's own row sets the site aside, cut without its seconds and, unmeasured,
+    weighed at the target (no record weighs it, `packing.weights`). A map task weighs what armada measured
+    it at, else its units at the rate of the site's measured map tasks, else the target; the judge, its
+    row's pooling as armada measured it, else the target; a cold plan weighs them alike, the fleet's measure
+    being of the runs as they ran."""
     site_checkout(tmp_path, site)
     entries = [entry for entry in ci.plan(30.0, {}) if entry["python"] == "3.12"]
     check1 = site is SITE
@@ -191,7 +192,7 @@ def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_wai
     names = [ci.site_task("3.12", "tests/test_site.py", "test_site", span) for span in spans]
     assert [(entry["name"], entry["tests"], entry["split"], entry.get("rows"), entry.get("after"),
              entry["weight"], entry.get("later", False)) for entry in entries] == [
-        ("3.12-1", "tests/test_site.py", "", ["3.12:tests/test_site.py"], None, 1.0, False),
+        ("3.12-1", "tests/test_site.py", "", ["3.12:tests/test_site.py"], None, 30.0, False),
         *((name, "tests/test_site.py", f"test_site.draws-{start}-{stop}",
            [f"3.12:tests/test_site.py#test_site.draws-{start}-{stop}"], None, 30.0, check1 and start >= 4)
           for name, (start, stop) in zip(names, spans, strict=True)),
@@ -907,7 +908,7 @@ def test_a_judge_after_a_cut_finer_than_declared_is_kept_on_what_its_map_tasks_d
     # 40 s a seed: 1 a task within two targets' 60 s, 20 map tasks where the declared cut makes 3.
     assert runs(tmp_path) == [1, 20, 1]
     ran = replanned_once_its_draws_change(ci, tmp_path)
-    assert {ci.session.SITE.fullmatch(entry["split"])["test"] for entry in ran} == {"test_site"}
+    assert {ci.invocation.SITE.fullmatch(entry["split"])["test"] for entry in ran} == {"test_site"}
 
 
 def test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorded(ci):
