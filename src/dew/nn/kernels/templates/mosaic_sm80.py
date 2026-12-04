@@ -215,16 +215,15 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
 def _copied(source, destination, guarded: bool) -> None:
     """`destination` (a slot's share) copied from `source` by cp.async, one group: a 2-D block staged
     swizzled by Dew's own copies (`gathered.BlockCopies`) unless `guarded`; else, or a vector's, or a plain
-    block's, the native copy behind its warpgroup barrier."""
+    block's, the native copy behind its warpgroup barrier; `source`, a launch's input, read alone
+    (`gathered.BlockCopies.copied`)."""
     from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
 
     swizzle = swizzling.swizzle_of(destination)
     if guarded or len(destination.shape) != 2 or swizzle == swizzling.UNSWIZZLED:
         plgpu.copy_gmem_to_smem(source, destination, None, oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS)
         return
-    transforms = swizzling.swizzle_transforms(destination.dtype, swizzle)
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(transforms)))(
-        gathered_rows.BlockCopies(swizzle))(source, destination)
+    gathered_rows.BlockCopies(swizzle).copied(source, destination)
 
 
 def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, body: Callable, carry, *,
@@ -445,7 +444,8 @@ class _Walk:
         state = (jnp.int32(0), ahead, carried, jnp.int32(0), jnp.int32((stages - lead) % stages), first)
         # The steps whose wait leaves every later group in flight, the last of them stopping one short where
         # a boundary awaits the next step's slots at the next step's count.
-        steady = self.trips - (stages - 1 - lead) - (self.prefetch is not None)
+        short = stages - 1 - lead + (self.prefetch is not None)
+        steady = self.trips - short
         in_flight = max(0, stages - 1 - lead) * copies
         if self.copier.empty_commits and isinstance(self.trips, int) and self.rotates:
             # Every step's wait the same: the later stages' groups always committed, empty past the last.
@@ -453,17 +453,17 @@ class _Walk:
         elif self.copier.empty_commits:
             state = lax.fori_loop(0, self.trips, functools.partial(self.step, body, wait=in_flight,
                                                                    next_wait=in_flight), state)
-        elif isinstance(self.trips, int):
-            steady = max(0, steady)
+        elif isinstance(trips := self.trips, int):
+            steady = max(0, trips - short)
             if self.rotates:
                 state = self.rotations(body, state, steady, wait=in_flight)
             else:
                 state = lax.fori_loop(0, steady, functools.partial(self.step, body, wait=in_flight,
                                                                    next_wait=in_flight), state)
             # A wait's count an immediate: the drain unrolled, each step's fewer, rotated or not.
-            for index in range(steady, self.trips):
-                state = self.step(body, jnp.int32(index), state, wait=(self.trips - 1 - index) * copies,
-                                  next_wait=max(0, self.trips - 2 - index) * copies)
+            for index in range(steady, trips):
+                state = self.step(body, jnp.int32(index), state, wait=(trips - 1 - index) * copies,
+                                  next_wait=max(0, trips - 2 - index) * copies)
         else:
             steady = jnp.maximum(steady, 0)
             state = lax.fori_loop(0, steady, functools.partial(self.step, body, wait=in_flight,
@@ -531,9 +531,7 @@ def _row_copied(source, table, slot, swizzle: int, interpret: bool) -> None:
 
         lax.fori_loop(0, slot.shape[0], copied, None)
         return
-    transforms = swizzling.swizzle_transforms(source.dtype, swizzle)
-    refs = (mosaic.READ, mosaic.READ, plgpu.RefType(transforms))
-    plgpu.inline_mgpu(arg_types=refs)(gathered_rows.RowCopies(swizzle))(source, table, slot)
+    gathered_rows.RowCopies(swizzle).copied(source, table, slot)
 
 
 def swizzled(shape: tuple[int, ...], dtype) -> tuple:

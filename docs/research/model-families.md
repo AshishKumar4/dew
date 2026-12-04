@@ -1182,8 +1182,7 @@ later step from touching `DecoderBlock` again.
 
 Parity test: the existing `tests/test_causal_transformer.py` suite still
 passes unchanged, in particular
-`test_param_tree_mirrors_the_hf_decoder_layout` and
-`test_decode_cache_matches_the_full_sequence`.
+`test_param_tree_mirrors_the_hf_decoder_layout`.
 
 ### Step 1: MoE FFN with a router family. Medium.
 

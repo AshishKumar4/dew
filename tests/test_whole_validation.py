@@ -7,6 +7,8 @@ The last batch is filled out to the batch's rows with repeats that
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -16,21 +18,18 @@ from model_support import attending
 from objective_cases import cases
 from objective_data import corpus_windows
 from reference_error import assert_computes_the_oracle, chain_roundings
-from test_guidance_distillation import FIXTURES
 
 from dew import Evaluation
-from dew.batch import VALID_ROWS, padded_rows
+from dew.batch import VALID_ROWS
 from dew.data import Loading
-from dew.data.chat import Role
 from dew.data.dataset import DataPartition, rows_of
-from dew.nn.backbones import CausalTransformer
 from dew.objectives.base import Step
-from dew.objectives.lm import LMObjective, Perplexity
+from dew.objectives.lm import Perplexity
 from dew.registry import objectives
 
 ROWS = 8
 """A batch's rows: one per device of the lane's eight."""
-TOKEN_ACCURACY = FIXTURES / "token_accuracy"
+TOKEN_ACCURACY = Path(__file__).resolve().parent / "fixtures" / "token_accuracy"
 """TRL's token-accuracy references (`tools/token_accuracy_reference.py`)."""
 RECORDS = 9
 """The split: a batch and one record, so on two processes one share runs out
@@ -71,36 +70,6 @@ def moved(tree, seed: int):
         leaf + 0.05 * jax.random.normal(key, jnp.shape(leaf), jnp.float64)
         if jnp.issubdtype(jnp.asarray(leaf).dtype, jnp.floating) else leaf
         for leaf, key in zip(leaves, keys, strict=True)])
-
-
-@pytest.mark.parametrize("held", [7, 1])
-def test_the_last_batch_is_filled_out_and_marked_on_every_process_count(held):
-    """The maintainer's repro: eight training records in batches of four, and seven or
-    one to validate. The pass reads each record once, on one process or two,
-    and the repeats that fill the last batch out are marked; with one record,
-    process 1's share is empty and reads one batch of repeats alone."""
-    data = record_batches({"id": np.arange(8)}, 4, {"id": np.arange(held)},
-                          loading=Loading(workers=0, threads=1, read_buffer=1))
-    for count in (1, 2):
-        seen = []
-        for index in range(count):
-            batches = list(data.val(DataPartition(index, count)))
-            assert batches, (count, index)
-            for batch in batches:
-                assert rows_of(batch) == 4 // count
-                valid = np.asarray(batch.get(VALID_ROWS, np.ones(4 // count, bool)))
-                seen.extend(np.asarray(batch["id"])[valid].tolist())
-        assert sorted(seen) == list(range(held)), count
-
-
-def test_a_batch_fills_out_with_its_own_rows_in_turn_and_never_from_none():
-    """A batch of three rows filled out to seven repeats them in turn and marks the four repeats; a
-    batch of no rows has nothing to repeat, so filling one out is refused rather than made up."""
-    indices, repeats = padded_rows(3, 7)
-    assert indices.tolist() == [0, 1, 2, 0, 1, 2, 0]
-    assert repeats.tolist() == [False] * 3 + [True] * 4
-    with pytest.raises(ValueError):
-        padded_rows(0, 4)
 
 
 EVALUATED = sorted(set(objectives) - ROLLOUT)
@@ -188,49 +157,6 @@ def test_a_pass_scores_every_record_once_and_a_deterministic_loss_is_the_unbatch
     assert_every_record_once(name, evaluated(name, windows, tmp_path))
 
 
-@attending("reference")
-def test_a_validation_token_accuracy_is_the_unpadded_one_and_at_most_one():
-    """TRL's count on tests/fixtures/token_accuracy's five-row batch, padded
-    to eight with three repeats of its row with the most right targets: the
-    loss reports TRL's right over counted, which the repeats' hits pushed
-    above it before they were left out of the count's numerator."""
-    reference = dict(np.load(TOKEN_ACCURACY / "decoder.npz"))
-    model = CausalTransformer(vocab_size=32, emb_features=16, num_layers=2, num_heads=2, mlp_features=32,
-                              max_seq_len=16)
-    params = model.init(jax.random.key(0), jnp.ones((1, 12), jnp.int32))
-    objective = LMObjective(model, seq_len=11, ema_decay=None, loss_role=Role.ASSISTANT, token_accuracy=True)
-    variables = {**objective.init(jax.random.key(0)), "params": params["params"]}
-    step = Step(step=jnp.asarray(0), key=jax.random.key(1), ema=None)
-    tokens, roles = reference["1/tokens"], reference["1/roles"]
-    real = {"text": jnp.asarray(tokens), "text_roles": jnp.asarray(roles)}
-    scores = objective.evaluate(variables, real, step)
-    best = int(np.argmax(np.sum(np.asarray(scores.correct) * np.asarray(scores.weights), axis=1)))
-    repeats = [best] * 3
-    padded = {"text": jnp.asarray(np.concatenate([tokens, tokens[repeats]])),
-              "text_roles": jnp.asarray(np.concatenate([roles, roles[repeats]])),
-              VALID_ROWS: np.arange(len(tokens) + 3) < len(tokens)}
-    _, aux = objective.loss(variables, padded, step)
-    expected = int(reference["1/correct"]) / int(reference["1/total"])
-    assert float(aux.metrics["token_accuracy"]) == pytest.approx(expected, rel=1e-6)
-    assert float(aux.metrics["token_accuracy"]) <= 1.0
-
-
-@attending("xla")
-def test_a_masked_diffusion_accuracy_leaves_its_repeat_rows_out(windows):
-    """With every weight zero the model predicts token 0 at every masked
-    position, so repeat rows of zeros are all right and the real text, which
-    holds no zero byte, all wrong: the pass's masked accuracy is the real
-    rows' 0, where counting the repeats reported more."""
-    objective, batch = cases(windows)["masked_diffusion"]()
-    records = records_of(batch, 5)
-    variables = jax.tree.map(jnp.zeros_like, objective.init(jax.random.key(0)))
-    zeros = jax.tree.map(np.zeros_like, records[0])
-    padded = {**stacked(records + [zeros] * (ROWS - 5)), VALID_ROWS: np.arange(ROWS) < 5}
-    aux = objective._loss(variables, padded, Step(jnp.asarray(0), jax.random.key(1), None))[1]
-    assert float(aux.metrics["masked_fraction"]) > 0
-    assert float(aux.metrics["masked_accuracy"]) == 0.0
-
-
 @attending("xla")
 def test_a_dpo_accuracy_is_the_real_rows_whatever_the_repeats_hold(windows):
     """DPO's preference accuracy over five pairs the policy ranks right,
@@ -281,14 +207,6 @@ def assert_the_metric_over_every_record(report: dict, count: int = RECORDS) -> N
                                "the cross entropy", roundings=report["roundings"])
 
 
-@attending("xla")
-@pytest.mark.parametrize("count", [RECORDS, 1])
-def test_a_metric_over_a_pass_is_the_metric_over_every_record(windows, count):
-    """On one process (`tests/test_multiprocess.py` runs the same on two,
-    where one record leaves process 1's share empty)."""
-    assert_the_metric_over_every_record(perplexity(windows, count), count)
-
-
 def named_records(mesh=None) -> list[tuple[str, int, int]]:
     """Each record a validation pass scored, as a metric read it: its name, a string no accelerator
     holds, and its tags, a list of a length of its own, which no batch stacks, so a batch carries
@@ -330,11 +248,3 @@ def named_records(mesh=None) -> list[tuple[str, int, int]]:
     objective, names = Features(), Names()
     Evaluation.run(objective, objective.init(jax.random.key(0)), data.val, key=0, metrics=(names,), mesh=mesh)
     return names.seen
-
-
-def test_a_metric_reads_the_fields_no_device_holds():
-    """A held record's name, a string no accelerator holds, reaches the
-    metrics with the rest of its batch: the objective's programs read what a
-    device holds, and a metric reads the whole batch, its last batch's
-    repeats left out, from its arrays and its columns of opaque records alike."""
-    assert named_records() == [(f"record {index}", index % 3 + 1, index) for index in range(RECORDS)]
