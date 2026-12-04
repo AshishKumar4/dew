@@ -20,7 +20,7 @@ import threading
 import types
 import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
-from typing import Literal, NamedTuple, overload
+from typing import Literal, NamedTuple, cast, overload
 
 import jax
 import jax.numpy as jnp
@@ -2290,7 +2290,7 @@ def real(argument: f64Like) -> float:
     return float(_literal(argument, f64))
 
 
-_VECTOR = expr_parts(Vec[i64](i64(0))).expr.callable
+_VECTOR = cast(CallDecl, expr_parts(Vec[i64](i64(0))).expr).callable
 """A `Vec`'s constructor, as its declaration names it, typed or not (`integers`)."""
 
 
@@ -2300,8 +2300,13 @@ def integers(argument: Vec[i64]) -> tuple[int, ...]:
     extraction asking each e-class's shape, `cost.shape_of`)."""
     declared = expr_parts(argument).expr
     if isinstance(declared, CallDecl) and declared.callable == _VECTOR:
-        values = [part.expr.value for part in declared.args if isinstance(part.expr, LitDecl)]
-        if len(values) == len(declared.args) and all(type(value) is int for value in values):
+        values: list[int] = []
+        for part in declared.args:
+            value = part.expr.value if isinstance(part.expr, LitDecl) else None
+            if not isinstance(value, int) or isinstance(value, bool):
+                break
+            values.append(value)
+        else:
             return tuple(values)
     raise TypeError(f"{argument!r} is no Vec[i64] literal")
 
