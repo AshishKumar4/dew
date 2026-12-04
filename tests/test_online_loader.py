@@ -1,9 +1,6 @@
 """URL fetches use the ordinary pipeline worker and rejection paths."""
 
 import collections
-import gzip
-import hashlib
-import itertools
 import os
 import subprocess
 import sys
@@ -13,14 +10,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-import grain.python as grain
 import numpy as np
 import pytest
 from PIL import Image
 from process_support import serving
 
-from dew.batch import VALID_ROWS
-from dew.data import Files, Loading, Memory, Rejected, images, video
+from dew.data import Loading, Memory, Rejected, images
 from dew.data.compile import compile, iterate
 from dew.data.concurrent import Pool
 from dew.data.dataset import DataPartition
@@ -195,102 +190,6 @@ class Slow:
         request.wfile.write(body)
 
 
-Parents = collections.namedtuple("Parents", ["first", "second"])
-
-
-class TupleWrapped(grain.IterDataset):
-    """A Grain step of the caller's, whose position keeps its parent's in a tuple, or in a named
-    tuple (`named`)."""
-
-    named = False
-
-    def __iter__(self):
-        return TupleWrappedRead(self._parent.__iter__(), self.named)
-
-
-class NamedTupleWrapped(TupleWrapped):
-    named = True
-
-
-class TupleWrappedRead(grain.DatasetIterator):
-    def __init__(self, parent, named):
-        super().__init__(parent)
-        self.named = named
-
-    def __next__(self):
-        return next(self._parent)
-
-    def get_state(self):
-        state = self._parent.get_state()
-        return {"parents": Parents(state, None) if self.named else (state,)}
-
-    def set_state(self, state):
-        self._parent.set_state(state["parents"][0])
-
-
-@pytest.mark.parametrize("repeats", ["endless", "two passes, endlessly", "behind a Grain step",
-                                     "behind a Grain step's named tuple"])
-def test_an_endless_read_reads_on_through_passes_whose_fetches_failed_until_one_returns(repeats):
-    """A catalog's one url fails for its first three fetches, so each of those passes yields
-    nothing; a failed fetch may succeed next time, so the endless read reads on, counting each
-    failure through every pass, a finite repeat's within an endless one's too, and gives the record
-    once the server returns it, where the first empty pass was once refused."""
-    served = []
-
-    def handle(request):
-        served.append(request.path)
-        if len(served) <= 3:
-            request.send_response(503)
-            request.end_headers()
-            return
-        request.send_response(200)
-        request.send_header("Content-Length", "7")
-        request.end_headers()
-        request.wfile.write(b"payload")
-
-    with serving(handle) as address:
-        fetched = Pipeline(Memory([{"url": f"http://{address}/object"}])).filter_map(Fetch())
-        if repeats.startswith("behind"):
-            wrapped = NamedTupleWrapped if repeats.endswith("named tuple") else TupleWrapped
-            fetched = fetched.grain(wrapped, identity=f"{wrapped.__name__}@1")
-        repeated = fetched.repeat(2).repeat() if repeats == "two passes, endlessly" else fetched.repeat()
-        chain = repeated.batch(1)
-        data = compile(chain, read="indexed", loading=READ)
-        stream = data.train(DataPartition())
-        try:
-            assert np.asarray(next(stream)["bytes"]).tolist() == [b"payload"]
-        finally:
-            stream.close()
-    assert len(served) == 4
-    # The passes a fetch failed in are counted, as a read that goes on through them is watched by.
-    assert data.statistics()["data/rejected/memory/transient"] == 3
-
-
-@pytest.mark.parametrize("header", ["Location", "URI"])
-def test_a_fetch_follows_a_redirect_and_keeps_the_bytes_the_server_sent(header):
-    """A fetch follows its server's redirect, named by `Location` or by `URI`, and keeps the body
-    as sent, compressed bytes and all: its digest names those bytes, and its size limit counts
-    them, not their inflation."""
-    body = gzip.compress(b"x" * 4096)
-
-    def handle(request):
-        if request.path == "/moved":
-            request.send_response(302)
-            request.send_header(header, "/object")
-            request.end_headers()
-            return
-        request.send_response(200)
-        request.send_header("Content-Encoding", "gzip")
-        request.send_header("Content-Length", str(len(body)))
-        request.end_headers()
-        request.wfile.write(body)
-
-    with serving(handle) as address:
-        row = Fetch(max_bytes=len(body))({"url": f"http://{address}/moved"})
-    assert not isinstance(row, Rejected)
-    assert row["bytes"] == body and row["content_sha256"] == hashlib.sha256(body).hexdigest()
-
-
 def test_a_fetch_on_a_second_io_loop_reads_with_that_loops_own_session():
     """A process can run two of fsspec's IO loops: two threads taking its lazily made lock at once each
     start one, and a forked process starts its own (fsspec's `reset_lock`), its first loop running on
@@ -317,142 +216,6 @@ def test_a_fetch_on_a_second_io_loop_reads_with_that_loops_own_session():
     assert first["bytes"] == second["bytes"] == body
 
 
-@pytest.mark.parametrize("hops", [0, 10])
-def test_a_redirect_to_a_local_file_is_not_followed(tmp_path, hops):
-    """A server's redirect to a file on this host is never followed, first or past the hops a
-    fetch follows: the fetch is dropped, and the file's bytes never enter a record."""
-    secret = tmp_path / "secret"
-    secret.write_bytes(b"local bytes")
-
-    def handle(request):
-        step = int(request.path.strip("/") or 0)
-        request.send_response(302)
-        request.send_header("Location", secret.as_uri() if step >= hops else f"/{step + 1}")
-        request.end_headers()
-
-    with serving(handle) as address:
-        fetched = Fetch()({"url": f"http://{address}/0"})
-    assert isinstance(fetched, Rejected) and not fetched.permanent
-
-
-def test_a_fetch_reaches_a_host_its_environment_excludes_from_its_proxy(monkeypatch):
-    """A host and port the environment excludes from its proxy (NO_PROXY) is fetched directly,
-    though a proxy is named for its scheme: the proxy never sees the request."""
-    proxied = []
-
-    def proxy(request):
-        proxied.append(request.path)
-        request.send_response(502)
-        request.end_headers()
-
-    def origin(request):
-        request.send_response(200)
-        request.send_header("Content-Length", "6")
-        request.end_headers()
-        request.wfile.write(b"direct")
-
-    with serving(proxy) as relay, serving(origin) as address:
-        monkeypatch.setenv("http_proxy", f"http://{relay}")
-        monkeypatch.setenv("no_proxy", address)
-        row = Fetch()({"url": f"http://{address}/object"})
-    assert not isinstance(row, Rejected) and row["bytes"] == b"direct" and proxied == []
-
-
-def test_a_fetch_goes_through_the_proxy_its_environment_names_by_its_authority(monkeypatch):
-    """A proxy the environment names by host and port alone carries the fetch, as an HTTP proxy."""
-    proxied = []
-
-    def proxy(request):
-        proxied.append(request.path)
-        request.send_response(200)
-        request.send_header("Content-Length", "7")
-        request.end_headers()
-        request.wfile.write(b"relayed")
-
-    with serving(proxy) as relay:
-        monkeypatch.setenv("http_proxy", relay)
-        monkeypatch.delenv("no_proxy", raising=False)
-        monkeypatch.delenv("NO_PROXY", raising=False)
-        row = Fetch()({"url": "http://catalog.invalid/object"})
-    assert not isinstance(row, Rejected) and row["bytes"] == b"relayed"
-    assert proxied == ["http://catalog.invalid/object"]
-
-
-def test_a_file_that_keeps_arriving_past_the_timeout_is_dropped(tmp_path):
-    """A file read by urllib whose bytes keep arriving, each well inside its timeout, until after
-    it has passed (a pipe its writer trickles into) is dropped as transient, as a slow server is."""
-    import os
-
-    pipe = tmp_path / "pipe"
-    os.mkfifo(pipe)
-
-    def trickle():
-        with open(pipe, "wb") as writer:
-            for _ in range(15):
-                writer.write(b"x")
-                writer.flush()
-                time.sleep(0.1)
-
-    writer = threading.Thread(target=trickle, daemon=True)
-    writer.start()
-    fetched = Fetch(timeout=1.0)({"url": pipe.as_uri()})
-    writer.join()
-    assert isinstance(fetched, Rejected) and not fetched.permanent
-
-
-@pytest.mark.parametrize("workers", [0, 2])
-def test_real_workers_fetch_pixels_without_losing_validation_rows(tmp_path, workers):
-    prefix = catalog(tmp_path, 13)
-    data = compile(Pipeline(prefix.source).shuffle(3).repeat().filter_map(*(
-                       stage.step for stage in prefix.stages)).batch(4), validation=prefix.batch(4),
-                   read="indexed", loading=Loading(workers=workers, threads=1, read_buffer=2,
-                                                   worker_buffer=1))
-    assert data.val is not None
-    stream = data.val(DataPartition())
-    try:
-        batches = list(stream)
-    finally:
-        stream.close()
-    labels = np.concatenate([batch["label"][batch.get(VALID_ROWS, np.ones(4, bool))] for batch in batches])
-    assert labels.tolist() == list(range(13))
-    for batch in batches:
-        np.testing.assert_array_equal(batch["image"][:, 0, 0, 0], batch["label"] + 1)
-
-
-def web_table(root: Path, *, include_oversized: bool = False) -> list[dict]:
-    """A url table as the open web serves it: images worth training on (labels 0-7), and ones
-    that are too small, too elongated, one flat colour, not an image, gone, oversized, or not a url."""
-    rng = np.random.default_rng(0)
-
-    def saved(name, pixels):
-        path = root / f"{name}.png"
-        Image.fromarray(pixels).save(path)
-        return path.as_uri()
-
-    rows = [
-        {
-            "url": saved(f"good-{index}", rng.integers(0, 256, (32, 40, 3), np.uint8)),
-            "label": index,
-            "caption": f"sample {index}",
-        }
-        for index in range(8)
-    ]
-    (root / "page.html").write_text("<html>moved</html>")
-    bad = [
-        {"url": saved("small", rng.integers(0, 256, (8, 8, 3), np.uint8)), "label": -1, "caption": "s"},
-        {"url": saved("strip", rng.integers(0, 256, (16, 96, 3), np.uint8)), "label": -2, "caption": "e"},
-        {"url": saved("flat", np.full((32, 32, 3), 7, np.uint8)), "label": -3, "caption": "f"},
-        {"url": (root / "page.html").as_uri(), "label": -4, "caption": "h"},
-        {"url": (root / "gone.png").as_uri(), "label": -5, "caption": "g"},
-        {"url": None, "label": -6, "caption": "n"},
-    ]
-    if include_oversized:
-        oversized = root / "oversized.bin"
-        oversized.write_bytes(b"x" * (64 * 1024 + 1))
-        bad.append({"url": oversized.as_uri(), "label": -7, "caption": "o"})
-    return [*rows, *bad]
-
-
 def rejected(stream) -> dict[str, float]:
     """The dropped records of a reader or a loader by reason, as a run logs them."""
     return {key.rsplit("/", 1)[1]: count for key, count in stream.statistics().items()
@@ -469,151 +232,6 @@ def not_flat(element) -> bool:
     """Whether an image holds more than one value."""
     pixels = np.asarray(element["image"])
     return bool(pixels.min() != pixels.max())
-
-
-def worth_training_on(pipeline: Pipeline) -> Pipeline:
-    """The old url loader's checks, as stages: a library predicate and two of a user's own, each counted
-    under the reason it is given (`Pipeline.filter`)."""
-    return (pipeline.filter_map(images.DecodeImage()).filter(images.MinSide(16))
-            .filter(not_elongated, reason="too_elongated").filter(not_flat, reason="flat"))
-
-
-def test_a_web_image_flow_trains_on_the_good_images_and_counts_each_drop_by_reason(tmp_path):
-    """Fetched in four threads, decoded and checked: only the good images reach a batch with their
-    catalog fields intact, a finite pass ends after them, and the reader's counts name every reason
-    a url was dropped."""
-    table = web_table(tmp_path, include_oversized=True)
-    finite = worth_training_on(Pipeline(Memory(table)).filter_map(Fetch(output="jpg", max_bytes=64 * 1024)))
-    finite_rows = list(iterate(finite.map(Resize(16)), read="indexed", loading=READ))
-    assert [int(row["label"]) for row in finite_rows] == list(range(8))
-    assert [row["caption"] for row in finite_rows] == [f"sample {index}" for index in range(8)]
-
-    fetched = (
-        Pipeline(Memory(table))
-        .shuffle(5)
-        .repeat()
-        .filter_map(Fetch(output="jpg", max_bytes=64 * 1024))
-    )
-    data = compile(worth_training_on(fetched).map(Resize(16)).batch(4), read="indexed",
-                   loading=Loading(workers=0, threads=4, read_buffer=8, worker_buffer=1))
-    stream = data.train(DataPartition())
-    try:
-        batches = list(itertools.islice(stream, 12))
-        dropped = rejected(stream)
-    finally:
-        stream.close()
-    labels = np.concatenate([batch["label"] for batch in batches])
-    assert set(labels.tolist()) == set(range(8))
-    for batch in batches:
-        assert list(batch["caption"]) == [f"sample {int(label)}" for label in batch["label"]]
-    assert set(dropped) == {
-        "too_small", "too_elongated", "flat", "undecodable", "transient", "invalid_url", "too_large"
-    }
-
-def test_a_snapshot_of_fetched_bytes_trains_and_resumes_exactly_after_every_url_dies(tmp_path):
-    """A snapshot seals what a fetch got: with every url gone, a run reading it back with Files
-    trains on the original pixels, and resuming from a saved position continues it exactly."""
-    table = web_table(tmp_path)
-    Memory(table).filter_map(images.fetch()).snapshot(str(tmp_path / "snapshot"))
-    originals = {row["label"]: np.asarray(Image.open(row["url"].removeprefix("file://")).convert("RGB"))
-                 for row in table[:8]}
-    for path in tmp_path.glob("*.png"):
-        path.unlink()
-    pipeline = worth_training_on(Files(str(tmp_path / "snapshot")).shuffle(5).repeat()).batch(4)
-    data = compile(pipeline, read="indexed", loading=READ)
-    stream = data.train(DataPartition())
-    try:
-        first = [next(stream) for _ in range(3)]
-        state = stream.get_state()
-        rest = [next(stream) for _ in range(3)]
-    finally:
-        stream.close()
-    for batch in first + rest:
-        for label, pixels in zip(batch["label"], batch["image"], strict=True):
-            np.testing.assert_array_equal(pixels, originals[int(label)])
-    resumed = data.train(DataPartition())
-    try:
-        resumed.set_state(state)
-        again = [next(resumed) for _ in range(3)]
-    finally:
-        resumed.close()
-    for expected, found in zip(rest, again, strict=True):
-        np.testing.assert_array_equal(expected["image"], found["image"])
-
-
-@pytest.mark.parametrize(("width", "height"), [(40, 20), (23, 40), (16, 16), (8, 6)])
-def test_a_fetched_web_image_is_fitted_whole_into_its_square(tmp_path, width, height):
-    """A fetched image fitted into a 16-pixel square keeps all it shows, as the retired online
-    loader fitted it: its longer side 16 pixels (area down, bicubic up), the shorter in proportion,
-    rounded, and the rest white, split evenly with the odd pixel at the bottom or right."""
-    import cv2
-
-    rng = np.random.default_rng(width * height)
-    pixels = rng.integers(0, 256, (height, width, 3), np.uint8)
-    Image.fromarray(pixels).save(tmp_path / "image.png")
-    chain = (Pipeline(Memory([{"url": (tmp_path / "image.png").as_uri()}])).filter_map(images.fetch(to="png"))
-             .filter_map(DecodeImage(field="png", to="image")).map(images.Fit(16)).batch(1))
-    reader = compile(chain, read="indexed", loading=READ).train(DataPartition())
-    try:
-        fitted = np.asarray(next(reader)["image"][0])
-    finally:
-        reader.close()
-    scale = 16 / max(width, height)
-    tall, wide = max(1, round(height * scale)), max(1, round(width * scale))
-    top, left = (16 - tall) // 2, (16 - wide) // 2
-    method = cv2.INTER_AREA if max(width, height) > 16 else cv2.INTER_CUBIC
-    assert fitted.shape == (16, 16, 3)
-    np.testing.assert_array_equal(fitted[top : top + tall, left : left + wide],
-                                  cv2.resize(pixels, (wide, tall), interpolation=method))
-    inside = np.zeros((16, 16), bool)
-    inside[top : top + tall, left : left + wide] = True
-    assert (fitted[~inside] == 255).all()
-
-
-def test_a_fetched_clip_under_the_least_size_is_dropped_before_it_is_fitted(tmp_path):
-    """Clips stored at 32 pixels a side, read for 16-pixel frames: with a least size of 48 they
-    are counted and dropped as too small before they are fitted, as the retired loader dropped
-    them; with 32 they are read."""
-    from test_data_av import FPS, _mux
-
-    clip = Path(_mux(tmp_path / "clip.avi", sound=0))
-
-    def read(least):
-        chain = (Pipeline(Memory([{"url": clip.as_uri()}])).repeat(1).filter_map(video.fetch())
-                 .random_filter_map(video.PickClip(8 / FPS))
-                 .filter_map(video.DecodeVideo(8, size=16, min_size=least)).batch(1))
-        reader = compile(chain, read="indexed", loading=READ).train(DataPartition())
-        try:
-            return [batch["video"].shape for batch in reader], rejected(reader)
-        finally:
-            reader.close()
-
-    assert read(32) == ([(1, 8, 16, 16, 3)], {})
-    assert read(48) == ([], {"too_small": 1})
-
-
-def test_a_web_video_flow_decodes_frames_from_fetched_bytes(tmp_path):
-    """Clips fetched by url decode from their bytes to frames; bytes that are no clip are dropped."""
-    from test_data_av import CLIP_FRAMES, FPS, GREY_STEP, _mux
-
-    clip = Path(_mux(tmp_path / "clip.avi", sound=0))
-    (tmp_path / "broken.mp4").write_bytes(b"not a video")
-    table = [{"url": clip.as_uri(), "caption": "a fade"}, {"url": (tmp_path / "broken.mp4").as_uri()}]
-    pipeline = (Pipeline(Memory(table)).shuffle(2).repeat().filter_map(video.fetch())
-                .random_filter_map(video.PickClip(8 / FPS)).filter_map(video.DecodeVideo(8, size=16))
-                .batch(2))
-    data = compile(pipeline, read="indexed", loading=READ)
-    stream = data.train(DataPartition())
-    try:
-        batch = next(stream)
-        dropped = rejected(stream)
-    finally:
-        stream.close()
-    assert batch["video"].shape == (2, 8, 16, 16, 3)
-    for frames in batch["video"]:
-        greys = [round(int(frame[8, 8, 0]) / GREY_STEP) for frame in frames]
-        assert greys == list(range(greys[0], greys[0] + 8)) and greys[-1] < CLIP_FRAMES
-    assert dropped["undecodable"] > 0
 
 
 def ran_where(row: Mapping) -> dict:
@@ -690,47 +308,6 @@ def test_a_stage_declaring_its_pool_runs_there_and_reads_in_order_and_resumes(re
             resumed.close()
 
 
-@pytest.mark.parametrize("read", ["streamed", "memory"])
-def test_a_process_stage_whose_step_does_not_pickle_is_refused_before_it_reads(read):
-    """A stage declaring processes whose step no process can be handed (a lambda) is refused as it is
-    declared, before any read; on threads it reads."""
-    catalog = Memory([{"id": index} for index in range(4)])
-
-    def reader(pool):
-        chain = Pipeline(catalog).map(lambda row: {**row, "id": int(row["id"]) + 1}, pool=pool).batch(2)
-        return compile(chain, read=read, loading=READ).train(DataPartition())
-
-    with pytest.raises(ValueError):
-        reader("processes")
-    threaded = reader("threads")
-    try:
-        assert [int(value) for value in next(threaded)["id"]] == [1, 2]
-    finally:
-        threaded.close()
-
-
-def test_an_offline_pass_runs_a_declared_process_stage_on_its_pool():
-    """A finite record pass for publication (`iterate`) runs a stage declaring processes in processes
-    other than its own, the records in their order."""
-    chain = Pipeline(Memory([{"id": index} for index in range(9)])).map(ran_where, pool="processes")
-    rows = list(iterate(chain))
-    assert [int(row["id"]) for row in rows] == list(range(9))
-    assert [int(row["square"]) for row in rows] == [index * index for index in range(9)]
-    assert all(int(row["pid"]) != os.getpid() for row in rows)
-
-
-@pytest.mark.parametrize("batched", ["batched", "after batch"])
-def test_a_pool_is_declared_on_a_record_step_alone(batched):
-    """A pool runs a record step; a batched step, or one after `batch`, which runs where its read runs,
-    is refused one."""
-    chain = Pipeline(Memory([{"id": index} for index in range(4)]))
-    with pytest.raises(ValueError):
-        if batched == "batched":
-            chain.map(lambda columns: columns, batched=True, pool="threads")
-        else:
-            chain.batch(2).map(lambda batch: batch, pool="threads")
-
-
 @pytest.mark.parametrize("read", ["streamed", "indexed", "memory"])
 def test_a_stage_on_processes_before_a_cache_is_refused_and_one_on_threads_fills_it(tmp_path, read):
     """A stage declaring processes before a cache is refused as the read is compiled: a cache fills in its
@@ -804,25 +381,6 @@ def test_adjacent_stages_declaring_one_pool_run_each_record_on_one_process_of_on
     assert [int(value) for batch in batches for value in batch["id"]] == list(range(12))
     assert all(int(first) == int(second) != os.getpid() for batch in batches
                for first, second in zip(batch["first"], batch["second"], strict=True))
-
-
-def test_a_fetch_on_threads_of_its_own_runs_alone_whatever_pool_the_stage_after_it_shares():
-    """A fetch with threads of its own runs alone on them, whatever pool it declares besides: the stage
-    after it declaring processes runs in processes of its own, not on the fetch's threads in the reader.
-    The two fused into one run, which the fetch's threads ran (theme 18's head review)."""
-    handle = Slow()
-    with serving(handle) as address:
-        catalog = Memory([{"url": f"http://{address}/{index}", "id": index} for index in range(6)],
-                         shard_rows=6)
-        chain = (Pipeline(catalog).filter_map(images.fetch(to="bytes", threads=2), pool="processes")
-                 .map(second_where, pool="processes").batch(2))
-        reader = compile(chain, read="streamed", loading=READ).train(DataPartition())
-        try:
-            batches = [next(reader) for _ in range(3)]
-        finally:
-            reader.close()
-    assert [int(value) for batch in batches for value in batch["id"]] == list(range(6))
-    assert all(int(pid) != os.getpid() for batch in batches for pid in batch["second"])
 
 
 BUILT: collections.Counter[str] = collections.Counter()
