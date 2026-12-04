@@ -78,3 +78,31 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     assert first[0].get("miss") and not first[0].get("hit")
     assert first[1].get("hit") and not first[1].get("miss")
     assert all(program.get("hit") and not program.get("miss") for program in second)
+
+
+def test_a_process_whose_cache_directory_cannot_be_written_runs_uncached_saying_why_once(tmp_path):
+    """A process named no cache directory whose default one cannot be made (its cache home a file, as a
+    read-only home is to a user) readies and compiles with no persistent cache, saying why once, where the
+    directory's error stopped every run's and task's load (row 15388)."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    home = tmp_path / "home"
+    home.write_text("")
+    program = """import jax
+from dew.training.runtime import ready_process
+ready_process()
+assert jax.config.jax_compilation_cache_dir is None
+assert int(jax.jit(lambda x: x + 1)(1)) == 2
+"""
+    paths = (Path(__file__).parents[1] / "src", Path(__file__).parent)
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "JAX_ENABLE_COMPILATION_CACHE": "true",
+           "XDG_CACHE_HOME": str(home), "PYTHONPATH": os.pathsep.join(map(str, paths))}
+    for variable in ("JAX_COMPILATION_CACHE_DIR", "DEW_XLA_CACHE_ROOT"):
+        env.pop(variable, None)
+    ran = subprocess.run([sys.executable, "-c", program], env=env, capture_output=True, text=True,
+                         timeout=120)
+    assert ran.returncode == 0, ran.stderr
+    assert sum(str(home) in line for line in ran.stderr.splitlines()) == 1, ran.stderr
