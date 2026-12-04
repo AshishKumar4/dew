@@ -425,10 +425,16 @@ KERNEL_ROUTES = _context(())
 into: JAX keys its trace caches on their identities, as on `KERNEL_SEEN`'s, so a trace cached before
 traces, and reports its routes, again."""
 
-RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
-"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX keys its trace caches on their
-values' identities so a cached trace records again, and the program is the same under any of them, as
-the persistent cache's key reads none."""
+KERNEL_WEIGHED = _context(None)
+"""The collection a `dew.nn.kernels.grouped_matmul.weighed` block records the calls a dispatch selects for
+into: JAX keys its trace caches on its identity, as on `KERNEL_SEEN`'s, so a product traced before (a
+fusion pass's bare product, weighed for its residency) traces, and records, again, and a trace in another
+thread records into it too (`carried`)."""
+
+RECORDING = (KERNEL_SEEN, KERNEL_ROUTES, KERNEL_WEIGHED)
+"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`, `KERNEL_WEIGHED`): JAX keys its trace
+caches on their values' identities so a cached trace records again, and the program is the same under any
+of them, as the persistent cache's key reads none."""
 
 
 @contextlib.contextmanager
