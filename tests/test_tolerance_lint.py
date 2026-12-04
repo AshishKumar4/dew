@@ -363,6 +363,34 @@ def test_only_the_heads_own_rereadings_authorize_a_count_against_its_base(lint, 
     assert (lint.Ratchet.RAISES, "HEAD", "tests/test_a.py") in _held(lint.ratchet(repo, "main"))
 
 
+def test_the_base_is_held_along_its_first_parents_and_a_head_by_its_net_change(lint, tmp_path):
+    """Main's published history is held step by step along its first parents: a lane that dropped an entry,
+    restored it and dropped it again for good lands tightened, its restoring commit no step of main's
+    (62009f8a8, a test cut's history); a lane whose net change raises a count lands a raise, held at the
+    merge that brought it to main."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    _commit(repo, _inventory({"tests/test_a.py": 1, "tests/test_b.py": 2}), "made",
+            {"tests/test_a.py": "a = 1\n", "tests/test_b.py": "b = 1\n"})
+    subprocess.run(["git", "checkout", "-q", "-b", "cut"], cwd=repo, check=True)
+    subprocess.run(["git", "rm", "-q", "tests/test_a.py"], cwd=repo, check=True)
+    _commit(repo, _inventory({"tests/test_b.py": 2}), "the cut drops a")
+    _commit(repo, _inventory({"tests/test_a.py": 1, "tests/test_b.py": 2}), "the cut restores a",
+            {"tests/test_a.py": "a = 1\n"})
+    subprocess.run(["git", "rm", "-q", "tests/test_a.py"], cwd=repo, check=True)
+    _commit(repo, _inventory({"tests/test_b.py": 2}), "the cut drops a for good")
+    _merged(repo, "cut", "main", _inventory({"tests/test_b.py": 2}), "main lands the cut")
+    assert list(lint.ratchet(repo, "main")) == []
+    subprocess.run(["git", "checkout", "-q", "-b", "raise"], cwd=repo, check=True)
+    _commit(repo, _inventory({"tests/test_b.py": 3}), "the lane raises b")
+    _merged(repo, "raise", "main", _inventory({"tests/test_b.py": 3}), "main lands the raise")
+    landing = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
+                             text=True).stdout.strip()
+    [raised] = [finding for finding in lint.ratchet(repo, "main") if finding.ratchet == lint.Ratchet.RAISES]
+    assert (raised.commit, raised.file) == (landing[:9], "tests/test_b.py")
+
+
 def test_the_ratchet_holds_a_branch_to_its_base_and_refuses_a_shallow_history(lint, tmp_path):
     """A branch whose inventory is looser than its base's merge-base is reported against that base;
     a shallow clone cannot be held, and says so rather than passing."""

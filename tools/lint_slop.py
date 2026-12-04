@@ -2135,16 +2135,21 @@ def _duplicated(lineage: dict[str, frozenset[str]]) -> Iterator[tuple[str, str]]
 
 
 def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
-    """SLOP020's inventory never loosens. HEAD's is held to `base`'s merge-base with HEAD (main's, in
-    CI), and every commit in HEAD's history whose inventory differs from a parent's, merges included
-    (`--full-history`, no simplification), to that parent's (`_loosened`), from the commit that first
-    made it on, which has no parent's to keep, and no commit removes it once made. A merge is held to
-    its loosest parent's count, file by file, each parent's own raise judged at its own commit, so a
-    merge that brings a count another branch raised is no loosening of its own; and to keeping one entry
-    only once, however its parents renamed it (`_merge_loosens`, `_lineage`). Only a
-    reading of the rule HEAD's own history changed since `base` authorizes a count against it.
-    `--ratchet` runs it (CI's lint job, on its whole history); a shallow
-    checkout, or one without git, cannot hold the inventory, and it says so rather than passing."""
+    """SLOP020's inventory never loosens. HEAD's is held to `base`'s merge-base with HEAD (main's, in CI),
+    and each step of its history whose inventory differs from its parent's to that parent's (`_loosened`),
+    from the commit that first made it on, which has no parent's to keep, and no commit removes it once made.
+    The history `base` holds (main's, published) is held along its first parents, each step against its
+    first parent alone, a merge's against the line it landed on, whatever its branch passed through on the
+    way: a branch's transient states (an entry dropped and restored before the branch dropped it again for
+    good) are no step of main's. HEAD's own commits since `base` (all of them where no `base` is given) are
+    held each against every parent, merges included (`--full-history`, no simplification): a merge to its
+    loosest parent's count, file by file, each parent's own raise judged at its own commit, so a merge that
+    brings a count another branch raised is no loosening of its own; and to keeping one entry only once,
+    however its parents renamed it (`_merge_loosens`, `_lineage`). A file renamed in a step carries its
+    entry, and a step that changes the rule's reading may grow files it leaves unchanged (`_loosened`); only
+    such a reading HEAD's own history changed since `base` authorizes a count against it.
+    `--ratchet` runs it (CI's lint job, on its whole history); a shallow checkout, or one without git,
+    cannot hold the inventory, and it says so rather than passing."""
     try:
         shallow = _git(checkout, "rev-parse", "--is-shallow-repository").strip() == "true"
         # The walk starts where the inventory was first made: the history before it holds none.
@@ -2157,6 +2162,9 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
         merged = _git(checkout, "merge-base", "HEAD", base).strip() if base else None
         # The commits HEAD's history adds to the base's: only their rereadings of the rule authorize.
         fresh = set(_git(checkout, "rev-list", "HEAD", f"^{merged}").split()) if merged else None
+        # The base's own steps, its first parents' line.
+        published = _git(checkout, "rev-list", "--first-parent", "--parents", merged, *before, "--",
+                         INVENTORY) if merged else ""
     except (subprocess.CalledProcessError, FileNotFoundError) as error:
         yield Finding(INVENTORY, 1, 1, "SLOP020", "holds the inventory to its history, which git cannot "
                       f"read here ({error}); run with the repository's history", Ratchet.UNREADABLE)
@@ -2172,8 +2180,11 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
     walked, grants = [], {}
     lineage = _lineage(checkout, [(line.split()[0], line.split()[1:])
                                   for line in filter(None, oldest_first.splitlines())])
-    for line in filter(None, listed.splitlines()):
-        commit, *parents = line.split()
+    # The base's steps, each against its first parent alone, then HEAD's own commits against every parent.
+    steps = [line.split()[:2] for line in filter(None, published.splitlines())]
+    steps += [line.split() for line in filter(None, listed.splitlines())
+              if fresh is None or line.split()[0] in fresh]
+    for commit, *parents in steps:
         mine = _inventory_at(checkout, commit)
         # Per parent with an inventory, what the commit loosens against it; a merge loosens a count only
         # past them all.
