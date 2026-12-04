@@ -40,7 +40,8 @@ from dew.algebra import _component_sharing, _generated, error, printed, rules
 from dew.algebra._generated import case_of
 from dew.nn import programs
 from dew.nn.kernels import generation
-from dew.nn.precision import EXACT_FLOAT32, Numerics, configured_precision
+from dew.nn.numerics import Numerics
+from dew.nn.precision import EXACT_FLOAT32, configured_precision
 
 _log = logging.getLogger(__name__)
 
@@ -993,12 +994,18 @@ def _emitted(by_module: Mapping[str, Sequence[_Chosen]]
     declared = sorted({found.name for chosen in by_module.values() for found in chosen})
     numbered: collections.Counter[str] = collections.Counter()
     per = {module: _bodies(chosen, numbered, declared) for module, chosen in by_module.items()}
+    branches: dict[printed.Body, str] = {}
+    per = {module: ({name: _hoisted(body, branches) for name, body in bodies.items()}, named)
+           for module, (bodies, named) in per.items()}
     sharing = [module for module, (bodies, _) in per.items()
                if not any(isinstance(body, str) for body in bodies.values())]
-    components = {name: body for module in sharing for name, body in per[module][0].items()
-                  if isinstance(body, printed.Body)}
+    # The branches shared too: two alike but for an extent (a form's at each width) one helper's calls.
+    hoisted = {name: body for body, name in branches.items()}
+    components = {**hoisted, **{name: body for module in sharing for name, body in per[module][0].items()
+                                if isinstance(body, printed.Body)}}
     shared = _component_sharing.shared(components, reserved=declared) if components else {}
-    factored = {name: body for name, body in shared.items() if name not in components}
+    factored = {**{name: shared[name] for name in hoisted},
+                **{name: body for name, body in shared.items() if name not in components}}
     made = {}
     for module, (bodies, named) in per.items():
         if module not in sharing:
@@ -1014,6 +1021,28 @@ def _emitted(by_module: Mapping[str, Sequence[_Chosen]]
         needed = {name for found, name in named.items() if found not in bound}
         made[module] = _Emitted({name: shared[name] for name in bodies if name in needed}, named, bound)
     return made, factored
+
+
+def _hoisted(body: str | printed.Body, branches: dict[printed.Body, str]) -> str | printed.Body:
+    """`body` with each branch a switch of it chooses (`printed.Switch`) a shared helper's call, `branches`
+    naming each distinct branch once (`shared_branch_<n>`, its own switches hoisted first): the same range
+    rescue chosen in several forms (the SSD chunk's forward and pullback at each policy) printed once."""
+    if not isinstance(body, printed.Body):
+        return body
+
+    def named(branch: printed.Body | None, label: str) -> tuple[str, None]:
+        if branch is None:
+            return label, None
+        return branches.setdefault(_hoisted(branch, branches), f"shared_branch_{len(branches)}"), None
+
+    def lifted(statement):
+        if not (isinstance(statement, printed.Binding) and isinstance(statement.value, printed.Switch)):
+            return statement
+        switch = statement.value
+        chosen = tuple(named(branch, label) for label, branch in switch.branches)
+        return dataclasses.replace(statement, value=dataclasses.replace(switch, branches=chosen))
+
+    return dataclasses.replace(body, statements=tuple(map(lifted, body.statements)))
 
 
 def _header(first: str, names: Sequence[str]) -> list[str]:
@@ -1051,7 +1080,11 @@ def _helper_reads(sources: Iterable[str | printed.Body | printed.Call],
     found: set[str] = set()
 
     def visit(value) -> None:
-        if isinstance(value, printed.Call):
+        if isinstance(value, printed.Switch):
+            found.update(label for label, branch in value.branches if branch is None and label in factored)
+            for part in (value.index, *value.operands):
+                visit(part)
+        elif isinstance(value, printed.Call):
             if isinstance(value.callee, str) and value.callee in factored:
                 found.add(value.callee)
             for part in (*value.operands, *(operand for _, operand in value.keywords)):

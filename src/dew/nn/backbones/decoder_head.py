@@ -19,13 +19,13 @@ from ..blocks import normal_kernel
 from ..kernels import projections
 from ..ngpt import gain
 from ..norms import NormSite
+from ..numerics import output_dtype
 from ..precision import (
     at_least_fp32,
     capped_logits,
     float32_dot_general,
     head_dot_general,
     head_product,
-    output_dtype,
     scaled_logits,
 )
 from ..protocols import BoundedNorm, OutputTable, Projection, QuantizesInputs

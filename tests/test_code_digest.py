@@ -576,3 +576,25 @@ def test_a_quantized_models_code_is_the_class_it_wraps_and_its_spec():
     modules, unread = reached([Quantization(patterns=(".*_proj",)).apply(plain)])
     assert not unread, unread
     assert {type(plain).__module__, "dew.quantization"} <= modules, sorted(modules)
+
+
+def test_two_quantized_classes_of_one_model_are_never_stated_alike():
+    """Qwix's quantized class of a model carries its model's module and name, its provider and rules its
+    own: two of one model under different patterns are never stated alike (`dew._stated.stated` refuses
+    each, a class its module's name holds another class under), so no check hands one served decoder's
+    compiled arm to the other's quantization (test_memory_composition's served memory, whose projections
+    case ran the moving case's arm and refused its stored projections)."""
+    from dew._stated import Unestablished, stated
+    from dew.quantization import Quantization
+    from dew.registry import models
+
+    plain = models.build("causal_transformer", vocab_size=32, emb_features=16, num_layers=1, num_heads=2,
+                         mlp_features=32, max_seq_len=8)
+    statements = []
+    for patterns in ((".*_proj",), (".*mlp.*",)):
+        quantized = Quantization(patterns=patterns).apply(plain)
+        try:
+            statements.append(stated(quantized, "a quantized model"))
+        except Unestablished:
+            statements.append(None)
+    assert statements[0] is None or statements[0] != statements[1], statements

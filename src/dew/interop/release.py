@@ -23,7 +23,7 @@ from dew.batch import Variables, unboxed
 from dew.inference.tasks import TaskSettings
 from dew.interop.weights import AUTO
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.precision import Numerics
+from dew.nn.numerics import Numerics
 from dew.nn.protocols import Bounded, ComputesIn, computes_in
 from dew.registry import DtypeName, dtype_name, from_record, record_fields
 

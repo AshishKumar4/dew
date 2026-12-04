@@ -31,7 +31,7 @@ from dew._records import integer, record as named_fields, text
 from dew.batch import PARAMETER_ROOTS, Variables
 from dew.inference.tasks import SavedRun, SavedRunTask, read_dtypes, saved_model, saved_settings
 from dew.interop.safetensors_io import MAX_SHARD_SIZE, read_specs, read_weights, unflatten
-from dew.nn.precision import Numerics
+from dew.nn.numerics import Numerics
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance

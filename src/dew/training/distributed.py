@@ -40,7 +40,7 @@ from dew.distributed.batches import Signature
 from dew.distributed.placement import Layout, Placement, link_topology, placed_shapes
 from dew.mesh import STAGE_AXIS, LayoutRefused, batch_axes
 from dew.nn.kernels.options import Compiling, OuterProgram, Placements, compiling, owned_program
-from dew.nn.precision import Numerics
+from dew.nn.numerics import Numerics
 from dew.nn.sharding import microbatched
 from dew.objectives.base import Held, Initializer
 from dew.objectives.drawn import Parts, drawing, drawn_rest, reassembled
