@@ -1388,3 +1388,191 @@ def test_a_region_traced_again_under_an_explicit_mesh_keeps_its_operands_shardin
         found = normal_form.canonical(closed)
     assert [aval(var).sharding.spec for var in found.jaxpr.outvars] == [
         aval(var).sharding.spec for var in closed.jaxpr.outvars]
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_norm_over_rows_split_on_an_explicit_axis_is_reported_where_unwritten():
+    """A plain program's RMSNorm over rows split on a mesh whose one axis is Explicit (a value's sharding its
+    type), through `dew.jit` on an H100, traces: its normal form types each value it erases or lifts by that
+    value's own sharding (`normal_form._erased`, `_lifted`: the whole result's spec on a value of another rank
+    raised). Its region's call, traced over its inputs' shapes and dtypes, makes `bfloat16[256,1024]` beside
+    the region's own `bfloat16[256@data,1024]`, so the region is not written and its route is reported
+    refused (`fusion.UNWRITTEN`), where it was dropped with no report (row 10691). Typed whole there, a
+    product region's replay contracted over the sharded axis with no output sharding, which JAX refuses."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    import dew
+    from dew.algebra import fusion
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    program, _, (rows, weight) = NORM_FORMS["plain RMSNorm"]
+    split, whole = NamedSharding(mesh, PartitionSpec("data")), NamedSharding(mesh, PartitionSpec())
+    with jax.set_mesh(mesh), generation.assumed("sm90"), generation.routes() as found:
+        dew.jit(program).trace(jax.ShapeDtypeStruct(rows, jnp.bfloat16, sharding=split),
+                               jax.ShapeDtypeStruct(weight, jnp.bfloat16, sharding=whole))
+    assert any(route.choice == "rms_norm" and route.refusal is not None
+               and route.refusal.code == fusion.UNWRITTEN for route in found)
+
+
+def test_a_region_whose_call_makes_other_types_is_reported_refused():
+    """A region the compile point writes (a norm Dew's kernel takes on an H100, `recognize.recognized`) whose
+    written call makes other types than the region's own (`jax_core.typematch`: here its outputs widened to
+    float32) is not written, its equations kept as traced, and each route its call took is reported XLA's,
+    refused for it (`fusion.UNWRITTEN`), where it was dropped with no report (row 10719), at the site its
+    call took it from (row 10856: reported anew, it took the reporting frame's)."""
+    from dew.algebra import fusion, recognize
+
+    closed = jax.make_jaxpr(_norm_of)(jax.ShapeDtypeStruct((256, 256), jnp.bfloat16),
+                                      jax.ShapeDtypeStruct((256,), jnp.bfloat16))
+    with generation.assumed("sm90"):
+        (region,) = recognize.recognized(closed, fusion.Index(closed), recognize.NORMS)
+        widened = region._replace(call=lambda *values: jax.tree.map(
+            lambda value: value.astype(jnp.float32), region.call(*values)), key=(region.key, "widened"))
+        with generation.routes() as found:
+            spliced = fusion._spliced(closed.jaxpr, [widened])
+    refused = [route for route in found
+               if route.refusal is not None and route.refusal.code == fusion.UNWRITTEN]
+    assert spliced is closed.jaxpr and refused
+    # Each reported as its call took it, its site the kernel's own dispatch's, not the report's (row 10856).
+    assert all(route.site.split(":")[0] != fusion.__name__ for route in refused)
+
+
+def test_an_unwritten_regions_route_to_xla_is_reported_as_it_ran():
+    """A region its compile point does not write (its call making other types than its own) reports every
+    route its call took: one to a kernel of Dew's as refused (`fusion.UNWRITTEN`), and one its call took to
+    XLA already as it ran, which reaches no other report, where it was dropped (row 10879)."""
+    from dew.algebra import fusion, recognize
+
+    closed = jax.make_jaxpr(_norm_of)(jax.ShapeDtypeStruct((256, 256), jnp.bfloat16),
+                                      jax.ShapeDtypeStruct((256,), jnp.bfloat16))
+    with generation.assumed("sm90"):
+        (region,) = recognize.recognized(closed, fusion.Index(closed), recognize.NORMS)
+
+        def on_xla(*values):
+            with generation.chosen(rms_norm="xla"):
+                return jax.tree.map(lambda value: value.astype(jnp.float32), region.call(*values))
+
+        widened = region._replace(call=on_xla, key=(region.key, "on xla, widened"))
+        with generation.routes() as found:
+            fusion._spliced(closed.jaxpr, [widened])
+    assert any(route.choice == "rms_norm" and route.kernel == "xla" for route in found)
+
+
+@pytest.mark.parametrize("case", ["natural", "grouped_scaled"])
+def test_a_plain_gated_delta_net_scan_runs_dews_recurrence_kernel_through_dew_jit(case):
+    """A plain-JAX `jax.lax.scan` gated delta rule compiled through `dew.jit` on an assumed H100 lowers to
+    Dew's chunked recurrence kernel (`RECURRENCES`, row 3450) across operand orders, grouped heads, query
+    scales, and natural non-`swapaxes` outer products; under the interpreted template it matches Dew's own
+    chunked call bit-for-bit, and its rewritten portable math holds check 1 against the plain scan."""
+    from reference_error import assert_as_exact
+
+    from dew.algebra.recognize import KEPT
+    from dew.nn.kernels import recurrence, recurrence_chunk
+
+    seq, batch, hk, hv, dk, dv = 64, 1, (2 if case == "natural" else 1), 2, 64, 64
+    scale = None if case == "natural" else (64.0 ** -0.5)
+    hooks = recurrence.Hooks(decay="scalar", delta=True, scale=scale)
+    state_s = jax.ShapeDtypeStruct((batch, hv, dk, dv), jnp.float32)
+    q_s = jax.ShapeDtypeStruct((seq, batch, hk, dk), jnp.bfloat16)
+    k_s = jax.ShapeDtypeStruct((seq, batch, hk, dk), jnp.bfloat16)
+    v_s = jax.ShapeDtypeStruct((seq, batch, hv, dv), jnp.bfloat16)
+    g_s = jax.ShapeDtypeStruct((seq, batch, hv), jnp.float32)
+    b_s = jax.ShapeDtypeStruct((seq, batch, hv), jnp.bfloat16)
+    if case == "natural":
+        fn, shapes = _gdn_scan_natural, (state_s, q_s, k_s, v_s, g_s, b_s)
+    else:
+        fn, shapes = _gdn_scan_grouped_scaled, (state_s, g_s, v_s, q_s, b_s, k_s)
+
+    def own(state, q, k, v, g, beta):
+        s_in, v_in = _bounded_box(state, 0.125).astype(q.dtype).astype(jnp.float32), _bounded_box(v)
+        q_n, k_n, b_n = _l2norm(q), _l2norm(k), jax.nn.sigmoid(beta)
+        neg_g = jnp.minimum(g, 0.0) if case == "natural" else -jax.nn.softplus(g)
+        out, final = recurrence_chunk.chunk(
+            hooks, recurrence_chunk.Chunk(
+                state=s_in, query=jnp.swapaxes(q_n, 0, 1), key=jnp.swapaxes(k_n, 0, 1),
+                value=jnp.swapaxes(v_in, 0, 1), log_decay=jnp.swapaxes(neg_g, 0, 1),
+                beta=jnp.swapaxes(b_n, 0, 1)), dtype=jnp.bfloat16)
+        return final, jnp.swapaxes(out, 0, 1)
+    recognized, written, portable = recurrence_programs(fn)
+    own = jax.jit(own)
+    with generation.assumed("sm90"):
+        assert not _routes("gated_delta_rule", lambda: written.trace(*shapes))
+        expected = {kernel for kernel in _routes(
+            "gated_delta_rule", lambda: own.trace(state_s, q_s, k_s, v_s, g_s, b_s)) if kernel not in KEPT}
+        assert expected and set(_routes("gated_delta_rule", lambda: recognized.trace(*shapes))) == expected
+
+    def draw(seed: int):
+        rng = np.random.default_rng(101 + seed)
+        state = jnp.asarray(rng.standard_normal((batch, hv, dk, dv)) * 0.02, jnp.bfloat16).astype(jnp.float32)
+        q = jnp.asarray(rng.standard_normal((seq, batch, hk, dk)), jnp.bfloat16)
+        k = jnp.asarray(rng.standard_normal((seq, batch, hk, dk)), jnp.bfloat16)
+        v = jnp.asarray(rng.standard_normal((seq, batch, hv, dv)) * 0.2, jnp.bfloat16)
+        g = jnp.asarray((rng.uniform(-1.0, -0.05, (seq, batch, hv)) if case == "natural"
+                         else rng.uniform(-1.0, 1.0, (seq, batch, hv))).astype(np.float32))
+        beta = jnp.asarray(rng.uniform(-2.5, 0.0, (seq, batch, hv)), jnp.bfloat16)
+        return (state, q, k, v, g, beta) if case == "natural" else (state, g, v, q, beta, k)
+
+    sample = draw(0)
+    own_sample = sample if case == "natural" else (sample[0], sample[3], sample[5], sample[2], sample[1],
+                                                   sample[4])
+    with generation.chosen(gated_delta_rule="mosaic_gpu"):
+        got_final, got_out = recognized(*sample)
+        ref_final, ref_out = own(*own_sample)
+    np.testing.assert_array_equal(np.asarray(got_final), np.asarray(ref_final))
+    np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
+
+    def truth(*args):
+        if case == "natural":
+            return _gdn_scan_f64_truth(*args, scale=scale, softplus=False)
+        state, g, v, q, beta, k = args
+        return _gdn_scan_f64_truth(state, q, k, v, g, beta, scale=scale, softplus=True)
+
+    assert_as_exact(portable, written, draw,
+                    f"dew.jit gated delta scan ({case})", seeds=8, truth_fn=truth)
+
+
+def test_non_matching_or_barred_recurrence_scans_stay_as_written():
+    """Reverse scans, narrow bf16 state carries, checkpointed step bodies, mismatched step arithmetic,
+    unconstrained or partially concatenated decays, unbounded Q/K/beta ranges, fp32 write gates beside bf16
+    operands, and transposed-iota perturbations never lower through `RECURRENCES`; deep diamond DAGs before
+    transpose canonicalize in linear time."""
+    import dew
+    from dew.algebra import normal_form
+
+    seq, batch, hv, dk, dv = 64, 2, 2, 64, 64
+    state_f32 = jax.ShapeDtypeStruct((batch, hv, dk, dv), jnp.float32)
+    state_bf16 = jax.ShapeDtypeStruct((batch, hv, dk, dv), jnp.bfloat16)
+    q_s = jax.ShapeDtypeStruct((seq, batch, hv, dk), jnp.bfloat16)
+    k_s = jax.ShapeDtypeStruct((seq, batch, hv, dk), jnp.bfloat16)
+    v_s = jax.ShapeDtypeStruct((seq, batch, hv, dv), jnp.bfloat16)
+    g_s = jax.ShapeDtypeStruct((seq, batch, hv), jnp.float32)
+    b_bf16 = jax.ShapeDtypeStruct((seq, batch, hv), jnp.bfloat16)
+    b_f32 = jax.ShapeDtypeStruct((seq, batch, hv), jnp.float32)
+    std_shapes = (state_f32, q_s, k_s, v_s, g_s, b_bf16)
+    cases = [
+        (_gdn_make_scan(_gdn_make_step(batch, hv), reverse=True), std_shapes),
+        (_gdn_make_scan(_gdn_make_step(batch, hv, narrow_state=True)),
+         (state_bf16, q_s, k_s, v_s, g_s, b_bf16)),
+        (_gdn_make_scan(jax.checkpoint(_gdn_make_step(batch, hv))), std_shapes),
+        (_gdn_make_scan(_gdn_make_step(batch, hv, subtract=False)), std_shapes),
+        (_gdn_make_scan(_gdn_make_step(batch, hv), clamp_g=False), std_shapes),
+        (_gdn_make_scan(_gdn_make_step(batch, hv), mixed_concat_g=True), std_shapes),
+        (_gdn_make_scan(_gdn_make_step(batch, hv), bound_inputs=False), std_shapes),
+        (_gdn_scan_natural, (state_f32, q_s, k_s, v_s, g_s, b_f32)),
+        (_gdn_make_scan(_gdn_make_step(batch, hv, perturb_iota=True)), std_shapes),
+    ]
+    with generation.assumed("sm90"):
+        for fn, shapes in cases:
+            assert not _routes("gated_delta_rule", lambda f=fn, s=shapes: dew.jit(f).trace(*s))
+
+    # Deep shared diamond DAG before transpose stays linear in graph size under `normal_form.canonical`.
+    def diamond_transpose(a, b):
+        outer = a[:, None] * b[None, :]
+        for _ in range(30):
+            outer = jnp.sin(outer) + jnp.cos(outer)
+        return jnp.swapaxes(outer, 0, 1)
+
+    closed = jax.make_jaxpr(diamond_transpose)(jax.ShapeDtypeStruct((4,), jnp.float32),
+                                               jax.ShapeDtypeStruct((4,), jnp.float32))
+    canon = normal_form.canonical(closed)
+    assert not any(eq_.primitive is jax.lax.transpose_p for eq_ in canon.jaxpr.eqns)

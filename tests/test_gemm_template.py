@@ -18,8 +18,8 @@ from reference_error import assert_as_exact, with_gradients
 from tuned import each_config
 
 from dew.nn.kernels import fused_gemm, gemm, generation, grouped_launch, grouped_matmul, tuning
-from dew.nn.kernels.templates import mosaic_sm90
-from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+from dew.nn.kernels.templates import cost, mosaic_sm90, product, resources, tail
+from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -833,3 +833,145 @@ def selected(x, mask):
 HIGHEST, DEFAULT = jax.lax.Precision.HIGHEST, jax.lax.Precision.DEFAULT
 
 
+@pytest.mark.parametrize("columns", [1, 3, 5, 6, 8, 16, 64])
+@pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
+def test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_once(columns, grouped):
+    """`resources.band` over Qwen3-30B-A3B's H100 gate forward's facts (132 multiprocessors in pairs, 256-row
+    cluster tiles, 128 x 128 tiles): the band is one to every column tile, and the planar snake at it walks
+    every output tile once; a dense walk's band is a power of two (its snake's division by another count
+    spilled a 128 x 256 kernel gradient, NS4053-1); a grouped walk's band is every column tile, so each
+    row tile's columns are one band and no band walks a group's rows again (M-EM-68: Mixtral's down on a
+    GH200 read 7.40 GB at the band of 8 and 6.73 at every column tile, 1.037x and 0.997x CUTLASS's
+    forward)."""
+    rows = 6
+    band = resources.band(132, 256, 128, columns, row_tiles=rows, grouped=grouped, cluster=2)
+    assert 1 <= band <= columns, band
+    assert band == columns if grouped else band & (band - 1) == 0, band
+    walk = jax.vmap(lambda index: tail.planar_snake(index, (rows, columns), 1, band))(
+        jnp.arange(rows * columns, dtype=jnp.int32))
+    assert sorted(zip(*(np.asarray(side).tolist() for side in walk), strict=True)) == [
+        (row, column) for row in range(rows) for column in range(columns)]
+
+
+@pytest.mark.parametrize("form", ["static", "traced", "host"])
+@pytest.mark.parametrize("minor_dim", [0, 1])
+@pytest.mark.parametrize(("major", "minor", "width"),
+                         [(3, 45, 16), (8, 48, 16), (1, 5, 4), (5, 7, 1), (4, 3, 8)])
+def test_the_planar_snake_walks_every_tile_once_in_its_bands(major, minor, width, minor_dim, form):
+    """The persistent walk's tile order (`tail.planar_snake`), jitted, its grid's sides static or traced, and
+    the host's walk a plan prices (`tail.snaked`): the minor dimension in bands `width` tiles wide (a last one
+    narrower), each band a line at a time along the major dimension, every other band's major order reversed;
+    full bands of a power-of-two width and of another, a last band partial or none."""
+    shape = (minor, major) if minor_dim == 0 else (major, minor)
+    expected = []
+    for band in range(-(-minor // width)):
+        for line in range(major):
+            along = line if band % 2 == 0 else major - 1 - line
+            for offset in range(min(width, minor - band * width)):
+                across = band * width + offset
+                expected.append((across, along) if minor_dim == 0 else (along, across))
+
+    def walked(indices, first, second):
+        grid = (first, second) if form == "traced" else shape
+        return jax.vmap(lambda index: tail.planar_snake(index, grid, minor_dim, width))(indices)
+
+    walk = (tail.snaked(np.arange(major * minor), shape, minor_dim, width) if form == "host"
+            else jax.jit(walked)(jnp.arange(major * minor, dtype=jnp.int32), *shape))
+    np.testing.assert_array_equal(np.stack(walk, axis=1), np.asarray(expected))
+
+
+def test_a_family_that_takes_no_pingpong_refuses_it():
+    """Ping-pong is a family's whose own producer loads every tile (`mosaic.Family.takes_pingpong`): a
+    consumer-fed ring's tile refuses it, its first consumer loading every ring's steps, its partner's tiles'
+    past the primed stages none; and tcgen05's persistent walk, whose accumulators turn by tile."""
+    with pytest.raises(ValueError):
+        dataclasses.replace(FED, pingpong=True)
+    tcgen05 = pricing.family_of(tiling.Tiles(128, 128, 64, 3, 1, family="tcgen05"), jnp.bfloat16)
+    for family in (mosaic_sm90.FED, tcgen05):
+        with pytest.raises(ValueError):
+            family.persist_scratch(2, pingpong=True)
+
+
+@runs("sm90")
+@pytest.mark.parametrize("forward", [PINGPONG, PINGPONG_PAIRED], ids=["one multiprocessor", "a pair"])
+@pytest.mark.parametrize("case", ["plain", "dense plain"])
+def test_a_pingpong_tile_holds_check_1_with_its_gradients(case, forward):
+    """The Hopper forward and input gradient pinned to ping-pong's tile (`PINGPONG`: two consumers taking
+    alternate tiles whole, each finishing its tile while the other issues the next), interpreted, grouped and
+    dense: as exact as the plain program's from float64 truth; a dense kernel gradient on 64 x 64 ping-pong
+    (its stages read as loaded: four tiles a multiprocessor, two a pair), a grouped one's on the cooperative
+    tile (its consumers preparing halves of a step's rows); on one multiprocessor and on a multicast pair."""
+    spec = CASES["plain"] if case == "plain" else dataclasses.replace(CASES["plain"], dense=True)
+    gradient = dataclasses.replace(forward, block_m=64, block_n=64) if spec.dense else COOPERATIVE
+    pinned = {grouped_matmul.MosaicGmm: forward, grouped_matmul.MosaicTgmm: gradient}
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
+        assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
+                        _gradient_draw(spec), f"{case} gradients at {forward}", seeds=SEEDS,
+                        truth_fn=_gradients(_plain(spec, truth=True)))
+
+
+def test_a_step_is_priced_at_the_longer_of_its_products_and_its_shared_traffic():
+    """A step's price (`pricing.step_seconds`) is the longer of its products at the tensor rate and its
+    operands' bytes through shared memory (`step_shared_bytes`), read as each issuer reads them
+    (`Issuer.shared_reads`):
+    - warpgroup MMA reads the matrix's block once an m64 instruction, so one consumer of 128 rows passes as
+      many bytes a step as two consumers of 64 rows each (the cooperative tile);
+    - on a B200 one CTA's 128 x 128 x 64 tcgen05 step is shared memory's, so a FLOP of it costs more than a
+      FLOP of a pair's step, each CTA staging half the pair's columns;
+    - on an H100 the cooperative 128 x 256 wgmma step's shared traffic stays within its products' time;
+    - a pair's walk covers the product's output once: its output tiles, each a CTA's rows by the pair's
+      columns, tile the product exactly."""
+    b200, h100 = generation.gpu_target("sm100"), generation.gpu_target("sm90")
+    wgmma = pricing.family_of(COOPERATIVE, jnp.bfloat16)
+    alone = dataclasses.replace(COOPERATIVE, warpgroups=1)
+    assert (pricing.step_shared_bytes(alone, wgmma, (2, 2))
+            == pricing.step_shared_bytes(COOPERATIVE, wgmma, (2, 2)))
+    one_cta = tiling.Tiles(128, 128, 64, 6, 8, warpgroups=1, family="tcgen05")
+    pair = tiling.Tiles(128, 128, 64, 5, 8, warpgroups=1, cluster=2, family="tcgen05.pair")
+
+    def per_flop(tiles, target):
+        family = pricing.family_of(tiles, jnp.bfloat16)
+        flops = 2 * tiles.block_m * pricing.tile_columns(tiles, family) * tiles.block_k
+        return pricing.step_seconds(tiles, target, (2, 2), issued=jnp.bfloat16) / flops
+
+    assert per_flop(pair, b200) < per_flop(one_cta, b200)
+    cooperative = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, family="wgmma")
+    tensor = cost.rates(h100, device=False).tensor
+    assert pricing.step_seconds(cooperative, h100, (2, 2), issued=jnp.bfloat16) == 2 * 128 * 256 * 64 / tensor
+    walk = pricing.gmm_walk(pair, pricing.family_of(pair, jnp.bfloat16), rows=9216, called=9216, width=2560,
+                            depth=24576, groups=None).priced(
+        operand_bytes=0, held=9216, width=2560, stored=2, uniform_depth=True, itemsizes=(2, 2),
+        multiprocessors=148, step_seconds=1.0, bandwidth=1.0, launch_seconds=None)
+    assert walk.output * pair.block_m * 2 * pair.block_n == 9216 * 2560
+
+
+@pytest.mark.parametrize(("compute", "precision", "outputs", "promoted", "refused"), [
+    (jnp.bfloat16, HIGHEST, (jnp.float32,), True, None),
+    (jnp.bfloat16, HIGHEST, (jnp.bfloat16,), False, None),
+    (jnp.bfloat16, HIGHEST, (jnp.bfloat16, jnp.float32), True, None),
+    (jnp.float16, DEFAULT, (jnp.float32,), False, None),
+    (jnp.bfloat16, DEFAULT, (jnp.bfloat16,), False, None),
+    (jnp.float32, DEFAULT, (jnp.float32,), False, None),
+    (jnp.float32, HIGHEST, (jnp.float32,), True, "TF32"),
+    (jnp.int8, DEFAULT, (jnp.float32,), False, "int8"),
+    (jnp.float8_e4m3fn, DEFAULT, (jnp.bfloat16,), True, None),
+    (jnp.float8_e5m2, DEFAULT, (jnp.float32,), True, None),
+    (jnp.bfloat16, jax.lax.DotAlgorithmPreset.BF16_BF16_F32, (jnp.float32,), True, None),
+    (jnp.float16, jax.lax.DotAlgorithmPreset.F16_F16_F32, (jnp.float16,), False, None),
+    (jnp.float32, jax.lax.DotAlgorithmPreset.F32_F32_F32, (jnp.float32,), True, "TF32"),
+    (jnp.bfloat16, jax.lax.DotAlgorithmPreset.F64_F64_F64, (jnp.float32,), True, "algorithm"),
+    (jnp.bfloat16, jax.lax.DotAlgorithmPreset.TF32_TF32_F32, (jnp.bfloat16,), False, "algorithm"),
+    (jnp.float32, jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3, (jnp.float32,), True, "algorithm"),
+])
+def test_a_product_declares_its_promotion_and_the_kernels_refusal(compute, precision, outputs, promoted,
+                                                                   refused):
+    """A precision above the default promotes each depth step's partial where an output is fp32, 16-bit
+    operands at the default precision summing on the tensor cores (M-EM-3), and an FP8 product always
+    (testing.md, FP8 products); the kernels refuse
+    fp32 products above the default (they multiply in TF32), a dtype they do not multiply in, and a
+    declared dot algorithm whose products are not the operands' whole ones (TF32's, bf16 parts of an fp32
+    product, F64's: `precision.exact_products`), which a portable route computes."""
+    declared = product.declared(compute, precision, outputs=outputs)
+    assert declared.promoted is promoted
+    assert (declared.refusal is None) is (refused is None)
+    assert refused is None or refused in declared.refusal

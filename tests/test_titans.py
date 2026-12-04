@@ -503,3 +503,126 @@ def test_inner_memory_pullbacks_under_shadowed_vmap_in_checked_shard_map():
     want = jax.jit(jax.grad(plain_loss, argnums=(0, 1, 2)))(w, init_s, init_w)
     for g, ref in zip(got, want, strict=True):
         np.testing.assert_array_equal(np.asarray(g), np.asarray(ref))
+
+
+def absent_tail(memory: str):
+    """Titans' or TTT-Linear's fp32 call over five tokens of two heads in mini-batches of two, its last two
+    absent (`valid`) and holding `2^120` in every operand, the inner loss's affine bias nonzero: `(run, the
+    call's operands with the absent tokens', its real tokens' operands alone, valid)`."""
+    rng = np.random.default_rng(1448)
+
+    def normal(*shape):
+        return jnp.asarray(rng.standard_normal(shape) / 4, jnp.float32)
+
+    q, k, v = (normal(1, 5, 2, 4) for _ in range(3))
+    gates = [jnp.asarray(rng.uniform(0.05, 0.3, (1, 5, 2)), jnp.float32)
+             for _ in range(3 if memory == 'titans' else 1)]
+    affine = (1 + normal(2, 4), normal(2, 4))
+
+    def junk(x):
+        return x.at[:, 3:].set(2.0 ** 120)
+
+    whole = (*map(junk, (q, k, v)), *affine, *map(junk, gates))
+    alone = (q[:, :3], k[:, :3], v[:, :3], *affine, *(gate[:, :3] for gate in gates))
+    run = functools.partial(titans if memory == 'titans' else ttt_linear, chunk=2)
+    return run, whole, alone, jnp.asarray([[True, True, True, False, False]])
+
+
+def absent_outputs_pull_back_nothing(memory: str, valid, **options) -> None:
+    """`absent_tail`'s call under the token mask `valid` `[1, 5]` and `options`: its outputs at its absent
+    tokens zero, and a cotangent on them alone pulls nothing back to any operand."""
+    run, whole, _, _ = absent_tail(memory)
+    (out, state), pullback = jax.vjp(lambda *operands: run(*operands, valid=valid, **options), *whole)
+    absent = ~np.asarray(valid)[..., None, None]
+    np.testing.assert_array_equal(np.where(absent, np.asarray(out), 0.0), 0.0)
+    cotangent = jnp.where(absent, jnp.ones_like(out), jnp.zeros_like(out))
+    for gradient in jax.tree.leaves(pullback((cotangent, jax.tree.map(jnp.zeros_like, state)))):
+        np.testing.assert_array_equal(np.asarray(gradient), 0.0)
+
+
+@pytest.mark.parametrize('memory', ['titans', 'ttt'])
+def test_an_absent_tokens_output_is_zero_and_pulls_back_nothing(memory):
+    """A call over five tokens, its last two absent (`absent_tail`), the inner loss's affine bias nonzero:
+    its outputs there zero, and a cotangent on them alone pulls nothing back to any operand, where each output
+    the affine's bias (its zero readout's LayerNorm) and pulled its cotangent back to the bias (the 2026-11-28
+    audit's C5, row 14239)."""
+    absent_outputs_pull_back_nothing(memory, absent_tail(memory)[3])
+
+
+@pytest.mark.parametrize('eps', [0.0, -0.75], ids=['no epsilon', 'a negative epsilon'])
+@pytest.mark.parametrize('memory', ['titans', 'ttt'])
+def test_an_absent_call_at_any_epsilon_outputs_zero_and_pulls_back_nothing(memory, eps):
+    """A call over five tokens every one absent, the inner loss's affine bias nonzero, its LayerNorm's epsilon
+    zero or below (a layer's own, taken as given): its outputs zero, and a cotangent on each pulls nothing
+    back to any operand, its absent rows' roots one (`recurrence_inner.layer_normed`'s `live`), where a zero
+    row's `0 / 0` or a negative epsilon's root met its zero cotangent as NaN (the head review of row 14239's
+    fix)."""
+    absent_outputs_pull_back_nothing(memory, jnp.zeros((1, 5), bool), eps=eps)
+
+
+def _recomputed_bytes(form: str, length: int, chunk: int, retained=None) -> int:
+    """The bytes the gradient of `form`'s memory over `length` tokens at mini-batch `chunk` saves past its
+    arguments (`model_support.saved_past_arguments`) where the run's rung recomputes the memory's chunks
+    (`residuals.memory_chunks`); with `retained`, a function of the queries whose value is added to the
+    loss, its own residuals too (a full activation the witness must see)."""
+    from model_support import saved_past_arguments
+
+    from dew.nn.residuals import MEMORY_RESIDUALS, recomputing
+
+    *given, states, _ = operands(form, jnp.float32, length)(1)
+    memory = functools.partial(FORMS[form][0], chunk=chunk)
+
+    def total(*arguments):
+        extra = 0.0 if retained is None else jnp.sum(retained(arguments[0]))
+        return sum(jnp.sum(x) for x in jax.tree.leaves(memory(*arguments))) + extra
+
+    with recomputing((MEMORY_RESIDUALS[1],)):
+        return sum(aval.size * aval.dtype.itemsize for aval in saved_past_arguments(total, *given, states))
+
+
+ONE_ACTIVATION = ROWS * LENGTH * HEADS * WIDTH * 2
+"""The bytes one activation of the memory's width over the shorter call's real tokens adds as its length
+doubles, `[rows, tokens, heads, width]` at two bytes an element, the narrowest a residual is kept in."""
+
+
+def test_titans_steps_below_its_memorys_last_place_are_kept_as_its_general_path_keeps_them():
+    """Titans' form over four tokens of one mini-batch that write nothing (a rate of zero), under a momentum
+    of one and nothing forgotten, its entering memory `2^25` at an entry and its momentum `-0.98` there: each
+    token steps the memory by the momentum, and the four steps walked apart from the entering memory
+    (`recurrence_inner.momentum_walk`, the in-context memory's general path's walk) leave `2^25 - 4`, the
+    recurrence's `2^25 - 3.92` rounded once, where a step a token rounded each into the memory and left it
+    `2^25` (row 14199, 79g's review)."""
+    memory = jnp.zeros((1, 1, 2, 2), jnp.float32).at[0, 0, 0, 0].set(2.0 ** 25)
+    momentum = jnp.zeros((1, 1, 2, 2), jnp.float32).at[0, 0, 0, 0].set(-0.98)
+    zero, gate = jnp.zeros((1, 4, 1, 2), jnp.float32), jnp.zeros((1, 4, 1), jnp.float32)
+    _, (final, moved) = titans(zero, zero, zero, jnp.ones((1, 2)), jnp.zeros((1, 2)), gate, gate, gate + 1.0,
+                               state=(memory, momentum), chunk=4)
+    assert float(final[0, 0, 0, 0]) == 2.0 ** 25 - 4, final[0, 0]
+    assert float(moved[0, 0, 0, 0]) == float(np.float32(-0.98)), moved[0, 0]
+
+
+@pytest.mark.parametrize('form', sorted(FORMS))
+def test_a_memorys_readout_is_recomputed_with_its_chunks(form):
+    """Where the run's rung recomputes the memory's chunks (`residuals.memory_chunks`), what its gradient
+    saves past its arguments is its chunk boundaries' states, not an activation over its tokens: at the same
+    number of mini-batches (three, the last padded), each twice as long, the saved bytes grow by less than one
+    activation of the memory's width over the shorter call's tokens (`ONE_ACTIVATION`), whatever its shape
+    (padded, `[chunks, C]`, any spelling), where boundary states stay the same and each per-token scalar grows
+    by a width's fraction of it; with one such bf16 activation kept beside the memory (a nonlinear term of its
+    queries), the same growth reaches the bound. The readout is formed in each mini-batch's step and
+    recomputed with it (train 1498's review: formed after the walk, its normalized readouts and roots over
+    the call's tokens were kept for the backward; row 14639: the shape-spelled witness before this let a
+    padded or `[N, C]` readout through, and the scan kept the chunk-laid copies of the queries, keys and
+    values, 39360 bytes of a Titans call's growth here)."""
+    assert LENGTH % CHUNK
+
+    def growth(retained=None):
+        shorter, longer = (_recomputed_bytes(form, scale * LENGTH, scale * CHUNK, retained)
+                           for scale in (1, 2))
+        return longer - shorter
+
+    def kept(query):
+        return jnp.sin(query.astype(jnp.bfloat16))
+
+    alone, beside = growth(), growth(kept)
+    assert alone < ONE_ACTIVATION <= beside, (alone, beside)

@@ -33,6 +33,7 @@ from dew.nn.backbones.flux import FluxTransformer
 from dew.nn.numerics import Dtypes, Numerics
 from dew.objectives import Step
 from dew.objectives.diffusion import Alignment, DiffusionObjective
+from dew.objectives.diffusion.consistency import ConsistencyDistillationObjective
 from dew.objectives.diffusion.end_to_end import AUTOENCODER, LATENT_STATS, TUNED_WEIGHTS, EndToEnd
 from dew.objectives.rl.flow import OLD_LOG_PROBS_KEY, REWARDS_KEY, FlowGRPOObjective
 from dew.registry import ModelConfig
@@ -554,3 +555,56 @@ class _Unreadable:
         raise OSError("the weights' storage went away")
 
 
+@attending("xla")
+def test_a_distillation_from_a_flow_grpo_run_distills_its_policy_and_not_its_kl_reference(tmp_path):
+    """A distillation whose teacher run trained under Flow-GRPO with a KL term, whose averaged weights
+    are the frozen initial model, distills the trained policy the run publishes, as its task restores
+    it (`SavedRun.variables`), not that reference."""
+    from dew.checkpoints import Checkpoints
+    from dew.objectives.base import TEACHER
+    from dew.sampling import Consistency
+
+    config = grpo_run(beta=0.1, directory=str(tmp_path))
+    objective = config.build()
+    assert config.rollout is not None
+    checkpoints = Checkpoints(str(tmp_path / "run"))
+    _, started, state = grpo_step(objective, config.rollout.build(objective), checkpoints=checkpoints)
+    checkpoints.save(1, state, None, {}, artifact=objective.inference_record())
+    checkpoints.wait()
+    config.save(str(tmp_path / "run"))
+    distillation = ObjectiveConfig(functools.partial(ConsistencyDistillationObjective, solver=Consistency(),
+                                                     steps=3, ema_decay=None))
+    student = dataclasses.replace(grpo_run(directory=str(tmp_path)), rollout=None,
+                                  teacher_run=str(tmp_path / "run"), objective=distillation)
+    distilled = jax.tree.leaves(student.build().init(jax.random.PRNGKey(0))[TEACHER]["params"])
+    published = jax.tree.leaves(objective.pipeline(state).variables["params"])
+    for got, want in zip(distilled, published, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    assert any(not np.array_equal(np.asarray(got), before)
+               for got, before in zip(distilled, started, strict=True))
+
+
+@attending("xla")
+def test_diffusion_nft_trains_from_the_run_config_on_a_registered_reward():
+    """`rl` builds DiffusionNFT's objective and its rollout from the run's record as it builds Flow-GRPO's
+    (above), the one rollout record building either: groups of the old policy's clean samples per prompt,
+    scored by PSNR against the prompt's own image, and one policy step on them (row 6126); its run recorded
+    with no guidance, which it takes none of, where recording one refused every run of it (row 9668)."""
+    from dew.objectives.rl.nft import DiffusionNFTObjective, NFTRollout
+
+    config = dataclasses.replace(
+        grpo_run(), objective=ObjectiveConfig(functools.partial(DiffusionNFTObjective, kl=0.0,
+                                                                solver=Euler(), steps=2)),
+        rollout=FlowRolloutConfig(reward="psnr", groups=2, steps=3, train_steps=2))
+    objective = config.build()
+    assert isinstance(objective, DiffusionNFTObjective) and config.rollout is not None
+    # The run's record, which `train` writes before its first step, holds what it sampled with, no
+    # guidance its objective takes none of (row 9668).
+    recorded = config.recorded(objective).objective
+    assert recorded is not None and "guidance" not in recorded.defaults
+    rollout = config.rollout.build(objective)
+    assert isinstance(rollout, NFTRollout)
+    prepared, started, state = grpo_step(objective, rollout)
+    assert np.all(np.isfinite(prepared["rewards"]))
+    assert any(not np.array_equal(after, before) for after, before in zip(
+        jax.tree.leaves(state.variables["params"]), started, strict=True))

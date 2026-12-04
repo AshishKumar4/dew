@@ -11,7 +11,9 @@ transfer, which is what the selection tests hold onto.
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
+import safetensors.numpy as safetensors_numpy
 from interop_support import tiny_config
 
 # Tier 3's admission traces its forward through torchax (`torchax_fallback.admitted`).
@@ -137,3 +139,114 @@ def test_the_hub_census_routes_a_config_as_the_loader_does(tmp_path):
     assert shares["tier 3"]["models"] == 4
 
 
+HY_V3 = {"num_experts": 8, "num_experts_per_tok": 2, "num_shared_experts": 1, "moe_intermediate_size": 32}
+"""A small HY-3's routing, its first layer dense and the rest routed."""
+
+
+def test_a_gpt2_release_holding_its_legacy_buffers_loads_without_its_weights(tmp_path):
+    """The original GPT-2 release stores each block's causal mask and mask sentinel, which a load checks
+    and drops: without its weights the load holds their shapes alone, so it checks those, not values
+    it was not given (a mask of fabricated zeros is no causal mask), and builds what a load with them
+    builds (ledger 1918)."""
+    import shutil
+
+    import jax
+
+    from dew.interop import Pretrained
+
+    directory = tmp_path / "gpt2"
+    shutil.copytree(Path(__file__).resolve().parent / "fixtures" / "hf" / "gpt2-tiny", directory)
+    stored = safetensors_numpy.load_file(directory / "model.safetensors")
+    positions = json.loads((directory / "config.json").read_text())["n_positions"]
+    for block in range(2):
+        stored[f"transformer.h.{block}.attn.bias"] = np.tril(np.ones((positions, positions), np.float32))[
+            None, None]
+        stored[f"transformer.h.{block}.attn.masked_bias"] = np.asarray(-1e4, np.float32)
+    safetensors_numpy.save_file(stored, directory / "model.safetensors", metadata={"format": "pt"})
+    shapes = Pretrained.load(directory, dtype="float32", weights=False)
+    loaded = Pretrained.load(directory, dtype="float32")
+    assert repr(shapes.model) == repr(loaded.model)
+    assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), shapes.variables) == jax.tree.map(
+        lambda leaf: (leaf.shape, leaf.dtype), loaded.variables)
+
+
+def test_a_probe_whose_source_builds_no_model_is_unavailable():
+    """A type whose shrunken config builds no causal LM (CWM asking for an attention backend this host
+    does not install) is `ProbeUnavailable`, wherever the probe first builds it, its depth's cut
+    (`verify.shallow`) included."""
+    from dew.interop import verify
+
+    config = {**tiny_config("cwm", sliding_window=4).to_dict(), "attn_implementation": "flash_attention_2"}
+    with pytest.raises(verify.ProbeUnavailable):
+        verify.verify_mapping(config)
+
+
+@pytest.mark.parametrize(("model_type", "fields", "depth"), [
+    ("hy_v3", {**HY_V3, "num_hidden_layers": 80}, 2),
+    ("smollm3", {"num_hidden_layers": 36}, 4),
+    ("smollm3", {"num_hidden_layers": 36, "no_rope_layers": [1, 1, 1, 0] * 9}, 4),
+    ("smollm3", {"num_hidden_layers": 12, "no_rope_layers": [1] * 11 + [0]}, 12),
+    ("falcon_h1", {"num_hidden_layers": 32}, 2),
+])
+def test_the_probe_runs_the_first_layers_that_hold_every_kind_its_depth_builds(model_type, fields, depth):
+    """The probe runs a stated depth's fewest first layers that hold every kind of layer it builds
+    (`verify.shallow`), each stated per-layer list cut alike, and the stated depth where the last layer is
+    a kind of its own: HY-3's 80 layers as its dense first and a routed second, SmolLM3's 36 as its
+    first four, the fourth without positions, whether its config states the per-layer list or its class
+    derives it; Falcon-H1's 32 like layers as two, the two entries of a list of its that is no layer's
+    (`mlp_multipliers`) no layer's kind at two layers either (ledger 3776)."""
+    from dew.interop import verify
+
+    source = verify.ModelSource(model_type)
+    config = tiny_config(model_type, **fields).to_dict()
+    shrunk = verify.shrink(config, source)
+    cut = verify.shallow(source, shrunk)
+    assert cut["num_hidden_layers"] == depth
+    stated = fields.get("no_rope_layers")
+    assert stated is None or cut["no_rope_layers"] == stated[:depth]
+    built = source.configured(cut)
+    assert built.num_hidden_layers == depth
+    if model_type == "smollm3":
+        assert built.no_rope_layers[depth - 1] == 0 and all(built.no_rope_layers[:depth - 1])
+    elif model_type == "hy_v3":
+        assert built.mlp_layer_types == ["dense", "sparse"]
+
+
+@pytest.mark.parametrize(("model_type", "fields"), [
+    # GraniteMoeHybrid's Mamba heads tile its expanded width, which its config validates (ledger 3066).
+    ("granitemoehybrid", {"mamba_n_heads": 128, "mamba_d_head": 32, "mamba_expand": 2, "mamba_n_groups": 1,
+                          "mamba_d_state": 256, "hidden_size": 2048, "num_attention_heads": 16,
+                          "num_key_value_heads": 4, "head_dim": None,
+                          "layer_types": ["mamba", "attention"], "num_hidden_layers": 2}),
+    # Falcon-H1 states its Mamba width apart from its hidden size (mamba_d_ssm), shrunk with it.
+    ("falcon_h1", {"mamba_d_ssm": 1024, "mamba_n_heads": 128, "mamba_d_head": 8, "mamba_expand": 2,
+                   "mamba_n_groups": 1, "mamba_d_state": 16, "hidden_size": 512, "num_attention_heads": 8,
+                   "num_key_value_heads": 2, "head_dim": None, "num_hidden_layers": 2}),
+    # A Phi-3 LongRoPE record states its partial rotary share itself, its factors one per rotated pair.
+    ("phi3", {"hidden_size": 3072, "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": None,
+              "max_position_embeddings": 131072, "original_max_position_embeddings": 4096,
+              "rope_parameters": {"rope_type": "longrope", "partial_rotary_factor": 0.75,
+                                  "rope_theta": 10000.0, "short_factor": [1.0] * 48,
+                                  "long_factor": [1.0 + index / 48 for index in range(48)],
+                                  "original_max_position_embeddings": 4096}}),
+    # PhiMoE's LongRoPE states one factor per rotated pair of its 128-wide heads (ledger 3067).
+    ("phimoe", {"hidden_size": 4096, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": None,
+                "num_local_experts": 4, "num_experts_per_tok": 2, "max_position_embeddings": 131072,
+                "original_max_position_embeddings": 4096,
+                "rope_scaling": {"type": "longrope", "long_factor": [1.0 + index / 64 for index in range(64)],
+                                 "short_factor": [1.0] * 64, "long_mscale": 1.243, "short_mscale": 1.243,
+                                 "original_max_position_embeddings": 4096}}),
+    # CodeGen splits its fused qkv by four groups of heads (transformers' mp_num, ledger 3068).
+    ("codegen", {"n_embd": 1024, "n_head": 16, "n_layer": 2, "rotary_dim": 32, "hidden_size": None,
+                 "num_attention_heads": None, "num_hidden_layers": None, "num_key_value_heads": None,
+                 "head_dim": None}),
+])
+def test_the_probe_shrinks_the_sizes_a_type_couples(model_type, fields):
+    """A released config whose sizes its class couples shrinks to a model transformers builds and runs,
+    so the type is probed, its verdict a mapping or a model none computes, not `ProbeUnavailable`:
+    GraniteMoeHybrid's Mamba heads and their width with its hidden size, PhiMoE's per-pair LongRoPE
+    factors with its heads' width, CodeGen's heads in its four qkv groups."""
+    from dew.interop import verify
+
+    verdict = verify.verify_mapping(tiny_config(model_type, **fields).to_dict())
+    assert isinstance(verdict, verify.VerifiedMapping | verify.Unmapped)

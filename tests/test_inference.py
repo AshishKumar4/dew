@@ -521,3 +521,13 @@ def test_binding_new_encoder_weights_encodes_both_branches_with_them(tmp_path):
                                   fresh(prompts, steps=8, key=0).host().images)
 
 
+def test_a_saved_decoder_naming_a_layer_kind_at_its_defaults_reads_as_its_class_record():
+    """A saved run's decoder whose layer kind is a class record naming its class alone, every field at its
+    default (as a record of one writes it), reads as that record with its fields empty, not refused for
+    the fields it leaves out (`earlier_shapes`, row 11823: it raised KeyError 'fields')."""
+    from dew.inference.tasks import earlier_shapes
+
+    kind = {"class": "dew.nn.backbones.layer_plan:LayerKind"}
+    record = {"model": {"class": "dew.nn.backbones.causal_transformer:CausalTransformer",
+                        "fields": {"kinds": {"dense": kind}}}}
+    assert earlier_shapes(record)["model"]["fields"]["kinds"] == {"dense": {**kind, "fields": {}}}

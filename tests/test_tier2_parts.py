@@ -832,3 +832,146 @@ def test_a_biased_short_convolution_reads_its_padded_slots_as_its_source_does(tm
     np.testing.assert_array_equal(np.asarray(continued)[:, -1], np.asarray(alone)[:, -1])
 
 
+FACTORY_CONFIG = """
+from transformers import LlamaConfig
+
+
+class FactoryConfig(LlamaConfig):
+    model_type = "factory"
+"""
+
+
+FACTORY = """
+from transformers import LlamaForCausalLM, PreTrainedModel
+
+from .configuration_factory import FactoryConfig
+
+
+class FactoryForCausalLM(PreTrainedModel):
+    config_class = FactoryConfig
+
+    def __new__(cls, config, *args, **kwargs):
+        model = LlamaForCausalLM(config)
+        for layer in model.model.layers[2:]:
+            layer.self_attn.q_proj.weight.register_hook(lambda gradient: 0 * gradient)
+        return model
+"""
+"""A remote causal LM whose constructor returns transformers' own Llama, its later layers' query
+projections taking no gradient."""
+
+
+@pytest.mark.parametrize("layer", [0, -1])
+def test_a_backward_its_forward_does_not_show_is_not_assembled(tmp_path, layer):
+    """A source whose parts are the known ones by their code but whose one query projection's weight
+    takes no gradient (a tensor hook zeroing it, in training and evaluation alike) is refused: that
+    one parameter's gradient is far from the truth, however small beside the others'. So it is on the
+    last of four layers, which a probe cut to fewer would not reach: the probe cuts no depth of a
+    source's own code (`verify.shallow`)."""
+    def frozen(code):
+        changed = code.replace(
+            "        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)\n",
+            "        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)\n"
+            f"        self.model.layers[{layer}].attention.wq.weight.register_hook(\n"
+            "            lambda gradient: 0 * gradient)\n", 1)
+        assert changed != code
+        return changed
+
+    write_source(tmp_path / "frozen", "renamed", frozen)
+    config = {**json.loads((tmp_path / "frozen" / "config.json").read_text()), "num_hidden_layers": 4}
+    with pytest.raises(ValueError):
+        verify_mapping(config, remote=tmp_path / "frozen")
+
+
+def test_a_remote_constructor_returning_transformers_classes_is_probed_at_its_depth(tmp_path):
+    """A remote source whose constructor returns transformers' own Llama, a hook zeroing the gradient of
+    each query projection past its second layer, is refused: the probe cuts no depth of a model a
+    source's own code built, whatever classes it holds (`verify.shallow`), so its four layers run and
+    the hooked ones show."""
+    directory = tmp_path / "factory"
+    directory.mkdir()
+    (directory / "configuration_factory.py").write_text(FACTORY_CONFIG)
+    (directory / "modeling_factory.py").write_text(FACTORY)
+    config = {**TINY, "num_hidden_layers": 4, "model_type": "factory",
+              "auto_map": {"AutoConfig": "configuration_factory.FactoryConfig",
+                           "AutoModelForCausalLM": "modeling_factory.FactoryForCausalLM"}}
+    (directory / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError):
+        verify_mapping(config, remote=directory)
+
+
+@attending("reference")
+def test_a_released_prediction_depth_is_left_unread_and_its_copies_follow_the_trunk(tmp_path):
+    """GLM-4.7-Flash's release stores a prediction depth past its trunk, which its own code builds none
+    of and its load leaves unread: a load reads the trunk alone, whether it keeps the depth or not
+    (`prediction_depths=0`), and computes the same logits; the depth's copies of the table and head are
+    the trunk's, so a save after the table changes writes the copy that reloads. A tensor under the depth
+    that is none of its own and no block's is refused; a depth stored with fused experts loads
+    too, its fused tensors kept whole (ledger 3141)."""
+    from interop_support import tiny_config
+    from safetensors import safe_open
+    from transformers import AutoModelForCausalLM
+
+    torch.manual_seed(0)
+    config = tiny_config("glm4_moe_lite", **BUILT_IN["glm4_moe_lite"])
+    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32)
+    scatter_weights(model)
+    model.save_pretrained(tmp_path / "release")
+    with_prediction_depth(tmp_path / "release", config.num_hidden_layers, config.hidden_size)
+    kept = Pretrained.load(tmp_path / "release", dtype="float32")
+    trunk = Pretrained.load(tmp_path / "release", dtype="float32",
+                            prediction_depths=0)
+    ids = np.random.default_rng(0).integers(0, config.vocab_size, (2, 12)).astype(np.int32)
+    np.testing.assert_array_equal(np.asarray(kept.model.apply(kept.variables, ids)),
+                                  np.asarray(trunk.model.apply(trunk.variables, ids)))
+    table = kept.variables["params"]["embed_tokens"]["embedding"]
+    kept.save(tmp_path / "saved", variables={**kept.variables, "params": {
+        **kept.variables["params"], "embed_tokens": {"embedding": np.asarray(table) * 2}}})
+    reloaded = Pretrained.load(tmp_path / "saved", dtype="float32")
+    np.testing.assert_array_equal(np.asarray(reloaded.variables["params"]["embed_tokens"]["embedding"]),
+                                  np.asarray(table) * 2)
+    copy = f"model.layers.{config.num_hidden_layers}.embed_tokens.weight"
+    with safe_open(tmp_path / "saved" / "model.safetensors", "np") as stored:
+        np.testing.assert_array_equal(stored.get_tensor(copy), np.asarray(table) * 2)
+    # A depth stored with fused experts loads as the per-expert one does, its fused tensors kept whole
+    # for the save (ledger 3141).
+    model.save_pretrained(tmp_path / "fused")
+    with_prediction_depth(tmp_path / "fused", config.num_hidden_layers, config.hidden_size, fused=True)
+    fused = Pretrained.load(tmp_path / "fused", dtype="float32")
+    np.testing.assert_array_equal(np.asarray(fused.model.apply(fused.variables, ids)),
+                                  np.asarray(trunk.model.apply(trunk.variables, ids)))
+    fused.save(tmp_path / "fused-saved")
+    gate_up = f"model.layers.{config.num_hidden_layers}.mlp.experts.gate_up_proj"
+    with (safe_open(tmp_path / "fused" / "model.safetensors", "np") as source,
+          safe_open(tmp_path / "fused-saved" / "model.safetensors", "np") as saved):
+        np.testing.assert_array_equal(saved.get_tensor(gate_up), source.get_tensor(gate_up))
+    model.save_pretrained(tmp_path / "unknown")
+    with_prediction_depth(tmp_path / "unknown", config.num_hidden_layers, config.hidden_size,
+                          ("unknown.weight",))
+    with pytest.raises(ValueError):
+        Pretrained.load(tmp_path / "unknown", dtype="float32")
+
+
+@attending("reference")
+def test_a_decoder_norming_its_rotated_heads_decodes_through_its_cache_as_transformers_generates(tmp_path):
+    """Hunyuan's attention norms each head's queries and keys after their rotation, so a cached key is
+    normed as it is written: a cached greedy continuation of a decoder assembled from its parts draws the
+    tokens transformers' own generate draws."""
+    from interop_support import tiny_config
+    from transformers import AutoModelForCausalLM
+
+    from dew.sampling import Sampling, generate
+
+    torch.manual_seed(0)
+    config = tiny_config("hunyuan_v1_moe", **BUILT_IN["hunyuan_v1_moe"])
+    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32)
+    scatter_weights(model)
+    model.save_pretrained(tmp_path)
+    loaded = Pretrained.load(tmp_path, dtype="float32")
+    source = AutoModelForCausalLM.from_pretrained(tmp_path, dtype=torch.float32, attn_implementation="eager",
+                                                  experts_implementation="eager").eval()
+    ids = torch.as_tensor(np.random.default_rng(0x3078).integers(3, config.vocab_size, (1, 6)))
+    with torch.no_grad():
+        drawn = source.generate(ids, max_new_tokens=8, min_new_tokens=8, do_sample=False)
+    generated = generate(loaded.model, loaded.variables, np.asarray(ids), 8, key=0,
+                         sampling=Sampling(temperature=0))
+    np.testing.assert_array_equal(np.asarray(generated.tokens), drawn.numpy())

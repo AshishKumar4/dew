@@ -16,11 +16,13 @@ import pytest
 from arm_arithmetic import ahead_on_the_host
 from flax import linen as nn
 from interop_support import vae_tree
-from reference_error import as_given, assert_as_exact, with_gradients
+from reference_error import as_given, assert_as_exact, torch_with_gradients, widened, with_gradients
 
 from dew.nn.autoencoders.vae import FlaxEncoder
 from dew.nn.conv import Conv
 from dew.nn.dit import TextContext
+from dew.nn.norms import GroupNorm, LayerNorm
+from dew.registry import models
 
 RES = 32
 
@@ -326,3 +328,86 @@ SHARDED_LAYER_NORM_SEEDS = 32
 """The sharded layer norm's declared seeds for check 1, sized by `seeds_for` on armada."""
 
 
+def test_every_production_layer_norm_is_dews_rematerialized_one():
+    """The decoder block's exact-variance layer norm, the offset layer norm's core and Gemma 4 Unified's patch
+    norm are Dew's `LayerNorm`, rematerialized saving nothing but its rows' shift, as every other is (ledger
+    3010): each one's differentiated program checkpoints its normalization."""
+    from dew.nn.backbones.decoder_block import decoder_norm
+    from dew.nn.norms import OffsetLayerNorm
+    from dew.nn.vision.gemma4_unified import Gemma4UnifiedVision
+
+    def checkpoints(module: nn.Module, x: jax.Array) -> bool:
+        variables = module.init(jax.random.key(0), x)
+        traced = jax.make_jaxpr(jax.grad(lambda v: jnp.sum(module.apply(v, x) ** 2)))(variables)
+        return "checkpoint" in str(traced) or "remat" in str(traced)
+
+    x = jnp.ones((2, 8), jnp.float32)
+    built = decoder_norm("layer", epsilon=1e-5, bias=True, scale_offset=False, scale_after_cast=False,
+                         dtype=jnp.float32)
+    assert checkpoints(built(name="norm"), x)
+    assert checkpoints(OffsetLayerNorm(), x)
+    patches = Gemma4UnifiedVision().build()
+    assert patches.norm is not None and isinstance(patches.norm(), LayerNorm)
+
+
+def test_a_group_norm_narrower_than_its_input_normalizes_at_its_own_width(rng):
+    """A float64 input under a float32 group norm is normalized at the module's width, statistics and
+    affine result alike, as flax's GroupNorm of that dtype normalizes it (row 3465): its output is, bit
+    for bit, the module's over the input rounded to its width, the activation reading that result."""
+    with jax.enable_x64(new_val=True):
+        x = jax.random.normal(rng, (2, 4, 4, 16), jnp.float64) * 3 + 1
+        ours = GroupNorm(4, activation=nn.swish, dtype=jnp.float32)
+        params = ours.init(rng, x)
+        output = ours.apply(params, x)
+        assert output.dtype == jnp.float32
+        narrowed = ours.apply(params, x.astype(jnp.float32))
+        np.testing.assert_array_equal(np.asarray(output), np.asarray(narrowed))
+
+
+def test_a_layer_norms_variance_is_its_centered_mean_square():
+    """A layer's variance is its centered mean square, as torch's LayerNorm takes it (`dew.nn.norms.
+    LayerNorm`): over activations a hundred from zero at a spread of one, where E[x^2] - E[x]^2 cancels in
+    fp32, the forward and the gradients of the input, scale and bias along a drawn cotangent are on par
+    (check 1) with torch's float32 LayerNorm from flax's in float64 (row 5907)."""
+    import torch
+
+    shape = (2, 6, 16)
+
+    def torch_s(x, scale, bias):
+        return torch.nn.functional.layer_norm(x, shape[-1:], scale, bias, eps=1e-5)
+
+    assert_as_exact(normalized(LayerNorm(epsilon=1e-5)), torch_with_gradients(torch_s), offset_draw(shape),
+                    "offset layer norm", seeds=OFFSET_LAYER_NORM_SEEDS,
+                    truth_fn=normalized(nn.LayerNorm(epsilon=1e-5, dtype=jnp.float64)))
+
+
+def test_a_hilbert_uvit_computes_the_raster_uvits_image(rng):
+    """UViT's learned patch positions follow their patches into the scan
+    order (`scan_ordered`), as the patches' tokens do, so on the same weights
+    a Hilbert-ordered UViT computes the raster one's image, as exact as the
+    raster model computes it (check 1 over drawn images, the truth the raster
+    model in float64), where positions added in raster order give each moved
+    patch another's (audit NN-A3). The grid is non-square, which a
+    transposed permutation fails on."""
+    shape = (2, 16, 32, 3)
+    temb = jnp.ones((2,))
+    context = text(tokens=8, features=32)
+    config = {"patch_size": 4, "emb_features": 64, "num_layers": 2, "num_heads": 2, "mlp_ratio": 2,
+              "image_size": 32, "text_tokens": 8}
+    raster = models.build("uvit", **config)
+    hilbert = models.build("uvit", scan_order="hilbert", **config)
+    params = jax.tree.map(lambda p: p + 0.05 * jax.random.normal(rng, p.shape),
+                          raster.init(rng, jnp.zeros(shape), temb, context))
+
+    def draw(seed):
+        return (jax.random.normal(jax.random.key(seed), shape),)
+
+    def image(model):
+        return lambda x: model.apply(params, x, temb, context)
+
+    def truth(x):
+        held, steps, given = widened((params, temb, context))
+        return raster.clone(dtype=jnp.float64).apply(held, x, steps, given)
+
+    assert_as_exact(image(hilbert), image(raster), draw, "a Hilbert UViT's image", seeds=UVIT_SEEDS,
+                    truth_fn=truth)

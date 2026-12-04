@@ -655,3 +655,65 @@ def _logits_and_gradients(model):
     return run
 
 
+DELTA_NETS = {'linear_attention': {'mixer': {'class': 'gated_delta_net', 'fields': {
+    'linear_num_key_heads': 2, 'linear_num_value_heads': 4, 'linear_key_head_dim': 6,
+    'linear_value_head_dim': 8, 'linear_conv_kernel_dim': 4}}}}
+"""A stack of gated delta nets, whose decode state is a recurrent memory and a convolution tail."""
+
+
+@attending("reference")
+def test_each_pass_of_a_shared_cache_step_starts_from_the_cache_the_step_found(rng):
+    """Every pass of a `Loop(shared_cache=True)` step starts from the cache as the step found it
+    (`SharedPassView`), its recurrent memory and convolution tail with its cursors: allocating the
+    cache leaves every entry zero, and a stack of gated delta nets prefills, bit for bit, what the same
+    loop with a cache of its own per pass prefills, where the second pass took the prompt again over
+    the state the first pass left (audit NN-A1)."""
+    models = [tiny(loop=Loop(2, shared_cache=shared), layer_types=('linear_attention',) * 2, kinds=DELTA_NETS)
+              for shared in (True, False)]
+    ids = tokens(rng)
+    params = nn.unbox(models[0].init(rng, ids))
+    prefilled = []
+    for model in models:
+        made, step = decode_steps(model)
+        cache = made(params, ids.shape[0])
+        assert all(not jnp.any(leaf) for leaf in jax.tree.leaves(cache))
+        prefilled.append(step(params, cache, ids)[0])
+    np.testing.assert_array_equal(*prefilled)
+
+
+@pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize("placed", ["within", "returned"])
+@pytest.mark.parametrize("sum_", ["reduced", "unreduced"])
+def test_a_sum_a_gathered_region_writes_out_is_placed_back_taken(sum_, placed):
+    """A value a gathered loop's Explicit region (`sharding.explicit_over`) writes out as a pass's sown value
+    is (`sharding.typed_on`), whose placement carries a sum over the FSDP axis the step's mesh leaves Auto, is
+    placed back on that mesh with the sum taken: a matrix gathered reduced (`gathered_over`), the copy it
+    is; a product's partial sums over the axis (`unreduced`), their total. Its sum over an Auto axis is no
+    placement there, which JAX refused, with its kind too where no axis was left (the row 12849 review):
+    placed back within the region, as a pass's sown value is, or returned from it, `explicit_over` placing
+    it back outside the region's mesh."""
+    from dew.nn.sharding import explicit_over, gathered_over, typed_on
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(fsdp=8).build(jax.devices()[:8])
+    weight = np.arange(64, dtype=np.float32).reshape(16, 4)
+    # Whole numbers, whose products and sums float32 holds exactly in any order.
+    columns = np.arange(32, dtype=np.float32).reshape(8, 4)
+    with jax.set_mesh(mesh):
+        held = jax.device_put(weight, jax.sharding.PartitionSpec("fsdp"))
+        rows = jax.device_put(columns, jax.sharding.PartitionSpec("fsdp"))
+        outer = jax.sharding.get_abstract_mesh()
+
+        def inside(rows):
+            if sum_ == "reduced":
+                return gathered_over(held, jax.sharding.PartitionSpec("fsdp"), {"fsdp"})
+            # Each device's rows' product, unreduced over the axis that splits them.
+            return jnp.einsum("bd,be->de", rows, rows,
+                              out_sharding=jax.sharding.PartitionSpec(unreduced={"fsdp"}))
+
+        def region(rows):
+            return explicit_over(lambda rows: typed_on(inside(rows), outer) if placed == "within"
+                                 else inside(rows), rows)
+        out = jax.jit(region)(rows)
+    expected = weight if sum_ == "reduced" else columns.T @ columns
+    np.testing.assert_array_equal(np.asarray(out), expected)

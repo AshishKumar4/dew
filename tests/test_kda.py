@@ -154,3 +154,28 @@ def test_a_kimi_decays_gradient_of_a_small_cross_term_is_exact_interpreted():
                     "kimi delta attention's small cross term's decay gradient", seeds=8)
 
 
+def test_a_decode_token_on_the_fused_step_is_the_layers_own():
+    """A Kimi delta attention layer's decode tokens through the recurrence's fused step (the decode kernel
+    named 'fused', interpreted on a CPU, its conv, gates and update in one launch), on par (check 1) with the
+    layer's own unfused tokens, from the float64 layer's: the decode matrix's cell on a CPU
+    (`delta_decode_matrix.on_par`)."""
+    import delta_decode_matrix
+
+    delta_decode_matrix.on_par(('sm90', 'kimi delta attention', 'fused', 'float32'))
+
+
+def test_the_decay_clamps_derivative_is_its_forwards_at_and_around_the_fp32_floor():
+    """The template's log decay clamp (`mainloop.clamped`) and the derivative its backward applies
+    (`mainloop.clamped_gradient`) at fp32 values about its floor: the derivative is the forward's
+    (`jax.grad` of the clamp) at every one, the floor's among them (a decay there kept, its gradient passed),
+    and zero below, where the clamp moves the decay (row 12104)."""
+    from dew.nn.kernels.templates.recurrence import mainloop
+
+    floor = np.float32(mainloop.DECAY_FLOOR)
+    below, above = np.nextafter(floor, np.float32(-np.inf)), np.nextafter(floor, np.float32(0))
+    points = jnp.asarray([2 * floor, below, floor, above, floor / 2], jnp.float32)
+    assert np.array_equal(mainloop.clamped(points), jnp.maximum(points, floor))
+    passed = np.asarray(mainloop.clamped_gradient(points, jnp.ones_like(points)))
+    assert np.array_equal(passed, [0.0, 0.0, 1.0, 1.0, 1.0]), passed
+    for at, point in enumerate(points):
+        assert passed[at] == jax.grad(mainloop.clamped)(point), (point, passed[at])

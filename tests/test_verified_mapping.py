@@ -37,6 +37,13 @@ on logits of magnitude 0.59.
 
 
 import pytest
+from interop_support import tiny_config
+from transformers import AutoConfig, AutoModelForCausalLM
+from transformers.models.glm4_moe_lite.configuration_glm4_moe_lite import Glm4MoeLiteConfig
+from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import (
+    Glm4MoeLiteForCausalLM,
+    Glm4MoeLiteRotaryEmbedding,
+)
 
 # CI runs this file in tasks of its own: torchax renames torch's privateuse1 backend process-wide.
 pytestmark = pytest.mark.torchax
@@ -67,3 +74,67 @@ def test_a_deep_release_verifies_at_its_probes_cut_depth_as_at_its_own():
     assert isinstance(route, VerifiedRoute) and route.verified.family == "qwen2"
 
 
+def _registered(kind: str, **fields) -> dict:
+    """The `kind` of `FLASH_TYPES` registered as transformers registers a new model type (its config and
+    causal LM through the auto classes, and GLM-4.7-Flash's checkpoint conversion, one tensor per expert,
+    which transformers keys by model type), and its config at GLM_FLASH's sizes and `fields`."""
+    from transformers.conversion_mapping import (
+        get_checkpoint_conversion_mapping,
+        register_checkpoint_conversion_mapping,
+    )
+
+    config_class, model_class = FLASH_TYPES[kind]
+    AutoConfig.register(config_class.model_type, config_class, exist_ok=True)
+    AutoModelForCausalLM.register(config_class, model_class, exist_ok=True)
+    register_checkpoint_conversion_mapping(config_class.model_type,
+                                           get_checkpoint_conversion_mapping("glm4_moe_lite"), overwrite=True)
+    return tiny_config(config_class.model_type, **GLM_FLASH, **fields).to_dict()
+
+
+def test_a_probe_keeps_the_depth_of_code_not_transformers_own():
+    """GLM-4.7-Flash's classes subclassed under a type of their own keep their stated depth in the probe
+    (`verify.shallow`), whose cut reads each layer's kind: code other than transformers' own may compute
+    by its depth what no kind shows, as a rotary built by it or a hook on its later layers would."""
+    from dew.interop import verify
+
+    source = verify.ModelSource("registered_flash")
+    shrunk = verify.shrink(_registered("flash", num_hidden_layers=6), source)
+    assert verify.shallow(source, shrunk) == shrunk
+
+
+class _ConventionRotary(Glm4MoeLiteRotaryEmbedding):
+    """GLM-4.7-Flash's rotary, its forward a call of the known one's: the same rotation by code no known
+    part's is, so tier 2 assembles no model holding it from parts and the probe's candidates are the
+    conventions alone."""
+
+    def forward(self, x, position_ids):
+        cos, sin = super().forward(x, position_ids)
+        return cos, sin
+
+
+def _by_conventions(model: Glm4MoeLiteForCausalLM, config: Glm4MoeLiteConfig | None = None) -> None:
+    """`model` turning its rotary (of `config`, its own by default) through `_ConventionRotary`."""
+    model.model.rotary_emb = _ConventionRotary(model.config if config is None else config)
+
+
+class _FlashConfig(Glm4MoeLiteConfig):
+    model_type = "registered_flash"
+
+
+class _Flash(Glm4MoeLiteForCausalLM):
+    """GLM-4.7-Flash's own causal LM, under a type of its own."""
+    config_class = _FlashConfig
+
+    def __init__(self, config):
+        super().__init__(config)
+        _by_conventions(self)
+
+
+FLASH_TYPES = {"flash": (_FlashConfig, _Flash)}
+"""GLM-4.7-Flash's classes as a type Dew registers no family for, unchanged."""
+
+
+GLM_FLASH = {"num_key_value_heads": 4, "n_routed_experts": 4, "num_experts_per_tok": 2, "n_shared_experts": 1,
+             "moe_intermediate_size": 64, "kv_lora_rank": 16, "q_lora_rank": 32, "qk_nope_head_dim": 16,
+             "qk_rope_head_dim": 8, "v_head_dim": 16, "first_k_dense_replace": 1, "n_group": 1,
+             "topk_group": 1, "head_dim": None}
