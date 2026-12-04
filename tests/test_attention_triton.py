@@ -852,7 +852,8 @@ def _staged_launches(generation_name: str, dtype, width: int, hooks: tuple, conf
     pins = {attention_triton.TritonForward: config, attention_triton.TritonBackward: backward}
     record: dict = {}
     with tempfile.TemporaryDirectory(prefix="dew-staged-") as directory, tuning.pinned(pins):
-        _compiled(KernelCase("staged", lambda: (call, operands)), generation_name, record, directory)
+        _compiled(KernelCase("staged", lambda: (call, operands)), generation_name, record, directory,
+                  decoded=False)
     # A run given a directory returns nothing (`_compiled`): its compile's evidence is its binaries, a
     # refusal its error or the shared bytes XLA refused.
     assert "error" not in record and "shared" not in record, record
@@ -1193,7 +1194,8 @@ def test_a_float32_call_compiles_spill_free_for_an_h100(width, packed):
 
     record: dict = {}
     with tempfile.TemporaryDirectory(prefix="dew-fp32-") as directory:
-        _compiled(KernelCase("forward", lambda: (forward, (query, key, key))), "sm90", record, directory)
+        _compiled(KernelCase("forward", lambda: (forward, (query, key, key))), "sm90", record, directory,
+                  decoded=False)
     # A run given a directory returns nothing (`_compiled`): its evidence is its binaries, a refusal its
     # error or the shared bytes XLA refused.
     assert "error" not in record and "shared" not in record, record
