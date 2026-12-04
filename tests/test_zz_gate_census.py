@@ -8,7 +8,7 @@ from kernel_compile import gate_generations
 
 def test_census():
     out = {"gen": {}, "form": defaultdict(lambda: [0, 0, 0]), "shape": defaultdict(int)}
-    for param in gate_generations(stated=True):
+    for param in kc.generations(*gate_generations(stated=True)):
         for name in param.values:
             keys, tiles, bounds, contract = set(), set(), set(), 0
             for form in sorted(kc._gate_forms(name) - set(kc.CROSSED_FORMS)):
