@@ -135,7 +135,6 @@ def test_a_dry_prepares_groups_are_its_tests_by_count_in_its_task_and_its_key(
     nodes = [f"{name}::test_cpu", *(f"{name}::test_flow[{index}]" for index in range(6))]
     (tmp_path / "tests/test_durations.json").write_text(json.dumps(
         {node: [0.002 if node.endswith("[1]") else 0.0, None, 0] for node in nodes}))
-    (tmp_path / "tests/test_cuts.json").write_text(json.dumps({name: [nodes[5], nodes[6]]}))
     out, log = tmp_path / "verdict.json", tmp_path / "prepared.log"
 
     def ran(group: str) -> tuple[list[str], dict]:
