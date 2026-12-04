@@ -36,9 +36,10 @@ import jax.numpy as jnp
 import numpy as np
 from flax.core import FrozenDict
 
-from dew._coordination import agreed, agreed_reads, reading_home
+from dew._coordination import agreed, agreed_reads
 from dew._records import JSON, finite, record as section
 from dew.batch import Variables, thaw, token_id
+from dew.collective import reading_home
 from dew.nn.inputs import key_seed, request_key
 from dew.nn.progress import Progress, progressed
 from dew.sampling.decoding import EndOfSequence, StopStrings

@@ -39,7 +39,7 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._facts import Held
-from dew.algebra import SATURATION, forms, fusion, normal_form, program, rules, terms
+from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, terms
 from dew.algebra.forms import aval
 from dew.nn.derivatives import marked_call_p
 from dew.nn.kernels import generation
@@ -444,9 +444,9 @@ def _check_joint(closed: jcore.Jaxpr, widths: Sequence[int], accurate: bool, *,
     terms_made = region.outputs
     equal, program_at = [], 0
     declared_at = sum(widths)
-    with program.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
-        program.graphed(region, graph)
-        program.saturate(graph, region, admitted, SATURATION, facts_settled=True)
+    with engine.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
+        engine.graphed(region, graph)
+        engine.saturate(graph, region, admitted, SATURATION, facts_settled=True)
         for width in widths:
             pairs = [(terms_made[program_at + n], terms_made[declared_at + n]) for n in range(width)]
             equal.append(all(ours is not None and theirs is not None and graph.check_bool(eq(ours).to(theirs))

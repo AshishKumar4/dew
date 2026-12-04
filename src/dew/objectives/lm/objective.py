@@ -40,7 +40,7 @@ import numpy as np
 from flax import linen as nn
 from jax.typing import ArrayLike
 
-from dew._coordination import agreed, collective_host
+from dew._coordination import agreed
 from dew.artifacts import Artifact, TextSamples, TokenScores
 from dew.batch import (
     BLOCKS_FIELD,
@@ -67,6 +67,7 @@ from dew.batch import (
     token_layout,
     token_positions,
 )
+from dew.collective import collective_host
 from dew.data.chat import ROLES_KEY, Role
 from dew.inference import TextGeneration
 from dew.inference.tasks import Processor, TextSettings, processor_settings

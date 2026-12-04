@@ -61,6 +61,13 @@ def test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_e
     assert len(rows) == 3 and all(row["exitCode"] == 0 for row in rows)
     (tmp_path / "tests/test_c.py").write_text((tmp_path / "tests/test_c.py").read_text() + "\nCHANGED = 1\n")
     assert planned() == ["tests/test_a.py tests/test_b.py", "tests/test_c.py"]
+    impact: dict = {}
+    ci.plan(300.0, {}, key_impact=impact)
+    ordinary = impact["3.12"]
+    assert (ordinary["kept"], ordinary["planned"], ordinary["observed"]) == (2, 3, 2)
+    assert ordinary["missed_by_file"]["tests/test_c.py"] == 1
+    own = {"tests/test_a.py", "tests/test_b.py", "tests/test_c.py"}
+    assert own.isdisjoint(ordinary["universal_files"])
     rows = armada_task(ci, monkeypatch, verdict)
     assert sorted(row["name"] for row in rows) == ["3.12:tests/test_a.py", "3.12:tests/test_b.py",
                                                    "3.12:tests/test_c.py"]

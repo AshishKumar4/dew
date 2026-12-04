@@ -18,7 +18,7 @@ from reference_error import assert_as_exact, assert_computes_the_oracle
 from test_algebra import cheaper_spliced, rows, two_sums
 
 from dew import algebra
-from dew.algebra import cost, program, terms
+from dew.algebra import cost, engine, program, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options
 from dew.nn.kernels.templates import cost as kernel_cost, report
@@ -35,7 +35,7 @@ def test_each_contraction_states_its_own_length():
         *rows(1, (8, 2), (2, 16), (8, 4096), (4096, 16)))
     region = terms.region(closed)
     graph = EGraph()
-    program.stated(graph, region)
+    engine.stated(graph, region)
     short, long = (term for term, _ in region.shapes if get_callable_args(term, terms.Term.dot) is not None)
     assert graph.check_bool(eq(algebra.rules.contracted_length(short)).to(i64(1)))
     assert graph.check_bool(eq(algebra.rules.contracted_length(long)).to(i64(12)))
@@ -86,8 +86,8 @@ def test_a_scale_lifted_past_a_product_is_priced_at_its_shape():
     # Operands of declared magnitudes, so the lift's products stay under the program's reach (`dominated`).
     region = terms.region(closed, {0: 1.0, 1: 1.0, 2: 1.0})
     graph = EGraph()
-    program.graphed(region, graph)
-    done = program.saturate(graph, region, (algebra.rules.RULES["linear"],), algebra.SATURATION)
+    engine.graphed(region, graph)
+    done = engine.saturate(graph, region, (algebra.rules.RULES["linear"],), algebra.SATURATION)
     assert done.fired["linear"] > 0
     scale = terms.Term.leaf(i64(2))
     lift = graph.extract(algebra.rules.lifted(Vec[i64](i64(64), i64(16)), i64(0)))
@@ -625,7 +625,7 @@ def written_price(region: terms.Region, schedule) -> cost.Seconds:
     """`region`'s price as written under `schedule` (`cost.model`): the greedy extraction of its e-graph, no
     rule run on it."""
     graph = EGraph()
-    bundle, _ = program.graphed(region, graph)
+    bundle, _ = engine.graphed(region, graph)
     return graph.extract(bundle, include_cost=True, extractor="greedy-dag",
                          cost_model=cost.model(region, schedule))[1]
 

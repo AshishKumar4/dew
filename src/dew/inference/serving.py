@@ -88,7 +88,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from jax.typing import ArrayLike
 
 from dew import _cache
-from dew._coordination import agreed_reads, collective_host, pinned_get
+from dew._coordination import agreed_reads
 from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew.batch import (
@@ -100,6 +100,7 @@ from dew.batch import (
     token_positions,
     token_validity,
 )
+from dew.collective import collective_host, pinned_get
 from dew.inference.engine import Timed, Waiting, normalized, reloaded, settled
 from dew.inference.pages import Pages, States, prefix_hashes
 from dew.inference.serving_kernel import (
