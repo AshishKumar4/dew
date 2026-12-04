@@ -34,6 +34,8 @@ from ssd_support import (
     mamba2_site,
 )
 
+from dew.batch import coordinates
+from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.mixers.mamba2 import chunk_ssd
 
 SEEDED = FIXTURES / "ssd_seeded.npz"
