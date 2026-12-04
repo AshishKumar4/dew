@@ -7,6 +7,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Mounted test workers share JAX's native, per-key compilation cache. Starting a process no longer
+  fetches or republishes its entire test group's executable bundles. JAX 0.12.2.post10 preserves
+  the first concurrent writer of a key and passes NumPy inputs directly to TPU interpreter callbacks.
+  Linux jaxlib and CUDA/PJRT remain post9; other platforms' jaxlib pin is unchanged.
+
 - Grouped GEMM evaluates cross-row hooks with their whole-array semantics, including at ragged
   expert boundaries. Hooks that provably use only their tile's values still run in the kernel.
 - A dense GEMM hook that needs its whole feature axis no longer runs on partial column tiles. A

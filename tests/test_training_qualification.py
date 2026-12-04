@@ -36,9 +36,8 @@ import numpy as np
 import pytest
 import qualification_worker as worker
 import torch
-from map_judge import sharded
+from map_judge import HOST, sharded
 from process_support import ProcessGroup, output, owned, terminate
-from remote_cache import HOST
 from token_support import encoded_token_fixture
 from transformers import (
     AutoModelForCausalLM,
