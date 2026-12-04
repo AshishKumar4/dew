@@ -27,6 +27,38 @@ def test_a_shared_modules_comments_and_docstrings_rekey_no_row_and_its_code_does
     assert ci.shared("3.12") != before
 
 
+def test_a_plan_change_rekeys_no_row_and_a_test_moved_between_groups_rekeys_those_two(ci, tmp_path):
+    """Every row's shared key holds what a test process is started with and runs under (invocation.py), not
+    the plan's own code (session.py's weights and cuts, split.py's selection): an edit to session.py's code
+    reuses every row, an edit to invocation.py's re-keys them all (878884d7634, a planner change, ran main's
+    next suite cold). A split file's group holds the tests its cut puts in it in its own key (`members`), in
+    their order, so a change that moves one test from one group to the next re-keys those two and no other."""
+    harness = tmp_path / "tools/armada"
+    harness.mkdir(parents=True)
+    for name in ("session.py", "invocation.py"):
+        (harness / name).write_text("def held(seconds):\n    return seconds\n")
+    before = ci.shared("3.12")
+    (harness / "session.py").write_text("def held(seconds):\n    return 2 * seconds\n")
+    assert ci.shared("3.12") == before
+    (harness / "invocation.py").write_text("def held(seconds):\n    return 2 * seconds\n")
+    assert ci.shared("3.12") != before
+    name = "tests/test_split_x.py"
+    (tmp_path / name).write_text("".join(f"def test_{letter}():\n    pass\n\n\n" for letter in "abcdef"))
+    nodes = [f"{name}::test_{letter}" for letter in "abcdef"]
+    common = ci.shared("3.12")
+
+    def keys(seconds: list[float]) -> list[str]:
+        record = dict(zip(nodes, seconds, strict=True))
+        (tmp_path / "tests/test_durations.json").write_text(json.dumps(record))
+        reading = ci.run_keys.Reading()
+        return [ci.run_keys.cache_key(common, name, f"{index}/3", [name], reading) for index in (1, 2, 3)]
+
+    alike = keys([10.0] * 6)
+    # test_a four times as heavy: test_b moves from the first group to the second, the third's tests stand.
+    moved = keys([25.0, *[10.0] * 5])
+    assert [left != right for left, right in zip(alike, moved, strict=True)] == [True, True, False]
+
+
 def test_a_new_fixture_epoch_rebuilds_the_image_and_rekeys_no_row_where_another_key_file_does(ci, tmp_path):
     """tools/armada/fixtures.epoch is one of the image's key files (.armada.json) and of no row's key
     (`UNKEYED_ENVIRONMENT`): written anew between trains it fills the image's store with every pin and reruns

@@ -87,7 +87,7 @@ def _marks_named(config) -> bool:
 
 
 def pytest_configure(config):
-    """A run that names no marks selects as CI does (tools/armada/session.py's `SELECTION`): the
+    """A run that names no marks selects as CI does (tools/armada/invocation.py's `SELECTION`): the
     network-marked tests, which reach the Hub and a GPU node's memory and run on the network lane (`ci.py
     gpu-lane --network`), set aside, counted as deselected. So a plain `pytest tests/test_x.py`, or an armada
     map of it, grades what CI grades, never a real checkpoint's download on a container's disk (gpt-oss-20b's

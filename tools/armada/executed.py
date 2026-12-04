@@ -20,10 +20,10 @@ import sys
 import grading
 import lifetime
 import pytest
-from session import MARKS
+from invocation import MARKS
 
 if lifetime.log is None:
-    raise pytest.UsageError("executed.py records under lifetime.py's boot alone (session.py's pytest_run)")
+    raise pytest.UsageError("executed.py records under lifetime.py's boot alone (invocation.py's pytest_run)")
 
 # This process's id, written whole to the file DEW_PYTEST_PID names, whose every thread's stack the task
 # reads from outside it once its deadline passes, and puts in its row before its interrupt (ci.py's

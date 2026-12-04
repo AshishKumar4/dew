@@ -10,11 +10,11 @@ setup one weight, `session.SHARED_SETUP`, into N runs of consecutive
 tests whose heaviest is as light as N runs can be; a recorded test the file no
 longer defines is no part of it, `session.standing`), each recorded test kept in its planned group and a test
 the record lacks spread across them (`session.kept`). This keeps the Gth group
-and deselects the rest, after CI's own selection (`session.SELECTION`), and writes each file
+and deselects the rest, after CI's own selection (`invocation.SELECTION`), and writes each file
 the record does not wholly name to DEW_UNRECORDED, whose group's row is kept
 with no key (ci.py's `record`). A GPU tier's groups weigh the seconds its GPUs
 took instead (`session.cut_record`), and a dry prepare's are its tests cut by
-count (`session.SPLIT_EVENLY`, prepares.py's `prepared_cut`), each keyed by the
+count (`invocation.SPLIT_EVENLY`, prepares.py's `prepared_cut`), each keyed by the
 tests that cut gives them as any group is by its record's.
 """
 
@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 
 import grading
+import invocation
 import prepares
 import pytest
 import session
@@ -53,7 +54,7 @@ def pytest_collection_modifyitems(config, items):
                    if grading.owning(node) == name}
         record = session.own(session.standing(name, of_file), sites)
         collected = [node for node in nodes if grading.owning(node) == name]
-        if os.environ.get(session.SPLIT_EVENLY) == "1":
+        if os.environ.get(invocation.SPLIT_EVENLY) == "1":
             # A dry prepare's: its collected tests cut by their count, no stored cut nor record's; a file
             # whose collection is not its record's tests is cut otherwise than its key holds it: no key.
             groups = prepares.prepared_cut(collected, count)

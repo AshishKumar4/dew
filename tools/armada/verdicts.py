@@ -31,7 +31,7 @@ def verdict_rows(verdict: dict) -> dict[str, list[dict]]:
         if ":" not in row_["name"]:
             continue
         python, name, split_ = ci.parsed_row(row_["name"])
-        if (python == ci.PYTHONS[0] and split_ != ci.COLLECT and not ci.session.SITE.fullmatch(split_)
+        if (python == ci.PYTHONS[0] and split_ != ci.COLLECT and not ci.invocation.SITE.fullmatch(split_)
                 and ci.VARIED not in split_ and Path(name).is_file() and name not in changed):
             rows.setdefault(name, []).append(row_)
     return rows
@@ -163,7 +163,7 @@ def slow(verdict: dict, target: float, base: dict[str, float] | None = None) -> 
     for row_ in verdict["rows"]:
         if "name" in row_ and ci.prepared_row(row_["name"]):
             continue
-        drawn = ci.session.SITE.fullmatch(ci.parsed_row(row_["name"])[2]) if "name" in row_ else None
+        drawn = ci.invocation.SITE.fullmatch(ci.parsed_row(row_["name"])[2]) if "name" in row_ else None
         mapped = drawn is not None and drawn["start"] is not None
         most = target * ci.costs.SITE_TARGETS if mapped else target
         for test, seconds in (row_.get("tests") or {}).items():
