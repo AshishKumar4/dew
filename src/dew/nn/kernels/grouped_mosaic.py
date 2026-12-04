@@ -549,7 +549,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 or self._walk_seconds(exact, summed, target) > self._walk_seconds(plain, tensor, target)):
             return False
         given = self.pinned(exact) if self.config is None else self.completed(exact, self.config)
-        return given is None or self.legal(exact, given, target)
+        return given is None or (isinstance(given, tiling.Tiles) and self.legal(exact, given, target))
 
     def completed(self, ba, config):
         from .templates.gemm import producers
