@@ -24,6 +24,7 @@ from collections.abc import Callable
 from jax import numpy as jnp
 
 from dew.nn.kernels.templates import axes, mosaic, resources, stores, swizzling
+from dew.nn.kernels.templates.cost import stored_bytes
 from dew.nn.kernels.templates.gemm import pricing
 from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
 
@@ -307,7 +308,7 @@ def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidat
     shapes = tuple(((tile.share, columns), dtype) for dtype in outputs)
 
     def staged_bytes(staging: tuple[int, int] | None) -> int:
-        return resources.allocated(*(resources.stored_bytes(buffer.shape, buffer.dtype)
+        return resources.allocated(*(stored_bytes(buffer.shape, buffer.dtype)
                                      for buffer in layout.output_staging(shapes, tile.warpgroups, staging)))
 
     widest = max(stores.output_staging(columns, (dtype,), piece=piece)[0] for dtype in outputs)

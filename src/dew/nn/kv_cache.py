@@ -51,7 +51,8 @@ from typing_extensions import TypeIs
 from dew import _cache
 from dew.batch import prefix_sum
 from dew.mesh import LayoutRefused, logical_spec, mesh_axes
-from dew.nn.derivatives import KernelGlue, contracted, with_gradients_formed_at
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, with_gradients_formed_at
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.host_memory import fetched, fetched_at, on_host, placed_like, stored_at
 from dew.nn.kernels import decode_attention, generation

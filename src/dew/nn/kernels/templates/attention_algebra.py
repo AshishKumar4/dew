@@ -33,8 +33,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import DTypeLike
 
-from dew.algebra import derive, means, windows
-from dew.algebra.forms import Accumulated, Added, Merged, Operand
+from dew.algebra import derive, means, walks, windows
+from dew.algebra.forms import Accumulated, Added, Derived, Merged
+from dew.algebra.walks import Operand
 from dew.nn.float_bits import TWO_FACTOR_REACH, binade_of, raised_exactly
 from dew.nn.kernels import tuning
 from dew.nn.kernels.templates import bodies, layout, product
@@ -2289,14 +2290,14 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
 
 @functools.cache
 def derived_forms(base2: bool, keys_first: bool = False, factor: float | None = None, natural: bool = False,
-                  raw: float | None = None, guarded: bool = True) -> derive.Derived:
+                  raw: float | None = None, guarded: bool = True) -> Derived:
     """The forward's derived forms (`declaration`'s), which `plain_step`, `merge` and `finish` compute by; a
     step over raw products, their `factor` (`declaration`). The fast form's are the fast class's; the
     accurate form's (`natural`) the accurate class's, which admits no reordering past the error-free rules."""
     from dew.algebra import SATURATION
     declared = declaration(base2=base2, keys_first=keys_first, factor=factor, natural=natural, raw=raw,
                            guarded=guarded)
-    return derive.derive(declared, accurate=natural, saturation=SATURATION)
+    return walks.derive(declared, accurate=natural, saturation=SATURATION)
 
 
 def _form_key(spec: Forward) -> tuple:

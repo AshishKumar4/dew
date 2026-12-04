@@ -32,7 +32,7 @@ from dataclasses import asdict, dataclass, replace
 import jax
 
 from dew._records import JSON, listed, record as read_record
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.lowered import KernelCall, kernel_launches
 from dew.nn.kernels.templates import report
@@ -171,7 +171,7 @@ class Lowered(SystemExit):
     this host is not compiles ahead (`dew.training.ahead`).
     """
 
-    def __init__(self, target: str | generation.GpuTarget, programs: Sequence[tuple[str, jax.stages.Lowered]],
+    def __init__(self, target: str | targets.GpuTarget, programs: Sequence[tuple[str, jax.stages.Lowered]],
                  routes=(), *, options: jax.stages.CompilerOptions | None = None):
         super().__init__(0)
         # The generation lowered for: a target's own (an attached GPU's SKU, `TrainerAdvanced.lower_for`).

@@ -16,7 +16,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn import categorical
-from dew.nn.kernels import generation, grouped_launch, selection, tuning, xla_products
+from dew.nn.kernels import generation, grouped_launch, selection, targets, tuning, xla_products
 from dew.nn.kernels.templates import (
     bundles,
     cost as unit_cost,
@@ -73,7 +73,7 @@ def linear_ce_registers(tiles: Tiles, dtype, *, has_bias: bool, target) -> int |
     """Consumer thread register count for `linear_ce` (`resources.tile_registers` + shared
     `pricing.epilogue_registers`)."""
     family = family_of(tiles, dtype, target)
-    if not family.budgets_registers or generation.tpu(target):
+    if not family.budgets_registers or targets.tpu(target):
         return None
     columns = tile_columns(tiles, family)
     plain = resources.tile_registers(family, tiles.sharing, (tiles.block_m, columns, tiles.block_k), dtype,
@@ -101,7 +101,7 @@ def linear_ce_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, *, tra
             interpret=interpret).scope(family, staged, steps, reduces=True,
                                        reducing_warpgroups=tiles.warpgroups)
 
-    shared = resources.program_shared(generation.shared_budget(target), tiles.programs)
+    shared = resources.program_shared(targets.shared_budget(target), tiles.programs)
     most = min(shared // ((tiles.block_m + tiles.block_n) * tiles.block_k), max(2, steps))
     most = family.ring_slots or most
     regs = linear_ce_registers(tiles, dtype, has_bias=has_bias, target=target)
@@ -327,7 +327,7 @@ def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rh
     if not supports_dtype(dtype):
         return None
     m, v, k = shape
-    groups = bundles.groups(target.generation, dtype, stated=True, tpu=generation.tpu(target))
+    groups = bundles.groups(target.generation, dtype, stated=True, tpu=targets.tpu(target))
     if not groups:
         return None
     if ba is None:

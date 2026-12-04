@@ -14,7 +14,8 @@ import pytest
 from algebra_support import shaped, walked
 from reference_error import assert_as_exact
 
-from dew.algebra import SATURATION, derive
+from dew.algebra import SATURATION, derive, walks
+from dew.algebra.forms import Derived
 from dew.nn import precision
 
 QUERIES, KEYS, WIDTH, TILE = 16, 96, 32, 32
@@ -141,7 +142,7 @@ def stepping(kind: type, own):
     return stepped
 
 
-def walked_whole(forms: derive.Derived, stepped=None):
+def walked_whole(forms: Derived, stepped=None):
     """The declaration's derived step over every key tile in order (each step's sums `stepped`'s where
     given), finished: a function of (q, k, v)."""
     def run(q, k, v):
@@ -152,7 +153,7 @@ def walked_whole(forms: derive.Derived, stepped=None):
     return run
 
 
-def merged_whole(forms: derive.Derived):
+def merged_whole(forms: Derived):
     """The keys walked in two disjoint halves, each from the empty state, their states merged and finished: a
     function of (q, k, v)."""
     tiles = KEYS // TILE
@@ -247,7 +248,7 @@ def test_an_accurate_declarations_own_forms_walk_as_its_function(stated):
                 "raw": {"exponential": natural_exp,
                         "rescale": functools.partial(compensated_rescale, scale=SCALE)}}
     declaration = derive.Reduction(function, AXES, walked="keys", exponent="e", **numerics.get(stated, {}))
-    forms = derive.derive(declaration, accurate=True, saturation=SATURATION)
+    forms = walks.derive(declaration, accurate=True, saturation=SATURATION)
     assert_as_exact(jax.jit(walked_whole(forms)), jax.jit(whole(function)), draw, f"{stated} walked",
                     seeds=16)
 
@@ -330,7 +331,7 @@ def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(t
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / cache))
         # The store holds the greedy extraction's forms alone; the oracle derives afresh past it.
         with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=False)):
-            forms = derive.derive(declaration, accurate=False, saturation=SATURATION)
+            forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
             before = dict(report.stored())
             state = forms.step(forms.init(shapes), tile)
             after = report.stored()
@@ -367,7 +368,7 @@ def test_the_oracle_reads_only_entries_a_derivation_it_held_wrote(tmp_path, monk
         monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path / shared))
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / cache))
         with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=checked, oracle=oracle)):
-            forms = derive.derive(declaration, accurate=False, saturation=SATURATION)
+            forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
             before = dict(report.stored())
             state = forms.step(forms.init(shapes), tile)
             after = report.stored()

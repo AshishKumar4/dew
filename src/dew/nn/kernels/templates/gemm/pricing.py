@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 import jax.numpy as jnp
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import (
     bundles,
     cost as unit_cost,
@@ -25,7 +25,7 @@ from dew.nn.kernels.templates import (
 from dew.nn.kernels.templates.gemm.tiling import Tiles, TilesTemplate as TilesTemplate
 
 
-def family_of(tiles: "Tiles", dtype, target: generation.GpuTarget | None = None) -> mosaic.Family:
+def family_of(tiles: "Tiles", dtype, target: targets.GpuTarget | None = None) -> mosaic.Family:
     """The bundle a tile runs on: the one it names (`Tiles.family`, `bundles.named`) for `target` (the active
     GPU `generation.gpu_target()` where None), specialized for a consumer's share of the tile's rows and the
     columns its accumulators hold (`tile_columns`, `mosaic.Issuer.specialized`, rows 11885, 12011)."""
@@ -126,7 +126,7 @@ class Walk:
     def priced(self, *, operand_bytes: float, held: int, width: int, stored: float, uniform_depth: bool,
                itemsizes: tuple[float, float], multiprocessors: int, step_seconds: float | None,
                bandwidth: float | None, launch_seconds: float | None,
-               target: generation.GpuTarget | None = None,
+               target: targets.GpuTarget | None = None,
                partial_bytes: float | None = None) -> "SplitWalk | None":
         """Its routed walk as the planner prices it (`SplitWalk`), None where the device states no rate or it
         walks no tile: its CTAs' routed tiles over a wave of every program its multiprocessors run at once,
@@ -214,8 +214,8 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
     (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
     FLOPs at the multiprocessor's tensor rate for the dtype its MMA issues (`issued`, its caller's: an FP8
-    operand's `Rates.eight` (`product.eight`), fp32's TF32, every other the 16-bit rate, which packed operands
-    decoded before their products take) and its operands' bytes through its shared memory at
+    operand's `Rates.eight` (`product_modes.eight`), fp32's TF32, every other the 16-bit rate, which packed
+    operands decoded before their products take) and its operands' bytes through its shared memory at
     that memory's rate (`templates.cost.rates`, each the architecture's a clock at the part's clock; their
     units overlapped, `cost.units`), a step's `step_shared_bytes` of operands of `itemsizes` (the left's
     and the right's) in their `decoded` forms, and those forms' decodes on their busiest unit
@@ -230,7 +230,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     columns = tile_columns(tiles, family)
     products = 2 * tiles.block_m * columns * tiles.block_k / tensor
     moved = step_shared_bytes(tiles, family, itemsizes, decoded)
-    if generation.tpu(target):
+    if targets.tpu(target):
         # A TPU core (`multiprocessors == 1`, no inter-SM L2) DMAs each step's operand blocks from HBM into
         # VMEM, moves its fp32 accumulator through VMEM beside the operands, and pays per-step loop overhead.
         left, right = itemsizes
@@ -264,7 +264,8 @@ def decode_seconds(tiles: "Tiles", decoded: tuple, rates: unit_cost.Rates) -> fl
 
 def _tensor_rate(rates, issued) -> float | None:
     """The multiprocessor's tensor rate (`cost.Rates`) for the operands its MMA issues (`step_seconds`): an
-    FP8 operand's (`product.eight`; a 4-bit float, one byte stored, no rate of its own, the 16-bit's)."""
+    FP8 operand's (`product_modes.eight`; a 4-bit float, one byte stored, no rate of its own, the
+    16-bit's)."""
     if product_of.eight(issued):
         return rates.eight or rates.tensor
     return (rates.tf32 or rates.tensor) if jnp.dtype(issued) == jnp.float32 else rates.tensor
@@ -299,7 +300,7 @@ def step_shared_bytes(tiles: "Tiles", family: mosaic.Family, itemsizes: tuple[fl
     return moved
 
 
-def merges(tiles: "Tiles", dtype, *, dense: bool, target: generation.GpuTarget | None = None) -> bool:
+def merges(tiles: "Tiles", dtype, *, dense: bool, target: targets.GpuTarget | None = None) -> bool:
     """Whether a launch at `tiles` would balance its last wave over the programs, each adding another's
     partial (`tail.balanced`), where its registers hold the merge (`grouped_matmul._Mosaic.balanced`): a dense
     call of one product (`dense`), its products on one CTA (`not family.pairs_product`: Hopper's 2-CTA
@@ -309,7 +310,7 @@ def merges(tiles: "Tiles", dtype, *, dense: bool, target: generation.GpuTarget |
     return dense and tiles.splits == 1 and not family.pairs_product and fixes_up(tiles, dtype, target)
 
 
-def fixes_up(tiles: "Tiles", dtype, target: generation.GpuTarget | None = None) -> bool:
+def fixes_up(tiles: "Tiles", dtype, target: targets.GpuTarget | None = None) -> bool:
     """Whether a tile's steps may be walked by several programs at `tiles`, each leaving its partial and the
     last to arrive adding them (`mosaic.Family.fixed_up`): its family's, where its consumers hold the tile's
     accumulator in registers, which `fixed_up` leaves and adds whole; not tcgen05's, whose accumulator stays
@@ -452,7 +453,7 @@ def tail_workspace(tiles: "Tiles", family: mosaic.Family, programs: int,
             tile_columns(tiles, family))
 
 
-def within_budget(target: generation.GpuTarget | None, held: float, written: float) -> bool:
+def within_budget(target: targets.GpuTarget | None, held: float, written: float) -> bool:
     """Whether a launch's `held` bytes beside its operands and outputs (a split's fp32 partials, a balanced
     tail's) are within its scratch budget on `target`: the CUDA libraries' nominal ceiling for one GEMM's
     workspace (`GpuTarget.reference_workspace`) or the `written` bytes of its outputs as its launch stores
@@ -462,7 +463,7 @@ def within_budget(target: generation.GpuTarget | None, held: float, written: flo
     return bound is None or held <= max(bound, written)
 
 
-def within_split_budget(target: generation.GpuTarget | None, held: float) -> bool:
+def within_split_budget(target: targets.GpuTarget | None, held: float) -> bool:
     """`within_budget` of a split's slices: `splits` fp32 copies of its output, past the output as stored
     whatever its dtype, so their budget is the reference workspace's alone."""
     return within_budget(target, held, 0)
@@ -697,7 +698,7 @@ class SplitWalk:
     partial_bytes: float = 0.0
     """One slice's fp32 partials of the output as its launch declares them (its rows padded, gathered or
     scattered), which a split launch holds `splits` of until their sum."""
-    target: "generation.GpuTarget | None" = None
+    target: "targets.GpuTarget | None" = None
     """The GPU the walk runs on, whose scratch budget a split's partials stay within (`best_splits`,
     `within_split_budget`); None where none is stated."""
     turns: int = 1

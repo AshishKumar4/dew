@@ -24,21 +24,19 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from dew.nn.kernels.targets import (
-    TARGETS as TARGETS,
-    Architecture as Architecture,
-    Frozen as Frozen,
-    GpuTarget as GpuTarget,
-    architecture as architecture,
-    capability as capability,
-    family as family,
-    shared_budget as shared_budget,
-    tpu as tpu,
+    TARGETS,
+    Architecture,
+    GpuTarget,
+    architecture,
+    capability,
+    shared_budget,
+    tpu,
 )
 
 if TYPE_CHECKING:
     from jax.sharding import AbstractMesh, Mesh
 
-    from dew.nn.derivatives import TangentKind
+    from dew.nn.derivative_kinds import TangentKind
     from dew.nn.numerics import Numerics
 
     from .selection import Refusal
@@ -278,7 +276,7 @@ lab verifies on the GPU. 'flash' and 'cudnn' name CUDA libraries."""
 INTERPRETED_GENERATION = "sm90"
 """The generation whose bundles and facts an interpreted launch takes where no GPU is assumed
 (`interpreted_target`): wgmma's, whose producer role, TMA rings and barriers Mosaic GPU's interpreter
-models; the algebra pass prices a CPU process's forms by its facts too (`dew.algebra.cost.target`)."""
+models; the algebra pass prices a CPU process's forms by its facts too (`dew.algebra.setting.target`)."""
 
 
 def interpreted_target() -> GpuTarget:

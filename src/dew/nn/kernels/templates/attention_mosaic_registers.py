@@ -4,6 +4,7 @@ forward, peak, prologue, and backward consumer register counts (`forward_registe
 `resources.live_registers`."""
 
 import dataclasses
+import functools
 from collections.abc import Callable
 from typing import Any
 
@@ -13,8 +14,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 from jax._src.interpreters import partial_eval
+from jax.core import ShapedArray
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import targets
 from dew.nn.kernels.templates import mosaic, resources, swizzling
 from dew.nn.kernels.templates.attention import TILED, Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
@@ -584,6 +586,19 @@ def prologue_registers(family: mosaic.Family, block_q: int, width: int, dtype, h
     return resources.live_registers(family, [], peak_hook_tiles(closed.jaxpr, (block_q, None), late=late))
 
 
+@functools.lru_cache(maxsize=32)
+def prologue_columns(width: int, dtype, hook: Callable, kinds: tuple[Kind, ...], dtypes: tuple[str, ...],
+                     widths: tuple[int, ...]) -> frozenset[int]:
+    """The columns of every tile a query prologue reads or forms (`_prologue_program`): its query's, its
+    parameters' and each value its program makes on the way (a rotation's halves), which a consumer lays
+    out in its family's accumulator layout (`attention_mosaic_forward._prologued`, `Family.tile_of`)."""
+    closed = _prologue_program(64, width, dtype, hook, kinds, dtypes, widths)
+    formed = [*closed.jaxpr.invars,
+              *(var for equation in equations(closed.jaxpr) for var in equation.outvars)]
+    return frozenset(aval.shape[1] for value in tile_values(formed, (64, None))
+                     if isinstance(aval := value.aval, ShapedArray) and aval.shape[1] > 1)
+
+
 TRIGONOMETRIC = (lax.sin_p, lax.cos_p, lax.tan_p)
 """The operations whose exact lowering reduces a large argument through a local array of each thread
 (libdevice's slow trigonometric range reduction), which no register count holds: an H100's forward under a
@@ -855,7 +870,7 @@ class BackwardRegisters:
     keys: int | None
 
     def at(self, tiles: BackwardTiles, *, dq: bool,
-           target: generation.GpuTarget | None = None) -> int:
+           target: targets.GpuTarget | None = None) -> int:
         """A consumer's registers in the dQ launch (`dq`) or the dK/dV launch at `tiles`, on the bundle they
         run on (`bundle_of`, row 11987)."""
         family = bundle_of(tiles, self.dtype, target=target)

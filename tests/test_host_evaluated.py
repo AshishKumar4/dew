@@ -38,3 +38,31 @@ def test_a_trees_holes_take_a_mask_as_they_take_a_predicate():
     for mask in ([True, False], [True, False, False, False, True]):
         with pytest.raises(ValueError):
             programs.holes(tree, mask)
+
+
+def test_an_attention_masks_constants_fold_on_the_host_with_no_program_compiled():
+    """A mask's constants over a plane of rows and keys (two iotas, an offset, comparisons, a conjunction and
+    a selection by it, the chain `dew.algebra.normal_form` folds tracing an attention) fold on the host entry
+    for entry as their binds compute them, no program compiled: each compiled as XLA's on its CPU, or its GPU
+    where a process runs no CPU, which a run compiled ahead may not (row 15369)."""
+    import jax.numpy as jnp
+
+    from dew.telemetry.compiles import Compiles
+
+    rows = (11, 13)
+    keys = {"dtype": np.dtype(np.int32), "shape": rows, "sharding": None}
+
+    def chain(bound):
+        row, key = (bound(lax.iota_p, [], {**keys, "dimension": axis}) for axis in (0, 1))
+        causal = bound(lax.ge_p, [bound(lax.add_p, [row, np.int32(4)], {}), key], {})
+        both = bound(lax.and_p, [causal, bound(lax.ge_p, [key, np.full(rows, 2, np.int32)], {})], {})
+        return bound(lax.select_n_p, [both, np.zeros(rows, np.int32), np.arange(143, dtype=np.int32)
+                                      .reshape(rows)], {})
+
+    with Compiles(None) as compiles:
+        folded = chain(lambda primitive, operands, params: programs.host_evaluated(primitive, operands,
+                                                                                   params)[0])
+    assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
+    bound = chain(lambda primitive, operands, params: primitive.bind(*map(jnp.asarray, operands), **params))
+    assert np.asarray(folded).dtype == np.int32
+    np.testing.assert_array_equal(np.asarray(folded), np.asarray(bound))

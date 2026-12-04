@@ -15,10 +15,12 @@ from flax.linen.dtypes import promote_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.custom_derivatives import SymbolicZero
 
-from ..derivatives import KernelGlue, Protected, contracted, declared_tangent
+from ..derivative_kinds import KernelGlue, Protected
+from ..derivatives import contracted, declared_tangent
 from ..precision import accumulated, at_least_fp32, ragged, rounded_operand, scaled_partial, stated_algorithm
-from . import generation
-from .templates.product import SCALE_DEPTH, eight
+from . import generation, targets
+from .templates.product import SCALE_DEPTH
+from .templates.product_modes import eight
 
 
 def interpreted(interpret_on_cpu: bool) -> bool:
@@ -48,10 +50,10 @@ def _on_platform(kernel, fallback, interpret_on_cpu: bool):
     member runs its template after the hardware-free checks, its native qualification an open item until
     measured (bible §6)."""
     target = generation.gpu_target()
-    tpu = generation.tpu(target)
+    tpu = targets.tpu(target)
     branches = {'tpu' if tpu else 'cuda': functools.partial(kernel, interpret=False)}
     if interpreted(interpret_on_cpu):
-        if not tpu and generation.capability(target.generation) is None:
+        if not tpu and targets.capability(target.generation) is None:
             raise ValueError("interpret_on_cpu interprets the kernel as the GPU or TPU this CPU process "
                              "emulates; state it with generation.assumed(...)")
         branches['cpu'] = functools.partial(kernel, interpret=True)

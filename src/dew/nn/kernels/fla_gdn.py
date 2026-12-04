@@ -29,7 +29,7 @@ import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 from jax.experimental import pallas as pl
 
-from dew.nn import derivatives, programs
+from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import launches, recurrence, recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import (
     _CHUNK,
@@ -91,10 +91,10 @@ def _weighted_values(v_ref, u_ref, beta, inverse, start, taken, *, chunk: int, b
 
 def _dot(a, b, *, exact: bool, ieee: bool = False):
     """`a @ b`, same-dtype operands, with fp32 accumulation, at least as exact as fla's own product
-    (`programs.triton_dot_precision`); reject mismatches before any interpreted product, so CPU tests catch
-    dots Triton rejects. Each product names its algorithm, so no global `jax_default_matmul_precision` changes
-    the kernel (the suite's 'highest' made every fp32 product IEEE). An fp32 call took BF16x6 here, an fp32
-    product's accuracy fla's dots do not take.
+    (`dew.algebra.error.triton_dot_precision`); reject mismatches before any interpreted product, so CPU tests
+    catch dots Triton rejects. Each product names its algorithm, so no global `jax_default_matmul_precision`
+    changes the kernel (the suite's 'highest' made every fp32 product IEEE). An fp32 call took BF16x6 here, an
+    fp32 product's accuracy fla's dots do not take.
     - interpreted (`exact`): the product as the interpreted template issues it (`product.interpreted`):
       an IEEE one summed in float64 and rounded once, every other one as Dew sums an fp32 contraction
       (`precision.accumulated`), its products exact; XLA's CPU dot, which picks its fp32 accumulation by
@@ -109,7 +109,9 @@ def _dot(a, b, *, exact: bool, ieee: bool = False):
         product = Product(jnp.dtype(jnp.float32), promoted=ieee, refusal=None)
         return interpreted(product, a.astype(jnp.float32), b.astype(jnp.float32),
                            (((a.ndim - 1,), (0,)), ((), ())))
-    return programs.triton_dot(a, b, ieee=ieee)
+    from dew.algebra.error import triton_dot
+
+    return triton_dot(a, b, ieee=ieee)
 
 
 def _kkt_solve_kernel(chunk_ref, k_ref, g_ref, beta_ref, gl_ref, a_ref, *, chunk: int, aligned: bool,
@@ -1182,7 +1184,7 @@ def _rule_bwd(scale: float, chunk: int, interpret: bool, keep: bool, wide: bool,
 
 
 chunk_gated_delta_rule = derivatives.contracted("test_the_delta_rule_ports_hold_their_orders")(
-    derivatives.declared_derivative(derivatives.KernelGlue(), _rule, _rule_fwd,
+    derivatives.declared_derivative(derivative_kinds.KernelGlue(), _rule, _rule_fwd,
                                     _rule_bwd, nondiff_argnums=(7, 8, 9, 10, 11)))
 """fla's chunked gated delta rule on the ported kernels: `(o, final)` for `q`, `k` `[B, T, H, K]`
 (normalized as the caller wants them), `v` `[B, T, HV, V]`, the per-token natural log decay `g`

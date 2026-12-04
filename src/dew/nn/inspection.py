@@ -23,7 +23,8 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew.batch import PARTS, PROBES
 from dew.nn.backbones.layer_names import any_layer
-from dew.nn.derivatives import Surrogate, contracted, declared_derivative
+from dew.nn.derivative_kinds import Surrogate
+from dew.nn.derivatives import contracted, declared_derivative
 from dew.nn.sharding import in_pipeline_stage
 
 INSPECTED = "inspected"

@@ -16,15 +16,16 @@ import jax
 import jax.numpy as jnp
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.multiprocessor import Multiprocessor
 from dew.nn.kernels.templates import copies
 from dew.nn.kernels.templates.axes import whole
+from dew.nn.kernels.templates.cost import stored_bytes
 
 if TYPE_CHECKING:
     from jax._src.pallas.core import MemoryRef
 
-    from dew.nn.kernels.generation import GpuTarget
+    from dew.nn.kernels.targets import GpuTarget
     from dew.nn.kernels.templates.mosaic import Family
 
 
@@ -596,11 +597,6 @@ def vector_registers(layout, length: int, dtype) -> int:
     return -(-entries * jax.dtypes.itemsize_bits(dtype) // 32)
 
 
-def stored_bytes(shape: tuple, dtype) -> int:
-    """The bytes an array of `shape` and `dtype` takes in memory, a packed dtype's two elements a byte."""
-    return math.prod(shape) * jax.dtypes.itemsize_bits(dtype) // 8
-
-
 def scratch_bytes(family: "Family", scope: Scope) -> int:
     """The shared memory a program of `scope` asks for besides its barriers (`_named_barrier`'s none) and
     semaphores (`_semaphore`), as Mosaic GPU's resource estimate counts it (its `smem_scratch_bytes`): every
@@ -740,7 +736,7 @@ class RegisterModel:
     producer: int
     shared: int | None = None
     family: "Family | None" = dataclasses.field(default=None, compare=False, repr=False)
-    target: generation.GpuTarget = dataclasses.field(kw_only=True, compare=False, repr=False)
+    target: targets.GpuTarget = dataclasses.field(kw_only=True, compare=False, repr=False)
     moves: bool = dataclasses.field(default=True, kw_only=True)
     joined: JoinedShares = dataclasses.field(default=(), kw_only=True)
     """Its raised roles beside its consumers (`JoinedShares`: a correction warpgroup's weight and count), each
@@ -838,7 +834,7 @@ def _register_model(family: "Family", consumers: int, registers: int | None, tar
     most = family.programs(consumers, registers, producer, joined=joined)
     if shared is not None or tmem:
         if shared is not None:
-            most = shared_programs(most, shared, generation.shared_budget(target))
+            most = shared_programs(most, shared, targets.shared_budget(target))
         if tmem:
             # A program allocates its columns' power of two (`tensor_memory_allocated`): 160 columns hold two
             # programs on a B200's 512, not three.
@@ -900,7 +896,7 @@ def plan(launches, family: "Family", target, *, programs: int | None = None) -> 
     of its shared memory (`program_shared`) holds the launch at its `floor`, each at the deepest ring that
     share holds, the one that hides the most latency (`hidden`). Each launch plans at its own residency and
     depth; a template's legality is that every launch holds."""
-    block = generation.shared_budget(target)
+    block = targets.shared_budget(target)
     plans = []
     for launch in launches:
         if (family.budgets_registers and launch.registers is not None

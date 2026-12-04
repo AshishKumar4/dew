@@ -19,7 +19,7 @@ from jax.interpreters import partial_eval as pe
 from store_wire import COMPILED as STORE, running
 
 from dew.nn import programs
-from dew.nn.precision import correctly_rounded_divide_p
+from dew.nn.division_primitive import correctly_rounded_divide_p
 
 SUMS = frozenset({jax.lax.dot_general_p, primitives.ragged_dot_general_p, jax.lax.reduce_sum_p,
     jax.lax.conv_general_dilated_p, jax.lax.cumsum_p, jax.lax.scatter_add_p})

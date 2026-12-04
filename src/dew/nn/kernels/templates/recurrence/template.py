@@ -26,8 +26,8 @@ import tokamax
 from jax.ad_checkpoint import checkpoint_name
 
 from dew import _cache
-from dew.nn import derivatives, norms
-from dew.nn.kernels import chunked_launch, generation
+from dew.nn import derivative_kinds, derivatives, norms
+from dew.nn.kernels import chunked_launch, generation, targets
 from dew.nn.kernels.templates import base, bundles, cost, mosaic, report, resources, sass
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward
 from dew.nn.residuals import Residual
@@ -98,7 +98,7 @@ def _local_score_head(ba, target, training):
             and a.get('forked') is None)
 
 
-def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: generation.GpuTarget) -> int:
+def chunk_of(ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.GpuTarget) -> int:
     """The tokens a chunk (`Mosaic.derived`'s first rule): of the role's rows `R` (`Family.role_rows`) times
     a power of two, the least priced by the work-span model, a token's tensor work at the device's tensor rate
     and its share of the memory's traffic between launches at its memory rate (`cost.rates`); the role's rows
@@ -150,7 +150,7 @@ def _dtype(ba: tokamax.BoundArguments) -> jnp.dtype:
     return jnp.dtype(jnp.result_type(*(ba.arguments[name].dtype for name in ("query", "key", "value"))))
 
 
-def bundle(target: generation.GpuTarget, dtype=jnp.bfloat16) -> mosaic.Family | None:
+def bundle(target: targets.GpuTarget, dtype=jnp.bfloat16) -> mosaic.Family | None:
     """The mainloop's bundle for `target`'s instruction family and a call of `dtype` (`bundles.of`), None
     where none claims it."""
     return bundles.of(target.generation, mainloop.bundle_dtype(dtype), scoped=True)
@@ -159,7 +159,7 @@ def bundle(target: generation.GpuTarget, dtype=jnp.bfloat16) -> mosaic.Family | 
 def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.Family, starts=None,
             max_segments: int | None = None, delta: bool = True, backward: bool = False,
             training_forward: bool = False,
-            target: generation.GpuTarget | None = None,
+            target: targets.GpuTarget | None = None,
             rounded: bool = False, apart: int = 0, values_gated: bool = False, unit_pairs: bool = False,
             decay_bound: float | None = None, wide: bool = False, ranged: bool = False,
             skip=None, forked: chunk_forward.ForkedTable | None = None,
@@ -225,7 +225,7 @@ def holds(launches: tuple[mainloop.Launch, ...], family: mosaic.Family, shared: 
 
 
 def backward_holds(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.Family,
-                   target: generation.GpuTarget, starts=None, max_segments: int | None = None,
+                   target: targets.GpuTarget, starts=None, max_segments: int | None = None,
                    delta: bool = True, rounded: bool = False, apart: int = 0, values_gated: bool = False,
                    unit_pairs: bool = False, decay_bound: float | None = None, wide: bool = False,
                    ranged: bool = False, skip=None,
@@ -246,7 +246,7 @@ def backward_holds(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: 
                     rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
                     decay_bound=decay_bound, wide=wide, ranged=ranged, skip=skip, forked=_shaped(forked),
                     reads=reads, decayed=decayed, unit_write=unit_write)
-    return holds(both, family, generation.shared_budget(target))
+    return holds(both, family, targets.shared_budget(target))
 
 PLANS_KEPT = 1024
 """The plans `_planned` keeps, the least recently read given way first: a Qwen3.5-4B-width step's
@@ -263,7 +263,7 @@ _SPILLED: collections.OrderedDict = collections.OrderedDict()
 made last."""
 
 
-def _planned(shapes: tuple, tiles: mainloop.Tiles, family: mosaic.Family, target: generation.GpuTarget,
+def _planned(shapes: tuple, tiles: mainloop.Tiles, family: mosaic.Family, target: targets.GpuTarget,
              max_segments: int | None, delta: bool, backward: bool,
              rounded: bool = False, wide: bool = False,
              ranged: bool = False, skip: jax.ShapeDtypeStruct | None = None,
@@ -395,7 +395,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     # Interpreted off a GPU (an assumed one's calls lower for it); a GPU no bundle claims runs no launch.
     if family is None and device is None and not interpret:
         raise NotImplementedError(f"the recurrence template has no bundle for the "
-                                  f"{generation.family(generation.device_generation())!r} family")
+                                  f"{targets.family(generation.device_generation())!r} family")
     run = {"family": issuing, "interpret": interpret, "tiles": tiles,
            "ranged": ranged(dtype, delta, bound)}
     table = None
@@ -462,7 +462,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
         return (*grads, None if state is None else dh0, None, None, dskip, tabled_grads, dreads, None, None)
 
     rule = derivatives.contracted("test_the_template_rule_holds_its_orders")(
-        derivatives.declared_derivative(derivatives.KernelGlue(), primal, forward, backward))
+        derivatives.declared_derivative(derivative_kinds.KernelGlue(), primal, forward, backward))
     return rule(query, key, value, g, beta, state, starts, firsts, skip, table, reads, gate, weight)
 
 
@@ -500,7 +500,7 @@ def walk_roles(family: mosaic.Family) -> int:
     return min(family.consumers, 2) if family.warpgroups(1) > 1 else 1
 
 
-def _spread(held: int, programs: int, target: generation.GpuTarget) -> int:
+def _spread(held: int, programs: int, target: targets.GpuTarget) -> int:
     """The programs of a launch holding `held` a multiprocessor of `target` runs at once: no more than its
     `programs` spread over the device's multiprocessors where it knows them, as a launch's blocks go to its
     multiprocessors in turn (`_running`'s states launch, `_output_hides`' output)."""
@@ -524,7 +524,7 @@ def _states_launch(launches: tuple[mainloop.Launch, ...]) -> mainloop.Launch:
     return next(launch for launch in launches if launch.ring is not None)
 
 
-def _running(states: mainloop.Launch, target: generation.GpuTarget) -> int:
+def _running(states: mainloop.Launch, target: targets.GpuTarget) -> int:
     """The programs of a states launch `states` a multiprocessor of `target` runs at once: those it holds
     (`Launch.resident`), but no more than its programs spread over the device's multiprocessors
     (`_spread`). A residency past them hides nothing: on an A100 Qwen3-Next's 128 programs 32 wide held three
@@ -534,7 +534,7 @@ def _running(states: mainloop.Launch, target: generation.GpuTarget) -> int:
     return _spread(states.resident, states.programs, target)
 
 
-def _output_hides(launches: tuple[mainloop.Launch, ...], target: generation.GpuTarget) -> bool:
+def _output_hides(launches: tuple[mainloop.Launch, ...], target: targets.GpuTarget) -> bool:
     """Whether the output launch of one product's forward `launches` (`Mosaic._product_launches`) hides any
     latency on `target`: more than one program a multiprocessor running at once (`_spread`) or a ring more
     than one deep. One program one deep, the widest legal block held Kimi Linear's output on an A100
@@ -577,7 +577,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                            forked=forked, reads=reads, normed=normed, gate=gate, weight=weight), None
 
     @staticmethod
-    def launched() -> generation.GpuTarget:
+    def launched() -> targets.GpuTarget:
         """The target a call's launches run for: this device's where a bundle claims its family, else the
         interpreted target's (`generation.interpreted_target`): an assumed device's as it states it, so an
         interpreted check of its route derives its tiles; with none assumed, its multiprocessors unstated:
@@ -589,7 +589,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             return target
         return dataclasses.replace(generation.interpreted_target(), multiprocessors=None)
 
-    def launches(self, ba: tokamax.BoundArguments, config: mainloop.Tiles, target: generation.GpuTarget, *,
+    def launches(self, ba: tokamax.BoundArguments, config: mainloop.Tiles, target: targets.GpuTarget, *,
                   backward: bool, training_forward: bool = False) -> tuple[mainloop.Launch, ...]:
         """The launches the call `ba` runs at `config` by `target`'s bundle (`planned`): a forward without a
         gradient's; with `backward`, its fast backward's and the forward it takes where it takes the call's
@@ -646,7 +646,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             return None
         return max(launch.registers for launch in self._forwards(ba, config, target))
 
-    def _forwards(self, ba: tokamax.BoundArguments, config: mainloop.Tiles, target: generation.GpuTarget
+    def _forwards(self, ba: tokamax.BoundArguments, config: mainloop.Tiles, target: targets.GpuTarget
                   ) -> tuple[mainloop.Launch, ...]:
         """The forwards' launches a call runs at `config`: a forward without a gradient's at its own tiles
         (`Tiles.forward`, `config` where None) and a training call's at `config` (`launches`'
@@ -659,7 +659,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         family = bundle(self.launch_target())
         return resources.facts().thread_registers if family is None else family.registers(1)
 
-    def _product_holds(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget,
+    def _product_holds(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget,
                        *, training: bool, launches: tuple[mainloop.Launch, ...] | None = None) -> bool:
         """Whether one product's forward holds at `tiles` (`legal`'s rules on its launches alone: a training
         call's where `training`, `launches`' `training_forward`, else a forward without a gradient's): the
@@ -674,12 +674,12 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 and not self._refused(ba, tiles, target, training=training))
 
     def _product_launches(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles,
-                          target: generation.GpuTarget, *, training: bool) -> tuple[mainloop.Launch, ...]:
+                          target: targets.GpuTarget, *, training: bool) -> tuple[mainloop.Launch, ...]:
         """One product's forward's launches at `tiles`: a training call's where `training`, else a forward
         without a gradient's (`launches`' `training_forward`)."""
         return self.launches(ba, tiles, target, backward=False, training_forward=training)
 
-    def _product_fits(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget,
+    def _product_fits(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget,
                       *, training: bool, launches: tuple[mainloop.Launch, ...] | None = None) -> bool:
         """Whether one product's forward's launches fit `target` at `tiles` (`_product_holds` but a compile's
         refusal): each program's shared memory within a block, its threads' registers within their roles'
@@ -691,7 +691,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return (max(launch.shared for launch in launches) <= self.program_shared(tiles, target)
                 and _launches_held(launches, family))
 
-    def _refused(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget,
+    def _refused(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget,
                  *, training: bool) -> bool:
         """Whether a compile refused `tiles` past what its derivation's raise answers (`_exhausted`), or a
         launch it spilled so at other tiles plans at `tiles` as it did there but its grid (`_spilled`): the
@@ -713,7 +713,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         spilled = {(name, plan) for name, plan in self._spilled(ba, target) if _of(name, training)}
         return bool(spilled) and not spilled.isdisjoint(self._plans(ba, tiles, target).items())
 
-    def _spilled(self, ba: tokamax.BoundArguments, target: generation.GpuTarget
+    def _spilled(self, ba: tokamax.BoundArguments, target: targets.GpuTarget
                  ) -> frozenset[tuple[str, frozenset[tuple[bool, mainloop.Launch]]]]:
         """Each launch a compile spilled at every rung of its ladder from its base (`_spent`), by name with
         its plans at the ladder's base tiles but their grids in each product that runs it (`_plans`): kept by
@@ -737,7 +737,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return _cache.holding(_SPILLED, key, made, PLANS_KEPT)
 
     def _spent(self, ba: tokamax.BoundArguments, config: mainloop.Tiles, kernels: frozenset[str],
-               target: generation.GpuTarget) -> frozenset[str]:
+               target: targets.GpuTarget) -> frozenset[str]:
         """The kernels of `kernels`, spilled at `config`, whose ladders a compile spent there: each stepping
         no further from `config` alone (`_stepped`: its producer at its foot and one program a
         multiprocessor), `config` on the walk its base takes (`rungs` from `_base(config)`), and each refused
@@ -755,7 +755,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         refused = [report.refused_at(self, ba, rung, target) for rung in walk[:walk.index(config) + 1]]
         return frozenset(kernel for kernel in terminal if all(kernel in at for at in refused))
 
-    def _exhausted(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget,
+    def _exhausted(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget,
                    *, training: bool) -> bool:
         """Whether a compile refused `tiles` past what its derivation's rungs answer: a kernel spilled
         (`report.refused_at`), of the product `training` names (`_refused`), that no next rung answers
@@ -767,7 +767,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                             if _of(kernel, training))
         return bool(spilled) and self._stepped(ba, tiles, spilled, target) is None
 
-    def _plans(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget
+    def _plans(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
                ) -> dict[str, frozenset[tuple[bool, mainloop.Launch]]]:
         """Each launch the call runs at `tiles` by name, as planned but its grid (`_ungridded`) in each
         product that runs it: a training call's, and a forward alone's at its own tiles (`Tiles.forward`). A
@@ -780,7 +780,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 plans[launch.name].add((backward, _ungridded(launch)))
         return {name: frozenset(plan) for name, plan in plans.items()}
 
-    def derived(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> mainloop.Tiles | None:
+    def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> mainloop.Tiles | None:
         """The call's tiles on `target`, from its shape and the device's and its bundle's facts
         (docs/design/kernel-templates.md §7; no candidate space, no ranking: each rule gives way from the
         widest value block to the next narrower where it does not hold), each rule naming the fact it reads:
@@ -835,7 +835,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 return tiles
             chunk //= 2
 
-    def _chunked(self, ba: tokamax.BoundArguments, target: generation.GpuTarget, chunk: int
+    def _chunked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int
                  ) -> mainloop.Tiles | None:
         """`derived`'s tiles at `chunk`, past each product's tiles a compile refused, its launches' producers
         raised where a compile found them spilling (`_raised`)."""
@@ -886,7 +886,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             for tiles_refused, tiles in ran:
                 tiles_refused.add(tiles)
 
-    def _settled(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget
+    def _settled(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
                  ) -> mainloop.Tiles:
         """`tiles` with their spilling launches' producers stepped along their ladders for as long as a
         compile refused them (`report.refused_at`: a training call's at its tiles, a forward alone's at its
@@ -903,7 +903,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         `rungs` takes a compile at a time (`_ladder`), here whole."""
         return [tiles, *self._ladder(ba, tiles, target)][-1]
 
-    def _ladder(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget
+    def _ladder(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
                 ) -> Iterator[mainloop.Tiles]:
         """Each rung from `tiles` while a compile refused the one before it (`_refused_kernels`), the kernels
         it refused stepped (`_stepped`), read as each rung is asked for: the one refusal walk `_settled`
@@ -943,7 +943,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             yield from self._ladder(ba, config, generation.gpu_target())
 
     def _stepped(self, ba: tokamax.BoundArguments, joined: mainloop.Tiles, spilled: frozenset[str],
-                 target: generation.GpuTarget) -> mainloop.Tiles | None:
+                 target: targets.GpuTarget) -> mainloop.Tiles | None:
         """`joined`'s next rung for its `spilled` launches: their producers a rung down their ladders
         (`_raised`), or, past a ladder's foot, where every rung left gives their consumers less
         (`_consumers_spilled`) or on a launch that moves no registers, those launches a program fewer a
@@ -956,7 +956,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return self._fewer(ba, joined, spilled, target) or self._narrowed(ba, joined, spilled, target)
 
     def _consumers_spilled(self, ba: tokamax.BoundArguments, joined: mainloop.Tiles, spilled: frozenset[str],
-                           target: generation.GpuTarget) -> bool:
+                           target: targets.GpuTarget) -> bool:
         """Whether `joined`'s `spilled` kernels each spilled in its consumers' code alone
         (`report.spilled_in`, the training call's and its forward alone's) with its launch's producer at its
         consumers' statement's share, or at its least where it states none (`_stated_caps`): every rung its
@@ -974,7 +974,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return all(joined.producers.of(launch.name) == stated.get(launch.name) for launch in moving)
 
     def _fewer(self, ba: tokamax.BoundArguments, joined: mainloop.Tiles, spilled: frozenset[str],
-               target: generation.GpuTarget) -> mainloop.Tiles | None:
+               target: targets.GpuTarget) -> mainloop.Tiles | None:
         """`joined` with each of its `spilled` launches (each kernel's own, `_owners`) that plans more than
         one program a multiprocessor a program fewer (`resources.Residents.fewer`), the fewest its instances
         plan (the training call's and the forward alone's, each at its own tiles), the producers of those that
@@ -1003,7 +1003,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                         keys=joined.keys)
 
     def _narrowed(self, ba: tokamax.BoundArguments, joined: mainloop.Tiles, spilled: frozenset[str],
-                  target: generation.GpuTarget) -> mainloop.Tiles | None:
+                  target: targets.GpuTarget) -> mainloop.Tiles | None:
         """`joined` with each of its `spilled` launches that walks a narrowable block (`Launch.block`, each
         kernel's own launch, `_owners`) past the narrowest a staged operand block takes
         (`Family.narrowest_columns`) at half the block it walks now (`mainloop.Keys.halved`), their producers
@@ -1026,7 +1026,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return dataclasses.replace(joined, keys=keys)
 
     def _raised(self, ba: tokamax.BoundArguments, joined: mainloop.Tiles, spilled: frozenset[str],
-                target: generation.GpuTarget) -> resources.Producers | None:
+                target: targets.GpuTarget) -> resources.Producers | None:
         """`joined`'s producers with those of its `spilled` launches (each kernel's own, `_owners`) at the
         next rung of their ladders (`resources.Producers.stepped`): the top, the program's entry share at its
         planned residency, which bounds a producer (past it the roles' moves invert and the assembler rejects
@@ -1044,7 +1044,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return joined.producers.stepped(tops, _stated_caps(moving, family)) if moving else None
 
     def _moving(self, ba: tokamax.BoundArguments, joined: mainloop.Tiles, spilled: frozenset[str],
-                target: generation.GpuTarget) -> list[mainloop.Launch]:
+                target: targets.GpuTarget) -> list[mainloop.Launch]:
         """Every instance of `joined`'s `spilled` launches (each kernel's own, `_owners`: a name the training
         call's backward and the forward alone can each plan at their own tiles) whose program moves registers
         from its producer (`resources.moves_registers`), each judged at its own schedule and residency."""
@@ -1057,7 +1057,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 and resources.moves_registers(launch.registers, (launch.family or family).warpgroups(
                     launch.consumers), launch.consumers, launch.resident)]
 
-    def _derive(self, ba: tokamax.BoundArguments, target: generation.GpuTarget, chunk: int, *,
+    def _derive(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, *,
                 training: bool, refused: Set[mainloop.Tiles] = frozenset()) -> mainloop.Tiles | None:
         """`derived`'s rules at `chunk`, the fast backward's with them where `training`, past the tiles a
         compile `refused` (`_staged`)."""
@@ -1104,21 +1104,21 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return chosen
 
     def _programs(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles,
-                  target: generation.GpuTarget, *, training: bool = True) -> int:
+                  target: targets.GpuTarget, *, training: bool = True) -> int:
         """The walk's value blocks at `tiles`, its launch's grid as planned (`_states`): a block of each laid
         sequence and head, `tiles.walkers` of them a program, a forward's values padded as it pads them;
         a forked call's sequences its rows, each walking its documents in turn (`forked_table`)."""
         return self._states(ba, tiles, target, training=training).programs * tiles.walkers
 
     def _one_wave(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles,
-                  target: generation.GpuTarget, *, training: bool = False) -> bool:
+                  target: targets.GpuTarget, *, training: bool = False) -> bool:
         """Whether the walk's programs at `tiles` run in one wave of `target`'s multiprocessors, as many a
         multiprocessor as it holds (`states_held`)."""
         assert target.multiprocessors is not None, "a wave counts the device's multiprocessors"
         held = target.multiprocessors * self.states_held(ba, tiles, target, training=training)
         return self._programs(ba, tiles, target, training=training) <= held
 
-    def _walked(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget,
+    def _walked(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget,
                 waves: int, *, training: bool = True, refused: Set[mainloop.Tiles] = frozenset()
                 ) -> mainloop.Tiles:
         """`tiles` with the value blocks of one sequence and head a walk program takes (`Tiles.walkers`),
@@ -1145,7 +1145,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 return grouped
         return tiles
 
-    def trains(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
+    def trains(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         """Whether the call's gradient runs on `target`: its fast backward takes its form (`trained_form`:
         the delta rule with a decay a head or a key dimension, a bf16 call without it and a decay a head or
         none, its output's gradient bf16 where it is not rounded, either in fp32 under the fast forms, no
@@ -1164,21 +1164,21 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return bool(fits) and self._backward_holds(ba, fits[0], target)
 
     def _backward_holds(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles,
-                        target: generation.GpuTarget) -> bool:
+                        target: targets.GpuTarget) -> bool:
         """Whether the launches the call's fast backward runs, its own and the forward it takes, hold at
         `tiles` (`holds`; a call taking none, `launches`', holds its forward's)."""
         both = self.launches(ba, tiles, target, backward=True)
         family = bundle(target, _dtype(ba))
         assert family is not None
-        return holds(both, family, generation.shared_budget(target))
+        return holds(both, family, targets.shared_budget(target))
 
-    def states_held(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget,
+    def states_held(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget,
                     *, training: bool = False) -> int:
         """The programs of the walk at `tiles` a multiprocessor of `target` holds at once (`resources.plan`,
         as its persistent launches'), a training call's where `training` (`_states`)."""
         return self._states(ba, tiles, target, training=training).resident
 
-    def _states(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget, *,
+    def _states(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
                 training: bool = False) -> mainloop.Launch:
         """The forward's walk over each sequence's chunks, its states launch: a forward without a gradient's,
         or where `training` the forward its fast backward takes (`chunk_forward.kept_forward`)."""
@@ -1194,13 +1194,13 @@ class Mosaic(base.Template[mainloop.Tiles]):
         unit = family.narrowest_columns(jnp.bfloat16)
         return [block for block in range(columns - columns % unit, 0, -unit) if columns % block == 0]
 
-    def _staged(self, ba: tokamax.BoundArguments, block: int, target: generation.GpuTarget, chunk: int, *,
+    def _staged(self, ba: tokamax.BoundArguments, block: int, target: targets.GpuTarget, chunk: int, *,
                 walkers: int = 1, wide: int | None = None, training: bool = False,
                 refused: Set[mainloop.Tiles] = frozenset()) -> mainloop.Tiles | None:
         """`block`'s tiles at `chunk` and `walkers` walk roles (`Tiles.walkers`) with the output block legal
         beside it whose output launch hides any latency, the widest where none does (`Tiles.block_o`,
         `_output_hides`; `wide` where given), at the ring of the states launch's steps,
-        within the GPU's block (`generation.shared_budget`) over a step's bytes, whose plan hides the most
+        within the GPU's block (`targets.shared_budget`) over a step's bytes, whose plan hides the most
         latency, its programs a multiprocessor running at once (`_running`) and its depth one choice
         (`resources.hidden`), past the tiles a compile `refused` (`_chunked`'s); None where no output block is
         legal beside it."""
@@ -1240,7 +1240,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # (`forked_table`) among it (row 12086).
         rings = [(tiles, launches)]
         for stages in range(2, min(_states_ring_limit(ba, chunk),
-                                   generation.shared_budget(target) // max(states.step_bytes, 1)) + 1):
+                                   targets.shared_budget(target) // max(states.step_bytes, 1)) + 1):
             deep = dataclasses.replace(tiles, stages=stages)
             deepened = tuple(launch.deepened(stages, target) for launch in launches)
             if deep not in refused and self._product_holds(ba, deep, target, training=training,
@@ -1274,12 +1274,12 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 for tiles in beside if tiles is not None]
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: mainloop.Tiles,
-                     target: generation.GpuTarget) -> int:
+                     target: targets.GpuTarget) -> int:
         # The forwards' launches at their own tiles (`_forwards`): the fast backward's are held where its rule
         # takes them.
         return max(launch.shared for launch in self._forwards(ba, config, target))
 
-    def eligible(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
+    def eligible(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         """Whether the mainloop runs the call on `target`: 16-bit or fp32 operands, a decay a key dimension's
         in a 16-bit call or one under the run's fast forms (`mainloop.per_key_refusal`), a
         16-bit delta rule's solve at fp32's range where its form proves no bound (`ranged`), a bundle for the
@@ -1317,13 +1317,13 @@ class Mosaic(base.Template[mainloop.Tiles]):
             return self.holds(ba)
         return bool(self.fits(ba, target))
 
-    def launch_target(self) -> generation.GpuTarget:
+    def launch_target(self) -> targets.GpuTarget:
         # Its configs derived for the target it launches for (`launched`), the interpreted one's off a GPU.
         return self.launched()
 
 
 
-def _refused_kernels(op, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: generation.GpuTarget
+def _refused_kernels(op, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
                      ) -> frozenset[str]:
     """The kernels a compile refused at `tiles` on `target` (`report.refused_at`): its training call's and its
     forward alone's, at its own tiles where it has them (`Tiles.forward`)."""

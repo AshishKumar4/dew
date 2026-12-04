@@ -40,7 +40,7 @@ from egglog import (
 )
 
 from dew._cache import ALGEBRA
-from dew.algebra import cost, engine, forms, records, rules, terms
+from dew.algebra import cost, engine, forms, records, rules, setting, terms, walks
 from dew.algebra.cost import Work
 from dew.algebra.extract import Level
 from dew.algebra.forms import Refused
@@ -129,12 +129,11 @@ def _carried():
 
 
 CARRYING = _carrying()
-CARRIED = rules.armed(rules.Rules("carried", "reorders", _carried(), receipt="docs/design/algebra.md §6.9; "
-                                  "tests/test_algebra_scan.py; measured M-DC-4 (the recurrence flows' train "
-                                  "and decode programs with it and without, GH200 and A100: every cell "
-                                  "within 0.4% and its A/A)"))
+CARRIED = rules.Rules("carried", "reorders", _carried(), receipt="docs/design/algebra.md §6.9; "
+                      "tests/test_algebra_scan.py; measured M-DC-4 (the recurrence flows' train and decode "
+                      "programs with it and without, GH200 and A100: every cell within 0.4% and its A/A)")
 """The split's rules, never among the engine's sets (`rules.admitted`), which a receipt's arm may leave out
-(`rules.ARMS`): the split then extracts its traced forms."""
+(`program.ARMS`): the split then extracts its traced forms."""
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -211,7 +210,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     emitted = [index for index in range(len(roots)) if index not in carried]
     facts = seq(rules.FACTS.saturate(), CARRYING.saturate())
     admitted = (CARRIED,) if rules.admits(CARRIED) else ()
-    schedule = cost.fused(cost.target())
+    schedule = cost.fused(setting.target())
     # The extractor oracle where it is on (`Passes.checked`), as every derivation's (`derive._derived`).
     checked = ALGEBRA.value.checked
     # Its saturation's rule sets declared once a thread (`engine.fresh_graph`).
@@ -254,7 +253,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
                 return "scores" if role == EMIT_ROLES[1] and operand(left) and operand(right) else role
 
             naming = None if issue is None else named
-            return forms.evaluator(region, leaves, {}, product=issue, named=naming)(term)
+            return walks.evaluator(region, leaves, {}, product=issue, named=naming)(term)
 
         return tuple(evaluated(term) for term in prepared)
 
@@ -268,7 +267,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
         def run(given: tuple, h, issue=None) -> tuple:
             known = {terms.key(term): value for term, value in zip(prepared, given, strict=True)}
             leaves = [*([None] * first), h]
-            value = forms.evaluator(region, leaves, known, product=issue,
+            value = walks.evaluator(region, leaves, known, product=issue,
                                     named=None if issue is None else named)
             return tuple(value(form) for form in chosen)
 

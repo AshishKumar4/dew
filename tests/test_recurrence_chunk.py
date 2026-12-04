@@ -31,7 +31,7 @@ from reference_error import (
 )
 
 from dew.nn import norms
-from dew.nn.kernels import generation, recurrence, recurrence_chunk
+from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kernels.templates import bundles
 from dew.nn.precision import l2norm
@@ -103,8 +103,8 @@ def formed(forms: str, fn):
 
 
 
-ISSUING = tuple(next(name for name in generation.TARGETS
-                    if (found := generation.architecture(name)) and found.issuers[:1] == (issuer,))
+ISSUING = tuple(next(name for name in targets.TARGETS
+                    if (found := targets.architecture(name)) and found.issuers[:1] == (issuer,))
                 for issuer in bundles.COMPOSITIONS if issuer != 'tpu')
 """A GPU generation leading each issuer the bundle registry composes (`bundles.COMPOSITIONS`): tcgen05's,
 wgmma's and mma.sync's (sm100, sm90, sm80)."""

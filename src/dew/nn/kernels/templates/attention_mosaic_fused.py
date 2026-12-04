@@ -12,7 +12,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 
-from dew.nn.kernels import generation, launches, tuning
+from dew.nn.kernels import generation, launches, targets, tuning
 from dew.nn.kernels.templates import (
     across,
     attention_algebra as algebra,
@@ -150,7 +150,7 @@ def _fit_streamed[A: tuple](family: mosaic.Family, limit: int | None, reduced: i
 
 def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                   head: int | None, reduced: int, grouped: bool, rounded: bool, anchored: bool = True,
-                  target: generation.GpuTarget | None = None, keys: int | None = None) -> FusedStaging:
+                  target: targets.GpuTarget | None = None, keys: int | None = None) -> FusedStaging:
     """Resolve the fused launch's staging plan once against `target`'s `shared_limit` (defaulting to
     `generation.gpu_target()`): double-buffered chunked dQ add stage when all active streamed statistics
     still fit, else the most streamed statistics that fit at single-buffered staging, and typed dK/dV
@@ -194,7 +194,7 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
 
 def streamed_statistics(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                         reduced: int, allocations_of: Callable[..., tuple[list, dict]] | None = None,
-                        anchored: bool = True, target: generation.GpuTarget | None = None,
+                        anchored: bool = True, target: targets.GpuTarget | None = None,
                         head: int | None = None) -> int:
     """How many of its query tiles' statistics (`streamed_statistics_order`, `peak`/`total`/`delta` first) a
     fused or shared-keys launch at `config` streams beside them (`_fit_streamed`, row 11996), the fused one's

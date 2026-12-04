@@ -48,7 +48,8 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn.decode_geometry import grouped_query
-from dew.nn.precision import FP32_PRODUCTS, precision_names
+from dew.nn.precision import FP32_PRODUCTS
+from dew.nn.precision_values import precision_names
 
 from .generation import INHERENT, cuda_at_least
 from .selection import Kernel, Refusal, Requirement
