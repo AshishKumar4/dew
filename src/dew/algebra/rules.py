@@ -11,7 +11,6 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
-import importlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Literal
 
@@ -1165,29 +1164,6 @@ def admitted(accurate: bool, *, dev: bool = False, post_ad: bool = False) -> tup
                  and admits(rules))
 
 
-ARMS: dict[str, Rules] = {}
-"""Each derivation's own set a receipt's arm may leave out (`program.passes`' `without`) beside the registered
-sets, by name: one whose derivation still makes a program without it (`carry.CARRIED`: the split's traced
-forms). A derivation's defining set (`derive._sets`' decoupled ones, a scan's own identities,
-`linear_scan`'s, which no `Rules` holds) makes its program, which no arm has without it, and a dev-time set
-runs at dev time alone: neither is an arm's."""
-
-
-def armed(sets: Rules) -> Rules:
-    """`sets`, a derivation's own, nameable by a receipt's arm (`ARMS`)."""
-    ARMS[sets.name] = sets
-    return sets
-
-
-def nameable() -> frozenset[str]:
-    """The sets a receipt's arm may leave out: every registered set but a dev-time one, and each `ARMS`, a
-    derivation's set its own module arms as it loads (`dew.algebra.carry`'s): loaded first, so the names are
-    every one of them whatever this process has read of the algebra (its package loads each module where it
-    is first read)."""
-    importlib.import_module("dew.algebra.carry")
-    return frozenset(name for name, sets in RULES.items() if not sets.dev) | frozenset(ARMS)
-
-
 def admits(sets: Rules) -> bool:
     """Whether the pass runs `sets` (none an arm leaves out, `dew._cache.Passes`' `without`)."""
     return sets.name not in ALGEBRA.value.without
@@ -1233,7 +1209,6 @@ UNDIFFERENTIATED = Rules.declared(
 program pass's, whose programs JAX may differentiate after it, where an extremum's rounded ties share its
 cotangent (`_extrema`)."""
 
-armed(UNDIFFERENTIATED)
 _SOURCED: dict[str, Rules] = {**RULES, UNDIFFERENTIATED.name: UNDIFFERENTIATED}
 """Each rule set this module's source registers, by name, as it registered it: what a stored derivation
 keys on by name (`sourced`). A registered set is immutable: its ruleset is built once from its families'

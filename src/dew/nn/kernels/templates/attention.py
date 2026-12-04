@@ -1703,9 +1703,9 @@ def kernel_dot(a: jax.Array, b: jax.Array, interpret: bool) -> jax.Array:
     product (`interpreted_dot`)."""
     if interpret:
         return interpreted_dot(a, b)
-    from dew.nn import programs
+    from dew.algebra.error import triton_dot
 
-    dot = functools.partial(programs.triton_dot, ieee=True)
+    dot = functools.partial(triton_dot, ieee=True)
     if a.dtype != jnp.float32 or b.dtype != jnp.float32 or not blocked(a.shape[-1]):
         return dot(a, b)
     blocks = a.shape[-1] // FP32_BLOCK

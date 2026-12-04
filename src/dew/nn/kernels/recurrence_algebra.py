@@ -572,7 +572,7 @@ def derived_tile(name: str, apart: int = 0, behind: int = 0):
     algebra over them from these forms, the hand forms' own arithmetic in their order (FS-DERIVED-ID1/2). A
     readout `apart` from its group's writes is the declaration's own form at that group (`scores_of`'s
     `apart`); a tile declaring none refuses it."""
-    from dew.algebra import SATURATION, derive
+    from dew.algebra import SATURATION, derive, walks
     axes = {"products": ("rows", "columns"), "decays": ("rows", "columns"),
             "scales": ("rows",) if name == "pairs" else ("columns",)}
     declared = TILES[name]
@@ -582,7 +582,7 @@ def derived_tile(name: str, apart: int = 0, behind: int = 0):
         declared = functools.partial(declared, apart=apart)
     if behind:
         declared = functools.partial(declared, behind=behind)
-    return derive.derive(derive.Reduction(declared, axes, walked="columns", exponent="e"), accurate=False,
+    return walks.derive(derive.Reduction(declared, axes, walked="columns", exponent="e"), accurate=False,
                          saturation=SATURATION)
 
 
