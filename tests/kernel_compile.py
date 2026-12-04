@@ -1112,6 +1112,10 @@ def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None
                     run["unqualified"] = sorted({*rebuilt.unqualified, *(
                         assembled.launch_name(kernel["kernel"], kernel["launch"])
                         for kernel in run.get("kernels", ()) if kernel["kind"] != "mosaic_gpu")})
+                if paired is not None and _stepped_by(run) != _stepped_by(paired[case.name][0]):
+                    # Its gate steps this build by another outcome than its pair's: the next call's
+                    # refusals are not its pair's.
+                    _diverged(test, generation, build)
                 runs[build] = run
         record, *others = runs.values()
         record["builds"] = dict(zip(list(runs)[1:], others, strict=True))
@@ -1140,10 +1144,12 @@ def _paired(test: str | None, generation: str, judged: tuple[str, ...], names: l
 
     A gate stepping each build down by that build's spills alone (`each_build`: its refusals in a scope of
     its own) makes its calls of each build in one order: each call's refusals are those the gate made from
-    the records of that build's calls before it. Where each of those held every verdict its pair held, its
-    records were its pair's, so the gate refused alike and this call derives under the refusals its pair
-    derived under: its every case's program is its pair's where its verdicts hold (`_judged_alike`'s audit).
-    One call that does not hold ends the pairing for the rest of the test (`_diverged`)."""
+    the records of that build's calls before it. Where each of those held every verdict its pair held and
+    its gate's every input from its records was its pair's (`_stepped_by`), the gate refused alike, and this
+    call derives under the refusals its pair derived under: its every case's program is its pair's where its
+    verdicts hold (`_judged_alike`'s audit). One call that does not hold, or whose records a gate reads
+    otherwise than its pair's (a kernel spilling under one build alone), ends the pairing for the rest of
+    the test (`_diverged`)."""
     if test is None or len(judged) != 1 or judged[0] in cuda_builds():
         return None
     calls = _FIRST_CALLS.get((test, generation), [])
@@ -1153,6 +1159,16 @@ def _paired(test: str | None, generation: str, judged: tuple[str, ...], names: l
         return None
     _PAIRED[(test, generation, judged[0])] = index + 1
     return calls[index]
+
+
+def _stepped_by(run: dict) -> list:
+    """What a gate reads of `run` to step or refuse its case (`spills`, `spill_roles`, `failures`,
+    `mosaic_failures`): whether XLA refused it and why, each kernel that spills with the roles it spilled
+    in, and whether the gate's checks fail it."""
+    spilling = sorted(([kernel["kernel"], kernel.get("spilled_in") and list(kernel["spilled_in"])]
+                       for kernel in run.get("kernels", ()) if kernel.get("spilled")),
+                      key=lambda each: each[0])
+    return [refused(run), run.get("error"), run.get("shared"), spilling, bool(_run_failures(run))]
 
 
 def _diverged(test: str | None, generation: str, build: str) -> None:
