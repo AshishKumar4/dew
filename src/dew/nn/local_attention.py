@@ -24,7 +24,6 @@ from .attention_masks import chunk_mask, combined_attention_mask
 from .attention_parallel import query_split, split_with_queries, tensor_shards
 from .documents import with_documents
 from .inputs import sequence_blocks
-from .kernels.templates import attention as template
 from .residuals import Residual
 from .sharding import (
     HEADS,
@@ -210,6 +209,8 @@ def chunk_runs(places, segment_ids, valid, rows: int, length: int, chunk: int) -
     mainloop walks. `places` `[S]` or `[B, S]`, None for the row index. The keys `valid` `[B, S]` does not
     mark are no document's (id 0, padding): a compacted row's padding sits after its tokens at places
     that restart (`compacted`), which the search along a document's places would read as its own."""
+    from .kernels.templates import attention as template
+
     positions = None
     if places is not None:
         place = jnp.broadcast_to(jnp.atleast_2d(jnp.asarray(places)), (rows, length))

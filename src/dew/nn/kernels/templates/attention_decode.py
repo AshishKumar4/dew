@@ -34,6 +34,7 @@ from jax.core import ShapedArray
 
 from dew.algebra import means
 from dew.nn import programs
+from dew.nn.decode_geometry import grouped_rows, ungrouped_rows
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
@@ -49,10 +50,8 @@ from dew.nn.kernels.templates.attention import (
     Kept,
     KeySpans,
     Kind,
-    grouped_rows,
     prologues_taken,
     spans as key_spans,
-    ungrouped_rows,
 )
 from dew.nn.kernels.templates.attention_mosaic_forward import NATURAL_NAME, folded_form
 from dew.nn.kernels.templates.cost import Work

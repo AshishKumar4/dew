@@ -13,7 +13,7 @@ import functools
 import importlib
 import math
 from collections.abc import Callable, Sequence
-from typing import Literal, NamedTuple, Protocol, get_args, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, get_args, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -83,7 +83,7 @@ from .inputs import cu_seqlens
 from .kernels import decode_attention, generation
 from .kernels.generation import Route, bf16_dot_runs
 from .kernels.selection import Unlowerable, decided, forced, select, selected
-from .kernels.templates import attention as template, band
+from .kernels.templates import band
 from .kernels.xla_products import committed_context
 from .precision import (
     EXACT_FLOAT32,
@@ -100,6 +100,9 @@ from .precision import (
 )
 from .sharding import SCORES, sequence_shards, varied_alike, varying_like
 from .visibility import window_sides
+
+if TYPE_CHECKING:
+    from .kernels.templates import attention as template
 
 AttentionImpl = Literal["auto", "reference", "xla", "cudnn", "triton", "flash", "tpu", "template",
                         "inference", "flash_inference", "cudnn_inference"]
@@ -462,12 +465,12 @@ def triton_attention(query, key, value, causal: bool):
         implementation='triton'), query, key, value)
 
 
-def _on_template_route(query, key, value, spans: template.KeySpans, hooks: template.Hooks, in_key: bool):
+def _on_template_route(query, key, value, spans: "template.KeySpans", hooks: "template.Hooks", in_key: bool):
     """`template_attention`'s call on the template's route (`attention_route.attend`), its prologues taken
     before it where no launch of it holds the query's (`attention_route.holds_prologue`; a key's alone among
     them, which every launch takes before it), as the call's eager program takes them, its values then no
     longer the transformed keys' columns (`_key_applied`)."""
-    from .kernels.templates import attention_route
+    from .kernels.templates import attention as template, attention_route
 
     prologues = (hooks.query, hooks.key)
     if (any(hook.fn is not None for hook in prologues)
@@ -499,6 +502,8 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
     validity and places with
     their rows. Its requirements (`attention_kernels.TEMPLATE_SUPPORTS`) keep it off a sharded sequence axis.
     """
+    from .kernels.templates import attention as template
+
     if sinks is not None and sinks.shape not in ((query.shape[2],), query.shape[:3]):
         raise ValueError(f"sinks hold one logit a query head, or one a query and head, got {sinks.shape}")
     quantized = quantized_rule(sinks is not None, bool(dropout_rate))
@@ -730,6 +735,8 @@ def scored(subscripts: str, query: jax.Array, key: jax.Array, *, precision, dtyp
     keeps jax.nn's arithmetic op for op, which a program's own attention written out is equal to
     (`dew.algebra.recognize` proves it so, train 1473: a range-safe form for every call left no written
     program equal to any call of Dew's)."""
+    from .kernels.templates import attention as template
+
     def product(query, key):
         return unscaled_scores(subscripts, query, key, precision=precision, dtype=dtype,
                                scale_logits=scale_logits)
@@ -769,6 +776,8 @@ def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.
     through the prescaled query, its sums at the common power (`2^127`, where a raw row's `2 · 2^127`
     overflowed before a recovered row's `-2^127` met it); every higher order differentiates that
     transpose as written (`traced`, `generation.linear_tangent`)."""
+    from .kernels.templates import attention as template
+
     width = query.shape[-1]
     scale = template.logit_scale(width, query_scale)
     power, _ = template.prescale(dtype, width, query_scale)
@@ -1010,6 +1019,8 @@ def reference_attention(query, key, value, *, mask=None, bias=None, sinks=None, 
     block's products read, so a skipped key's non-finite value or tangent never forms `0 * NaN` (row
     2654), a row of no weight left 0; and `precision` its two products' apart (`Products`).
     """
+    from .kernels.templates import attention as template
+
     products = precision if isinstance(precision, Products) else Products(precision, precision)
     values_precision = products.values
     if products.weighted is None:
@@ -1353,7 +1364,7 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
             implementation = kernel_for_materialized_mask(
                 implementation, query, key, dtype=dtype, precision=precision,
                 force_fp32_for_softmax=force_fp32_for_softmax, wide_logits=wide_logits)
-    words = template.dropout_seed(dropout_rng) if dropping else None
+    words = _dropout_words(dropout_rng) if dropping else None
     kernel = functools.partial(
         attention_kernel, dtype=dtype, precision=precision,
         force_fp32_for_softmax=force_fp32_for_softmax, implementation=implementation,
@@ -1379,6 +1390,8 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
 
 def _output_applied(out: jax.Array, hook: Hook | None) -> jax.Array:
     """A call's output `[B, S, H, Dv]` under its output hook (`template.output_hooked`), itself where none."""
+    from .kernels.templates import attention as template
+
     if hook is None:
         return out
     return template.output_hooked_rows(out, hook.fn, hook.sides)
@@ -1789,6 +1802,8 @@ def _prologues_of(query, key, query_prologue: Hook | None, key_prologue: Hook | 
     """A public call's prologues as `attention_kernel` takes them (None for none), or applied to `query` and
     `key` before the call where it is `applied` (a sequence exchange's: its slices read their rows' places
     apart); and whether its values are still its keys' leading columns (`in_key`, `_key_applied`)."""
+    from .kernels.templates import attention as template
+
     prologues = None if query_prologue is None and key_prologue is None else (
         query_prologue or template.NO_HOOK, key_prologue or template.NO_HOOK)
     if prologues is not None and applied:
@@ -1817,6 +1832,8 @@ def _key_applied(prologues: tuple[Hook, Hook], in_key: bool) -> bool:
 def _prologued(query: jax.Array, key: jax.Array, prologues: tuple[Hook, Hook]) -> tuple[jax.Array, jax.Array]:
     """`query` and `key` under their prologues (`template.prologued`), as a route that takes none applies
     them first."""
+    from .kernels.templates import attention as template
+
     query_hook, key_hook = prologues
     return (template.prologued(query, query_hook.fn, query_hook.sides),
             template.prologued(key, key_hook.fn, key_hook.sides))
@@ -1843,6 +1860,13 @@ def _dropping(rate: float, deterministic: bool, rng) -> bool:
     if dropping and rng is None:
         raise ValueError("training attention dropout requires dropout_rng")
     return dropping
+
+
+def _dropout_words(rng):
+    """A dropping call's seed words from its `rng` (`template.dropout_seed`), the template imported here."""
+    from .kernels.templates import attention as template
+
+    return template.dropout_seed(rng)
 
 
 def _documents_of(segment_ids, key_segment_ids):

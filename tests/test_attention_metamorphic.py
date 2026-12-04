@@ -19,6 +19,7 @@ from generation_support import INTERPRETS
 from hypothesis import strategies as st
 from reference_error import assert_as_exact
 
+from dew.nn import decode_geometry
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     attention as template,
@@ -119,7 +120,7 @@ def _slices_merged(query, key, value, spans, *, slices: int = 8, subtracted: boo
                 state = merged.merged_padded(spec, walked.padded, walked.stacked,
                                              queries=rows.shape[1], width=value.shape[-1])
                 merged_rows = algebra.finish(spec, state, initial=True, normalized=True)[0]
-        return template.ungrouped_rows(merged_rows, DECODE_HEADS).astype(query.dtype)
+        return decode_geometry.ungrouped_rows(merged_rows, DECODE_HEADS).astype(query.dtype)
 
 
 @functools.partial(jax.jit, static_argnames="slices")

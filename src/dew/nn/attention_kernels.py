@@ -21,7 +21,6 @@ from dew._devices import deterministic_ops_requested
 from .kernels import decode_attention, generation
 from .kernels.generation import INHERENT, Choice, capability, device_generation, gpu_placed
 from .kernels.selection import Kernel, Op, Requirement
-from .kernels.templates.attention import DROPS_NOT, DTYPES as TEMPLATE_DTYPES, drops
 from .precision import asks_default_precision, wide_cpu_arithmetic
 
 SIXTEEN_BIT = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
@@ -705,11 +704,19 @@ def _dense_peak_of(rows: int, queries: int, heads: int, keys: int, kv_heads: int
     return None if memory is None else memory.summed
 
 
+def _template():
+    """The attention template's module, imported where a selection reads its facts: a model importing
+    attention loads none of the template's (its Mosaic and Triton machinery and the algebra it lowers)."""
+    from .kernels.templates import attention
+
+    return attention
+
+
 TEMPLATE_SUPPORTS = (
     _Need('quantized', lambda case: case.quantized in (None, 'template'),
           "a quantized model's rule owns the call's products in a form the template's quantized attention "
           "does not compute (`AttentionCase.quantized`)", row=INHERENT),
-    _Need('dtype', lambda case: case.dtype in TEMPLATE_DTYPES and case.key_dtype == case.dtype,
+    _Need('dtype', lambda case: case.dtype in _template().DTYPES and case.key_dtype == case.dtype,
           lambda case: f"the query is {case.dtype} and the keys are {case.key_dtype}, where the template "
                        "takes one dtype of fp32, bf16 and fp16 on its operands", row=INHERENT),
     NATIVE_FLOAT16,
@@ -724,7 +731,8 @@ TEMPLATE_SUPPORTS = (
           "an automatic sequence axis gathers the keys, and a pallas call would gather the queries back",
           row=INHERENT),
     _Need('dropout',
-          lambda case: not case.dropout or drops(case.dtype), DROPS_NOT, row='1521'),
+          lambda case: not case.dropout or _template().drops(case.dtype), lambda case: _template().DROPS_NOT,
+          row='1521'),
     _ARITHMETIC,
 )
 """The attention template's requirements (`attention_route.attend`, the 'template' kernel): one dtype of fp32,
