@@ -12,12 +12,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src import dispatch
-from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 
 from dew.nn.binades import over_denominator, stood_in
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import bound_span, contracted
+from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.float_bits import (
     _widened_bits,
     exact_power2,
@@ -204,19 +204,6 @@ _rounded_significand = bound_span(Protected(), _significand_quotient)
 as reassociation would cancel the residuals its error-free steps keep."""
 
 
-correctly_rounded_divide_p = core.Primitive("correctly_rounded_divide")
-"""The correctly rounded fp32 division of two arrays (`correctly_rounded_divide`), an operation of its own so
-that its derivatives divide as it does. Its operands broadcast as a binary operation's do: the function
-gives it two of one shape, and a batching of one of them leaves the other a scalar or of unit axes
-(`batching.defbroadcasting`). Its rounding is a selection among neighbours, so its
-tangent is the division's, each quotient in it correctly rounded: `g / d` in the numerator and
-`-g * (n / d) / d` in the denominator, the order PyTorch's backward divides in, and its transpose in the
-numerator `ct / d`. As `jnp.divide`'s, they divided as XLA does: by the divisor's rounded reciprocal where it
-is a constant or a broadcast on a CPU (openxla/xla#51148) and off IEEE on 30 to 50% of quotients on a GPU, so
-a quantizer's scale or a rate's gradient left the reference's by an ulp on a third of its entries (row
-5277). It is entrywise (`dew.nn.programs.register_entrywise`), which the analyses of a program's entries
-read. Run eagerly it is one dispatch of its lowering, as JAX's own operations are: its software form run
-eagerly was a program for each of its operations (row 14078: 1,964 programs compiled for one eager loss)."""
 correctly_rounded_divide_p.def_impl(functools.partial(dispatch.apply_primitive, correctly_rounded_divide_p))
 # Its result is typed as JAX types its own division's: the operands' broadcast shape, their dtype, and
 # their sharding and varying axes, which a mesh's Explicit axis carries in a value's type.

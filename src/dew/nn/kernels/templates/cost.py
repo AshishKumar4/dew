@@ -235,9 +235,9 @@ class Work:
     `dew.algebra.bits.BitForm.work`), issued on the FMA pipe beside the fp32 lanes' FFMA at their own rate
     (`Architecture.integer_multiply_adds_per_clock`), their seconds the fp32 lanes' unit's (`units`)."""
     unpriced_operations: float = 0.0
-    """Elementwise operations no rule prices (`emission.operation_work`: an atan2's, an erf_inv's, which no
-    kernel's body holds and no probe has measured), one an output element, at no rate (`units`): a form
-    taking more of them is never cheaper (`dew.algebra.cost.cheaper`), its price never a guess."""
+    """Elementwise operations no rule prices (`operation_work.operation_work`: an atan2's, an erf_inv's,
+    which no kernel's body holds and no probe has measured), one an output element, at no rate (`units`): a
+    form taking more of them is never cheaper (`dew.algebra.cost.cheaper`), its price never a guess."""
     fused_multiply_adds: float = 0.0
     """The adds the assembler fuses into the multiply each alone reads (FFMA, ptxas's --fmad, its default),
     an element each, their multiplies among `operations`: a body's multiply whose one use is an add of its

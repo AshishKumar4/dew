@@ -356,8 +356,8 @@ def test_a_split_launchs_span_is_its_longest_slice(form, queries, keys, consumer
     (`attention_mosaic_program.walks`), and every other unit its body issues (`cost.ISSUED_UNITS`, its
     integer work among them, row 10793) no less than that share, each slice its own epilogue, staging and
     index arithmetic beside its walk: its exponentials too, its epilogue's normalizing division a MUFU each
-    (`emission.MOSAIC_DIVISION`); a causal launch's integer work, its diagonal's masks, counted at all (row
-    12008: a share of none holds of none)."""
+    (`operation_work.MOSAIC_DIVISION`); a causal launch's integer work, its diagonal's masks, counted at all
+    (row 12008: a share of none holds of none)."""
     split = _split_work(form, queries, keys, consumers, family, splits)
     unsplit = _split_work(form, queries, keys, consumers, family, 1)
     assert split.span == span

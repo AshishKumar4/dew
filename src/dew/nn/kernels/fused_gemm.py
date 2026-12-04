@@ -1050,7 +1050,7 @@ def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
 def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:
     """The special functions' forms the last launch `grouped_matmul.weighed` collected compiles its hooks'
     in, where it is a Mosaic template's at a tile it derives: its family's (`hook_forms`); None for any
-    other launch, or none (one MUFU an element, `emission.operation_work`)."""
+    other launch, or none (one MUFU an element, `operation_work.operation_work`)."""
 
     launched = _mosaic_launch(hooked)
     if launched is None:
