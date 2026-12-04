@@ -391,6 +391,24 @@ class Body:
         return b"".join(parts)
 
 
+class FileBody:
+    """A version's bytes as `Body` gives an answer's: at most `limit` read in all, past them a
+    ValueError."""
+
+    def __init__(self, data: bytes, limit: int, what: str):
+        if len(data) > limit:
+            raise ValueError(f"{what}: {len(data)} bytes, past the {limit} read")
+        self.data, self.at = data, 0
+
+    def read(self, size: int = -1) -> bytes:
+        end = len(self.data) if size < 0 else min(len(self.data), self.at + size)
+        chunk, self.at = self.data[self.at:end], end
+        return chunk
+
+    def whole(self) -> bytes:
+        return self.read()
+
+
 @dataclass(frozen=True)
 class Reply:
     """An answer: its status (2xx, 304 or 404), its headers, and its body as it arrives: None for a 304, a
@@ -398,7 +416,7 @@ class Reply:
 
     status: int
     headers: Mapping[str, str]
-    body: 'Body | FileBody | None'
+    body: Body | FileBody | None
 
 
 @dataclass(frozen=True)
@@ -496,24 +514,6 @@ KEPT = 2
 """The newest versions an object keeps; older ones its writer removes."""
 TRIES = 32
 """The reads an unconditional write or a read retries past versions another writer took or emptied."""
-
-
-class FileBody:
-    """A version's bytes as `Body` gives an answer's: at most `limit` read in all, past them a
-    ValueError."""
-
-    def __init__(self, data: bytes, limit: int, what: str):
-        if len(data) > limit:
-            raise ValueError(f"{what}: {len(data)} bytes, past the {limit} read")
-        self.data, self.at = data, 0
-
-    def read(self, size: int = -1) -> bytes:
-        end = len(self.data) if size < 0 else min(len(self.data), self.at + size)
-        chunk, self.at = self.data[self.at:end], end
-        return chunk
-
-    def whole(self) -> bytes:
-        return self.read()
 
 
 def _path_of_key(key: str) -> Path:
