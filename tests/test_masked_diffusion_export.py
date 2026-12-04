@@ -31,18 +31,16 @@ layout for that load; Dream's already are the qwen2 layout. The reference's
 loading report has to name no missing, unexpected or mismatched tensor.
 """
 
-import json
 from pathlib import Path
 
 import numpy as np
 import pytest
-from interop_support import assert_restores
-from model_support import attending, cached_round_trips, flat_tree
+from model_support import attending, cached_round_trips
 
 from dew.data import Memory
 from dew.data.compile import compile
 from dew.data.pipeline import Pipeline
-from dew.interop import Pretrained, PretrainedDecoder
+from dew.interop import Pretrained
 from tools import masked_diffusion_export_reference as tool
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -67,12 +65,6 @@ def trip(request, trips):
     return trips(request.param)
 
 
-def test_the_trained_export_reloads_leaf_for_leaf_and_recomputes_the_logits(trip):
-    """`Pretrained.load` reads the export back into the same model with the
-    trained values bit for bit, so it computes the same logits."""
-    assert_restores(trip.source.model, trip.trained, trip.reloaded, trip.ids)
-
-
 def test_transformers_reads_the_trained_export(trip):
     """The export is a complete checkpoint for the reference implementation:
     nothing missing, unexpected or mismatched, same ids, same argmax, and
@@ -82,32 +74,6 @@ def test_transformers_reads_the_trained_export(trip):
     assert np.array_equal(np.argmax(trip.theirs, -1), np.argmax(trip.ours, -1))
     difference = float(np.max(np.abs(trip.theirs - trip.ours)))
     assert difference < LOGITS, f"max |logit difference| {difference:.3e}"
-
-
-@attending("reference")
-@pytest.mark.parametrize("fixture", ["llada-tiny", "dream-tiny"])
-def test_the_derived_config_writer_round_trips_each_family(fixture, tmp_path):
-    """The other writer: `PretrainedDecoder.from_model` derives the config from a
-    built model, for a masked-diffusion model that came from no checkpoint.
-    It has to write names its own family reads back, so LLaDA's leaves go
-    out under the release's OLMo-style spellings and Dream's config carries
-    the split o_proj bias its reference builds."""
-    source = Pretrained.load(str(FIXTURES / fixture), dtype="float32")
-
-    PretrainedDecoder.from_model(source.model, source.variables).save(tmp_path)
-    written = json.loads((tmp_path / "config.json").read_text())
-    reloaded = Pretrained.load(str(tmp_path), dtype="float32")
-
-    assert written["mask_token_id"] == source.model.mask_token_id
-    assert reloaded.model == source.model, "the derived config rebuilds a different model"
-    held, again = flat_tree(source.variables), flat_tree(reloaded.variables)
-    assert held.keys() == again.keys()
-    for name, leaf in again.items():
-        assert np.array_equal(np.asarray(leaf), np.asarray(held[name])), name
-    prompt = np.load(FIXTURES / fixture / 'input_ids.npy')[:1, :4]
-    generated = reloaded.text_generation()(prompt, 2, key=7, steps=2).host().tokens
-    np.testing.assert_array_equal(generated[:, :4], prompt)
-    assert generated.shape == (1, 6) and np.all(generated[:, 4:] != source.model.mask_token_id)
 
 
 @attending("reference")

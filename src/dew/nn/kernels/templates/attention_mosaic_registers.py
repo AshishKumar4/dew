@@ -560,7 +560,7 @@ def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chun
 
 
 def _prologue_program(block_q: int, width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
-                      dtypes: tuple[str, ...], widths: tuple[int, ...]) -> jax_core.ClosedJaxpr:
+                      dtypes: tuple[str, ...], widths: tuple[int, ...]):
     """A query prologue's program on a tile of `block_q` rows, its positions and its parameters, each a tile
     of its own columns (a width's the query's), as a consumer runs it (`_prologued`)."""
     def shape(kind: Kind, columns: int) -> tuple[int, ...]:

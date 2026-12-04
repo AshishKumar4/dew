@@ -335,13 +335,21 @@ def block_copies(source, slot, *, swizzle: int) -> None:
 @dataclasses.dataclass(frozen=True)
 class BlockCopies:
     """`block_copies` at `swizzle`, its copies committed as one group (`commit_group`), as an inlined body of
-    its own type over `(source, slot)`."""
+    its own type over `(source, slot)` (`copied`)."""
 
     swizzle: int
 
     def __call__(self, ctx, source, slot) -> None:
         block_copies(source, slot, swizzle=self.swizzle)
         commit_group(ctx)
+
+    def copied(self, source, slot) -> None:
+        """Its copies issued, `source` (a launch's input) read alone (`READ`), `slot` written at its
+        swizzle: an inlined body that may write a launch's input array is refused (jax 0.12.2.post8's
+        `inline_mgpu` states a write of every ref its types allow, which `mpmd`'s abstract evaluation
+        refuses of an input)."""
+        transforms = swizzling.swizzle_transforms(slot.dtype, self.swizzle)
+        plgpu.inline_mgpu(arg_types=(READ, plgpu.RefType(transforms)))(self)(source, slot)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -369,14 +377,20 @@ class CommitGroup:
 
 @dataclasses.dataclass(frozen=True)
 class RowCopies:
-    """`row_copies` at `swizzle` as an inlined body of its own type, over `(source, rows, slot)`: what a
-    checker reads its copies into `slot` from (tests/ring_protocol.py)."""
+    """`row_copies` at `swizzle` as an inlined body of its own type, over `(source, rows, slot)` (`copied`):
+    what a checker reads its copies into `slot` from (tests/ring_protocol.py)."""
 
     swizzle: int
 
     def __call__(self, ctx, source, rows, slot) -> None:
         del ctx
         row_copies(source, rows, slot, swizzle=self.swizzle)
+
+    def copied(self, source, rows, slot) -> None:
+        """Its copies issued, `source` and its `rows` (a launch's inputs) read alone (`READ`, as
+        `BlockCopies.copied`'s), `slot` written at its swizzle."""
+        transforms = swizzling.swizzle_transforms(slot.dtype, self.swizzle)
+        plgpu.inline_mgpu(arg_types=(READ, READ, plgpu.RefType(transforms)))(self)(source, rows, slot)
 
 
 @dataclasses.dataclass(frozen=True)
