@@ -27,8 +27,7 @@ from jax.typing import DTypeLike
 
 from dew.registry import from_record
 
-from .float_bits import widened_exactly
-from .precision import at_least_fp32, sums_in_float64
+from .precision import at_least_fp32, rounding_alone
 
 if TYPE_CHECKING:
     from .norms import RowNorm
@@ -371,14 +370,13 @@ def rotate(x, cos, sin, *, pairs: Literal['half', 'adjacent'] = 'half',
     dtype; `scale` multiplies the whole of x inside it, so a query's
     attention scale narrows once, with the product.
 
-    Each rotated channel is a sum of two products (`_turned`): in a process
-    running Dew's wide CPU arithmetic (`precision.WIDE_CPU_ARITHMETIC`) a CPU
-    sums them in float64 and rounds once, as it sums any float32 products,
-    so two programs rotating the same channels round them alike however
+    Each rotated channel is a sum of two products (`_turned`), each step
+    rounded on its own where a CPU traces it (`precision.rounding_alone`), so
+    two programs rotating the same channels round them alike however
     XLA:CPU fuses them (0.12.2.post9 contracted the sum into a fused
     multiply-add in one program and not in another). `kernel` states a
     kernel's body (a template prologue's tile, a hook): its portable
-    arithmetic as written, no platform's choice.
+    arithmetic as written.
 
     The halves rotate as `x1 cos - x2 sin` and `x2 cos + x1 sin`, which is
     `x cos + rotate_half(x) sin` without the rotated copy. On a TPU v6e the
@@ -407,23 +405,17 @@ def rotate(x, cos, sin, *, pairs: Literal['half', 'adjacent'] = 'half',
 def _turned(first, second, cos, sin, *, kernel: bool) -> tuple[jax.Array, jax.Array]:
     """A pair's halves turned: `first cos - second sin` and `second cos + first sin` (`rotate`), the cosine's
     products formed before the sine is read, so a kernel's prologue holds fewer tiles at once
-    (`attention_mosaic_registers.prologue_registers`). A CPU running Dew's wide arithmetic sums each pair of
-    float32 products in float64 and rounds once (`precision.sums_in_float64`): each product is exact there,
-    so whether XLA:CPU fuses a product into the sum changes no bit. A kernel's body (`kernel`) and every
-    other platform take the products as written."""
-    def written(first, second, cos, sin):
+    (`attention_mosaic_registers.prologue_registers`). Outside a kernel's body (`kernel`) each product and
+    sum rounds on its own where a CPU traces it (`precision.rounding_alone`): no fusion contracts a product
+    into its sum, so every program rotating the same channels rounds them alike."""
+    def written():
         first_cos, second_cos = first * cos, second * cos
         return first_cos - second * sin, second_cos + first * sin
 
-    if kernel or not sums_in_float64(first, cos):
-        return written(first, second, cos, sin)
-
-    def summed(first, second, cos, sin):
-        with jax.enable_x64(new_val=True):
-            turned = written(*(widened_exactly(part, jnp.float64) for part in (first, second, cos, sin)))
-            return tuple(part.astype(first.dtype) for part in turned)
-
-    return tuple(jax.lax.platform_dependent(first, second, cos, sin, cpu=summed, default=written))
+    if kernel:
+        return written()
+    with rounding_alone():
+        return written()
 
 
 def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *,
