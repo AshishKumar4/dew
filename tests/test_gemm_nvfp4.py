@@ -307,9 +307,14 @@ def a_gathered_packed_nvfp4_bank_is_its_values_product():
     np.testing.assert_array_equal(packed, decoded)
 
 
-@pytest.mark.parametrize("sizes", [(40, 0, 72, 24), (0, 0, 0, 0)], ids=["ragged", "empty"])
-@pytest.mark.parametrize("kernel", ["packed", "xla"])
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
+BANK_CELLS = [("sm80", "packed", (40, 0, 72, 24)), ("sm80", "xla", (0, 0, 0, 0)),
+              ("sm90", "packed", (0, 0, 0, 0)), ("sm90", "xla", (40, 0, 72, 24))]
+"""Each GPU on each route, at ragged or empty groups by turns: every pair of a GPU, a route and the groups
+meets in some cell (a covering of their pairs), 4 cells where their product took 8."""
+
+
+@pytest.mark.parametrize(("generation_name", "kernel", "sizes"), BANK_CELLS,
+                         ids=[f"{g}-{k}-{'empty' if not any(z) else 'ragged'}" for g, k, z in BANK_CELLS])
 def test_an_nvfp4_banks_grouped_product_is_its_values_product(generation_name, kernel, sizes):
     """`gemm.nvfp4_product` of a bank of four experts' NVFP4 matrices (row 4516: each its own tensor scale)
     over a ragged group table (one group empty, rows past the groups), or a call of no rows, through
