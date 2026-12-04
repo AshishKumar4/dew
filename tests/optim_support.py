@@ -13,7 +13,7 @@ from optax.contrib import _muon
 from dew.batch import unboxed
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels.generation import run_precision
-from dew.nn.precision import Dtypes, Numerics
+from dew.nn.numerics import Dtypes, Numerics
 from dew.nn.sharding import boxed, boxed_axes
 
 LR = 1e-3

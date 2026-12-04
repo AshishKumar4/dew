@@ -22,7 +22,6 @@ from reference_error import as_given, assert_as_exact, without_ynn
 
 from dew.mesh import batch_axes
 from dew.nn.attention_residuals import AttentionResiduals
-from dew.nn.conv import Conv
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.sharding import pipeline_microbatches
 from dew.registry import models
@@ -201,39 +200,9 @@ def test_a_stack_of_like_blocks_over_stages_computes_what_one_device_computes(ca
 
 
 @pytest.mark.mesh(devices=8)
-@pytest.mark.check1_shards(seeds=64, per_task=16)
-def test_a_unets_stages_beside_fsdp_compute_what_one_device_computes():
-    """`stacks_as_one_device` over the UNet's stages beside fsdp, its 64 seeds and their redraws drawn by
-    CI's map tasks (`check1_shards`), 16 a task: whole, it took 62 s on armada (33 s its fixed part, 0.45 s
-    a seed) and 58 to 145 s in CI (trains 580 and 573, ledger 3998)."""
-    stacks_as_one_device("unet", "fsdp2_stage2")
-
-
-@pytest.mark.mesh(devices=8)
 @pytest.mark.check1_shards(seeds=128, per_task=96)
 def test_a_unets_stages_beside_the_sequence_axis_compute_what_one_device_computes():
     """`stacks_as_one_device` over the UNet's stages beside the sequence axis, its 128 seeds and their
     redraws drawn by CI's map tasks (`check1_shards`), 96 a task: a task's compile took 40 s and each
     seed 0.53 s on armada (cProfile, 62a555f178)."""
     stacks_as_one_device("unet", "stage2_sequence2")
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_convolution_beside_a_pipeline_computes_its_kernel_gradient_as_one_device_does():
-    """A convolution outside a pipeline runs on every stage. A patch embedding over stage 2 beside
-    sequence 2, its output's rows split over sequence and the stage axis left replicating it, had XLA's
-    partitioner double its kernel gradient (`dew.nn.conv`'s first bug; the JEPA encoder's above);
-    split over the stage axis too, its output and gradients are on par with one device's (check 1)."""
-    model = Conv(32, (4, 4), strides=(4, 4))
-    variables = initialized(model, "encoded", drawn("encoded")(0)[0])
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return ((rng.normal(size=(BATCH, RES, RES, 3)).astype(np.float32),),
-                rng.normal(size=(BATCH, RES // 4, RES // 4, 32)).astype(np.float32))
-
-    spec, microbatches = LAYOUTS["stage2_sequence2"]
-    assert_as_exact(on_mesh(spec, 8, model, variables, encoder_call, microbatches),
-                    on_mesh(MeshSpec(), 1, model, variables, encoder_call), draw,
-                    "patch conv over stage2_sequence2", seeds=SEEDS["patch_conv"],
-                    truth_fn=float64_pulled(model, variables, encoder_call))

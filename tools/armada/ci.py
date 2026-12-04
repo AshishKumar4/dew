@@ -242,7 +242,7 @@ NEWEST_FILES = (
     "tests/test_online_loader.py",
     # Threads at interpreter exit, which 3.14 ends differently (e8fececd5, 72caf7ed6), and the
     # compilation cache's codec (931d6f2e1).
-    "tests/test_iterator_lifecycle.py", "tests/test_native_rollout_server.py", "tests/test_distribution.py",
+    "tests/test_iterator_lifecycle.py", "tests/test_distribution.py",
     "tests/test_instrumentation.py",
     # Host memory a test bounds or records: a pool's export, once bounded by tracemalloc's peak, which moved
     # on 3.14 past half its model in CI's process alone and never saw XLA's buffers, now by resident pages

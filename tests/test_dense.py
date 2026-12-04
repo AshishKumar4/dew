@@ -570,7 +570,7 @@ def test_a_biased_layer_under_a_recipe_quantizes_its_product_on_every_route(reci
     output is XLA's under the recipe, bit for bit, and neither is the product unquantized (its kernel's
     `1 + 2^-5` entries beside ones, which no FP8 or FP4 block holds)."""
     from dew.nn.kernels.generation import run_precision
-    from dew.nn.precision import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
 
     rng = np.random.default_rng(15132)
     x = jnp.ones((128, 128), jnp.bfloat16)

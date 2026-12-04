@@ -2074,7 +2074,7 @@ def test_a_delayed_nvfp4_recipe_takes_its_rows_tensor_scale_and_only_it_does():
     recipe refuses one; a layer's product (`recipe_general`, a `Dense`'s) and its `dot_general` take the
     scale they are given; and delayed scaling is NVFP4's alone."""
     from dew.nn.kernels import projections
-    from dew.nn.precision import DTYPE_PRESETS, NVFP4, LowPrecision, Numerics, projection_role
+    from dew.nn.numerics import DTYPE_PRESETS, NVFP4, LowPrecision, Numerics, projection_role
 
     with pytest.raises(ValueError):
         LowPrecision(recipe="mxfp8", tensor_scaling="delayed")
@@ -2111,7 +2111,7 @@ def test_a_delayed_layers_product_takes_each_call_its_own_tensor_scale():
     projection at each, and under `jax.checkpoint` in a `jax.lax.scan` over the scales each step's value is
     the projection's at its scale and the gradients the sum of theirs."""
     from dew.nn.kernels import projections
-    from dew.nn.precision import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
 
     rng = np.random.default_rng(12725)
     x = jnp.asarray(rng.normal(size=(128, 128)), jnp.bfloat16)
@@ -2191,7 +2191,7 @@ def test_a_delayed_scale_is_its_records_largest_finite_magnitude():
 def test_an_amax_history_is_a_whole_number_of_steps(history):
     """`LowPrecision.amax_history` (row 12721) refuses a history of no steps, a fraction, NaN, infinity and
     a bool."""
-    from dew.nn.precision import LowPrecision
+    from dew.nn.numerics import LowPrecision
 
     with pytest.raises(ValueError):
         LowPrecision(recipe="nvfp4", tensor_scaling="delayed", amax_history=history)
