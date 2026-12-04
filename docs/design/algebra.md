@@ -1506,9 +1506,9 @@ def surrogate(forward, derivative, *, nondiff_argnums=()) -> Callable: ...
   (the residuals among the known one's outputs), its transpose is a marked call of the transposed body, and its
   batching rule a marked call of the batched body. Its lowering inlines the body, so a marked call costs nothing
   with the pass off.
-- A prototype test holds the marker before anything builds on it (tests/test_marked_calls.py): a body's forward,
-  its tangent (`jvp`, `linearize`) and its cotangent (`jax.grad`, under `jax.checkpoint` too) each arrive as
-  marked calls of their kind, as do its batched (`vmap`), sharded (`shard_map`) and checked (`checkify`) forms.
+- A body's forward, its tangent (`jvp`, `linearize`) and its cotangent (`jax.grad`, under `jax.checkpoint` too)
+  each arrive as marked calls of their kind, as do its batched (`vmap`), sharded (`shard_map`) and checked
+  (`checkify`) forms.
 - The pass reads `kind` as an object (`isinstance`), never a name or a scope string, and the pass opens an
   `Algebra` span where a rewrite across its boundary lands (`dew.nn.programs.inlined`, through
   `program._opened`); every other marked call stays a call in the program the pass returns, and JAX's lowering
