@@ -18,7 +18,8 @@ from dew.nn.kernels import launches
 
 from . import tuning
 from .decode_attention import MAX_SPLITS, QUERIES, WARPS, Split, step_keys
-from .generation import GpuTarget, gpu_target
+from .generation import gpu_target
+from .targets import GpuTarget
 from .templates.attention import Capped, kernel_dot, prescaled
 
 if TYPE_CHECKING:

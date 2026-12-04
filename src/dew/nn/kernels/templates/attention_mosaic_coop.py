@@ -13,7 +13,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 
-from dew.nn.kernels import generation, launches, tuning
+from dew.nn.kernels import launches, targets, tuning
 from dew.nn.kernels.templates import attention_algebra as algebra, mosaic, stacked, stores, swizzling
 from dew.nn.kernels.templates.attention_mosaic_fused import (
     _statistics,
@@ -45,7 +45,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
 
 def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                       reduced: int = 0, streamed: int | None = None,
-                      target: generation.GpuTarget | None = None) -> tuple[list, dict]:
+                      target: targets.GpuTarget | None = None) -> tuple[list, dict]:
     """The shared-keys launch's allocations as `Family.scoped` takes them, in `_coop_launch`'s order: the
     program's resident keys and values; a tile's weights and score cotangents, every consumer's share of
     the keys whole rows of their swizzle, the widest whose row divides it and the products' contractions

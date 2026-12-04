@@ -1,6 +1,6 @@
 """The price of a form (docs/design/algebra.md §6.5): each term's work in the one cost vocabulary
 (`templates.cost.Work`, `work`), from its operands' shapes (`rules.shape`) and its parameters, turned into
-seconds by a schedule over a GPU target's facts (`generation.GpuTarget`, their one owner): XLA's fusion for
+seconds by a schedule over a GPU target's facts (`targets.GpuTarget`, their one owner): XLA's fusion for
 the compile-time pass over a program (`fused`), or a template's tile walk for a form a template's algebra
 takes (`walk`). Each shared value is priced once over the extracted DAG (egglog's `DagCostModel`, extracted
 exactly: `dew.algebra.extract`)."""
@@ -22,13 +22,13 @@ from dew.algebra.extract import Level
 from dew.algebra.rules import BOUND_AS, CONTRACTED, dtype as dtype_fact, param_dtype, shape
 from dew.algebra.terms import RESCALE, Region, Term, args_of, integer, integers, key, text
 from dew.nn import programs
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import cost as kernel_cost
 from dew.nn.kernels.templates.cost import Work
 from dew.nn.kernels.templates.product import product_mode
 
 
-def target(named: str | None = None) -> generation.GpuTarget:
+def target(named: str | None = None) -> targets.GpuTarget:
     """The device a price is for: the one `named` names, else the algebra pass's (`program.passes`'s
     target), else the process's own or the one it assumes (`generation.gpu_target`: a GPU no row names its
     family's and its runtime's facts); a process of no accelerator prices as the interpreted templates'
@@ -41,7 +41,7 @@ def target(named: str | None = None) -> generation.GpuTarget:
 
 
 @functools.lru_cache
-def pricing_key(facts: generation.GpuTarget) -> generation.GpuTarget:
+def pricing_key(facts: targets.GpuTarget) -> targets.GpuTarget:
     """A target's Algebra prices, not the allocation capacity used to fit a launch.
 
     Keep the rates, architecture and every other target field; only the memory budget is
@@ -110,7 +110,7 @@ def _shapes(graph: EGraph, operands, held: dict | None) -> list[tuple[int, ...]]
     return known if len(known) == len(shapes) else None
 
 
-def _operation_work(primitive, inputs, outputs, params, on: generation.GpuTarget | None = None,
+def _operation_work(primitive, inputs, outputs, params, on: targets.GpuTarget | None = None,
                     fp32: bool | None = None) -> Work:
     """`emission.operation_work`, the kernels' counter's one rule, imported where a price first asks: the
     emission's module loads the templates' resources, which no process reading the algebra alone imports (the
@@ -121,7 +121,7 @@ def _operation_work(primitive, inputs, outputs, params, on: generation.GpuTarget
 
 
 def _priced(primitive, params, shapes: list[tuple[int, ...]], made: tuple[int, ...],
-            on: generation.GpuTarget | None = None, dtype=None, *,
+            on: targets.GpuTarget | None = None, dtype=None, *,
             in_dtypes: list[np.dtype | None] | None = None) -> Work:
     """Price the traced widths, without borrowing the synthetic vector dtype as evidence of fp32 work."""
     out_dt = VALUE if dtype is None else dtype
@@ -133,7 +133,7 @@ def _priced(primitive, params, shapes: list[tuple[int, ...]], made: tuple[int, .
 
 
 def _elementwise(graph: EGraph, primitive, params, operands, held: dict | None,
-                 on: generation.GpuTarget | None = None, *, parameter=None, predicate: bool = False) -> Work:
+                 on: targets.GpuTarget | None = None, *, parameter=None, predicate: bool = False) -> Work:
     """Price the operands' dtype facts and the equation's stated result dtype. A borrowed e-graph cannot
     evaluate the output term in a cost callback, only its supplied operands and parameter index."""
     shapes = _shapes(graph, operands, held)
@@ -154,7 +154,7 @@ def _elementwise(graph: EGraph, primitive, params, operands, held: dict | None,
 
 
 def _product(left: tuple[int, ...], right: tuple[int, ...], params, product,
-             on: generation.GpuTarget | None = None) -> tuple[Work, int]:
+             on: targets.GpuTarget | None = None) -> tuple[Work, int]:
     """A product's arithmetic as the kernels' counter prices it (`_operation_work`: its FLOPs in the mode
     and passes it multiplies in on `on`, else the price's target, `target`), and its result's elements: the
     batch, the left's free axes, the right's free axes, its operands at their dtypes and its result at the
@@ -172,7 +172,7 @@ def _product(left: tuple[int, ...], right: tuple[int, ...], params, product,
 
 
 def work(graph: EGraph, node, region: Region, held: dict | None = None,
-         on: generation.GpuTarget | None = None) -> Work:
+         on: targets.GpuTarget | None = None) -> Work:
     """`node`'s work alone (the cost vocabulary, the module's account): its arithmetic the kernels' counter's
     for its primitive (`_operation_work`, the one rule: a product's FLOPs in its mode and passes, a
     reduction's operations an operand element, a special function's exponentials and a conversion's
@@ -271,7 +271,7 @@ def kept(elements: float, itemsize: float = LANE_BYTES) -> float:
     return 2.0 * elements * itemsize
 
 def product_work(rows: int, depth: int, columns: int, *, count: int = 1, dtype=jnp.float32,
-                 precision: jax.lax.PrecisionLike = None, on: generation.GpuTarget | None = None) -> Work:
+                 precision: jax.lax.PrecisionLike = None, on: targets.GpuTarget | None = None) -> Work:
     """`count` products of `[rows, depth] @ [depth, columns]` operands of `dtype` at `precision` (the default
     where unstated), in the mode and passes they multiply in on `on` (the price's `target` where None;
     `product.product_mode`, the kernels' counter's and `work`'s one rule), each a kernel of XLA's fusion, its
@@ -339,7 +339,7 @@ class Schedule(Protocol):
     (`model`)."""
 
     @property
-    def facts(self) -> generation.GpuTarget: ...
+    def facts(self) -> targets.GpuTarget: ...
 
     def pieces(self, done: Work) -> tuple[float, ...]: ...
 
@@ -370,7 +370,7 @@ class Fused:
     its span at a loop iteration's latency where longer (the work-span model,
     `templates.cost.spanned`); no tie to break."""
 
-    facts: generation.GpuTarget
+    facts: targets.GpuTarget
 
     def pieces(self, done: Work) -> tuple[float, ...]:
         fixed = self.facts.fixed_seconds
@@ -393,7 +393,7 @@ class Fused:
                 kernel_cost.spanned(done, latency)[1], done.kernels if fixed is None else 0.0)
 
 
-def fused(facts: generation.GpuTarget) -> Fused:
+def fused(facts: targets.GpuTarget) -> Fused:
     """XLA's schedule over `facts` (`Fused`)."""
     return Fused(facts)
 
@@ -405,7 +405,7 @@ class Walk:
     Two forms of one overlapped time are told apart by their units' seconds in series (`tiebreak`): the
     lighter leaves its units more of the step another form's work would take."""
 
-    facts: generation.GpuTarget
+    facts: targets.GpuTarget
 
     def pieces(self, done: Work) -> tuple[float, ...]:
         return tuple(kernel_cost.units(done, kernel_cost.rates(self.facts, device=False))[0])
@@ -426,7 +426,7 @@ class Walk:
                 kernel_cost.spanned(done, latency)[1])
 
 
-def walk(facts: generation.GpuTarget) -> Walk:
+def walk(facts: targets.GpuTarget) -> Walk:
     """The template's tile walk's schedule over `facts` (`Walk`)."""
     return Walk(facts)
 

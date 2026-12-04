@@ -14,7 +14,7 @@ import numpy as np
 from jax import lax
 from jax._src.interpreters import partial_eval
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import targets
 from dew.nn.kernels.templates import mosaic, resources, swizzling
 from dew.nn.kernels.templates.attention import TILED, Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
@@ -855,7 +855,7 @@ class BackwardRegisters:
     keys: int | None
 
     def at(self, tiles: BackwardTiles, *, dq: bool,
-           target: generation.GpuTarget | None = None) -> int:
+           target: targets.GpuTarget | None = None) -> int:
         """A consumer's registers in the dQ launch (`dq`) or the dK/dV launch at `tiles`, on the bundle they
         run on (`bundle_of`, row 11987)."""
         family = bundle_of(tiles, self.dtype, target=target)

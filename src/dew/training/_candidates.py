@@ -27,7 +27,7 @@ from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_bytes
 from dew.distributed.placement import Placement, Validation, allocated_bytes, placed_bytes, placed_shapes
 from dew.nn.kernels import tuning
-from dew.nn.kernels.generation import GpuTarget, assumed, gpu_mesh
+from dew.nn.kernels.generation import assumed, gpu_mesh
 from dew.nn.kernels.options import (
     compiler_options,
     held_context,
@@ -36,6 +36,7 @@ from dew.nn.kernels.options import (
     owned_program,
     program_key,
 )
+from dew.nn.kernels.targets import GpuTarget
 from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over
 from dew.objectives.lm.chunked import head_products

@@ -26,6 +26,7 @@ from dew.nn.kernels import (
     grouped_launch,
     grouped_matmul,
     grouped_triton,
+    targets,
     tuning,
 )
 from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
@@ -363,7 +364,7 @@ def test_tritons_tile_counts_every_stage_where_its_mma_reads_shared_memory_async
         assert tile is not None
         step = launch.loaded(tile) * 4
         assert launch.staged_bytes(ba, tile, target) >= tile.stages * step
-        assert tile.stages * step <= generation.shared_budget(target)
+        assert tile.stages * step <= targets.shared_budget(target)
 
 
 def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_leaves_partial():
@@ -457,10 +458,10 @@ def test_a_paired_products_input_gradient_adds_its_parts_on_the_launch_its_plain
 
 
 UNSEEN = {
-    "ampere-class": generation.GpuTarget("sm80", "Unmeasured Ampere-class GPU", shared_limit=99 * 1024,
+    "ampere-class": targets.GpuTarget("sm80", "Unmeasured Ampere-class GPU", shared_limit=99 * 1024,
                                          multiprocessors=46, clock_hz=1.4e9, memory_bandwidth=0.45e12,
                                          host_links={}),
-    "hopper-class": generation.GpuTarget("sm90", "Unmeasured Hopper-class GPU", shared_limit=180 * 1024,
+    "hopper-class": targets.GpuTarget("sm90", "Unmeasured Hopper-class GPU", shared_limit=180 * 1024,
                                          multiprocessors=78, clock_hz=1.6e9, memory_bandwidth=2.4e12,
                                          host_links={}),
 }

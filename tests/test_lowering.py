@@ -16,8 +16,6 @@ from jax.experimental import pallas as pl
 from jax.sharding import Mesh
 
 from dew.nn.kernels.generation import (
-    TARGETS,
-    GpuTarget,
     assumed,
     chosen as kernel_choices,
     device_generation,
@@ -28,6 +26,7 @@ from dew.nn.kernels.generation import (
     triton_runs,
 )
 from dew.nn.kernels.lowered import custom_calls
+from dew.nn.kernels.targets import TARGETS, GpuTarget
 from dew.telemetry import instrumentation
 from dew.training import TrainerAdvanced
 from dew.training._lowering import kernel_report
@@ -630,7 +629,7 @@ def test_a_parts_gpu_facts_are_the_facts_its_kernels_read():
     alias alike) and for this process's device within `assumed`; its peaks read-only, a part Dew knows
     nothing of and a process whose device is no GPU refused."""
     import dew
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, targets
 
     target = generation.gpu_target("sm90")
     facts = dew.gpu_facts("sm90")
@@ -639,7 +638,7 @@ def test_a_parts_gpu_facts_are_the_facts_its_kernels_read():
     assert (facts.multiprocessors, facts.clock_hz, facts.memory_bandwidth, facts.l2_bytes,
             facts.shared_per_block, facts.registers, facts.instruction_families) == (
         target.multiprocessors, target.clock_hz, target.memory_bandwidth, target.l2_bytes,
-        generation.shared_budget(target), target.multiprocessor.registers, ("wgmma", "mma.sync"))
+        targets.shared_budget(target), target.multiprocessor.registers, ("wgmma", "mma.sync"))
     with generation.assumed("sm80"):
         assert dew.gpu_facts() == dew.gpu_facts("sm80")
     with pytest.raises(TypeError):
