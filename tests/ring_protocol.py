@@ -67,7 +67,7 @@ from jax._src.state import discharge, types as state_types
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend import core as jcore
 
-from dew.nn import derivatives
+from dew.nn import derivative_kinds
 from dew.nn.kernels.templates import across, after_walk, gathered, mosaic
 from dew.nn.programs import called
 
@@ -162,8 +162,8 @@ class _Interpreter:
             # count of them so far.
             self.decided += 1
             return [np.bool_(self.moves(self.thread, self.decided - 1))]
-        if name == "marked_call" and isinstance(params["kind"], derivatives.Rare):
-            # A rare span's verdict (a decided walk's, `derivatives.Rare`): the run's own (`programs`'
+        if name == "marked_call" and isinstance(params["kind"], derivative_kinds.Rare):
+            # A rare span's verdict (a decided walk's, `derivative_kinds.Rare`): the run's own (`programs`'
             # `rare`), each program's alike.
             return [np.bool_(self.rare)]
         if name == "mpmd_map":
@@ -1081,9 +1081,9 @@ def programs(kernel: Callable, *operands, threads: int, launch: int = 0, rare: b
              ) -> tuple[list[list[Event]], dict[str, int]]:
     """Each program of `kernel`'s `launch`-th Mosaic GPU launch (one the toolkit built, `mosaic.kernel`, in
     the order its trace makes them: a chained input gradient's flagged walk, then its bounded one) over
-    `operands`, of its `threads` warpgroups, its rare spans taken where `rare` (`derivatives.Rare`: a decided
-    walk's second), a role's own decisions at its steps where `moves(warpgroup, step)` says where given
-    (`after_walk.Stepwise`: a consumer's step moving its sums), else as `rare`: a warpgroup's events, or
+    `operands`, of its `threads` warpgroups, its rare spans taken where `rare` (`derivative_kinds.Rare`: a
+    decided walk's second), a role's own decisions at its steps where `moves(warpgroup, step)` says where
+    given (`after_walk.Stepwise`: a consumer's step moving its sums), else as `rare`: a warpgroup's events, or
     where it runs warp roles, each of its warps' in turn (`_Interpreter.programs`), by warpgroup index; and
     each barrier's arrivals a phase, by name: a barrier allocation's, or a shared `uint64`'s its inlined
     initialization states (`gathered.Initialized`).

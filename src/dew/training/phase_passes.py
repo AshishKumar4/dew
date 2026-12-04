@@ -556,7 +556,7 @@ def numerics_record() -> dict[str, JSON]:
     setting: "default" and "highest" under JAX's "highest" compute alike (row 13708)."""
     from dew.nn.kernels import generation
     from dew.nn.numerics import Numerics
-    from dew.nn.precision import effective_precision, precision_names
+    from dew.nn.precision_values import effective_precision, precision_names
     from dew.registry import to_record
 
     numerics = to_record(generation.numerics(), Numerics)

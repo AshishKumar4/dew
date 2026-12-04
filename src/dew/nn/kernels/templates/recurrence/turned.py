@@ -17,7 +17,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.algebra import scan
-from dew.nn.derivatives import KernelGlue, contracted
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted
 from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, scatter_rows
 from dew.nn.kernels.recurrence_algebra import suffix_sums, sums_before
 from dew.nn.precision import at_least_fp32, compensated_add, compensated_difference

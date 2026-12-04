@@ -58,7 +58,7 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._facts import Held
-from dew.nn import derivatives
+from dew.nn import derivative_kinds
 from dew.nn.kernels import generation
 from dew.nn.nested import nested
 from dew.nn.programs import RaggedLayout, entrywise, ragged_layout, with_equations
@@ -428,8 +428,8 @@ def _named_value(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
 def activation_name(equation: jcore.JaxprEqn, shape: tuple[int, ...] | None = None) -> str | None:
     """The gated activation replayed on a tile, never the marked body's kernel. For region discovery,
     require the stated tile shape; without one use the equation's output shape."""
-    kind = equation.params.get("kind") if equation.primitive is derivatives.marked_call_p else None
-    if isinstance(kind, derivatives.Activation) and kind.gated and len(equation.invars) == 2:
+    kind = equation.params.get("kind") if equation.primitive is derivative_kinds.marked_call_p else None
+    if isinstance(kind, derivative_kinds.Activation) and kind.gated and len(equation.invars) == 2:
         if shape is None:
             (out,) = equation.outvars
             shape = _shape(out)

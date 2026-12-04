@@ -243,7 +243,7 @@ def _declared_cube(declare: str):
     """The cube declared through `dew.nn.derivatives`' builder `declare` as a rule its numerics need as
     written (`Protected`), its rule the cube's own derivative (a backward over residuals, or a tangent), so
     every order it takes is the plain formula's."""
-    from dew.nn import derivatives
+    from dew.nn import derivative_kinds, derivatives
 
     def cube(x):
         return x * x * x
@@ -252,14 +252,14 @@ def _declared_cube(declare: str):
         def tangent(primals, tangents):
             [x], [dx] = primals, tangents
             return cube(x), 3 * x * x * dx
-        return getattr(derivatives, declare)(derivatives.Protected(), cube, tangent)
+        return getattr(derivatives, declare)(derivative_kinds.Protected(), cube, tangent)
 
     def forward(x):
         return cube(x), x
 
     def backward(x, cotangent):
         return (3 * x * x * cotangent,)
-    return getattr(derivatives, declare)(derivatives.Protected(), cube, forward, backward)
+    return getattr(derivatives, declare)(derivative_kinds.Protected(), cube, forward, backward)
 
 
 @pytest.mark.parametrize("declare", ["declared_derivative", "declared_tangent"])

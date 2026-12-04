@@ -21,7 +21,8 @@ from jax.sharding import PartitionSpec as P
 
 from dew.mesh import logical_spec
 from dew.nn.attention import AttentionImpl, dispatched_route, scaled_dot_product_attention
-from dew.nn.derivatives import KernelGlue, contracted
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend

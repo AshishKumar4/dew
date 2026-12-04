@@ -59,7 +59,8 @@ from jax.experimental.pallas.ops.tpu.splash_attention import (
 )
 
 from dew.nn.attention_kernels import SPLASH_BLOCK, SPLASH_LANES
-from dew.nn.derivatives import KernelGlue, contracted, with_gradients_formed
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, with_gradients_formed
 from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.options import program
 from dew.nn.kernels.templates import attention_algebra, product

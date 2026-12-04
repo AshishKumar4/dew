@@ -69,7 +69,8 @@ from dew.algebra import (
 )
 from dew.algebra.forms import Derived, Refused, aval, environment, evaluate, scalar_case_batch
 from dew.nn import float_bits, sharding
-from dew.nn.derivatives import Protected, contracted, declared_tangent
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.kernels.generation import symbolic_tangent
 from dew.nn.nested import nested
 from dew.nn.precision import (

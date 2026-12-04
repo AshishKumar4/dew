@@ -116,7 +116,7 @@ from dew.nn.kernels.templates.product import SCALE_DEPTH
 APPROX_MATH = False
 """Whether a GEMM launch compiles its special functions in the hardware's approximate forms
 (`mosaic.Family.kernel`'s `approx_math`): never, a product's prologue and epilogue held to their accurate
-forms (`emission.ACCURATE_FORMS`, which a fused region's price counts them in, `fused_gemm.priced`)."""
+forms (`operation_work.ACCURATE_FORMS`, which a fused region's price counts them in, `fused_gemm.priced`)."""
 
 MOVES = True
 """Dew: whether a GEMM launch's schedule moves registers between its roles (`mosaic.Family.kernel`'s

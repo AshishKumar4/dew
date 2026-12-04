@@ -26,7 +26,8 @@ from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
 from dew import _cache
-from dew.nn.derivatives import KernelGlue, Protected, contracted, declared_tangent, with_tangents_formed_at
+from dew.nn.derivative_kinds import KernelGlue, Protected
+from dew.nn.derivatives import contracted, declared_tangent, with_tangents_formed_at
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import holes, own_preset
 from dew.nn.residuals import Residual
@@ -87,7 +88,6 @@ from .kernels.templates import band
 from .kernels.xla_products import committed_context
 from .precision import (
     EXACT_FLOAT32,
-    asks_default_precision,
     at_least_fp32,
     at_precision,
     capped_logits,
@@ -98,6 +98,7 @@ from .precision import (
     float32_einsum,
     sums_in_float64,
 )
+from .precision_values import asks_default_precision
 from .sharding import SCORES, sequence_shards, varied_alike, varying_like
 from .visibility import window_sides
 

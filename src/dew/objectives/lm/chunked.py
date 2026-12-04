@@ -56,7 +56,8 @@ from dew.nn.categorical import (
     segment_log_partition,
     target_loss,
 )
-from dew.nn.derivatives import KernelGlue, Protected, contracted, with_gradients_formed
+from dew.nn.derivative_kinds import KernelGlue, Protected
+from dew.nn.derivatives import contracted, with_gradients_formed
 from dew.nn.kernels.generation import linear_tangent
 from dew.nn.precision import (
     added_to,

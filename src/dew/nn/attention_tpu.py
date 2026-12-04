@@ -13,7 +13,8 @@ from .attention_kernels import SPLASH_LANES
 from .attention_masks import repeat_kv_heads, structural_mask
 from .attention_parallel import four_dimensional, on_attention_shards, shard_heads
 from .documents import document_ids
-from .precision import asks_default_precision, at_precision
+from .precision import at_precision
+from .precision_values import asks_default_precision
 from .sharding import SCORES
 from .visibility import window_sides
 
