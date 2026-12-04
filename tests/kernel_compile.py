@@ -10,6 +10,7 @@ verdict on everything else.
 """
 
 import atexit
+import base64
 import contextlib
 import dataclasses
 import functools
@@ -31,6 +32,7 @@ from typing import Any, NamedTuple
 
 import apart_records
 import compile_evidence
+import compile_records
 import jax
 import jax.experimental.topologies as topologies
 import jax.numpy as jnp
@@ -498,11 +500,20 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
                       same=same["name"])
         return None
     # A process whose persistent compilation cache is on keeps it on here (JAX settles that once a
-    # process): a compile-only device's entry reads back as unloadable, with a warning, and compiles.
+    # process): a compile-only device's entry reads back as unloadable, with a warning, and compiles. Its
+    # record kept by what decides it (`compile_records`), so an unchanged program compiles once a toolchain.
     printing = _dumped(str(compiling)) if compiling is not None else contextlib.nullcontext()
+    mesh = _device(generation, expected.axes) if expected is not None else None
+
+    def compiled() -> dict:
+        executable = lowered.compile()
+        return {"thunks": [[name, base64.b64encode(proto).decode()]
+                           for name, proto in assembled.executable_thunks(executable)],
+                "route": None if mesh is None else _route(lowered, executable, mesh), "program": True}
+
     try:
         with printing:
-            executable = lowered.compile()
+            made = compile_records.kept(_record_key(lowered, generation, mesh), compiled)
     except jax.errors.JaxRuntimeError as error:
         asked = report.shared_asked(error)
         if asked is None:
@@ -513,17 +524,53 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     finally:
         if compiling is not None:
             _read_printed(compiling.glob("*.ptx"), modules)
-    thunks = assembled.executable_thunks(executable)
+    thunks = [(name, base64.b64decode(proto)) for name, proto in made["thunks"]]
     if directory is not None:
         record["binaries"] = _executable_binaries(thunks, modules, judge, decoded=decoded)
     if expected is not None:
-        record["route"] = _route(lowered, executable, _device(generation, expected.axes))
+        record["route"] = made["route"]
     record["thunks"] = [name for name, _ in thunks]
     if directory is not None:
         return None
     launched = [(name, kernel[1]) for name, proto in thunks
                 if (kernel := assembled.custom_kernel(proto)) is not None]
     return launched, triton_kernels(lowered)
+
+
+def _native_ptxas(generation: str) -> Path | None:
+    """The ptxas this process's Mosaic GPU assembles `generation`'s kernels with: its own CUDA build's
+    (`_ordered_builds`' first, `dew._devices.cuda_builds`), None where the generation runs none of them."""
+    native = [build for build in _ordered_builds(generation) if build in cuda_builds()]
+    return ptxas_of(native[0]) if native else None
+
+
+def _record_key(lowered, generation: str, mesh: Mesh | None, options: object = None) -> str:
+    """`compile_records.key` of `lowered`'s compile under `options` for the compile-only devices it targets
+    (their kinds) and, for a route, the mesh it is read over, its kernels assembled for `generation` by the
+    ptxas this process's Mosaic GPU compiles with (`_native_ptxas`)."""
+    devices = report.target_devices(lowered)
+    kinds = None if devices is None else [device.device_kind for device in devices]
+    shape = None if mesh is None else dict(mesh.shape)
+    return compile_records.key(lowered, options, (kinds, shape), _native_ptxas(generation), _arch(generation))
+
+
+@contextlib.contextmanager
+def _certifications_kept(generation: str) -> Iterator[None]:
+    """Within the block, each launch certification compiles alone (`report.compiling_alone`) read from its
+    kept record where one is (`compile_records`): its executable's thunks as compiled, which certification
+    reads its kernels' binaries from afresh (`report._launch_binaries`), its PTX printed again as the compile
+    printed it; else compiled and kept."""
+
+    def compiled_alone(lowered, compiled: Callable) -> list[tuple[str, bytes]]:
+        def made() -> dict:
+            return {"thunks": [[name, base64.b64encode(proto).decode()] for name, proto in compiled(lowered)]}
+
+        stated = _record_key(lowered, generation, None, report.targeted(lowered, None))
+        kept = compile_records.kept(stated, made)
+        return [(name, base64.b64decode(proto)) for name, proto in kept["thunks"]]
+
+    with report.compiling_alone(compiled_alone):
+        yield
 
 
 def _executable_binaries(thunks: list[tuple[str, bytes]], modules: Mapping[str, str],
@@ -1130,7 +1177,8 @@ def _run(case, generation: str, record: dict, build: str, *,
     with (tempfile.TemporaryDirectory(prefix="dew-mosaic-") as directory, _cache.uncached(),
           tempfile.TemporaryDirectory(prefix="dew-verdicts-") as verdicts,
           tuning.verdicts_kept_in(verdicts), _judged(build, judge)):
-        _compiled(case, generation, record, directory, earlier=earlier, judge=judge)
+        with _certifications_kept(generation):
+            _compiled(case, generation, record, directory, earlier=earlier, judge=judge)
         _read_kernels(record, generation, build, judge)
     record["build"] = build
 
