@@ -6,7 +6,7 @@ derived as it was built by `tools/derived_catalogue.py`, or one a site built), a
 
 A derivation is a pure function of what it reads: its declaration's traced program (its structural digest,
 `terms.jaxpr_digest`, and its captured constants' values), its walked axes, its tile's shapes and dtypes,
-its numerics' class and limits, the context its forms are priced and traced in (`derive.context`), the rule
+its numerics' class and limits, the context its forms are priced and traced in (`setting.context`), the rule
 sets it saturates with (by name, each as the source registers it, immutable, `rules.sourced`; a set
 registered at run time stores nothing), the algebra's code (`dew._code.code_digest`) and egglog's and JAX's
 versions, each its exact build's (Dew's patched egglog build where pyproject.toml pins one, upstream's
@@ -21,7 +21,7 @@ its axes' names and types and none of their sizes (`terms.unsized`), beside its 
 each output, opaque input and shaped term, its parameter slots normalized): a derivation reads whether an axis
 is explicit or manual (`terms.unplaced_equation`, a tangent sum's add), never its size, so a run on one device
 and one on eight read one entry (its forms in a process, which hold their mesh's avals, are kept per mesh,
-`derive.context`). Written whole (`dew._files.write_atomically`) and read back exactly: each chosen term
+`setting.context`). Written whole (`dew._files.write_atomically`) and read back exactly: each chosen term
 through the Term language's constructors (`CONSTRUCTORS`, `get_callable_args`), its arguments as their
 literals, a vector as written (egglog writes it typed or not, each a term of its own), each term once in a
 table its forms index (`_Writer`: a term its forms share is written once); the parameters, literals and shapes

@@ -40,7 +40,7 @@ from egglog import (
 )
 
 from dew._cache import ALGEBRA
-from dew.algebra import cost, engine, forms, records, rules, terms, walks
+from dew.algebra import cost, engine, forms, records, rules, setting, terms, walks
 from dew.algebra.cost import Work
 from dew.algebra.extract import Level
 from dew.algebra.forms import Refused
@@ -210,7 +210,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     emitted = [index for index in range(len(roots)) if index not in carried]
     facts = seq(rules.FACTS.saturate(), CARRYING.saturate())
     admitted = (CARRIED,) if rules.admits(CARRIED) else ()
-    schedule = cost.fused(cost.target())
+    schedule = cost.fused(setting.target())
     # The extractor oracle where it is on (`Passes.checked`), as every derivation's (`derive._derived`).
     checked = ALGEBRA.value.checked
     # Its saturation's rule sets declared once a thread (`engine.fresh_graph`).

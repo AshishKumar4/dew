@@ -20,7 +20,7 @@ from jax._src import core as jax_core
 
 from dew import _cache
 from dew._facts import Held
-from dew.algebra import derive as derivation, engine, records, rules, terms
+from dew.algebra import derive as derivation, engine, records, rules, setting, terms
 from dew.algebra.forms import Accumulated, Added, Derived, Merged, Refused, bound
 from dew.algebra.terms import Term
 from dew.nn.precision import float32_dot_general
@@ -235,9 +235,10 @@ def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: eng
     held: collections.OrderedDict = collections.OrderedDict()
     classes: collections.OrderedDict[Hashable, Held[dict | None]] = collections.OrderedDict()
 
-    def derived_at(keyed: tuple) -> derivation._Forms:
+    def derived_at(keyed: tuple, context: tuple) -> derivation._Forms:
         shapes = {name: (shape, dtype) for name, shape, dtype in keyed}
-        made = derivation._derived(declaration, names, walked_axes, shapes, accurate, saturation, classes)
+        made = derivation._derived(declaration, names, walked_axes, shapes, accurate, saturation,
+                                   context=context, target=setting.target(), classes=classes)
         records.record_rewrite(made.report)
         return made
 
@@ -246,8 +247,9 @@ def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: eng
         # shape's forms were derived derives them afresh, as a program's windows do (`program._deriving`);
         # held through `_cache.holding`, the latest `derive.FORMS_HELD`.
         keyed = tuple((name, tuple(shapes[name][0]), np.dtype(shapes[name][1])) for name in names)
-        return _cache.holding(held, (derivation.context(), rules.admitted_names(accurate), keyed),
-                              lambda: derived_at(keyed), derivation.FORMS_HELD)
+        context = setting.context()
+        return _cache.holding(held, (context, rules.admitted_names(accurate), keyed),
+                              lambda: derived_at(keyed, context), derivation.FORMS_HELD)
 
     def shaped(values):
         return {name: (value.shape, value.dtype) for name, value in values.items()}
