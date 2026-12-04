@@ -7,7 +7,6 @@ import json
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 from gate_cases import a_product_draw, cancelling, cancelling_draw, found, sharded_site
 from reference_error import assert_as_exact
@@ -20,8 +19,7 @@ def test_a_sharded_sites_map_tasks_size_its_cancelling_rows_and_its_judge_runs_n
     """A site whose truth holds a row of float64 zero (`cancelling`) sized by its terms by default
     (`_cancelling_terms`) is so in each map task (DRAWS), which runs the truth on its first draw to find
     them, and its records carry each row's size; its judge (POOL) reads them, running no truth at all, and
-    judges as the site does whole over the same draws (its first look's): on par admitted, a leaked term
-    refused alike."""
+    judges as the site does whole: on par admitted, a leaked term refused alike."""
     truths = []
 
     def counted(x, w):
@@ -37,7 +35,7 @@ def test_a_sharded_sites_map_tasks_size_its_cancelling_rows_and_its_judge_runs_n
             return len(truths)
         return run
 
-    drawn, judged = sharded_site(monkeypatch, tmp_path / "on par", [(0, 8), (8, 16)],
+    drawn, judged = sharded_site(monkeypatch, tmp_path / "on par", [(0, 40), (40, 80)],
                                  site(cancelling(split=True), "on par"))
     assert all(count >= 1 for count in drawn), "each map task sizes its rows from the truth"
     assert judged == 0, "a judge runs no truth"
@@ -47,28 +45,18 @@ def test_a_sharded_sites_map_tasks_size_its_cancelling_rows_and_its_judge_runs_n
         assert_as_exact(cancelling(split=True, leak=True), cancelling(split=False), cancelling_draw,
                         "leaked", seeds=16, truth_fn=counted)
     with pytest.raises(GateFailure) as pooled:
-        sharded_site(monkeypatch, tmp_path / "leaked", [(0, 8), (8, 16)],
+        sharded_site(monkeypatch, tmp_path / "leaked", [(0, 40), (40, 80)],
                      site(cancelling(split=True, leak=True), "leaked"))
     # The judge, the last to run, ran no truth before it refused.
     assert truths == [], "a judge runs no truth"
     assert sorted(found(pooled.value)) == sorted(found(whole.value))
 
 
-def whole_numbers(seed):
-    """A product's operands of small whole numbers, which its float32 product and its float64 truth hold
-    exactly: a reference equal to float64 on every seed."""
-    rng = np.random.default_rng([2611, seed])
-    return (jnp.asarray(rng.integers(-8, 9, (16, 64)), jnp.float32),
-            jnp.asarray(rng.integers(-8, 9, (64, 8)), jnp.float32))
-
-
 def test_a_site_sharded_across_map_tasks_is_judged_by_their_pooled_draws_as_whole(tmp_path, monkeypatch):
     """armada's map and judge (`DRAWS`, `POOL`): a site whose seeds are sharded across map tasks, each writing
     its draws and judging nothing, is judged over their pooled draws as it is when it draws them itself: a
-    product on par passes, and a bfloat16 one fails at its first look with the same findings; a pool that
-    stops short of a look the site needs, or holds a gap, is refused, never judged. A site its first look
-    leaves undecided (a reference exact on every seed, which a later seed may not be) asks for its next
-    look's seeds, and over every seed judges as a site that drew them all."""
+    product on par passes, and a bfloat16 one fails with the same findings; a pool that stops short of a
+    stage's seeds, or holds a gap, is refused, never judged."""
     import map_judge
     from map_judge import DRAWS, POOL, RECORDS, PoolRefused
 
@@ -79,40 +67,32 @@ def test_a_site_sharded_across_map_tasks_is_judged_by_their_pooled_draws_as_whol
     def halved(x, w):
         return (x.astype(jnp.bfloat16) @ w.astype(jnp.bfloat16)).astype(jnp.float32)
 
-    def held(dew, label, shards):
-        sharded_site(monkeypatch, tmp_path / label, shards,
-                     lambda: assert_as_exact(dew, jnp.matmul, whole_numbers, label, seeds=16))
-
     judged(jnp.matmul, "on par", [(0, 30), (30, 80)])
     with pytest.raises(GateFailure) as whole:
         assert_as_exact(halved, jnp.matmul, a_product_draw, "halved", seeds=16)
     with pytest.raises(GateFailure) as pooled:
-        judged(halved, "halved", [(0, 8), (8, 16), (8, 16)])
+        judged(halved, "halved", [(0, 40), (40, 80), (40, 80)])
     assert sorted(found(pooled.value)) == sorted(found(whole.value))
     with pytest.raises(PoolRefused) as short:
-        held(halved, "held, short", [(0, 16)])
+        judged(halved, "halved, short", [(0, 16)])
     with pytest.raises(PoolRefused) as gapped:
         judged(halved, "halved, with a gap", [(0, 8), (16, 80)])
     assert (short.value.held, gapped.value.held) == (16, 8)
-    # A judge that asks for its later seeds (LATER): over its first look's seeds alone it passes where that
-    # look passes, decides where it decides, and where it leaves the site undecided asks for its next look's,
-    # writing its ask; over every seed it judges as a site that drew them all.
+    # A judge that asks for its later seeds (LATER): over its first stage's seeds alone it passes where that
+    # stage passes, and where it finds something asks for the second stage's, writing its ask; over every
+    # seed it judges as a site that drew them all.
     from map_judge import LATER, LaterUnits
     asked = tmp_path / "later.json"
     monkeypatch.setenv(LATER, str(asked))
-    judged(jnp.matmul, "on par, its first look", [(0, 16)])
-    with pytest.raises(GateFailure):
-        judged(halved, "halved, its first look", [(0, 16)])
+    judged(jnp.matmul, "on par, its first stage", [(0, 16)])
     assert not asked.exists()
     with pytest.raises(LaterUnits):
-        held(halved, "held, its first look", [(0, 16)])
-    assert (json.loads(asked.read_text())["from"], json.loads(asked.read_text())["to"]) == (16, 32)
-    with pytest.raises(GateFailure) as alone:
-        assert_as_exact(halved, jnp.matmul, whole_numbers, "held", seeds=16)
-    with pytest.raises(GateFailure) as every:
-        held(halved, "held", [(0, 16), (16, 56), (56, 80)])
-    assert sorted(found(every.value)) == sorted(found(alone.value))
-    assert "exact reference" in {finding.rule for finding in every.value.findings}
+        judged(halved, "halved, its first stage", [(0, 16)])
+    assert (json.loads(asked.read_text())["from"], json.loads(asked.read_text())["to"]) == (16, 80)
+    with pytest.raises(GateFailure) as both:
+        sharded_site(monkeypatch, tmp_path / "both stages", [(0, 16), (16, 56), (56, 80)],
+                     lambda: assert_as_exact(halved, jnp.matmul, a_product_draw, "halved", seeds=16))
+    assert sorted(found(both.value)) == sorted(found(whole.value))
     monkeypatch.delenv(LATER)
     # Two tests' sites of one label, their records under one pool: each judge pools its own test's alone.
     def as_test(test, dew, *, records=None, pool=None):
@@ -173,9 +153,8 @@ def test_a_judge_judges_a_tests_sites_from_its_map_tasks_records_alone(tmp_path,
     """A sharded test's judge (POOL) judges the sites its map tasks' manifests name from their records,
     none of its body run (`judged_from_records`): a product on par passes and a bfloat16 one fails with the
     findings the body's own judge finds; a test whose body expects its site's failure runs its body; a pool
-    missing one map task's draws its site's next look needs (a reference exact on every seed, which leaves
-    a look undecided), short of the declared seeds, or drawn at another commit is refused naming the
-    record, never judged."""
+    missing one map task's draws, short of the first stage's seeds, or drawn at another commit is refused
+    naming the record, never judged."""
     import map_judge
     from check1_judge import judged_from_records
     from check1_wire import DRAWS, POOL, RECORDS
@@ -187,10 +166,10 @@ def test_a_judge_judges_a_tests_sites_from_its_map_tasks_records_alone(tmp_path,
     def halved(x, w):
         return (x.astype(jnp.bfloat16) @ w.astype(jnp.bfloat16)).astype(jnp.float32)
 
-    def body(dew, draw=a_product_draw):
-        assert_as_exact(dew, jnp.matmul, draw, "a product", seeds=16)
+    def body(dew):
+        assert_as_exact(dew, jnp.matmul, a_product_draw, "a product", seeds=16)
 
-    def mapped(root, dew, shards, *, expecting: bool = False, draw=a_product_draw):
+    def mapped(root, dew, shards, *, expecting: bool = False):
         """The test's body as each map task runs it, then its manifest written, as conftest writes it; a body
         `expecting` its site's failure says it decides the verdict itself (`judged_in_its_body`)."""
         for index, (start, stop) in enumerate(shards):
@@ -198,7 +177,7 @@ def test_a_judge_judges_a_tests_sites_from_its_map_tasks_records_alone(tmp_path,
             monkeypatch.setenv(RECORDS, str(root / str(index)))
             if expecting:
                 map_judge.judged_in_its_body("a product")
-            body(dew, draw)
+            body(dew)
             map_judge.manifested(test)
         monkeypatch.delenv(DRAWS)
         monkeypatch.delenv(RECORDS)
@@ -232,14 +211,12 @@ def test_a_judge_judges_a_tests_sites_from_its_map_tasks_records_alone(tmp_path,
     mapped(tmp_path / "expected", halved, [(0, 40), (40, 80)], expecting=True)
     assert not judged(tmp_path / "expected", lambda: judged_from_records(test))
     assert judged(tmp_path / "expected", expecting_the_failure)
-    # One map task's draws missing where the site's next look needs them, or the declared seeds short:
-    # refused, naming what the pool holds.
-    mapped(tmp_path / "held", halved, [(0, 40), (40, 80)], draw=whole_numbers)
-    for path in (tmp_path / "held" / "1").glob("*.pkl"):
+    # One map task's draws missing, or the first stage's seeds short: refused, naming what the pool holds.
+    for path in (tmp_path / "halved" / "1").glob("*.pkl"):
         if ".manifest." not in path.name:
             path.unlink()
     with pytest.raises(PoolRefused) as short:
-        judged(tmp_path / "held", lambda: judged_from_records(test))
+        judged(tmp_path / "halved", lambda: judged_from_records(test))
     assert short.value.held == 40
     mapped(tmp_path / "few", jnp.matmul, [(0, 8)])
     with pytest.raises(PoolRefused) as few:

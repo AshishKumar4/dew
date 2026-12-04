@@ -810,15 +810,15 @@ def test_site():
     assert row["first_failure"].partition(":")[0].rpartition(".")[2] == "PoolRefused"
 
 
-def test_a_judge_asks_for_its_later_draws_only_where_its_first_look_leaves_it_undecided(ci, tmp_path,
-                                                                                         monkeypatch):
-    """Check 1 as armada runs a site with later map tasks: the first map task draws the declared seeds, and
-    the judge over them alone passes where its first look passes and fails where it decides a failure, its
-    row asking nothing either way, and where its first look leaves the site undecided writes its ask for the
-    next look's seeds (LATER, `ask_later`) and its row is red and asks for more (armada's `more`); once the
-    later map tasks have drawn, the judge over them all judges as one that drew every seed (Main, 2026-11-02:
-    the later draws read only where the first leave the site undecided)."""
-    out = site_checkout(tmp_path, GATED + UNDECIDED)
+def test_a_judge_asks_for_its_later_draws_only_where_its_first_stage_finds_something(ci, tmp_path,
+                                                                                     monkeypatch):
+    """Check 1 as armada runs a site with later map tasks: the first stage's map task draws the declared
+    seeds, and the judge over them alone passes where the first stage passes, its row green and asking
+    nothing, and where it finds something writes its ask (LATER, `ask_later`) and its row is red and asks
+    for more (armada's `more`); once the later map tasks have drawn, the judge over them all judges as one
+    that drew every seed (Main, 2026-11-02: the second stage drawn every run, read only where the first
+    found something)."""
+    out = site_checkout(tmp_path, GATED)
     entries = planned(ci)
 
     def judged(test: str, drawn: list[dict]) -> dict:
@@ -831,25 +831,21 @@ def test_a_judge_asks_for_its_later_draws_only_where_its_first_look_leaves_it_un
         [row] = json.loads(out.read_text())["rows"]
         return row
 
-    def failure(row: dict) -> str:
-        return (row.get("first_failure") or "").partition(":")[0].rpartition(".")[2]
-
-    for test in ("test_on_par", "test_halved", "test_undecided"):
+    for test in ("test_on_par", "test_halved"):
         judge = entries[ci.site_task("3.12", "tests/test_site.py", test)]
         maps = [entries[name] for name in judge["after"]]
-        assert [entry.get("later", False) for entry in maps][:2] == [False, True]
+        assert [entry.get("later", False) for entry in maps] == [False, True, True]
         first = judged(test, maps[:1])
         if test == "test_on_par":
             assert (first["exitCode"], first.get("more")) == (0, None)
             continue
-        if test == "test_halved":
-            assert (first["exitCode"], first.get("more"), failure(first)) == (1, None, "GateFailure")
-            continue
-        assert (first["exitCode"], first.get("more"), failure(first)) == (1, True, "LaterUnits")
-        asked = json.loads((tmp_path / ".verdict/judge-test_undecided/check1-later.json").read_text())
-        assert (asked["from"], asked["to"]) == (8, 16)
+        assert (first["exitCode"], first.get("more")) == (1, True)
+        assert first["first_failure"].partition(":")[0].rpartition(".")[2] == "LaterUnits"
+        asked = json.loads((tmp_path / ".verdict/judge-test_halved/check1-later.json").read_text())
+        assert (asked["from"], asked["to"]) == (16, 80)
         whole = judged(test, maps)
-        assert (whole["exitCode"], whole.get("more"), failure(whole)) == (1, None, "Inconclusive")
+        assert (whole["exitCode"], whole.get("more")) == (1, None)
+        assert whole["first_failure"].partition(":")[0].rpartition(".")[2] == "GateFailure"
 
 
 GATED = f"""import sys
@@ -880,8 +876,9 @@ def test_on_par():
 def test_halved():
     assert_as_exact(halved, jnp.matmul, draw, "a halved product", seeds=16)
 """
-"""Two check-1 sites of 16 seeds, each a map task of 40: a product on par, which its first look passes, and a
-halved one, which its first look fails."""
+"""Two check-1 sites of 16 seeds, each a map task of 40: a product on par, which its first stage decides,
+and a halved one, which its first stage finds something in, so its judge asks for its second stage and then
+fails it."""
 
 
 UNDECIDED = """
@@ -911,7 +908,7 @@ def test_undecided():
 """
 """`GATED`'s file's third site: a product rounded once to float32 (its error the same on every host), its
 arm's error that reference's 0.8 or 2.4 times as each draw's inputs choose, about PARITY pooled and spread
-across its 8 seeds and its looks' 40, which check 1 leaves undecided (Inconclusive)."""
+across its 8 seeds and its second stage's 40, which check 1 leaves undecided (Inconclusive)."""
 
 
 INLINE_SITE = SITE.replace(
@@ -1013,13 +1010,13 @@ def test_a_site_whose_whole_run_may_not_fit_a_task_keeps_its_map_tasks_and_judge
 @pytest.mark.parametrize("test", ["test_on_par", "test_halved", "test_undecided"])
 def test_a_check1_site_run_inline_judges_as_its_map_tasks_and_judge_do(ci, tmp_path, monkeypatch, test):
     """Check 1 itself (tests/reference_error.py) run inline and as map tasks and a judge over every seed, on
-    the same draws, with the same verdict: a product on par passes at its first look; a halved one fails
-    there, inline and pooled alike (the pooled judge's rows read over every draw its map tasks drew, the
-    inline run's over the look it stopped at); and a product whose error is about PARITY the reference's,
-    spread by draw (`UNDECIDED`), draws its later looks inline as its later map tasks do and is left
-    undecided (Inconclusive) either way, all on one host's draws. The inline task's verdict stands under a
-    supervisor whose own environment names draws, records, a pool, an ask and a stages log
-    (`running.site_child`): inherited, a draw would have made it a map task's run, which passes."""
+    the same draws, with the same verdict and the same finding: a product on par passes at its first stage;
+    a halved one, which its first stage finds something in, draws its second stage inline as its later map
+    tasks do and fails it; and a product whose error is about PARITY the reference's, spread by draw
+    (`UNDECIDED`), is left undecided (Inconclusive) either way, all on one host's draws. The inline task's
+    verdict stands under a supervisor whose own environment names draws, records, a pool, an ask and a
+    stages log (`running.site_child`): inherited, a draw would have made it a map task's run, which
+    passes."""
     out = site_checkout(tmp_path, GATED + UNDECIDED)
     sharded = planned(ci)
     judge = sharded[ci.site_task("3.12", "tests/test_site.py", test)]
@@ -1038,8 +1035,8 @@ def test_a_check1_site_run_inline_judges_as_its_map_tasks_and_judge_do(ci, tmp_p
                 inherited.setenv(name, value)
             assert entry_task(ci, monkeypatch, inline, out) == 0
         [row] = json.loads(out.read_text())["rows"]
-        assert (row["name"], row["exitCode"], (row.get("first_failure") or "").partition(":")[0]) == (
-            pooled["name"], pooled["exitCode"], (pooled.get("first_failure") or "").partition(":")[0])
+        assert (row["name"], row["exitCode"], row.get("first_failure")) == (
+            pooled["name"], pooled["exitCode"], pooled.get("first_failure"))
     failed = (pooled.get("first_failure") or "").partition(":")[0].rpartition(".")[2]
     assert failed == {"test_on_par": "", "test_halved": "GateFailure", "test_undecided": "Inconclusive"}[test]
 
@@ -1048,10 +1045,10 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
         ci, tmp_path, monkeypatch, cache_worker):
     """Check 1 as armada runs a site with the test cache on, each task recording its row on its class: a
     judge that needed its later map tasks (it asked for them, then judged them all) says so in its row, and
-    the next plan of its file, its inputs changed, draws them in the first wave beside its first look's, the
-    judge then asking for nothing; a site its first look decided keeps them later. The undecided site's judge
-    is red, its record keyed by nothing, and the plan reads it all the same."""
-    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker, GATED + UNDECIDED)
+    the next plan of its file, its inputs changed, draws them in the first wave beside its first stage's, the
+    judge then asking for nothing; a site its first stage decided keeps them later. The halved site's judge is
+    red, its record keyed by nothing, and the plan reads it all the same."""
+    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker, GATED)
 
     def judged(test: str, drawn: list[dict], entries: dict[str, dict], run: str) -> dict:
         inputs = tmp_path / f".verdict/inputs-{run}-{test}-{len(drawn)}"
@@ -1070,23 +1067,22 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
         return [entry.get("later", False) for entry in maps(entries, test)]
 
     entries = planned(ci)
-    assert waves(entries, "test_on_par") == [False, True, True]
-    assert waves(entries, "test_undecided") == [False, True]
+    assert waves(entries, "test_on_par") == waves(entries, "test_halved") == [False, True, True]
     first = judged("test_on_par", maps(entries, "test_on_par")[:1], entries, "first")
     assert (first["exitCode"], first.get("check1_later")) == (0, False)
-    undecided = maps(entries, "test_undecided")
-    asked = judged("test_undecided", undecided[:1], entries, "first")
+    halved = maps(entries, "test_halved")
+    asked = judged("test_halved", halved[:1], entries, "first")
     assert (asked["exitCode"], asked.get("more"), asked.get("check1_later")) == (1, True, True)
-    whole = judged("test_undecided", undecided, entries, "first")
+    whole = judged("test_halved", halved, entries, "first")
     assert (whole["exitCode"], whole.get("more"), whole.get("check1_later")) == (1, None, True)
-    # The file changed, so both sites run again: the undecided site's later draws are in the first wave.
+    # The file changed, so both sites run again: the halved site's later draws are in the first wave.
     source = tmp_path / "tests/test_site.py"
     source.write_text(source.read_text() + "\nCHANGED = 1\n")
     again = planned(ci)
-    assert (waves(again, "test_on_par"), waves(again, "test_undecided")) == ([False, True, True],
-                                                                             [False, False])
+    assert (waves(again, "test_on_par"), waves(again, "test_halved")) == ([False, True, True],
+                                                                          [False, False, False])
     # Its judge over them all asks for nothing, and judges as the one that asked did.
-    eager = judged("test_undecided", maps(again, "test_undecided"), again, "again")
+    eager = judged("test_halved", maps(again, "test_halved"), again, "again")
     assert (eager["exitCode"], eager.get("more"), eager.get("check1_later")) == (1, None, True)
     assert eager["first_failure"].partition(":")[0] == whole["first_failure"].partition(":")[0]
 
