@@ -37,12 +37,15 @@ def estimate(flops: float, *arrays, transcendentals: float = 0) -> pl.CostEstima
                            bytes_accessed=stored(*arrays))
 
 
-def stored(*arrays) -> int:
-    """The bytes `arrays` take in memory, each once (`resources.stored_bytes`: a packed dtype's two elements a
-    byte); a semaphore's or a barrier's none, an extended dtype of no data (a GEMM's tail flags)."""
-    from dew.nn.kernels.templates import resources
+def stored_bytes(shape: tuple, dtype) -> int:
+    """The bytes an array of `shape` and `dtype` takes in memory, a packed dtype's two elements a byte."""
+    return math.prod(shape) * jax.dtypes.itemsize_bits(dtype) // 8
 
-    return int(sum(resources.stored_bytes(array.shape, array.dtype) for array in arrays
+
+def stored(*arrays) -> int:
+    """The bytes `arrays` take in memory, each once (`stored_bytes`: a packed dtype's two elements a byte); a
+    semaphore's or a barrier's none, an extended dtype of no data (a GEMM's tail flags)."""
+    return int(sum(stored_bytes(array.shape, array.dtype) for array in arrays
                    if not jnp.issubdtype(array.dtype, jax.dtypes.extended)))
 
 
