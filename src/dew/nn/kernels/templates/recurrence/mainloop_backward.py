@@ -47,6 +47,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     role_tiles,
     sequence_live,
     sequence_walk,
+    stacks_parts,
     staging_tiles,
     stream_blocks,
     stream_tile,
@@ -716,7 +717,8 @@ def _reverse_operands(call: Call) -> tuple[Operand, Operand, Operand]:
     held = dataclasses.replace(call.held, rows=call.rows)
     if call.per_key:
         return held, held, call.given
-    return call.given, held, Operand(call.rows, 2 if held.parts == 1 else held.parts, jnp.dtype(jnp.float32))
+    return call.given, held, Operand(call.rows, 2 if held.parts == 1 else held.parts, jnp.dtype(jnp.float32),
+                                     stacked=stacks_parts(call.family))
 
 
 def _coarse_reads(call: Call) -> bool:

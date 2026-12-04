@@ -483,6 +483,45 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
                          documents=documents, length=LENGTH, seeds=marked_seeds(request) if shards else 8)
 
 
+@INTERPRETS
+@pytest.mark.parametrize("form", ["rated", "turned"])
+def test_an_fp32_calls_scores_cancelling_in_their_leading_parts_train_as_the_recurrence_interpreted(form):
+    """An fp32 call under the accurate forms whose queries are multiples of one direction and whose keys are
+    projected off it in fp32, so every query-key product (the scores', and the memory's through the keys it
+    holds) cancels to a residual of its roundings: the products' leading parts cancel and their lower orders,
+    each order's terms in one accumulator (`Family.apart`'s `grouped`, row 15347), carry the result. Output,
+    final memory and every operand's gradient on par with the recurrence a token at a time from float64
+    (check 1), as the drawn calls are (the test above)."""
+    from test_recurrence_chunk import assert_packed_on_par, token_by_token
+    from test_recurrence_mosaic import LENGTH, TURNED, hooked_draw
+    from test_recurrence_stability import SITES
+
+    hooks = TURNED if form == "turned" else SITES[form]
+
+    def on(operands, starts=None):
+        return chunk_on("mosaic_gpu", hooks, dataclasses.replace(operands, starts=starts))
+
+    def recurred(operands, starts=None):
+        if hooks.ranks > 1:
+            return chunk_on("xla", hooks, dataclasses.replace(operands, starts=starts))
+        return token_by_token(hooks, dataclasses.replace(operands, starts=starts))
+
+    def drawn(seed):
+        (operands,) = hooked_draw(hooks, packed=False, seed=seed)
+        query, key = operands.query, operands.key
+        # One direction: the first token's query of each head; every query a multiple of it, every key with
+        # its component along it removed in fp32 (a residual of the projection's roundings left).
+        direction = query[:, :1]
+        query = direction * jnp.linspace(0.5, 2.0, query.shape[1], dtype=query.dtype)[None, :, None, None]
+        along = jnp.sum(key * direction, axis=-1, keepdims=True) / jnp.sum(direction * direction, axis=-1,
+                                                                            keepdims=True)
+        operands = dataclasses.replace(operands, query=query, key=(key - along * direction).astype(key.dtype))
+        return operands, cotangents(operands, seed)
+
+    assert_packed_on_par(formed("accurate", on), recurred, drawn, f"{form} fp32 cancelling scores",
+                         packed=False, documents=(), length=LENGTH, seeds=8)
+
+
 @COMPILES_ON_CPU
 def test_an_fp32_turned_training_step_certifies_on_h100():
     """Mamba-3's turned form (`TURNED`) in fp32 lowers and certifies its training gradient on a compile-only

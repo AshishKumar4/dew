@@ -1336,16 +1336,25 @@ class Issuer[Accumulator](abc.ABC):
                 acc, left[i], right[j], support=support)
         return acc
 
-    def apart(self, shape: tuple[int, int], left: tuple, right: tuple, interpret: bool) -> jax.Array:
+    def apart(self, shape: tuple[int, int], left: tuple, right: tuple, interpret: bool, *,
+              grouped: bool = False) -> jax.Array:
         """The products of `left`'s and `right`'s parts (`issued`'s), each into its own fresh fp32
         accumulator of `shape` (`summed`), added left to right in `product.terms`' order, so the smallest
         meet first: a tensor core's accumulation truncates (mma.sync's), so a part accumulated onto a larger
-        one loses its last bit where a sum rounds it."""
-        def issue(i: int, j: int, acc: Accumulator) -> Accumulator:
-            return self.products(acc, left[i], right[j])
+        one loses its last bit where a sum rounds it. `grouped`, the products of one order (`product.orders`:
+        the parts' orders summing alike, terms of one magnitude) share an accumulator, three for three
+        parts' six: a term accumulated onto its own order's loses its last bit at that order, 2^-8 and 2^-16
+        of the leading one's for three bf16 parts, far below the result's own fp32 rounding, where six fresh
+        sums held an fp32 output's registers past its cap (row 15347)."""
+        def issue(terms: tuple, acc: Accumulator) -> Accumulator:
+            for i, j in terms:
+                acc = self.products(acc, left[i], right[j])
+            return acc
 
-        return functools.reduce(jnp.add, (self.summed(shape, functools.partial(issue, i, j))
-                                          for i, j in product.terms(len(left), len(right))))
+        groups = (product.orders(len(left), len(right)) if grouped
+                  else tuple((term,) for term in product.terms(len(left), len(right))))
+        return functools.reduce(jnp.add, (self.summed(shape, functools.partial(issue, terms))
+                                          for terms in groups))
 
     @abc.abstractmethod
     def register_products(self, acc: Accumulator, parts, rhs) -> Accumulator:
