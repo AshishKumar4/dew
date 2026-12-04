@@ -25,7 +25,13 @@ from jax.experimental import multihost_utils
 
 from dew import communicators
 from dew._cache import enable_compilation_cache, persist_compilations
-from dew._coordination import broadcast_from_process_zero, end_pool_on_failure, pool_size, preemption_service
+from dew._coordination import (
+    broadcast_from_process_zero,
+    end_pool_on_failure,
+    from_every_process,
+    pool_size,
+    preemption_service,
+)
 from dew._devices import (
     DEW_SHARE,
     FRACTIONS,
@@ -42,7 +48,7 @@ from dew._devices import (
     xla_flag,
 )
 from dew._logging import configure as configure_logging
-from dew._pool import PREEMPTED_EXIT, joins_pool, refuse_idle_gpus, runs_on_gpu, slurm_tasks_here
+from dew._pool import PREEMPTED_EXIT, joins_pool, refuse_idle_gpus, runs_on_gpu, share_host, slurm_tasks_here
 from dew.clusters import ClusterEnvironment, Joining, Scheduler, detected_environment
 from dew.training import faults
 
@@ -311,6 +317,9 @@ def _joined() -> None:
     # wandb init and their model builds, and one that arrives late
     # dies in gloo before the run can report it.
     multihost_utils.sync_global_devices("dew process pool joined")
+    # Its share of its host, while every process is in lockstep: what sizes its loading's workers and its
+    # pools (`dew.data.dataset.Host.current`).
+    share_host(from_every_process)
 
 
 class Preempted(SystemExit):

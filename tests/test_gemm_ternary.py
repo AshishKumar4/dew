@@ -702,46 +702,45 @@ def test_packed_products_hold_extreme_scales_forward_and_backward():
     w_cot_mat = jnp.zeros((256, 64), jnp.float32).at[0, 0].set(1.0).at[0, 1].set(-1.0)
     huge = jnp.float32(2.0 ** 126)
     ternary = formats.TernaryWeights.of(w_cot_mat, scale=jnp.float32(1.0))
-    products = [
-        *((functools.partial(gemm.ternary_weight_product, weights=dataclasses.replace(ternary, scale=huge),
-                             quantize_activations=quantized), (quantized, "ternary"))
-          for quantized in (True, False)),
-    ]
     eye = jnp.zeros((256, 64), jnp.float32).at[0, 0].set(1.0).at[1, 1].set(1.0)
     unit = jnp.float32(1.0)
-    separate = (
-        (functools.partial(gemm.ternary_weight_product, weights=formats.TernaryWeights.of(eye, scale=unit),
-                           quantize_activations=False), "ternary"),)
     mixed = jnp.zeros((16, 64), jnp.float32).at[0, 0].set(2.0 ** 126).at[0, 1].set(2.0 ** -120)
     cancelling = jnp.zeros((16, 64), jnp.float32).at[0, 0].set(4.0).at[0, 1].set(4.0)
     apart = jnp.zeros((16, 64), jnp.float32).at[0, 0].set(4.0).at[0, 1].set(2.0)
 
+    # Each check one compiled program of its rows, every other operand closed over as the eager calls held
+    # it: a product's forward and its pullbacks together.
+    def pulled(x, *, weights, cotangents, quantized):
+        y, pull = jax.vjp(lambda a: gemm.ternary_weight_product(
+            a, weights, quantize_activations=quantized, out_dtype=jnp.float32, interpret_on_cpu=True), x)
+        return y, *(pull(cotangent)[0] for cotangent in cotangents)
+
     for kernel in ("mosaic", "xla"):
         with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
-            y_c, (dx_c, ds_c) = jax.value_and_grad(
+            y_c, (dx_c, ds_c) = jax.jit(jax.value_and_grad(
                 lambda a, s: gemm.ternary_weight_product(
                     a, dataclasses.replace(w_cancel, scale=s), quantize_activations=True,
                     out_dtype=jnp.float32, interpret_on_cpu=True)[0, 0],
-                argnums=(0, 1))(x_cancel, w_cancel.scale)
+                argnums=(0, 1)))(x_cancel, w_cancel.scale)
             assert np.asarray(y_c) == np.float32(0.0), (kernel, y_c)
             want = np.zeros((16, 256), np.float32)
             want[0, 0], want[0, 1] = 1024.0, -1024.0
             np.testing.assert_array_equal(np.asarray(dx_c), want, err_msg=kernel)
             assert np.asarray(ds_c) == np.float32(0.0), (kernel, ds_c)
 
-            y_s = gemm.ternary_weight_product(x_sub, w_sub, quantize_activations=True,
-                                              out_dtype=jnp.float32, interpret_on_cpu=True)
+            y_s = jax.jit(lambda a: gemm.ternary_weight_product(
+                a, w_sub, quantize_activations=True, out_dtype=jnp.float32, interpret_on_cpu=True))(x_sub)
             assert np.asarray(y_s[0, 0]) == np.float32(2.0 ** -24), (kernel, y_s[0, 0])
 
-            for product, label in products:
-                ran = functools.partial(product, out_dtype=jnp.float32, interpret_on_cpu=True)
-                y_out, pull = jax.vjp(ran, x_cot)
+            for quantized in (True, False):
+                label = f"ternary, activations {'quantized' if quantized else 'whole'}"
+                y_out, dx_zero, dx_apart = jax.jit(functools.partial(
+                    pulled, weights=dataclasses.replace(ternary, scale=huge), cotangents=(cancelling, apart),
+                    quantized=quantized))(x_cot)
                 assert np.asarray(y_out[0, 0]) == np.float32(2.0 ** 126), (kernel, label, y_out[0, 0])
                 assert np.asarray(y_out[0, 1]) == np.float32(-(2.0 ** 126)), (kernel, label, y_out[0, 1])
-                (dx_zero,) = pull(cancelling)
                 np.testing.assert_array_equal(np.asarray(dx_zero), np.zeros((16, 256), np.float32),
                                               err_msg=f"{kernel} {label}")
-                (dx_apart,) = pull(apart)
                 want = np.zeros((16, 256), np.float32)
                 want[0, 0] = 2.0 ** 127
                 np.testing.assert_array_equal(np.asarray(dx_apart), want, err_msg=f"{kernel} {label}")
@@ -750,22 +749,22 @@ def test_packed_products_hold_extreme_scales_forward_and_backward():
             # the cotangent times its scale first, as the plain transpose has it.
             pair = formats.TernaryWeights.of(jnp.abs(w_cot_mat), scale=jnp.float32(1.0))
             for scale, expected in ((0.25, 2.0 ** 126), (0.0, 0.0)):
-                _, pull = jax.vjp(lambda a, scale=scale, pair=pair: gemm.ternary_weight_product(
-                    a, dataclasses.replace(pair, scale=jnp.float32(scale)), quantize_activations=False,
-                    out_dtype=jnp.float32, interpret_on_cpu=True), x_cot)
-                (dx_small,) = pull(jnp.zeros((16, 64), jnp.float32).at[0, :2].set(2.0 ** 127))
+                _, dx_small = jax.jit(functools.partial(
+                    pulled, weights=dataclasses.replace(pair, scale=jnp.float32(scale)),
+                    cotangents=(jnp.zeros((16, 64), jnp.float32).at[0, :2].set(2.0 ** 127),),
+                    quantized=False))(x_cot)
                 want = np.zeros((16, 256), np.float32)
                 want[0, 0] = expected
                 np.testing.assert_array_equal(np.asarray(dx_small), want, err_msg=f"{kernel} {scale}")
 
             # A row's tiny cotangent beside a huge one on another input, no product past fp32's largest:
             # each pulls back whole, as the plain transpose gives it.
-            for product, label in separate:
-                ran = functools.partial(product, out_dtype=jnp.float32, interpret_on_cpu=True)
-                (dx_mixed,) = jax.vjp(ran, x_cot)[1](mixed)
-                want = np.zeros((16, 256), np.float32)
-                want[0, 0], want[0, 1] = 2.0 ** 126, 2.0 ** -120
-                np.testing.assert_array_equal(np.asarray(dx_mixed), want, err_msg=f"{kernel} {label}")
+            _, dx_mixed = jax.jit(functools.partial(
+                pulled, weights=formats.TernaryWeights.of(eye, scale=unit), cotangents=(mixed,),
+                quantized=False))(x_cot)
+            want = np.zeros((16, 256), np.float32)
+            want[0, 0], want[0, 1] = 2.0 ** 126, 2.0 ** -120
+            np.testing.assert_array_equal(np.asarray(dx_mixed), want, err_msg=kernel)
 
 
 @pytest.mark.mesh(devices=2)

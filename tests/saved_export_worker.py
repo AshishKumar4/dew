@@ -113,7 +113,8 @@ def refused_exports(run, destination: Path, restoring, model, variables, extensi
     import numpy as np
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-    from dew._coordination import PeerFailure, agreed_reading, reading_home
+    from dew._coordination import PeerFailure
+    from dew.collective import agreed_reading, reading_home
     from dew.interop import safetensors_io
     from dew.interop.pretrained import PretrainedDecoder
     from dew.interop.saved_sources import run_plan
@@ -291,7 +292,7 @@ def exported(args) -> dict:
 def scoped_growth(modules) -> list[dict]:
     """Each `reading_home` scope the export opens (`dew.interop.saved_sources`), as it closes: how far the
     host's allocated bytes rose inside it (`allocated_growth`) and whether its writer wrote weights."""
-    from dew import _coordination
+    from dew import collective
 
     scopes: list[dict] = []
     opened = modules.reading_home
@@ -301,7 +302,7 @@ def scoped_growth(modules) -> list[dict]:
         growth: list[int] = []
         try:
             with allocated_growth(growth), opened(phase, **options):
-                writes = _coordination.writes_weights()
+                writes = collective.writes_weights()
                 yield
         finally:
             scopes.append({"growth": growth[0] if growth else None, "writes": writes})

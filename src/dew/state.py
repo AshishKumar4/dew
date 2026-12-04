@@ -130,7 +130,7 @@ def occupied(window: Accumulation | None, phase: str = "accumulation occupancy")
     one's, which a resume compiled anew. Every read of whether a window holds microbatches is this one."""
     if window is None:
         return 0
-    from dew._coordination import collective_host
+    from dew.collective import collective_host
 
     return int(np.max(collective_host(occupancy(window), phase=phase)))
 

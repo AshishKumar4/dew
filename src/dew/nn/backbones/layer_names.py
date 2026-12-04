@@ -16,8 +16,8 @@ import jax.numpy as jnp
 import numpy as np
 from flax import traverse_util
 
-from dew._coordination import read_home
 from dew.batch import Variables, merge, thaw
+from dew.collective import read_home
 from dew.nn.protocols import BankedStacks, StagedStacks
 from dew.nn.sharding import leading_row
 
@@ -98,7 +98,7 @@ def stage_count(tree) -> int:
 class StoredRow:
     """A layer's row of a run's bank (`layers_3_7`, `dew.inference.banks`) as a reader by layer name reads
     it (`stored_layers`): its shape and dtype known before, sliced where the bank lies and read home
-    (`dew._coordination.read_home`) only as it is read, a host array (`np.asarray`, an export's
+    (`dew.collective.read_home`) only as it is read, a host array (`np.asarray`, an export's
     `dew.interop.streaming.HostArray`) or a JAX one (`jnp.asarray`), and an index of it (an expert's
     tensor) a row of it in turn. So a pool's export of a banked store holds one row of it at a time, not
     a copy of every bank."""

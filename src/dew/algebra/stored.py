@@ -37,7 +37,8 @@ A derivation a key cannot state (a value held by identity, an outer trace's or a
 codec cannot state is derived afresh and not stored, as is one whose entry cannot be written; an entry that
 fails to open, read or decode is derived afresh past. Under the extractor's oracle (`Passes.checked`) an
 entry is one a derivation the oracle held wrote, its key holding the oracle's own inputs
-(`dew.algebra.extract.oracle`). Each outcome is counted in the kernel report (`report.record_stored`)."""
+(`dew.algebra.extract.oracle`). Each outcome is recorded (`records.record_stored`), which the kernel report
+reads."""
 
 from __future__ import annotations
 
@@ -62,9 +63,8 @@ from jax.extend.core import Jaxpr, JaxprEqn, Primitive, primitives
 
 from dew import _code, _files
 from dew._builds import dew_cache_dir
-from dew.algebra import rules, terms
+from dew.algebra import records, rules, terms
 from dew.algebra.terms import Term
-from dew.nn.kernels.templates import report as kernel_report
 
 if TYPE_CHECKING:
     from dew.algebra.derive import _Forms
@@ -127,13 +127,19 @@ def key(closed, region: terms.Region, sets: Sequence[str], parts: Sequence[objec
         digest, opaques = terms.jaxpr_digest(closed, in_process=False)
         interned = _inventory(region)
         stated = None if interned is None else terms.plain_key((list(closed.consts), interned, list(sets),
-                                                                tuple(parts),
-                                  importlib.metadata.version("egglog"), jax.__version__, np.__version__,
-                                  sys.version_info[:2], _code.code_digest("dew.algebra.derive")))
+                                                                tuple(parts), *_versions(),
+                                                                _code.code_digest("dew.algebra.derive")))
     if opaques or stated is None:
         _log.info("a derivation not keyed: a program or part held by identity")
         return None
     return hashlib.blake2b(repr((FORMAT, digest, stated)).encode(), digest_size=20).hexdigest()
+
+
+@functools.cache
+def _versions() -> tuple[str, str, str, tuple[int, ...]]:
+    """egglog's, JAX's, NumPy's and Python's versions (`key`), read once: egglog's package metadata is a
+    millisecond's file reading at each ask."""
+    return importlib.metadata.version("egglog"), jax.__version__, np.__version__, tuple(sys.version_info[:2])
 
 
 def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
@@ -164,7 +170,7 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
     except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError,
             ConvertError) as failed:
         raise ValueError(f"the stored derivation {path} fails to read: {failed}") from failed
-    kernel_report.record_stored("hit")
+    records.record_stored("hit")
     return made, record
 
 
@@ -275,9 +281,9 @@ def stored(name: str, region: terms.Region, params_from: int, literals_from: int
         written(name, record)
     except (Unstated, OSError) as unstated:
         _log.info("a derivation not stored: %s", unstated)
-        kernel_report.record_stored("unstorable")
+        records.record_stored("unstorable")
         return record
-    kernel_report.record_stored("miss")
+    records.record_stored("miss")
     return record
 
 
@@ -371,8 +377,9 @@ class _Writer:
         if isinstance(argument, f64):
             return ["f", terms.real(argument).hex()]
         if (axes := get_callable_args(argument, Vec[i64])) is not None:
-            # egglog writes a vector typed or not, each a term of its own: kept as written.
-            typed = str(argument) == str(Vec[i64](*axes))
+            # egglog writes a vector typed or not, each a term of its own: kept as written, told by its
+            # declaration (its text is black's formatting of it, 3% of a cold derivation's seconds).
+            typed = terms.key(argument) == terms.key(Vec[i64](*axes))
             return ["v" if typed else "u", [self._argument(axis) for axis in axes]]
         raise Unstated(f"an argument of no stored kind: {str(argument)[:80]}")
 

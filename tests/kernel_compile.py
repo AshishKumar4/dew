@@ -10,7 +10,9 @@ verdict on everything else.
 """
 
 import atexit
+import base64
 import contextlib
+import copy
 import dataclasses
 import functools
 import hashlib
@@ -31,6 +33,7 @@ from typing import Any, NamedTuple
 
 import apart_records
 import compile_evidence
+import compile_records
 import jax
 import jax.experimental.topologies as topologies
 import jax.numpy as jnp
@@ -409,15 +412,20 @@ def _certified_since(count: int) -> list[dict]:
     """Each launch certification compiled since the first `count` (`report.certifications`): its op and
     config and each kernel's registers, spilled bytes and verdict (`Binary.refused`), what a cell a family
     declines proves the decline by, read where a process of its own compiled it (`compiled_apart`)."""
+    return _certifications_read(report.certifications()[count:])
+
+
+def _certifications_read(certifications) -> list[dict]:
+    """Each of `certifications` (`report.Certification`) as a record keeps it: `_certified_since`'s."""
     return [{"op": found.op, "config": repr(found.config),
              "kernels": {name: [binary.registers, binary.spills, binary.refused]
                          for name, (_, binary) in found.kernels.items()}}
-            for found in report.certifications()[count:]]
+            for found in certifications]
 
 
 def _compiled(case, generation: str, record: dict, directory: str | None = None, *,
-              earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None
-              ) -> tuple[list[tuple[str, int]], dict[str, int]] | None:
+              earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None,
+              decoded: bool = True) -> tuple[list[tuple[str, int]], dict[str, int]] | None:
     """`case` lowered as on the CUDA `generation` (`lowered_for`) and compiled by XLA for a compile-only
     device of it: the custom kernels its executable launches (`assembled.launched_kernels`) and the lowered
     program's Triton calls by name (`triton_kernels`), or None, `record` holding why: the error, or the shared
@@ -428,7 +436,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     kernels' evidence too (`_dumped`): `record['estimates']` each one's resource estimate Pallas prints as it
     lowers, `record['binaries']` each one's binary (`_executable_binaries`: decoded, or supplied directly by a
     `_Rebuilt` `judge` when it rebuilds every kernel in the executable so discarded host disassembly is
-    skipped), and in `directory` the PTX Mosaic dumps as it compiles (`_dumped`), a `<kernel>.ptx` each.
+    skipped; without `decoded`, as its ELF states it, for a check that reads none of its machine code), and
+    in `directory` the PTX Mosaic dumps as it compiles (`_dumped`), a `<kernel>.ptx` each.
     `record['lowered']` is its lowering's digest; where an `earlier` run lowered the same program (by that
     digest), nothing is compiled: that run's compile is this one's (`record['same']`, its name)."""
     fn, args = case.call()
@@ -492,11 +501,20 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
                       same=same["name"])
         return None
     # A process whose persistent compilation cache is on keeps it on here (JAX settles that once a
-    # process): a compile-only device's entry reads back as unloadable, with a warning, and compiles.
+    # process): a compile-only device's entry reads back as unloadable, with a warning, and compiles. Its
+    # record kept by what decides it (`compile_records`), so an unchanged program compiles once a toolchain.
     printing = _dumped(str(compiling)) if compiling is not None else contextlib.nullcontext()
+    mesh = _device(generation, expected.axes) if expected is not None else None
+
+    def compiled() -> dict:
+        executable = lowered.compile()
+        return {"thunks": [[name, base64.b64encode(proto).decode()]
+                           for name, proto in assembled.executable_thunks(executable)],
+                "route": None if mesh is None else _route(lowered, executable, mesh), "program": True}
+
     try:
         with printing:
-            executable = lowered.compile()
+            made = compile_records.kept(_record_key(lowered, generation, mesh), compiled)
     except jax.errors.JaxRuntimeError as error:
         asked = report.shared_asked(error)
         if asked is None:
@@ -507,11 +525,11 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     finally:
         if compiling is not None:
             _read_printed(compiling.glob("*.ptx"), modules)
-    thunks = assembled.executable_thunks(executable)
+    thunks = [(name, base64.b64decode(proto)) for name, proto in made["thunks"]]
     if directory is not None:
-        record["binaries"] = _executable_binaries(thunks, modules, judge)
+        record["binaries"] = _executable_binaries(thunks, modules, judge, decoded=decoded)
     if expected is not None:
-        record["route"] = _route(lowered, executable, _device(generation, expected.axes))
+        record["route"] = made["route"]
     record["thunks"] = [name for name, _ in thunks]
     if directory is not None:
         return None
@@ -520,14 +538,54 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     return launched, triton_kernels(lowered)
 
 
+def _native_ptxas(generation: str) -> Path | None:
+    """The ptxas this process's Mosaic GPU assembles `generation`'s kernels with: its own CUDA build's
+    (`_ordered_builds`' first, `dew._devices.cuda_builds`), None where the generation runs none of them."""
+    native = [build for build in _ordered_builds(generation) if build in cuda_builds()]
+    return ptxas_of(native[0]) if native else None
+
+
+def _record_key(lowered, generation: str, mesh: Mesh | None, options: object = None) -> str:
+    """`compile_records.key` of `lowered`'s compile under `options` for the compile-only devices it targets
+    (their kinds) and, for a route, the mesh it is read over, its kernels assembled for `generation` by the
+    ptxas this process's Mosaic GPU compiles with (`_native_ptxas`)."""
+    devices = report.target_devices(lowered)
+    kinds = None if devices is None else [device.device_kind for device in devices]
+    shape = None if mesh is None else dict(mesh.shape)
+    return compile_records.key(lowered, options, (kinds, shape), _native_ptxas(generation), _arch(generation))
+
+
+@contextlib.contextmanager
+def _certifications_kept(generation: str) -> Iterator[None]:
+    """Within the block, each launch certification compiles alone (`report.compiling_alone`) read from its
+    kept record where one is (`compile_records`): its executable's thunks as compiled, which certification
+    reads its kernels' binaries from afresh (`report._launch_binaries`), its PTX printed again as the compile
+    printed it; else compiled and kept."""
+
+    def compiled_alone(lowered, compiled: Callable) -> list[tuple[str, bytes]]:
+        def made() -> dict:
+            return {"thunks": [[name, base64.b64encode(proto).decode()] for name, proto in compiled(lowered)]}
+
+        stated = _record_key(lowered, generation, None, report.targeted(lowered, None))
+        kept = compile_records.kept(stated, made)
+        return [(name, base64.b64decode(proto)) for name, proto in kept["thunks"]]
+
+    with report.compiling_alone(compiled_alone):
+        yield
+
+
 def _executable_binaries(thunks: list[tuple[str, bytes]], modules: Mapping[str, str],
-                         judge: report.Judge | None) -> list[dict]:
+                         judge: report.Judge | None, *, decoded: bool = True) -> list[dict]:
     """`thunks`' kernel binaries (`assembled.carried_entries` of one serialized executable) as JSON dicts
     (`_compiled`): when `judge` is `_Rebuilt` and rebuilds every kernel from dumped PTX (`_assembly`),
     return those rebuilt binaries directly without running `nvdisasm` on the host compiler's cubins; whenever
     any kernel is non-Mosaic, lacks dumped PTX (`unjudged`), or is rejected by `judge.build`'s ptxas
     (`rejected`), decode the same extracted cubins via `assembled.decoded_entry` so native disassembly is
-    preserved without re-serializing or re-parsing thunks."""
+    preserved without re-serializing or re-parsing thunks. Without `decoded`, a binary no `_Rebuilt` judge
+    supplies is taken as its ELF states it (its registers, frame, shared bytes and launch), nothing
+    disassembled: a check of those alone reads no SASS, whose listing took more than half a Triton
+    shared-memory cell's time. A judge's rebuilt binaries are its build's own, so they are supplied whatever
+    `decoded` says."""
     entries = assembled.carried_entries(thunks)
     if isinstance(judge, _Rebuilt):
         supplied: list[assembled.Binary] = []
@@ -544,6 +602,8 @@ def _executable_binaries(thunks: list[tuple[str, bytes]], modules: Mapping[str, 
                 shared=item.shared, index=item.index))
         if len(supplied) == len(entries):
             return [dataclasses.asdict(item) for item in supplied]
+    if not decoded:
+        return [dataclasses.asdict(item) for item, _ in entries]
     return [dataclasses.asdict(assembled.decoded_entry(item, elf)) for item, elf in entries]
 
 def _estimates(calls: list, printed: str) -> dict[str, str]:
@@ -748,7 +808,7 @@ def compile_mosaic_kernels(cases, generation: str, builds: tuple[str, ...] | Non
     if _BINARY_CAPABILITY and _BINARY_CAPABILITY[0] != wanted and apart_records.RECORDS not in os.environ:
         return compiled_apart(wanted, test, call)
     _BINARY_CAPABILITY[:] = _BINARY_CAPABILITY or [wanted]
-    found = _compiled_here(cases, generation, builds)
+    found = _compiled_here(cases, generation, builds, test=test)
     if apart_records.RECORDS in os.environ:
         apart_records.written(Path(os.environ[apart_records.RECORDS]), test, call, found)
     elif _undumped(found):
@@ -994,23 +1054,33 @@ def _compiled_reports(modules: Mapping[str, str], generation: str, build: str) -
     return found
 
 
-def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None) -> list[dict]:
+def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None, *,
+                   test: str | None = None) -> list[dict]:
     """`compile_mosaic_kernels`' records, compiled in this process: each case run once a build its
     generation's GPUs run (`judged_builds`; this process's own compiler's first, `_ordered_builds`), or once
     each of `builds` among them (a gate stepping a build's launches down by that build's spills alone), its
     launches certified as that build's assembler certifies them (this process's compiler's own, or that
     build's ptxas's, `_Rebuilt`) and the program its derivations select judged under that build alone, as a
     GPU running it runs it: the first run the record, every other beside it (`record['builds']`, row
-    10766), each beside another named by its build. Another build's run names what its
-    ptxas rejected (`rejected`) apart from what it could not judge for want of PTX (`unjudged`), and the
-    Triton kernels its ptxas never assembled, their figures this process's compile's (`unqualified`)."""
+    10766), each beside another named by its build. A build whose assembler holds every verdict the first
+    run's certifications held selects the first run's program without tracing it again (`_judged_alike`,
+    `_selected_alike`: about 40% of a gate's time, each case traced once a build), and so does a `test`'s
+    call of another build alone (`each_build`'s) the first build's call of its order made of the same cases
+    (`_paired`). Another build's run names what its ptxas rejected (`rejected`) apart from what it could not
+    judge for want of PTX (`unjudged`), and the Triton kernels its ptxas never assembled, their figures this
+    process's compile's (`unqualified`)."""
     ordered = _ordered_builds(generation)
     if builds is not None and not set(builds) <= set(ordered):
         raise ValueError(f"{generation}'s GPUs run {ordered} under this environment, not {builds}")
     found: list[dict] = []
     judged = ordered if builds is None else tuple(build for build in ordered if build in builds)
+    paired, made = _paired(test, generation, judged, [case.name for case in cases]), {}
+    keeping = test is not None and len(judged) == 1 and judged[0] in cuda_builds()
     for case in cases:
         runs: dict[str, dict] = {}
+        # The first run's certifications, each made under that run's judge alone (`report.certified`'s key
+        # holds the judge), so they are every one its trace consulted.
+        certified: tuple = ()
         # Each launch lowered and compiled alone once for every build's certification of it, each build's
         # judge remaking that compile's kernels (`report.judged_alike`).
         with report.judged_alike():
@@ -1021,18 +1091,133 @@ def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None
                 # This process's compiler's run binds its certifications' dumps alone (`_Bound`); another
                 # build's remakes them as that build assembles them (`_Rebuilt`).
                 rebuilt = _Rebuilt(build, generation) if build not in cuda_builds() else None
-                _run(case, generation, run, build, judge=rebuilt or _Bound(),
-                     earlier={each["lowered"]: each for each in runs.values() if "lowered" in each})
+                first = next(iter(runs.values()), None)
+                if first is None and paired is not None:
+                    first, certified = paired[case.name]
+                if (first is not None and rebuilt is not None
+                        and (alike := _judged_alike(first, certified, rebuilt)) is not None):
+                    _selected_alike(run, first, alike, generation, build, rebuilt)
+                else:
+                    if paired is not None:
+                        _diverged(test, generation, build)
+                    if rebuilt is not None:
+                        rebuilt = _Rebuilt(build, generation)
+                    certifying = len(report.certifications())
+                    _run(case, generation, run, build, judge=rebuilt or _Bound(),
+                         earlier={each["lowered"]: each for each in runs.values() if "lowered" in each})
+                    if first is None:
+                        certified = tuple(report.certifications()[certifying:])
                 if rebuilt is not None:
                     run["unjudged"], run["rejected"] = rebuilt.unjudged, rebuilt.rejected
                     run["unqualified"] = sorted({*rebuilt.unqualified, *(
                         assembled.launch_name(kernel["kernel"], kernel["launch"])
                         for kernel in run.get("kernels", ()) if kernel["kind"] != "mosaic_gpu")})
+                if paired is not None and _stepped_by(run) != _stepped_by(paired[case.name][0]):
+                    # Its gate steps this build by another outcome than its pair's: the next call's
+                    # refusals are not its pair's.
+                    _diverged(test, generation, build)
                 runs[build] = run
         record, *others = runs.values()
         record["builds"] = dict(zip(list(runs)[1:], others, strict=True))
         found.append(record)
+        if keeping:
+            made[case.name] = (copy.deepcopy(record), certified)
+    if keeping:
+        _FIRST_CALLS.setdefault((test, generation), []).append(made)
     return found
+
+
+_FIRST_CALLS: dict[tuple[str, str], list[dict[str, tuple[dict, tuple]]]] = {}
+"""Each test's calls of its generation's first build alone (`each_build`'s, `_compiled_here`), in order: each
+case's record by its name (a copy, whatever the test does with its own), with the certifications its run
+made."""
+
+_PAIRED: dict[tuple[str, str, str], int] = {}
+"""Each test's calls so far of another build alone, by its generation and that build: how many held every
+verdict of the first build's call of their order (`_paired`), -1 once one did not."""
+
+
+def _paired(test: str | None, generation: str, judged: tuple[str, ...], names: list[str]) -> dict | None:
+    """The first build's call of `test` (`_FIRST_CALLS`) that a call of another build alone (`judged`) pairs
+    with: the one of its order among that build's calls, of the same cases (`names`), while every earlier
+    call of that build held its pair's every verdict; None for any other call.
+
+    A gate stepping each build down by that build's spills alone (`each_build`: its refusals in a scope of
+    its own) makes its calls of each build in one order: each call's refusals are those the gate made from
+    the records of that build's calls before it. Where each of those held every verdict its pair held and
+    its gate's every input from its records was its pair's (`_stepped_by`), the gate refused alike, and this
+    call derives under the refusals its pair derived under: its every case's program is its pair's where its
+    verdicts hold (`_judged_alike`'s audit). One call that does not hold, or whose records a gate reads
+    otherwise than its pair's (a kernel spilling under one build alone), ends the pairing for the rest of
+    the test (`_diverged`)."""
+    if test is None or len(judged) != 1 or judged[0] in cuda_builds():
+        return None
+    calls = _FIRST_CALLS.get((test, generation), [])
+    index = _PAIRED.setdefault((test, generation, judged[0]), 0)
+    if index < 0 or index >= len(calls) or list(calls[index]) != names:
+        _PAIRED[(test, generation, judged[0])] = -1
+        return None
+    _PAIRED[(test, generation, judged[0])] = index + 1
+    return calls[index]
+
+
+def _stepped_by(run: dict) -> list:
+    """What a gate reads of `run` to step or refuse its case (`spills`, `spill_roles`, `failures`,
+    `mosaic_failures`): whether XLA refused it and why, each kernel that spills with the roles it spilled
+    in, and whether the gate's checks fail it."""
+    spilling = sorted(([kernel["kernel"], kernel.get("spilled_in") and list(kernel["spilled_in"])]
+                       for kernel in run.get("kernels", ()) if kernel.get("spilled")),
+                      key=lambda each: each[0])
+    return [refused(run), run.get("error"), run.get("shared"), spilling, bool(_run_failures(run))]
+
+
+def _diverged(test: str | None, generation: str, build: str) -> None:
+    """A call of `build` alone that did not hold its pair's every verdict: the pairing ends for `test`."""
+    if test is not None:
+        _PAIRED[(test, generation, build)] = -1
+
+
+def _judged_alike(first: dict, certified: tuple, judge: "_Rebuilt") -> list | None:
+    """The first run's certifications (`certified`) as `judge`'s build judges them, where each holds the
+    verdict it held (`Binary.refused`, kernel by kernel) and the build judged every kernel (none unjudged or
+    rejected); None where any differs, or where the first run selected no program (its case failed) or read
+    a verdict back from a store, which that build's run would not.
+
+    A build reaches a case's program only through these verdicts. Both runs share this process: its JAX and
+    Mosaic, the PTX Mosaic emits (one jaxlib's, whatever ptxas judges it), the derivations' register models
+    and feature gates (`resources`, `generation`: by device, none by CUDA build), and each certification's
+    compile (`report.judged_alike`). The build is the judge (`report.judging`, `dew._cache.KERNEL_JUDGED`),
+    read by certification alone (`report.certified`, `_kept_certification`), which hands a derivation its
+    verdict; the judge's ptxas, its version and its flags (`_ptxas_cubin`: the generation's arch and
+    relocatable mode, alike for every build) enter through the binaries it remakes and nowhere else. So
+    where every verdict holds, that build's trace certifies the same configs alike and selects the first
+    run's program (`_selected_alike`)."""
+    if any(field in first for field in ("error", "shared")) or "lowered" not in first:
+        return None
+    alike = []
+    for found in certified:
+        if found.stored:
+            return None
+        remade = judge(dict(found.kernels))
+        if ({name for name, (_, binary) in remade.items() if binary.refused}
+                != {name for name, (_, binary) in found.kernels.items() if binary.refused}):
+            return None
+        alike.append(dataclasses.replace(found, kernels=remade))
+    return None if judge.unjudged or judge.rejected else alike
+
+
+def _selected_alike(run: dict, first: dict, alike: list, generation: str, build: str,
+                    judge: "_Rebuilt") -> None:
+    """`run`, the record of a build whose certifications hold every verdict the first run's did
+    (`_judged_alike`, `alike` its certifications as that build judges them): the first run's program
+    (`same`, its evidence), its kernels judged as `build` assembles them (`_read_kernels`), traced no
+    second time."""
+    run.update({field: value for field, value in first.items()
+                if field not in ("name", "builds", "build", "kernels", "stated_models", "certifications")})
+    run["same"] = first["name"]
+    run["certifications"] = _certifications_read(alike)
+    _read_kernels(run, generation, build, judge)
+    run["build"] = build
 
 
 def _header(case, generation: str) -> dict:
@@ -1059,32 +1244,40 @@ def _run(case, generation: str, record: dict, build: str, *,
     with (tempfile.TemporaryDirectory(prefix="dew-mosaic-") as directory, _cache.uncached(),
           tempfile.TemporaryDirectory(prefix="dew-verdicts-") as verdicts,
           tuning.verdicts_kept_in(verdicts), _judged(build, judge)):
-        _compiled(case, generation, record, directory, earlier=earlier, judge=judge)
-        kernels = mosaic_kernels(record, judge)
-        # Each kernel's model its launch stated as it traced (`report.Launch.kernels`), whose producer its
-        # schedule lowers to (`producer_failures`).
-        record["stated_models"] = {
-            assembled.launch_name(kernel["kernel"], kernel["launch"]): stated.record()
-            for kernel in kernels if kernel["planned"] and kernel["launched"] is not None
-            and (launch := report.traced(kernel["launched"])) is not None
-            and (stated := launch.kernels.get(kernel["kernel"])) is not None}
-        compiled = _compiled_reports(record.get("modules") or {}, generation, build)
-        record["kernels"] = [inherited(kernel, compiled, generation) for kernel in kernels]
-        for kernel in record["kernels"]:
-            if not kernel["planned"]:
-                # Its cubin its evidence, read as it was made: no PTX of it to dump.
-                kernel["dumped"] = True
-                programs = 1
-            else:
-                # Its own module's PTX (`_read_printed`), none where its module compiled before the gate's.
-                ptx = PTX.get(kernel["module"], "")
-                kernel["dumped"] = bool(ptx)
-                programs = int(held.group(1)) if (held := PROGRAMS.search(ptx)) else 1
-            with assumed(gpu_target(generation)):
-                kernel["cap"] = (kernel["raised"] if kernel["raised"] is not None
-                                 else None if kernel["threads"] is None
-                                 else resources.thread_share(kernel["threads"], programs))
+        with _certifications_kept(generation):
+            _compiled(case, generation, record, directory, earlier=earlier, judge=judge)
+        _read_kernels(record, generation, build, judge)
     record["build"] = build
+
+
+def _read_kernels(record: dict, generation: str, build: str, judge: report.Judge | None) -> None:
+    """`record`'s Mosaic GPU kernels (`mosaic_kernels`) as JAX's CUDA `build` assembles them (`judge`'s), each
+    with the model its launch stated as it traced, its build's registers and spills (`_compiled_reports`),
+    whether its PTX was printed here and the registers a thread may hold (`cap`)."""
+    kernels = mosaic_kernels(record, judge)
+    # Each kernel's model its launch stated as it traced (`report.Launch.kernels`), whose producer its
+    # schedule lowers to (`producer_failures`).
+    record["stated_models"] = {
+        assembled.launch_name(kernel["kernel"], kernel["launch"]): stated.record()
+        for kernel in kernels if kernel["planned"] and kernel["launched"] is not None
+        and (launch := report.traced(kernel["launched"])) is not None
+        and (stated := launch.kernels.get(kernel["kernel"])) is not None}
+    compiled = _compiled_reports(record.get("modules") or {}, generation, build)
+    record["kernels"] = [inherited(kernel, compiled, generation) for kernel in kernels]
+    for kernel in record["kernels"]:
+        if not kernel["planned"]:
+            # Its cubin its evidence, read as it was made: no PTX of it to dump.
+            kernel["dumped"] = True
+            programs = 1
+        else:
+            # Its own module's PTX (`_read_printed`), none where its module compiled before the gate's.
+            ptx = PTX.get(kernel["module"], "")
+            kernel["dumped"] = bool(ptx)
+            programs = int(held.group(1)) if (held := PROGRAMS.search(ptx)) else 1
+        with assumed(gpu_target(generation)):
+            kernel["cap"] = (kernel["raised"] if kernel["raised"] is not None
+                             else None if kernel["threads"] is None
+                             else resources.thread_share(kernel["threads"], programs))
     record["tmem_limit"] = gpu_target(generation).tmem_columns or 0
 
 

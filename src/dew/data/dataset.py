@@ -24,8 +24,6 @@ import json
 import logging
 import math
 import statistics
-import subprocess
-import sys
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
@@ -38,10 +36,11 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from dew import _cgroups as cgroups, _position
+from dew import _cgroups as cgroups, _pool, _position
 from dew._records import boolean, integer, json_value, listed, record, strings, text
 from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws, Phase, padded_rows
 from dew.data.explained import Sized, TrainingRead, explained
+from dew.data.workers import WORKER_PROCESS_BYTES, worker_start
 from dew.mesh import LayoutRefused, batch_axes
 from dew.registry import from_record, to_record
 
@@ -334,28 +333,12 @@ samples a second, 0.66 to 1.35, with the consumer waiting on none; 0.98 times wi
 1.00 times at 20 ms. Automatic loading may hold more for bursty batches (`Loading.resolved`)."""
 
 
-WORKER_PROCESS_BYTES = 219 * 2**20
-"""The memory a loading worker's process takes before it holds a batch: each imports the program
-again. 32 workers of a 100-record pipeline held 7.07 GiB resident against 0.23 GiB with none, on
-two cores of a shared workstation (`Loading`), 219 MiB each."""
-
-
 SAMPLED_BATCHES = 9
 """The batches automatic loading measures to size its buffers and its workers (`Loading.resolved`): the
 first, which opens the read, and eight after it, over which a step that makes several batches' rows at
 once is paid (a decision run's packer filled four batches in one of 115 ms and served three in about
 1 ms each)."""
 
-
-@functools.cache
-def worker_start_seconds() -> float:
-    """How long a loading worker of this process takes to start, measured once: a fresh interpreter of this
-    one's importing what a worker of a read imports to run its steps (Grain and Dew's data lowering), as
-    each worker does before its first record (`Loading.resolved`)."""
-    began = time.perf_counter()
-    subprocess.run([sys.executable, "-c", "import grain.python, dew.data.lowering"], check=True,
-                   capture_output=True)
-    return time.perf_counter() - began
 
 @dataclasses.dataclass(frozen=True)
 class Host:
@@ -368,29 +351,47 @@ class Host:
     memory: int
     worker_start: float | None = None
     """How long a loading worker takes to start here, in seconds; measured on this process's host where
-    None (`worker_start_seconds`)."""
+    None (`worker_start`)."""
+    worker_bytes: int | None = None
+    """The bytes a loading worker holds alone before it holds a batch; measured on this process's host where
+    None (`worker_start`)."""
 
     @property
     def started(self) -> float:
         """A loading worker's start here, as stated or as this process's host measures it."""
-        return worker_start_seconds() if self.worker_start is None else self.worker_start
+        return worker_start()[0] if self.worker_start is None else self.worker_start
+
+    @property
+    def worker_held(self) -> int:
+        """A loading worker's own bytes here, as stated or as this process's host measures them."""
+        return worker_start()[1] if self.worker_bytes is None else self.worker_bytes
 
     @classmethod
-    def current(cls, root: Path = cgroups.ROOT, membership: Path = cgroups.MEMBERSHIP) -> Host:
+    def current(cls, root: Path = cgroups.ROOT, membership: Path = cgroups.MEMBERSHIP,
+                share: _pool.HostShare | None = None) -> Host:
         """This process's host, read through the cgroups `membership` (/proc/self/cgroup) names it in under
         `root`, its own and every ancestor of it: a container's limit on a parent binds an unlimited child,
         so each level's CPU quota and the memory its limit leaves (`cgroups.memory_limits`, v2's and v1's)
         bound the host's. Under a memory limit the page cache the kernel reclaims first (`inactive_file`) is
         room, as the kubelet counts a container's working set: a run that has read its corpus once holds it
         in cache, charged to its cgroup, and counting that as taken left room for no worker beside it. A
-        level whose charge cannot be read (`cgroups.memory_held`) is bounded by its limit alone."""
+        level whose charge cannot be read (`cgroups.memory_held`) is bounded by its limit alone. Its share
+        of those, this process's among its pool's (`share`, else as it joined its pool), is the host it sizes
+        by (`shared`)."""
         import psutil
 
         group = cgroups.own(root, membership)
         cpus, memory = cgroups.usable_cpus(group, root), psutil.virtual_memory().available
         for level, limit in cgroups.memory_limits(root, membership):
             memory = min(memory, max(0, limit - (cgroups.memory_held(level) or 0)))
-        return cls(cpus, memory)
+        return cls(cpus, memory).shared(_pool.SHARE if share is None else share)
+
+    def shared(self, share: _pool.HostShare) -> Host:
+        """This host as one of the processes sharing it holds it (`dew._pool.HostShare`, recorded as the
+        process joined its pool): its CPUs and its memory each over the processes sharing them, at least one
+        CPU."""
+        return dataclasses.replace(self, cpus=max(1, self.cpus // share.cpus),
+                                   memory=self.memory // share.memory)
 
 
 def batch_bytes(batch: Batch) -> int:
@@ -554,7 +555,8 @@ class Loading:
         budget = host.memory // 2 if self.ram_budget_mb is None else self.ram_budget_mb * 2**20
         read_buffer = min(self.read_buffer, budget // read)
         ahead = WORKER_BUFFER if self.worker_buffer is None else self.worker_buffer
-        held = WORKER_PROCESS_BYTES + ahead * batch + read_buffer * read
+        process = host.worker_held if batches is not None and cpus else WORKER_PROCESS_BYTES
+        held = process + ahead * batch + read_buffer * read
         workers = 0 if batches is None else max(0, min(cpus, budget // held))
         if workers and batches is not None and (started := host.started) > 0:
             # W workers started one after another, then reading P seconds of Python a batch over B batches,
@@ -564,7 +566,7 @@ class Loading:
             least = math.isqrt(int(paid))
             workers = 0 if paid < 1 else min(workers, least + 1 if paid > least * (least + 1) else least)
         if workers and self.worker_buffer is None:
-            room = budget // workers - WORKER_PROCESS_BYTES - read_buffer * read
+            room = budget // workers - process - read_buffer * read
             ahead = _ahead(python, slowest, room // batch)
         if not workers:
             _log.info("automatic loading reads in the process: %s batches of %.2f ms of Python each, on %d "

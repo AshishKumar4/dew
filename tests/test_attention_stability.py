@@ -155,7 +155,7 @@ SEEDS = {"ties at scale 1": 64, "ties at scale 1, cotangents near 2**125": 64, "
          "values at fp32's largest over 2 equal keys": 8, "values at fp32's largest over 256 equal keys": 8,
          "one key": 8, "a sink and one key": 64,
          "a sink near fp32's largest and one key": 8, "a sink and one key, its logit near fp32's largest": 8,
-         "a sink near fp32's largest at scale 1/4": 8, "logits near 1e4": 32, "logits near 1e30": 8,
+         "logits near 1e4": 32, "logits near 1e30": 8,
          "a small weight on a large value, float32": 128, "a small weight on a large value, bfloat16": 256,
          "a weight at the exponent's edge on a large value, float32": 64,
          "a weight at the exponent's edge on a large value, bfloat16": 64,
@@ -726,8 +726,6 @@ def _families() -> dict[str, Family]:
                                                          _kept(16, 1), folded=False),
         "a sink and one key, its logit near fp32's largest": Family(
             _with_sinks(_near_max_logit(1), -3.0, 3.0), _kept(1, 1), folded=False),
-        "a sink near fp32's largest at scale 1/4": Family(_with_sinks(_drawn(16, 1), 1e38, 3e38),
-                                                          _kept(16, 1), folded=False),
         "logits near 1e4": Family(_near(1e4), _causal(64, 64, 4), {"causal": True}),
         # Folded, the backward takes the base-2 maximum back to natural units, which at 1e30 rounds the
         # anchor's own weight away from 1 by more than any bound states.

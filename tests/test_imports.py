@@ -84,6 +84,12 @@ FOREIGN |= {"dew.quantization": ("dew.training",),
             **dict.fromkeys(("dew.inputs.condition", "dew.inputs.diffusion", "dew.inputs.encoders",
                              "dew.inputs.spec"), ("dew.interop",))}
 
+# The targets' facts are a leaf (`dew.nn.kernels.targets`): a derivation priced by them reads no device,
+# choice or report, so its code digest is the facts' and not the kernels' dispatch's (the derivation
+# store's, `dew._code`).
+FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation", "dew.nn.kernels.templates",
+                                       "dew.nn.kernels.tuning", "dew.nn.projections", "dew.nn.precision")}
+
 # An activation's every user (a schedule's flow among them) loads no kernel until it asks a fused product
 # (`dew.nn.activations.gated_product`), so a toolkit edit re-keys none of its tests (row 6740's cache warmth).
 FOREIGN |= {"dew.nn.activations": ("dew.nn.kernels",)}

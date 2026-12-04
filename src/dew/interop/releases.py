@@ -31,8 +31,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 from etils import epath
 
-from dew._coordination import agreed_reading, writes_weights
 from dew._files import Entries, Replacements, is_uri, same_entries, swapped, write_atomically
+from dew.collective import agreed_reading, writes_weights
 from dew.interop.release_record import RELEASE_FILE, Release
 from dew.interop.safetensors_io import (
     CONFIG_FILE,
@@ -97,7 +97,7 @@ def pooled_destination(destination: str | Path, *, publishes: bool, shared: bool
                        stage: Callable[[Path], contextlib.AbstractContextManager[Path]] | None = None
                        ) -> Iterator[str | Path]:
     """The directory this process writes a pool's release into, inside its reading scope
-    (`dew._coordination.reading_home`), every process taking the same rounds: made in one the pool agrees
+    (`dew.collective.reading_home`), every process taking the same rounds: made in one the pool agrees
     (`agreed_reading`), the publisher's `destination` (or the staging `stage` makes of it), another
     process's a scratch directory discarded where the pool shares `destination`, so none touches the live
     one, and its own `destination` where it does not (`shared`); and committed in another as the

@@ -20,7 +20,7 @@ import re
 import threading
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import TYPE_CHECKING, Literal, Protocol, get_args, overload
+from typing import TYPE_CHECKING, Protocol, overload
 
 import jax
 import jax.numpy as jnp
@@ -31,9 +31,20 @@ from jax.extend.mlir.dialects import stablehlo
 from dew import _cache, _facts, communicators
 from dew._code import op_provenance, provenance_code
 from dew._devices import deterministic_ops_requested, deviceless, xla_flag
+from dew.algebra import records
+from dew.algebra.records import RECORDS_HELD
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import assemblers, lowerings
-from dew.nn.kernels.templates.assembled import SERIALIZED, Binary, binaries, kernel_of, launch_name
+from dew.nn.kernels.templates.assembled import (
+    SERIALIZED,
+    Binary,
+    binaries,
+    carried_entries,
+    decoded_entry,
+    executable_thunks,
+    kernel_of,
+    launch_name,
+)
 
 if TYPE_CHECKING:
     import tokamax
@@ -163,9 +174,6 @@ _LAUNCHES: dict[str, Launch] = {}
 """Each launch this process traced, by its digest, for the process's life: a program's compile reads its
 launches whenever it comes (`compiled`), a pullback's trace whenever JAX makes it (`relaunched`), and JAX
 hands a cached trace back without tracing it again, so no trace states when its launches are read last."""
-RECORDS_HELD = 4096
-"""The misses, rewrites and pass timings a registry keeps (`_Registry`), the latest; a reader of one
-search's own takes them in a `recording` scope."""
 Refused = tuple[str, tuple[str, ...] | None]
 """A kernel a compile refused, by its name, and the roles its spill stood in where the compile read them
 (`Binary.spilled_in`: `()` read and spilling none, its warpgroup MMAs serialized alone; None unread): one
@@ -173,27 +181,14 @@ record of both, a kernel once a refusal (`_record` joins its roles), so whatever
 refusal (`derivation_inputs`, `_proposing`, `refusal_snapshot`) carries what a launch's ladder steps by."""
 
 
-StoredOutcome = Literal["hit", "miss", "unstorable"]
-"""A stored derivation's lookup (`dew.algebra.stored`): read from the store, derived afresh and written,
-derived afresh past an entry that failed to read, or derived afresh and not written (a program or a value
-its key or codec does not state)."""
-
-
 @dataclasses.dataclass
 class _Registry:
     """Each (launch identity, config) a compile refused (`compiled`: its kernel spilled), by its kernels that
-    spilled with their roles (`Refused`), and each miss."""
+    spilled with their roles (`Refused`), and each miss, the latest `RECORDS_HELD`, as the algebra keeps its
+    rewrites (`dew.algebra.records`)."""
     refused: dict[tuple[str, Hashable], frozenset[Refused]] = dataclasses.field(default_factory=dict)
     missed: collections.deque["Miss"] = dataclasses.field(
         default_factory=lambda: collections.deque(maxlen=RECORDS_HELD))
-    rewritten: collections.deque = dataclasses.field(
-        default_factory=lambda: collections.deque(maxlen=RECORDS_HELD))
-    """Each region the algebra pass rewrote, its report (`dew.algebra.program.AlgebraReport`)."""
-    passes: collections.deque[float] = dataclasses.field(
-        default_factory=lambda: collections.deque(maxlen=RECORDS_HELD))
-    """Each program's whole pass, in seconds: its walks of its bodies and windows beside its regions'."""
-    stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
-    """Each stored derivation's lookup by its outcome (`record_stored`)."""
     kept: set[tuple[str, Hashable]] = dataclasses.field(default_factory=set)
     """Each refusal (`refused`'s key) its launch's derivation offers again past it (`keep_refusal`): a program
     traced or lowered afresh launches it again, so none is asked for it (`refused_in`, `settled`); dropped as
@@ -205,25 +200,15 @@ class _Registry:
 
 
 @dataclasses.dataclass
-class Recorded:
-    """The misses, rewrites and pass timings recorded within a `recording` scope, every one: one search's
-    own, which its plan reports."""
+class Recorded(records.Recorded):
+    """The misses recorded within a `recording` scope beside the algebra's rewrites, pass timings and stored
+    lookups (`dew.algebra.records.Recorded`), every one: one search's own, which its plan reports."""
     missed: list["Miss"] = dataclasses.field(default_factory=list)
-    rewritten: list = dataclasses.field(default_factory=list)
-    passes: list[float] = dataclasses.field(default_factory=list)
-    stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
 
 
 _RECORDING: contextvars.ContextVar[tuple[Recorded, ...]] = _cache.untraced(contextvars.ContextVar("recording",
                                                                                                   default=()))
 """The `recording` scopes open in this context, innermost last."""
-
-
-_STORED_RECORDING: contextvars.ContextVar[tuple[Recorded, ...]] = _cache.untraced(
-    contextvars.ContextVar("stored_recording", default=()))
-"""The `recording` scopes open in this context that a stored derivation's outcome reaches (`record_stored`):
-`_RECORDING`'s, but for a replacement's proposal (`_proposing`), whose stored outcomes, the cache's work done
-whether or not the replacement is kept, are the scopes' it was proposed in."""
 
 
 _PROCESS = _Registry()
@@ -994,7 +979,9 @@ class _Settlement:
 
 
 def _reporting() -> tuple:
-    """This context's `refusals` registry (None: the process's) and open `recording`s."""
+    """This context's `refusals` registry (None: the process's) and open `recording`s: what deferred work
+    records (refusals and misses), not the algebra's records' scope (`dew.algebra.records`), which no deferred
+    work records into; work that records a rewrite or a stored lookup carries that scope too."""
     return _SCOPE.get(), _RECORDING.get()
 
 
@@ -1193,10 +1180,13 @@ def _kept_certification(key: tuple, op, config: Hashable, reverse: bool, kernels
         kernels = judged[1](kernels)
     for each in stored:
         if each is not None:
-            tuning.store_verdict(verdict_target(device), each, kernels)
+            kernels = tuning.store_verdict(verdict_target(device), each, kernels)
     found = Certification(type(op).__name__, config, reverse, kernels, read, device)
     with _GUARD:
-        found = _CERTIFIED.setdefault(key, found)
+        if found.refused:
+            _CERTIFIED[key] = found
+        else:
+            found = _CERTIFIED.setdefault(key, found)
         lowerings.withdrawn(key)
     if not found.refused:
         _progressed(key)
@@ -1503,6 +1493,26 @@ def capture(key: tuple, closed) -> None:
         aside.pool.submit(lowerings.ran, key, lowering)
 
 
+_COMPILING_ALONE: list[Callable] = []
+"""The compiles blocks named for certification's compile of a launch alone (`compiling_alone`), the last
+taken."""
+
+
+@contextlib.contextmanager
+def compiling_alone(compile_alone: Callable) -> Iterator[None]:
+    """Within the block, certification compiles each launch alone through `compile_alone(lowered, compiled)`,
+    `compiled(lowered)` its own compile's thunks (`executable_thunks`), which `compile_alone` answers for with
+    thunks of its own: a compile gate's, keeping each one's by what decides it (tests/compile_records.py).
+    Held for every thread the block's certifications run in."""
+    with _GUARD:
+        _COMPILING_ALONE.append(compile_alone)
+    try:
+        yield
+    finally:
+        with _GUARD:
+            _COMPILING_ALONE.remove(compile_alone)
+
+
 def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tuple[str, "Binary"]]:
     """A launch `_lowered_launch` lowered, compiled: its kernels' modules (`modules`) and binaries, by name
     and launch, none for a launch of none. A launch XLA refuses for a Pallas-Triton kernel asking more shared
@@ -1514,14 +1524,22 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tu
     # Compiled to be read, never run (`kernels_read`): its kernels' binaries are what it states, so a prepare
     # for devices no run has tuned (`for_devices`) certifies as any compile does, its fusions untuned, and an
     # attached GPU's certification is the compile a deviceless build of its generation made (row 8372).
+    def compiled(lowered: jax.stages.Lowered) -> list[tuple[str, bytes]]:
+        return executable_thunks(xla_compiled(lowered, None))
+
+    with _GUARD:
+        alone = _COMPILING_ALONE[-1] if _COMPILING_ALONE else None
     try:
         with kernels_read():
-            compiled = xla_compiled(lowered, None)
+            thunks = compiled(lowered) if alone is None else alone(lowered, compiled)
     except jax.errors.JaxRuntimeError as error:
         if (asked := shared_asked(error)) is None:
             raise
         return {name: (module, _blocked(name, asked)) for name, module in modules.items()}
-    return {name: (modules[name], binary.with_model(traced)) for binary in binaries(compiled, spills=True)
+    # Read as `binaries` reads a compiled program's (its roles a spill stands in among them).
+    found = [decoded_entry(binary, elf, decoded=False, spills=True)
+             for binary, elf in carried_entries(thunks)]
+    return {name: (modules[name], binary.with_model(traced)) for binary in found
             if (name := launch_name(binary.kernel, binary.launch)) in modules}
 
 
@@ -1608,71 +1626,49 @@ def misses() -> tuple[Miss, ...]:
         return tuple(_registry().missed)
 
 
-def record_rewrite(made) -> None:
-    """Record one region the algebra pass rewrote (`dew.algebra.program.AlgebraReport`) beside the kernels'
-    misses, as each program traces."""
-    _add(rewritten=(made,))
-
-
-def record_pass(seconds: float) -> None:
-    """Record one program's whole algebra pass, its seconds (`dew.algebra.program._passed`)."""
-    _add(passes=(seconds,))
-
-
-def record_stored(outcome: StoredOutcome) -> None:
-    """Record one stored derivation's lookup by its `outcome`: the cache's reading or writing, done whether or
-    not a replacement it was made for is kept, recorded as the kept program's at once (`_STORED_RECORDING`,
-    a proposal's registry sharing its parent's count, `_proposing`)."""
-    if outcome not in get_args(StoredOutcome):
-        raise ValueError(f"no stored derivation's outcome {outcome!r}")
-    with _GUARD:
-        for held in (_registry(), *_STORED_RECORDING.get()):
-            held.stored[outcome] += 1
-
-
-def stored() -> Mapping[StoredOutcome, int]:
-    """Each stored derivation's lookup this process's programs made, by its outcome (`record_stored`)."""
-    with _GUARD:
-        return dict(_registry().stored)
+def stored() -> Mapping[records.StoredOutcome, int]:
+    """Each stored derivation's lookup this process's programs made, by its outcome (the algebra's,
+    `dew.algebra.records.stored`): a `refusals` scope's own within it."""
+    return records.stored()
 
 
 def passes() -> tuple[float, ...]:
-    """Each program's whole algebra pass, in seconds, as this process's programs traced (`record_pass`), the
-    latest `RECORDS_HELD`: its regions' (`rewrites`) and its walks of the program around them."""
-    with _GUARD:
-        return tuple(_registry().passes)
+    """Each program's whole algebra pass, in seconds, as this process's programs traced (the algebra's,
+    `dew.algebra.records.passes`), the latest `RECORDS_HELD`: its regions' (`rewrites`) and its walks of the
+    program around them."""
+    return records.passes()
 
 
 def rewrites() -> tuple:
-    """The regions the algebra pass rewrote as this process's programs traced (`record_rewrite`), the latest
-    `RECORDS_HELD`, for a run's telemetry: a `refusals` scope's own within it."""
-    with _GUARD:
-        return tuple(_registry().rewritten)
+    """The regions the algebra pass rewrote as this process's programs traced (the algebra's,
+    `dew.algebra.records.rewrites`), the latest `RECORDS_HELD`, for a run's telemetry: a `refusals` scope's
+    own within it."""
+    return records.rewrites()
 
 
 @contextlib.contextmanager
 def recording() -> Iterator[Recorded]:
-    """Within the block, every miss, rewrite and pass timing this context records (`Recorded`), as well as
-    its registry's: a search's own, whatever the registry holds besides. A replacement's are recorded once
-    it is kept (`_commit`)."""
+    """Within the block, every miss this context records and the algebra's rewrites, pass timings and stored
+    lookups (`Recorded`, `dew.algebra.records.recording`), as well as its registry's: a search's own, whatever
+    the registry holds besides. A replacement's are recorded once it is kept (`_commit`)."""
     recorded = Recorded()
     token = _RECORDING.set((*_RECORDING.get(), recorded))
-    stored = _STORED_RECORDING.set((*_STORED_RECORDING.get(), recorded))
     try:
-        yield recorded
+        with records.recording(recorded):
+            yield recorded
     finally:
-        _STORED_RECORDING.reset(stored)
         _RECORDING.reset(token)
 
 
 @contextlib.contextmanager
 def refusals() -> Iterator[None]:
     """Within the block, this context's compiles refuse and record apart from the process's (a test's
-    scope): its refusals and misses start empty and go with it, other threads' and the process's left as
-    they are."""
+    scope): its refusals, misses and the algebra's records (`dew.algebra.records.scope`) start empty and go
+    with it, other threads' and the process's left as they are."""
     token = _SCOPE.set(_Registry())
     try:
-        yield
+        with records.scope():
+            yield
     finally:
         _SCOPE.reset(token)
 
@@ -1688,13 +1684,14 @@ def _proposing(entries: list[tuple[tuple[str, Hashable], Refused]]) -> Iterator[
     for identity, kernel in entries:
         proposed[identity] = _joined(proposed.get(identity, frozenset()) | {kernel})
     # A replacement's records reach the registry and a `recording` only once it is kept (`_commit`); its
-    # stored derivations' outcomes, the cache's work done either way, reach them at once: its registry counts
-    # them in its parent's count, and the scopes' `recording`s are left open to them (`record_stored`).
+    # stored derivations' outcomes, the cache's work done either way, reach them at once
+    # (`dew.algebra.records.proposing`).
     proposal = Recorded()
-    token = _SCOPE.set(_Registry(refused=proposed, stored=registry.stored))
+    token = _SCOPE.set(_Registry(refused=proposed))
     held = _RECORDING.set((proposal,))
     try:
-        yield proposal
+        with records.proposing(proposal):
+            yield proposal
     finally:
         _RECORDING.reset(held)
         _SCOPE.reset(token)
@@ -1702,18 +1699,16 @@ def _proposing(entries: list[tuple[tuple[str, Hashable], Refused]]) -> Iterator[
 
 def _commit(proposal: Recorded) -> None:
     """A successful replacement's rewrites and its passes' seconds (`_proposing`'s) recorded as the kept
-    program's."""
-    _add(rewritten=proposal.rewritten, passes=proposal.passes)
+    program's (`dew.algebra.records.commit`)."""
+    records.commit(proposal)
 
 
-def _add(*, missed: Sequence["Miss"] = (), rewritten: Sequence = (), passes: Sequence[float] = ()) -> None:
-    """`Recorded` entries added to this context's registry and to every `recording` open in it: a miss once
-    a holder (`_record`), each rewrite and pass as often as it is made."""
+def _add(*, missed: Sequence["Miss"] = ()) -> None:
+    """Misses added to this context's registry and to every `recording` open in it, a miss once a holder
+    (`_record`)."""
     with _GUARD:
         for held in (_registry(), *_RECORDING.get()):
             held.missed.extend(miss for miss in missed if miss not in held.missed)
-            held.rewritten.extend(rewritten)
-            held.passes.extend(passes)
 
 
 def _joined(kernels: frozenset[Refused]) -> frozenset[Refused]:

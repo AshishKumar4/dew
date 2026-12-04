@@ -209,7 +209,7 @@ def deferred_read(args) -> dict:
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
     from dew import quantization
-    from dew._coordination import reading_home
+    from dew.collective import reading_home
 
     kernel = (np.random.default_rng(13702).normal(size=(256, 256)) * 0.02).astype(jnp.bfloat16)
 

@@ -28,9 +28,10 @@ import numpy as np
 import optax
 from flax import linen as nn
 
-from dew._coordination import agreed, collective_host
+from dew._coordination import agreed
 from dew.artifacts import ImageGrid, VideoGrid
 from dew.batch import FROZEN, Batch, Variables, dicts, merge, thaw, unboxed, under
+from dew.collective import collective_host
 from dew.diffusion.presets import Preset, build_process
 from dew.diffusion.process import Process, aligned_conditions
 from dew.diffusion.schedules import FlowMatchingScheduler, expand

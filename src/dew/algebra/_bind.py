@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import functools
 import uuid
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 
 from egglog import BaseExpr, EGraph, String, Vec, expr_parts, get_callable_args, get_callable_fn, i64
 
@@ -46,6 +46,14 @@ def str_lit(value: str) -> String:
 def shape_vec(extent: tuple[int, ...]) -> Vec[i64]:
     """Cached egglog `Vec[i64]` shape vector."""
     return Vec[i64](*(int_lit(size) for size in extent)) if extent else Vec[i64]()
+
+
+@functools.lru_cache(maxsize=8192)
+def fact(made: Callable[..., BaseExpr], *indices: int) -> BaseExpr:
+    """Cached `made` of `indices`, each an `i64` literal (`int_lit`): a fact of parameters' and axes' indices
+    alone (`derive._register`'s, `engine.stated`'s), one expression in every graph as a literal is, where
+    egglog's typed call takes a tenth of a millisecond each."""
+    return made(*(int_lit(int(index)) for index in indices))
 
 
 class Binder:

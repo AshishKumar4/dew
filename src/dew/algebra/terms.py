@@ -45,6 +45,7 @@ from egglog.declarations import (
     Declarations,
     FunctionSignature,
     HasDeclarations,
+    LitDecl,
     TypeOrVarRef,
     TypeRefWithVars,
 )
@@ -56,6 +57,7 @@ from jax.experimental.layout import Layout
 from jax.extend import core as jcore
 from jax.typing import DTypeLike
 
+from dew import _cache
 from dew.algebra._proofs import (
     APART_BOUNDED,
     NOTHING,
@@ -816,6 +818,54 @@ def _extended_dtype(dtype) -> Hashable | None:
     return ("object", "extended_dtype", dtype) if jnp.issubdtype(dtype, jax.dtypes.extended) else None
 
 
+class _FitKeys:
+    """What a fit's keys share while it lowers alternative rungs of its original trace (`fitting`): each
+    reboxed typed body's live owner (`fit_body_owner`), whose structural digest its reboxings read, and the
+    plain abstract value descriptors already encoded (`fit_aval_encodings`)."""
+
+    def __init__(self):
+        self.wrapped: weakref.WeakValueDictionary[tuple, jcore.Jaxpr] = weakref.WeakValueDictionary()
+        self.aliases: weakref.WeakKeyDictionary[jcore.Jaxpr, weakref.ReferenceType[jcore.Jaxpr]] = (
+            weakref.WeakKeyDictionary())
+        self.aval_encodings: dict[int, tuple[Hashable, bytes]] = {}
+
+    def owner(self, body: jcore.Jaxpr) -> jcore.Jaxpr:
+        if (alias := self.aliases.get(body)) is not None and (owner := alias()) is not None:
+            return owner
+        # Attached constants are not in a body's structural digest. Its binders and effects are.
+        key = id(body.eqns), id(body.outvars), id(body.effects), tuple(body.constvars), tuple(body.invars)
+        if (owner := self.wrapped.get(key)) is None:
+            owner = self.wrapped[key] = body
+        self.aliases[body] = weakref.ref(owner)
+        return owner
+
+
+_FIT_KEYS = _cache.untraced(contextvars.ContextVar[_FitKeys | None]("fit_keys", default=None))
+
+
+@contextlib.contextmanager
+def fitting() -> Iterator[None]:
+    """Within the block, a fit's keys share its bodies' owners and encoded descriptors (`_FitKeys`), as it
+    lowers alternative rungs of its original trace (`dew.algebra.fusion.fit_analysis`)."""
+    token = _FIT_KEYS.set(_FitKeys())
+    try:
+        yield
+    finally:
+        _FIT_KEYS.reset(token)
+
+
+def fit_body_owner(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
+    """Live owner of a reboxed typed body's structural digest; never used to run the body."""
+    scope = _FIT_KEYS.get()
+    return jaxpr if scope is None else scope.owner(jaxpr)
+
+
+def fit_aval_encodings() -> dict[int, tuple[Hashable, bytes]] | None:
+    """The current fit's already encoded plain abstract value descriptors, by exact normalized key."""
+    scope = _FIT_KEYS.get()
+    return None if scope is None else scope.aval_encodings
+
+
 def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
     inner = jaxpr.jaxpr
     # A const-free body already keyed for whole-body reuse has the same structural digest. Only that
@@ -823,8 +873,6 @@ def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
     cached = _BODY_KEYS.get(inner) or _IN_PROCESS_DIGESTS.get(inner)
     if cached is not None:
         return cached
-    from dew.algebra.fusion import fit_body_owner
-
     owner = fit_body_owner(inner)
     if owner is not inner and (cached := _BODY_KEYS.get(owner) or _IN_PROCESS_DIGESTS.get(owner)) is not None:
         return cached
@@ -845,8 +893,6 @@ def _plain_descriptor(part) -> bool:
 def _body_key_of(jaxpr: jcore.Jaxpr, *, cached_only: bool = False) -> _SubKey | None:
     if jaxpr.consts or jaxpr.constvars:
         return None
-    from dew.algebra.fusion import fit_body_owner
-
     original = jaxpr.jaxpr
     inner = fit_body_owner(original)
     if inner in _BODY_KEYS:
@@ -980,8 +1026,6 @@ def _body_aval_key(emit: Callable[[Hashable], None], opaques: list[Hashable], *,
     """Spell each abstract descriptor once per fit and number it in this exact body."""
     if not in_process:
         return lambda given: _collect_opaque(parameter_key(given), opaques)
-
-    from dew.algebra.fusion import fit_aval_encodings
 
     encodings = fit_aval_encodings()
     plain_types: dict[int, int] = {}
@@ -2026,7 +2070,7 @@ def contraction_slack(precision, left, right) -> int | None:
     of several primitive operations); None, no bound, where no source states its rounding (an FP8 preset's
     accumulation, an algorithm given by its own types). A preset's facts are JAX's own
     (`programs.dot_arithmetic`). The one reading of a contraction's mode: a traced product's bound
-    (`_bounded`) and a rewrite's bound of the product it makes in that mode (`program._products`)."""
+    (`_bounded`) and a rewrite's bound of the product it makes in that mode (`engine._products`)."""
     if precision is None:
         return 0
     if isinstance(precision, jax.lax.DotAlgorithmPreset):
@@ -2244,6 +2288,27 @@ def text(argument: StringLike) -> str:
 def real(argument: f64Like) -> float:
     """An `f64` literal's value (`_literal`): a term's float constants."""
     return float(_literal(argument, f64))
+
+
+_VECTOR = made_by(Vec[i64](i64(0)))
+"""A `Vec`'s constructor, as its declaration names it, typed or not (`integers`)."""
+
+
+def integers(argument: Vec[i64]) -> tuple[int, ...]:
+    """A `Vec[i64]` literal's values, read off its declaration (`expr_parts`): egglog's `.value` builds an
+    expression of each element first, 80 µs a vector against one (4% of a cold derivation's seconds, an
+    extraction asking each e-class's shape, `cost.shape_of`)."""
+    declared = expr_parts(argument).expr
+    if isinstance(declared, CallDecl) and declared.callable == _VECTOR:
+        values: list[int] = []
+        for part in declared.args:
+            value = part.expr.value if isinstance(part.expr, LitDecl) else None
+            if not isinstance(value, int) or isinstance(value, bool):
+                break
+            values.append(value)
+        else:
+            return tuple(values)
+    raise TypeError(f"{argument!r} is no Vec[i64] literal")
 
 
 def value_of(term: Term, value: Callable[[Term], jax.Array], region_: Region, leaves: Sequence) -> jax.Array:

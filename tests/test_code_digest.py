@@ -197,6 +197,10 @@ print(json.dumps({"digest": digest, "kept": sorted(os.listdir(kept)) if os.path.
 """
 
 
+OWN = {"DEW_CODE_DIR": ""}
+"""A process keeping its closures beside its own compilation cache, whatever directory the run shares."""
+
+
 KEPT_AGAIN = """
 import json, sys
 from dew._code import code_digest
@@ -217,7 +221,8 @@ def test_a_kept_closure_is_walked_again_where_a_lookup_it_made_finds_another_fil
     communicators.write_text(communicators.read_text() + "\nfrom dew import _guarded\n")
 
     def digest() -> str:
-        return fresh(KEPT_AGAIN, source=tree, platforms="cpu", cache_dir=tmp_path / "xla")
+        # Kept beside its own cache, not a directory the run shares (`DEW_CODE_DIR`): its tree is its own.
+        return fresh(KEPT_AGAIN, source=tree, platforms="cpu", cache_dir=tmp_path / "xla", variables=OWN)
 
     first = digest()
     (tree / "dew" / "training" / "rungs.py").write_text((tree / "dew" / "training" / "rungs.py").read_text()
@@ -236,9 +241,9 @@ def test_a_closure_is_kept_beside_the_compilation_cache_and_an_unwritable_one_ke
     writable, refusing = tmp_path / "xla", tmp_path / "refusing"
     refusing.mkdir()
     (refusing / "dew-code").write_text("a file, no directory")
-    first = fresh(KEPT, platforms="cpu", cache_dir=writable)
-    again = fresh(KEPT, platforms="cpu", cache_dir=writable)
-    refused = fresh(KEPT, platforms="cpu", cache_dir=refusing)
+    first = fresh(KEPT, platforms="cpu", cache_dir=writable, variables=OWN)
+    again = fresh(KEPT, platforms="cpu", cache_dir=writable, variables=OWN)
+    refused = fresh(KEPT, platforms="cpu", cache_dir=refusing, variables=OWN)
     assert len(first["kept"]) == 1 and first["logged"] == [] and again == first
     assert refused["digest"] == first["digest"]
     assert len(refused["logged"]) == 1 and "not kept" in refused["logged"][0], refused
@@ -259,6 +264,31 @@ mine = os.environ["JAX_COMPILATION_CACHE_DIR"] + "/dew-code"
 print(json.dumps({"digest": dew._code.code_digest("dew.communicators"),
                   "own": sorted(os.listdir(mine)) if os.path.isdir(mine) else []}))
 """
+
+
+def test_closures_of_two_trees_kept_in_one_directory_each_serve_their_own(tmp_path):
+    """Two trees whose closures differ (a module of the closure edited, as two commits run side by side)
+    keep their closures in one shared directory side by side, and a start of the first after the second's
+    reads its own, walking nothing and touching none (each record's modification time its publication's)."""
+    tree = tmp_path / "src"
+    for name in ("dew", "_dew_torch"):
+        shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
+    communicators = tree / "dew" / "communicators.py"
+    written = communicators.read_text()
+    shared = {"DEW_CODE_DIR": str(tmp_path / "shared")}
+
+    def run(mode: str) -> dict:
+        return fresh(SHARED, mode, source=tree, platforms="cpu", cache_dir=tmp_path / mode, variables=shared)
+
+    first = run("walk")
+    communicators.write_text(written + "\n# another commit's edit\n")
+    other = run("walk")
+    communicators.write_text(written)
+    published = {path.name: path.stat().st_mtime_ns for path in (tmp_path / "shared").iterdir()}
+    again = run("read")
+    assert len(published) == 2 and other["digest"] != first["digest"]
+    assert again["digest"] == first["digest"]
+    assert {path.name: path.stat().st_mtime_ns for path in (tmp_path / "shared").iterdir()} == published
 
 
 def test_a_closure_kept_in_the_shared_directory_serves_a_process_of_another_cache(tmp_path):
