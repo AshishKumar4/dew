@@ -264,23 +264,23 @@ def _banded(terms: tuple[Term, ...], held: list, scales: list, contracted) -> tu
     def binade(summed, power):
         return _saturated(power, binade_of(summed))
 
-    def placed(total, ceiling, opened):
-        """The next window's top at each output, its largest sum beneath `ceiling` (any, where `opened`), and
-        whether it wants it: a sum there and the total zero or within its reach (`windows._windows`'
-        headroom). Presence a flag of its own, no exponent a sentinel: an exponent operand's `2^30` is a
-        sum's like any other."""
-        high, _, exponent = total
+    def window(state):
+        """A window's sums added to the total and the next window placed, from one visit of every band
+        tuple: its top at each output the largest sum beneath the ceiling the added window leaves (any,
+        where `opened`), wanted where a sum lies there and the total is zero or within its reach
+        (`windows._windows`' headroom). The first pass adds no window (none wanted), placing the first.
+        Presence a flag of its own, no exponent a sentinel: an exponent operand's `2^30` is a sum's like
+        any other."""
+        total, ceiling, opened, top, wanted, _ = state
+        # A window's outputs past it; the others' as they were, their tops theirs again.
+        # A window at int32's least the last: its ceiling there, beneath which no exponent lies.
+        below = jnp.where(top < FLOOR + WINDOW, FLOOR, top - WINDOW + 1)
+        ceiling, opened = jnp.where(wanted, below, ceiling), opened & ~wanted
 
         def highest(found, summed, power):
-            below = (summed != 0) & (opened | (binade(summed, power) < ceiling))
-            return (jnp.maximum(found[0], jnp.where(below, binade(summed, power), FLOOR)), found[1] | below)
-
-        top, present = visited(highest, (zero + FLOOR, zero != zero))
-        reach = _saturated(_saturated(exponent, binade_of(high)), -(2 * (WINDOW + 1) + 32))
-        return top, present & ((high == 0) | (top >= reach))
-
-    def window(state):
-        total, ceiling, opened, top, wanted = state
+            beneath = (summed != 0) & (opened | (binade(summed, power) < ceiling))
+            return (jnp.maximum(found[0], jnp.where(beneath, binade(summed, power), FLOOR)),
+                    found[1] | beneath)
 
         def added(limbs, summed, power):
             # A sum in the window exactly as limbs of `UNIT` (its value within `[2^-23, 2)` of `2^top`, its
@@ -297,21 +297,22 @@ def _banded(terms: tuple[Term, ...], held: list, scales: list, contracted) -> tu
             return (jnp.remainder(low, UNIT), jnp.remainder(middle, UNIT),
                     limbs[2] + jnp.floor_divide(middle, UNIT))
 
-        limbs = visited(added, (zero, zero, zero))
+        limbs, (following, present) = visited(
+            lambda found, summed, power: (added(found[0], summed, power), highest(found[1], summed, power)),
+            ((zero, zero, zero), (zero + FLOOR, zero != zero)))
         high, error = two_sum(limbs[2].astype(jnp.float32), limbs[1].astype(jnp.float32) / UNIT)
         high, rest = two_sum(high, limbs[0].astype(jnp.float32) / UNIT / UNIT)
         joined = windows.joined(total, (*two_sum(high, error + rest), jnp.where(wanted, top, 0)))
         total = tuple(jnp.where(wanted, new, old) for new, old in zip(joined, total, strict=True))
-        # A window's outputs past it; the others' as they were, their tops theirs again.
-        # A window at int32's least the last: its ceiling there, beneath which no exponent lies.
-        below = jnp.where(top < FLOOR + WINDOW, FLOOR, top - WINDOW + 1)
-        ceiling, opened = jnp.where(wanted, below, ceiling), opened & ~wanted
-        return (total, ceiling, opened, *placed(total, ceiling, opened))
+        high, _, exponent = total
+        reach = _saturated(_saturated(exponent, binade_of(high)), -(2 * (WINDOW + 1) + 32))
+        return (total, ceiling, opened, following, present & ((high == 0) | (following >= reach)),
+                jnp.zeros((), bool))
 
     total = (zero.astype(jnp.float32), zero.astype(jnp.float32), zero)
-    opened = zero == zero
-    (high, low, exponent), *_ = jax.lax.while_loop(lambda state: jnp.any(state[4]), window,
-                                                   (total, zero, opened, *placed(total, zero, opened)))
+    (high, low, exponent), *_ = jax.lax.while_loop(lambda state: state[5] | jnp.any(state[4]), window,
+                                                   (total, zero, zero == zero, zero, zero != zero,
+                                                    jnp.ones((), bool)))
     return high + low, exponent
 
 
