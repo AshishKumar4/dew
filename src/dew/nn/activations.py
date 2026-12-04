@@ -102,21 +102,35 @@ def logistic_meaning(x):
     return jax.nn.sigmoid(wide).astype(x.dtype)
 
 
-_logistic_rule = tangents.derived_rule(lambda x: logistic(x), "logistic")
-"""Dew's one logistic's tangent rule, the engine's (`dew.algebra.tangent_cases`' `logistic`)."""
+def _logistic_at(numerics, x: jax.Array) -> jax.Array:
+    """`_logistic` under the run's `numerics`, which its value does not read and its rule does."""
+    del numerics
+    return _logistic(x)
+
+
+_logistic_rule = tangents.derived_rule(lambda numerics, x: _policed_logistic(numerics, x), "logistic",
+                                       policed=True)
+"""Dew's one logistic's tangent rule, the engine's (`dew.algebra.tangent_cases`' `logistic`), under the
+numerics it was called under (`tangents.derived_rule`'s `policed`)."""
 
 LOGISTIC_KIND = Protected(computes=logistic_value, declared=_logistic_rule)
 """The operation and tangent the algebra recognizer may read through logistic's protected span."""
 
+_policed_logistic = contracted("test_silu_holds_every_order")(
+    declared_tangent(LOGISTIC_KIND, _logistic_at, _logistic_rule, nondiff_argnums=(0,),
+                     rule_kind=derivatives.Algebra()))
 
-logistic = contracted("test_silu_holds_every_order")(
-    declared_tangent(LOGISTIC_KIND, _logistic, _logistic_rule, rule_kind=derivatives.Algebra()))
-"""Dew's one logistic, `1 / (1 + e^-x)` formed in at least float32 (`precision.logistic_value`) and rounded
-once to `x`'s dtype, its exp accurate (`precision.accurate_exp`: a target's own where it is, Dew's on one
-whose is not, a v5e's) and a true division: a backend's logistic is no part of it, a v5e's approximate even
-at HIGHEST. Every silu (`silu`), gelu (`gelu_tanh`), sigmoid and softplus's derivative
-(`precision.softplus`) of Dew's reads it; a kernel's body, which differentiates nothing, its arithmetic
-(`precision.logistic_value`)."""
+
+def logistic(x: jax.Array) -> jax.Array:
+    """Dew's one logistic, `1 / (1 + e^-x)` formed in at least float32 (`precision.logistic_value`) and
+    rounded once to `x`'s dtype, its exp accurate (`precision.accurate_exp`: a target's own where it is,
+    Dew's on one whose is not, a v5e's) and a true division: a backend's logistic is no part of it, a v5e's
+    approximate even at HIGHEST. Every silu (`silu`), gelu (`gelu_tanh`), sigmoid and softplus's derivative
+    (`precision.softplus`) of Dew's reads it; a kernel's body, which differentiates nothing, its arithmetic
+    (`precision.logistic_value`). Its slope is the numerics' in force where it is called
+    (`tangents.numerics`), wherever the rule runs: a scan's or a checkpoint's body is differentiated past the
+    scope it was traced in."""
+    return _policed_logistic(tangents.numerics(), x)
 
 
 def silu(x: jax.Array) -> jax.Array:

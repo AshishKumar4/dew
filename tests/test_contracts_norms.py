@@ -36,6 +36,33 @@ def test_an_exact_gelu_holds_every_order(edge):
                     plain_fn=plain)
 
 
+@pytest.mark.parametrize("wrapped", ["called", "scanned", "rematted"])
+def test_a_logistics_slope_is_the_numerics_where_it_is_called(wrapped):
+    """Dew's logistic (an engine-derived tangent) called under `run_precision(accurate)` takes the accurate
+    slope `s(x) s(-x)`, 4.25e-18 at x = 40 (where the default `s (1 - s)` reads 0), the scope written around
+    the call alone, whether called, scanned (`lax.scan`) or rematted (`jax.checkpoint`): a scanned or
+    rematted body is traced in its scope and differentiated past it, where a rule reading the numerics as
+    it ran took the default slope (as Dew's scanned and rematted layers do)."""
+    from dew.nn.activations import logistic
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import Numerics
+
+    def body(x):
+        with generation.run_precision(Numerics(forms="accurate")):
+            return logistic(x)
+
+    def site(x):
+        if wrapped == "scanned":
+            return jax.lax.scan(lambda carry, item: (carry, body(item)), 0.0, x)[1]
+        if wrapped == "rematted":
+            return jax.checkpoint(body)(x)
+        return body(x)
+
+    x = jnp.full((2,), 40.0, jnp.float32)
+    slope = jax.grad(lambda x: site(x).sum())(x)
+    np.testing.assert_allclose(np.asarray(slope), np.exp(-40.0), rtol=1e-5)
+
+
 @pytest.mark.parametrize("edge", EDGES)
 def test_silu_holds_every_order(edge):
     """`activations.silu` (`x / (1 + e^-x)`, Dew's one logistic: its exp accurate and a true division, its
