@@ -216,3 +216,21 @@ def test_a_program_holding_a_high_level_call_weighs_as_its_expansion_does():
     np.testing.assert_array_equal(values, bare_values)
     np.testing.assert_array_equal(scales, bare_scales)
     assert (scales > 0).all()
+
+
+def test_a_program_naming_a_dot_algorithm_weighs_its_products_in_float64():
+    """A product that names its dot algorithm (an IEEE float32 one, `F32_F32_F32`) is weighed over the float64
+    product of its widened operands at full precision, whatever shape XLA:CPU's elemental dot emits it at: the
+    rounding scale named the float64 algorithm instead, which that emitter refused ("Algorithm not supported
+    by the ElementalDotEmitter: ALG_DOT_F64_F64_F64"), the weighed check of test_loop_sampled's
+    context-encoding decision with it."""
+    rng = np.random.default_rng(1)
+    x, y = rng.normal(size=(3, 5)).astype(np.float32), rng.normal(size=(5, 2)).astype(np.float32)
+
+    def named(x, y):
+        return jax.lax.dot(x, y, precision=jax.lax.DotAlgorithmPreset.F32_F32_F32,
+                           preferred_element_type=jnp.float32)
+
+    values, scales = rounding_scale(named, x, y)
+    np.testing.assert_allclose(values, np.asarray(x, np.float64) @ np.asarray(y, np.float64), rtol=1e-13)
+    assert np.isfinite(scales).all() and (scales > 0).all()
