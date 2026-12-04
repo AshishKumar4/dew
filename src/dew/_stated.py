@@ -115,6 +115,15 @@ def _named(value, at: str) -> list | None:
     return ["named", _coded(module, at), name] if held is value else None
 
 
+def _held_otherwise(value: type) -> bool:
+    """Whether `value`'s module holds another object under `value`'s qualified name: a class a function made
+    under a name of its module's (a subclass carrying its base's name), which that name does not state."""
+    held = sys.modules.get(value.__module__)
+    for part in value.__qualname__.split("."):
+        held = getattr(held, part, None)
+    return held is not None and held is not value
+
+
 def _code(code: types.CodeType) -> str:
     """A function's code as its digest: its instructions with the constants, names and nested code they
     read, so two functions written on one line that differ in a constant are two."""
@@ -292,8 +301,11 @@ def _stated(value, at: str, known: Mapping[int, JSON], walking: tuple[int, ...])
         return named
     if isinstance(value, type):
         # A class its module holds under no name of its own (`NoneType`, an extension's) is still its
-        # module's, by its name; one made inside a function is one of however many that function made.
-        if "<locals>" in value.__qualname__:
+        # module's, by its name; one made inside a function is one of however many that function made, as
+        # is one whose name its module holds another class under (Qwix's quantized class of a model, its
+        # model's name and module, its provider and rules its own: two of them stated alike handed one
+        # served decoder's compiled arm to another's quantization, test_memory_composition's red).
+        if "<locals>" in value.__qualname__ or _held_otherwise(value):
             raise Unestablished(f"{at}: the class {value.__module__}.{value.__qualname__}, made inside a "
                                 "function")
         module = _coded(value.__module__, at)
