@@ -376,8 +376,8 @@ def assert_contract(fn, primals, direction, cotangent, label: str, *, truth_fn=N
     for name, run in narrow.items():
         held(jax.tree.leaves(run()), name, label)
     if mesh is not None:
-        _on_a_mesh(fn, mesh, meshed, truth_fn=truth_fn, draw=draw, seeds=seeds, held=held,
-                   result_leaf=result_leaf)
+        _on_a_mesh(fn, mesh, meshed, truths=wide_runs if truth_fn is not None else None, draw=draw,
+                   seeds=seeds, held=held, result_leaf=result_leaf)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -411,7 +411,8 @@ class _Run:
                        self.name)
 
 
-def _on_a_mesh(fn, mesh, meshed: dict, *, truth_fn, draw, seeds, held, result_leaf: Callable | None) -> None:
+def _on_a_mesh(fn, mesh, meshed: dict, *, truths: dict | None, draw, seeds, held,
+               result_leaf: Callable | None) -> None:
     """Each order of `fn` the contract takes (`meshed`, each its run on `mesh`, `_Run`) on training's mesh of
     two of this process's devices (`MeshSpec`'s, its data axis two), its inputs placed on it whole: at the
     cell's own inputs held to the
@@ -419,7 +420,8 @@ def _on_a_mesh(fn, mesh, meshed: dict, *, truth_fn, draw, seeds, held, result_le
     where the cell gives its seeded `draw` (a seed's primals, direction and cotangent in its domain, at a
     scale whose values float32 holds: an edge's, which the contract excuses where float64 is no normal
     float32, check 1 cannot measure), a check-1 site (`reference_error.assert_as_exact`) against the
-    float64 truth (`truth_fn`'s orders where given), its reference the same order off a mesh, over `seeds`
+    float64 truth (`truths`: the contract's own float64 run of each order, `_Run`, where the cell gives a
+    truth, its one compiled program run at each draw), its reference the same order off a mesh, over `seeds`
     where declared, else the seeds `seeds_for` sizes on every run (a cell's sizing most of its time, row
     8429's 300 s): the mesh's program is another, partitioned, whose floats no common bits hold
     (docs/design/testing.md), and a sum it counts twice fails by its own size. Where the cell set its own
@@ -446,10 +448,15 @@ def _on_a_mesh(fn, mesh, meshed: dict, *, truth_fn, draw, seeds, held, result_le
         def off(primals, direction, cotangent, name=name):
             return _order_result(orders(fn, primals, direction, cotangent)[name], result_leaf)
 
-        def truth(primals, direction, cotangent, name=name):
-            return _order_result(orders(truth_fn, primals, direction, cotangent)[name], result_leaf)
+        # The float64 truth the contract compiled for this order (`_on_float64`, unrewritten as the gate runs
+        # a truth), run at each draw: compiled again as a truth of the gate's own, its program was the same
+        # (two of a contract cell's float64 compiles, 37 to 43 CPU-s of two cells cold, tmp/Recurrence/
+        # compileinv).
+        @as_given
+        def truth(primals, direction, cotangent, wide=None if truths is None else truths[name]):
+            return wide.at(primals, direction, cotangent)
 
-        truth_of = None if truth_fn is None else truth
+        truth_of = None if truths is None else truth
         count = seeds_for(off, draw, site, truth_fn=truth_of, dew_fn=on) if seeds is None else seeds
         assert_as_exact(on, off, draw, site, seeds=count, truth_fn=truth_of)
 
@@ -480,8 +487,12 @@ def _placed(mesh, drawn):
 
 @contextlib.contextmanager
 def _on_float64():
-    """The float64 run's context (`assert_contract`'s truths): x64 on its float64 device."""
-    with jax.enable_x64(new_val=True), on_float64_device():
+    """The float64 run's context (`assert_contract`'s truths): x64 on its float64 device, the algebra pass
+    off, as the gate runs every float64 truth (`arm_arithmetic.unrewritten`), so the gate's check 1 runs the
+    same compiled program (`_on_a_mesh`'s truth)."""
+    from dew.algebra import passes
+
+    with jax.enable_x64(new_val=True), on_float64_device(), passes(on=False):
         yield
 
 
