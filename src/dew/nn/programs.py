@@ -825,69 +825,81 @@ before."""
 
 
 def _host_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.ArrayLike],
-                 params: Mapping[str, object]) -> TypedNdArray | None:
+                 params: Mapping[str, object]) -> TypedNdArray | jax.Array | None:
     """`scalar_folded` of `operands` as this host's bind takes them, host literals alone (a device array is
     bound): each canonicalized as the bind canonicalizes it (JAX's own, `dtypes.canonicalize_value`: a NumPy
     integer wider than the process's width narrowed, a Python integer at that width), admitted at its type
     (`admitted`), and cast to a stated output dtype first as XLA casts an operand before its operation, the
     output a literal of the type the primitive's abstract rule gives it (its dtype and weak type), under no
     mesh as `host_evaluated` binds a constant (its placement none), which a program's next equation binds as
-    the bind's own output. Integer and boolean arrays of at most FOLDED_ELEMENTS entries fold entry by entry
-    by the same rule over their broadcast entries, and an `iota` of an integer dtype is made as its bind
-    makes it, its counts converted by JAX's own constant-folding rule (`_converted`): no program compiles
-    for a constant mask on any backend, a GPU's where a process runs no CPU (`on_host`). Nothing is
+    the bind's own output. An integer or boolean array is folded too (`_array_folded`). Nothing is
     traced."""
-    # A host literal alone: a device array's value is no constant this host reads without a transfer.
-    if any(isinstance(value, jax.Array) for value in operands):
-        return None
-    if primitive is jax.lax.iota_p:
-        return _iota_folded(params)
-    if primitive not in SCALAR_FOLDED:
-        return None
     canonical = [dtypes.canonicalize_value(value) for value in operands]
     # Each at the type JAX's canonical aval states, not NumPy's dispatch on the operand as given.
     types = [jax.typeof(value) for value in canonical]
-    if not all(_integral(kind.dtype) for kind in types):
+    if primitive is jax.lax.iota_p or any(kind.shape for kind in types):
+        return _array_folded(primitive, canonical, types, params)
+    # A host literal alone: a device array's value is no constant this host reads without a transfer.
+    if primitive not in SCALAR_FOLDED or any(isinstance(value, jax.Array) for value in operands):
+        return None
+    if (held := admitted(canonical, [kind.dtype for kind in types])) is None:
         return None
     with meshless():
         out, _ = primitive.abstract_eval(*types, **params)
-    if params.get("out_dtype") is not None and not _integral(out.dtype):
+    if params.get("out_dtype") is not None:
         # A stated output dtype is the output's (`out`), each operand cast to it first; a float one declined
         # before any cast.
-        return None
-    if not out.shape:
-        if (held := admitted(canonical, [kind.dtype for kind in types])) is None:
+        if not _integral(out.dtype):
             return None
+        held = [_converted(value, out.dtype) for value in held]
+    folded = scalar_folded(primitive, held, params, out.dtype)
+    return None if folded is None else TypedNdArray(np.asarray(folded, out.dtype), out)
+
+
+def _array_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.ArrayLike],
+                  types: Sequence[jax.core.AbstractValue], params: Mapping[str, object]) -> jax.Array | None:
+    """An integer or boolean array of at most FOLDED_ELEMENTS entries as its bind on this host makes it, no
+    program compiled: an `iota`'s counts along its dimension, or an elementwise primitive's
+    (`SCALAR_FOLDED`) entries each by the scalars' exact rule (`scalar_folded`) over its operands' broadcast
+    entries, each operand a host value or an array on the device `host_evaluated` binds on (`on_host`,
+    read back where it is a GPU's), canonicalized as the bind takes it (`types`, its canonical avals), cast
+    to a stated output dtype first as JAX folds a constant's conversion (`_cast`). The output is placed as
+    the bind places it, an uncommitted array on that device, so a program reading it reads what the bind
+    gave (an attention mask's constants the algebra's normal form folds, row 15369); none for a primitive
+    or dtype outside the rules, a weak output, a larger array
+    or an operand of another device, which `host_evaluated` binds."""
+    host = _host_device()
+    if any(isinstance(value, jax_core.Tracer) or (isinstance(value, jax.Array) and value.devices() != {host})
+           for value in operands):
+        return None
+    if primitive is jax.lax.iota_p:
+        with meshless():
+            out = jax.lax.iota_p.abstract_eval(**params)[0]
+        held = []
+    elif primitive in SCALAR_FOLDED:
+        held = [np.asarray(value, kind.dtype) for value, kind in zip(operands, types, strict=True)]
+        with meshless():
+            out, _ = primitive.abstract_eval(*types, **params)
+    else:
+        return None
+    if (not _integral(out.dtype) or out.weak_type or math.prod(out.shape) > FOLDED_ELEMENTS
+            or not all(_integral(value.dtype) for value in held)):
+        return None
+    if primitive is jax.lax.iota_p:
+        dimension = params["dimension"]
+        made = np.broadcast_to(_cast(np.arange(out.shape[dimension]).reshape(
+            [-1 if axis == dimension else 1 for axis in range(len(out.shape))]), out.dtype), out.shape)
+    else:
         if params.get("out_dtype") is not None:
-            held = [_converted(value, out.dtype) for value in held]
-        folded = scalar_folded(primitive, held, params, out.dtype)
-        return None if folded is None else TypedNdArray(np.asarray(folded, out.dtype), out)
-    if math.prod(out.shape) > FOLDED_ELEMENTS or not all(isinstance(value, (int, np.generic, np.ndarray))
-                                                         for value in canonical):
-        return None
-    arrays = [np.asarray(value, kind.dtype) for value, kind in zip(canonical, types, strict=True)]
-    if params.get("out_dtype") is not None:
-        arrays = [_cast(value, out.dtype) for value in arrays]
-    entries = []
-    for held in zip(*(np.broadcast_to(array, out.shape).ravel() for array in arrays), strict=True):
-        if (folded := scalar_folded(primitive, held, params, out.dtype)) is None:
-            return None
-        entries.append(folded)
-    return TypedNdArray(np.asarray(entries, out.dtype).reshape(out.shape), out)
-
-
-def _iota_folded(params: Mapping[str, object]) -> TypedNdArray | None:
-    """An `iota`'s output as its bind makes it, of an integer dtype and at most FOLDED_ELEMENTS entries: the
-    counts along its dimension, broadcast over its shape and cast to its dtype (`_cast`); None for a
-    floating one, which `host_evaluated` binds."""
-    with meshless():
-        out = jax.lax.iota_p.abstract_eval(**params)[0]
-    if not _integral(out.dtype) or math.prod(out.shape) > FOLDED_ELEMENTS:
-        return None
-    dimension = params["dimension"]
-    counts = np.arange(out.shape[dimension]).reshape(
-        [-1 if axis == dimension else 1 for axis in range(len(out.shape))])
-    return TypedNdArray(np.broadcast_to(_cast(counts, out.dtype), out.shape), out)
+            held = [_cast(value, out.dtype) for value in held]
+        entries = []
+        for scalars in zip(*(np.broadcast_to(value, out.shape).ravel() for value in held), strict=True):
+            if (folded := scalar_folded(primitive, scalars, params, out.dtype)) is None:
+                return None
+            entries.append(folded)
+        made = np.asarray(entries, out.dtype).reshape(out.shape)
+    with on_host():
+        return jax.device_put(made)
 
 
 def _cast(array: np.ndarray, dtype: jax.typing.DTypeLike) -> np.ndarray:
@@ -1074,12 +1086,15 @@ def on_host() -> Iterator[None]:
     """Compile-time evaluation on this host, no mesh in context (`meshless`): a step traced under its
     devices' mesh (`jax.set_mesh`, a compile-only TPU topology's, a multi-process one's) would place an eager
     primitive's operands on devices that run nothing here."""
-    with meshless():
-        # This process's own device: its CPU, or, where it runs no CPU backend (`JAX_PLATFORMS=cuda`), its
-        # first. Its own: the pool's first device may be another process's, which this one cannot read back.
-        host = jax.local_devices(backend="cpu" if "cpu" in backends() else None)[0]
-        with jax.ensure_compile_time_eval(), jax.default_device(host):
-            yield
+    with meshless(), jax.ensure_compile_time_eval(), jax.default_device(_host_device()):
+        yield
+
+
+def _host_device() -> jax.Device:
+    """The device a host's compile-time evaluation runs on (`on_host`): this process's own CPU, or, where it
+    runs no CPU backend (`JAX_PLATFORMS=cuda`), its first. Its own: the pool's first device may be another
+    process's, which this one cannot read back."""
+    return jax.local_devices(backend="cpu" if "cpu" in backends() else None)[0]
 
 
 def on_first_read(jaxpr: jcore.Jaxpr, consts, given: Sequence, loads: Sequence[Callable[[], jax.Array]]
