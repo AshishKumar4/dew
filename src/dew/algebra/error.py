@@ -13,9 +13,10 @@ import logging
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 
 import jax
+import jax.numpy as jnp
 from egglog import DagCostModel, Vec, union
 
-from dew.algebra import cost, engine, extract, forms, printed, rules, terms
+from dew.algebra import cost, engine, extract, printed, rules, terms, walks
 from dew.nn import programs
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product
@@ -281,8 +282,50 @@ def _valued(region: terms.Region[terms.Term], consts, chosen: dict[Hashable, ter
     leaf, over its own inputs' chosen forms (the roots too), so the candidate computes the forms it was
     priced as."""
     def valued(*operands):
-        value = forms.evaluator(region, [*consts, *operands], {}, chosen=chosen)
+        value = walks.evaluator(region, [*consts, *operands], {}, chosen=chosen)
         outputs = [literal if term is None else value(chosen.get(terms.key(term), term))
                    for term, literal in zip(region.outputs, region.literal_outputs, strict=True)]
         return jax.tree.unflatten(tree, outputs)
     return valued
+
+
+def triton_dot_precision(rows: int, depth: int, columns: int, dtype, *,
+                         ieee: bool = False) -> jax.lax.DotAlgorithmPreset:
+    """Cheapest Triton dot algorithm (`programs.TRITON_ALGORITHMS`) at least as exact as the dtype's native
+    16-bit product or fp32's TF32 / IEEE (`ieee`) product (`at_least`, `product_precision`, rows 5473,
+    11878)."""
+    operand = jnp.dtype(dtype)
+    if operand == jnp.float32:
+        asked = (jax.lax.DotAlgorithmPreset.F32_F32_F32 if ieee
+                 else jax.lax.DotAlgorithmPreset.TF32_TF32_F32)
+    else:
+        asked = programs.own_preset(operand)
+        if asked is None:
+            raise ValueError(f"Triton dot products take fp32 or 16-bit float operands, not {operand}")
+    return product_precision(rows, depth, columns, operand, admits=at_least(asked, operand),
+                             stated=programs.TRITON_ALGORITHMS)
+
+
+def triton_dot(a: jax.Array, b: jax.Array, *, ieee: bool = False) -> jax.Array:
+    """`a @ b` accumulated in fp32 with its explicit Triton dot algorithm (`triton_dot_precision`)."""
+    precision = triton_dot_precision(a.shape[-2], a.shape[-1], b.shape[-1], a.dtype, ieee=ieee)
+    return jnp.dot(a, b, preferred_element_type=jnp.float32, precision=precision)
+
+
+def mosaic_tpu_fp32_precision(m: int = 64, k: int = 64, n: int = 64) -> jax.lax.Precision:
+    """Cheapest Mosaic TPU fp32 dot precision (`programs.MOSAIC_TPU_ALGORITHMS`) at least as exact as IEEE
+    fp32 (`at_least`, `product_precision`, rows 5473, 11879)."""
+    wide = jnp.dtype(jnp.float32)
+    chosen = product_precision(
+        m, k, n, wide,
+        admits=at_least(jax.lax.DotAlgorithmPreset.F32_F32_F32, wide),
+        stated=programs.MOSAIC_TPU_ALGORITHMS)
+    return programs.MOSAIC_TPU_ALGORITHMS[chosen]
+
+
+def mosaic_tpu_dot_precision(lhs_dtype, rhs_dtype, m: int, k: int, n: int) -> jax.lax.Precision:
+    """Mosaic TPU dot precision for `mosaic_tpu._product` and `splash._dot` (row 11970):
+    `mosaic_tpu_fp32_precision(m, k, n)` when both operands are float32, else `lax.Precision.DEFAULT`."""
+    if jnp.dtype(lhs_dtype) == jnp.float32 and jnp.dtype(rhs_dtype) == jnp.float32:
+        return mosaic_tpu_fp32_precision(m, k, n)
+    return jax.lax.Precision.DEFAULT

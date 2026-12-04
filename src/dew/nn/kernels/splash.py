@@ -58,7 +58,6 @@ from jax.experimental.pallas.ops.tpu.splash_attention import (
     splash_attention_mask_info as mask_info_lib,
 )
 
-from dew.nn import programs
 from dew.nn.attention_kernels import SPLASH_BLOCK, SPLASH_LANES
 from dew.nn.derivatives import KernelGlue, contracted, with_gradients_formed
 from dew.nn.kernels import generation, launches, tuning
@@ -1151,12 +1150,15 @@ def _shift(peak: jax.Array) -> jax.Array:
 
 def _dot(lhs: jax.Array, rhs: jax.Array, dimension_numbers, *, rhs_dtype=None,
          interpret: bool) -> jax.Array:
-    """Dew: a kernel's product into fp32 at `programs.mosaic_tpu_dot_precision` (row 11970); interpreted on
-    a CPU, the product its operands declare there issued by the declaration's owner (`product.interpreted`),
-    as every interpreted template's is, so its sums are the ones its reference's contractions take there."""
+    """Dew: a kernel's product into fp32 at `dew.algebra.error.mosaic_tpu_dot_precision` (row 11970);
+    interpreted on a CPU, the product its operands declare there issued by the declaration's owner
+    (`product.interpreted`), as every interpreted template's is, so its sums are the ones its reference's
+    contractions take there."""
+    from dew.algebra.error import mosaic_tpu_dot_precision
+
     (lhs_c, rhs_c), _ = dimension_numbers
     m, k, n = lhs.shape[1 - lhs_c[0]], lhs.shape[lhs_c[0]], rhs.shape[1 - rhs_c[0]]
-    precision = programs.mosaic_tpu_dot_precision(
+    precision = mosaic_tpu_dot_precision(
         lhs.dtype, rhs.dtype if rhs_dtype is None else rhs_dtype, m, k, n)
     if interpret:
         declared = product.declared(products_dtype(lhs, rhs), precision, outputs=(jnp.float32,))
@@ -1298,16 +1300,16 @@ def _splash_portable(
     visited, its values' product in fp32, and each product at the precision the kernel's own takes it
     (`_dot`), never the caller's ambient one, which rounds fp32 operands to bf16 on a TPU (a key 2^-9 from
     another kept its own score's tangent)."""
+    from dew.algebra.error import mosaic_tpu_dot_precision
     from dew.nn.attention import Products, reference_attention
 
     del dq_mask_info, dkv_mask_info
     wide = jnp.promote_types(q.dtype, jnp.float32)
     # The scores' product on the operands' own dtype into fp32 sums, the value product's in fp32.
     products = Products(
-        programs.mosaic_tpu_dot_precision(q.dtype, k.dtype, blocks.block_q, q.shape[-1],
-                                          blocks.block_kv_compute),
-        programs.mosaic_tpu_dot_precision(jnp.float32, jnp.float32, blocks.block_q, blocks.block_kv_compute,
-                                          v.shape[-1]),
+        mosaic_tpu_dot_precision(q.dtype, k.dtype, blocks.block_q, q.shape[-1], blocks.block_kv_compute),
+        mosaic_tpu_dot_precision(jnp.float32, jnp.float32, blocks.block_q, blocks.block_kv_compute,
+                                 v.shape[-1]),
         logits=wide, weighted=wide)
     visited, entry = _splash_mask(fwd_mask_info, segment_ids, q_seq_len=q.shape[1], kv_seq_len=k.shape[1],
                                   blocks=blocks, call=call)
