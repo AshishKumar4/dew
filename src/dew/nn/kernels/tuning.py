@@ -77,7 +77,7 @@ from tokamax._src import config as tokamax_config
 
 from dew import _cache, _coordination, _records
 from dew._facts import Held
-from dew._files import write_atomically
+from dew._files import write_atomically, written_once
 from dew._records import JSON
 from dew.algebra.terms import opaque, parameter_key
 from dew.nn import programs
@@ -1684,32 +1684,14 @@ def _store(device_kind: str, fresh: Mapping[tuple[tokamax.Op, Hashable], tuple[d
         write_atomically(path, _picks_json(device_kind, entries))
 
 
-_VERDICTS: dict[str, dict[str, _records.JSON]] = {}
-"""Each store's certification verdicts this process read from it or stored there (`stored_verdict`), by its
-path (`_verdicts_path`: a compile target's in the compilation cache the process names now) and launch key, as
-the store holds them (`encoded`)."""
+_VERDICTS: dict[tuple[str, str], tuple[str, _records.JSON]] = {}
+"""Each certification verdict this process read or stored (`stored_verdict`), by its records' directory
+(`_records_dir`) and launch key: its record's kind (`ACCEPTED`, `REFUSED`) and its payload as stored
+(`encoded`). A refusal is final; an acceptance is read again past a refusal stored since (`_verdict`)."""
 
-
-_READ_AT: dict[tuple[int, str], int | None] = {}
-"""The modification time each store was at as a cache of it (`_VERDICTS`, `_CHOICES`) last read or wrote it,
-by that cache and the store's path. A shared writer's new records are read again by `_current`."""
-
-
-def _modified(path: str) -> int | None:
-    """`path`'s modification time in nanoseconds, None where no store is there yet: a store is replaced whole
-    (`write_atomically`), never removed."""
-    return os.stat(path).st_mtime_ns if os.path.exists(path) else None
-
-
-def _current(cache: dict[str, dict[str, _records.JSON]], path: str, key_field: str, value_field: str
-             ) -> dict[str, _records.JSON]:
-    """`cache`'s entries of the store at `path`, read from it where `cache` holds none or the store changed
-    since it was read (`_READ_AT`), under `_LOADING`."""
-    if path not in cache or _READ_AT.get((id(cache), path)) != _modified(path):
-        read_at = _modified(path)
-        cache[path] = _indexed_entries(_stored(path), key_field, value_field)
-        _READ_AT[(id(cache), path)] = read_at
-    return cache[path]
+ACCEPTED, REFUSED, PRICED = "accepted", "refused", "priced"
+"""The kinds of the per-key records (`_record_path`): a certification verdict accepting a launch's kernels,
+one refusing any (`_refuses`), and a derived choice (`store_choice`)."""
 
 
 _KEPT_IN: contextvars.ContextVar[str | None] = _cache.untraced(
@@ -1720,7 +1702,7 @@ _KEPT_IN: contextvars.ContextVar[str | None] = _cache.untraced(
 @contextlib.contextmanager
 def verdicts_kept_in(directory: str) -> Iterator[None]:
     """Certification's verdicts and the derived choices kept in `directory` for the block, in place of
-    beside the compilation cache (`_verdicts_path`): a store of their own, as a host that never certified
+    beside the compilation cache (`_records_dir`): a store of their own, as a host that never certified
     holds, the compilation cache itself untouched; the block's context's alone (its replays' workers copy
     it, `report.capture`)."""
     token = _KEPT_IN.set(directory)
@@ -1730,75 +1712,79 @@ def verdicts_kept_in(directory: str) -> Iterator[None]:
         _KEPT_IN.reset(token)
 
 
-def _verdicts_path(target: str) -> str:
-    """The store of the certification verdicts of kernels assembled for `target` (a generation,
-    `report.verdict_target`), beside the GPU models' picks (`kernel_picks_path`), or in a directory a block
-    names (`verdicts_kept_in`): verdicts alone, each by what decides its compile (`report._verdict_key`),
-    where the picks are measured timings. An H100's, a GH200's and a compile-only H100's alike (row 6717).
-    Read and written under deterministic ops too, which keep no picks (`dew._cache.keeps_picks`): a verdict
-    is what the assembler said of a compile, the same in every process alike in what its key states, the
-    run's XLA flags among them (row 7308: the cuda lane's warm start certified every launch again)."""
+def _records_dir(target: str) -> str:
+    """The directory of the per-key records of kernels assembled for `target` (a generation,
+    `report.verdict_target`): certification's verdicts, each by what decides its compile
+    (`report._verdict_key`), and the derived choices beside them, under the compilation cache's picks for
+    this jaxlib and its plugins (`dew._cache.autotune_dir`), a directory a jax (whose Pallas lowers each
+    kernel) of their own, apart from the GPU models' measured picks (`kernel_picks_path`, which a host may
+    keep on its own disk), or in a directory a block names (`verdicts_kept_in`). An H100's, a GH200's and a
+    compile-only H100's alike (row 6717). Read and written under deterministic ops too, which keep no picks
+    (`dew._cache.keeps_picks`): a verdict is what the assembler said of a compile, the same in every process
+    alike in what its key states, the run's XLA flags among them (row 7308: the cuda lane's warm start
+    certified every launch again).
+
+    A record is written once and never replaced (`dew._files.written_once`), with no lock: the directory sits
+    on the CI fleet's shared mount (DEW_XLA_CACHE_ROOT, a virtiofs share of the fleet's NFS), where a store
+    rewritten whole under one file lock serialized every worker's writer and a reader's load of the
+    replaced file failed (ESTALE, the suite at 165d03f2b)."""
     if (kept := _KEPT_IN.get()) is not None:
-        return os.path.join(kept, f"certified {target}.json")
-    return _cache.kernel_picks_path(f"certified {target}")
+        return os.path.join(kept, f"certified {target}")
+    name = target.lower().replace(" ", "_").replace("/", "_")
+    return os.path.join(_cache.autotune_dir(_cache.default_compilation_cache_dir()), "certified",
+                        f"jax-{jax.__version__}", name)
 
 
-def _stored_entry(cache: dict[str, dict[str, _records.JSON]], key_field: str, value_field: str,
-                  target: str, key: str, label: str, *, sealed: bool = False) -> Rebuilt | None:
-    """Read `key` from `_verdicts_path(target)` (cached in `cache` by the store's path, so a process that
-    names another compilation cache reads that one's) and decode it."""
-    path = _verdicts_path(target)
-    batch = _CHOICE_BATCH.get() if sealed else None
-    queued = None if batch is None else batch.get((target, path))
-    found = None if queued is None else queued.get(key)
+def _record_path(directory: str, kind: str, key: str) -> str:
+    """The record of `kind` for `key` in `directory` (`_records_dir`), by the key's digest."""
+    return os.path.join(directory, kind, f"{hashlib.sha256(key.encode()).hexdigest()}.json")
+
+
+def _read_record(directory: str, kind: str, key: str, key_field: str, value_field: str) -> _records.JSON:
+    """The payload the record of `kind` for `key` holds, None where none is written; Unreadable where the
+    record is not one of `key`'s."""
     try:
-        if found is None:
-            with _LOADING:
-                found = _current(cache, path, key_field, value_field).get(key)
-        if found is None:
-            return None
-        if sealed:
-            match found:
-                case [str(checksum), payload] if _choice_checksum(target, key, payload) == checksum:
-                    found = payload
-                case _:
-                    raise Unreadable("the sealed choice does not match its key and payload")
-        return decoded(found)
-    except (OSError, Unreadable, RecursionError) as unread:
-        _log.warning("a %s stored for %s is not this checkout's, so its launch runs again: %s",
-                     label, target, unread)
+        with open(_record_path(directory, kind, key)) as file:
+            entry = json.load(file)
+    except FileNotFoundError:
         return None
+    except ValueError as error:
+        raise Unreadable(f"the {kind} record of {key!r} is not JSON: {error}") from error
+    if not isinstance(entry, dict) or entry.get(key_field) != key or value_field not in entry:
+        raise Unreadable(f"the {kind} record of {key!r} is another key's")
+    return entry[value_field]
 
 
-def _indexed_entries(entries: Sequence, key_field: str, value_field: str) -> dict[str, _records.JSON]:
-    return {key: entry[value_field] for entry in entries
-            if isinstance(entry, dict) and isinstance(key := entry.get(key_field), str)
-            and value_field in entry}
+def _write_record(directory: str, kind: str, key: str, key_field: str, value_field: str,
+                  payload: _records.JSON) -> None:
+    """`payload` written as the record of `kind` for `key`, where none is: a record is written once, the first
+    writer's kept (`dew._files.written_once`), none replaced."""
+    path = _record_path(directory, kind, key)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    written_once(path, json.dumps({key_field: key, value_field: payload}))
 
 
-def _store_entries(cache: dict[str, dict[str, _records.JSON]], key_field: str, value_field: str,
-                   target: str, dest: str, written: Mapping[str, _records.JSON]) -> dict[str, _records.JSON]:
-    """Merge a batch with the current on-disk store under its one writer lock."""
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    with filelock.FileLock(dest + '.lock'):
-        kept = []
-        accepted = dict(written)
-        for entry in _stored(dest):
-            key = entry.get(key_field) if isinstance(entry, dict) else None
-            if not isinstance(key, str) or key not in accepted:
-                kept.append(entry)
-            elif (key_field == "certified" and _refuses(entry.get(value_field))
-                  and not _refuses(accepted[key])):
-                # Keep a concurrent enclosing executable's refusal over an earlier standalone success.
-                del accepted[key]
-                kept.append(entry)
-        added = [{key_field: key, value_field: value} for key, value in accepted.items()]
-        write_atomically(dest, json.dumps({"target": target, "data": [*kept, *added]}))
-        with _LOADING:
-            # The store as written, read again only where another writer changes it (`_current`).
-            cache[dest] = _indexed_entries([*kept, *added], key_field, value_field)
-            _READ_AT[(id(cache), dest)] = _modified(dest)
-            return cache[dest]
+def _verdict(directory: str, key: str) -> _records.JSON:
+    """The verdict stored for `key` in `directory`: its refusal where one is written, else its acceptance, as
+    stored; None where neither is. A later enclosing executable's refusal wins over an earlier standalone
+    success (row 15328) whatever order they arrive in, and over an acceptance this process read before it."""
+    with _LOADING:
+        held = _VERDICTS.get((directory, key))
+    if held is not None and held[0] == REFUSED:
+        return held[1]
+    refused = _read_record(directory, REFUSED, key, "certified", "verdict")
+    if refused is not None:
+        found = (REFUSED, refused)
+    elif held is not None:
+        return held[1]
+    else:
+        accepted = _read_record(directory, ACCEPTED, key, "certified", "verdict")
+        if accepted is None:
+            return None
+        found = (ACCEPTED, accepted)
+    with _LOADING:
+        _VERDICTS[(directory, key)] = found
+    return found[1]
 
 
 def _refuses(payload: _records.JSON) -> bool:
@@ -1818,18 +1804,33 @@ def _refuses(payload: _records.JSON) -> bool:
 
 def stored_verdict(target: str, key: str) -> Rebuilt | None:
     """Certification's verdict of the launch `key` names, its kernels assembled for `target`
-    (`report.certified`), an accepted config's or a refused one's, as stored (`_verdicts_path`) and rebuilt
-    (`decoded`), read once a process; none where none is stored, or this checkout cannot rebuild it."""
-    return _stored_entry(_VERDICTS, "certified", "verdict", target, key, "certification verdict")
+    (`report.certified`), an accepted config's or a refused one's, as stored (`_verdict`) and rebuilt
+    (`decoded`); none where none is stored, or this checkout cannot rebuild it."""
+    try:
+        found = _verdict(_records_dir(target), key)
+        return None if found is None else decoded(found)
+    except (OSError, Unreadable, RecursionError) as unread:
+        _log.warning("a certification verdict stored for %s is not this checkout's, so its launch runs "
+                     "again: %s", target, unread)
+        return None
 
 
 def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled.Binary]]) -> dict:
-    """`verdict` stored for the launch `key` names, its kernels assembled for `target` (`_verdicts_path`), as
-    the picks are (`encoded`), one writer at a time, the file replaced whole."""
+    """`verdict` stored for the launch `key` names, its kernels assembled for `target` (`_records_dir`), as
+    the picks are (`encoded`), as a record of its kind, accepted or refused (`_refuses`), and the verdict the
+    store holds for it then (`_verdict`): another writer's refusal over this acceptance, the first writer's
+    record of a kind. A store that cannot be written or read keeps this one's."""
     payload = encoded(verdict)
-    held = _store_entries(_VERDICTS, "certified", "verdict", target, _verdicts_path(target), {key: payload})
-    selected = held[key]
-    if selected is payload:
+    directory = _records_dir(target)
+    try:
+        _write_record(directory, REFUSED if _refuses(payload) else ACCEPTED, key, "certified", "verdict",
+                      payload)
+        selected = _verdict(directory, key)
+    except (OSError, Unreadable) as unwritten:
+        _log.warning("a certification verdict for %s could not be stored in %s: %s", target, directory,
+                     unwritten)
+        return verdict
+    if selected is None or selected == payload:
         return verdict
     retained = decoded(selected)
     if not isinstance(retained, dict):
@@ -1837,9 +1838,9 @@ def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled
     return retained
 
 
-_CHOICES: dict[str, dict[str, _records.JSON]] = {}
-"""Each store's derived choices this process read from it or stored there (`stored_choice`), by its path
-and key, beside its certification verdicts (`_verdicts_path`)."""
+_CHOICES: dict[tuple[str, str], _records.JSON] = {}
+"""Each derived choice this process read or stored (`stored_choice`), by its records' directory and key, as
+its record holds it (its checksum and payload)."""
 
 type _ChoiceBatch = dict[tuple[str, str], dict[str, _records.JSON]]
 
@@ -1859,8 +1860,8 @@ def storing_choices() -> Iterator[None]:
         yield
     finally:
         _CHOICE_BATCH.reset(token)
-    for (target, path), written in pending.items():
-        _store_choices(target, path, written)
+    for (target, directory), written in pending.items():
+        _store_choices(target, directory, written)
 
 
 def _choice_checksum(target: str, key: str, payload: _records.JSON) -> str:
@@ -1869,28 +1870,55 @@ def _choice_checksum(target: str, key: str, payload: _records.JSON) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def _store_choices(target: str, path: str, written: dict[str, _records.JSON]) -> None:
+def _store_choices(target: str, directory: str, written: dict[str, _records.JSON]) -> None:
+    """Each of `written`'s choices (its checksum and payload) recorded for its key in `directory`, where none
+    is: the first writer's kept."""
     try:
-        _store_entries(_CHOICES, "priced", "choice", target, path, written)
+        for key, envelope in written.items():
+            _write_record(directory, PRICED, key, "priced", "choice", envelope)
+            with _LOADING:
+                _CHOICES.pop((directory, key), None)
     except OSError as error:
-        _log.warning("the choices for %s could not be stored at %s: %s", target, path, error)
+        _log.warning("the choices for %s could not be stored in %s: %s", target, directory, error)
 
 
 def stored_choice(target: str, key: str) -> Rebuilt | None:
     """A derived choice stored for `key` on `target` (`store_choice`), beside its certification verdicts
-    (`_verdicts_path`), read once a process; none where none is stored or this checkout cannot rebuild it."""
-    return _stored_entry(_CHOICES, "priced", "choice", target, key, "derived choice", sealed=True)
+    (`_records_dir`), read once a process; none where none is stored or this checkout cannot rebuild it."""
+    directory = _records_dir(target)
+    batch = _CHOICE_BATCH.get()
+    queued = None if batch is None else batch.get((target, directory))
+    try:
+        found = None if queued is None else queued.get(key)
+        if found is None:
+            with _LOADING:
+                found = _CHOICES.get((directory, key))
+        if found is None:
+            found = _read_record(directory, PRICED, key, "priced", "choice")
+            if found is None:
+                return None
+            with _LOADING:
+                _CHOICES[(directory, key)] = found
+        match found:
+            case [str(checksum), payload] if _choice_checksum(target, key, payload) == checksum:
+                return decoded(payload)
+            case _:
+                raise Unreadable("the sealed choice does not match its key and payload")
+    except (OSError, Unreadable, RecursionError) as unread:
+        _log.warning("a derived choice stored for %s is not this checkout's, so it is derived again: %s",
+                     target, unread)
+        return None
 
 
 def store_choice(target: str, key: str, choice: Hashable) -> None:
     """Keep a checked choice beside the verdicts; disk writes are optional for deciding the route."""
     payload = encoded(choice)
     envelope: _records.JSON = [_choice_checksum(target, key, payload), payload]
-    path = _verdicts_path(target)
+    directory = _records_dir(target)
     if (batch := _CHOICE_BATCH.get()) is not None:
-        batch.setdefault((target, path), {})[key] = envelope
+        batch.setdefault((target, directory), {})[key] = envelope
     else:
-        _store_choices(target, path, {key: envelope})
+        _store_choices(target, directory, {key: envelope})
 
 
 def shapes(value):
