@@ -8,7 +8,10 @@ import re
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from cuts import Imputed
 
 ci: Any = __spec__.loader_state
 """tools/armada/ci.py's names, read as each is used (`ci._Names`), which ci.py hands as this file's spec's
@@ -46,7 +49,7 @@ def measured_cut(timings: dict, python: str, name: str) -> tuple[float, int] | N
 
 
 def estimated(files: list[str], timings: dict, python: str,
-              recorded: Mapping[str, list[float]]) -> dict[str, "ci.cuts.Imputed"]:
+              recorded: Mapping[str, list[float]]) -> dict[str, "Imputed"]:
     """For each of `files`, which no run measured whole or at every group of one cut (`weights` gives None),
     an estimate of its seconds under `python`, never taken for a measure: the cut some of whose groups its
     rows in `timings` measured, its other groups imputed (`cuts.imputed_cut`, from its tests' times

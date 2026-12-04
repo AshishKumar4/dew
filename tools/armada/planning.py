@@ -24,6 +24,7 @@ loader state as it loads it (`ci._sibling`)."""
 
 if TYPE_CHECKING:
     from costs import Cost, Mark
+    from cuts import Imputed
     from run_keys import Reading
 
 
@@ -532,7 +533,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
 
 
 def file_weights(files: list[str], timings: dict, python: str, recorded: Mapping[str, list[float]]
-                 ) -> tuple[dict[str, float | None], dict[str, "ci.cuts.Imputed"]]:
+                 ) -> tuple[dict[str, float | None], dict[str, "Imputed"]]:
     """Each of `files`' seconds under `python`, as the fleet measured it (`weights`), else as estimated
     (`estimated`), None where neither; and those estimated, each named on stderr as an estimate with its cut
     and how many of its groups were imputed, never taken for a measure."""
@@ -548,7 +549,7 @@ def file_weights(files: list[str], timings: dict, python: str, recorded: Mapping
 
 def file_groups(timed: Mapping[str, float | None], held: float, recorded: Mapping[str, list[float]],
                 timings: dict, python: str,
-                guessed: Mapping[str, "ci.cuts.Imputed"]) -> dict[str, list[tuple[str, float]]]:
+                guessed: Mapping[str, "Imputed"]) -> dict[str, list[tuple[str, float]]]:
     """Each file of `timed` heavier than `held` seconds by the groups it is cut into (`cuts.weighed`), each
     a row of its own: its group's name (`G/N`, none where one group holds it) and weight, from the cut its
     rows measured, else the cut its estimate imputed the rest of (`guessed`, `estimated`), which it keeps
@@ -622,9 +623,10 @@ def keyed(entries: list[dict]) -> list[dict]:
     its rows record under, is unchanged. Hashed: a kept task's entry, which travels whole as one
     environment string, holds up to `KEPT_BYTES` of row names already."""
     def key(entry: dict) -> str:
+        cache = entry.get("cache")
         identity = {"rows": entry.get("rows") or [entry["name"]],
                     "kept": ci.session.KEPT_AT in entry["tests"],
-                    "cache": USED_ALIKE.get(entry.get("cache"), entry.get("cache")),
+                    "cache": USED_ALIKE.get(cache, cache) if isinstance(cache, str) else cache,
                     "census": entry.get("census"),
                     # A site run inline draws and judges its row's every unit, a use apart from its judge's.
                     **({"inline": True} if entry.get("inline") else {})}
