@@ -113,9 +113,9 @@ def test_a_dry_prepares_groups_are_its_tests_by_count_in_its_task_and_its_key(
         ci, tmp_path, monkeypatch, cache_worker):
     """A dry prepare's groups (`1/3@prepare-sm90`) are its file's tests cut by their count (prepares.py's
     `prepared_cut`): in its task, whose split takes its cut from its row's variant alone
-    (`session.SPLIT_EVENLY`), and in its key (`members`), so its row is reused for the tests it holds. Not by
-    the durations record, which times its GPU tests at nothing on the CPU (train 1247: 18 flows cut 5, 13 and
-    16 empty groups), nor by a stored cut of the file, which here packs four flows into one group. A file
+    (`invocation.SPLIT_EVENLY`), and in its key (`members`), so its row is reused for the tests it holds. Not
+    by the durations record, which times its GPU tests at nothing on the CPU (train 1247: 18 flows cut 5, 13
+    and 16 empty groups), nor by a stored cut of the file, which here packs four flows into one group. A file
     whose collection is not its record's tests (a parameter added, or removed) runs its groups as collected,
     each recorded with no key; a group its cut leaves no test is green at no seconds (`nothing_timed`)."""
     url, stored, _ = cache_worker
