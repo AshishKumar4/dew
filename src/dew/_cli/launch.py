@@ -43,6 +43,7 @@ from dew._cli import tpu_setup
 from dew._cli.gcloud import emit
 from dew._cli.tpu import reach
 from dew._pool import (
+    ANSWERS,
     PREEMPTED_EXIT,
     GpuListing,
     answered,
@@ -533,11 +534,74 @@ def free_port(host: str) -> int:
     return int(found.stdout)
 
 
-def _relay(rank: int, stream: TextIO, tail: collections.deque[str]) -> None:
+STUCK = "and may be stuck"
+"""What XLA's rendezvous logs of a device thread it has waited for past its warning (20 s by default, before
+it aborts the process at its termination timeout, 40 s): `StackWatch` asks every rank for its stacks on it."""
+
+ASK_SECONDS = 30.0
+"""How long the watch's ask of a rank's reader may take, over ssh where that is another host
+(`StackWatch`)."""
+
+
+class StackWatch:
+    """Every rank's stacks read once, as the pool may be stuck: the first line of any rank that XLA's
+    rendezvous logs a device thread waiting past its warning on (`STUCK`) has the launcher ask each rank's
+    reader of its stacks (`dew.training.faults.answers_stacks`, its pid said) for them, on its host, over ssh
+    where that is another: the reader has its rank write its Python stacks, every thread's, and reads its
+    native stacks, every OS thread's, into the rank's output, before XLA aborts the ranks. A rank's line that
+    says nothing of either is its own."""
+
+    def __init__(self, processes: Sequence[Process]):
+        self.processes = processes
+        self.readers: dict[int, int] = {}
+        self.asked = threading.Event()
+        self.lock = threading.Lock()
+
+    def line(self, rank: int, text: str) -> None:
+        """Note what `rank`'s line `text` says of its stacks' reader or of the pool's being stuck."""
+        if text.startswith(ANSWERS):
+            _, _, reader = text.removeprefix(ANSWERS).strip().partition(" reader ")
+            if reader.isdigit():
+                with self.lock:
+                    self.readers[rank] = int(reader)
+                # A reader ready only after the pool's stuck line (a rank's own, its reader still starting)
+                # is asked as it says so.
+                if self.asked.is_set():
+                    threading.Thread(target=self.ask, args=(self.processes[rank], int(reader)),
+                                     daemon=True).start()
+            return
+        if STUCK in text and not self.asked.is_set():
+            self.asked.set()
+            emit(f"rank {rank}'s XLA waits on a device thread and may be stuck: asking every rank for its "
+                 "stacks")
+            with self.lock:
+                readers = dict(self.readers)
+            silent = [process.rank for process in self.processes if process.rank not in readers]
+            if silent:
+                emit(f"ranks {silent} have said no reader of their stacks yet; each is asked as it says one")
+            for each, reader in readers.items():
+                threading.Thread(target=self.ask, args=(self.processes[each], reader), daemon=True).start()
+
+    def ask(self, process: Process, reader: int) -> None:
+        """Ask `process`'s reader of its stacks (pid `reader`) for them, on its host."""
+        ask = f"kill -USR1 {reader}"
+        argv = ("sh", "-c", ask) if process.local else ("ssh", "-o", "BatchMode=yes", process.host, ask)
+        try:
+            done = subprocess.run(argv, capture_output=True, text=True, errors="replace",
+                                  timeout=ASK_SECONDS, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            emit(f"[{process.rank}] its stacks were not asked for: {error}")
+            return
+        if done.returncode:
+            emit(f"[{process.rank}] its stacks were not asked for: {(done.stdout + done.stderr).strip()}")
+
+
+def _relay(rank: int, stream: TextIO, tail: collections.deque[str], watch: StackWatch) -> None:
     for line in stream:
         text = line.rstrip()
         tail.append(text)
         emit(f"[{rank}] {text}")
+        watch.line(rank, text)
 
 
 def _interrupted(child: subprocess.Popen) -> bool:
@@ -633,6 +697,7 @@ def supervise(processes: Sequence[Process], cwd: str | None) -> int:
     running: list[subprocess.Popen] = []
     relays: list[threading.Thread] = []
     tails = [collections.deque[str](maxlen=TAIL_LINES) for _ in processes]
+    watch = StackWatch(processes)
     handlers = {signum: signal.signal(signum, _raise_stopped) for signum in STOP_SIGNALS}
     forced = threading.Event()
     # The OOM kills the launcher's cgroup counted before its ranks, so a rank killed by the kernel is said.
@@ -662,7 +727,7 @@ def supervise(processes: Sequence[Process], cwd: str | None) -> int:
             devices = f", GPU {process.devices}" if process.devices else ""
             emit(f"[{process.rank}] rank {process.rank} of {len(processes)} on "
                  f"{process.host}{devices}, pid {child.pid}")
-            relay = threading.Thread(target=_relay, args=(process.rank, stdout, tails[process.rank]),
+            relay = threading.Thread(target=_relay, args=(process.rank, stdout, tails[process.rank], watch),
                                      daemon=True)
             relay.start()
             relays.append(relay)
