@@ -227,8 +227,8 @@ its plan read among them (`planned`)."""
 
 
 def planned(files: Path) -> Mapping[str, float]:
-    """The file timings the run's plan read (armada's `{timings}`, its medians of the last runs) in the run's
-    small files `files` (`FILES`); none where it holds none."""
+    """The file timings the run's plan read (armada's `{timings}`, its estimates of the last runs) in the
+    run's small files `files` (`FILES`); none where it holds none."""
     found = files / "timings.json"
     return json.loads(found.read_text()).get("files", {}) if found.is_file() else {}
 
@@ -237,7 +237,7 @@ def kept_told(task: str, found: Mapping[str, float], before: Mapping[str, float]
     """`found`, site task `task`'s timings of its judge's records (`timed`), with the measured rate an earlier
     run told kept where these records tell none: for its unweighted check's units and its weighed check's
     apart, where every task of the kind drew one unit (a heavy site cut to units alone, `Cost.cut`), each
-    span of two units or more the timings `before` hold (the plan's, armada's medians of the last runs),
+    span of two units or more the timings `before` hold (the plan's, armada's estimates of the last runs),
     reported again, as armada keeps only the timings a run reports. Reported so, the site's cost stays told
     and its units stay alone, where with no span of two its cost was untold and the next plan drew its
     declared count again, swinging between that cut and units alone (row 15204: four declared units of 150 s
