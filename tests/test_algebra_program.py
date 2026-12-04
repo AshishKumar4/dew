@@ -651,9 +651,9 @@ def test_a_rule_set_registered_after_a_rewrite_reaches_the_programs_rewritten_af
     ids=lambda f: getattr(f, "__name__", None))
 def test_a_functions_work_is_the_units_the_kernels_counter_names(function, exponentials):
     """A region's elementwise function is priced on the units the kernels' counter states it issues on
-    (`emission.SPECIAL_FUNCTIONS`, `cost.work`): an exp and a square root on the special-function units, an
-    erf and an expm1 on the CUDA cores (XLA's polynomial; CUDA's expm1f, FMAs alone), where the algebra's
-    own table charged all four as exponentials (base review 05bd9f77b F2)."""
+    (`operation_work.SPECIAL_FUNCTIONS`, `cost.work`): an exp and a square root on the special-function
+    units, an erf and an expm1 on the CUDA cores (XLA's polynomial; CUDA's expm1f, FMAs alone), where the
+    algebra's own table charged all four as exponentials (base review 05bd9f77b F2)."""
     region = terms.region(jax.make_jaxpr(function)(jnp.ones((64, 64), jnp.float32)))
     price = written_price(region, cost.fused(setting.target("sm90")))
     assert price.work.exponentials == exponentials, price.work
@@ -778,7 +778,8 @@ def test_a_mapped_bodys_sums_take_their_cheaper_form_varying_as_the_values_they_
 def _span_of_a_constant_beside_joined_sums(x, y, a):
     """An Algebra span closing over an array (`cumsum(sin(x * held))`, nothing the rules lower) beside two
     sums the pass joins (`two_sums`): the constant-span witnesses' body."""
-    from dew.nn.derivatives import Algebra, marked
+    from dew.nn.derivative_kinds import Algebra
+    from dew.nn.derivatives import marked
 
     held = np.linspace(0.5, 1.5, x.shape[-1], dtype=np.float32)
     kept = marked(Algebra(), lambda x: jnp.cumsum(jnp.sin(x * held), axis=-1))(x)

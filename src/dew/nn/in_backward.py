@@ -33,14 +33,8 @@ import numpy as np
 from jax.core import ShapedArray
 
 from dew import _cache
-from dew.nn.derivatives import (
-    Surrogate,
-    contracted,
-    declared_derivative,
-    marked_call_p,
-    unheld_while,
-    with_gradients_formed,
-)
+from dew.nn.derivative_kinds import Surrogate, marked_call_p
+from dew.nn.derivatives import contracted, declared_derivative, unheld_while, with_gradients_formed
 from dew.nn.finite import zeroed_unless
 from dew.nn.programs import called, computed, holes
 

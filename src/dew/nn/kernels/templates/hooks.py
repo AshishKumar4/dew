@@ -14,7 +14,7 @@ from typing import Any
 
 import jax
 
-from dew.nn.derivatives import marked_call_p
+from dew.nn.derivative_kinds import marked_call_p
 from dew.nn.kernels import generation, targets
 from dew.nn.programs import equations
 
@@ -130,7 +130,7 @@ def lowers(fn: Callable | None, arguments: Sequence[jax.ShapeDtypeStruct], targe
     site's `arguments` (its tiles, then its side tiles), traced as a launch's body for `target` traces it
     (`launches.tracing_body`, `generation.assumed`: a platform's branch its own): Mosaic GPU's, at warpgroup
     semantics, have none for a transpose, which Triton's lowering takes. A marked span
-    (`derivatives.marked_call_p`) lowers as its body, whose primitives are read. And whether the count a
+    (`derivative_kinds.marked_call_p`) lowers as its body, whose primitives are read. And whether the count a
     launch states its cost by prices each of them for `target` in the special functions' `forms` its launch
     compiles them in (`emission.priced`, `emission.forms_of` its family's parameters: a GEMM's accurate ones
     state no `sin`), so a launch admits no operation its count refuses or leaves unpriced. No hook lowers

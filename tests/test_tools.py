@@ -829,7 +829,7 @@ DERIVATIVE_SITE = ("import functools\n"
                    "def smoothed(x): return x\n"
                    "rounded = custom_vjp(clipped)\n"
                    "declared = derivatives.declared_derivative("
-                   "derivatives.Algebra(), clipped, clipped, clipped)\n")
+                   "derivative_kinds.Algebra(), clipped, clipped, clipped)\n")
 """SLOP026's site: `jax.custom_vjp` and `jax.custom_jvp` as a decorator, within functools.partial, imported by
 their own names and by their module's path (lines 6, 8, 9, 11); a derivative declared through the
 derivatives module's functions, which it is not."""

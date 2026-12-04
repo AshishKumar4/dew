@@ -50,7 +50,8 @@ from dew.mesh import (
 )
 from dew.nn import categorical
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
-from dew.nn.derivatives import KernelGlue, Protected, contracted, declared_tangent, with_tangents_formed_at
+from dew.nn.derivative_kinds import KernelGlue, Protected
+from dew.nn.derivatives import contracted, declared_tangent, with_tangents_formed_at
 from dew.nn.kernels.templates.gemm import launched_whole, rows_gathered_wide
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.residuals import GATHERED_WEIGHTS, RECOMPUTED, RETAINED, Residual, recomputing

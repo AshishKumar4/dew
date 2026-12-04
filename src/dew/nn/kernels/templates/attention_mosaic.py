@@ -148,7 +148,7 @@ from dew.nn.kernels.templates.attention_mosaic_registers import (
 from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles, uses_anchor_key
 from dew.nn.kernels.templates.base import Template
 from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side
-from dew.nn.precision import asks_default_precision
+from dew.nn.precision_values import asks_default_precision
 
 
 @dataclasses.dataclass(frozen=True)

@@ -8,7 +8,8 @@ import jax
 import jax.numpy as jnp
 from jax.core import ShapedArray
 
-from dew.nn.derivatives import Protected, contracted, declared_tangent
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 
 
 def case_of(operands: Sequence) -> tuple:

@@ -20,6 +20,7 @@ from dew.nn.kernels import generation, targets
 from dew.nn.kernels.multiprocessor import Multiprocessor
 from dew.nn.kernels.templates import copies
 from dew.nn.kernels.templates.axes import whole
+from dew.nn.kernels.templates.cost import stored_bytes
 
 if TYPE_CHECKING:
     from jax._src.pallas.core import MemoryRef
@@ -594,11 +595,6 @@ def vector_registers(layout, length: int, dtype) -> int:
     tile = tiled.tiling.tiles[0][0]
     entries = math.prod(tiled.registers_shape((whole(length, tile),))) * tiled.vector_length
     return -(-entries * jax.dtypes.itemsize_bits(dtype) // 32)
-
-
-def stored_bytes(shape: tuple, dtype) -> int:
-    """The bytes an array of `shape` and `dtype` takes in memory, a packed dtype's two elements a byte."""
-    return math.prod(shape) * jax.dtypes.itemsize_bits(dtype) // 8
 
 
 def scratch_bytes(family: "Family", scope: Scope) -> int:

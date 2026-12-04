@@ -44,7 +44,8 @@ from jax.extend.core import primitives
 
 from _dew_torch.rounding import DRAWS, ULPS
 from dew.nn import programs
-from dew.nn.precision import COMPENSATED_COMBINES, correctly_rounded_divide_p
+from dew.nn.division_primitive import correctly_rounded_divide_p
+from dew.nn.precision import COMPENSATED_COMBINES
 
 COLLECTED = {jax.lax.psum_p: "axes", primitives.psum_invariant_p: "axes",
              primitives.reduce_scatter_p: "axis_name"}
