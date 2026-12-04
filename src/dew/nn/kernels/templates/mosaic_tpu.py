@@ -23,7 +23,6 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.xla_metadata import set_xla_metadata
 
-from dew.nn import programs
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import (
     axes,
@@ -707,10 +706,12 @@ def _operand(operand) -> tuple[jax.Array, bool]:
 def _product(lhs, rhs) -> jax.Array:
     """`lhs @ rhs` in fp32 on the MXU, either operand read as the transpose of its stored block where it is
     one (a contraction over its stored block's rows or columns, as the MXU takes it)."""
+    from dew.algebra.error import mosaic_tpu_dot_precision
+
     left, left_transposed = _operand(lhs)
     right, right_transposed = _operand(rhs)
     contracting = ((0 if left_transposed else 1,), (1 if right_transposed else 0,))
-    precision = programs.mosaic_tpu_dot_precision(
+    precision = mosaic_tpu_dot_precision(
         left.dtype, right.dtype,
         left.shape[1 if left_transposed else 0], left.shape[0 if left_transposed else 1],
         right.shape[0 if right_transposed else 1])
