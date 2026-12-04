@@ -2711,16 +2711,6 @@
    ],
    "note": "A tiny registry Llama Dew exports (weights on a 2^-8 grid drawn from numpy's PCG64 integers, the same on every CPU) with the committed Llama-style tokenizer, converted by llama.cpp's own convert_hf_to_gguf.py to F32 GGUF (in the Dew environment plus sentencepiece 0.2.2: its declared transformers 4.57.6 cannot read the TokenizersBackend class transformers 5 writes) and run by libllama built from the archive (SHA-256 pinned) for the CPU, F32 KV cache, one thread; transformers float64 logits on the same export as the truth; SHA-256 of the export's config, generation config and weights; the GGUF's vocabulary (pieces by id, unknown/beginning/end ids) read back with the pinned gguf-py."
   },
-  "lm_engine": {
-   "tool": "tools/lm_engine_reference.py",
-   "sources": [
-    {
-     "repo": "open-lm-engine/lm-engine",
-     "version": "45b6b57b",
-     "runs": "lm_engine"
-    }
-   ]
-  },
   "lora/llama-tiny": {
    "tool": "tools/lora_reference.py",
    "sources": [
@@ -3337,38 +3327,6 @@
    ],
    "note": "regularizer.npz: KL executes fetched upstream class; reconstruction and BatchNorm setup are locally reproduced. step.npz: executes train_repae.py's loop body from vae.train() through the SiT update and the discriminator update, with AutoencoderKL.forward, DiagonalGaussianDistribution, SiT.forward, interpolant, unpatchify, init_bn, extract_latents_stats, LabelEmbedder, build_mlp, ReconstructionLoss_Single_Stage, PerceptualLoss over LPIPS (loss/lpips.py, torchvision's vgg16 layout), NLayerDiscriminator and weights_init, requires_grad, update_ema and preprocess_imgs_vae as published, at configs/l1_lpips_kl_gan.yaml as published (LPIPS at 1.0, the PatchGAN at 0.1 from step 0); around tests/fixtures/tiny_diffusers' SD VAE run by diffusers, LPIPS weights from lpips_reference.drawn_weights(), the discriminator at ndf=8 (the published 64 at an eighth of the width) with its weights carried, and stand-in SiT layers; the draws are DiffusionObjective's from jax.random.key(11)."
   },
-  "rl/advantage.npz": {
-   "tool": "tools/parity_rl.py",
-   "sources": [
-    {
-     "repo": "volcengine/verl",
-     "version": "896a9bb",
-     "runs": "fetched"
-    },
-    {
-     "repo": "google/tunix",
-     "version": "b9f5e65",
-     "runs": "fetched"
-    }
-   ],
-   "note": "Executes upstream modules under their own names with training-stack imports stubbed, tools/parity_rl.py:177,197,219."
-  },
-  "rl/agentic.npz": {
-   "tool": "tools/parity_agentic.py",
-   "sources": [
-    {
-     "repo": "volcengine/verl",
-     "version": "12ebe0cb4d300c58449fb6c675379e8700015c51",
-     "runs": "fetched"
-    },
-    {
-     "repo": "microsoft/agent-lightning",
-     "version": "ff9457587fb6ec900e16e93be9ad2d77409afa08",
-     "runs": "fetched"
-    }
-   ],
-   "note": "Executes upstream modules directly with training-stack imports stubbed; revisions also stored in NPZ."
-  },
   "rl/behavior.npz": {
    "tool": "tools/parity_behavior.py",
    "sources": [
@@ -3428,66 +3386,6 @@
     }
    ],
    "note": "episode_old_values are the critic values Dew handed verl's GAE."
-  },
-  "rl/surrogate.npz": {
-   "tool": "tools/parity_rl.py",
-   "sources": [
-    {
-     "repo": "volcengine/verl",
-     "version": "896a9bb",
-     "runs": "fetched"
-    },
-    {
-     "repo": "google/tunix",
-     "version": "b9f5e65",
-     "runs": "fetched"
-    }
-   ],
-   "note": "Executes upstream modules under their own names with training-stack imports stubbed, tools/parity_rl.py:177,197,219."
-  },
-  "router/kimi.npz": {
-   "tool": "tools/venv_reference.py",
-   "sources": [
-    {
-     "repo": "vllm-project/vllm",
-     "revision": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
-     "runs": "grouped_topk"
-    }
-   ],
-   "note": "vLLM v0.30.0's grouped_topk (its body extracted from vllm/model_executor/layers/fused_moe/router/grouped_topk_router.py, torch path, sorted top-k) run by tools/vllm_router_worker.py router-kimi on the CPU (torch 2.14.0+cpu) over each seed's drawn bias and 64 rows of gate logits, each clearing its choices by 1e-5 in float64: each token's weight of every expert in float32 and, under _dew_torch.precision.widened, in float64; kept as its evidence and its truth's sketch over 40 draws (8 declared seeds and their redraw)."
-  },
-  "router/grouped.npz": {
-   "tool": "tools/venv_reference.py",
-   "sources": [
-    {
-     "repo": "vllm-project/vllm",
-     "revision": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
-     "runs": "grouped_topk"
-    }
-   ],
-   "note": "vLLM v0.30.0's grouped_topk (its body extracted from vllm/model_executor/layers/fused_moe/router/grouped_topk_router.py, torch path, sorted top-k) run by tools/vllm_router_worker.py router-grouped on the CPU (torch 2.14.0+cpu) over each seed's drawn bias and 64 rows of gate logits, each clearing its choices by 1e-5 in float64: each token's weight of every expert in float32 and, under _dew_torch.precision.widened, in float64; kept as its evidence and its truth's sketch over 40 draws (8 declared seeds and their redraw)."
-  },
-  "router/softmax.npz": {
-   "tool": "tools/venv_reference.py",
-   "sources": [
-    {
-     "repo": "vllm-project/vllm",
-     "revision": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
-     "runs": "grouped_topk"
-    }
-   ],
-   "note": "vLLM v0.30.0's grouped_topk (its body extracted from vllm/model_executor/layers/fused_moe/router/grouped_topk_router.py, torch path, sorted top-k) run by tools/vllm_router_worker.py router-softmax on the CPU (torch 2.14.0+cpu) over each seed's drawn bias and 64 rows of gate logits, each clearing its choices by 1e-5 in float64: each token's weight of every expert in float32 and, under _dew_torch.precision.widened, in float64; kept as its evidence and its truth's sketch over 80 draws (16 declared seeds and their redraw)."
-  },
-  "router/unbiased.npz": {
-   "tool": "tools/venv_reference.py",
-   "sources": [
-    {
-     "repo": "vllm-project/vllm",
-     "revision": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
-     "runs": "grouped_topk"
-    }
-   ],
-   "note": "vLLM v0.30.0's grouped_topk (its body extracted from vllm/model_executor/layers/fused_moe/router/grouped_topk_router.py, torch path, sorted top-k) run by tools/vllm_router_worker.py router-unbiased on the CPU (torch 2.14.0+cpu) over each seed's drawn bias and 64 rows of gate logits, each clearing its choices by 1e-5 in float64: each token's weight of every expert in float32 and, under _dew_torch.precision.widened, in float64; kept as its evidence and its truth's sketch over 40 draws (8 declared seeds and their redraw)."
   },
   "schedules/betas.npz": {
    "tool": "tools/beta_schedule_reference.py",
