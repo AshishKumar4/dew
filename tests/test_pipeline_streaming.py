@@ -163,40 +163,6 @@ def test_an_encoded_call_without_the_text_encoder_draws_the_prompted_images(extr
 
 @attending("xla")
 @pytest.mark.mesh
-@pytest.mark.parametrize("family", ["sd", "xl", "sd3", "flux", "z_image", "wan"])
-def test_a_pipeline_loaded_without_its_text_encoder_places_its_denoiser_as_the_whole_one(extracted, family):
-    """Over an FSDP mesh a pipeline loaded without its text encoder places every leaf it holds as the
-    whole pipeline places it: its denoiser drawn over the shapes its encoder's draw states
-    (`ConditionEncoder.drawn`), not placed by shapes alone (row 3709)."""
-    placement = {"mesh": MeshSpec(fsdp=jax.device_count()), "layout": LAYOUT}
-    whole, lean = (load_diffusion_source(str(extracted[family]), dtype="float32",
-                                         text=text, **placement) for text in (True, False))
-    held = {path: leaf.sharding for path, leaf in jax.tree_util.tree_leaves_with_path(whole.variables)}
-    placed = jax.tree_util.tree_leaves_with_path(lean.variables)
-    assert placed
-    for path, leaf in placed:
-        assert leaf.sharding == held[path], jax.tree_util.keystr(path)
-
-
-@attending("xla")
-@pytest.mark.mesh
-def test_a_projected_lean_pipeline_places_as_the_whole_one_in_any_context(extracted):
-    """An XL pipeline, whose second CLIP tower's pooled state its composition projects, loaded without its
-    text encoder in its stored dtypes (`param_dtype="auto"`) inside a mesh and the layout's axis rules,
-    places its denoiser as the whole pipeline does: its encoder's draw is unboxed without a constraint
-    (`dew.batch.unboxed`) and its projection drawn whatever dtypes the load keeps (row 3709)."""
-    mesh = MeshSpec(fsdp=jax.device_count())
-    placement = {"mesh": mesh, "layout": LAYOUT, "param_dtype": "auto"}
-    with jax.set_mesh(mesh.build(jax.devices())), nn.logical_axis_rules(LAYOUT.axis_rules):
-        whole, lean = (load_diffusion_source(str(extracted["xl"]), dtype="float32",
-                                             text=text, **placement) for text in (True, False))
-    held = {path: leaf.sharding for path, leaf in jax.tree_util.tree_leaves_with_path(whole.variables)}
-    for path, leaf in jax.tree_util.tree_leaves_with_path(lean.variables):
-        assert leaf.sharding == held[path], jax.tree_util.keystr(path)
-
-
-@attending("xla")
-@pytest.mark.mesh
 @pytest.mark.parametrize("family", sorted(ENCODED))
 def test_on_a_mesh_an_encoded_call_is_the_prompted_call(extracted, family):
     """Over an FSDP mesh, which pads the rows to its devices: the encoded

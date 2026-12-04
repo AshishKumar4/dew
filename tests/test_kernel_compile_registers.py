@@ -89,6 +89,7 @@ def test_the_gate_judges_every_build_on_a_host_with_no_gpu_and_a_gpu_environment
     build its GPUs run, whatever plugin it holds, as does an environment with none on any host; a GPU node's
     environment under the build its CUDA plugin is alone, as it holds no other build's ptxas (row 8769: an
     A100's cuda12 environment asked CUDA 13's)."""
+    monkeypatch.setattr(kc, "installed_ptxas", lambda build: None)
     monkeypatch.setattr(kc, "nvidia_gpus", lambda: gpus)
     monkeypatch.setattr(kc, "cuda_builds", lambda: installed)
     assert kc.judged_builds(generation) == judged
@@ -97,12 +98,21 @@ def test_the_gate_judges_every_build_on_a_host_with_no_gpu_and_a_gpu_environment
 def test_a_gpu_environment_none_of_whose_builds_a_generation_runs_is_refused(monkeypatch, judging):
     """A generation whose GPUs run no build this GPU environment installs (a B200's cuda13 on a cuda12
     node) is refused, never judged under no assembler."""
+    monkeypatch.setattr(kc, "installed_ptxas", lambda build: None)
     monkeypatch.setattr(kc, "nvidia_gpus", lambda: ("580.65", (8, 0)))
     monkeypatch.setattr(kc, "cuda_builds", lambda: ["cuda12"])
     with pytest.raises(RuntimeError):
         kc.judged_builds("sm100")
     # The same environment judges a generation its build runs: the refusal is the generation's alone.
     assert kc.judged_builds("sm80") == ("cuda12",)
+
+
+def test_a_cpu_compile_environment_on_an_a10_still_checks_the_b200_toolchain(monkeypatch, judging, tmp_path):
+    monkeypatch.setattr(kc, "nvidia_gpus", lambda: ("580.65", (8, 6)))
+    monkeypatch.setattr(kc, "cuda_builds", lambda: ["cuda12"])
+    monkeypatch.setattr(kc, "installed_ptxas", lambda build: tmp_path / build / "bin/ptxas")
+    assert kc.judged_builds("sm100") == ("cuda13",)
+    assert kc.judged_builds("sm90") == ("cuda13", "cuda12")
 
 
 def _register_bound_product(depth: int):

@@ -2177,12 +2177,15 @@ def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
 
 @pytest.mark.parametrize("memory", ["global", "shared"])
 def test_an_atomic_add_counts_the_l2_requests_its_lanes_make_where_global_and_a_gpu_prices_them(memory):
-    """A launch of `SMs + 1` programs, each adding a 64 x 64 fp32 tile into memory an element at a time
-    (`plgpu.atomic_add` of a loaded tile, which Mosaic GPU lays out strided, two adjacent words a thread):
-    into global memory (`red.global`) each program's 128 warp instructions make 8 requests each, a sector a
-    row of its lanes' words half filled, so its 16 KiB are 1,024 requests (`Work.global_reductions`), which
-    an A100 prices at its fitted rate on its busiest multiprocessor, two programs' worth whatever their
-    residency, and an H100 at its own; into shared memory (`red.shared::cta`) none, its bytes shared ones."""
+    """A launch of `SMs + 1` programs, each adding a 64 x 64 fp32 tile into memory (`plgpu.atomic_add` of a
+    loaded tile, which Mosaic GPU lays out strided, two adjacent words a thread): into global memory on an
+    A100 (`red.global.add.f32`, a scalar a word) each program's 128 warp instructions make 8 requests each,
+    a sector a row of its lanes' words half filled, so its 16 KiB are 1,024 requests
+    (`Work.global_reductions`), which an A100 prices at its fitted rate on its busiest multiprocessor, two
+    programs' worth whatever their residency; on an H100 (`red.global.add.v2.f32`, the fork's two words a
+    lane at once from 0.12.1.post5) half as many instructions of whole sectors, 512 requests
+    (`Work.pair_reductions`), priced at its own rate; into shared memory (`red.shared::cta`) none, its bytes
+    shared ones."""
     ampere, hopper = generation.gpu_target("sm80"), generation.gpu_target("sm90")
     assert ampere.multiprocessors is not None
     launched = ampere.multiprocessors + 1
@@ -2200,18 +2203,23 @@ def test_an_atomic_add_counts_the_l2_requests_its_lanes_make_where_global_and_a_
 
     launch = plgpu.kernel(body, out_type=tile, grid=(launched,), grid_names=("programs",),
                           compiler_params=plgpu.CompilerParams())
-    traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
-    (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
-                 if "cost_estimate" in equation.params]
-    work = emission.work_of(kernel)
+
+    def counted(name: str) -> cost.Work:
+        with generation.assumed(name):
+            traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
+        (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                     if "cost_estimate" in equation.params]
+        return emission.work_of(kernel)
+
+    work, paired = counted("sm80"), counted("sm90")
     if memory == "shared":
         assert work.global_reductions == 0 and work.shared_bytes == launched * 64 * 64 * 4
         return
     assert work.global_reductions == launched * 1024 and work.pair_reductions == work.quad_reductions == 0
-    for gpu in (ampere, hopper):
-        reductions = cost.rates(gpu, device=False).reductions
-        assert reductions is not None
-        assert not any(cost.units(work, cost.rates(gpu, device=False))[1])
+    assert paired.pair_reductions == launched * 512
+    assert paired.global_reductions == paired.quad_reductions == 0
+    for gpu, counts in ((ampere, work), (hopper, paired)):
+        assert not any(cost.units(counts, cost.rates(gpu, device=False))[1])
     busiest = (2 * ((work.global_reductions / launched) / cost.rates(ampere, device=False).reductions)
                + (ampere.launch_seconds or 0.0))
     for resident in (1, 2):
@@ -2276,12 +2284,14 @@ def _scan_requests(body, row, *inputs):
     (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
                  if "cost_estimate" in equation.params]
     with generation.assumed("sm90"):
-        return emission.work_of(kernel).global_reductions
+        work = emission.work_of(kernel)
+        return work.global_reductions, work.pair_reductions
 
 
 def test_an_unrolled_scan_prices_each_atomic_add_in_its_own_layout():
-    """Two copies of one scan body add the same row, first at two words a lane and then one:
-    eight scalar warp stores a trip touch eight sectors each on the first trip, four on the second."""
+    """Two copies of one scan body add the same row, first at two words a lane and then one: on the pin's
+    fork the four warps each issue one `.v2.f32` (eight sectors) on the first trip and two scalar `.f32`
+    (four sectors each) on the second. The trips contribute to different issue rates."""
     row = jax.ShapeDtypeStruct((256,), jnp.float32)
     wide = plgpu.Layout.WG_STRIDED(row.shape, vec_size=2)
     narrow = plgpu.Layout.WG_STRIDED(row.shape, vec_size=1)
@@ -2295,7 +2305,7 @@ def test_an_unrolled_scan_prices_each_atomic_add_in_its_own_layout():
 
         lax.scan(add, plgpu.layout_cast(x_ref[...], wide), None, length=2, unroll=True)
 
-    assert _scan_requests(body, row, row, row) == 64 + 32
+    assert _scan_requests(body, row, row, row) == (32, 32)
 
 
 def test_two_calls_of_an_unrolled_scan_keep_their_operand_layouts():
@@ -2318,16 +2328,16 @@ def test_two_calls_of_an_unrolled_scan_keep_their_operand_layouts():
         added(o_ref, value, ones)
         added(o_ref, ones, value)
 
-    assert _scan_requests(body, row, row) == 4 * 32
+    assert _scan_requests(body, row, row) == (4 * 32, 0)
 
 
-@pytest.mark.parametrize(("start", "requests"), [(0, 64), (2, 72), (None, 72)])
+@pytest.mark.parametrize(("start", "requests"), [(0, 32), (2, 36), (None, 36)])
 def test_an_atomic_adds_requests_read_its_views_origin_in_a_sector(start, requests):
     """A row of 256 fp32 words added atomically from the strided layout a load takes (two adjacent words a
-    lane, a scalar add each) into a view of a 1-D buffer: at its start, 64 requests, eight a warp's
-    instruction; two words in, 72, nine, its lanes' bytes reaching one sector more; at a start its program's
-    index sets (any word), the most of the eight word offsets within a sector it may take, 72, a bound
-    (`emission._view`, row 14289)."""
+    lane, one `.v2.f32` add each on a Hopper, the pin's fork) into a view of a 1-D buffer: at its start, 32
+    requests, eight a warp's instruction of four; two words in, 36, nine, its lanes' bytes reaching one sector
+    more; at a start its program's index sets (any word), the most of the word offsets within a sector it
+    may take, 36, a bound (`emission._view`, row 14289); every one a pair's, none a scalar's."""
     row = jax.ShapeDtypeStruct((256,), jnp.float32)
 
     def body(x_ref, o_ref):
@@ -2340,7 +2350,8 @@ def test_an_atomic_adds_requests_read_its_views_origin_in_a_sector(start, reques
     (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
                  if "cost_estimate" in equation.params]
     with generation.assumed("sm90"):
-        assert emission.work_of(kernel).global_reductions == requests
+        work = emission.work_of(kernel)
+    assert work.pair_reductions == requests and work.global_reductions == work.quad_reductions == 0
 
 
 def test_a_load_an_inlined_body_takes_holds_the_layout_its_arguments_state():
@@ -2349,19 +2360,24 @@ def test_a_load_an_inlined_body_takes_holds_the_layout_its_arguments_state():
     row 14289's review)."""
     tile = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
 
-    def body(x_ref, o_ref):
-        loaded = x_ref[...]
+    def body(x_ref, o_ref, staged, ready):
+        plgpu.copy_gmem_to_smem(x_ref, staged, ready)
+        plgpu.barrier_wait(ready)
+        loaded = staged[...]
         plgpu.inline_mgpu(arg_types=(plgpu.Layout.WGMMA,))(lambda ctx, x: None)(loaded)
         plgpu.atomic_add(o_ref, loaded.astype(jnp.float32))
 
     launch = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 128), jnp.float32), grid=(1,),
-                          grid_names=("programs",), compiler_params=plgpu.CompilerParams())
+                          grid_names=("programs",), compiler_params=plgpu.CompilerParams(),
+                          scratch_types=[plgpu.SMEM(tile.shape, tile.dtype), plgpu.Barrier()])
+    lowered_for(launch, (tile,), "sm90")
     traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(tile)
     (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
                  if "cost_estimate" in equation.params]
-    # WGMMA's lanes span eight sectors per scalar warp store; the bf16 load's default spans sixteen.
+    # Each of four warps issues 32 vector stores; its lanes cover eight sectors per `.v2.f32`.
     with generation.assumed("sm90"):
-        assert emission.work_of(kernel).global_reductions == 256 * 8
+        work = emission.work_of(kernel)
+    assert (work.global_reductions, work.pair_reductions) == (0, 32 * 4 * 8)
 
 
 def test_an_inlined_bodys_results_hold_the_layouts_its_return_types_state():

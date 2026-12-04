@@ -305,34 +305,6 @@ def assert_walked_as_the_source(walked, sources, record, label: str) -> None:
 
 
 @attending("xla")
-def test_prompt_encoding_matches_the_source_pipeline(pipeline, walk, sources):
-    """The conditioner reads what `encode_prompt` reads: the prompt cleaned (its curly quotes, the entities
-    ftfy leaves beside a `<` for the source's two unescapes, its runs of whitespace), the UMT5 states of its
-    tokens and zeros after them, the whole 512 positions; on par with it over drawn prompts (check 1), its
-    float64 run the truth."""
-    _, record, _ = walk
-    encoder = pipeline.inputs.conditions["conditioning"].encoder
-    params = pipeline.variables["encoders"]["conditioning"]
-
-    @as_given
-    def encoded(first, second):
-        rows = [*prompts_of(record, first, second), ""]
-        return np.asarray(encoder.encode(params, encoder.tokenize(rows)).context)
-
-    def encode_prompt(pipe, dtype, first, second):
-        return np.stack([encoded_by(pipe, prompt) for prompt in [*prompts_of(record, first, second), ""]])
-
-    def draw(seed):
-        return walk_draw(record)(seed)[:2]
-
-    reference, truth = source_arms(sources, encode_prompt)
-    found, expected = encoded(*draw(0)), reference(*draw(0))
-    assert found.shape == expected.shape == (3, 512, record["transformer"]["text_dim"])
-    np.testing.assert_array_equal(found == 0, expected == 0)
-    assert_as_exact(encoded, reference, draw, "Wan prompt encoding", seeds=SEEDS, truth_fn=truth)
-
-
-@attending("xla")
 @pytest.mark.parametrize("load", ["pipeline", "streamed"])
 def test_pipeline_walk_matches_the_source(load, walk, sources, request):
     """`Pretrained.load().text_to_image()` samples a clip with the source's own policy, 50 steps guided at

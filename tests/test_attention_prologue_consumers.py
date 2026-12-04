@@ -166,7 +166,10 @@ def test_a_qk_norm_reaches_the_launch_exactly_where_its_route_holds_it():
             lowering_platforms=("cuda",))
     launches = [found for found in custom_calls(lowered) if found.target == "mosaic_gpu_v2"]
     assert launches, "no Mosaic launch"
-    assert any((1, width) in launch.operands for launch in launches) == held[0], (held, launches)
+    # An H100's inference forward at width 128 holds Qwen3's prologue (its angles at their own columns,
+    # each parameter loaded at its first read): the launch reads the norm's weight beside its query.
+    assert held == [True], held
+    assert any((1, width) in launch.operands for launch in launches), launches
 
 
 def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_kernels():
@@ -177,10 +180,9 @@ def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_kernels():
     (taken by XLA as plain jnp, GH200's compiled forward held 32 MiB more and ran 10% longer than the eager
     one, M-NA-104; its norm's weight handed `[1, D]`, the norm kernel weighed none and the step held 74 MB
     more, M-NA-105)."""
-    from jax.experimental.pallas import pallas_call_p
     from jax.sharding import Mesh
 
-    from dew.nn.programs import equations
+    from dew.nn.programs import equations, opaque
 
     context = _context(norm_eps=1e-6, scale_after_cast=True)
     layer = CausalSelfAttention(dataclasses.replace(context, head_dim=256))
@@ -193,7 +195,7 @@ def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_kernels():
               generation.chosen(attention="template"), generation.routes() as routes):
             traced = jax.make_jaxpr(call)(params, x)
         launched = [tuple(str(v.aval) for v in eqn.invars) for eqn in equations(traced.jaxpr)
-                    if eqn.primitive is pallas_call_p]
+                    if opaque(eqn)]
         return {repr((route.choice, route.kernel)) for route in routes}, set(launched)
 
     assert routed(layer.apply) == routed(_probed(layer))

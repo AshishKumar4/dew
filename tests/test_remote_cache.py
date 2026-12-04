@@ -869,31 +869,62 @@ def test_a_map_task_that_replaces_a_restored_verdict_under_its_key_sends_its_bun
     """A check-1 map task whose tests replace a verdict its restored store holds under the same key (a cached
     acceptance an enclosing compile's refusal replaced), compiling no program, sends the bundle again: each
     entry the bundle holds is compared with its payload (`remote_cache.stored_payloads`), and the next cold
-    task reads the refusal (row 15215: compared by key alone, the bundle kept the acceptance)."""
+    task reads the refusal (row 15215: compared by key alone, the bundle kept the acceptance). A task whose
+    directory holds the acceptance already reads the restored refusal too, and one whose directory holds the
+    refusal keeps it over a bundle's acceptance and sends it, so the next cold task reads the refusal: the
+    store's owner keeps a refusal in either order (`tuning.kept_entry`; row 15328: the local entry kept
+    whole, a restored refusal was never applied, and a local one never sent)."""
     import json
 
     from check1_wire import DRAWS
 
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import assembled
+
     monkeypatch.setenv(DRAWS, "0:1")
     url, _, _ = cache_worker
     relative = Path("autotune/jaxlib-x/kernels/jax-y/certified_sm90.json")
+    # A kernel that spills nothing, accepted, and one whose frame holds 64 bytes of spills, refused.
+    accepted, refused = (tuning.encoded({"kernel": ("module", assembled.Binary(
+        "kernel", None, 168, frame, "mosaic_gpu", 1024, sass=None))}) for frame in (0, 64))
 
-    def certified(directory: Path, verdict: dict) -> None:
+    def certified(directory: Path, verdict) -> None:
         path = directory / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"target": "sm90", "data": [{"certified": "launch", "verdict": verdict}]}))
 
-    first, cache = map_task(url, tmp_path / "first")
+    def task(name: str, held=None, file: str = "tests/test_a.py") -> tuple[Path, remote_cache.RemoteCache]:
+        directory = tmp_path / name
+        directory.mkdir()
+        if held is not None:
+            certified(directory, held)
+        cache = remote_cache.RemoteCache(directory, url, "token", "jax/cpu")
+        cache.opened(file)
+        return directory, cache
+
+    def read(directory: Path) -> list:
+        return [entry["verdict"] for entry in json.loads((directory / relative).read_text())["data"]]
+
+    first, cache = task("first")
     compiled(first, "jit_a-1")
-    certified(first, {"accepted": True})
+    certified(first, accepted)
     cache.drain()
-    second, cache = map_task(url, tmp_path / "second")
+    second, cache = task("second")
     loaded(second, "jit_a-1")
-    certified(second, {"refused": "spills"})
+    certified(second, refused)
     cache.drain()
-    third, _ = map_task(url, tmp_path / "third")
-    assert [entry["verdict"] for entry in json.loads((third / relative).read_text())["data"]] == [
-        {"refused": "spills"}]
+    assert read(task("cold")[0]) == [refused]
+    assert read(task("holding the acceptance", accepted)[0]) == [refused]
+    # The other order: test_b.py's bundle holds the acceptance, and a task holding the refusal restores it.
+    first, cache = task("b", file="tests/test_b.py")
+    compiled(first, "jit_b-1")
+    certified(first, accepted)
+    cache.drain()
+    holding, cache = task("b holding the refusal", refused, file="tests/test_b.py")
+    loaded(holding, "jit_b-1")
+    assert read(holding) == [refused]
+    cache.drain()
+    assert read(task("b cold", file="tests/test_b.py")[0]) == [refused]
 
 
 def past_the_bound(cache_worker, tmp_path: Path, monkeypatch, file: str) -> remote_cache.RemoteCache:

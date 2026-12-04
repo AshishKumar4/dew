@@ -19,6 +19,7 @@ from dew.algebra.printed import (
     Primitive,
     Ref,
     StaticTuple,
+    Switch,
 )
 
 _MIN_SHARED = 6
@@ -272,6 +273,10 @@ def _reads(value: Operand) -> Iterator[str]:
         for operand in value.operands:
             yield from _reads(operand)
         for _, operand in value.keywords:
+            yield from _reads(operand)
+    elif isinstance(value, Switch):
+        yield from _reads(value.index)
+        for operand in value.operands:
             yield from _reads(operand)
 
 

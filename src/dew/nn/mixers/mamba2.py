@@ -85,7 +85,14 @@ from dew.nn.linear import (
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.mamba import inverse_softplus_step, log_index
 from dew.nn.norms import OutputNorm, gated_rows, weighted_rows
-from dew.nn.precision import accurate_exp, at_least_fp32, float32_dot_general, rms_statistics, softplus
+from dew.nn.precision import (
+    accurate_exp,
+    at_least_fp32,
+    biased,
+    float32_dot_general,
+    rms_statistics,
+    softplus,
+)
 from dew.nn.residuals import Residual, recurrence_output
 
 CHUNK_SIZE = 256
@@ -517,7 +524,9 @@ def _ssd(convolved, dt, heads, *, num_heads: int, head_dim: int, n_groups: int,
     xs = xs.reshape(batch, length, num_heads, head_dim)
     B = B.reshape(batch, length, n_groups, state_size)
     C = C.reshape(batch, length, n_groups, state_size)
-    step = jnp.clip(softplus(dt + dt_bias), *time_step_limit)
+    # The step's bias spread through Dew's one broadcast (`precision.biased`), its gradient summed at fp32 or
+    # wider over every token, as Mamba's (row 14320), not JAX's implicit broadcast's sum.
+    step = jnp.clip(softplus(biased(dt, dt_bias)), *time_step_limit)
     if valid is not None:
         # A zero step neither decays nor writes the state.
         step = jnp.where(valid[:, :, None], step, 0.0)

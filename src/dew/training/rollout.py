@@ -82,7 +82,10 @@ class Rollout(Protocol):
     `objective` is the one the step it feeds trains: the run's own, or, where its data's phases set the loop's
     pass count (`TrainerAdvanced(phase_passes=)`), the copy at the count of the phase the step's batch was
     read in (`PhasePasses.objective_for`), which a policy drawn for the step samples as. A rollout that acts
-    with a policy of its own compiled once refuses one other than its own (`own_objective`).
+    with a policy of its own compiled once refuses one other than its own (`own_objective`), and one that
+    reads its objective's own programs refuses an objective of another kind (PPO's rollout, its critic's
+    values): every rollout takes any objective the protocol passes and states at its boundary which it
+    serves.
     """
 
     def __call__[LossT, EffectsT](self, state: TrainState, batch: Batch, key: jax.Array, *,

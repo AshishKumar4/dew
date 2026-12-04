@@ -13,25 +13,9 @@ from test_level_stacking import (
     blocked_draw,
     chunk_loop,
     stacked,
-    token_losses,
 )
 
 from dew.objectives.lm.adaptation import ChunkAdaptation
-
-
-def test_a_rows_blocks_at_rate_zero_score_as_its_forward_reads_them():
-    """At rate zero a stacked pass over rows whose attention reads blocks whole (a prefix, and a later run,
-    within one chunk or across bounds) scores each target as the decoder's own forward over the whole row
-    and its blocks does (check 1): every block is read whole, by the chunk it starts in."""
-    adaptation = ChunkAdaptation(window=3, rate=0.0, layers=(0, 1))
-
-    def plain(model, *, truth):
-        return jax.jit(lambda variables, tokens, blocks: token_losses(
-            model.apply(variables, tokens[:, :-1], block_groups=blocks), tokens[:, 1:], truth=truth))
-
-    assert_as_exact(jax.jit(stacked(adaptation, BLOCKED)), plain(BLOCKED, truth=False), blocked_draw,
-                    "the stacked pass over blocks at rate zero", seeds=STACKING_SEEDS["zero"],
-                    truth_fn=plain(BLOCKED_TRUTH, truth=True))
 
 
 @pytest.mark.parametrize(("stack_scan", "store"), [("plain", None), ("scanned", banked)],

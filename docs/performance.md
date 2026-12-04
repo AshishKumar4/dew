@@ -701,7 +701,7 @@ source lines:
   by up to 1.7e-3, from rounding, which bf16 training then carries forward;
   each run repeated its own losses bitwise. Against float64 the two forms
   are within tests/reference_error.py's rule of each other, forward and
-  backward (`test_the_rotary_rotates_the_halves_as_rotate_half_does`). On an
+  backward. On an
   RTX 4080 the two forms take the same time.
 - The splash attention wrapper scales the query and transposes the
   operands to head-major and back, about 5.6 ms. Compiled for a v6e without
@@ -1856,19 +1856,23 @@ recipes call, still appends the flags if the backend has not opened. Where
 unproven. A script or notebook that builds a `Trainer` itself makes them
 certain by setting `XLA_FLAGS` before the process starts.
 
-Separately, `import dew` sets `--xla_allow_excess_precision=false` unless
-`XLA_FLAGS` already names that flag
-(Dew's `keep_roundings`). With XLA's default, a fusion may
-skip a bf16 rounding the program states, and which roundings it skips
-depends on the layout, so one device and four devices computed different
-bf16 forwards of the same model. `import dew` sets the flag before anything
-it imports loads jaxlib, so import Dew before JAX to make the policy certain.
-If JAX is imported first, the policy is unproven. If the backend is already
-open, Dew logs a warning and the policy does not take effect; restart with
-`XLA_FLAGS=--xla_allow_excess_precision=false` set before importing JAX. On
-the RTX 4080 the policy also made steps faster: the 176M hybrid DiT at batch
-16 went from 69.60 to 66.62 ms, SimpleDiT-B at batch 32 from 76.00 to 73.03,
-and Qwen3-0.6B's widths at 1 x 1024 from 110.52 to 109.62.
+Separately, `import dew` sets `--xla_allow_excess_precision=false` and
+`--xla_cpu_experimental_ynn_fusion_type=-individual_dot`, each unless
+`XLA_FLAGS` already names that flag (Dew's `keep_roundings`). With XLA's
+default, a fusion may skip a bf16 rounding the program states, and which
+roundings it skips depends on the layout, so one device and four devices
+computed different bf16 forwards of the same model. On the RTX 4080 that flag
+also made steps faster: the 176M hybrid DiT at batch 16 went from 69.60 to
+66.62 ms, SimpleDiT-B at batch 32 from 76.00 to 73.03, and Qwen3-0.6B's widths
+at 1 x 1024 from 110.52 to 109.62. The second keeps a CPU's single dot
+products on XLA's own dot: from JAX 0.12.1, XLA:CPU sends them, matrix-vector
+products included, through YNNPACK, whose sums of MDLM's head gradient landed
+1.79 times further from float64 than an fp32 reference's. YNNPACK's other
+fusions stay. `import dew` sets both before anything it imports loads jaxlib,
+so import Dew before JAX to make the policy certain. If JAX is imported first,
+the policy is unproven. If the backend is already open, Dew logs a warning and
+the policy does not take effect; restart with both set in `XLA_FLAGS` before
+importing JAX.
 
 The default `xla_flags` is None because of the sweep below. It covers three
 architectures, with one fresh process per configuration. Each cell is the

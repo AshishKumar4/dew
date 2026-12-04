@@ -29,8 +29,9 @@ ELEMENTS = 4096
 """An elementwise case's length: its form reads the extent from its operands, so one length serves all."""
 
 ROWS = (64, 48), (64, 6, 8), (64, 3, 4, 5), (64, 2, 3, 4, 5)
-"""A row reduction's cases: rows first, then one to four reduced axes (a rank-four operand reduced whole),
-each axis an extent of its own, which its form reads from its operands."""
+"""A row reduction's cases: rows first, then one to four reduced axes, each axis an extent of its own, which
+its form reads from its operands. Its form is one text over its operands' rank, held to the program chosen at
+each of these (`generate._rank_free`), so it runs at any count of reduced axes."""
 
 FLOATS = (jnp.float32,)
 """The working dtype a tangent is generated for: a narrower float's (bfloat16, float16, a float8) tangent
