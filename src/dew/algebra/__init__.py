@@ -6,9 +6,10 @@ Every outer program and the resident training step jit their function rewritten 
 the switch the gate opens per arm (`passes`); each rewrite joins the one kernel report
 (`dew.nn.kernels.templates.report.rewrites`). Its saturation stops at `SATURATION`'s limits (§6.6).
 
-Its derivation of a template's walk forms from its declaration (`derive`: a `Reduction` to its `Derived`
-init, step, merge, finish and mapped outputs) and of a recurrence's chunk forms and adjoint from its token
-update (`scan`), each shared piece in `forms`.
+Its derivation of a template's walk forms from its declaration (`derive`: a `Reduction` to its forms as
+terms; `walks.derive`: those forms as the `Derived` init, step, merge, finish and mapped outputs a template
+calls) and of a recurrence's chunk forms and adjoint from its token update (`scan`), each shared piece in
+`forms`.
 
 Each submodule and name is loaded where it is first read (PEP 562's module `__getattr__`), never with the
 package: importing one module of it (`dew.algebra.bits`, `dew.algebra.terms`) runs this file, and an eager
@@ -24,14 +25,15 @@ from types import ModuleType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from dew.algebra import cost, derive, engine, error, forms, program, rules, scan, terms
+    from dew.algebra import cost, derive, engine, error, forms, program, rules, scan, terms, walks
     from dew.algebra.derive import Reduction
     from dew.algebra.engine import SATURATION, AlgebraReport, Saturation
     from dew.algebra.forms import Derived, Refused
     from dew.algebra.program import Rewrite, passes, rewritten, rewritten_program
     from dew.algebra.scan import Scan
 
-_SUBMODULES = frozenset({"cost", "derive", "engine", "error", "forms", "program", "rules", "scan", "terms"})
+_SUBMODULES = frozenset({"cost", "derive", "engine", "error", "forms", "program", "rules", "scan", "terms",
+                         "walks"})
 """The submodules the package names (`__all__`), each imported where it is first read."""
 
 _NAMED = {"Reduction": "derive", "Derived": "forms", "Refused": "forms", "AlgebraReport": "engine",
@@ -56,4 +58,4 @@ def __getattr__(name: str) -> ModuleType | type | Saturation | Callable:
 
 __all__ = ["SATURATION", "AlgebraReport", "Derived", "Reduction", "Refused", "Rewrite", "Saturation", "Scan",
            "cost", "derive", "engine", "error", "forms", "passes", "program", "rewritten",
-           "rewritten_program", "rules", "scan", "terms"]
+           "rewritten_program", "rules", "scan", "terms", "walks"]
