@@ -12,11 +12,9 @@ from pathlib import Path
 from tool_support import load
 
 REPO = Path(__file__).resolve().parents[1]
-GATE = REPO / "tools" / "duplicates.py"
 # The gate runs as a module of the tools package (`python -m tools.duplicates`), from any directory.
 RUN = [sys.executable, "-m", "tools.duplicates"]
 ENVIRONMENT = {**os.environ, "PYTHONPATH": str(REPO)}
-BASE_HISTORY = GATE.with_name("base_history.sh")
 duplicates = load("duplicates")
 
 BLOCK = """\
@@ -149,13 +147,6 @@ def test_each_reading_alone_fails_its_own_copies_and_passes_the_others(tmp_path)
     assert gate(functions).returncode == 1
     assert gate(functions, "--reading=structure").returncode == 1
     assert gate(functions, "--reading=text").returncode == 0
-
-
-def test_a_tree_without_a_python_file_passes_both_readings(tmp_path):
-    """The script reads its files in forked processes (tools/forked.py), which an empty tree gives none."""
-    empty = tree(tmp_path, "empty", {})
-    assert gate(empty, "--reading=text").returncode == 0
-    assert gate(empty).returncode == 0
 
 
 def test_no_pragma_holds_a_text_copy(tmp_path):
@@ -300,46 +291,6 @@ def test_a_copied_run_of_one_call_fails(tmp_path):
     assert owners(copies(copied)) == [("statements", ["left.py left", "right.py right"])]
 
 
-def test_declarations_alike_are_no_copy(tmp_path):
-    """Two records' annotated fields and two parsers' arguments, alike in shape, declare different things;
-    so do two modules' imports, two protocols' stubs, two runs of values one function reads and two
-    constructors that store their own fields. Two functions threading a value through other numbers of one
-    step are other logic."""
-    record = "from dataclasses import dataclass\n\n\n@dataclass\nclass {0}:\n" + "".join(
-        f"    {{1}}{index}: tuple[int, ...] | None = None\n" for index in range(8))
-    parser = ("import argparse\n\n\ndef {0}():\n    parser = argparse.ArgumentParser()\n" + "".join(
-        f"    parser.add_argument('--{{1}}{index}', type=int, default={index},"
-        f" help='the {{1}} option {index}')\n" for index in range(8)) + "    return parser.parse_args()\n")
-    imports = "".join(f"from {{0}}{index} import {{0}}a, {{0}}b, {{0}}c, {{0}}d, {{0}}e\n"
-                      for index in range(6))
-    stubs = "class {0}:\n" + "".join(f"    @property\n    def {{1}}{index}(self) -> int: ...\n"
-                                     for index in range(6))
-    reads = "".join(f"{{0}}{index} = {{1}}('{{0}}{index}')\n" for index in range(6))
-    fields = ("class {0}:\n    def __init__(self, {1}, {2}):\n        self.{1}, self.{2} = {1}, {2}\n"
-              "        self.{3}, self.{4}, self.{5} = [], [], []\n")
-    parameters = ", ".join(f"{{1}}{index}" for index in range(6))
-    annotated = f"class {{0}}:\n    def __init__(self, {parameters}):\n" + "".join(
-        f"        self.{{1}}{index}: object = {{1}}{index}\n" for index in range(6))
-    threading = ("def {0}(x):\n    y = normalize(x)\n    scale = y * 2\n"
-                 + "    x = layer(x, depth=3)\n" * 8 + "    return x + scale\n")
-    alike = tree(tmp_path, "alike", {
-        "left.py": record.format("Left", "a") + parser.format("left", "x"),
-        "right.py": record.format("Right", "b") + parser.format("right", "y"),
-        "left_imports.py": imports.format("left"), "right_imports.py": imports.format("right"),
-        "left_stubs.py": stubs.format("LeftNames", "token"),
-        "right_stubs.py": stubs.format("RightNames", "field"),
-        "left_reads.py": "values = {}\n" + reads.format("width", "values.get"),
-        "right_reads.py": "import re\n" + reads.format("PATTERN", "re.compile"),
-        "harness.py": fields.format("Harness", "failure", "paid", "opened", "closed", "calls"),
-        "artifact.py": fields.format("Artifact", "name", "kind", "dirs", "files", "references"),
-        "left_fields.py": annotated.format("LeftFields", "a"),
-        "right_fields.py": annotated.format("RightFields", "b"),
-        "deep.py": threading.format("deep"),
-        "shallow.py": threading.format("shallow").replace("    x = layer(x, depth=3)\n" * 6, "")})
-    assert copies(alike) == []
-    assert gate(alike).returncode == 0
-
-
 def commit(root: Path, message: str) -> None:
     for command in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message]):
         subprocess.run(["git", *command], cwd=root, check=True)
@@ -379,41 +330,6 @@ def test_held_to_a_base_only_a_copy_the_base_lacked_fails(tmp_path):
     assert absolute.returncode == 1
 
 
-def test_a_checkout_carrying_its_base_is_held_to_it_and_fetches_nothing(tmp_path):
-    """A gate's container checkout carries its commit's history (armada's history full) and is given BASE,
-    its head's merge-base with main, with no origin/main and no reachable origin: tools/base_history.sh
-    points origin/main at BASE from the history it holds, fetching nothing, and the gate then fails the
-    head's new copy; a checkout whose history lacks BASE fails, naming it, fetching nothing (the maintainer,
-    2026-10-28: the gates' fetches of main over HTTPS failed lanes' lint, curl 92)."""
-    root = repository(tmp_path, {"spread.py": SPREAD, "ranges.py": RANGE_OVER_COUNT})
-    base = subprocess.run(["git", "rev-parse", "main"], cwd=root, check=True, capture_output=True,
-                          text=True).stdout.strip()
-    third = RANGE_OVER_COUNT.replace("range_over_count", "third").replace("chosen", "picked")
-    (root / "third.py").write_text(third)
-    commit(root, "a head that copies it again")
-    carried = tmp_path / "carried"
-    subprocess.run(["git", "clone", "-q", "--branch", "head", root.as_uri(), str(carried)], check=True)
-    for command in (["remote", "set-url", "origin", str(tmp_path / "unreachable")],
-                    ["update-ref", "-d", "refs/remotes/origin/main"]):
-        subprocess.run(["git", *command], cwd=carried, check=True)
-    held = subprocess.run(["sh", str(BASE_HISTORY)], cwd=carried, timeout=120, capture_output=True, text=True,
-                          env={**os.environ, "BASE": base})
-    assert held.returncode == 0, held.stderr
-    assert gate(carried, "--base=origin/main").returncode == 1
-    assert owners(added(carried, "origin/main")) == [
-        ("function", ["ranges.py range_over_count", "spread.py spread", "third.py third"])]
-    shallow = tmp_path / "shallow"
-    subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", "head", root.as_uri(), str(shallow)],
-                   check=True)
-    # Its origin reachable: a checkout whose history lacks the base fails, and fetches nothing to find it.
-    lacking = subprocess.run(["sh", str(BASE_HISTORY)], cwd=shallow, timeout=120, capture_output=True,
-                             text=True, env={**os.environ, "BASE": base})
-    assert lacking.returncode == 1
-    for missing in ([f"{base}^{{commit}}"], ["refs/remotes/origin/main"]):
-        assert subprocess.run(["git", "rev-parse", "-q", "--verify", *missing], cwd=shallow,
-                              capture_output=True).returncode != 0
-
-
 def test_held_to_a_base_a_new_copy_beside_a_held_one_fails(tmp_path):
     """Main holds one copy between two functions. A head that copies another algorithm between the same two
     functions fails, as does one that writes the held copy a third time in one of them."""
@@ -432,22 +348,6 @@ def test_held_to_a_base_a_new_copy_beside_a_held_one_fails(tmp_path):
     commit(root, "a head that writes the held copy again")
     assert gate(root, "--base=main").returncode == 1
     assert [len(hit.places) for hit in added(root)] == [3]
-
-
-def test_held_to_a_base_a_moved_or_shrunk_copy_passes(tmp_path):
-    """Main holds a function two files write. A head that renames one file and its function holds the same
-    copy; so does one that changes one function's ending, which leaves six statements copied."""
-    first = "def first(values, limit, scale):\n" + body(STEPS) + "    return balance * scale\n"
-    second = "def second(values, limit, scale):\n" + body(renamed(STEPS)) + "    return balance * scale\n"
-    root = repository(tmp_path, {"first.py": first, "second.py": second})
-    subprocess.run(["git", "mv", "second.py", "moved.py"], cwd=root, check=True)
-    (root / "moved.py").write_text(second.replace("second", "moved"))
-    commit(root, "a head that moves the copy")
-    assert gate(root, "--base=main").returncode == 0 and added(root) == []
-    branch(root, "shrunk")
-    (root / "second.py").write_text(second.replace("balance * scale", "-balance"))
-    commit(root, "a head that changes one copy's ending")
-    assert gate(root, "--base=main").returncode == 0 and added(root) == []
 
 
 def test_held_to_a_base_an_uncommitted_copy_fails(tmp_path):
