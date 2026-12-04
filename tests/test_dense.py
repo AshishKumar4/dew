@@ -782,25 +782,35 @@ def test_a_biased_layer_under_a_kernel_taking_no_epilogue_reaches_its_bare_cutla
     assert not any(tuple(var.aval.shape) in {(256,), (1, 256)} for eqn in calls for var in eqn.invars)
 
 
-def test_a_bfloat16_biased_layers_columns_take_their_own_product_beside_its_epilogue():
-    """A bfloat16 Dense whose bfloat16 bias its whole call adds in the template launch's epilogue (flax's
-    order, rounding twice) reads its columns apart (`column_product`) by their own product and their bias's
-    columns as its call adds them: its whole call's columns, bit for bit (small integer operands, every sum
-    exact). Only a bias its launch rounds once with its product keeps the whole call."""
+@pytest.mark.parametrize("stored", [jnp.bfloat16, jnp.float32], ids=["bfloat16 bias", "fp32 bias"])
+def test_a_biased_layers_columns_take_their_own_product_beside_its_epilogue(stored):
+    """A bfloat16 Dense whose whole call adds its bias in the template launch's epilogue (`_bound`) reads its
+    columns apart (`column_product`) by their own product and their bias's columns, added as its call adds
+    them: its whole call's columns, bit for bit, a bfloat16 bias rounded twice (flax's order: a product
+    `BOUNDARY` and a bias of 1 give 256) and an fp32-stored one rounded once with its product (258), its
+    column 10's bias -255.5, which bfloat16 holds no value of, kept whole (1.5, where a narrowed bias gives
+    1)."""
     from dew.nn.dense import column_product
 
-    rng = np.random.default_rng(15219)
-    layer = Dense(192, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16)
-    params = {"params": {"kernel": jnp.asarray(rng.integers(-3, 4, size=(128, 192)), jnp.bfloat16),
-                         "bias": jnp.asarray(rng.integers(-8, 9, size=(192,)) / 4, jnp.bfloat16)}}
-    rows = jnp.asarray(rng.integers(-3, 4, size=(64, 128)), jnp.bfloat16)
+    layer = Dense(192, dtype=jnp.bfloat16, param_dtype=stored)
+    kernel = np.zeros((384, 192), np.float32)
+    kernel[:BOUNDARY] = 1.0
+    bias = np.ones((192,), np.float32)
+    expected = np.full((192,), 256.0 if stored == jnp.bfloat16 else 258.0, np.float32)
+    if stored == jnp.float32:
+        bias[10], expected[10] = -255.5, 1.5
+    params = {"params": {"kernel": jnp.asarray(kernel, stored), "bias": jnp.asarray(bias, stored)}}
+    rows = jnp.ones((64, 384), jnp.bfloat16)
     spans = ((5, 70), (130, 161))
+    assert _bound(layer, params, rows)
     with _routed("mosaic"):
         apart = layer.apply(params, rows, method=lambda module, rows: column_product(module, rows, spans))
         whole = np.asarray(layer.apply(params, rows), np.float32)
     assert apart is not None
-    np.testing.assert_array_equal(np.asarray(apart, np.float32),
-                                  np.concatenate([whole[:, start:end] for start, end in spans], axis=-1))
+    got = np.asarray(apart, np.float32)
+    np.testing.assert_array_equal(got, np.concatenate([whole[:, start:end] for start, end in spans], axis=-1))
+    selected = np.concatenate([expected[start:end] for start, end in spans])
+    np.testing.assert_array_equal(got, np.broadcast_to(selected, got.shape))
 
 
 def test_a_once_rounded_layers_bias_direction_alone_meets_no_held_infinity():

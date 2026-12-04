@@ -13,13 +13,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from float64_terms import scanned_steps
-from jax._src.pallas import mpmd, pallas_call as pallas_call_module
 from jax.extend import core
 from jax.extend.core import primitives
 
 from dew.nn import programs
 
-LAUNCHES = (pallas_call_module.pallas_call_p, mpmd.mpmd_map_p)
+LAUNCHES = programs.NATIVE_KERNELS
 """The primitives a Pallas launch binds: `pallas_call`, and `mpmd_map` (`pl.kernel`, `plgpu.kernel`)."""
 
 
