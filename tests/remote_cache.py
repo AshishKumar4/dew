@@ -149,7 +149,7 @@ class RemoteCache:
 
     def __init__(self, directory: Path, url: str, token: str, prefix: str):
         self.directory, self.prefix = Path(directory), prefix.strip("/")
-        self.store = r2.Store(url, token, "dew-ci-xla-cache", TIMEOUT_SECONDS)
+        self.store = r2.opened(url, token, "dew-ci-xla-cache", TIMEOUT_SECONDS)
         self.failures = 0
         self.given_up = False
         self.lock = threading.Lock()
@@ -806,7 +806,7 @@ def prefetch(directory: Path, url: str, token: str, prefix: str, bundles: list[s
     ran, and a tier's groups are recut as its GPU seconds move): the programs written. A remote that cannot
     be reached stops it where it is, the bundles fetched so far recorded, and the run fetches the rest
     itself. How many programs it wrote, and how many it dropped as not the bytes written (`unpacked`)."""
-    store = r2.Store(url, token, "dew-ci-xla-cache", TIMEOUT_SECONDS)
+    store = r2.opened(url, token, "dew-ci-xla-cache", TIMEOUT_SECONDS)
     directory.mkdir(parents=True, exist_ok=True)
 
     def key(name: str) -> str:
@@ -925,7 +925,7 @@ def prefix(kind: str | None = None, backend: str | None = None) -> str:
 def install(url: str, token: str) -> RemoteCache | None:
     """A `RemoteCache` at `url` over the cache directory JAX is configured with, or None, logged,
     where JAX keeps no local directory (the cache off, none set, or one on a remote store) or `url`
-    is no http(s) address."""
+    is neither an HTTP endpoint nor a local shared-store directory."""
     import jax
 
     directory = jax.config.jax_compilation_cache_dir
@@ -935,11 +935,12 @@ def install(url: str, token: str) -> RemoteCache | None:
     try:
         address = urllib.parse.urlparse(url)
         # Reading the port raises here, not at the first request, where it is no number.
-        valid = address.scheme in ("http", "https") and bool(address.hostname) and address.port != 0
+        valid = ((address.scheme in ("http", "https") and bool(address.hostname) and address.port != 0)
+                 or (address.scheme == "file" and not address.netloc and Path(address.path).is_absolute()))
     except ValueError:
         valid = False
     if not valid:
-        logger.warning("the shared XLA cache's URL %r is no http(s) address", url)
+        logger.warning("the shared XLA cache's URL %r is not a supported store location", url)
         return None
     return RemoteCache(Path(directory), url, token, prefix())
 

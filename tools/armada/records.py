@@ -55,8 +55,11 @@ SEND = r2.KeptSend()
 
 
 def store(token: str) -> Store:
-    """The Worker that holds the records."""
-    return r2.Store(os.environ["DEW_XLA_CACHE_URL"], token, "dew-ci-test-cache", timeout=10, send=SEND)
+    """The store that holds the records: the R2 Worker, or the shared filesystem its URL names
+    (`r2.opened`)."""
+    return r2.opened(os.environ["DEW_XLA_CACHE_URL"], token, "dew-ci-test-cache", timeout=10, send=SEND)
+
+
 
 
 def record_key(python: str, row_name: str, held: str, inputs: str | None = None) -> str:

@@ -22,7 +22,7 @@ from .kernels import decode_attention, generation
 from .kernels.generation import INHERENT, Choice, capability, device_generation, gpu_placed
 from .kernels.selection import Kernel, Op, Requirement
 from .kernels.templates.attention import DROPS_NOT, DTYPES as TEMPLATE_DTYPES, drops
-from .precision import wide_cpu_arithmetic
+from .precision import asks_default_precision, wide_cpu_arithmetic
 
 SIXTEEN_BIT = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 """The operands FlashAttention's kernels and tokamax's Triton attention are built for, which neither states
@@ -999,11 +999,14 @@ def template_infers(dtype, width: int, causal: bool) -> bool:
     causal 3.54 against 16.47 ms) and causal at 128 (0.57 to 0.80), at an RMS error from float64 30 to 60
     times xla's lower; not at 128 full (1.19 to 1.37 of xla's, one consumer of 64 columns, its QK products'
     parts run twice), nor at widths unmeasured (M-ET-16, W18-gh200-1, GH200, CUPTI median of 7, 2048 and
-    8192 tokens). A 16-bit call's, which takes 'inference' for its dense bias alone (`_attention_preferred`):
-    everywhere."""
+    8192 tokens), at the default precision alone: above it the Mosaic mainloop refuses an fp32 call's parts
+    (`MosaicForward.refusal`, its products' sums unpromoted) and the template's forward is the Pallas-Triton
+    one's, never measured against xla's, whose kernels state no cost Dew's FLOP count reads (a decoder's
+    step recomputed whole on an H100 counted 8 unsized calls of it, test_decoder_remat, main 829caf4ff). A
+    16-bit call's, which takes 'inference' for its dense bias alone (`_attention_preferred`): everywhere."""
     if jnp.dtype(dtype) != jnp.float32:
         return True
-    return width == 64 or (width == 128 and causal)
+    return (width == 64 or (width == 128 and causal)) and asks_default_precision(None, configured=True)
 
 
 def _attention_preferred(case: AttentionCase) -> str:
