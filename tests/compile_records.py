@@ -2,9 +2,10 @@
 unchanged launch and program again each train; a group of nine sm100 forward cells spent 59 of 186 s in
 XLA's compile, certification's of each launch alone 48 s of it).
 
-A compile record is what a compile-only client's compile of one lowered program yields that a gate reads: its
-Mosaic GPU and Triton kernels' binaries as the executable states them, the PTX Mosaic printed as it compiled
-them, and for a program its thunks and route. Each is a function of exactly what `key` digests, so it is kept
+A compile record is what a compile-only client's compile of one lowered program yields that a gate reads, as
+the compiler states it: its executable's thunks (each kernel's binary in its custom call's state, which
+every reader decodes afresh each run, `assembled.carried_entries`), the PTX Mosaic printed as it compiled
+them, and for a program its route. Each is a function of exactly what `key` digests, so it is kept
 in the shared test cache (tools/armada/records.py's store, beside compile_evidence's) by that digest:
 
 - the lowered program's text (`jax.stages.Lowered.as_text`), which holds every kernel's Mosaic module (its
@@ -16,14 +17,13 @@ in the shared test cache (tools/armada/records.py's store, beside compile_eviden
 - the ptxas Mosaic assembles with (its version, `compile_evidence.version`) and the arch it targets;
 - the compile-only devices it compiles for (their kind, which names the target sm).
 
-Nothing a certification reads past the compile is kept: a binary's model (`Binary.with_model`, the launch's
-traced registers) and its verdict are read afresh from the kept binary each run, as compile_evidence's checks
-are. A record that cannot be read, a store that cannot be reached, or a run with no cache configured is a
-miss, compiled as before, never a failure.
+Nothing a reader makes of a compile is kept: each binary, its model (`Binary.with_model`, the launch's traced
+registers) and its verdict are read afresh from the kept thunks each run, as compile_evidence's checks are,
+so a change to a reader judges kept records again without compiling. A record that cannot be read, a store
+that cannot be reached, or a run with no cache configured is a miss, compiled as before, never a failure.
 """
 
 import contextlib
-import dataclasses
 import functools
 import hashlib
 import importlib.metadata
@@ -36,9 +36,7 @@ import compile_evidence
 import jax
 import jaxlib
 
-from dew.nn.kernels.templates import assembled
-
-SCHEMA = 1
+SCHEMA = 2
 """The form of a kept record's body: a change to it takes the next, so no reader reads another's."""
 PREFIX = f"{compile_evidence.records.CACHE_PREFIX}/compile-records/"
 """Where the test cache keeps compile records, beside compile evidence's."""
@@ -46,9 +44,6 @@ DUMPS = "MOSAIC_GPU_DUMP_TO"
 """Where Mosaic GPU prints a module's PTX as it compiles it, which a gate reads (`kernel_compile._dumped`)."""
 STORE: list[Callable] = []
 """A store in place of the test cache's, `[read, write]` (a witness's own); the test cache's where empty."""
-_TUPLES = frozenset(field.name for field in dataclasses.fields(assembled.Binary)
-                    if "tuple" in str(field.type))
-"""A binary's fields a kept body holds as lists: its record's tuples."""
 
 
 PLUGINS = ("jax-cuda12-plugin", "jax-cuda12-pjrt", "jax-cuda13-plugin", "jax-cuda13-pjrt")
@@ -88,14 +83,6 @@ def key(lowered: jax.stages.Lowered, options: object, devices: object, ptxas: Pa
     return PREFIX + hashlib.sha256(stated.encode() + b"\0" + lowered.as_text().encode()).hexdigest()
 
 
-def binary_of(found: dict) -> assembled.Binary:
-    """A binary as a kept body (`body`) holds it."""
-    fields = {name: tuple(value) if name in _TUPLES and isinstance(value, list) else value
-              for name, value in found.items()}
-    fields["notes"] = tuple(assembled.AssemblerNote(**note) for note in found.get("notes", ()))
-    return assembled.Binary(**fields)
-
-
 def printed(directory: str | None) -> dict[str, tuple[int, int]]:
     """Each PTX file in `directory` as it stands (its modification time and size): what a compile prints
     there is what changed across it (`kept`)."""
@@ -128,18 +115,19 @@ def kept(stated_key: str, made: Callable[[], dict]) -> dict:
 
 
 def _read(stated_key: str) -> object:
+    """The body `stated_key` names where it is kept, None where it is not, or the store cannot be read (a
+    miss: `kept` compiles)."""
     if STORE:
         return STORE[0](stated_key)
-    unreachable = (OSError, ValueError, compile_evidence.records.Unread)
-    if (token := compile_evidence._token(writing=False)) is None:
-        return None
-    try:
-        return compile_evidence.records.recorded(stated_key, token)
-    except unreachable:
-        return None
+    found = None
+    if (token := compile_evidence._token(writing=False)) is not None:
+        with contextlib.suppress(OSError, ValueError, compile_evidence.records.Unread):
+            found = compile_evidence.records.recorded(stated_key, token)
+    return found
 
 
 def _write(stated_key: str, body: dict) -> None:
+    """`body` kept under `stated_key` where this run may write; a store that cannot be written keeps none."""
     if STORE:
         STORE[1](stated_key, body)
         return

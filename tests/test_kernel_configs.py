@@ -839,7 +839,6 @@ def test_a_build_holding_the_first_builds_verdicts_selects_its_program_untraced(
 KEPT_COMPILES = """
 import json, os, sys
 import compile_evidence, compile_records
-import jax
 import kernel_compile as kc
 import test_kernel_configs as configs
 from dew.nn.kernels.templates import report
@@ -848,20 +847,18 @@ mode, path = sys.argv[1], sys.argv[2]
 store = json.load(open(path)) if os.path.exists(path) else {}
 compile_records.STORE[:] = [store.get, store.__setitem__]
 made = {"launches": 0, "programs": 0}
-launch_binaries, compile_program = kc._LAUNCH_BINARIES, jax.stages.Lowered.compile
+kept = compile_records.kept
 
 
-def launches(*args, **kwargs):
-    made["launches"] += 1
-    return launch_binaries(*args, **kwargs)
+def counted(stated_key, compile):
+    def compiled():
+        found = compile()
+        made["programs" if found.get("program") else "launches"] += 1
+        return found
+    return kept(stated_key, compiled)
 
 
-def programs(self, *args, **kwargs):
-    made["programs"] += 1
-    return compile_program(self, *args, **kwargs)
-
-
-kc._LAUNCH_BINARIES, jax.stages.Lowered.compile = launches, programs
+compile_records.kept = counted
 if mode == "ptxas":
     stated = compile_evidence.version
     compile_evidence.version = lambda tool: stated(tool) + " (another build)"
