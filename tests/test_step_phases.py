@@ -35,6 +35,7 @@ from dew.data import Memory, Phase as DataPhase, Steps, Tokens as Committed, mix
 from dew.data.compile import compile
 from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader, Ramp, StepPhases
 from dew.data.pipeline import DeviceStep, Pipeline
+from dew.data.plan import PlanChanged
 from dew.data.ramp import RampedStream, ramped
 from dew.mesh import LayoutRefused
 from dew.objectives.base import Aux, Objective
@@ -402,15 +403,21 @@ def reused_unnamed_phases(appended: bool = False):
     return phases(*head, DataPhase(reused, Steps(6)), DataPhase(unnamed(3000)))
 
 
+SAVED = Path(__file__).parent / "fixtures" / "step_phases"
+"""Positions main saved: reused_unnamed_at_3.json by main at 51ef7d0cae, and reused_unnamed_at_3_rows.json by
+that revision's source with test_chain_compile.py as it now stands, its token rows alone (written on
+2026-12-04, when the module's cut tests went: its bytes moved, which the first's resume reads)."""
+
+
 @pytest.mark.parametrize("appended", [False, True], ids=["as-saved", "phase-appended"])
 def test_a_position_main_saved_of_one_unnamed_corpus_two_phases_read_resumes_it(appended):
     """A read of three phases whose first and last read one unnamed Grain corpus, saved at step 3 (in the
-    middle phase) by main at 51ef7d0cae, its cursor keyed by the corpus's content: resumed, as saved or with
-    a phase appended reading another unnamed corpus alike in every stated field, it reads on as the read
-    never stopped, the third phase continuing the corpus at its ninth record (1008), where keying it by its
-    place in the process, or moving its key for the later corpus, read it again from its start (train
+    middle phase) by main at 51ef7d0cae's source, its cursor keyed by the corpus's content: resumed, as saved
+    or with a phase appended reading another unnamed corpus alike in every stated field, it reads on as the
+    read never stopped, the third phase continuing the corpus at its ninth record (1008), where keying it by
+    its place in the process, or moving its key for the later corpus, read it again from its start (train
     1484's P-F2; its review)."""
-    saved = (Path(__file__).parent / "fixtures" / "step_phases" / "reused_unnamed_at_3.json").read_bytes()
+    saved = (SAVED / "reused_unnamed_at_3_rows.json").read_bytes()
     loader = compile(reused_unnamed_phases(appended), read="streamed", loading=READ)
     whole, stream = read(loader, 8 if appended else 6)
     assert isinstance(stream, Closeable)
@@ -426,6 +433,18 @@ def test_a_position_main_saved_of_one_unnamed_corpus_two_phases_read_resumes_it(
     resumed.close()
     assert rest == whole[3:]
     assert next(ids for ids, phase in rest if phase.index == 2)[0] == 1008
+
+
+def test_a_position_saved_over_a_step_whose_module_changed_is_refused():
+    """The position main at 51ef7d0cae saved when test_chain_compile.py held its tests beside the corpus's
+    token rows (reused_unnamed_at_3.json): a plan states an external step by its module's bytes, so a read
+    whose rows' module has changed since, as their code may have, is refused (`PlanChanged`)."""
+    resumed = compile(reused_unnamed_phases(appended=False), read="streamed", loading=READ).train(
+        DataPartition())
+    assert isinstance(resumed, Checkpointable) and isinstance(resumed, Closeable)
+    with pytest.raises(PlanChanged):
+        resumed.set_state((SAVED / "reused_unnamed_at_3.json").read_bytes())
+    resumed.close()
 
 
 def test_phases_that_share_a_corpus_otherwise_than_as_one_member_each_are_refused():
