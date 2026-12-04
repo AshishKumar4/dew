@@ -35,11 +35,16 @@ from pathlib import Path
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 import numpy as np
+import optax
 import torch
 from reference_source import fetched, stub_torch_utils
 
 from _dew_torch.precision import float64
+from dew.nn.backbones.edm2 import EDM2UNet
+from dew.nn.dit import TextContext
+from dew.nn.mp import MP_KERNEL, forced_weight_normalization, normalize
 
 COMMIT = "4bf8162f601bcc09472ce8a32dd0cbe8889dc8fc"
 SOURCE = f"https://raw.githubusercontent.com/NVlabs/edm2/{COMMIT}/training/networks_edm2.py"
@@ -109,6 +114,73 @@ def labels(twin, inputs: dict[str, np.ndarray]) -> torch.Tensor:
     return twin.normalize(torch.as_tensor(inputs["text"]).double()) / np.sqrt(CONFIG["label_dim"])
 
 
+def converted(arrays) -> dict:
+    """Translate NVlabs' dotted state dict into Dew's channels-last variables."""
+    variables: dict = {"params": {}, "constants": {}}
+    for name, value in arrays.items():
+        if not name.startswith("weights/"):
+            continue
+        *path, leaf = name.removeprefix("weights/").split(".")
+        if path and path[0] in ("enc", "dec"):
+            path = [f"{path[0]}_{path[1]}", *path[2:]]
+        if leaf in ("freqs", "phases"):
+            branch = variables["constants"]
+            leaf = "frequencies" if leaf == "freqs" else "phases"
+        else:
+            branch = variables["params"]
+            if leaf == "weight":
+                leaf, value = MP_KERNEL, jnp.moveaxis(value, (0, 1), (-1, -2))
+        for component in path:
+            branch = branch.setdefault(component, {})
+        branch[leaf] = jnp.asarray(value)
+    return variables
+
+
+def dew_model() -> EDM2UNet:
+    return EDM2UNet(output_channels=CONFIG["img_channels"], model_channels=CONFIG["model_channels"],
+                    channel_mult=CONFIG["channel_mult"], num_blocks=CONFIG["num_blocks"],
+                    attn_resolutions=CONFIG["attn_resolutions"], channels_per_head=CONFIG["channels_per_head"])
+
+
+def dew_inputs(dtype, inputs):
+    arrays = {name: jnp.asarray(value, dtype) for name, value in inputs.items()}
+    hidden = arrays["text"][:, None, :]
+    text = TextContext(hidden=hidden, mask=jnp.ones(hidden.shape[:2], jnp.int32))
+    return converted(arrays), jnp.moveaxis(arrays["x"], 1, -1), arrays["noise_labels"], text
+
+
+def unet_output(dtype, inputs) -> dict:
+    variables, x, noise, text = dew_inputs(dtype, inputs)
+    return {"output": jnp.moveaxis(dew_model().apply(variables, x, noise, text), -1, 1)}
+
+
+def trained(dtype, inputs) -> dict:
+    """Run Dew's SGD steps under the same forced weight normalization as the reference."""
+    model = dew_model()
+    variables, x, noise, text = dew_inputs(dtype, inputs)
+    probe = jnp.moveaxis(jnp.asarray(inputs["probe"], dtype), 1, -1)
+    params = jax.tree_util.tree_map_with_path(
+        lambda path, value: normalize(value, compensated=True)
+        if isinstance(path[-1], jax.tree_util.DictKey) and path[-1].key == MP_KERNEL else value,
+        variables["params"])
+    optimizer = optax.chain(optax.sgd(SGD["lr"]), forced_weight_normalization())
+    state = optimizer.init(params)
+
+    def loss(params):
+        output = model.apply({**variables, "params": params}, x, noise, text)
+        return jnp.sum(output * probe), output
+
+    found = {}
+    for index in range(STEPS):
+        (_, output), grads = jax.value_and_grad(loss, has_aux=True)(params)
+        found[f"output_{index}"] = jnp.moveaxis(output, -1, 1)
+        if index:
+            found[f"stored_{index}"] = jnp.concatenate([jnp.ravel(v) for v in jax.tree_util.tree_leaves(params)])
+        updates, state = optimizer.update(grads, state, params)
+        params = optax.apply_updates(params, updates)
+    return found
+
+
 def unet(published, twin, inputs: dict[str, np.ndarray]) -> tuple[dict, dict]:
     """The `unet` site's output in float32 and float64, in eval mode."""
     net, exact = built(published, twin, inputs, "eval")
@@ -124,8 +196,6 @@ def unet(published, twin, inputs: dict[str, np.ndarray]) -> tuple[dict, dict]:
 def train(published, twin, inputs: dict[str, np.ndarray]) -> tuple[dict, dict]:
     """The `train` site in float32 and float64: STEPS SGD steps in train mode, each step's output and,
     after the first, the stored weights and gains in the test's layout (`converted`) in one vector."""
-    from test_edm2 import converted
-
     nets = built(published, twin, inputs, "train")
     runs = []
     for net, dtype in zip(nets, (torch.float32, torch.float64), strict=True):
@@ -153,7 +223,6 @@ def train(published, twin, inputs: dict[str, np.ndarray]) -> tuple[dict, dict]:
 
 def main() -> None:
     from recorded_references import provenance, record_case, save
-    from test_edm2 import trained, unet_output
 
     published, twin = networks("float32"), networks("float64")
     LAYOUT.write_text(json.dumps({name: list(value.shape) for name, value in
