@@ -1027,6 +1027,29 @@ def test_a_rated_decay_is_its_log_decay():
                     truth_fn=functools.partial(decayed, WHOLE, launch=recurrence.step_reference))
 
 
+def test_xla_ssd_does_not_spread_an_overflowing_memory_cotangent():
+    hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False)
+    zeros = jnp.zeros((1, 64, 1, 16), jnp.float32)
+    query = zeros.at[0, (0, 8), 0, 8].set(1.0)
+    state = jnp.zeros((1, 1, 16, 16), jnp.float32)
+    operands = Chunk(query, zeros, zeros, beta=jnp.zeros((1, 64, 1), jnp.float32),
+                     rate=-jnp.ones((1,), jnp.float32), state=state)
+    big = np.float32(2.0 ** 127)
+    d_out = zeros.at[0, 0, 0, 0].set(-big).at[0, 8, 0, 0].set(big)
+    d_final = state.at[0, 0, 8, 0].set(big)
+
+    def loss(memory):
+        out, final = chunk_on('xla', hooks, dataclasses.replace(operands, state=memory), chunk_size=64)
+        return jnp.sum(out * d_out) + jnp.sum(final * d_final)
+
+    gradient = np.asarray(jax.jit(jax.grad(loss))(state))[0, 0]
+    expected = np.zeros_like(gradient)
+    expected[8, 0] = gradient[8, 0]
+    np.testing.assert_array_equal(gradient, expected)
+    # The reverse scan may overflow before the opposite read cotangent cancels the extra contribution.
+    assert gradient[8, 0] in (big, np.inf)
+
+
 def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
     """A 16-bit value both the recurrence writes and the skip adds (`D v`), their value gradients nearly
     cancelling (`D` near -1 against a write gate near 1): its gradient sums both in the working precision and
@@ -1152,4 +1175,29 @@ def test_a_call_inside_a_map_holding_an_axis_manual_selects_its_kernel():
 """RWKV6's recorded sites (`fla_sites.RWKV6`): its recurrence in bf16 and fp32, one sequence and packed."""
 
 
+def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
+    """A token's read through the portable scan's scalar replay (`scan._replay_step`) where the reader times
+    its decay is past fp32's subnormals (a query of 2^-100 against a decay of e^-80) and the state rescues it
+    (2^100): the output and the log decay's cotangent are normal, exactly sixteen and 128 times fp32's e^-80
+    (every product a power of two times it), as a read of the decayed state forms them (a decay moved onto
+    the reader underflowed both to 0)."""
+    from types import SimpleNamespace
 
+    from dew.algebra import scan
+
+    q = jnp.full((16,), 2. ** -100, jnp.float32)
+    state = jnp.full((16, 8), 2. ** 100, jnp.float32)
+    d_out = jnp.ones((8,), jnp.float32)
+    zero_k, zero_v = jnp.zeros_like(q), jnp.zeros_like(d_out)
+    affine = SimpleNamespace(before=False, per_key=False, values_read=False, reader_scale=1., correction=None)
+
+    def read(g):
+        factor = jnp.broadcast_to(jnp.exp(g), q.shape)
+        _, out = scan._replay_step(state, zero_k, zero_v, jnp.asarray(0., state.dtype), zero_k, None, None,
+                                   factor, factor[:, None], affine, split_read=False, readout=(q, zero_v))
+        return out
+
+    out, pull = jax.vjp(read, jnp.asarray(-80., jnp.float32))
+    unit = np.asarray(jnp.exp(jnp.float32(-80.)))  # the replay's own exp
+    np.testing.assert_array_equal(np.asarray(out), np.full((8,), 16 * unit, np.float32))
+    np.testing.assert_array_equal(np.asarray(pull(d_out)[0]), np.float32(128 * unit))
