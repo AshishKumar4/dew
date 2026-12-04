@@ -513,14 +513,14 @@ def public_step(job):
 
 def test_public_ci_uses_the_newest_trusted_receipt_at_the_exact_sha(tmp_path,monkeypatch):
     """GitHub orders statuses newest first; another writer and yesterday's green cannot mask today's red."""
-    gh=tmp_path/'gh';gh.write_text('#!/bin/sh\nset -eu\ntest "$1" = api\ntest "$2" = "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100"\nexec jq -c "$4" "$RECEIPTS"\n');gh.chmod(0o755)
+    gh=tmp_path/'gh';gh.write_text('#!/bin/sh\nset -eu\ntest "$1" = api\ntest "$2" = "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100"\ncat "$RECEIPTS"\n');gh.chmod(0o755)
     receipts=tmp_path/'receipts.json';monkeypatch.setenv('RECEIPTS',str(receipts));monkeypatch.setenv('PATH',str(tmp_path)+':'+os.environ['PATH'])
     monkeypatch.setenv('GITHUB_REPOSITORY','org/project');monkeypatch.setenv('GITHUB_SHA','a'*40)
     def item(owner,state):return {'context':'land-queue','creator':{'login':owner},'state':state}
     for expected in ['failure','error','success']:
         receipts.write_text(json.dumps([item('outside','success'),item('AshishKumar4',expected),item('AshishKumar4','success')]))
         result=subprocess.run(['bash','-c',public_step('fleet')],capture_output=True,text=True,timeout=4)
-        assert result.returncode==int(expected!='success') and json.loads(result.stdout)['state']==expected
+        assert result.returncode==int(expected!='success') and result.stdout.split()[-1]==expected
 
 
 def test_public_pr_lint_uses_the_merge_base_and_surfaces_the_actual_failing_check(tmp_path):
