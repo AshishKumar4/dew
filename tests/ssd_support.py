@@ -88,8 +88,15 @@ def mamba2_draw(seed, shape=(2, 70, 4, 6, 2, 5)):
 
 
 def mamba_ssd_operands(rng, shape, dtype, documents):
-    """The upstream recorder's native operands without torch, including its bf16-to-fp32 storage."""
-    return _mamba_ssm.operands(rng, *shape, lambda value: value.astype(dtype).astype(np.float32), documents)
+    """The upstream recorder's native operands without torch, including its bf16-to-fp32 storage: each
+    float64 draw narrowed as the recorder's torch narrows it, to float32 first, then to `dtype` (torch's
+    BFloat16 takes a float). ml_dtypes 0.7 rounds float64 to bf16 at once, which 0.6 did through float32 as
+    torch does: a value near a bf16 tie rounded the other way, and every bf16 seed's input digest left the
+    recording."""
+    def narrowed(value):
+        return value.astype(np.float32).astype(dtype).astype(np.float32)
+
+    return _mamba_ssm.operands(rng, *shape, narrowed, documents)
 
 
 def mamba_ssd_draw(seed, shape, dtype, documents):
