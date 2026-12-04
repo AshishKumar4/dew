@@ -224,12 +224,19 @@ def gang_run(command: list[str], *, devices: int, timeout: float = 1800) -> str:
     leaves a pool (DEW_PROCESS_COUNT, DEW_PROCESS_ID, JAX_COORDINATOR_ADDRESS) on `devices` CPU devices each:
     its output, once it exited 0, relayed to the rank's log as it comes (`relayed`)."""
     sequence = next(POOLS)
+    marks = Path(os.environ.get("TMPDIR", "/tmp")) / f"dew-phase-marks-{os.getpid()}-{sequence}"
+    marks.unlink(missing_ok=True)
     env = {**worker_env(devices), "DEW_PROCESS_COUNT": str(WORLD), "DEW_PROCESS_ID": str(RANK),
-           "JAX_COORDINATOR_ADDRESS": f"rank0:{COORDINATOR + sequence}"}
+           "JAX_COORDINATOR_ADDRESS": f"rank0:{COORDINATOR + sequence}", "DEW_PHASE_MARKS": str(marks)}
     together(sequence)
     ran = relayed(command, env, timeout=timeout)
     exits = exchange(sequence, ran.returncode)
-    assert exits == [0] * WORLD, f"rank exits {exits}\n{ran.output[-12000:]}"
+    # Where a phase failed, this rank's process's phase marks (tools/layout_parity.py's `mark`), each rank's
+    # log holding its own: which process lagged, and at which program.
+    held = marks.read_text().splitlines()[-40:] if marks.exists() else []
+    marks.unlink(missing_ok=True)
+    assert exits == [0] * WORLD, f"rank exits {exits}\nrank {RANK}'s phase marks:\n" + "\n".join(held) + (
+        f"\n{ran.output[-12000:]}")
     return ran.output
 
 @pytest.mark.distributed

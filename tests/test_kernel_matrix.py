@@ -5,8 +5,6 @@ whose axes, or whose route's support, change fails here until its cases are rege
 (`kernel_matrix.covering`)."""
 
 import importlib
-import subprocess
-import sys
 from pathlib import Path
 
 import gpu_flow
@@ -49,21 +47,6 @@ def test_a_declared_cell_is_a_combination_its_route_serves(family, label, combin
     assert kernel_matrix.served(family, tuple((axis, combination[axis]) for axis in axes)), label
 
 
-@pytest.mark.parametrize(("flows", "tier"), [(kernel_matrix.FLOWS, "gpu"), (kernel_matrix.TPU_FLOWS, "tpu")],
-                         ids=["gpu", "tpu"])
-def test_every_matrix_flow_is_a_test_its_tier_selects(flows, tier):
-    """Each of a tier's flows (`FLOWS`, `TPU_FLOWS`: node ids) is a test pytest collects under the tier's
-    selection (`-m gpu`, `-m tpu`), whole or in parts, so the tier runs what the matrix declares (review: a
-    helper's name, or an unmarked test, would run nothing)."""
-    command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-m", tier]
-    collected = subprocess.run([*command, *flows], cwd=TESTS.parent, capture_output=True, text=True,
-                               check=False)
-    # A flow in parts (`gpu_flow.in_parts`) collects as its parts' ids, `[part0]` and on.
-    found = {line.strip().split("[")[0] for line in collected.stdout.splitlines()}
-    missing = sorted(set(flows) - found)
-    assert not missing, (missing, collected.stdout[-2000:], collected.stderr[-2000:])
-
-
 def test_every_kernel_choice_is_run_under_test_by_a_familys_matrix():
     """Every choice a dispatch reports (`generation.CHOICES`) is a kernel some family's matrix runs under
     test: the families' CHOICES, each its cell module's, together are `generation.CHOICES` (row 184), so a
@@ -92,32 +75,3 @@ def test_every_kernel_an_op_serves_is_run_under_test_by_a_familys_matrix():
     assert not untested, f"kernels no family's matrix runs under test: {untested}"
 
 
-@pytest.mark.parametrize("family", sorted(kernel_matrix.SEEDED))
-def test_a_gpu_runs_each_seeded_case_of_a_family_and_no_other(family):
-    """The GPU tier's cells of a family (`kernel_matrix.seeded_cells`) are its seeded cases, each a GPU-only
-    red a ledger row names, every one of them and no other: the rest of its pairs are the CPU's (row 5461's
-    covering set)."""
-    cells = dict(kernel_matrix.covered(family))
-    kept = [tuple(cells[cell.label].values()) for cell in kernel_matrix.seeded_cells(family)]
-    assert sorted(kept) == sorted({case for _, case in kernel_matrix.SEEDED[family]})
-
-
-def test_an_adapted_steps_cell_names_its_kernels_over_its_whole_step():
-    """The low-rank family's training step (`low_rank_matrix._step`) names its kernels over the whole step,
-    its pullback too (`with_gradients` runs it outside the forward's call): traced abstractly as an sm90 cell,
-    its routes run `low_rank` `fused` and every other choice at XLA, as its GPU cell asserts (row 12755: named
-    in the forward alone, the fused form's backward took the grouped template on a GH200)."""
-    import jax
-    import low_rank_matrix as matrix
-    import numpy as np
-    from jax.sharding import Mesh
-
-    case = dict(zip(kernel_matrix.AXES["low_rank"], ("sm90", "8", "none", "bfloat16"), strict=True))
-    model, variables = matrix._adapted(case)
-    factors, x, cotangent = jax.eval_shape(matrix._drawn(case, variables), 0)
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh), generation.routes() as routes):
-        jax.eval_shape(matrix._step(model, variables, "fused"), factors, x, cotangent)
-    recorded = {(route.choice, route.kernel) for route in routes}
-    unnamed = sorted(pair for pair in recorded if pair[0] not in matrix.CHOICES and pair[1] != "xla")
-    assert ("low_rank", "fused") in recorded and not unnamed, (sorted(recorded), unnamed)

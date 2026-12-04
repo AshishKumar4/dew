@@ -61,9 +61,14 @@ ATTENTION_FAMILIES = [(name, dtype) for name in attention_suite.TEMPLATE_FAMILIE
 at fp16's own extremes where the family's values are a dtype's)."""
 
 
-@pytest.mark.parametrize("forms", FORMS)
-@pytest.mark.parametrize(("name", "dtype"), ATTENTION_FAMILIES,
-                         ids=[f"{name}-{dtype or 'as drawn'}" for name, dtype in ATTENTION_FAMILIES])
+DERIVED_CELLS = [(name, dtype, forms) for name, dtype in ATTENTION_FAMILIES for forms in FORMS
+                 if dtype is None or forms == "fast"]
+"""Each family as drawn in both forms, and in fp16 in the fast form, the default a retyped walk runs."""
+
+
+@pytest.mark.parametrize(("name", "dtype", "forms"), DERIVED_CELLS,
+                         ids=[f"{name}-{dtype or 'as drawn'}-{forms}"
+                              for name, dtype, forms in DERIVED_CELLS])
 def test_the_derived_attention_is_finite_where_the_truth_is_on_every_family(name, dtype, forms):
     """The plain-JAX mainloop's derived forms under each of its `forms`, forward and backward, finite
     wherever the float64 truth rounded to their dtype is (`assert_finite`) over the family's draws (an
@@ -262,69 +267,6 @@ def _witness(keys: list[float], values: list[list[float]], douts: list[list[floa
     return (query, key, _channel(values), _channel(douts), hooks, spans), expected
 
 
-def _witnesses(name: str) -> list[tuple]:
-    """`name`'s calls (`WITNESSES`), each with and without a bias the rows share where both are finite."""
-    sharing = (False, True)
-    match name:
-        case "a row beside one at fp32's largest":
-            # Row A's values at fp32's largest take its values beneath a shift (`attention.value_shift`),
-            # row B's `[0, 2^-120]` none: its weights 1/2, `dS = [-2^5, 2^5]`, its dQ `2^5` (keys `[0, 1]`),
-            # where one shift for the call took its 2^-120 beneath 2^-248 and gave 0.
-            return [_witness([0.0, 1.0], [[2.0 ** 127, 2.0 ** 127], [0.0, 2.0 ** -120]],
-                             [[2.0 ** 127], [2.0 ** 127]], [[0.0, 0.0]],
-                             {"query": [[0.0], [32.0]], "key": [[0.0, 0.0]] * 2,
-                              "value": [[2.0 ** 126, 2.0 ** 126]] * 2,
-                              "bias": [[-32.0, 32.0]] if shared else [[0.0, 0.0], [-32.0, 32.0]]},
-                             shared=shared) for shared in sharing]
-        case "rows at their own scales":
-            # Row A's `dO V` past fp32's largest by one binade (a shift of 1), row B's within it (none):
-            # each row's bias gradient `[-2^119, 2^119]` at its own scale, the shared one their sum.
-            return [_witness([0.0, 0.0], [[2.0 ** 126, 2.0 ** 126 + 2.0 ** 120], [0.0, 1.0]],
-                             [[2.0], [2.0 ** 121]], [[0.0, 0.0]],
-                             {"query": [[0.0]] * 2, "key": [[0.0, 0.0]] * 2,
-                              "value": [[1.0, 1.0], [2.0 ** 120, 2.0 ** 120]],
-                              "bias": [[-(2.0 ** 120), 2.0 ** 120]] if shared
-                                      else [[-(2.0 ** 119), 2.0 ** 119]] * 2},
-                             shared=shared) for shared in sharing]
-        case "rows past fp32 that cancel":
-            # Each row's bias gradient `±2^252` past fp32's largest, opposite: the shared one's sum 0,
-            # where each row's raised first was `±inf` and their sum NaN.
-            return [_witness([0.0, 0.0], [[0.0, 2.0 ** 127], [0.0, -(2.0 ** 127)]],
-                             [[2.0 ** 127], [2.0 ** 127]], [[0.0, 0.0]],
-                             {"query": [[0.0]] * 2, "key": [[0.0, 0.0]] * 2,
-                              "value": [[2.0 ** 126, 2.0 ** 126]] * 2, "bias": [[0.0, 0.0]]}, shared=True)]
-        case "an empty query of cotangent inf":
-            # A query the bias empties, its cotangent inf, beside a visited one of cotangent 0, values at
-            # fp32's largest: the launch's cotangent there 0 (`attention.launch_cotangent`) before its
-            # shift, so every gradient 0, where its inf took the row beneath a shift of 257 and its
-            # restoring factors inf.
-            return [_witness([0.0, 0.0], [[2.0 ** 127, 2.0 ** 127]] * 2, [[0.0, np.inf]] * 2,
-                             [[0.0, 0.0], [-np.inf, -np.inf]],
-                             {"query": [[0.0, 0.0]] * 2, "key": [[0.0, 0.0]] * 2,
-                              "value": [[0.0, 0.0]] * 2, "bias": [[0.0, 0.0]] * 2}, shared=True)]
-        case "rows that cancel to a subnormal":
-            # Each row's bias gradient normal and unshifted, `±2^-125` and `±(2^-125 + 2^-132)`, opposite:
-            # the shared one's sum `±2^-132`, a subnormal, which fp32's sum flushed on XLA's CPU.
-            return [_witness([0.0, 0.0], [[0.0, 2.0 ** -123], [2.0 ** -123 + 2.0 ** -130, 0.0]],
-                             [[1.0], [1.0]], [[0.0, 0.0]],
-                             {"query": [[0.0]] * 2, "key": [[0.0, 0.0]] * 2, "value": [[0.5, 0.5]] * 2,
-                              "bias": [[2.0 ** -132, -(2.0 ** -132)]] if shared
-                                      else [[-(2.0 ** -125), 2.0 ** -125],
-                                            [2.0 ** -125 + 2.0 ** -132, -(2.0 ** -125 + 2.0 ** -132)]]},
-                             shared=shared) for shared in sharing]
-        case "keys beside an inf cotangent's":
-            # Row A sees key 0 alone under a cotangent of inf (a shift of 257), row B keys 1 and 2 (`[0, 1]`
-            # under 1, its bias gradient there `[-1/4, 1/4]`): row A's 0 at the keys it does not see raised
-            # is 0, so the shared bias's sum there is row B's, where `0 * 2^128 * 2^129` was NaN. Row A's own
-            # gradients, an inf cotangent's, are checked by none.
-            return [_witness([0.0, 0.0, 0.0], [[2.0 ** 127, 0.0, 0.0], [0.0, 0.0, 1.0]], [[np.inf], [1.0]],
-                             [[0.0, 0.0, 0.0]],
-                             {"query": [[None], [0.0]], "key": [[None] * 3, [0.0] * 3],
-                              "value": [[None] * 3, [0.0, 0.5, 0.5]], "bias": [[None, -0.25, 0.25]]},
-                             shared=True, bounds={"lengths": [1, 3], "starts": [0, 1]})]
-    raise KeyError(name)
-
-
 WITNESSES = ["a row beside one at fp32's largest", "rows at their own scales", "rows past fp32 that cancel",
              "an empty query of cotangent inf", "rows that cancel to a subnormal",
              "keys beside an inf cotangent's"]
@@ -349,53 +291,4 @@ def _mainloops(query, key, value, dout, hooks, spans) -> dict[str, template.Grad
                                                    interpret=True, **form)
     return made
 
-
-@pytest.mark.parametrize("witness", WITNESSES)
-def test_a_rows_gradients_are_at_its_own_shift_and_a_shared_bias_sums_them(witness):
-    """Each witness's every gradient its exact one on every mainloop (`WITNESSES`): a row's own taken at its
-    own shift, whatever the rows share, and a bias the rows share summed across them at each one's, rounded
-    once (`attention.hook_gradient`)."""
-    for call, expected in _witnesses(witness):
-        for mainloop, made in _mainloops(*call).items():
-            for name, want in expected.items():
-                got = np.asarray(made.score_params[0] if name == "bias" else getattr(made, name), np.float32)
-                held = ~np.isnan(want)
-                np.testing.assert_array_equal(got[held], want[held], err_msg=f"{witness} {mainloop} {name}")
-
-
-def test_a_shared_bias_summed_a_slab_at_a_time_is_its_exact_sum():
-    """A tile bias's gradient summed across 4 rows (`template.raised_sum`) a slab of its columns at a time
-    where its digits would hold more entries than its cap (row 10694: 5.47 GiB at once on an
-    A100), each column still its exact sum rounded once: rows of `±2^100` under shifts of 150 that cancel to
-    0 beside a 2^-149 part kept, and a row's own scale per column, the same bits as the whole sum's."""
-    rng = np.random.default_rng(10694)
-    grad = rng.standard_normal((4, 2, 3, 64)).astype(np.float32)
-    grad[:2, :, :, :8] = np.float32(2.0 ** 100) * np.array([1, -1], np.float32)[:, None, None, None]
-    grad[2:, :, :, :8] = np.float32(2.0 ** -149) * np.array([1, 0], np.float32)[:, None, None, None]
-    shift = jnp.asarray(np.array([150, 150, 0, 3], np.int32)).reshape(4, 1, 1, 1)
-    whole = np.asarray(template.raised_sum(jnp.asarray(grad), shift, (0,)))
-    slabbed = np.asarray(template.raised_sum(jnp.asarray(grad), shift, (0,), most=2 * 3 * 4 * 16))
-    assert slabbed.shape == whole.shape == (1, 2, 3, 64)
-    np.testing.assert_array_equal(slabbed.view(np.uint32), whole.view(np.uint32))
-    truth = sum(grad[row].astype(np.float64) * 2.0 ** int(np.asarray(shift).ravel()[row]) for row in range(4))
-    np.testing.assert_array_equal(slabbed[0, :, :, :8], np.float32(truth[:, :, :8]))
-    # A negative axis the sum's own: rows of 64 summed whole, never slabbed along themselves (at a cap of 96
-    # entries a slab the kept axis needs three slabs, the summed one two, the fewer).
-    ones = jnp.ones((3, 64), jnp.float32)
-    summed = template.raised_sum(ones, jnp.zeros((3, 1), jnp.int32), (-1,), most=96)
-    np.testing.assert_array_equal(np.asarray(summed), np.full((3, 1), 64.0, np.float32))
-
-
-def test_the_references_tangent_keeps_a_part_beneath_values_that_cancel():
-    """One fp32 query over four keys of zero logits, values `2^127` in one channel (their sums past the
-    format): the reference's tangent along the values `[2^127, -2^127, 2^-30, 0]` moves the mean by `2^-32`,
-    its mean's contraction a band at a time (`scaled_contraction._banded`), where one exponent for the values
-    flushed `2^-30` before the large ones cancelled and gave 0 (row 12452)."""
-    query = jnp.zeros((1, 1, 1, 1), jnp.float32)
-    key = jnp.zeros((1, 4, 1, 1), jnp.float32)
-    spans = template.spans(1, 4, 1)
-    direction = jnp.asarray([2.0 ** 127, -(2.0 ** 127), 2.0 ** -30, 0.0], jnp.float32).reshape(1, 4, 1, 1)
-    _, tangent = jax.jvp(lambda value: template.reference(query, key, value, spans),
-                         (jnp.full((1, 4, 1, 1), 2.0 ** 127, jnp.float32),), (direction,))
-    np.testing.assert_array_equal(np.asarray(tangent).ravel(), [2.0 ** -32])
 

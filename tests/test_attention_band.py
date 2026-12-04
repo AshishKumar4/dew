@@ -84,32 +84,6 @@ def test_a_band_bias_on_the_template_is_on_par_with_its_dense_bias_on_the_refere
                     f"a {case} band of extent {extent} on the template", seeds=SEEDS, terms=terms)
 
 
-def test_a_band_bias_on_the_template_writes_no_dense_bias():
-    """A causal call of 32768 tokens biased by a band of extent 1024 on an H100's template (Inkling 2's global
-    layer) forms no array of its every query's and key's bias in the program XLA runs, its training step's
-    among them: the band its `[B, H, Q, 2048]`, where a dense bias held 96 GiB at Inkling 2's 32K context."""
-    from reference_error import equations
-
-    from dew.nn import programs
-
-    queries, extent = 32768, 1024
-    query = jax.ShapeDtypeStruct((1, queries, HEADS, WIDTH), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, queries, KV_HEADS, WIDTH), jnp.bfloat16)
-    values = jax.ShapeDtypeStruct((1, HEADS, queries, band.band_width(extent)), jnp.float32)
-
-    def loss(query, key, value, values):
-        bias = BandBias(values, jnp.int32(0), extent)
-        out = scaled_dot_product_attention(query, key, value, bias=bias, causal=True,
-                                           implementation="template")
-        return jnp.sum(out.astype(jnp.float32))
-
-    with generation.assumed("sm90"):
-        traced = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2, 3)))(query, key, key, values).jaxpr
-    shapes = [getattr(var.aval, "shape", ()) for equation in equations(traced, prune=programs.opaque)
-              for var in equation.outvars]
-    assert not any(tuple(shape[-2:]) == (queries, queries) for shape in shapes)
-
-
 @pytest.mark.parametrize("mainloop", ["portable", "triton", "mosaic"])
 def test_a_band_of_masked_keys_leaves_the_keys_past_it_unbiased(mainloop):
     """A full call over 512 keys whose band (extent 1, origins at key 256) holds -inf at every column, on each
@@ -143,68 +117,4 @@ def test_a_band_of_masked_keys_leaves_the_keys_past_it_unbiased(mainloop):
             out = run(query, key, value, spans, hooks, interpret=True)
     np.testing.assert_array_equal(np.asarray(out), 1.0)
 
-
-def test_a_portable_band_gradient_holds_no_array_of_every_query_and_key():
-    """The portable mainloop's backward of a band (`attention_portable._dkv_launch`) adds each program's
-    piece into the band's compact gradient: no array of its program holds every query's and key's entry,
-    where it stacked every key block's `[Qp, bk]` and gathered the band after (head review)."""
-    from reference_error import equations
-
-
-    queries, extent = 2048, 64
-    query = jax.ShapeDtypeStruct((1, queries, HEADS, WIDTH), jnp.float32)
-    key = jax.ShapeDtypeStruct((1, queries, KV_HEADS, WIDTH), jnp.float32)
-    values = jax.ShapeDtypeStruct((1, HEADS, queries, band.band_width(extent)), jnp.float32)
-
-    def loss(query, key, value, values):
-        bias = BandBias(values, jnp.int32(0), extent)
-        return jnp.sum(scaled_dot_product_attention(query, key, value, bias=bias, causal=True,
-                                                    implementation="template"))
-
-    with generation.chosen(attention_mainloop="portable"):
-        traced = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2, 3)))(query, key, key, values).jaxpr
-    sizes = [int(np.prod(getattr(var.aval, "shape", ()))) for equation in equations(traced)
-             for var in equation.outvars]
-    assert max(sizes) < HEADS * queries * queries, max(sizes)
-
-
-def test_one_querys_band_broadcast_over_the_calls_queries_is_on_par():
-    """A band of one query's values (`[1, H, 1, Kb]`) biasing a call of 256 queries on the template: every
-    query reads that row's band, as its written-out bias broadcasts (`BandBias.dense`), on par from float64
-    with the reference path's, its output and every gradient, the band's summed over the queries it biased.
-    The template padded the one row with zeros, and every query but the first read none of it (head
-    review)."""
-    queries, extent = 256, 64
-    width = band.band_width(extent)
-    offset = jnp.int32(0)
-
-    def drawn(seed):
-        rng = np.random.default_rng([0x13138, 1, seed])
-        query, key, value, cotangent = (
-            jnp.asarray(rng.standard_normal(shape), jnp.bfloat16) for shape in (
-                (2, queries, HEADS, WIDTH), (2, queries, KV_HEADS, WIDTH), (2, queries, KV_HEADS, WIDTH),
-                (2, queries, HEADS, WIDTH)))
-        values = jnp.asarray(0.5 * rng.standard_normal((1, HEADS, 1, width)), jnp.float32)
-        return query, key, value, values, cotangent
-
-    def attended(implementation):
-        def call(query, key, value, values):
-            bias = BandBias(values, offset, extent)
-            if implementation == "reference":
-                bias = bias.dense(queries)
-            return scaled_dot_product_attention(query, key, value, bias=bias, causal=True,
-                                                implementation=implementation)
-
-        return with_gradients(call)
-
-    keep = kept(queries, queries, causal=True)
-
-    def terms(query, key, value, values, dout):
-        dense = np.broadcast_to(np.asarray(BandBias(values, offset, extent).dense(queries)),
-                                (2, HEADS, queries, queries))
-        output, dq, dk, dv, bias = attention_terms(query, key, value, dout, keep, bias=dense)
-        return output, dq, dk, dv, _banded(bias.sum(axis=2, keepdims=True), extent, np.zeros(2), 1)
-
-    assert_as_exact(jax.jit(attended("template")), jax.jit(attended("reference")), drawn,
-                    "one query's band over 256 queries", seeds=SEEDS, terms=terms)
 

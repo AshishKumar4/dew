@@ -31,6 +31,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     family_of,
     padded_widths,
     per_key_refusal,
+    stacks_parts,
 )
 from dew.nn.kernels.templates.recurrence.output import Normed, output_launch
 from dew.nn.kernels.templates.recurrence.states import _states
@@ -455,7 +456,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     chunks, taken, sequences, laid, unlaid = _layout(batch, length, starts, max_segments, firsts,
                                                      chunk=tiles.chunk, forked=forked is not None)
     rows = chunks * tiles.chunk
-    given = Operand(rows, _parts(dtype, family, rounded), dtype)
+    given = Operand(rows, _parts(dtype, family, rounded), dtype, stacked=stacks_parts(family))
     # What the launches pass between them: the delta rule's in the operands' dtype, as fla's rounds it (the
     # port is its reference). Without it, a `rounded` call's (the SSD's under the run's fast forms, which its
     # route resolves, `recurrence_chunk.fast_rounding`) in the operands' dtype too, as mamba_ssm rounds its
@@ -466,7 +467,8 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     # values (`values_gated`, `Call.values_gated`). Else, and under the accurate forms, fp32's three parts, as
     # the portable math holds them (a 16-bit call's rounded put the output 1.7 times and the final memory up
     # to 540 times the portable math's distance from float64).
-    held = given if delta or rounded else Operand(rows, product.bf16_part_count(), jnp.dtype(jnp.float32))
+    held = given if delta or rounded else Operand(rows, product.bf16_part_count(), jnp.dtype(jnp.float32),
+                                                  stacked=stacks_parts(family))
     if apart and (delta or per_key or tiles.chunk % apart):
         raise NotImplementedError("the mainloop reads a token's state apart from its group's writes under a "
                                   "decay a head without the delta rule alone, its chunk whole groups: the "
@@ -479,7 +481,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
                 unit_pairs=unit_pairs, decay_bound=decay_bound, producers=tiles.producers,
                 residents=tiles.residents, keys=tiles.keys, rate_boundary=tiles.rate_boundary,
                 local_scores=tiles.local_scores, head_slope=g.ndim == 1, unit_write=unit_write,
-                alone=not keeps)
+                grouped_terms=tiles.grouped_terms, alone=not keeps)
     _record_observed(call)
     table = None if forked is None else tabled(forked, width, columns)
     # A skip reads the values a launch holds as given (`Call.gated_keys`); else it is added after them.
