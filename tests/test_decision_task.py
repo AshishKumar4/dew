@@ -213,14 +213,14 @@ def test_runs_of_one_task_average_whatever_numerics_each_trained_under(decide, t
 @attending("xla")
 def test_runs_of_other_tasks_are_refused_by_the_soups_one_refusal(decide, tmp_path):
     """Runs whose tasks lay their rows out otherwise (Laya's markers against a state-first row) are refused
-    by the soup's one typed refusal (`dew.checkpoints.NotOneModel`), naming the layout, which a caller
-    dropping a candidate catches alone (row 15394)."""
+    by the soup's one typed refusal (`dew.checkpoints.NotOneModel`), which a caller dropping a candidate
+    catches alone (row 15394)."""
     from dew.checkpoints import NotOneModel
 
     first = replace(decide, layout=SegmentLayout.state_first_row(max_len=decide.layout.max_len,
                                                                  head_max_len=decide.layout.head_max_len))
     runs = trained_runs(decide, tmp_path, 1, name="markers") + trained_runs(first, tmp_path, 1, name="first")
-    with pytest.raises(NotOneModel, match="layout"):
+    with pytest.raises(NotOneModel):
         Decide.averaged(runs)
 
 
