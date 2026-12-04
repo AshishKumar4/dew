@@ -536,20 +536,20 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         `grouped_matmul.gmm_call`) sums exactly: on a part where a paired A/B measured its exactly summed
         walks (`GpuTarget.summed_walks`), wherever its exactly summed walk at its derived tile prices no
         slower than its tensor-core sums' walk at theirs (`_walk_seconds`, each step as its family issues it,
-        `mosaic.Issuer.serial_sums`). Exact sums cost such a walk nothing and bring its fp32 sums within
+        `mosaic.Issuer.serial_sums`). Exact sums cost such a call nothing and bring its fp32 sums within
         check 1 of XLA's, whose ragged product sums each group apart (row 15359: a GH200's six-group
-        forward at 128 x 128, 2.09x XLA's error at tensor-core sums). A call given its tile (a config, a pin)
-        keeps the sums it was tiled for."""
+        forward at 128 x 128, 1.945x XLA's error at tensor-core sums). A call given its tile (a config, a
+        pin) sums so where that tile runs its exact sums, as given."""
         target = self.launch_target()
-        if not target.summed_walks or self.config is not None:
+        if not target.summed_walks:
             return False
         exact, plain = (type(ba)(ba.op, {**ba.arguments, 'exact_sums': summed}) for summed in (True, False))
-        if self.pinned(plain) is not None:
-            return False
         summed, tensor = self.derived(exact, target), self.derived(plain, target)
-        if summed is None or tensor is None:
+        if (summed is None or tensor is None
+                or self._walk_seconds(exact, summed, target) > self._walk_seconds(plain, tensor, target)):
             return False
-        return self._walk_seconds(exact, summed, target) <= self._walk_seconds(plain, tensor, target)
+        given = self.pinned(exact) if self.config is None else self.completed(exact, self.config)
+        return given is None or self.legal(exact, given, target)
 
     def completed(self, ba, config):
         from .templates.gemm import producers
