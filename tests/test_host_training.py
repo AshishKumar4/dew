@@ -1074,3 +1074,41 @@ def test_a_host_startups_ledger_holds_its_own_compiles_and_no_other_threads():
     assert startup["programs"] > 0 and "beside" not in startup["threads"], startup["names"]
     assert not any(name.endswith("tripled") for name in startup["names"]), startup["names"]
     assert startup["programs"] == sum(backend["programs"] for backend in startup["by_backend"].values())
+
+
+def placed_batch(trainer: Trainer, batch):
+    """`batch` placed on the trainer's devices as its prefetcher hands a step it."""
+    from dew.distributed.batches import batch_shardings
+
+    return jax.device_put(batch, batch_shardings(trainer.device_mesh, batch))
+
+def three_steps(trainer: Trainer, vocabulary: int):
+    """`trainer`'s run of three steps over one batch of `vocabulary`'s tokens, from its fresh start, held
+    to the programs its startup compiled (`executable_only`): the state after them."""
+    from dew.telemetry.compiles import executable_only
+
+    state, _, _ = trainer.place()
+    rows = np.stack([np.arange(row, row + 9) % vocabulary for row in range(jax.device_count())])
+    batch = placed_batch(trainer, {"text": jnp.asarray(rows.astype(np.int32))})
+    step = trainer.compile(state, batch)
+    for _ in range(3):
+        with executable_only():
+            state, *_ = step(state, batch)
+    return state
+
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_frozen_embeddings_host_steps_run_on_its_startups_programs_alone():
+    """A host decoder whose embedding is frozen, outside its scanned stack (the run's frozen collection),
+    runs its steps on the programs its startup compiled: the startup tells a frozen leaf by its path, as a
+    step over arrays does (`HostExecution.inputs`), so it compiles the signature its steps call (restored,
+    row 8456)."""
+    model = decoder()
+    fresh = jax.tree.map(np.asarray, nn.unbox(model.init(jax.random.key(1), jnp.zeros((1, 8), jnp.int32))))
+
+    def trained(path):
+        return "embed_tokens" not in path
+
+    trainer = Trainer(LMObjective(model, 8, head_chunks=1, ema_decay=None, variables=freeze(fresh, trained)),
+                      optax.adam(.01), key=jax.random.key(3), advanced=TrainerAdvanced(layout=HOST))
+    state = three_steps(trainer, 16)
+    assert "embed_tokens" in state.variables[FROZEN] and int(state.updates) == 3

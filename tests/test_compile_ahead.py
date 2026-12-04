@@ -21,6 +21,7 @@ import numpy as np
 import optax
 import process_support
 import pytest
+from generation_support import COMPILES_ON_CPU
 from kernel_compile import gate_generations
 from model_support import TINY_DECODER, attending, memory_limited_to
 from token_support import token_rows
@@ -825,3 +826,50 @@ def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists
     monkeypatch.setattr(jax, "devices", lambda backend=None: listed(backend) if backend else listed()[1:])
     ran = programs.loaded()["doubled"](x)
     assert ran.devices() == {host[0]} and np.asarray(ran).tolist() == [0.0, 2.0, 4.0, 6.0]
+
+
+def at_its_plan(plan, probes) -> None:
+    """What a user gets of a plan: the fewest microbatches that fit at its rung, which fits. Its rung's
+    probes at that split fit and at fewer were refused, whatever order the search compiled them in."""
+    rung = ("remat", "head_tile", "head_fused", "xla_defaults", "narrow")
+    own = [probe for probe in probes if all(probe[name] == plan[name] for name in rung)]
+    assert any(probe["split"] == plan["split"] and probe["fits"] is True for probe in own), own
+    assert not any(probe["split"] < plan["split"] and probe["fits"] is True for probe in own), own
+
+@pytest.mark.shared_setup("admitted")
+def test_compiling_ahead_on_gpus_its_plan_needs_microbatches_for_admits_it(admitted):
+    """A step compiled ahead on GPUs whose memory its plan needs several microbatches for searches for its
+    plan, the fewest microbatches that fit, which fits (`at_its_plan`), and saves it, the run left at its
+    plan; the plan states the limit it was made against, its GPUs' stated memory at the share their loading
+    run takes (`pool_record`). Compiled on compile-only GPUs outside a prepare into the cache, it is XLA's
+    untuned program, which its record says (`AheadOfTime.tuned`, `report.autotuned`)."""
+    from dew._devices import pool_share
+    from dew.training.memory import recompute_record
+
+    _, trainer, ahead, limit = admitted
+    plan = record(ahead.plan, "plan")
+    probes = listed(plan["probes"], "probes", read=record, what="probes")
+    assert plan["split"] > 1
+    at_its_plan(plan, probes)
+    assert trainer.plan == ahead.plan and recompute_record(trainer.objective) == plan["remat"]
+    pool = record(plan["pool"], "pool")
+    assert pool["source"] == "compile_only" and pool["share"] == pool_share()
+    assert pool["limit"] == limit
+    assert not ahead.tuned and plan["autotuned"] is False
+
+@COMPILES_ON_CPU
+def test_a_program_compiled_for_a_compile_only_gpu_is_refused_by_the_keeper_not_crashed_on():
+    """A program a process compiles at Dew's compile point for a compile-only GPU (`gpus`), as a GPU cell's
+    prepare does on its host's CPU, is no program of the process's default backend: the keeper
+    (`keeping`) refuses it by name, its executable never loaded, where reading its loaded devices raised
+    AttributeError and failed the A100 tier's recurrence cells (rows 7323, 7866, 7867)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.options import owned_program
+    from dew.training.ahead import keeping
+
+    placed = jax.ShapeDtypeStruct((3,), jnp.float32, sharding=NamedSharding(
+        Mesh(np.asarray(gpus("sm80")), ("data",)), PartitionSpec()))
+    with keeping() as programs:
+        owned_program(lambda values: values * 2).executable(placed)
+    assert programs.kept == {} and len(programs.refused) == 1

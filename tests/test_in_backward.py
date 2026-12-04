@@ -2,6 +2,7 @@
 4796): the same step as the one that takes the whole gradient first, without holding it."""
 
 import dataclasses
+from collections.abc import Mapping
 
 import jax
 import jax.numpy as jnp
@@ -597,9 +598,44 @@ class _Scalar(LMObjective):
         return Objective.reduce_loss(self, stats)
 
 
+class _Substituted(LMObjective):
+    """An LM whose model reads each layer's query projection as a constant in place of the weight, drawn
+    as an initializer draws one (a fixed normal draw of 0.02's spread, each layer's the same), read from
+    nothing of the state: the weight's gradient none, the constant's no weight's."""
+
+    def loss(self, variables, batch, step):
+        def substituted(node):
+            if not isinstance(node, Mapping):
+                return node
+            held = {key: substituted(value) for key, value in node.items()}
+            if "q_proj" in held:
+                # One draw of a layer's shape, every layer's alike, read a layer at a time or stacked.
+                held["q_proj"] = jax.tree.map(lambda leaf: jnp.broadcast_to(jnp.asarray(
+                    np.random.default_rng(0).normal(0.0, 0.02, leaf.shape[-2:]), leaf.dtype), leaf.shape),
+                    held["q_proj"])
+            return held
+        return super().loss({**variables, "params": substituted(variables["params"])}, batch, step)
+
+
+class _Swapped(LMObjective):
+    """An LM whose model reads each layer's query projection where its output projection lies and the other
+    way about, both 32 by 32: the same leaves, each read where the other's call states it."""
+
+    def loss(self, variables, batch, step):
+        def swapped(node):
+            if not isinstance(node, Mapping):
+                return node
+            held = {key: swapped(value) for key, value in node.items()}
+            if "q_proj" in held and "o_proj" in held:
+                held["q_proj"], held["o_proj"] = held["o_proj"], held["q_proj"]
+            return held
+        return super().loss({**variables, "params": swapped(variables["params"])}, batch, step)
+
+
 OBJECTIVES = {"lm": LMObjective, "penalized": _Penalized, "branched": _Branched, "repeated": _Repeated,
               "nested": _Nested, "scalar": _Scalar, "transposed": _Transposed, "detached": _Detached,
-              "twice": _Twice, "permuted": _Permuted, "returned": _Returned}
+              "twice": _Twice, "permuted": _Permuted, "swapped": _Swapped, "substituted": _Substituted,
+              "returned": _Returned}
 """Each accumulating witness's objective: the LM and its scalar mean, whose runs pool in their backward,
 and those whose runs the step accumulates ordinarily, read beside a term on the weights, in a branch, in a
 loop or within a nested jit."""
@@ -630,6 +666,10 @@ loop or within a nested jit."""
                  marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
     pytest.param("float32", 0.0, False, "permuted", id="permuting-reshape",
                  marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
+    pytest.param("float32", 0.0, False, "swapped", id="swapped-weights",
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
+    pytest.param("float32", 0.0, False, "substituted", id="constant-substitute",
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
 ])
 def test_an_accumulating_scanned_step_matches_unrolled(dtype, clip, periodic, objective, request):
     """A scanned step accumulating a window of two batches each split in two, its parts of unequal token
@@ -639,7 +679,8 @@ def test_an_accumulating_scanned_step_matches_unrolled(dtype, clip, periodic, ob
     clipped with narrow copies, over a periodic stack or under a scalar loss; or accumulating it as an
     unscanned step does where
     its loss reads a run beside a term on its weights, in a branch, in a loop, within a nested jit or
-    through a transpose of its weights or a permuting reshape (`_read_once`)."""
+    through a transpose of its weights, a permuting reshape, with two of its weights swapped or one
+    replaced by a constant (`_read_once`)."""
     _on_par_unrolled(dtype, clip, objective, periodic=periodic, batches=2, split=2,
                      seeds=marked_seeds(request))
 
