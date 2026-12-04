@@ -20,7 +20,7 @@ from dew.batch import FROZEN, Batch, Variables, at_path, merge, placed_at, witho
 from dew.optim import parameter_name
 
 if TYPE_CHECKING:
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
     from dew.objectives.base import Objective
 
 __all__ = ["CHECKPOINTED", "MODEL_STATE", "Accumulation", "TrainState"]

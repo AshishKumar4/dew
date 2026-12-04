@@ -59,7 +59,8 @@ from ..mlp import GatedMLP
 from ..moe import EXPERT_DISPATCHES, GROUPED_MATMULS, WEIGHT_SUM_EPSILON, SparseMLP, resolved_dispatch
 from ..ngpt import NGPT, stepped
 from ..norms import GatedRMSNorm, LayerNorm, NormSite, OffsetLayerNorm, RMSNorm
-from ..precision import float32_dot_general, projection_role, scaled
+from ..numerics import projection_role
+from ..precision import float32_dot_general, scaled
 from ..protocols import (
     RUNG_SCOPE,
     InputSites,

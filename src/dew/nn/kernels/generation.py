@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from jax.sharding import AbstractMesh, Mesh
 
     from dew.nn.derivatives import TangentKind
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
 
     from .selection import Refusal
 
@@ -170,6 +170,12 @@ class Choice(enum.StrEnum):
 CHOICES = frozenset(choice.value for choice in Choice)
 """The choices' names (`Choice`), those `chosen` may name (`dew.kernels.choices`)."""
 
+PARITY = 1.05
+"""The measured ratio to a reference within which a route is at parity with it, unrounded, the one bound every
+default selection reads (owner, 2026-12-02, bible §6: "5% plus or minus is okay and not a reason to hold off
+something"), its peak memory measured beside it: only a loss past it keeps a route off. A cell timed with no
+memory beside it keeps the strict rule until one is measured (`grouped_cells.Scoreboard.at_parity`)."""
+
 SITE_KERNELS: dict[Choice, frozenset[str]] = {Choice.NARROW_COPIES: frozenset({'on', 'off'}),
                                                Choice.LAYER_SCAN: frozenset({'plain', 'scanned'}),
                                                Choice.MERGE: frozenset({'mosaic', 'triton'}),
@@ -226,7 +232,7 @@ def numerics() -> Numerics:
     compile caches on them (`dew._cache.NUMERICS`), so a function jitted under one run's traces again
     under another's."""
     from dew import _cache
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
 
     held = _cache.NUMERICS.value
     return Numerics() if held is None else held
@@ -235,7 +241,7 @@ def numerics() -> Numerics:
 @contextlib.contextmanager
 def run_precision(policy: Numerics) -> Iterator[None]:
     """Within the block, programs trace under a run's numerics' products and forms
-    (`dew.nn.precision.Numerics`): every product that states no precision at `policy.matmul`
+    (`dew.nn.numerics.Numerics`): every product that states no precision at `policy.matmul`
     (`jax.default_matmul_precision` through `configured_precision`; "default" leaves JAX's configuration
     as it stands), and each op's accurate form where its forms are "accurate", the attention template's
     among them, which reads them here (`numerics`, the one seam of a run's forms). The dtypes are the

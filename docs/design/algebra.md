@@ -371,7 +371,9 @@ fitted to them, and a rule set ships only with measured receipts.
   The [paired gated MLP](kernel-templates.md#appendix-c-coverage-gemm) places its activation pullback at the
   producer or at down according to the rung's retained operands. The wide form checks and runs its own
   Mosaic products unless the caller names a product backend. Standalone GEMM receipts do not choose
-  an MLP formulation; its default needs a native whole-MLP receipt.
+  an MLP formulation; its default needs a native whole-MLP receipt. Ampere's ordinary unclamped SwiGLU
+  wide producer can save rounded gate/up as contiguous pairs of column runs. Its packed SwiGLU pullback
+  reads those runs in place; the kernel and input gradients and the plain down projection use dense products.
   A shape-only region price can survive a process restart (row 5556). The sealed decision store keys the
   sized region, target capacities and rates, and its typed selection context; opaque values, unregistered
   contexts, and unstated fact readers stay in-process only. A hit re-asks the recorded facts before taking

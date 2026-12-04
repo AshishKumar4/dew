@@ -25,7 +25,7 @@ from dew.nn.dit import TextContext, masked_mean
 from dew.nn.dropout import Dropout
 from dew.nn.flops import MissingFlopsCount, attention_flops, patch_lengths
 from dew.nn.mp import MPConv, MPFourier, mp_cat, mp_silu, mp_sum, normalize
-from dew.nn.precision import output_dtype
+from dew.nn.numerics import output_dtype
 
 from .spatial import SpatialCount, SpatialForward, SpatialShape
 

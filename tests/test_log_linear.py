@@ -679,7 +679,7 @@ def test_packed_levels_train_on_the_template_and_unpacked_ones_take_no_recurrenc
     recurrence (each two products a block, `log_linear._levels_above`) and no route refuses; and unpacked in
     the accurate forms each level takes its recurrence, the portable recurrence's range."""
     from dew.nn.kernels import generation
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
 
     length, heads = 512, 64
     shapes = [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in (

@@ -78,7 +78,7 @@ from dew.nn.backbones.layer_names import scanned_store
 from dew.nn.host_memory import on_host
 from dew.nn.inputs import Media, ModelInputs, default_placement, mesh_of, pad_token_rows, request_key
 from dew.nn.kernels import generation
-from dew.nn.precision import Numerics
+from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import packed_like, packed_owned, staged_owned, training_split
 from dew.nn.protocols import (
@@ -376,7 +376,7 @@ class SavedRun:
     @property
     def precision(self) -> Numerics | None:
         """The numerics the run's step trained in (`Objective.inference_record`,
-        `dew.nn.precision.Numerics`); None for a record written before it named them."""
+        `dew.nn.numerics.Numerics`); None for a record written before it named them."""
         from dew.registry import from_record
 
         recorded = self.record.get("precision")
@@ -569,7 +569,7 @@ class InItsForm:
     around it."""
 
     precision: Numerics | None = None
-    """The run's numerics its calls trace under (`dew.nn.precision.Numerics`), as the loaded step was
+    """The run's numerics its calls trace under (`dew.nn.numerics.Numerics`), as the loaded step was
     trained under them (`Objective.inference_record`): its products' precision and its ops' forms;
     None traces under the numerics in effect around the call."""
 

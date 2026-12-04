@@ -37,7 +37,7 @@ from dew.nn.kernels import generation, grouped_matmul
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program
 from dew.nn.kernels.templates import assembled, report, sass
 from dew.nn.kernels.templates.gemm.hooks import Hooks
-from dew.nn.precision import Numerics
+from dew.nn.numerics import Numerics
 from dew.objectives.supervised import Supervised
 from dew.telemetry.compiles import Compiles
 from dew.training import Layout as StepLayout, Trainer, TrainerAdvanced

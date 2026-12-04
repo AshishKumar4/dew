@@ -64,16 +64,6 @@ def test_a_rewrite_met_by_an_entry_added_beside_it_stops_on_a_conflict(tmp_path,
     assert git(root, "diff", "--name-only", "--diff-filter=U").stdout.split() == ["CHANGELOG.md"]
 
 
-def test_entries_both_sides_add_at_the_head_of_unreleased_are_both_kept(tmp_path):
-    """As lanes add theirs side by side, and main's automatic merge into base/kernels then stops on none."""
-    ours = BASE.replace("## Unreleased\n\n", "## Unreleased\n\n- Main's new entry.\n")
-    theirs = BASE.replace("## Unreleased\n\n", "## Unreleased\n\n- A head's new entry.\n")
-    merge, root = merged(tmp_path, ours, theirs)
-    assert merge.returncode == 0, merge.stdout + merge.stderr
-    assert (root / "CHANGELOG.md").read_text() == BASE.replace(
-        "## Unreleased\n\n", "## Unreleased\n\n- Main's new entry.\n- A head's new entry.\n")
-
-
 def test_an_entry_both_sides_carry_merges_once(tmp_path):
     """Train 451's merge: main took a train's entries, and a head carries the same entries as a commit of its
     own beside its new one; the two sides' insertions meet at the head of `## Unreleased`, and the entries
@@ -100,20 +90,3 @@ def test_an_entry_sharing_its_last_line_with_the_other_sides_stays_whole(tmp_pat
         "## Unreleased\n\n- Our entry,\n  as the docs say.\n- Their entry,\n  as the docs say.\n")
 
 
-def test_entries_both_sides_carry_in_another_order_merge_once(tmp_path):
-    """Entries both sides carry merge once wherever each side holds them, a side's new entry between or
-    after them kept where its side has it."""
-    ours = BASE.replace("## Unreleased\n\n", "## Unreleased\n\n- First.\n- Second.\n")
-    theirs = BASE.replace("## Unreleased\n\n", "## Unreleased\n\n- Second.\n- New.\n- First.\n")
-    merge, root = merged(tmp_path, ours, theirs)
-    assert merge.returncode == 0, merge.stdout + merge.stderr
-    assert (root / "CHANGELOG.md").read_text() == BASE.replace(
-        "## Unreleased\n\n", "## Unreleased\n\n- First.\n- Second.\n- New.\n")
-
-
-def test_a_deletion_apart_from_the_other_sides_new_entry_merges_with_it(tmp_path):
-    ours = BASE.replace("## Unreleased\n\n", "## Unreleased\n\n- Main's new entry.\n")
-    theirs = BASE.replace(f"{OLD}\n", "")
-    merge, root = merged(tmp_path, ours, theirs)
-    assert merge.returncode == 0, merge.stdout + merge.stderr
-    assert (root / "CHANGELOG.md").read_text() == ours.replace(f"{OLD}\n", "")

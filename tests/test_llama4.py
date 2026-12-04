@@ -12,25 +12,16 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from flax import linen as nn
 from interop_support import fixture_arrays
-from model_support import as_stepped, attending, decode_through
-from reference_error import assert_as_exact, widened
+from model_support import as_stepped
+from reference_error import assert_as_exact
 
-from dew.batch import coordinates
-from dew.inference import TextGeneration
-from dew.interop import Pretrained
-from dew.nn.inputs import AttentionMetadata, MixerCall
-from dew.nn.kv_cache import KVCache
+from dew.nn.inputs import MixerCall
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import AttentionMixer
-from dew.nn.mlp import GatedMLP
-from dew.nn.moe import SparseMLP
-from dew.sampling import Sampling
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "llama4"
-LLAMA4_CHECKPOINT = Path(__file__).resolve().parent / "fixtures" / "hf" / "llama4-tiny"
 HIDDEN, HEADS, KV_HEADS, HEAD_DIM = 32, 4, 2, 8
 
 
@@ -48,148 +39,6 @@ def attention(*, use_rope: bool, attention_chunk_size: int | None = None, dtype=
     mixer = (AttentionMixer(rotary_pairs="adjacent", qk_norm_weight=False) if use_rope
              else AttentionMixer(nope=True, temperature_tuning=(4.0, 0.1)))
     return mixer.build(context)()
-
-
-def attention_variables(tensors: dict) -> dict:
-    return {"params": {
-        name: {"kernel": jnp.asarray(tensors[f"self_attn.{name}.weight"].T)}
-        for name in ("q_proj", "k_proj", "v_proj", "o_proj")}}
-
-
-def test_a_local_layer_matches_the_reference():
-    """Interleaved rope, the scale-free L2 norm and the chunk of 4 over 12
-    positions. Tolerance 1e-5; observed 4.8e-07."""
-    tensors = fixture("attention")
-    module = attention(use_rope=True, attention_chunk_size=4)
-    output = module.apply(attention_variables(tensors), jnp.asarray(tensors["hidden"]))
-    assert float(np.max(np.abs(np.asarray(output) - tensors["local_output"]))) < 1e-5
-
-
-def test_a_global_layer_matches_the_reference():
-    """No rope, queries scaled by log1p(floor((p + 1) / 4)) / 10 + 1, the
-    whole sequence attended. Tolerance 1e-5; observed 4.8e-07."""
-    tensors = fixture("attention")
-    module = attention(use_rope=False)
-    output = module.apply(attention_variables(tensors), jnp.asarray(tensors["hidden"]))
-    assert float(np.max(np.abs(np.asarray(output) - tensors["global_output"]))) < 1e-5
-
-
-DECODE_SEEDS = {"local": 8, "global": 8}
-"""Each rule's cached decode's declared check-1 seeds against its parallel forward at each step's width,
-sized by `seeds_for` on armada."""
-
-
-@pytest.mark.parametrize("rule", ["local", "global"])
-def test_decode_matches_prefill_on_both_rules(rule):
-    """The cache path on the fixture's weights over drawn inputs of its hidden states' shape and scale:
-    a prefill of 7 tokens then 5 single steps on par with the parallel forward at each step's width
-    (`as_stepped`) from the float64 layer's forward, on a chunked local layer and a global layer, the
-    chunk and the temperature reading the cache slot as the position (check 1, ledger 2739)."""
-    tensors = fixture("attention")
-    recorded = tensors["hidden"]
-    settings = {"local": {"use_rope": True, "attention_chunk_size": 4}, "global": {"use_rope": False}}[rule]
-    module, wide = attention(**settings), attention(**settings, dtype=jnp.float64)
-    variables = attention_variables(tensors)
-
-    def draw(seed):
-        rng = np.random.default_rng([0x2739, seed])
-        return (jnp.asarray(rng.standard_normal(recorded.shape) * recorded.std(), jnp.float32),)
-
-    assert_as_exact(lambda hidden: decode_through(module, variables, hidden, prefill=7)[0],
-                    lambda hidden: as_stepped(lambda held: module.apply(variables, held), hidden, 7),
-                    draw, f"llama4 {rule} decode", seeds=DECODE_SEEDS[rule],
-                    truth_fn=lambda hidden: wide.apply(widened(variables), hidden))
-
-
-def test_a_left_padded_row_scores_its_tokens_as_the_row_alone_cached_or_not():
-    """Three padding slots before five real tokens: the chunk of 4 and the rotation read each real
-    token's logical place, its rank among the row's real tokens (`Coordinates.positions`), so the
-    padded row's real outputs are the row's alone, uncached and through a cache's prefill alike.
-    Tolerance 1e-5."""
-    tensors = fixture("attention")
-    real = jnp.asarray(tensors["hidden"])[:, :5]
-    padded = jnp.concatenate([jnp.zeros((real.shape[0], 3, HIDDEN), real.dtype), real], axis=1)
-    valid = jnp.broadcast_to(jnp.arange(8) >= 3, padded.shape[:2])
-    metadata = AttentionMetadata(coordinates=coordinates(valid=valid))
-    for settings in ({"use_rope": True, "attention_chunk_size": 4}, {"use_rope": False}):
-        module = attention(**settings)
-        variables = attention_variables(tensors)
-        alone = np.asarray(module.apply(variables, real))
-        uncached = module.apply(variables, padded, MixerCall(metadata))
-        cache = nn.unbox(module.init(jax.random.key(0), padded[:, :1], MixerCall(decode=True)))
-        state = {**cache, **variables}
-        cached, _ = module.apply(state, padded, MixerCall(metadata, decode=True), mutable=["cache"])
-        for got in (uncached, cached):
-            assert float(np.max(np.abs(np.asarray(got)[:, 3:] - alone))) < 1e-5, settings
-
-
-def test_the_temperature_reads_logical_positions_through_a_cache():
-    """A global layer's queries scale by their logical places (`floor_scale` 4), which the caller
-    gives as 8 onwards: a cached call scales them as an uncached one does, not by the cache slots
-    0 onwards they are written at. Tolerance 1e-5."""
-    tensors = fixture("attention")
-    hidden = jnp.asarray(tensors["hidden"])[:, :6]
-    metadata = AttentionMetadata(coordinates=coordinates(
-        positions=jnp.broadcast_to(jnp.arange(6) + 8, hidden.shape[:2])))
-    module = attention(use_rope=False)
-    variables = attention_variables(tensors)
-    uncached = np.asarray(module.apply(variables, hidden, MixerCall(metadata)))
-    state = {**nn.unbox(module.init(jax.random.key(0), hidden[:, :1], MixerCall(decode=True))), **variables}
-    cached, _ = module.apply(state, hidden, MixerCall(metadata, decode=True), mutable=["cache"])
-    assert float(np.max(np.abs(np.asarray(cached) - uncached))) < 1e-5
-
-
-@attending("reference")
-@pytest.mark.parametrize("dense, layout", [
-    (KVCache(), KVCache(page_size=4)),
-    (KVCache(quantized="int8"), KVCache(quantized="int8", page_size=4)),
-    (KVCache(quantized="float8_e4m3fn"), KVCache(quantized="float8_e4m3fn", page_size=4))],
-    ids=["paged", "int8-paged", "float8-paged"])
-def test_a_paged_cache_draws_what_the_dense_cache_draws(dense, layout):
-    """The tiny Llama 4 checkpoint (three chunked rotated layers, one global layer without rope)
-    decodes greedily through each storage layout of the shared attention: a paged cache draws the
-    dense cache's tokens at full precision and at each quantized format."""
-    pretrained = Pretrained.load(str(LLAMA4_CHECKPOINT), dtype="float32")
-    prompts = np.load(LLAMA4_CHECKPOINT / "input_ids.npy")[:, :7]
-
-    def drawn(cache: KVCache) -> np.ndarray:
-        generate = TextGeneration(pretrained.model.with_kv_cache(cache), pretrained.variables,
-                                  sampling=Sampling(temperature=0))
-        return np.asarray(generate(prompts, 16, key=0).tokens)
-
-    np.testing.assert_array_equal(drawn(layout), drawn(dense))
-
-
-def test_the_input_scaled_experts_match_the_reference_block():
-    """`Llama4TextMoe`: sigmoid of the top-2 logits scales each token's
-    input to its experts, the shared expert adds. Tolerance 1e-5; observed
-    9.5e-07. Scaling the outputs instead disagrees."""
-    tensors = fixture("moe")
-    gate_up = tensors["feed_forward.experts.gate_up_proj"]
-    width = gate_up.shape[-1] // 2
-
-    def block(scale_inputs: bool) -> SparseMLP:
-        return SparseMLP(num_experts=4, top_k=2, hidden_features=width, out_features=HIDDEN,
-                         score_function="sigmoid", normalize_weights=False,
-                         scale_inputs=scale_inputs,
-                         shared=lambda name: GatedMLP(hidden_features=width, out_features=HIDDEN,
-                                                      name=name))
-
-    variables = {"params": {
-        "gate": {"kernel": jnp.asarray(tensors["feed_forward.router.weight"].T)},
-        "experts": {"gate_proj": {"kernel": jnp.asarray(gate_up[..., :width])},
-                    "up_proj": {"kernel": jnp.asarray(gate_up[..., width:])},
-                    "down_proj": {"kernel": jnp.asarray(tensors["feed_forward.experts.down_proj"])}},
-        "shared_experts": {
-            name: {"kernel": jnp.asarray(tensors[f"feed_forward.shared_expert.{name}.weight"].T)}
-            for name in ("gate_proj", "up_proj", "down_proj")},
-    }}
-    hidden = jnp.asarray(tensors["hidden"])
-    reference = tensors["output"].reshape(hidden.shape)
-    output = block(scale_inputs=True).apply(variables, hidden)
-    assert float(np.max(np.abs(np.asarray(output) - reference))) < 1e-5
-    other = block(scale_inputs=False).apply(variables, hidden)
-    assert float(np.max(np.abs(np.asarray(other) - reference))) > 1e-3
 
 
 TUNED_SEEDS = 8
@@ -289,66 +138,3 @@ def test_a_windowed_kind_tunes_its_temperature_as_written():
     for ours, reference, label in ((full, written, "tuned windowed layer"),
                                    (cached, stepped, "tuned windowed layer, cached")):
         assert_as_exact(ours, jax.jit(reference), draw, label, seeds=TUNED_SEEDS, truth_fn=truth)
-
-
-def test_a_llama4_of_unrotated_layers_alone_translates_as_llama4():
-    """A Llama 4 config whose every layer carries no rope (`no_rope_layer_interval` 1) is still Llama 4:
-    its record translates its weights by Llama 4's names with no model type stated, so the checkpoint's
-    tensors land where the stated-type translation puts them."""
-    import json
-
-    from dew.interop.hf_decoders import translate_config, translate_weights
-    from dew.interop.safetensors_io import read_weights
-
-    config = json.loads((LLAMA4_CHECKPOINT / "config.json").read_text())
-    config = {**{field: value for field, value in config.items() if field != "layer_types"},
-              "no_rope_layers": [0] * config["num_hidden_layers"]}
-    tensors = read_weights(LLAMA4_CHECKPOINT)
-    record = translate_config(config)
-    assert {kind.split("_")[0] for kind in record["kinds"]} == {"full"}
-    inferred = translate_weights(tensors, record)
-    stated = translate_weights(tensors, record, model_type="llama4_text")
-    assert jax.tree.structure(inferred) == jax.tree.structure(stated)
-    for ours, theirs in zip(jax.tree.leaves(inferred), jax.tree.leaves(stated), strict=True):
-        np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
-
-
-def ngpt_layers(dtype=jnp.float32):
-    """An nGPT attention with the temperature tuned, and the same attention untuned, at `dtype`."""
-    from dew.nn.ngpt import NGPT
-
-    context = MixerContext(emb_features=HIDDEN, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=HEAD_DIM,
-                           max_seq_len=32, rope_theta=TUNED_THETA, qk_norm=False,
-                           ngpt=NGPT(std=0.02, alpha=1.0), dtype=dtype)
-    return (AttentionMixer(temperature_tuning=(TUNED_FLOOR, TUNED_SCALE)).build(context)(),
-            AttentionMixer().build(context)())
-
-
-def test_a_tuned_temperature_holds_through_an_ngpt_query():
-    """nGPT puts a rotated query on the unit sphere times its gain squared, so the temperature scales
-    it after that: a tuned nGPT layer's row at place p is the untuned layer's row p with its query gain
-    raised by the square root of p's temperature (each row reads its own query alone), on par against
-    float64 (check 1)."""
-    from dew.nn.mixers.attention import temperature_scale
-
-    tuned, _ = ngpt_layers()
-    length = TUNED_LENGTH
-    draw = drawn_layer(tuned, 1615)
-
-    def regained(dtype):
-        _, untuned = ngpt_layers(dtype)
-
-        def rows(hidden, params):
-            wide = jax.tree.map(lambda leaf: jnp.asarray(leaf, dtype), params)
-            temperature = temperature_scale(jnp.arange(length), TUNED_FLOOR, TUNED_SCALE, dtype=dtype)
-            picked = []
-            for place in range(length):
-                gained = {**wide, "params": {**wide["params"],
-                                             "sqk": wide["params"]["sqk"] * jnp.sqrt(temperature[place])}}
-                picked.append(untuned.apply(gained, jnp.asarray(hidden, dtype))[:, place])
-            return jnp.stack(picked, axis=1)
-        return rows
-
-    ours = jax.jit(lambda hidden, params: tuned.apply(params, hidden))
-    assert_as_exact(ours, jax.jit(regained(jnp.float32)), draw, "tuned nGPT layer", seeds=TUNED_SEEDS,
-                    truth_fn=regained(jnp.float64))

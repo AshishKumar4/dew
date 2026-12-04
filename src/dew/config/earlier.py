@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dew import _records, registry
 from dew._records import JSON, earlier_fields
 from dew.data import records
-from dew.nn.precision import Numerics, numerics_of
+from dew.nn.numerics import Numerics, numerics_of
 from dew.registry import from_record, models, objectives
 
 type _Fields = dict[str, _records.JSON]

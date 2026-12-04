@@ -10,7 +10,7 @@ from flax import linen as nn, struct
 from dew.checkpoints import Checkpoints
 from dew.nn.blocks import TokenEmbedding
 from dew.nn.kernels import generation
-from dew.nn.precision import DTYPE_PRESETS, Numerics
+from dew.nn.numerics import DTYPE_PRESETS, Numerics
 from dew.objectives import Aux, EMASpec, Objective, Ratio
 from dew.training import Trainer, TrainerAdvanced
 

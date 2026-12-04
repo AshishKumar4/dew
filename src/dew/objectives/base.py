@@ -67,14 +67,8 @@ from dew.nn.dense import NVFP4_AMAX, QUANTIZATION
 from dew.nn.derivatives import contracted, surrogate
 from dew.nn.inspection import INSPECTED, QK, Watched, watching
 from dew.nn.kernels.options import Option, compiler_options, merged, owned_program
-from dew.nn.precision import (
-    ROUNDING_STREAM,
-    Numerics,
-    accumulated,
-    at_least_fp32,
-    compensated_sum,
-    weighted_total,
-)
+from dew.nn.numerics import Numerics
+from dew.nn.precision import ROUNDING_STREAM, accumulated, at_least_fp32, compensated_sum, weighted_total
 from dew.nn.progress import END, Progress, ReadsProgress
 from dew.nn.protocols import HiddenStates, OutputTable, ProjectsParameters, StagedStacks
 from dew.nn.sharding import LogicalAxes, abstract, boxed_axes, rows_taken

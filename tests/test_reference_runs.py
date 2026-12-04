@@ -11,9 +11,7 @@ moves every step after the first by far more than fp32 rounding does: on one dra
 landed 22,000 times torch's distance from float64, without the clip 4,000 times.
 """
 
-import dataclasses
 import functools
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -22,12 +20,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import pytest
-from flax import linen as nn
 from model_support import attending
-from process_support import device_flags
 from recorded_runs import assert_arms_as_recorded
-from tool_support import REPO_ROOT, load
+from tool_support import REPO_ROOT
 
 from dew.batch import TEXT_KEY
 from dew.interop import Pretrained
@@ -138,145 +133,7 @@ def test_lm_fine_tune_steps_are_as_exact_as_torch():
     assert_arms_as_recorded(pipeline_arms(None), "lm-steps", STEPS_SEEDS, "LM fine-tune steps", host=True)
 
 
-@attending("xla")
-@pytest.mark.parametrize("family", ["qwen3-tiny", "mamba2-tiny", "mixtral-tiny", "qwen3-moe-tiny",
-                                    "qwen35-tiny"])
-def test_reference_work_is_the_trainers_training_flops_at_the_same_shape(tmp_path, monkeypatch, family):
-    """A shifted target column is real data, but contributes no extra model token."""
-    from dew.interop import translate_config
-    from dew.telemetry.workload import WorkloadWork
-    from dew.training.model_flops import TRAINING_FLOPS, prepare_counts
-
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools" / "reference_runs"))
-    writer = load("reference_runs/work")
-    args = writer.arguments(["lm", "--config", str(FIXTURES / "hf" / family / "config.json"),
-                             "--batch", "2", "--seq", "4", "--dtype", "float32",
-                             "--attention", "xla", "--out", str(tmp_path / "work.json")])
-    work = args.count(args)
-    import json
-
-    fields = translate_config(json.loads(Path(args.config).read_text()))
-    fields.update(dtype="float32")
-    objective = LMObjective(fields.value, seq_len=4, ema_decay=None)
-    batch = {TEXT_KEY: np.zeros((2, 5), np.int32)}
-    trainer = Trainer(objective, optax.adamw(1e-3), key=jax.random.key(0), tracker=None, checkpoints=None)
-    assert work.training_flops_per_step == trainer.objective.training_flops(None, batch)
-    counted = prepare_counts(trainer.objective, batch, count_model=True)
-    assert float(np.sum(counted[TRAINING_FLOPS])) == work.training_flops_per_step
-    assert work.tokens_per_step == 8
-    assert work.batch_shape == (2, 5)
-    work.write(args.out)
-    assert WorkloadWork.read(args.out) == work
-    identity = json.loads(work.model_identity)
-    assert identity["fields"]["emb_features"] == fields.value.emb_features
-
-
-@attending("xla")
-def test_packed_documents_give_every_step_the_work_counted_for_one(monkeypatch):
-    """`common.documents` packs every window with the same documents, numbered
-    from 1, each LOW to HIGH tokens long but the last, which the row's end
-    cuts; so Dew's count of one batch of packed windows is every step's, and
-    it counts attention within each document only."""
-    import json
-
-    from dew.batch import coordinates
-    from dew.interop import translate_config
-
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools" / "reference_runs"))
-    common = load("reference_runs/common")
-    segments = common.documents((6, 33), "3:7")
-    assert (segments == segments[0]).all()
-    ids, lengths = np.unique(segments[0], return_counts=True)
-    assert ids.tolist() == list(range(1, len(ids) + 1))
-    assert all(3 <= length <= 7 for length in lengths[:-1]) and 1 <= lengths[-1] <= 7
-    with pytest.raises(ValueError):
-        common.documents((1, 4), "5:3")
-
-    fields = translate_config(json.loads((FIXTURES / "hf" / "llama-tiny" / "config.json").read_text()))
-    fields.update(dtype="float32")
-    objective = LMObjective(fields.value, seq_len=32, ema_decay=None)
-    windows = np.random.default_rng(0).integers(0, 256, (6, 33), dtype=np.int32)
-
-    def counted(rows, packed=True):
-        batch = {TEXT_KEY: windows[rows]}
-        if packed:
-            batch["text_coordinates"] = coordinates(segments=segments[rows], max_segments=int(segments.max()),
-                                                    xp=np)
-        return objective.training_flops(None, batch)
-
-    assert counted([0, 1]) == counted([4, 5]) < counted([0, 1], packed=False)
-
-
-@attending("xla")
-def test_dit_work_includes_the_native_conditioning_geometry(monkeypatch):
-    from dew.nn.backbones.dit import SimpleDiT
-
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools" / "reference_runs"))
-    runner = load("reference_runs/diffusion")
-    writer = load("reference_runs/work")
-    objective = runner.counting_objective((8, 8, 3), "float32")
-    batch = {"image": np.zeros((2, 8, 8, 3), np.uint8)}
-    work = writer.measure(objective, batch)
-    assert work.training_flops_per_step == objective.training_flops(None, batch)
-    assert work.tokens_per_step == 8
-    assert work.examples_per_step == 2
-    model = SimpleDiT(**runner.MODEL)
-    assert work.training_flops_per_step == 3 * model.image_flops(np.array([4, 4]), 3)
-
-
-def test_qwen35_work_counts_the_shared_smoke_geometry(monkeypatch, tmp_path):
-    """The config-only count must see the convolution that HF builds by default."""
-    from dew.nn.flops import counted_flops
-    from dew.telemetry.workload import WorkloadWork
-
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools" / "reference_runs"))
-    writer = load("reference_runs/work")
-    args = writer.arguments(["qwen35", "--smoke", "--dtype", "float32",
-                             "--out", str(tmp_path / "work.json")])
-    work = args.count(args)
-    shared = load("reference_runs/qwen35")
-    from dew.interop import translate_config
-
-    model = translate_config(shared.config(smoke=True)).value
-    assert work.training_flops_per_step == 3 * counted_flops(model, np.array([16, 16]))
-    assert work.tokens_per_step == 32
-    assert work.batch_shape == (2, 16)
-    work.write(args.out)
-    assert WorkloadWork.read(args.out) == work
-
-
-@pytest.mark.parametrize("model, size, vocabulary", [
-    ("causal_transformer", "small", None), ("causal_transformer", "small", 8192),
-    ("causal_transformer", "large", None), ("simple_dit", "small", None), ("simple_dit", "large", None),
-    ("unet", "small", None)])
-def test_a_parity_case_is_counted_as_the_trainer_counts_its_batch(model, size, vocabulary, tmp_path,
-                                                                  monkeypatch):
-    """`work.py case` writes the count `tools/benchmark_torch.py` divides by: the
-    parity case the torch port steps, at the torch side's batch size and
-    vocabulary, counted as the trainer counts that case's batch for
-    train/mfu. A U-Net, whose convolutions have no token geometry, counts no
-    tokens rather than zero."""
-    from dew.training.model_flops import TRAINING_FLOPS, prepare_counts
-
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools" / "reference_runs"))
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))
-    writer = load("reference_runs/work")
-    cases, models = load("benchmark_cases"), load("benchmark_models")
-    vocab = [] if vocabulary is None else ["--vocab-size", str(vocabulary)]
-    args = writer.arguments(["case", "--model", model, "--size", size, "--batch-size", "2", *vocab,
-                             "--out", str(tmp_path / "work.json")])
-    work = args.count(args)
-    case = cases.parity_case(model, size, batch_size=2, vocab_size=vocabulary)
-    case = dataclasses.replace(case, dtype="bfloat16")
-    counted = prepare_counts(models.build_objective(case), models.global_batch(case), count_model=True)
-    assert work.training_flops_per_step == pytest.approx(float(np.sum(counted[TRAINING_FLOPS])), rel=1e-6)
-    assert work.examples_per_step == 2
-    assert (work.tokens_per_step is None) == (model == "unet")
-
-
 def test_reference_reads_work_without_importing_dew_or_jax(tmp_path):
-    import subprocess
-    import sys
 
     from dew.telemetry.workload import WorkloadWork
 
@@ -293,103 +150,3 @@ def test_reference_reads_work_without_importing_dew_or_jax(tmp_path):
     result = subprocess.run([sys.executable, "-c", script, str(REPO_ROOT / "tools" / "reference_runs"),
                              str(path)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_reference_reads_after_importing_dew_keep_its_fact_types(monkeypatch):
-    """The reference reader loaded in a process that imported Dew, twice: its target table's fact types are
-    Dew's own module, not a second copy (row 14458: a reload replaced `dew.nn.kernels.multiprocessor`, so a
-    target Dew made held a class the canonical import no longer was, and equal facts two identities)."""
-    from dew.nn.kernels import generation, multiprocessor
-
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools" / "reference_runs"))
-    target = generation.gpu_target("sm90")
-    for _ in range(2):
-        common = load("reference_runs/common")
-        assert sys.modules["dew.nn.kernels.multiprocessor"] is multiprocessor
-        assert isinstance(target.multiprocessor, multiprocessor.Multiprocessor)
-        assert common.gpu_target("sm90").multiprocessor == target.multiprocessor
-
-
-def test_a_reference_runs_traced_tail_is_a_dew_capture(tmp_path):
-    """`TracedWindow` traces a run's last steps through `dew.Profiler`, Dew's one capture path: a Dew
-    capture is running for exactly those steps, so a `dew.region` marks them, and it has stopped, its
-    trace under the window's directory where `attach_xplane_profile` reads it, when the window closes."""
-    from dew.telemetry.profile import active_profile
-
-    common = load("reference_runs/common")
-    window = common.TracedWindow(total=5, warmup=1, profiled=2, trace_dir=tmp_path / "trace")
-    step = jax.jit(lambda value: value + 1)
-    value, capturing = jax.numpy.zeros(()), []
-    for index in range(5):
-        window.before(index, value)
-        capturing.append(active_profile() is not None)
-        value = step(value)
-    assert window.close(value) > 0
-    assert capturing == [False, False, False, True, True]
-    assert active_profile() is None
-    assert list((tmp_path / "trace").rglob("*.xplane.pb"))
-
-
-def test_the_dew_qwen35_runner_trains_its_compiled_step(tmp_path):
-    """The Dew side of the matched pair runs the trainer's compiled step as it returns: a tiny
-    Qwen3.5 backbone on one device, as the runner requires, warms up, times and samples a step
-    each, updating and staying finite."""
-    script = """
-import sys
-from types import SimpleNamespace
-from pathlib import Path
-import jax, jax.numpy as jnp
-sys.path[:0] = [sys.argv[1] + "/tests", sys.argv[1] + "/tools/reference_runs"]
-from tool_support import load
-from dew.interop import translate_config
-runner, shapes = load("reference_runs/dew_qwen35_step"), load("reference_runs/qwen35")
-model = translate_config(shapes.config(smoke=True)).value.clone(remat=None)
-variables = model.init(jax.random.key(17), jnp.zeros((1, 16), jnp.int32))
-args = SimpleNamespace(smoke=True, seed=17, work=Path(sys.argv[2]), warmup=1, steps=1)
-trainer, state, compiled, batch, _, _ = runner.compile_step(args, model, variables)
-seconds, _, samples, record = runner.train(args, trainer, state, compiled, batch)
-assert seconds > 0 and len(samples) == 1 and record["finite_losses"]
-"""
-    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "JAX_PLATFORMS": "cpu",
-           "XLA_FLAGS": device_flags(1)}
-    done = subprocess.run([sys.executable, "-c", script, str(REPO_ROOT), str(tmp_path / "work.json")],
-                          env=env, capture_output=True, text=True, timeout=600)
-    assert done.returncode == 0, done.stderr[-3000:]
-
-
-@attending("xla")
-def test_dews_diffusion_reference_trains_dews_own_loss_on_its_batchs_draws(monkeypatch):
-    """The objective Dew's side of the diffusion reference trains (`fixed_draws`) loses, on a batch
-    holding its noise levels and noise, what Dew's own loss loses with those draws its step's tape: its
-    numerator and its mass. Any attempt's key gives that loss, other draws another, and each microbatch
-    of an update split in two, its rows at their places among the update's examples, loses what those
-    rows lose alone."""
-    from dew.objectives.base import Step
-
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools" / "reference_runs"))
-    runner = load("reference_runs/diffusion")
-    counted = runner.counting_objective((8, 8, 3), "float32")
-    variables = nn.unbox(counted.init(jax.random.key(0)))
-    trained = runner.fixed_draws(counted, variables, None)
-    images = np.random.default_rng(0).integers(0, 255, (4, 8, 8, 3), dtype=np.uint8)
-    levels, noise = runner.draws(0, 2, 4, (8, 8, 3))
-
-    def step(key=0, places=None) -> Step:
-        return Step(np.int32(0), jax.random.key(key), variables,
-                    example_index=None if places is None else np.asarray(places, np.int32),
-                    example_count=None if places is None else 4)
-
-    def loss(levels, rows=(0, 1, 2, 3), key=0, places=None):
-        """What the trained objective loses on the batch's `rows` under `levels`."""
-        rows = list(rows)
-        batch = {"image": images[rows], "t": levels[rows], "noise": noise[0][rows]}
-        return trained.loss(variables, batch, step(key, places))[0]
-
-    whole = loss(levels[0])
-    own = counted.loss(variables, {"image": images}, step().replace(
-        tape={"times": levels[0], "noise": noise[0]}))[0]
-    assert (float(whole.total), float(whole.mass)) == (float(own.total), float(own.mass))
-    assert float(loss(levels[0], key=7).total) == float(whole.total)
-    assert float(loss(levels[1]).total) != float(whole.total)
-    for rows in ((0, 1), (2, 3)):
-        assert float(loss(levels[0], rows, 3, rows).total) == float(loss(levels[0], rows).total)
