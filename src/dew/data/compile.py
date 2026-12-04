@@ -381,9 +381,8 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
     for branch in pipelines:
         for key, measuring in _measured(branch).items():
             measured.setdefault(key, {}).update({each.measure.fact: each for each in measuring})
-    # The sources over one store pinned together: a store several holdout parts measure over is read once
-    # for them all, by its group alone, and the stores of other groups are read beside it, no lock held
-    # across a read (row 15391: one lock held every store's read in turn).
+    # The sources over one store pinned together, a store its holdout parts measure over read once for them
+    # all, and other stores read beside it, no lock across a read (row 15391: one lock held every read).
     groups: dict[int, list[Source]] = {}
     for source in sources.values():
         groups.setdefault(id(_store(source)), []).append(source)
@@ -1226,15 +1225,9 @@ def _compiled(
         resume=resume,
         statistics=statistics,
     )
-    held_reader = (
-        None
-        if validation is None
-        else _Held(
-            validation,
-            _validation_build(staged.build, validation, read),
-            _held_coordinated(validation, packed) + _held_steps(validation) + host,
-        )
-    )
+    held_reader = None if validation is None else _Held(
+        validation, _validation_build(staged.build, validation, read),
+        _held_coordinated(validation, packed) + _held_steps(validation) + host)
     records = epoch_records(train, build)
     if records == 0:
         raise ValueError(f"corpus {_name(train)} has no accepted rows")
@@ -1957,9 +1950,8 @@ def _training_stated(
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class _Held:
-    """A finite evaluation branch's reader, a run's `validation` or a split `held` compiled: `pipeline` read
-    in `build`'s batches, each through `host`'s steps, its packed fields' (`Coordinated`) among them, whose
-    segment bound `_one_bound` sets alike for every split of one shape."""
+    """A finite evaluation branch's reader, a run's `validation` or a `held` split's: `pipeline` read in
+    `build`'s batches, each through `host`'s steps, whose packed fields' bounds `_one_bound` sets."""
 
     pipeline: Pipeline
     build: _Build
@@ -1973,16 +1965,11 @@ class _Held:
             build = dataclasses.replace(build, loading=dataclasses.replace(build.loading, workers=0))
         # A token budget is fixed-length rows by now (`_budgeted`).
         if build.read == "streamed":
-            opened = _CanonicalPass(
-                functools.partial(build.batches, self.pipeline, fill=False), partition, build.batch
-            )
+            opened = _CanonicalPass(functools.partial(build.batches, self.pipeline, fill=False), partition,
+                                    build.batch)
         else:
             opened = build.batches(self.pipeline, partition)
         return _Host(opened, self.host) if self.host else opened
-
-    def packed(self) -> tuple[Coordinated, ...]:
-        """The packed fields' steps it runs on the host."""
-        return tuple(step for step in self.host if isinstance(step, Coordinated))
 
 
 def _one_shape(host: tuple[HostStep, ...], partition: DataPartition) -> None:
@@ -2294,7 +2281,7 @@ def _one_bound[Entry](readers: Mapping[str, Reader | Entry], chains: Mapping[str
     widths = {name: _declared(chains[name]).widths if name in chains else {} for name in compiled}
     most: dict[tuple[str, int | None, int], int] = {}
     for name, entry in compiled.items():
-        for step in entry.packed():
+        for step in (step for step in entry.host if isinstance(step, Coordinated)):
             if step.max_segments is not None:
                 shape = _shape_of(entry, widths[name], step.fields[0])
                 most[shape] = max(most.get(shape, 0), step.max_segments)

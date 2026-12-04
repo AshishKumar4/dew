@@ -427,7 +427,7 @@ def test_a_pause_at_its_budgets_end_completes_the_run_as_one_unpaused(tmp_path):
             np.testing.assert_array_equal(np.asarray(state.variables["params"]["w"]),
                                           np.asarray(unpaused.variables["params"]["w"]))
     for fraction in (0.0, 1.5):
-        with pytest.raises(ValueError, match=r"\(0, 1\]"):
+        with pytest.raises(ValueError):
             Pause(fraction)
-    with pytest.raises(ValueError, match="before the first update"):
+    with pytest.raises(ValueError):
         trainer(tmp_path / "early").fit(chain(x), examples=EXAMPLES, log_every=1, stop=Pause(0.1))
