@@ -13,9 +13,9 @@ from dew._coordination import (
     agreed_same,
     agreement_patience,
     broadcast_from_process_zero,
-    collective_host,
     from_every_process,
 )
+from dew.collective import collective_host
 from dew.distributed.placement import Layout, MeshSpec
 
 __all__ = ["Layout", "MeshSpec", "PeerFailure", "agree_process_phase", "agreed", "agreed_same",

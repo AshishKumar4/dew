@@ -26,11 +26,11 @@ from dew._coordination import (
     agreed,
     agreed_same,
     broadcast_from_process_zero,
-    collective_host,
     from_every_process,
 )
 from dew.artifacts import Artifact, Artifacts, FixedRows
 from dew.batch import VALID_ROWS, Batch, Variables
+from dew.collective import collective_host
 from dew.data.dataset import Closeable, DataPartition, Reader, row_field, rows_of, take_rows
 from dew.data.pipeline import Dataset
 from dew.distributed.batches import (

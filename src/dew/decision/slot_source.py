@@ -12,8 +12,8 @@ import numpy as np
 from flax import linen as nn
 
 from dew import _records
-from dew._coordination import read_home, writes_weights
 from dew._files import write_atomically
+from dew.collective import read_home, writes_weights
 from dew.data.text import HFTokenizer
 from dew.interop.composite import CompositeSource, HeadComponent, NativeComponent, SourceKind
 from dew.interop.layouts import Unwritable

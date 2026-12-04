@@ -27,7 +27,7 @@ and stops at a phase that fails on any replica. Its delivery starts the update,
 posts `/update_weights`, which returns once every tensor has landed, while this
 side broadcasts them, and finishes the update under the version. Every process of a pool calls the push,
 and the policy is gathered to process 0 as `SafetensorsReload` gathers it, in
-groups of at most `dew._coordination.GATHER_BYTES`.
+groups of at most `dew.collective.GATHER_BYTES`.
 """
 
 from __future__ import annotations
@@ -47,10 +47,11 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Sharding, make_single_device_sharding
 
-from dew._coordination import agreed, byte_groups, reading_home
+from dew._coordination import agreed, byte_groups
 from dew._devices import primary_context
 from dew._records import JSON
 from dew.batch import Variables
+from dew.collective import reading_home
 from dew.interop.safetensors_io import tensor_specs
 from dew.nn.inputs import mesh_of
 
