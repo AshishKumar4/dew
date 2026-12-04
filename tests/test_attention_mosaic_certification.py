@@ -201,45 +201,23 @@ def test_a_launch_is_certified_once_a_machine(tmp_path):
     assert certified(warm) == certified(cold)
 
 
-BUNDLED_FORWARD = """
-import sys
-import remote_cache
-remote = remote_cache.install(sys.argv[1], "token")
-assert remote is not None
-remote.opened("tests/test_attention_mosaic_certification.py")
-""" + CERTIFIED_FORWARD + """
-remote.drain()
-"""
-"""`CERTIFIED_FORWARD` in a process whose cache restores and sends its file's bundle through the shared cache
-(tests/remote_cache.py), its certification stores among its entries (`VERDICTS`)."""
-
-
 @COMPILES_ON_CPU
-def test_a_launchs_verdict_reaches_a_fresh_machine_in_its_files_bundle_and_no_changed_kernel_reads_it(
-        cache_worker, tmp_path):
-    """A launch certified by one task is certified by its stored verdict in the next task, on a machine of an
-    empty cache, through its file's bundle in the shared cache (row 15095: every check-1 map task certified
-    its kernels again, 15.4 of train 1598's 38 check-1 task-hours in first draws), the store's entries read as
-    certification keys them: a task whose kernel's code changed (its logit scale, which its IR states) reads
-    no verdict of the one before, and certifies its launch again."""
+def test_a_launchs_native_shared_verdict_is_reused_but_a_changed_kernel_is_not(tmp_path):
+    """Fresh processes read certificates from the shared native cache. A change to the lowered kernel's
+    logit scale changes its certification key, even with the same directory."""
     import shutil
 
-    from check1_wire import DRAWS
     from process_support import REPO_ROOT, fresh, keeping_picks
 
-    url, _, _ = cache_worker
     tree = tmp_path / "src"
     for name in ("dew", "_dew_torch"):
         shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
 
-    def run(machine: str) -> list:
-        # A machine's cache directory, which the shared cache watches as a task's run fills it.
-        (tmp_path / machine).mkdir()
-        return fresh(BUNDLED_FORWARD, url, cache_dir=tmp_path / machine, flags=keeping_picks(), source=tree,
-                     variables={DRAWS: "0:1"})
+    def run() -> list:
+        return fresh(CERTIFIED_FORWARD, cache_dir=tmp_path / "native", flags=keeping_picks(), source=tree)
 
-    cold = run("first")
-    warm = run("second")
+    cold = run()
+    warm = run()
     assert cold and not any(stored for _, stored, _ in cold), cold
     assert warm and all(stored for _, stored, _ in warm), warm
     scaled = tree / "dew" / "nn" / "kernels" / "templates" / "attention.py"
@@ -247,7 +225,7 @@ def test_a_launchs_verdict_reaches_a_fresh_machine_in_its_files_bundle_and_no_ch
     assert "return width ** -0.5 if scale is None else scale" in source
     scaled.write_text(source.replace("return width ** -0.5 if scale is None else scale",
                                      "return 0.5 * width ** -0.5 if scale is None else scale"))
-    changed = run("third")
+    changed = run()
     assert changed and not any(stored for _, stored, _ in changed), changed
 
 

@@ -10,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import weakref
@@ -55,10 +56,13 @@ def fresh(script: str | Path, *arguments: str, cache_dir=None, flags: str | None
           variables: Mapping[str, str] | None = None):
     """`script`'s last printed JSON, run by a fresh interpreter in the environment `fresh_environment` makes
     of the rest: its text, or the file at its path, in `cwd` where given."""
-    environment = fresh_environment(cache_dir, flags, source, platforms, variables)
-    command = [str(script)] if isinstance(script, Path) else ["-c", script]
-    run = subprocess.run([sys.executable, *command, *arguments], env=environment, check=False,
-                         capture_output=True, text=True, cwd=cwd)
+    with contextlib.ExitStack() as stack:
+        if cache_dir is None and os.environ.get("DEW_TEST_NO_CACHE"):
+            cache_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="dew-cold-child-"))
+        environment = fresh_environment(cache_dir, flags, source, platforms, variables)
+        command = [str(script)] if isinstance(script, Path) else ["-c", script]
+        run = subprocess.run([sys.executable, *command, *arguments], env=environment, check=False,
+                             capture_output=True, text=True, cwd=cwd)
     assert run.returncode == 0, run.stderr[-3000:]
     return json.loads(run.stdout.splitlines()[-1])
 
@@ -87,6 +91,8 @@ class Primed:
                  "    _os.environ[_handed] = _sys.stdin.readline()\n"
                  "_sys.argv[1:] = _json.loads(_os.environ[_handed])\n")
         self._owned = contextlib.ExitStack()
+        if options.get("cache_dir") is None and os.environ.get("DEW_TEST_NO_CACHE"):
+            options["cache_dir"] = self._owned.enter_context(tempfile.TemporaryDirectory(prefix="dew-cold-child-"))
         self._process = self._owned.enter_context(owned_group(
             [sys.executable, "-c", f"{prelude}\n{waits}{body}"], env=fresh_environment(**options),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))

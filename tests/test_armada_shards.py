@@ -768,7 +768,7 @@ def test_site():
     task = ci.site_task("3.12", "tests/test_site.py", "test_site")
     costs = {key: seconds for key, seconds in row["timings"].items() if key != row["name"]}
     spans = [entries[name]["split"].rpartition(".draws-")[2].split("-") for name in judge["after"]]
-    from remote_cache import HOST
+    from map_judge import HOST
 
     words = {"setup", "unit", ci.costs.JUDGED,
              *(ci.costs.span_word(int(start), int(stop), weighed=False) for start, stop in spans),

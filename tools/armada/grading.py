@@ -164,9 +164,7 @@ def ynn_switched(cases) -> list[dict]:
 
 
 def compiled_cold(cases: list) -> list[str]:
-    """Of a file's JUnit `cases`, the node ids of those that compiled a program the shared compilation
-    cache did not hold (each case's property `compiled`, tests/conftest.py's count from
-    tests/remote_cache.py's watch, set only where a shared cache was installed)."""
+    """Cases whose pytest process observed native JAX compile-cache misses, via its JUnit property."""
     return sorted(node_of(case) for case in cases
                   if any(item.get("name") == "compiled" and int(item.get("value") or 0) > 0
                          for item in case.iter("property")))

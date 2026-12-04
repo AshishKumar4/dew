@@ -32,7 +32,7 @@ dependencies = [
     # client of the plugin through them alone (Compiled.buffer_assignment). A
     # bump runs the GPU checks docs/installation.md lists under "Bumping JAX"
     # first: CI is CPU-only.
-    "jax>=0.12.2.post9,<0.12.3",
+    "jax>=0.12.2.post10,<0.12.3",
     "jaxlib==0.12.2.post9; sys_platform == 'linux'",
     "jaxlib==0.12.2.post7; sys_platform != 'linux'",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
