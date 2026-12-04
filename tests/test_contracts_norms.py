@@ -405,6 +405,40 @@ def test_a_default_precision_call_holds_every_order_it_takes(edge):
 
 
 @pytest.mark.parametrize("edge", EDGES)
+def test_a_scheduled_call_holds_every_order_of_its_own_derivative(edge):
+    """`derivatives.scheduled` over a function of its own (a product's tanh under a held matmul precision,
+    its operands' tangents tied by `with_tangents_formed_at`): every order finite wherever float64 is a
+    normal float32 and the plain function's is; its gradient the function's own under the precision, bit
+    for bit; and every product its gradient's program traces at the held precision, its backward's too."""
+    from reference_error import equations
+
+    from dew.nn.derivatives import scheduled, with_tangents_formed_at
+
+    def product(x, w):
+        return jnp.tanh(x @ w)
+
+    held = scheduled(product, held=lambda: jax.default_matmul_precision("highest"),
+                     tangents=lambda moving: with_tangents_formed_at(moving, (1,)))
+    primals = normal_draw(15342, (4, 8), (8, 3), scale=EDGES[edge])
+    direction = normal_draw(15343, (4, 8), (8, 3), scale=EDGES[edge])
+    (cotangent,) = normal_draw(15344, (4, 3))
+    assert_contract(held, primals, direction, cotangent, f"scheduled {edge}", plain_fn=product)
+
+    def gradient(fn):
+        return jax.grad(lambda x, w: jnp.sum(fn(x, w)), argnums=(0, 1))
+
+    with jax.default_matmul_precision("highest"):
+        own = gradient(product)(*primals)
+    for found, wanted in zip(gradient(held)(*primals), own, strict=True):
+        np.testing.assert_array_equal(found, wanted)
+    program = jax.make_jaxpr(gradient(held))(*primals)
+    precisions = [equation.params["precision"] for equation in equations(program)
+                  if equation.primitive.name == "dot_general"]
+    # The product and its two transposes, each at the held precision.
+    assert len(precisions) >= 3 and all("HIGHEST" in str(each) for each in precisions), precisions
+
+
+@pytest.mark.parametrize("edge", EDGES)
 def test_a_module_reading_its_parameters_formed_together_holds_every_order(edge):
     """An input and the parameters a module reads through `derivatives.formed_together` (identity, its
     tangents tied by `with_tangents_formed`, row 11713): every order of a product of them, in the input and
