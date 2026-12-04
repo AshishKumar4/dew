@@ -862,6 +862,23 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
                     truth_fn=wide)
 
 
+@pytest.mark.check1_shards(seeds=80, per_task=8)
+@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[9], HOOKS[6], FORMED[0], *FORMED[9:12]], ids=str)
+def test_documents_entering_memories_of_their_own_are_as_exact_as_each_alone(hooks):
+    """80 draws, 8 a task: at 40 a skip's and a gated decay's bias's gradients, two entries a head, were
+    inconclusive (intervals 1.58 and 1.56 wide, pooled 1.09 and 0.95; jsf-1506b); the gate holds a draw's
+    float64 terms of the walk and its table, 6.4 GB at 8 draws on armada (11-10), so 16 a task passed a
+    task's 12 GB.
+    The portable math's walk over a forked call, each document laid from a chunk's edge and its table slot's
+    memory taken up there, the stored finals kept in the walk's table (`xla_mainloop`, `_walk`), against
+    each document a sequence of its own the recurrence a token at a time (`assert_forked_on_par`): a slot
+    entered twice sums both documents' gradients. The readouts reaching a document's entering memory at its
+    first token among them (RWKV6's, the delta rule's read before its update, a write gate's own write
+    weighed): a window refused RWKV6's, its memory entering mid-chunk (base review 80b5b68ad F1)."""
+    assert_forked_on_par('xla', hooks, functools.partial(entered_draw, hooks),
+                         f'xla {hooks} a forked call\'s documents', seeds=80)
+
+
 
 def narrowed_draw(hooks, seed: int):
     """`entered_draw`'s operands with their queries, keys, values and write gate in bf16, a 16-bit call as the
