@@ -1272,7 +1272,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                   name: str | None = None, issues: bool = True, ringed: bool = False,
                   together: tuple[int, ...] = (), sums: tuple[int, ...] = (), reducing: bool = False,
                   after_walks: tuple = (), read: dict[int, jax.ShapeDtypeStruct] | None = None,
-                  block: int | None = None):
+                  block: int | None = None, most_programs: int | None = None):
     """`program(at, *refs, streams, staging, landing)` as a kernel over `grid`, `at` a tile's indices by the
     grid's axis names, run where `live(at, refs)` holds (a laid call's chunks and sequences are as many as its
     worst case, most of them empty): its streams' allocations (of `blocks`, `stages` deep, and of `once`'s
@@ -1332,7 +1332,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     found, programs, planning, registers = _walk_laid(call, scope, registers, grid, persistent=persistent,
                                                       stages=stages, consumers=consumers,
                                                       entry=held.entry(family),
-                                                      most_programs=call.residents.of(name))
+                                                      most_programs=_most_programs(call, name, most_programs))
     # Where no multiprocessor holds the launch, its record says so (`Launch.resident` zero), which the
     # template's legality refuses, and it builds at its shallowest depth, as a probe of the config compiles
     # it.
@@ -1473,6 +1473,26 @@ def widest_layout(call: Call) -> mosaic.Family:
         return call.family
     layouts = bundles.layouts(call.target.generation, bundle_dtype(call.given.dtype), scoped=True)
     return max((call.family, *layouts), key=lambda layout: layout.programs(1))
+
+
+def _most_programs(call: Call, name: str, most: int | None) -> int | None:
+    """The most programs a multiprocessor plans of launch `name`: its tiles' cap (`Tiles.residents`, a
+    compile's rung) and the launch's own (`launch_kernel`'s `most_programs`), the fewer; None where neither
+    caps."""
+    caps = [cap for cap in (call.residents.of(name), most) if cap is not None]
+    return min(caps) if caps else None
+
+
+def _solve_programs(call: Call, *, keeps: bool, applies: bool) -> int | None:
+    """The most programs a multiprocessor holds of the solve (`_solved`) where two do not hold: on tcgen05's
+    chunked family keeping its inverse without applying it, one. Split across a producer and its consumers at
+    two programs, a B200's 4B training solve spilled its role selector across the split's common join at
+    every rung of its producer's ladder (20 bytes at 24/232, 8 at 32/224, 120 at 64/192 with its consumers'
+    own) and held at one program's 250 registers spilling none (ptxas 12.9; post9's cold start certified it
+    three times)."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    return 1 if keeps and not applies and isinstance(call.family, mosaic_sm100.Tcgen05Chunks) else None
 
 
 def _solved_resources(call: Call, *, keeps: bool, applies: bool, narrow: bool) -> tuple:
@@ -1632,7 +1652,8 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
                            | vector_blocks(call, "gate", "low", "write", "column_gate", "column_low"),
                            stages=1, live=chunk_liveness(len(inputs) - 1), steps=1, model=model,
                            held=held_tiles, staging=staging, landing=landing,
-                           persistent=solve_persistent(call), reduces=False)(*inputs)
+                           persistent=solve_persistent(call), reduces=False,
+                           most_programs=_solve_programs(call, keeps=keeps, applies=applies))(*inputs)
     return solved if keeps else (None, *solved)
 
 
