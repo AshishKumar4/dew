@@ -445,6 +445,12 @@ def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
         assert_as_exact(jax.jit(exact), truth, functools.partial(draw, dtype, **geometry(case)),
                         f'{label} under the accurate forms', seeds=SEEDS, truth_fn=truth)
     on = on_the_mainloop(hooks, case, dtype)
+    if on is not None and SHAPES[case].get('packed') and not SHAPES[case].get('per_key'):
+        # Bounded as a layer bounds its batch (`PACKED_DOCUMENTS`, as the gradient's cells): unbounded, its
+        # launches laid a slot a token, 409 chunk slots with 11 live, each walked by the interpreter one at
+        # a time (tmp/Recurrence/cpuprof). The unbounded layout keeps its witnesses: the packed forward under
+        # a decay a key dimension here, and test_recurrence_chunk's packed template sites.
+        on = functools.partial(on, max_segments=PACKED_DOCUMENTS)
     if on is not None:
         the_template_is_as_exact_as_fla(on, recorded_site(case, dtype), ('out', 'final'), label)
 
