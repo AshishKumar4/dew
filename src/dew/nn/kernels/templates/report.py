@@ -33,7 +33,16 @@ from dew._code import op_provenance, provenance_code
 from dew._devices import deterministic_ops_requested, deviceless, xla_flag
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import assemblers, lowerings
-from dew.nn.kernels.templates.assembled import SERIALIZED, Binary, binaries, kernel_of, launch_name
+from dew.nn.kernels.templates.assembled import (
+    SERIALIZED,
+    Binary,
+    binaries,
+    carried_entries,
+    decoded_entry,
+    executable_thunks,
+    kernel_of,
+    launch_name,
+)
 
 if TYPE_CHECKING:
     import tokamax
@@ -1503,6 +1512,26 @@ def capture(key: tuple, closed) -> None:
         aside.pool.submit(lowerings.ran, key, lowering)
 
 
+_COMPILING_ALONE: list[Callable] = []
+"""The compiles blocks named for certification's compile of a launch alone (`compiling_alone`), the last
+taken."""
+
+
+@contextlib.contextmanager
+def compiling_alone(compile_alone: Callable) -> Iterator[None]:
+    """Within the block, certification compiles each launch alone through `compile_alone(lowered, compiled)`,
+    `compiled(lowered)` its own compile's thunks (`executable_thunks`), which `compile_alone` answers for with
+    thunks of its own: a compile gate's, keeping each one's by what decides it (tests/compile_records.py).
+    Held for every thread the block's certifications run in."""
+    with _GUARD:
+        _COMPILING_ALONE.append(compile_alone)
+    try:
+        yield
+    finally:
+        with _GUARD:
+            _COMPILING_ALONE.remove(compile_alone)
+
+
 def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tuple[str, "Binary"]]:
     """A launch `_lowered_launch` lowered, compiled: its kernels' modules (`modules`) and binaries, by name
     and launch, none for a launch of none. A launch XLA refuses for a Pallas-Triton kernel asking more shared
@@ -1514,14 +1543,22 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tu
     # Compiled to be read, never run (`kernels_read`): its kernels' binaries are what it states, so a prepare
     # for devices no run has tuned (`for_devices`) certifies as any compile does, its fusions untuned, and an
     # attached GPU's certification is the compile a deviceless build of its generation made (row 8372).
+    def compiled(lowered: jax.stages.Lowered) -> list[tuple[str, bytes]]:
+        return executable_thunks(xla_compiled(lowered, None))
+
+    with _GUARD:
+        alone = _COMPILING_ALONE[-1] if _COMPILING_ALONE else None
     try:
         with kernels_read():
-            compiled = xla_compiled(lowered, None)
+            thunks = compiled(lowered) if alone is None else alone(lowered, compiled)
     except jax.errors.JaxRuntimeError as error:
         if (asked := shared_asked(error)) is None:
             raise
         return {name: (module, _blocked(name, asked)) for name, module in modules.items()}
-    return {name: (modules[name], binary.with_model(traced)) for binary in binaries(compiled, spills=True)
+    # Read as `binaries` reads a compiled program's (its roles a spill stands in among them).
+    found = [decoded_entry(binary, elf, decoded=False, spills=True)
+             for binary, elf in carried_entries(thunks)]
+    return {name: (modules[name], binary.with_model(traced)) for binary in found
             if (name := launch_name(binary.kernel, binary.launch)) in modules}
 
 
