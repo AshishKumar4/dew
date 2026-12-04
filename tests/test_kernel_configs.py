@@ -910,8 +910,8 @@ import kernel_compile as kc
 import test_kernel_configs as configs
 from dew.nn.kernels.templates import report
 
-traced, lowered_for, remade = [], kc.lowered_for, kc._Rebuilt._assembled
-planted = sys.argv[1] == "planted"
+traced, lowered_for, remade, read_kernels = [], kc.lowered_for, kc._Rebuilt._assembled, kc._read_kernels
+planted, first_spills = sys.argv[1] == "planted", sys.argv[1] == "first spills"
 
 
 def counting(*args, **kwargs):
@@ -931,7 +931,14 @@ def assembling(self, module, binary):
     return made
 
 
-kc.lowered_for, kc._Rebuilt._assembled = counting, assembling
+def reading(record, *args, **kwargs):
+    read_kernels(record, *args, **kwargs)
+    # The first build's first call's program spilling, as that build's assembler alone would read it.
+    if first_spills and len(calls) == 1 and record["kernels"]:
+        record["kernels"][0]["spilled"] = 64
+
+
+kc.lowered_for, kc._Rebuilt._assembled, kc._read_kernels = counting, assembling, reading
 calls = []
 [case] = [each.case for each in configs._gate_cases("sm90", "forward")[:1]]
 for build in kc.each_build("sm90"):
@@ -948,21 +955,25 @@ for build in kc.each_build("sm90"):
 """
 """One of the H100 gate's forward cases compiled in a fresh process as a gate stepping each build alone
 compiles it (`kernel_compile.each_build`, `_compiled_here(builds=(build,), test=...)`), twice a build:
-`plain`, or `planted` with the second build's assembler refusing its first kernel in its first call alone.
+`plain`; `planted` with the second build's assembler refusing its first kernel in its first call alone; or
+`first spills` with the first build's first call's program spilling a kernel the second build's does not.
 Each call's build, how many times it traced the case, whether it took its pair's program and its record."""
 
 
 @COMPILES_ON_CPU
 @lowers("sm90")
-@pytest.mark.parametrize("mode", ["plain", "planted"])
+@pytest.mark.parametrize("mode", ["plain", "planted", "first spills"])
 def test_a_build_compiled_alone_takes_its_pairs_program_while_every_call_before_held(mode):
     """A gate's calls of the second CUDA build alone (`each_build`), each paired with the first build's call
     of its order (`kernel_compile._paired`): each holding every verdict its pair held takes its pair's
     program untraced, its record the one tracing makes (its program, certifications and each kernel's
     registers, spilled bytes and cap). Where the second build's first call refuses a kernel its pair held,
     that call traces and steps, and every call after it traces too, though its verdicts would hold: a
-    gate's refusals after a call that did not hold are no longer its pair's (BIBLE §7: the recurrence
-    template's gates stepped each build apart, tracing every case once a build)."""
+    gate's refusals after a call that did not hold are no longer its pair's. Where the first build's first
+    call spills a kernel the second build's program does not (its verdicts held), the second build takes
+    that call's program but traces every call after it: its gate steps that build by another outcome than
+    its pair's (BIBLE §7: the recurrence template's gates stepped each build apart, tracing every case once
+    a build)."""
     run = subprocess.run([sys.executable, "-c", PAIRED_BUILDS, mode], capture_output=True, text=True,
                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=1500)
     assert run.returncode == 0, run.stderr[-3000:]
@@ -973,10 +984,15 @@ def test_a_build_compiled_alone_takes_its_pairs_program_while_every_call_before_
         for second in (second0, second1):
             assert {key: second[key] for key in ("lowered", "kernels")} == {
                 key: first0[key] for key in ("lowered", "kernels")}, (second, first0)
-    else:
+    elif mode == "planted":
         refused = [certified for certified in second0["certifications"]
                    if any(verdict for *_, verdict in certified["kernels"].values())]
         assert second0["traced"] == 1 and refused and second0["lowered"] != first0["lowered"], second0
+        assert second1["traced"] == 1 and not second1["same"], second1
+    else:
+        assert any(spilled for *_, spilled, _ in first0["kernels"]), first0
+        assert second0["traced"] == 0 and second0["same"], second0
+        assert not any(spilled for *_, spilled, _ in second0["kernels"]), second0
         assert second1["traced"] == 1 and not second1["same"], second1
 
 

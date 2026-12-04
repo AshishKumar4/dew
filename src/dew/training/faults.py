@@ -15,13 +15,19 @@ as Dew's other environment defaults are; a process whose fault handler another o
 `PYTHONFAULTHANDLER`) keeps it, and records nothing."""
 
 import contextlib
+import ctypes
 import faulthandler
 import logging
+import multiprocessing
 import os
 import socket
+import subprocess
 import sys
 from pathlib import Path
 from typing import TextIO
+
+from dew._pool import ANSWERS, STACKS_SIGNAL
+from dew.clusters import PROCESS_ID
 
 _log = logging.getLogger(__name__)
 
@@ -30,12 +36,82 @@ _OWNED: list[TextIO | None] = []
 once (`owned`)."""
 
 
+PR_SET_PTRACER = 0x59616D61
+"""prctl's PR_SET_PTRACER: the one process (and its descendants) this one allows to trace it where Yama limits
+tracing to a process's own ancestors (ptrace_scope 1), as a reader of its native stacks it started does."""
+
+READERS = (
+    'if [ -x "$b/pystack" ]; then "$b/pystack" remote --native-all "$p"; '
+    'elif command -v pystack >/dev/null 2>&1; then pystack remote --native-all "$p"; '
+    'elif [ -x "$b/py-spy" ]; then "$b/py-spy" dump --native --pid "$p"; '
+    'elif command -v py-spy >/dev/null 2>&1; then py-spy dump --native --pid "$p"; '
+    'elif command -v gdb >/dev/null 2>&1; then gdb -p "$p" -batch -nx -ex "thread apply all bt"; '
+    'elif command -v eu-stack >/dev/null 2>&1; then eu-stack -p "$p"; '
+    'else echo "no reader of native stacks on this host: install pystack (pip), py-spy, gdb or elfutils"; fi')
+"""The shell that reads process `$p`'s native stacks, every OS thread's (XLA's device threads hold no Python
+state), by the first reader there is: pystack beside the rank's interpreter (`$b`) or on the path, py-spy,
+gdb, or elfutils' eu-stack."""
+
+READER = """
+import os, signal, subprocess, sys
+rank, folder, readers, answers = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[5]
+python = int(sys.argv[4])
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+print(f"{answers} {rank} reader {os.getpid()}", flush=True)
+while os.getppid() == rank:
+    if signal.sigtimedwait([signal.SIGUSR1], 1.0) is None:
+        continue
+    os.kill(rank, python)
+    try:
+        done = subprocess.run(["sh", "-c", readers], env={**os.environ, "p": str(rank), "b": folder},
+                              capture_output=True, text=True, errors="replace", timeout=60)
+        lines = (done.stdout + done.stderr).splitlines()
+    except (OSError, subprocess.TimeoutExpired) as error:
+        lines = [f"not read: {error}"]
+    print(f"native stacks of pid {rank}, {len(lines)} lines:", flush=True)
+    for line in lines:
+        print(f"| {line}", flush=True)
+"""
+"""A rank's reader of its stacks (`answers_stacks`), its child and the one process it lets trace it: on
+SIGUSR1 (its launcher's ask, `dew._cli.launch.StackWatch`) it signals the rank for its Python stacks
+(`STACKS_SIGNAL`) and reads its native ones (`READERS`), written to the rank's standard error, which it
+shares; it ends with the rank. It says its rank's pid and its own (`ANSWERS`) once its ask is blocked for it
+to wait on, as an ask before then would end it (SIGUSR1's default)."""
+
+_READER: list[subprocess.Popen] = []
+
+
+def answers_stacks() -> None:
+    """Where `dew launch` started this process (its rank in the environment) and it is no worker of another
+    (a data loader's spawned process runs this too): its Python stacks, every thread's, written to standard
+    error on `STACKS_SIGNAL` by Python's fault handler, from the signal itself, so a main thread blocked in a
+    collective answers; a reader of its stacks started beside it (`READER`), the one process it allows to
+    trace it (`PR_SET_PTRACER`, no other of its user's), which says its pid and its own once it can be
+    asked, so its launcher asks for both when the pool may be stuck (2026-12-03: a two-node start's ranks
+    waited 40 s at their first collective and were aborted, and nothing named the thread each device waited
+    on)."""
+    if os.environ.get(PROCESS_ID) is None or multiprocessing.parent_process() is not None:
+        return
+    if (stream := sys.__stderr__) is None:
+        return
+    faulthandler.register(STACKS_SIGNAL, file=stream, all_threads=True, chain=False)
+    reader = subprocess.Popen(
+        [sys.executable, "-c", READER, str(os.getpid()), str(Path(sys.executable).parent), READERS,
+         str(int(STACKS_SIGNAL)), ANSWERS], stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
+    _READER.append(reader)
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(OSError, AttributeError):
+            ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PTRACER, ctypes.c_ulong(reader.pid), 0, 0, 0)
+
+
 def owned() -> None:
     """The process's fatal signals Python's fault handler's, for every thread, to standard error, and UCX
     asked for none where the environment names its own policy (`UCX_ERROR_SIGNALS`): once a process,
-    before NCCL starts. Where another owner enabled the handler, it stays theirs."""
+    before NCCL starts. Where another owner enabled the handler, it stays theirs. A rank of `dew launch`
+    answers for its stacks from here on (`answers_stacks`)."""
     if _OWNED:
         return
+    answers_stacks()
     if faulthandler.is_enabled() or (stream := sys.__stderr__) is None:
         _OWNED.append(None)
         return
