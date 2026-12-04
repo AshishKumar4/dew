@@ -3,7 +3,7 @@ re-derived from its public config and its published formulas, read off the sched
 by widening the library itself (testing.md: a reference generator reads the reference's public interface
 alone), at a precision of the caller's (`dtype`): float64, the truth a reference's walk is held to, or
 float32, its tables built as the library builds them, the reference arm check 1 holds the unmodified
-library's float32 walk to against that truth (tests/test_float64_schedulers.py). Each oracle exposes the
+library's float32 walk to against that truth. Each oracle exposes the
 surface a reference's walk drives (`timesteps`, `sigmas`, `init_noise_sigma`, `scale_model_input`,
 `step(...).prev_sample`) in torch, so a walk's gradient runs through it.
 

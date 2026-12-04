@@ -39,15 +39,33 @@ class Forms:
     """Whether a case is keyed by its operands' shapes and dtypes (`case_of`), else by their dtypes alone
     (`dtypes_of`): a derived tangent's form, printed over its operands' own extents in its layout
     (`dew.algebra.tangents`), runs at every shape of it."""
+    ranked: bool = True
+    """Whether a shape-general case's key holds its operands' ranks (`dtypes_of`): a rows form printed over
+    its operands' own rank (`reduced`, `kept`) runs at every rank, keyed by its dtypes alone."""
 
 
-def dtypes_of(operands: Sequence) -> tuple:
-    """A shape-general form's key: its operands' dtypes, by name, each with its rank (`float32[2]`)."""
-    return tuple(f"{jnp.dtype(value.dtype).name}[{len(value.shape)}]" for value in operands)
+def dtypes_of(operands: Sequence, *, ranked: bool = True) -> tuple:
+    """A shape-general form's key: its operands' dtypes, by name, each with its rank (`float32[2]`), or
+    without it where the form runs at every rank (`Forms.ranked`)."""
+    names = (jnp.dtype(value.dtype).name for value in operands)
+    return tuple(f"{name}[{len(value.shape)}]" if ranked else name
+                 for name, value in zip(names, operands, strict=True))
 
 
-def _key(forms: Forms, operands: Sequence) -> tuple:
-    return case_of(operands) if forms.shaped else dtypes_of(operands)
+def key(forms: Forms, operands: Sequence) -> tuple:
+    """`operands`' case key in `forms`' table (`Forms.shaped`, `Forms.ranked`)."""
+    return case_of(operands) if forms.shaped else dtypes_of(operands, ranked=forms.ranked)
+
+
+def reduced(rows) -> tuple[int, ...]:
+    """A rows form's reduced axes, every axis of `rows` after its first: a form printed over its operands'
+    rank (`dew.algebra.printed.formed`'s `rows`), which runs at every count of them."""
+    return tuple(range(1, rows.ndim))
+
+
+def kept(rows) -> tuple[int, ...]:
+    """A rows form's reduction with its reduced dims kept, `rows`' first extent and ones (`reduced`)."""
+    return (rows.shape[0], *(1,) * (rows.ndim - 1))
 
 
 def placed_like(value):
@@ -73,13 +91,13 @@ def found(forms: Forms, operands: Sequence, policy: str, target: str) -> Callabl
     None for operands of no generated ABI (`refused`) or a case the table does not hold."""
     if refused(operands) is not None:
         return None
-    return forms.cases.get((policy, target, _key(forms, operands)))
+    return forms.cases.get((policy, target, key(forms, operands)))
 
 
 def call(forms: Forms, operands: tuple, policy: str, target: str):
     """Run only the checked form for the exact policy, target and case key (`Forms.shaped`), as its function
     returns."""
-    outputs = forms.cases[policy, target, _key(forms, operands)](*operands)
+    outputs = forms.cases[policy, target, key(forms, operands)](*operands)
     return outputs[0] if forms.single else outputs
 
 

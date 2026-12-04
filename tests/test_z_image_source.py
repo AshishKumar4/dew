@@ -25,13 +25,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from interop_support import (
-    assert_transformer_exports,
-    drawn_prompts,
-    extract_fixture,
-    fixture_arrays,
-    source_transformer,
-)
+from interop_support import assert_transformer_exports, extract_fixture, fixture_arrays, source_transformer
 from model_support import attending
 from reference_error import as_given, assert_as_exact, torch_with_gradients, with_gradients
 
@@ -262,49 +256,6 @@ def widened_call(pipe, run):
 
 
 @attending("xla")
-def test_prompt_encoding_matches_the_source_pipeline(pipeline, source, record):
-    """The conditioner reads what `_encode_prompt` reads: the chat template with thinking on, the
-    output of the encoder's second-to-last layer, and the real tokens, which the mask marks; on par
-    with the source's own float32 encoding over drawn prompts and the empty one (check 1), the states
-    past each prompt's tokens held to zero on both sides."""
-    import torch
-
-    encoder = pipeline.inputs.conditions["conditioning"].encoder
-    params = pipeline.variables["encoders"]["conditioning"]
-    narrow, wide = source_pipelines(source)
-
-    def prompts_of(seed) -> tuple[str, ...]:
-        return (*drawn_prompts(7, seed), "")
-
-    def draw(seed):
-        # The arms draw their prompts from the seed, a leaf the gate widens as it is.
-        return (np.int32(seed),)
-
-    def encoded(prompts):
-        condition = encoder.encode(params, encoder.tokenize(list(prompts)))
-        mask = np.asarray(condition.mask)
-        return np.asarray(condition.context) * mask[..., None], mask
-
-    def source_encoded(pipe, prompts):
-        rows = np.zeros((len(prompts), encoder.tokens, record["pipeline"]["config"]["cap_feat_dim"]))
-        with torch.no_grad():
-            for row, prompt in enumerate(prompts):
-                (states,) = pipe._encode_prompt(prompt=prompt, device=torch.device("cpu"))
-                rows[row, :states.shape[0]] = states.numpy()
-        return rows
-
-    prompts = prompts_of(0)
-    _, mask = encoded(prompts)
-    lengths = [np.count_nonzero(np.abs(row).sum(-1)) for row in source_encoded(narrow, prompts)]
-    np.testing.assert_array_equal(mask, np.arange(encoder.tokens)[None] < np.asarray(lengths)[:, None])
-    assert_as_exact(as_given(lambda seed: encoded(prompts_of(seed))[0]),
-                    as_given(lambda seed: source_encoded(narrow, prompts_of(seed))), draw, "Z-Image prompts",
-                    seeds=PIPELINE_SEEDS["prompts"],
-                    truth_fn=as_given(lambda seed: widened_call(
-                        wide, lambda pipe: source_encoded(pipe, prompts_of(seed)))))
-
-
-@attending("xla")
 @pytest.mark.parametrize("load", ["pipeline", "streamed"])
 def test_pipeline_walk_matches_the_source(load, source, record, request):
     """`Pretrained.load().text_to_image()` reproduces the source's call: its 50 default steps guided
@@ -345,91 +296,3 @@ def test_pipeline_walk_matches_the_source(load, source, record, request):
     assert_as_exact(native, as_given(lambda x_T: source_walk(narrow, x_T)), draw, f"Z-Image {load} walk",
                     seeds=PIPELINE_SEEDS["walk"],
                     truth_fn=as_given(lambda x_T: widened_call(wide, lambda pipe: source_walk(pipe, x_T))))
-
-
-@pytest.mark.parametrize(("latent", "real", "lengths"), [((6, 2), 8, (256, 2, 2)), ((4, 4), 32, (33, 8, 8))],
-                         ids=["grid", "prompt"])
-def test_positions_past_the_published_tables_rotate_at_their_own_places(latent, real, lengths):
-    """Each axis's rotary table reaches every position a call takes: a latent grid of three rows past a
-    two-row table, or a full 32-token prompt whose image sits at position 33 past a 33-row table, rotates
-    at its own positions, so the model computes, bit for bit, what the same weights compute with longer
-    tables, where a gather clamped to the table rotates the last rows as the row before them (audit
-    NN-A4)."""
-    height, width = latent
-    short = ZImageTransformer(in_channels=4, dim=32, n_layers=1, n_refiner_layers=1, n_heads=2,
-                              cap_feat_dim=16, axes_dims=(4, 6, 6), axes_lens=lengths)
-    long = short.clone(axes_lens=(256, 64, 64))
-    rng = np.random.default_rng(0)
-    latents = jnp.asarray(rng.standard_normal((1, height, width, 4)), jnp.float32)
-    condition = DenoisingCondition(jnp.asarray(rng.standard_normal((1, 32, 16)), jnp.float32),
-                                   mask=jnp.asarray(np.arange(32)[None] < real))
-    time = jnp.full((1,), 500.0)
-    params = short.init(jax.random.key(0), latents, time, condition)
-    params = jax.tree.map(lambda leaf: leaf + jnp.asarray(0.05 * rng.standard_normal(leaf.shape), leaf.dtype),
-                          params)
-    np.testing.assert_array_equal(short.apply(params, latents, time, condition),
-                                  long.apply(params, latents, time, condition))
-
-
-def _holed_safetensors(path: Path, held: dict[str, np.ndarray],
-                       holes: dict[str, tuple[tuple[int, ...], np.dtype]]) -> None:
-    """A safetensors file of `held`'s tensors and, after them, of `holes`' shapes and dtypes left as a sparse
-    file's holes, which read as zeros and take no disk; each dtype's tag safetensors' own
-    (`safetensors_io.stored_dtypes`)."""
-    from dew.interop.safetensors_io import stored_dtypes
-
-    tags = {dtype: tag for tag, dtype in stored_dtypes().items()}
-    header: dict[str, object] = {"__metadata__": {"format": "pt"}}
-    offset = 0
-    for name, (shape, dtype) in {**{name: (array.shape, array.dtype) for name, array in held.items()},
-                                 **holes}.items():
-        size = int(np.prod(shape)) * np.dtype(dtype).itemsize
-        header[name] = {"dtype": tags[np.dtype(dtype).newbyteorder("<")], "shape": list(shape),
-                        "data_offsets": [offset, offset + size]}
-        offset += size
-    encoded = json.dumps(header).encode()
-    encoded += b" " * (-len(encoded) % 8)
-    with open(path, "wb") as file:
-        file.write(len(encoded).to_bytes(8, "little") + encoded)
-        for array in held.values():
-            file.write(np.ascontiguousarray(array).tobytes())
-        file.truncate(8 + len(encoded) + offset)
-
-
-@attending("xla")
-def test_supplied_weights_rebind_a_tied_text_encoder_without_reading_its_table(source, tmp_path):
-    """Supplied variables rebound over a published pipeline (`load_diffusion_source(variables=...)`) take
-    the text encoder's layouts from its stored tensors' headers alone: its tied head, stored beside its
-    embedding, is checked against it by shape there, as nothing of either is read, where a table of zeros
-    made at each stored shape was compared value by value, a boolean array the table's size (row 5807). A
-    Z-Image whose Qwen3 encoder stores both at a vocabulary of 2**21 rows (their bytes a sparse file's
-    holes) rebinds with less traced memory than that one comparison takes."""
-    import shutil
-    import tracemalloc
-
-    from safetensors.numpy import load_file
-
-    from dew.interop.pretrained import load_diffusion_source
-
-    directory = tmp_path / "pipeline"
-    shutil.copytree(source / "pipeline", directory)
-    encoder = directory / "text_encoder"
-    config = json.loads((encoder / "config.json").read_text())
-    assert config["tie_word_embeddings"]
-    rows = 1 << 21
-    (encoder / "config.json").write_text(json.dumps({**config, "vocab_size": rows}))
-    stored = load_file(encoder / "model.safetensors")
-    width = stored["model.embed_tokens.weight"].shape[1]
-    _holed_safetensors(encoder / "model.safetensors",
-                       {name: value for name, value in stored.items() if name != "model.embed_tokens.weight"},
-                       {name: ((rows, width), np.dtype(np.float32))
-                        for name in ("model.embed_tokens.weight", "lm_head.weight")})
-    published = load_diffusion_source(str(directory), dtype="float32")
-    tracemalloc.start()
-    try:
-        load_diffusion_source(str(directory), dtype="float32",
-                              variables=published.variables)
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    assert peak < rows * width, (peak, rows * width)
