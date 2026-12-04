@@ -563,9 +563,12 @@ class FileStore:
         return max((int(name) for name in names if name.isdigit()), default=0)
 
     def current(self,key: str) -> tuple[int, Path, int]:
-        version=self.newest(key)
-        path=self.versions(key)/f'{version:0{WIDTH}d}'
-        return version,path,path.stat().st_size if version else 0
+        for _ in range(TRIES):
+            version=self.newest(key)
+            path=self.versions(key)/f'{version:0{WIDTH}d}'
+            size=path.stat().st_size if version else 0
+            if size or self.newest(key)==version:return version,path,size
+        raise Unavailable(f'{key}: its version changed during every read')
 
     def read(self,key: str,limit: int=MAX_BYTES) -> tuple[int,bytes | None]:
         for _ in range(TRIES):
@@ -662,27 +665,28 @@ class FileStore:
         try:
             if method == "GET" and not key and query and "list" in query:
                 page = json.dumps({"keys": self.listed(query["list"]), "cursor": None}).encode()
-                yield Reply(200, {}, FileBody(page, limit, "a listing"))
+                answer = Reply(200, {}, FileBody(page, limit, "a listing"))
             elif method=='HEAD':
                 version,_,size=self.current(key)
-                yield Reply(200,{'ETag':f'"{version}"','Content-Length':str(size)},None) if size else Reply(404,{},None)
+                answer = Reply(200,{'ETag':f'"{version}"','Content-Length':str(size)},None) if size else Reply(404,{},None)
             elif method=='GET':
                 version, data = self.read(key,limit)
                 if data is None:
-                    yield Reply(404, {}, None)
+                    answer = Reply(404, {}, None)
                 else:
                     tag = {"ETag": f'"{version}"', "Content-Length": str(len(data))}
-                    yield Reply(200,tag,FileBody(data,limit,f'GET {key}'))
+                    answer = Reply(200,tag,FileBody(data,limit,f'GET {key}'))
             elif method == "PUT":
                 self.written(key, body or b"", headers or {})
-                yield Reply(200, {}, None)
+                answer = Reply(200, {}, None)
             elif method == "DELETE":
                 self.written(key, b"", {})  # a tombstone keeps epochs monotonic across recreation
-                yield Reply(204, {}, None)
+                answer = Reply(204, {}, None)
             else:
                 raise Refused(f"the store answers no {method}")
         except OSError as error:
             raise Unavailable(f"{method} {key}: {error}") from error
+        yield answer
 
     def get(self, key: str, limit: int = MAX_BYTES, until: float | None = None) -> bytes | None:
         with self.request("GET", key, limit=limit, until=until) as reply:
