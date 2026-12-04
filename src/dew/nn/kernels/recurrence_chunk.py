@@ -55,6 +55,7 @@ from dew.nn.programs import holes
 from dew.nn.residuals import recomputed_memory, recurrence_output
 from dew.nn.sharding import (
     HEADS,
+    explicit_spec,
     grouped_heads,
     manual_map,
     placed_like,
@@ -1215,6 +1216,25 @@ def _walk_once(facts: tuple, *, width: int, recomputed: bool, held: int, context
     return run
 
 
+def _mapped_alike(trees: tuple) -> tuple:
+    """`trees`' arrays with the two axes the walk maps (`walk`'s `each`: rows, then heads) placed as the
+    first array an Explicit axis splits places them, the rest whole, where one does; else as they are. A
+    map takes its mapped axes only where every operand places them alike: a Mamba-2 layer's rows split over
+    "data" beside a seed or resets made whole failed its training step in the map (row 15340)."""
+    arrays = [x for x in jax.tree.leaves(trees) if getattr(x, "ndim", 0) >= 2]
+    placed = next(filter(None, map(explicit_spec, arrays)), None)
+    if placed is None:
+        return trees
+
+    def alike(x):
+        if getattr(x, "ndim", 0) < 2:
+            return x
+        spec = P(*placed.spec[:2], *(None,) * (x.ndim - 2))
+        return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, spec))
+
+    return jax.tree.map(alike, trees)
+
+
 def _rows_local(walk, like):
     """`walk` (`_walk_once`'s, its operands and memories each a row's first) on each device's own rows where
     an Explicit axis splits the call's (`like`'s, `dew.nn.sharding.rows_spec`), else `walk` itself: a forked
@@ -1382,20 +1402,26 @@ def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0
     def walking(operands, h):
         # Every row's most segments outside the rows' map, the walk's skip a conditional, not a select.
         segments = most_segments(h, added, turned)
-        return each(functools.partial(walking_one, segments=segments))(operands, h)
+        return each(functools.partial(walking_one, segments=segments))(*_mapped_alike((operands, h)))
 
     def adjoint(entering, primals, cotangent, live):
         operands, h = primals
         segments = most_segments(h, added, turned)
-        d_operands, d_h = each(functools.partial(adjoint_one, segments=segments))(operands, h, entering,
-                                                                                    *cotangent)
+        d_operands, d_h = each(functools.partial(adjoint_one, segments=segments))(
+            *_mapped_alike((operands, h, entering, *cotangent)))
+        # Each cotangent placed as its primal is (the map placed them alike, `_mapped_alike`).
+        d_operands = {name: placed_like(d, operands[name]) for name, d in d_operands.items()}
+        d_h = jax.tree.map(lambda d, primal: d if d is None else placed_like(d, primal), d_h, h,
+                           is_leaf=lambda d: d is None)
         # A reset's booleans take no cotangent (never `live`), held in their place.
         whole = jax.tree.leaves(({**operands, **d_operands}, d_h))
         return tuple(whole[index] for index in live)
 
+    def replayed(operands, h):
+        return each(replayed_one)(*_mapped_alike((operands, h)))
+
     return contracted("test_the_chunked_delta_rule_holds_every_order")(
-        generation.linear_tangent(walking, adjoint, each(replayed_one), kind=Protected(),
-                                  live_cotangents=True))
+        generation.linear_tangent(walking, adjoint, replayed, kind=Protected(), live_cotangents=True))
 
 
 def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,
