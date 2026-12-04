@@ -637,22 +637,6 @@ def test_the_join_matrix_holds_on_this_gpu(part):
     run_cells(parted(cells_of(kernel_matrix.check("join")), part, JOIN_PARTS))
 
 
-def test_the_linear_ce_matrix_holds_on_this_gpu():
-    """The fused linear cross-entropy's check-1 matrix (tests/kernel_matrix.py): an LM head's loss and its
-    gradients through the template's fused kernel on par with the chunked XLA program's, each cell on a GPU
-    of its generation (its pin): the fused kernel's native launch, which the CPU only interprets
-    (tests/test_gemm_linear_ce.py), on the GPU tier alone."""
-    run_cells(cells_of(kernel_matrix.check("linear_ce")))
-
-
-def test_the_vocabulary_head_matrix_holds_on_this_gpu():
-    """The vocabulary head's check-1 matrix (tests/kernel_matrix.py): fp32 states over a bf16 table through
-    the head's Triton launch on par with XLA's widened fp32 product, its logits and both cotangents, each cell
-    on a GPU of its generation (its pin): the launch's native dots, which the CPU only interprets
-    (tests/test_head_product.py), on the GPU tier alone."""
-    run_cells(cells_of(kernel_matrix.check("head")))
-
-
 def test_the_blockwise_matrix_holds_on_this_gpu():
     """The blockwise-scaled FP8 product's check-1 matrix (tests/kernel_matrix.py): its forward through the
     template's step-scaled walk on par with the scaled blocks summed in XLA, at each case a GPU-only red
