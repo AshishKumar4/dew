@@ -141,3 +141,70 @@ def test_a_saved_run_records_its_widths_and_a_server_of_it_compiles_its_passes_u
     server = ScoringServer.from_task(*today.scoring())
     assert server.programs and server.programs == today.pass_shapes
     assert not ScoringServer.from_task(*before.scoring()).programs
+
+
+@attending("xla")
+def test_a_release_stating_no_sharing_serves_its_questions_over_one_copy_of_its_state(tmp_path):
+    """A release whose layout states no sharing (as one written before rows shared a state), over a backbone
+    and head that read each question as its own row (a tiny Qwen3.5's letter readout), serves a request's
+    questions over one copy of its state (`Decide.of`, `shared_for`): the rows a task built in code lays,
+    answered bit for bit as the release that states that sharing; one that states a question a row keeps it
+    (row 15393)."""
+    from dataclasses import replace
+
+    from real_tokenizers import backbone_reading, real_tokenizer
+
+    from dew.decision.head import LabelReadout
+    from dew.decision.layout import Labels, Specials, default_layout
+    from dew.decision.model import DecisionModel
+    from dew.decision.sources import PretrainedDecision
+    from dew.interop.pretrained import Pretrained
+
+    tokenizer = real_tokenizer("gpt2")
+    source = Pretrained.load(backbone_reading("gpt2", tmp_path / "backbone"), dtype="float32")
+    width, dtype = DecisionModel.head_size(source.model)
+    layout = replace(default_layout(causal=True, one_question=True), labels=Labels(), max_len=256)
+    objective = DecisionObjective(source, tokenizer=tokenizer, specials=Specials.of(tokenizer), layout=layout,
+                                  head=LabelReadout(features=width, label_ids=(), dtype=dtype, count=3))
+    built = Decide(objective.model, objective.init(jax.random.key(0)), objective.stated, objective.tokenizer,
+                   objective.specials)
+    questions = {name: Choice(f"Which {name}?", ["billing", "technical", "sales"])
+                 for name in ("team", "queue", "owner")}
+    request = [("we were billed twice and the site is down", questions)]
+    stating = PretrainedDecision.of(built)
+    served = Decide.of(replace(stating, layout=objective.stated))
+    assert served.rows(request) == built.rows(request)
+    [[shared]] = served.rows(request)
+    assert len(shared.questions) == len(questions)
+    answers, stated = served(*request[0]), Decide.of(stating)(*request[0])
+    for name in questions:
+        np.testing.assert_array_equal(answers[name].probabilities, stated[name].probabilities)
+    apart = Decide.of(replace(stating, layout=replace(objective.stated, shared_state=1)))
+    assert [len(row.questions) for row in apart.rows(request)[0]] == [1] * len(questions)
+
+
+@attending("xla")
+def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(decide):
+    """A scoring server of a known offline workload (`Decide.scoring`'s `known`) compiles the programs of the
+    shapes its bodies' passes take (`planned_shapes`), none of the rest of the default ladder, which a
+    server of unknown traffic compiles whole (`pass_shapes`); it answers each body as that server does
+    (row 15396)."""
+    from dataclasses import replace
+
+    from dew.decision import Question
+
+    bodies = [REQUEST, {**REQUEST, "state": "Is the site down?"}]
+    asked = [(body["state"], {name: Question.from_wire(wire) for name, wire in body["questions"].items()})
+             for body in bodies]
+    options = max(len(question.options) for _, questions in asked for question in questions.values())
+    task = replace(decide, budget=replace(decide.budget, options=options))
+    rows = [row for rows in task.rows(asked) for row in rows]
+    online = ScoringServer.from_task(*task.scoring())
+    known = ScoringServer.from_task(*task.scoring(known=bodies))
+    assert online.programs == task.pass_shapes
+    assert known.programs == task.planned_shapes(rows) and set(known.programs) < set(online.programs)
+    futures = [[server.submit(body) for body in bodies] for server in (online, known)]
+    for server in (online, known):
+        server.run()
+    for each, again in zip(*futures, strict=True):
+        assert each.result() == again.result()
