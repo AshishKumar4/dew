@@ -5,7 +5,10 @@ are the verdict, runs none of them: the file carries no `kernel` mark."""
 
 import dataclasses
 import functools
+import json
 import os
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -753,6 +756,84 @@ def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(gen
             + [f"{record['name']} reads no kernel of its own" for record in found
                if not record["kernels"] or any(kernel["unread"] for kernel in record["kernels"])])]
     assert not failed, "\n".join(failed)
+
+
+ALIKE_BUILDS = """
+import dataclasses, json, sys
+import kernel_compile as kc
+import test_kernel_configs as configs
+from dew.nn.kernels.templates import report
+
+traced, lowered_for = [], kc.lowered_for
+
+
+def counting(*args, **kwargs):
+    traced.append(True)
+    return lowered_for(*args, **kwargs)
+
+
+def second(found):
+    [(build, run)] = found[0]["builds"].items()
+    kernels = [[kernel["kernel"], kernel["registers"], kernel["spilled"], kernel["cap"]]
+               for kernel in run["kernels"]]
+    return {"build": build, "lowered": run["lowered"], "first": found[0]["lowered"], "same": "same" in run,
+            "certifications": run["certifications"], "kernels": kernels, "models": run["stated_models"],
+            "traced": len(traced)}
+
+
+kc.lowered_for, alike, remade = counting, kc._judged_alike, kc._Rebuilt._assembled
+out = {}
+with report.refusals():
+    [case] = [each.case for each in configs._gate_cases("sm90", "forward")[:1]]
+    # Every build traced, as before the shortcut; then the shortcut's.
+    kc._judged_alike = lambda *_: None
+    out["traced"] = second(kc._compiled_here([case], "sm90"))
+    kc._judged_alike = alike
+    traced.clear()
+    out["alike"] = second(kc._compiled_here([case], "sm90"))
+    # The second build's assembler planted to refuse the first kernel it judges (its first certification's).
+    planted = set()
+
+    def refusing(self, module, binary):
+        made = remade(self, module, binary)
+        if made.kind == "mosaic_gpu" and module is not None and module in (planted or {module}):
+            planted.add(module)
+            return dataclasses.replace(made, spilled=64)
+        return made
+
+    kc._Rebuilt._assembled = refusing
+    traced.clear()
+    out["planted"] = second(kc._compiled_here([case], "sm90"))
+print(json.dumps(out))
+"""
+"""One of the H100 gate's forward cases compiled in a fresh process three ways
+(`kernel_compile._compiled_here`, its second CUDA build's record and how many times the case was traced):
+with every build tracing, with the shortcut (`_judged_alike`), and with the second build's assembler planted
+to refuse the first kernel it judges."""
+
+
+@COMPILES_ON_CPU
+@lowers("sm90")
+def test_a_build_holding_the_first_builds_verdicts_selects_its_program_untraced():
+    """A case's second CUDA build, its assembler holding every verdict the first build's certifications held,
+    selects the first build's program traced once (`kernel_compile._judged_alike`): its record, its program,
+    its certifications' verdicts and each kernel's registers, spills and cap, is the one tracing it again
+    makes, whose program the first build's lowering digest already named (no build-dependent input but
+    its verdicts reaches a derivation: `_judged_alike`'s audit). Where that assembler refuses a kernel the
+    first's held, the build traces again and steps: its certifications hold the refusal and its program is
+    another (the owner's 70% cut, BIBLE §7: the gate traced each case once a build)."""
+    run = subprocess.run([sys.executable, "-c", ALIKE_BUILDS], capture_output=True, text=True,
+                         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=1500)
+    assert run.returncode == 0, run.stderr[-3000:]
+    out = json.loads(run.stdout.splitlines()[-1])
+    traced, alike, planted = out["traced"], out["alike"], out["planted"]
+    assert (traced["traced"], alike["traced"], planted["traced"]) == (2, 1, 2), out
+    assert traced["same"] and traced["lowered"] == traced["first"], traced
+    assert {key: value for key, value in alike.items() if key != "traced"} == {
+        key: value for key, value in traced.items() if key != "traced"}, (alike, traced)
+    refused = [certified for certified in planted["certifications"]
+               if any(verdict for *_, verdict in certified["kernels"].values())]
+    assert refused and not planted["same"] and planted["lowered"] != planted["first"], planted
 
 
 GATHERED_ON_A_B200 = {
