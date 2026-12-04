@@ -753,8 +753,12 @@ def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(gen
         # derivation, nor by another form's (`report.refusals`).
         with report.refusals():
             cases = [each.case for each in _gate_cases(generation_name, form)]
+            # A plain form's every consumer count (the family's contract): a crossed form's code its plain
+            # form's crossed with a dtype, hook, pair or sum, which a consumer count crosses as it does the
+            # plain form's (`CROSSED_FORMS`' rule).
             contract = ([each.case for each in _contract_cases(generation_name, form)]
-                        if _family_first(generation_name) and form in _family_forms(generation_name) else [])
+                        if _family_first(generation_name) and form in PLAIN_GATE_FORMS
+                        and form in _family_forms(generation_name) else [])
             # The contract's witnesses first, each its own kernels' first compile in the process, whose
             # reports the gate reads (Mosaic compiles a module once a process); the gate's launches then
             # certify as they trace.
