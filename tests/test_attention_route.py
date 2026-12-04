@@ -49,7 +49,7 @@ from dew.nn.inputs import counted_places
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import attention as template, attention_route
 from dew.nn.kernels.templates.hooks import Hook, Side
-from dew.nn.precision import Numerics
+from dew.nn.numerics import Numerics
 
 HEADS, KV_HEADS, WIDTH = 4, 2, 32
 
@@ -343,7 +343,7 @@ def test_a_call_named_onto_the_template_lowers_for_a_gpu(name, differentiated, f
 
     from dew.nn.kernels.generation import run_precision
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
     from dew.telemetry.instrumentation import PALLAS
     generation_name, dtype, width, causal, biased = LOWERED[name]
     shape = jax.ShapeDtypeStruct((1, 512, 2, width), dtype)

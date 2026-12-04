@@ -4,6 +4,7 @@ and quantizes their activation at the hidden activation's delayed tensor scale a
 (`gemm.nvfp4_block_finished`, `quantized.nvfp4_epilogue`), bitwise the projections apart at the same
 scales."""
 
+
 import contextlib
 
 import jax

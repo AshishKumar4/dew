@@ -1227,7 +1227,7 @@ def test_recurrence_recognition_guards_range_tracers_tokens_and_training_vjp():
     overflow), handles closed-over outer tracers without `TracerArrayConversionError`, skips effect-free
     token-carry scans, and leaves forward-only forced Mosaic training routes intact so `jax.vjp` succeeds."""
     import dew
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
 
     seq, batch, hv, dk, dv = 64, 1, 2, 64, 64
     std_shapes = (

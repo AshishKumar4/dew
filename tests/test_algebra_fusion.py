@@ -14,7 +14,7 @@ from generation_support import lowers
 from dew import _facts, algebra
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import report
-from dew.nn.precision import Numerics
+from dew.nn.numerics import Numerics
 
 
 def draw(seed: int = 7):

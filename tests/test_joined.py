@@ -147,7 +147,7 @@ def test_a_delta_nets_gates_joined_under_a_recipe_are_as_exact_as_apart_from_flo
     where both are (NVFP4's 16), runs them apart (train 928 F1: joined, MXFP8 took the gates' product
     on the GPUs whose cells join them); where the recipe takes neither and not their join (the blockwise
     recipe's 128-wide blocks), they join, one dot fewer."""
-    from dew.nn.precision import NUMERICS_PRESETS, projection_role
+    from dew.nn.numerics import NUMERICS_PRESETS, projection_role
 
     numerics = next(each for each in NUMERICS_PRESETS.values()
                     if each.low_precision is not None and each.low_precision.recipe == recipe)

@@ -67,48 +67,15 @@ from dew.nn.division import (
 )
 from dew.nn.float_bits import exact_power2, split_bits, two_factor_reach, whole_power2, widened_exactly
 from dew.nn.nested import nested
-
-# A run's numerics, which its callers read here as before they had a module of their own (`dew.nn.numerics`).
-from dew.nn.numerics import (
-    ACCURATE as ACCURATE,
-    DTYPE_PRESETS as DTYPE_PRESETS,
-    FP8 as FP8,
-    MATMUL_PRECISIONS as MATMUL_PRECISIONS,
-    MXFP8 as MXFP8,
-    NUMERICS_PRESETS as NUMERICS_PRESETS,
-    NVFP4 as NVFP4,
-    PROJECTION_ROLES as PROJECTION_ROLES,
-    Dtypes as Dtypes,
-    LowPrecision as LowPrecision,
-    Numerics as Numerics,
-    RecipeRefused as RecipeRefused,
-    numerics_of as numerics_of,
-    output_dtype as output_dtype,
-    projection_role as projection_role,
-    recipe_role as recipe_role,
-    refuse_recipe as refuse_recipe,
-)
 from dew.nn.programs import canonical_precision, equations, own_preset
 from dew.nn.sharding import explicit_spec
 
 __all__ = [
-    "ACCURATE",
-    "DTYPE_PRESETS",
     "EXACT_FLOAT32",
-    "FP8",
     "FP32_SUMS",
     "L2NORM_EPS",
-    "MATMUL_PRECISIONS",
-    "MXFP8",
-    "NUMERICS_PRESETS",
-    "NVFP4",
-    "PROJECTION_ROLES",
     "ROUNDING_STREAM",
     "WIDE_CPU_ARITHMETIC",
-    "Dtypes",
-    "LowPrecision",
-    "Numerics",
-    "RecipeRefused",
     "accumulated",
     "activation_and_slope",
     "added_to",
@@ -146,15 +113,11 @@ __all__ = [
     "iteration_dtype",
     "l2_squares",
     "l2norm",
-    "numerics_of",
     "operand_precision",
     "paired_sum",
     "precision_names",
     "products_dtype",
-    "projection_role",
     "ragged",
-    "recipe_role",
-    "refuse_recipe",
     "rms_statistics",
     "rms_weighted",
     "rounded_operand",

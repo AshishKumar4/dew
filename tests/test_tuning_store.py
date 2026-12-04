@@ -21,7 +21,7 @@ from tuned import recorded
 from dew import _cache
 from dew.nn.kernels import generation, norm_swiglu, tuning
 from dew.nn.kernels.templates import attention, report
-from dew.nn.precision import Numerics
+from dew.nn.numerics import Numerics
 from dew.telemetry import compiles
 
 
