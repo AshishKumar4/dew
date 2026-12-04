@@ -521,6 +521,9 @@ def triton_lowerings() -> None:
         lambda *args, call_jaxpr, **_: eval_jaxpr(call_jaxpr, (), *args), multiple_results=True))
 
 
+triton_lowerings()
+
+
 def _evaluating() -> bool:
     """Whether a call here runs eagerly: the current trace is JAX's own evaluation (`jax.core.eval_context`'s)
     and not a trace that records a program (a jit's, a `make_jaxpr`'s, a transform's), whatever the
