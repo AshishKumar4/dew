@@ -92,8 +92,11 @@ of the source, whose tree holds none (`.gitignore`)."""
 
 
 def directory() -> str:
-    """Where the entries a process writes are, in Dew's cache, read before the read-only ones (`shipped`)."""
-    return os.path.join(dew_cache_dir(), "algebra", "derived")
+    """Where the entries a process writes are, read before the read-only ones (`shipped`): `DEW_DERIVED_DIR`
+    where it is set (a store many processes and machines share, each entry written whole by its one rename,
+    `written`: two writers of one name write one record, its key every input of its derivation), else Dew's
+    cache's."""
+    return os.environ.get("DEW_DERIVED_DIR") or os.path.join(dew_cache_dir(), "algebra", "derived")
 
 
 def shipped() -> str:
