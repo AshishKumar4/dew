@@ -543,8 +543,10 @@ def main() -> int:
             given = json.loads(args.planned.read_text())["include"]
             print(json.dumps({"include": narrowing.narrowed(given, taken)}))
             return 0
-        print(json.dumps({"include": plan(args.target, json.loads(args.timings.read_text())
-                                          if args.timings.is_file() else {}, census=args.census)}))
+        impact: dict = {}
+        entries = plan(args.target, json.loads(args.timings.read_text()) if args.timings.is_file() else {},
+                       census=args.census, key_impact=impact)
+        print(json.dumps({"include": entries, "key_impact": impact}))
         return 0
     if args.split == COLLECT:
         return collect(args.python, args.tests.split(), args.out, args.deadline)

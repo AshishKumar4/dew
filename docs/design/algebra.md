@@ -1005,6 +1005,12 @@ actual capacity still governs which compiler and training plans fit; it is not c
 
 ### 6.6 Saturation
 
+The engine's e-graph is one module (`dew.algebra.engine`): its graph made fresh for each saturation, a
+region's terms and facts stated in it, its sets run to their limits and its forms extracted, each saturation's
+report (`AlgebraReport`) beside them. The program pass (§6.7) and the derivations (§6.9) each saturate through
+it, and it imports neither the pass nor the kernels' report (`dew.algebra.records` holds what the algebra
+records, §6.8).
+
 ```python
 @dataclass(frozen=True)
 class Saturation:
@@ -1025,7 +1031,7 @@ class Saturation:
   benchmark_step's cpu-smoke steps) reached either of 64 and 4, the largest using under a quarter of each,
   and none priced lower at four times both (`SATURATION`'s receipt). At dev time they are measured on the
   declarations when the generator resumes. They are re-measured when a set changes.
-- A scan's two derivations stop at the same limits (`Saturation.sized`, `program.run_within`): the token
+- A scan's two derivations stop at the same limits (`Saturation.sized`, `engine.run_within`): the token
   programs' affine form and the chunk's forms each saturate within `growth` times the rows their e-graph holds
   as registered and `depth` times their longest chain. Measured over the shipped scans' declarations (the scan,
   join, recurrence and Kimi Linear tests' 164 derivations, as this sizing landed): the fullest graph reached 613
@@ -1038,7 +1044,7 @@ class Saturation:
 - The e-graph runs with one thread and is built in equation order, so the same input gives the same output in any
   process (§3).
 - Each saturation (a derivation's, a window's, a carry's, a price's, a recognition's) runs on an e-graph
-  holding no term or fact of another (`program.fresh_graph`): an e-graph of its thread's with the block's rule
+  holding no term or fact of another (`engine.fresh_graph`): an e-graph of its thread's with the block's rule
   sets declared, taken for the block (a block within it prepares its own), pushed and popped after it,
   dropped where a block raises and after `BLOCKS_HELD` blocks (egglog's pop keeps each run's report on the
   graph it returns to), the thread's `IDLE_HELD` latest kept between blocks. Declaring every rule of every
@@ -1047,19 +1053,20 @@ class Saturation:
 ### 6.7 The program pass
 
 ```python
-def rewritten_program(closed: jax.extend.core.Jaxpr, *, saturation: Saturation) -> jax.extend.core.Jaxpr: ...
+def rewritten_program(closed: jax.extend.core.Jaxpr, *, saturation: Saturation = SATURATION
+                      ) -> jax.extend.core.Jaxpr: ...
     # a jit's own trace at the compile point, rewritten where the switch is on, its regions written as
     # Dew's kernels where they take them (§2's fusion and recognition); the same inputs, outputs, avals and
     # shardings, and `closed` itself where neither changes it (the numerics read from the trace context, the
     # prices from `cost.target`)
 
-def rewritten(fn: Callable, *, saturation: Saturation, static_argnums=None, static_argnames=None,
-              kernels: bool = False) -> Callable: ...
+def rewritten(fn: Callable, *, saturation: Saturation = SATURATION, static_argnums=None,
+              static_argnames=None, kernels: bool = False) -> Callable: ...
     # fn traced over its dynamic arguments, its static ones bound first as jit binds them, rewritten by the
     # rules and evaluated, its outputs' pytree as fn's; with `kernels`, the compile point's own setting, its
     # regions are written as Dew's kernels too, as the seam's are, which a program a kernel itself traces
-    # (a fused prologue's producer, a score hook) never is; `dew.algebra.rewritten` and
-    # `dew.algebra.rewritten_program` bind `SATURATION`
+    # (a fused prologue's producer, a score hook) never is; at `SATURATION` unless a caller gives its own
+    # (`dew.algebra.rewritten`, `dew.algebra.rewritten_program`)
 
 @dataclass(frozen=True)
 class Passes:                         # dew._cache
@@ -1123,7 +1130,8 @@ class Rewrite:                        # one region's
 ### 6.8 The report
 
 `AlgebraReport` joins the one kernel report (`dew.nn.kernels.templates.report.rewrites`), beside the kernels'
-misses, as each program traces; a relowering's rewrites join it only where its replacement compiles. A compiled
+misses, as each program traces, recorded by the algebra (`dew.algebra.records`), whose records the report reads
+and scopes; a relowering's rewrites join it only where its replacement compiles. A compiled
 step records its search's rewrites with its kernels (`StepCompiled.plan`'s `kernels`: its `rewrites`, and
 beside them `passes`, the seconds of each traced program's whole pass, `report.passes`). It is one record a
 region the pass read (`report.rewrites`), each holding:
@@ -1326,7 +1334,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   (`derive._classed`). A class is its region's structure with each extent past one a symbol and what a
   derivation reads of the sizes beside it (`derive._shape_of`): each extent's power of two (`rules.log2_of`),
   the order of their values, each reduction's length's power and whether it counts exactly, each product's
-  contracted length's power and whether it is at most 256 (`program.reduced`, `program.contracted`, the facts'
+  contracted length's power and whether it is at most 256 (`engine.reduced`, `engine.contracted`, the facts'
   own), and every other value as it is (an extent of none or one, a literal, a bound, a captured constant a
   host holds) beside what every derivation reads (`derive.context`, 64-bit values and JAX's promotion modes
   among it); every rule reads an extent only as that (equal to another, ordered, its power), so forms derived

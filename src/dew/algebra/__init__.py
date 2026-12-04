@@ -18,69 +18,42 @@ one change to the templates' resources, train 1107 to 1108)."""
 
 from __future__ import annotations
 
-import functools
 import importlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from types import ModuleType
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from jax.extend.core import Jaxpr
-
-    from dew.algebra import cost, derive, error, forms, program, rules, scan, terms
+    from dew.algebra import cost, derive, engine, error, forms, program, rules, scan, terms
     from dew.algebra.derive import Reduction
+    from dew.algebra.engine import SATURATION, AlgebraReport, Saturation
     from dew.algebra.forms import Derived, Refused
-    from dew.algebra.program import AlgebraReport, Rewrite, Saturation, passes
+    from dew.algebra.program import Rewrite, passes, rewritten, rewritten_program
     from dew.algebra.scan import Scan
 
-    SATURATION: Saturation
-    rewritten: functools.partial[Callable]
-    rewritten_program: functools.partial[Jaxpr]
-
-_SUBMODULES = frozenset({"cost", "derive", "error", "forms", "program", "rules", "scan", "terms"})
+_SUBMODULES = frozenset({"cost", "derive", "engine", "error", "forms", "program", "rules", "scan", "terms"})
 """The submodules the package names (`__all__`), each imported where it is first read."""
 
-_NAMED = {"Reduction": "derive", "Derived": "forms", "Refused": "forms", "AlgebraReport": "program",
-          "Rewrite": "program", "Saturation": "program", "passes": "program", "Scan": "scan"}
-"""Each name the package re-exports, by the submodule that defines it."""
+_NAMED = {"Reduction": "derive", "Derived": "forms", "Refused": "forms", "AlgebraReport": "engine",
+          "SATURATION": "engine", "Saturation": "engine", "Rewrite": "program", "passes": "program",
+          "rewritten": "program", "rewritten_program": "program", "Scan": "scan"}
+"""Each name the package re-exports, by the submodule that defines it: the engine's limits (`SATURATION`,
+§6.6) and the program pass at them (`rewritten`, a function with its program rewritten; `rewritten_program`,
+a jit's own trace of a program, rewritten) among them."""
 
 
-class _Limited(NamedTuple):
-    """The engine's limits (§6.6) and the rewrite at them (`_limited`)."""
-
-    SATURATION: Saturation
-    rewritten: functools.partial[Callable]
-    rewritten_program: functools.partial[Jaxpr]
-
-
-@functools.cache
-def _limited() -> _Limited:
-    """The engine's limits (§6.6) and the rewrite at them. `SATURATION`: above every compile-time fixpoint
-    measured, none of the 756 windows of a UNet's fsdp2 x tensor2 matrix cell and benchmark_step's cpu-smoke
-    steps reached either limit, the largest using under a quarter of each, and none gained at four times
-    both (row 4010). `rewritten`: `program.rewritten` at them, a function with its program rewritten.
-    `rewritten_program`: `program.rewritten_program` at them, a jit's own trace of a program, rewritten."""
-    program = importlib.import_module(f"{__name__}.program")
-    saturation = program.Saturation(growth=64, depth=4)
-    return _Limited(saturation, functools.partial(program.rewritten, saturation=saturation),
-                    functools.partial(program.rewritten_program, saturation=saturation))
-
-
-def __getattr__(name: str) -> ModuleType | type | Saturation | functools.partial | Callable[..., Iterator]:
+def __getattr__(name: str) -> ModuleType | type | Saturation | Callable:
     """`name` of the package, loaded where it is first read and held from then on, so each read after the
     first is the same object (the module's own attribute)."""
     if name in _SUBMODULES:
         return importlib.import_module(f"{__name__}.{name}")
-    if name in _NAMED:
-        found = getattr(importlib.import_module(f"{__name__}.{_NAMED[name]}"), name)
-    elif name in _Limited._fields:
-        found = getattr(_limited(), name)
-    else:
+    if name not in _NAMED:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    found = getattr(importlib.import_module(f"{__name__}.{_NAMED[name]}"), name)
     globals()[name] = found
     return found
 
 
 __all__ = ["SATURATION", "AlgebraReport", "Derived", "Reduction", "Refused", "Rewrite", "Saturation", "Scan",
-           "cost", "derive", "error", "forms", "passes", "program", "rewritten", "rewritten_program", "rules",
-           "scan", "terms"]
+           "cost", "derive", "engine", "error", "forms", "passes", "program", "rewritten",
+           "rewritten_program", "rules", "scan", "terms"]

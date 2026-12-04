@@ -20,7 +20,7 @@ from egglog import DagCostModel, EGraph
 from dew._cache import ALGEBRA
 from dew.algebra.extract import Level
 from dew.algebra.rules import BOUND_AS, CONTRACTED, dtype as dtype_fact, param_dtype, shape
-from dew.algebra.terms import RESCALE, Region, Term, args_of, integer, key, text
+from dew.algebra.terms import RESCALE, Region, Term, args_of, integer, integers, key, text
 from dew.nn import programs
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import cost as kernel_cost
@@ -59,7 +59,7 @@ def shape_of(graph: EGraph, term, held: dict | None = None) -> tuple[int, ...] |
     if held is not None and named in held:
         return held[named]
     known = graph.lookup_function_value(shape(term))
-    found = None if known is None else tuple(integer(size) for size in known.value)
+    found = None if known is None else integers(known)
     if held is not None:
         held[named] = found
     return found
