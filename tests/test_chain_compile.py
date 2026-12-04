@@ -1,13 +1,12 @@
-"""Execution overrides, independent held readers and independently cycling corpora."""
+"""The token rows saved positions read (`Tokens`), and nothing else: a saved read's plan states an external
+step by its class's path and its module's bytes (dew.data.plan's `StepIdentity`), so the positions main saved
+over these rows (test_step_phases' fixtures, saved_positions_support's) resume only while this module's
+bytes stand. Its tests were cut on 2026-12-03; edit it and those positions are refused."""
 
 import dataclasses
 
 import grain.python as grain
 import numpy as np
-
-from dew.data import Loading
-
-READ = Loading(workers=0, threads=1, read_buffer=2, worker_buffer=1)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -19,20 +18,3 @@ class Tokens(grain.MapTransform):
     def map(self, row):
         return {**row, "tokens": np.full(self.max_length, row["id"], np.int32),
                 "valid": np.arange(self.max_length) < row["length"]}
-
-
-@dataclasses.dataclass(frozen=True)
-class Counted:
-    """An objective's evaluation batch step, as a diffusion objective's caption encoding is one: each
-    batch's rows counted into a column, which only a step after the batch sees whole."""
-
-    def __call__(self, batch):
-        return {**batch, "rows": np.full(len(batch["id"]), len(batch["id"]), np.int32)}
-
-
-def held_rows():
-    return iter([{"id": np.int32(index)} for index in range(5)])
-
-
-def held_tokens():
-    return iter([{"text": np.array([1, 2, 3, 4, index % 4 + 1], np.int32)} for index in range(17)])
