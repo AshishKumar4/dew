@@ -2,6 +2,7 @@
 the inventory of files that still compare floats within a tolerance only shrinks."""
 
 import json
+import os
 import subprocess
 
 import pytest
@@ -201,12 +202,15 @@ def test_the_gate_compares_floats_and_scripts_outside_tests_and_tools_are_not_re
 def test_the_inventory_holds_a_file_at_its_count_and_only_shrinks(lint, tmp_path):
     """A file the inventory holds at its count passes; one that grew reports every comparison; one that
     shrank reports once, until the count comes down, and one with none left is told to remove its
-    entry. Each reading sees the inventory as it is then, in one process."""
+    entry. Each reading sees the inventory as it is then, in one process, its states of one size and one
+    modification time apart (two writes within a clock tick, CI's red)."""
     body = "import numpy as np, pytest\nnp.testing.assert_allclose(a, b)\nassert a == pytest.approx(b)\n"
 
     def findings(count, body=body):
         inventory = {"files": {"tests/test_case.py": {"comparisons": count, "lane": "Kernels"}}}
-        return list(lint.tolerances(_module(lint, tmp_path, "tests/test_case.py", body, inventory)))
+        module = _module(lint, tmp_path, "tests/test_case.py", body, inventory)
+        os.utime(tmp_path / lint.INVENTORY, ns=(1, 1))
+        return list(lint.tolerances(module))
 
     assert findings(2) == []
     assert len(findings(1)) == 2
