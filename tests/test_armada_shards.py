@@ -156,6 +156,22 @@ def test_a_plan_given_again_without_the_fleets_entries_and_those_entries_hold_ev
             ci.narrowing.narrowed(whole, part)
 
 
+def test_a_cold_plans_tasks_are_keyed_as_the_same_tasks_under_the_cache_on(ci, tmp_path, monkeypatch):
+    """A plan under the cache's 'cold' policy runs each row it keeps none of as 'on' does, so each of its
+    tasks is keyed as the same task under 'on' (`keyed`), and packs on what that task used: keyed apart,
+    none of a cold plan's 3,133 tasks matched a measured one (main 90109fc1ee5). 'off', which looks nothing
+    up, and the census keep keys of their own."""
+    site_checkout(tmp_path)
+
+    def keys(policy: str, census: bool = False) -> list[str]:
+        monkeypatch.setenv("DEW_TEST_CACHE", policy)
+        return sorted(entry["key"] for entry in ci.plan(30.0, {}, census=census))
+
+    assert keys("cold") == keys("on")
+    assert not set(keys("off")) & set(keys("on"))
+    assert not set(keys("on", census=True)) & set(keys("off"))
+
+
 def test_judges_sharing_a_later_map_are_one_site_taken_whole_or_refused_and_another_stays_apart(ci):
     """Two judges reading one later map hold one site between them: narrowing takes it only with both judges
     and every map either reads, refusing any part, while a site of its own stays wholly on the other side."""
@@ -181,10 +197,10 @@ def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_wai
     shards(units=20, per_task=8) of at most 8 of its 20 units, none later, each its test's own group,
     `<test>.draws-<start>-<stop>`, and one judge waiting on them by their names, whose row is the site's,
     `<file>#<test>`; the file's own row sets the site aside, cut without its seconds and, unmeasured,
-    weighed at the target (no record weighs it, `packing.weights`). A map task weighs what armada measured
-    it at, else its units at the rate of the site's measured map tasks, else the target; the judge, its
-    row's pooling as armada measured it, else the target; a cold plan weighs them alike, the fleet's measure
-    being of the runs as they ran."""
+    weighed by an estimate, its other tests' record (`packing.estimated`). A map task weighs what armada
+    measured it at, else its units at the rate of the site's measured map tasks, else the target; the judge,
+    its row's pooling as armada measured it, else the target; a cold plan weighs them alike, the fleet's
+    measure being of the runs as they ran."""
     site_checkout(tmp_path, site)
     entries = [entry for entry in ci.plan(30.0, {}) if entry["python"] == "3.12"]
     check1 = site is SITE
@@ -192,7 +208,7 @@ def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_wai
     names = [ci.site_task("3.12", "tests/test_site.py", "test_site", span) for span in spans]
     assert [(entry["name"], entry["tests"], entry["split"], entry.get("rows"), entry.get("after"),
              entry["weight"], entry.get("later", False)) for entry in entries] == [
-        ("3.12-1", "tests/test_site.py", "", ["3.12:tests/test_site.py"], None, 30.0, False),
+        ("3.12-1", "tests/test_site.py", "", ["3.12:tests/test_site.py"], None, 1.0, False),
         *((name, "tests/test_site.py", f"test_site.draws-{start}-{stop}",
            [f"3.12:tests/test_site.py#test_site.draws-{start}-{stop}"], None, 30.0, check1 and start >= 4)
           for name, (start, stop) in zip(names, spans, strict=True)),
@@ -302,6 +318,43 @@ def test_a_file_cut_finer_than_its_measured_seconds_need_is_cut_afresh(ci, tmp_p
     assert groups(12, 20.0) == [80.0] * 3
     # Four groups of 60 s: within twice the three its seconds need, kept.
     assert len(groups(4, 60.0)) == 4
+
+
+def heavy_file_groups(ci, root: Path, rows: dict[str, float]) -> list[tuple[str, float]]:
+    """At a 100 s target, the 3.12 tasks of a file of twelve tests the record times at 10 s each, its rows'
+    seconds `rows`: each task's split and weight."""
+    written(root, {"test_heavy.py": "".join(f"def test_{index}():\n    pass\n" for index in range(12))})
+    (root / "tests/test_durations.json").write_text(json.dumps(
+        {f"tests/test_heavy.py::test_{index}": [10.0, None, 0] for index in range(12)}))
+    interpreter(root, "3.12")
+    return [(entry["split"], entry["weight"]) for entry in ci.plan(100.0, {"rows": rows})
+            if entry["python"] == "3.12" and entry["tests"] == "tests/test_heavy.py"]
+
+
+def test_a_file_whose_cut_some_groups_of_measured_is_that_cut_never_one_whole_task(ci, tmp_path):
+    """A file whose last cut's groups some went unmeasured (a red, killed or unrun group records nothing) is
+    weighed by the groups that ran, the rest imputed at the pace those ran their recorded tests
+    (`cuts.imputed_cut`), and keeps that cut, never one whole task at the target, which ran past the
+    15-minute cap (train b98ce365249: four whole files of cuts measured 11 of 16, 63 of 80 and 22 of 26)."""
+    # Three of four groups ran 60 s each, twice their 30 s record: the fourth's 30 s are 60 s at that pace.
+    rows = {f"3.12:tests/test_heavy.py#{group}/4": 60.0 for group in range(1, 4)}
+    assert heavy_file_groups(ci, tmp_path, rows) == [(f"{group}/4", 60.0) for group in range(1, 5)]
+
+
+def test_a_file_no_run_measured_is_cut_by_its_record(ci, tmp_path):
+    """A file no run of which has a row is weighed by its tests' recorded seconds and cut by them within the
+    target, not run whole at the target's weight (train b98ce365249: test_recurrence_forked_gate, recorded
+    809 s, ran whole past 1,600 s)."""
+    assert heavy_file_groups(ci, tmp_path, {}) == [("1/2", 60.0), ("2/2", 60.0)]
+
+
+def test_a_file_measured_whole_is_cut_at_its_pace_its_excess_no_group_setup(ci, tmp_path):
+    """A file one run measured whole at four times its tests' record is cut at that pace within the target:
+    one whole run cannot tell its setup from its pace, and charged to each group as setup, its excess weighed
+    every group past the target (test_recurrence_forked_gate: one whole run of 1,690 s over a record of
+    809 s planned as nine groups of 932 to 996 s)."""
+    cut = heavy_file_groups(ci, tmp_path, {"3.12:tests/test_heavy.py": 480.0})
+    assert [weight for _, weight in cut] == [80.0] * 6
 
 
 def test_a_sites_map_tasks_are_cut_by_their_setup_and_draws_apart_never_task_seconds_over_units(ci, tmp_path):

@@ -22,8 +22,9 @@ imports and compiles), which is what armada measured the file at beyond its
 tests' times in tests/test_durations.json, at the cut its rows were last timed
 at and shared among that cut's groups (`measured_cut`), so the file takes the
 fewest groups whose heaviest, setup included, holds to `target` (`cuts.split`). A file weighs armada's
-median of its last green runs, or its tests' sum in tests/test_durations.json where that is more
-(those runs may predate the file's current tests), else that sum scaled to armada, else the mean.
+estimate of its last green runs (dew-ops' `Timings.estimates`), whole or at a cut every group of which they
+measured; else an estimate (`estimated`): a cut some groups of which they measured, the rest imputed from
+tests/test_durations.json, or that record alone; else it runs alone.
 Each entry names its rows, one a file (or a file's group), so armada grades a task that leaves
 one out as not green, and armada queues the heaviest entries first.
 
@@ -429,9 +430,9 @@ def _sibling(name: str):
 
 # The definitions this file's code shares, by concern, each in a module of its own.
 packing = _sibling("packing")
-(recorded_tests, weights, measured_cut, APART, packed, PLACED, PLACED_FILES, policy,
+(recorded_tests, weights, measured_cut, estimated, APART, packed, PLACED, PLACED_FILES, policy,
  same_code, at_commit, borrowed) = (
-    packing.recorded_tests, packing.weights, packing.measured_cut, packing.APART,
+    packing.recorded_tests, packing.weights, packing.measured_cut, packing.estimated, packing.APART,
     packing.packed, packing.PLACED, packing.PLACED_FILES, packing.policy, packing.same_code,
     packing.at_commit, packing.borrowed)
 planning = _sibling("planning")
