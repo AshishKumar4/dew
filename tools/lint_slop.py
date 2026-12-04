@@ -2134,26 +2134,17 @@ def _duplicated(lineage: dict[str, frozenset[str]]) -> Iterator[tuple[str, str]]
                          f"having renamed it apart")
 
 
-PUBLISHED_SINCE = "56f716accaf06273e8f18fc5070c666cbb4c2aa2"
-"""Main's tip when SLOP020 began holding main's history step by step along its first parents (the owner's
-decision of 2026-12-04, row 15336's ratchet red): its history up to it was held commit by commit as it
-landed, and stands as held then (a lane's transient states among it, 62009f8a8's, no step of main's)."""
-
-
 def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
-    """SLOP020's inventory never loosens. With a `base` (main, in CI), HEAD's inventory is held to `base`'s
-    merge-base with HEAD, its net change (`_loosened`: a file renamed carries its entry, and only a reading
-    of the rule HEAD's own commits changed since `base` authorizes a count against it), whatever states its
-    commits passed through; and the base's own published steps, each step of its first parents after
-    `PUBLISHED_SINCE`, against its first parent alone, a landing merge's against main as it stood, so main
-    never loosens from one landing to the next (the owner's decision: main lands heads as merges, its first
-    parents its own states). With no `base`, every commit of HEAD's history whose inventory differs from a
-    parent's is held to that parent's, merges included (`--full-history`, no simplification): a merge to
-    its loosest parent's count, file by file, each parent's own raise judged at its own commit, and to
-    keeping one entry only once, however its parents renamed it (`_merge_loosens`, `_lineage`). Either
-    way the history starts at the commit that first made the inventory, which has no parent's to keep, and
-    no commit removes it once made. `--ratchet` runs it (CI's lint job); a shallow checkout, or one
-    without git, cannot hold the inventory, and it says so rather than passing."""
+    """SLOP020's inventory never loosens. HEAD's is held to `base`'s merge-base with HEAD (main's, in
+    CI), and every commit in HEAD's history whose inventory differs from a parent's, merges included
+    (`--full-history`, no simplification), to that parent's (`_loosened`), from the commit that first
+    made it on, which has no parent's to keep, and no commit removes it once made. A merge is held to
+    its loosest parent's count, file by file, each parent's own raise judged at its own commit, so a
+    merge that brings a count another branch raised is no loosening of its own; and to keeping one entry
+    only once, however its parents renamed it (`_merge_loosens`, `_lineage`). Only a
+    reading of the rule HEAD's own history changed since `base` authorizes a count against it.
+    `--ratchet` runs it (CI's lint job, on its whole history); a shallow
+    checkout, or one without git, cannot hold the inventory, and it says so rather than passing."""
     try:
         shallow = _git(checkout, "rev-parse", "--is-shallow-repository").strip() == "true"
         # The walk starts where the inventory was first made: the history before it holds none.
@@ -2166,12 +2157,6 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
         merged = _git(checkout, "merge-base", "HEAD", base).strip() if base else None
         # The commits HEAD's history adds to the base's: only their rereadings of the rule authorize.
         fresh = set(_git(checkout, "rev-list", "HEAD", f"^{merged}").split()) if merged else None
-        # The base's own steps along its first parents, past main's tip when they began to be held so (a
-        # history without that commit, a repository of its own, held whole).
-        since = subprocess.run(["git", "cat-file", "-e", f"{PUBLISHED_SINCE}^{{commit}}"], cwd=checkout,
-                               capture_output=True, check=False).returncode == 0
-        published = _git(checkout, "rev-list", "--first-parent", "--parents", merged, *before,
-                         *([f"^{PUBLISHED_SINCE}"] if since else []), "--", INVENTORY) if merged else ""
     except (subprocess.CalledProcessError, FileNotFoundError) as error:
         yield Finding(INVENTORY, 1, 1, "SLOP020", "holds the inventory to its history, which git cannot "
                       f"read here ({error}); run with the repository's history", Ratchet.UNREADABLE)
@@ -2187,12 +2172,8 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
     walked, grants = [], {}
     lineage = _lineage(checkout, [(line.split()[0], line.split()[1:])
                                   for line in filter(None, oldest_first.splitlines())])
-    # The base's published steps, each against its first parent alone; then HEAD's own commits against every
-    # parent, held where no base is given and read for their rereadings of the rule (`grants`) where one is.
-    steps = [(line.split()[:2], True) for line in filter(None, published.splitlines())]
-    steps += [(line.split(), fresh is None) for line in filter(None, listed.splitlines())
-              if fresh is None or line.split()[0] in fresh]
-    for (commit, *parents), held in steps:
+    for line in filter(None, listed.splitlines()):
+        commit, *parents = line.split()
         mine = _inventory_at(checkout, commit)
         # Per parent with an inventory, what the commit loosens against it; a merge loosens a count only
         # past them all.
@@ -2202,15 +2183,14 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
             if theirs is None:
                 continue
             if mine is None:
-                if held:
-                    walked.append(Finding(INVENTORY, 1, 1, "SLOP020", f"{commit[:9]} removes the inventory "
-                                          f"its parent {parent[:9]} kept; an empty inventory stays, as "
-                                          f"`files: {{}}`", Ratchet.REMOVES, commit[:9]))
+                walked.append(Finding(INVENTORY, 1, 1, "SLOP020", f"{commit[:9]} removes the inventory "
+                                      f"its parent {parent[:9]} kept; an empty inventory stays, as "
+                                      f"`files: {{}}`", Ratchet.REMOVES, commit[:9]))
                 continue
             granting = grants if fresh is None or commit in fresh else None
             found = _loosened(checkout, commit, parent, mine, theirs, grants=granting)
             loosened.append((parent, {name: (kind, text) for name, kind, text in found}))
-        if not loosened or not held:
+        if not loosened:
             continue
         against = ("its parent " if len(loosened) == 1 else "its parents ") + ", ".join(
             parent[:9] for parent, _ in loosened)
