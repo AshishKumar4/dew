@@ -777,7 +777,7 @@ class PackedDecode:
     and dtype known before, and an index of it (a layer's or an expert's row, a member's columns) a decode
     of it in turn: a packed bank (`NvFp4`) float32 by
     `packed_values`, a window (`Bf16Window`) bfloat16 once its format admits it, its planes read home first
-    (`dew._coordination.read_home`: a pool's export reads a leaf spanning its processes together, each
+    (`dew.collective.read_home`: a pool's export reads a leaf spanning its processes together, each
     process its whole; one on a mesh of some of the pool's processes read whole where it lives and refused
     where it does not, `read_home`). A row of its leading (stacked) axes is sliced from each plane before
     it is decoded, so an export decodes the row it writes, not the bank (`_rows`). The last row decoded is
@@ -842,7 +842,7 @@ class PackedDecode:
         return tuple(rows), ()
 
     def _row(self, rows: tuple[int, ...]) -> np.ndarray:
-        from dew._coordination import read_home
+        from dew.collective import read_home
         from dew.nn.kernels.formats import NvFp4
 
         if self.memo and self.memo[0][0] is self.leaf and self.memo[0][1] == rows:
