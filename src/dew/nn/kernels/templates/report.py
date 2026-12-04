@@ -979,7 +979,9 @@ class _Settlement:
 
 
 def _reporting() -> tuple:
-    """This context's `refusals` registry (None: the process's) and open `recording`s."""
+    """This context's `refusals` registry (None: the process's) and open `recording`s: what deferred work
+    records (refusals and misses), not the algebra's records' scope (`dew.algebra.records`), which no deferred
+    work records into; work that records a rewrite or a stored lookup carries that scope too."""
     return _SCOPE.get(), _RECORDING.get()
 
 
