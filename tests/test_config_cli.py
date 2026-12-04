@@ -232,3 +232,29 @@ def test_a_mapping_of_class_records_reads_from_one_flag_and_round_trips_its_reco
                                 "delay": Exponential(init_value=10.0, end_value=1.0, every=4)}
     assert _Schedules.from_dict(json.loads(json.dumps(config.to_dict()))) == config
     assert parse(_Schedules, []).schedules == {}
+
+
+def test_a_run_record_at_a_buckets_url_is_read_there_by_the_command_line(tmp_path, monkeypatch):
+    """`dew train gs://bucket/run/run.json` (and lower, profile and inspect, which read a run alike) reads
+    the record at that URL whole: the bucket here a local directory its URLs resolve to, the run read back
+    as the one saved there (row 15387: the URL was taken apart as a local path, gs:/bucket/...)."""
+    from etils import epath
+
+    import dew.config
+    from dew._cli.main import run_named
+    from dew.data import presets
+    from dew.data.sources.tokens import TokenFiles
+
+    run = dataclasses.replace(parse(LMRunConfig, ["--trainer.steps", "5"]),
+                              data=TokenFiles("d").pipe(presets.lm, None, seq_len=64, batch=8, pack=None))
+    run.save(str(tmp_path / "bucket" / "run"))
+    local = epath.Path
+
+    def bucket(path):
+        # A gs:// URL resolves into the local bucket; any other path is the filesystem's.
+        text = str(path)
+        return local(tmp_path / "bucket" / text.removeprefix("gs://bucket/")) if text.startswith("gs://") \
+            else local(text)
+
+    monkeypatch.setattr(dew.config.epath, "Path", bucket)
+    assert run_named("gs://bucket/run/run.json", ()).record() == run.record()
