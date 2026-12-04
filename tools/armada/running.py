@@ -32,16 +32,16 @@ if TYPE_CHECKING:
 def targeted(python: str, arguments: list[str], report: Path, tests: Sequence[str] = (),
              split: str = "") -> int:
     """pytest's exit status on `arguments` (files, node ids and options) and `tests` in `split`'s group, run
-    as a CI task runs them (`session.pytest_run`, `selection`, `site_environment`): a lane's targeted run
+    as a CI task runs them (`invocation.pytest_run`, `selection`, `site_environment`): a lane's targeted run
     (tmp/run_tests.py) and the gangs select as CI does, and an option of their own (a `-m` after CI's)
     chooses instead. A file's group sets aside its sites as CI's does (`selected`), which run in their own
     tasks alone (2026-11-02: a targeted group ran a site's every seed itself, 2233 s against CI's 8); a node
     id named with no split runs what it names, a site too (row 8963: it selected nothing)."""
-    site, named = ci.session.SITE.fullmatch(split), any("::" in each for each in arguments) and not split
-    run = ci.session.selected(ci.session.pytest_run(python, report), network=False,
+    site, named = ci.invocation.SITE.fullmatch(split), any("::" in each for each in arguments) and not split
+    run = ci.invocation.selected(ci.invocation.pytest_run(python, report), network=False,
                               site=site is not None or named)
-    return subprocess.run([*run, *arguments, *ci.session.selection(list(tests), split)],
-                          env=ci.session.pytest_environment(ci.site_environment(site)),
+    return subprocess.run([*run, *arguments, *ci.invocation.selection(list(tests), split)],
+                          env=ci.invocation.pytest_environment(ci.site_environment(site)),
                           check=False).returncode
 
 
@@ -79,7 +79,7 @@ def task(python: str, tests: list[str], split: str, out: Path, deadline: float, 
     # Every reuse found before any of them starts: a process may leave the checkout changed, and a later
     # key read after it would hash what it left (row 3924's review).
     reading = ci.run_keys.Reading()
-    found = [ci.unrun(python, files, group, ci.session.SITE.fullmatch(group), cache, common, network=False,
+    found = [ci.unrun(python, files, group, ci.invocation.SITE.fullmatch(group), cache, common, network=False,
                       kept=held, judged=None, deadline=deadline, reading=reading, afford=False)
              for files, group, held in runs]
     rows = [each for reused, _ in found for each in reused]
@@ -116,7 +116,7 @@ def task(python: str, tests: list[str], split: str, out: Path, deadline: float, 
     out.write_text(json.dumps({"rows": rows}))
     # A map task's red row fails its task: armada runs no judge on draws a map task did not pass, and reads
     # the judge red, naming it (`site_entries`).
-    site = ci.session.SITE.fullmatch(split)
+    site = ci.invocation.SITE.fullmatch(split)
     if site and site["start"] is not None and any(found["exitCode"] for found in rows):
         return ci.told(out, 1)
     return ci.told(out, code)
@@ -146,9 +146,9 @@ TOLD_LINES = 5
 
 
 def site_environment(site: re.Match | None) -> dict[str, str]:
-    """What a check-1 site's own task runs its test under (`site`, its group's match of `session.SITE`): a map
-    task draws its seeds into its artifacts, and its judge pools every map task's from its inputs, its ask for
-    its later map tasks (LATER) none before it runs; nothing for any other group."""
+    """What a check-1 site's own task runs its test under (`site`, its group's match of `invocation.SITE`): a
+    map task draws its seeds into its artifacts, and its judge pools every map task's from its inputs, its ask
+    for its later map tasks (LATER) none before it runs; nothing for any other group."""
     if site is None:
         return {}
     if site["start"] is None:
@@ -257,7 +257,7 @@ def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: flo
     # (`watched`): each is the input of every file the task runs; and every file of the checkout as it stood
     # then, so a file the run wrote is told from one it read alone (`watched.changed`, `record`).
     before = ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS)
-    opens = ci.watched.Opens(os.getcwd(), frozenset({str(ci.session.DURATIONS)}))
+    opens = ci.watched.Opens(os.getcwd(), frozenset({str(ci.invocation.DURATIONS)}))
     done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                  env=dict(environment))
 
@@ -509,14 +509,15 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     """`task` on the inputs `common` hashes, its pytest under `environ` beside this process's, a green row
     reused as the cache's policy (`policy`) allows. With `network`, the network-marked tests alone, with the
     Hub open, recorded on the network lane's class (`device_class`). A check-1 site's map task
-    (`session.SITE`) is never reused: its draws, among its artifacts, are what its judge reads. A run that is
-    no test of its files (a GPU lane's prepare, `recorded` false) records no row. A process of the files under
-    other flags than the lane's (`variant`, a GPU lane's `VARIANTS`) runs the same cut of them, its rows and
-    their records named apart (`varied`); `judged` grades its rows first. `written`: each earlier process's
-    checkout writes; `publish_by`: when its records' writes end by (a dry prepare's budget, row 13014)."""
+    (`invocation.SITE`) is never reused: its draws, among its artifacts, are what its judge reads. A run that
+    is no test of its files (a GPU lane's prepare, `recorded` false) records no row. A process of the files
+    under other flags than the lane's (`variant`, a GPU lane's `VARIANTS`) runs the same cut of them, its rows
+    and their records named apart (`varied`); `judged` grades its rows first. `written`: each earlier
+    process's checkout writes; `publish_by`: when its records' writes end by (a dry prepare's budget, row
+    13014)."""
     began = time.monotonic()
     ends = began + deadline  # The task's one end: its reuse's lookups, its epochs and its pytest within it.
-    site = ci.session.SITE.fullmatch(group := ci.varied(split, variant))
+    site = ci.invocation.SITE.fullmatch(group := ci.varied(split, variant))
     recycle_at = None if site is not None else recycle_at  # A site's task: one test, its draws its artifacts.
     rows, tests = ci.unrun(python, tests, group, site, cache, common, network, kept, judged, deadline,
                            publish_by=publish_by)
@@ -527,7 +528,8 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     # coverage.py follows the processes the tests start (pyproject.toml's patch), into COVERAGE_FILE.
     measured = [] if coverage is None else ["coverage", "run"]
     environ = environ if coverage is None else {**environ, "COVERAGE_FILE": str(coverage / ".coverage")}
-    run = ci.session.selected(ci.session.pytest_run(python, report, *measured), network, site is not None)
+    run = ci.invocation.selected(ci.invocation.pytest_run(python, report, *measured), network,
+                                 site is not None)
     # A resuming task sets aside the tests its recalled attempt passed (`resumed`); a site's map task, a trace
     # and a run that records none (a prepare's, whose tests still prepare into this store) resume none.
     resumes = recorded and site is None and coverage is None and not variant.startswith(ci.prepares.PREPARE)
@@ -541,7 +543,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     began_in = ci.epochs_first(python, tests, group, common, network, ends, recording)
     with ci.temp_roots.temp_root() as root:
         processes = ci.ran_in_processes(
-            ci.session.pytest_command(run, tests, split), resumes, lambda aside_at: ci.task_environment(
+            ci.invocation.pytest_command(run, tests, split), resumes, lambda aside_at: ci.task_environment(
                 environ, site, root, (log, collection, unrecorded, pid), aside_at, group, network),
             recycle_at, Path(root), ends, grace, (report, pid, collection), (python, tests, group), began,
             aside, done_before, out)
@@ -657,13 +659,13 @@ def task_environment(environ: Mapping[str, str], site: re.Match[str] | None, roo
     recorder's log, collection's, the unrecorded files' and its process id), its temporary root `root`, and
     `aside`, the tests a resumed attempt sets aside, where it resumes; with `network`, the Hub open."""
     log, collection, unrecorded, pid = files
-    environment = ci.session.pytest_environment({
+    environment = ci.invocation.pytest_environment({
         **environ, **ci.site_environment(site), "DEW_EXECUTED_LOG": str(log), "PYTEST_DEBUG_TEMPROOT": root,
         "DEW_COLLECTED": str(collection), "DEW_UNRECORDED": str(unrecorded), "DEW_PYTEST_PID": str(pid),
         "DEW_STACKS_READER": str(os.getpid()), **({ci.progress.SET_ASIDE: str(aside)} if aside else {}),
-        **({ci.session.SPLIT_EVENLY: "1"} if ci.prepares.prepared_group(group, ci.VARIED) else {})})
+        **({ci.invocation.SPLIT_EVENLY: "1"} if ci.prepares.prepared_group(group, ci.VARIED) else {})})
     if network:
-        return {key: value for key, value in environment.items() if key not in ci.session.CLOSED_HUB}
+        return {key: value for key, value in environment.items() if key not in ci.invocation.CLOSED_HUB}
     return environment
 
 

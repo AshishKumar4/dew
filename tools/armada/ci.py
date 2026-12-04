@@ -166,6 +166,7 @@ def tier_wire():
 session, records, followed, digests, grading, costs, cuts, rows = (
     run_keys.session, run_keys.records, run_keys.followed, run_keys.digests, run_keys.grading, run_keys.costs,
     run_keys.cuts, run_keys.rows)
+invocation = run_keys.invocation
 child_groups = _loaded(HERE / "child_groups.py")
 coverage_report = _loaded(HERE / "coverage_report.py")
 r2 = records.r2
@@ -265,18 +266,19 @@ SKIPPED = {"tests/test_multihost.py"}
 """CI runs it in the multihost job, across the containers of an armada gang."""
 
 
-SHARED = ("pyproject.toml", "constraints.txt", "tools/armada/session.py", "tools/armada/child_groups.py",
-          "src/dew/_cleanup.py", "tools/armada/split.py", "tools/armada/executed.py",
-          "tools/armada/followed.py", "tools/armada/lifetime.py", "tools/armada/watched.py",
-          "tools/armada/progress.py")
+SHARED = ("pyproject.toml", "constraints.txt", "tools/armada/invocation.py", "tools/armada/child_groups.py",
+          "src/dew/_cleanup.py", "tools/armada/executed.py", "tools/armada/followed.py",
+          "tools/armada/lifetime.py", "tools/armada/watched.py", "tools/armada/progress.py")
 """The files every test file's key covers whole, a Python module by its code (`code_of`), beside its
 environment's locks (`shared`), the environment's own inputs, which .armada.json names (`environment_files`),
-and .armada.json's parts a test process sees (`armada_seen`): what every test process runs or reads, the
-session it runs in, the process group it runs as and the plugins loaded into it among them. The plan's own
-code (this file) runs outside the tests, so a change to it reruns none of them; nor does the durations record
-(`session.DURATIONS`), which only a split file's groups are cut from, so a group's key covers its own file's
-entries alone (`cache_key`); nor does a fixture or a package's data, which is the input of the files whose
-runs opened it, however they opened it (executed.py's `Opens`)."""
+and .armada.json's parts a test process sees (`armada_seen`): what every test process runs or reads, what it
+is started with and runs under (invocation.py), the process group it runs as and the plugins loaded into it
+among them. The plan's own code (this file, session.py's weights, deadlines and cuts, split.py's selection,
+whose tests a group's key holds itself, `members`) runs outside the tests or decides only which of them a run
+holds, so a change to it reruns none of them; nor does the durations record (`invocation.DURATIONS`), which
+only a split file's groups are cut from, so a group's key covers its own file's entries alone (`cache_key`);
+nor does a fixture or a package's data, which is the input of the files whose runs opened it, however they
+opened it (executed.py's `Opens`)."""
 PREPARE_SIZE = "large"
 """The container every dry prepare task runs on, a kept one's among them (`prepares.entries`), which
 compiles a kept row its lookup misses (`unrun`): a prepare compiles a GPU group's programs on the CPU,
@@ -494,11 +496,11 @@ def main() -> int:
         before, verdict = session.entries(), json.loads(args.verdict.read_text())
         recorded = folded_entries(before, verdict, target, verdict_rows(verdict))
         if recorded != before:
-            session.DURATIONS.write_text(json.dumps(recorded, indent=0) + "\n")
+            invocation.DURATIONS.write_text(json.dumps(recorded, indent=0) + "\n")
         changed = sorted({grading.owning(node) for node in before.keys() ^ recorded.keys()}
                          | {grading.owning(node) for node in before.keys() & recorded.keys()
                             if before[node] != recorded[node]})
-        print(f"{len(changed)} files refolded in {session.DURATIONS}: {' '.join(changed) or 'none'}")
+        print(f"{len(changed)} files refolded in {invocation.DURATIONS}: {' '.join(changed) or 'none'}")
         return 0
     if args.operation == "gpu-tier":
         # A GPU runs its marked files alone, a batch's and a day's alike (ledger 2452); --evidence prints that
