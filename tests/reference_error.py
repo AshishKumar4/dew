@@ -1365,16 +1365,16 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
     (its stages, a sizing's and a map task's draws, a prepared run's), its AssertionError the site's failure.
 
     A leaf passes when its pooled ratio (`_pooled`) is at most PARITY and its seeds resolve it: the
-    ratio's bootstrap interval over them (tails LOWER_TAIL and UPPER_TAIL, widened to hold the ratio)
-    lying wholly at or under PARITY, or no wider than PARITY. Check 1 is two pre-declared stages
-    (`_staged`): where every leaf passes at the declared seeds the site passes; where any leaf does not
-    (over PARITY, inconclusive, failing a row or a value), the site draws REDRAW times as many further
-    seeds and every leaf is judged again over all of them, its ratio, its interval and its rows. Over
-    PARITY there, it fails, a finding in the code or the reference arm; still inconclusive there, it is
-    Inconclusive, never a pass, and its site is sized again (`seeds_for`). A pass certifies the ratio at
-    most PARITY² and an over by its ratio above one, each at a nominal 5e-4 (CONFIDENCE). Every
-    judgement's stage is logged (STAGES_LOG). A leaf the reference holds exactly on every seed, Dew
-    must too.
+    ratio's bootstrap interval over them (widened to hold the ratio) lying wholly at or under PARITY, or
+    no wider than PARITY. Check 1 judges a site at pre-declared looks (`parity.looks`: from min(32,
+    `seeds`) to (1 + REDRAW) times `seeds`), each spending an equal share of its budgets
+    (`parity.staged_site`): the site stops where every leaf passes, its ratio over the look's seeds and its
+    rows and values over every seed it evaluated, and fails where a leaf's ratio is over PARITY or a value
+    is not finite; at its last look a leaf over PARITY fails, a finding in the code or the reference arm,
+    and one still inconclusive is Inconclusive, never a pass, and its site is sized again (`seeds_for`). A
+    pass certifies the ratio at most PARITY² and an over by its ratio above one, each at a nominal 5e-4
+    over every look (CONFIDENCE). Every judgement's stage and look are logged (STAGES_LOG). A leaf the
+    reference holds exactly on every seed, Dew must too.
 
     `library_fn`, the owner's exception under BIBLE §7 (recorded on ledger row `library_row`): where Dew's
     arm decomposes a product the reference computes whole and the library's own accuracy at the
@@ -1893,8 +1893,8 @@ def null_runs(reference_fn, draw, label: str, *, seeds: int, runs: int, first: i
     """Check 1 run `runs` times on an equally exact pair, the reference against itself on disjoint
     draws: each run's verdict, "pass", "over" or "inconclusive", the stage it reached and its findings
     (`_judgement`'s, each naming its leaf and rule), a run judged as `assert_as_exact` judges a site
-    (`_staged`: its declared `seeds`, its second stage, every leaf's ratio, interval and rows), or as the
-    procedure before it with `two_stage` false. Run r of a call takes draws no other run of any call
+    (`_staged`: its declared `seeds`' looks, every leaf's ratio, interval and rows), or as the procedure
+    before check 1's stages with `two_stage` false. Run r of a call takes draws no other run of any call
     with the same `first` grid takes: seeds from (first + r)·2·(1 + REDRAW)·seeds on, the first half its
     "Dew"'s and the second its reference's, so the runs are independent repetitions as far as `draw`
     makes its draws so. The null control of a site's operation class: its false-red rate, every
