@@ -41,7 +41,7 @@ import sympy
 from egglog import declarations
 from jax.extend import core as jcore
 
-from dew.algebra import SATURATION, derive, forms, walks
+from dew.algebra import SATURATION, derive, forms, setting, walks
 from dew.nn import programs
 
 LAWS = ("identity", "associative", "consistent", "declared")
@@ -156,7 +156,8 @@ def skeletons(declaration, shapes: Mapping) -> tuple[str, ...]:
     names = tuple(declaration.operands)
     walked = {name: axes.index(declaration.walked) for name, axes in declaration.operands.items()
               if declaration.walked in axes}
-    made = derive._derived(declaration, names, walked, shapes, accurate=False, saturation=SATURATION)
+    made = derive._derived(declaration, names, walked, shapes, accurate=False, saturation=SATURATION,
+                           context=setting.context(), target=setting.target())
     terms = (*made.steps, *made.merges, *made.finishes, *made.outputs)
     return tuple(skeleton(term, made.region) for term in terms if term is not None)
 

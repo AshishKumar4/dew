@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import pytest
 from test_algebra_program import written_price
 
-from dew.algebra import cost, program, terms
+from dew.algebra import cost, program, setting, terms
 from dew.nn.kernels import targets
 from dew.nn.kernels.templates import cost as kernel_cost
 
@@ -24,7 +24,7 @@ def test_an_fp32_product_on_a_tpu_is_its_matrix_units_bf16_passes(target_name):
 
     def work(dtype, precision):
         with program.passes(target=target_name):
-            made = cost.product_work(1024, 1024, 1024, dtype=dtype, precision=precision)
+            made = cost.product_work(1024, 1024, 1024, dtype=dtype, precision=precision, on=setting.target())
         assert not any(kernel_cost.units(made, kernel_cost.rates(tpu, device=True))[1])
         return made.flops
 
@@ -60,7 +60,7 @@ def test_a_products_mode_prices_it():
 
         a, b = (jnp.ones((64, 64), dtype) for _ in range(2))
         region = terms.region(jax.make_jaxpr(contracted)(a, b))
-        return written_price(region, cost.fused(cost.target("sm90"))).work
+        return written_price(region, cost.fused(setting.target("sm90"))).work
 
     half, tf32, highest = (product(None, jnp.bfloat16), product(jax.lax.Precision.DEFAULT, jnp.float32),
                            product(jax.lax.Precision.HIGHEST, jnp.float32))

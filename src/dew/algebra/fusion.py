@@ -729,17 +729,17 @@ written takes (train 1515's P8-F1). Set, it is a context variable every held dec
 def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hashable, Hashable]:
     """The context a kernel of Dew's is chosen in, which every held kernel decision of the algebra's keys
     (`_cache.holding`: a region's fusion, its written program, a recognition, an attention call's kernel):
-    the derivation's (`derive.context`: the mesh, the target priced for, the numerics and precision) beside
+    the derivation's (`setting.context`: the mesh, the target priced for, the numerics and precision) beside
     the thread's trace context (`options.trace_context`), reusing a precomputed `base` where given. Individual
     launch refusals are recorded and validated per entry by `_cache.holding` through `report.refusals_of`
     (`_facts.traced_fact`), so a refusal on one launch invalidates only entries that read that launch's
     refusals."""
     if base is not None:
         return base
-    from dew.algebra import derive
+    from dew.algebra import setting
     from dew.nn.kernels.options import trace_context
 
-    return derive.context(), trace_context()
+    return setting.context(), trace_context()
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:
