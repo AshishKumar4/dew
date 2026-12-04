@@ -17,7 +17,7 @@ from low_precision_support import nvfp4
 from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY, Dense, column_product
 from dew.nn.kernels.formats import Bf16Window, TernaryWeights
 from dew.nn.kernels.generation import run_precision
-from dew.nn.precision import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
+from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
 from dew.quantization import QUANTIZATION, Quantization, quantize_for_serving
 from dew.telemetry.instrumentation import hlo_flops
 

@@ -41,7 +41,8 @@ from dew._cache import INTERCEPTED
 from .derivatives import KernelGlue, contracted, declared_tangent, with_tangents_formed
 from .kernels import projections
 from .kernels.formats import PACKED_FORMATS, Bf16Window, NvFp4, TernaryWeights
-from .precision import LowPrecision, accumulated, biased, exact_products, float32_dot_general, refuse_recipe
+from .numerics import LowPrecision, refuse_recipe
+from .precision import accumulated, biased, exact_products, float32_dot_general
 from .sharding import contracted_alike, declared
 
 QWIX = importlib.util.find_spec("qwix") is not None
@@ -421,10 +422,10 @@ def amax_history(layer: nn.Module, name: str, shape: tuple[int, ...]) -> nn.Vari
 
 
 def delayed(shape: tuple[int, ...]) -> LowPrecision | None:
-    """The run's delayed-scaling NVFP4 recipe (`dew.nn.precision.LowPrecision`) where it takes a projection by
+    """The run's delayed-scaling NVFP4 recipe (`dew.nn.numerics.LowPrecision`) where it takes a projection by
     a `shape` (`[..., depth, width]`) matrix in the role traced (`projections.recipe_takes`), its rows
     quantized at its amax history's scale (`amax_history`); None elsewhere."""
-    from dew.nn.precision import recipe_role
+    from dew.nn.numerics import recipe_role
 
     held = recipe_role()
     if held is None or held[0].tensor_scaling != "delayed" or not projections.recipe_takes(*shape[-2:]):

@@ -199,7 +199,7 @@ def test_a_grouped_norms_statistics_come_from_its_scans_output_launch(order, for
 
     from dew.nn.kernels import generation
     from dew.nn.mixers.mamba2 import Mamba2
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
 
     tokens, heads, width = 300, 4, 256
 
@@ -248,7 +248,7 @@ def test_a_grouped_norm_after_the_skip_reads_the_scans_output_as_the_portable_ma
     from dew.nn import norms
     from dew.nn.kernels import generation
     from dew.nn.mixers.mamba2 import _chunked
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
 
     tokens, heads, width, state = 64, 2, 64, 64
     x = jnp.ones((1, tokens, heads, width), jnp.bfloat16)
@@ -273,7 +273,7 @@ def test_a_grouped_norms_layer_trains_on_the_template_under_the_accurate_forms()
     which the template's accurate backward refuses, its forward asking the epilogue before its skip)."""
     from dew.nn.kernels import generation
     from dew.nn.mixers.mamba2 import Mamba2
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
 
     layer = Mamba2(emb_features=32, num_heads=4, head_dim=64, state_size=64, n_groups=2, conv_kernel=4,
                    norm_groups=2, dtype=jnp.bfloat16)

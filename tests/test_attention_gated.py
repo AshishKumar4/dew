@@ -219,7 +219,7 @@ def test_an_output_hooks_epilogue_program_is_the_one_its_runs_numerics_trace():
     ones: each run's program its own, held by the context it was traced in, where a cache keyed by the hook
     and tile alone replayed the first under the second (train 1375's F4)."""
     from dew.nn.kernels.generation import run_precision
-    from dew.nn.precision import ACCURATE
+    from dew.nn.numerics import ACCURATE
 
     def hook(out):
         return out * (2.0 if generation.numerics().forms == "accurate" else 3.0)

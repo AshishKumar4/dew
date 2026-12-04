@@ -34,7 +34,8 @@ from dew.nn.moe import (
     renormalized_softmax,
     weighs_one,
 )
-from dew.nn.precision import float32_dot_general, projection_role
+from dew.nn.numerics import projection_role
+from dew.nn.precision import float32_dot_general
 from dew.nn.residuals import Residual
 from dew.nn.sharding import declared
 
