@@ -1,0 +1,168 @@
+"""What the algebra did, recorded as it is done: each region's rewrite (`engine.AlgebraReport`: a window's, a
+derivation's, a scan's token or chunk programs'), each program's whole pass in seconds (`program._passed`),
+and each stored derivation's lookup by its outcome (`dew.algebra.stored`). The kernel report reads them beside
+the kernels' misses (`dew.nn.kernels.templates.report.rewrites`, `passes`, `stored`) and holds them apart in
+its scopes (`scope`, `recording`, `proposing`): recorded here, where the derivations' code reads none of the
+report's, so a change to the kernels' report keys no derivation afresh (`dew.algebra.stored.key`)."""
+
+from __future__ import annotations
+
+import collections
+import contextlib
+import contextvars
+import dataclasses
+import threading
+from collections.abc import Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Literal, get_args
+
+from dew import _cache
+
+if TYPE_CHECKING:
+    from dew.algebra.engine import AlgebraReport
+
+RECORDS_HELD = 4096
+"""The rewrites and pass timings a registry keeps (`Records`), the latest, as the kernel report keeps its
+misses; a reader of one search's own takes them in a `recording` scope."""
+
+StoredOutcome = Literal["hit", "miss", "unstorable"]
+"""A stored derivation's lookup (`dew.algebra.stored`): read from the store, derived afresh and written,
+derived afresh past an entry that failed to read, or derived afresh and not written (a program or a value
+its key or codec does not state)."""
+
+
+@dataclasses.dataclass
+class Records:
+    """A registry's records (the process's, a `scope`'s): its rewrites and pass timings, the latest
+    `RECORDS_HELD` of each, and its stored derivations' lookups by outcome."""
+
+    rewritten: collections.deque[AlgebraReport] = dataclasses.field(
+        default_factory=lambda: collections.deque(maxlen=RECORDS_HELD))
+    passes: collections.deque[float] = dataclasses.field(
+        default_factory=lambda: collections.deque(maxlen=RECORDS_HELD))
+    stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
+
+
+@dataclasses.dataclass
+class Recorded:
+    """The rewrites, pass timings and stored lookups made within a `recording` scope, every one: one search's
+    own, which its plan reports."""
+
+    rewritten: list[AlgebraReport] = dataclasses.field(default_factory=list)
+    passes: list[float] = dataclasses.field(default_factory=list)
+    stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
+
+
+_PROCESS = Records()
+"""The process's records, every thread's."""
+_SCOPE: contextvars.ContextVar[Records | None] = _cache.untraced(
+    contextvars.ContextVar("algebra_records", default=None))
+"""A `scope`'s own records (a `refusals` scope's, a proposal's), in its context alone."""
+_RECORDING: contextvars.ContextVar[tuple[Recorded, ...]] = _cache.untraced(
+    contextvars.ContextVar("algebra_recording", default=()))
+"""The `recording` scopes open in this context, innermost last."""
+_STORED_RECORDING: contextvars.ContextVar[tuple[Recorded, ...]] = _cache.untraced(
+    contextvars.ContextVar("algebra_stored_recording", default=()))
+"""The `recording` scopes a stored derivation's outcome reaches (`record_stored`): `_RECORDING`'s, but for a
+proposal's (`proposing`), whose stored outcomes, the store's work done whether or not the replacement is
+kept, are the scopes' it was proposed in."""
+_GUARD = threading.RLock()
+"""Serializes the records' reads and updates between threads."""
+
+
+def _current() -> Records:
+    return _SCOPE.get() or _PROCESS
+
+
+def _add(*, rewritten: Iterable[AlgebraReport] = (), passes: Iterable[float] = ()) -> None:
+    """Rewrites and pass timings added to this context's records and to every `recording` open in it."""
+    rewritten, passes = tuple(rewritten), tuple(passes)
+    with _GUARD:
+        for held in (_current(), *_RECORDING.get()):
+            held.rewritten.extend(rewritten)
+            held.passes.extend(passes)
+
+
+def record_rewrite(made: AlgebraReport) -> None:
+    """Record one region's rewrite as each program traces (a window's, a derivation's)."""
+    _add(rewritten=(made,))
+
+
+def record_pass(seconds: float) -> None:
+    """Record one program's whole algebra pass, its seconds (`dew.algebra.program._passed`)."""
+    _add(passes=(seconds,))
+
+
+def record_stored(outcome: StoredOutcome) -> None:
+    """Record one stored derivation's lookup by its `outcome`: the store's reading or writing, done whether or
+    not a replacement it was made for is kept, recorded as the kept program's at once (`proposing`)."""
+    if outcome not in get_args(StoredOutcome):
+        raise ValueError(f"no stored derivation's outcome {outcome!r}")
+    with _GUARD:
+        for held in (_current(), *_STORED_RECORDING.get()):
+            held.stored[outcome] += 1
+
+
+def rewrites() -> tuple[AlgebraReport, ...]:
+    """The regions rewritten as this process's programs traced (`record_rewrite`), the latest `RECORDS_HELD`:
+    a `scope`'s own within it."""
+    with _GUARD:
+        return tuple(_current().rewritten)
+
+
+def passes() -> tuple[float, ...]:
+    """Each program's whole algebra pass, in seconds (`record_pass`), the latest `RECORDS_HELD`: a `scope`'s
+    own within it."""
+    with _GUARD:
+        return tuple(_current().passes)
+
+
+def stored() -> Mapping[StoredOutcome, int]:
+    """Each stored derivation's lookup by its outcome (`record_stored`): a `scope`'s own within it."""
+    with _GUARD:
+        return dict(_current().stored)
+
+
+@contextlib.contextmanager
+def recording[Into: Recorded](recorded: Into) -> Iterator[Into]:
+    """Within the block, every rewrite, pass timing and stored lookup this context records, in `recorded` (a
+    `Recorded`, the kernel report's with its misses beside them) as well as its records': a search's own,
+    whatever the records hold besides. A proposal's rewrites and passes are recorded once it is kept
+    (`commit`)."""
+    token = _RECORDING.set((*_RECORDING.get(), recorded))
+    stored_token = _STORED_RECORDING.set((*_STORED_RECORDING.get(), recorded))
+    try:
+        yield recorded
+    finally:
+        _STORED_RECORDING.reset(stored_token)
+        _RECORDING.reset(token)
+
+
+@contextlib.contextmanager
+def scope() -> Iterator[None]:
+    """Within the block, this context records apart from the process (a test's scope, the kernel report's
+    `refusals`): its records start empty and go with it."""
+    token = _SCOPE.set(Records())
+    try:
+        yield
+    finally:
+        _SCOPE.reset(token)
+
+
+@contextlib.contextmanager
+def proposing[Into: Recorded](proposal: Into) -> Iterator[Into]:
+    """Within the block, a replacement's proposal (the kernel report's `_proposing`): its rewrites and passes
+    `proposal`'s alone until it is kept (`commit`), none reaching the records or a `recording` before; its
+    stored lookups, the store's work done either way, counted in the records' count and every `recording`
+    open at once."""
+    token = _SCOPE.set(Records(stored=_current().stored))
+    held = _RECORDING.set((proposal,))
+    try:
+        yield proposal
+    finally:
+        _RECORDING.reset(held)
+        _SCOPE.reset(token)
+
+
+def commit(proposal: Recorded) -> None:
+    """A kept proposal's rewrites and passes (`proposing`'s) recorded as the kept program's."""
+    _add(rewritten=proposal.rewritten, passes=proposal.passes)

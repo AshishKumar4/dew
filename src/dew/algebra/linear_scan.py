@@ -86,10 +86,9 @@ from egglog import (
 )
 from jax.extend import core as jcore
 
-from dew.algebra import cost, extract, program, terms
+from dew.algebra import cost, engine, extract, records, terms
 from dew.algebra.cost import Work
 from dew.algebra.forms import Program, Refused, aval
-from dew.nn.kernels.templates import report as kernel_report
 
 
 class Token(Expr):
@@ -219,7 +218,7 @@ _MINUS_ONE = Token.scalar(Token.literal(-1.0))
 @functools.cache
 def _token_rules():
     """The algebra's identities, freeness, and the affine forms (the module's account): built once, so a
-    saturation's e-graph declares them once a thread (`program.fresh_graph`)."""
+    saturation's e-graph declares them once a thread (`engine.fresh_graph`)."""
     return ruleset(*_token_rule_list(), name="token_affine")
 
 
@@ -356,11 +355,11 @@ def _chain(traced: Program) -> int:
     return max(levels.values(), default=0)
 
 
-def parts(update: Program, readout: Program, saturation: program.Saturation) -> Parts:
+def parts(update: Program, readout: Program, saturation: engine.Saturation) -> Parts:
     """The token's update and readout (each a traced program whose first input is the state) as an affine
     map of the state (`Parts`, the module's account), their e-graph saturated within `saturation`'s limits
     for its size as registered (its rows before a rule runs, the two programs' terms) and their longer
-    chain, the saturation reported with the kernels' rewrites (`program.reported`); refused where either
+    chain, the saturation reported with the kernels' rewrites (`engine.reported`); refused where either
     reaches no affine form (the refusal says so where a limit stopped the saturation first), or reads the
     state through an equation whose algebra no constructor states."""
     atoms: list = []
@@ -403,19 +402,19 @@ def parts(update: Program, readout: Program, saturation: program.Saturation) -> 
 
 
 @contextlib.contextmanager
-def _saturated(made: Token, read: Token, update: Program, readout: Program, saturation: program.Saturation,
+def _saturated(made: Token, read: Token, update: Program, readout: Program, saturation: engine.Saturation,
                rules, name: str) -> Iterator[tuple[EGraph, str]]:
     """An e-graph of a token's update `made` and readout `read` saturated by `rules` within `saturation`'s
     limits for its size and the programs' longer chain, reported as `name`, and the refusal's note where a
-    limit stopped it short of its fixpoint: the saturation's own (`program.fresh_graph`, `rules` declared
+    limit stopped it short of its fixpoint: the saturation's own (`engine.fresh_graph`, `rules` declared
     once a thread), read within the block."""
     began = time.perf_counter()
-    with program.fresh_graph(rules) as graph:
+    with engine.fresh_graph(rules) as graph:
         graph.register(made, read)
-        sized = program.node_count(graph)
+        sized = engine.node_count(graph)
         limits = saturation.sized(sized, max(_chain(update), _chain(readout)))
-        saturated = program.run_within(graph, rules, limits, name)
-        kernel_report.record_rewrite(program.reported(graph, sized, saturated, began))
+        saturated = engine.run_within(graph, rules, limits, name)
+        records.record_rewrite(engine.reported(graph, sized, saturated, began))
         stopped = (f" (its saturation stopped at its limits, {limits[0]} nodes and {limits[1]} iterations, "
                    f"short of its fixpoint)" if saturated.limited else "")
         yield graph, stopped
@@ -445,7 +444,7 @@ class Coupled:
     reader_scale: float | np.floating = 1.0
 
 
-def coupled_parts(update: Program, readout: Program, saturation: program.Saturation) -> Coupled:
+def coupled_parts(update: Program, readout: Program, saturation: engine.Saturation) -> Coupled:
     """A pair's token update and readout (each a traced program whose two first inputs are the states, the
     update's two outputs their values after the token) as the coupled map (`Coupled`), their e-graph
     saturated as `parts`' is under `_coupled_rules`; refused, named, where the update reaches no coupled form
@@ -1042,7 +1041,7 @@ def _shapes(token_count: int, key_count: int, value_count: int, apart: int, valu
 def _chunk_rules(corrects: bool, scalar: bool, values_read: bool, apart: int, across: bool, before: bool,
                  erased: bool, tokens: int, keys: int, values: int, readout_stride: int = 1):
     """A chunk's identities and its values' shapes (`_identities`, `_shapes`), built once for the facts that
-    define them, so a saturation's e-graph declares them once a thread (`program.fresh_graph`): the latest
+    define them, so a saturation's e-graph declares them once a thread (`engine.fresh_graph`): the latest
     32 kept, a prepared graph's sets as many as a thread keeps idle and more."""
     return (_identities(corrects, scalar, values_read, apart, across, before, erased, readout_stride)
             | _shapes(tokens, keys, values, apart, values_read, readout_stride))
@@ -1070,11 +1069,11 @@ def _leaves(extents: Extents) -> list:
 
 
 def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precision: jax.lax.PrecisionLike,
-           saturation: program.Saturation, checked: bool = False) -> Form:
+           saturation: engine.Saturation, checked: bool = False) -> Form:
     """The chunk's cheapest form (the module's account) under `schedule`, its products at `precision`: the
     e-graph saturated under the identities within `saturation`'s limits for its size as registered (its rows
     before a rule runs: the root term and its leaves' shapes) and the root's chain (a graph a limit stops
-    holds the forms reached, each the chunk's own, and its report says it stopped, `program.reported`),
+    holds the forms reached, each the chunk's own, and its report says it stopped, `engine.reported`),
     extracted by each node's work (`_work`; a solve, which
     no node computes until an identity rewrites it, costs past every form), and the extracted form priced
     exactly, its shared nodes once and its critical path along its chains (`_priced`)."""
@@ -1088,12 +1087,12 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
     rules = _chunk_rules(corrects, extents.decay_keys == 1, extents.values_read, extents.apart,
                          extents.across, extents.before, extents.erased, extents.tokens, extents.keys,
                          extents.values, extents.readout_stride)
-    with program.fresh_graph(rules, _stateful()) as graph:
+    with engine.fresh_graph(rules, _stateful()) as graph:
         graph.register(root, *_leaves(extents))
-        sized = program.node_count(graph)
-        saturated = program.run_within(graph, rules, saturation.sized(sized, _depth(root)), "a scan's chunk")
+        sized = engine.node_count(graph)
+        saturated = engine.run_within(graph, rules, saturation.sized(sized, _depth(root)), "a scan's chunk")
         # The saturation's own rows, before the facts extraction reads (`stateful`) are added.
-        nodes = program.node_count(graph)
+        nodes = engine.node_count(graph)
         graph.run(_stateful().saturate())
 
         held: dict = {}
@@ -1119,7 +1118,7 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
         outputs, state = parts if parts is not None else (extracted.outputs(), extracted.state())
         shape_of = functools.partial(_shape_of, graph, held=held)
         price = cost.Seconds(_priced((outputs, state), extents, shape_of, precision), schedule)
-        kernel_report.record_rewrite(program.reported(graph, sized, saturated, began, price.value,
+        records.record_rewrite(engine.reported(graph, sized, saturated, began, price.value,
                                                       nodes=nodes))
     return Form(outputs, state, price, extents.apart, extents.across, extents.before, extents.erased,
                 extents.readout_stride)
