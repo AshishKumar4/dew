@@ -859,13 +859,14 @@ def _host_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Array
 def _array_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.ArrayLike],
                   types: Sequence[jax.core.AbstractValue], params: Mapping[str, object]) -> jax.Array | None:
     """An integer or boolean array of at most FOLDED_ELEMENTS entries as its bind on this host makes it, no
-    program compiled: an `iota`'s counts along its dimension, or an elementwise primitive's
-    (`SCALAR_FOLDED`) entries each by the scalars' exact rule (`scalar_folded`) over its operands' broadcast
-    entries, each operand a host value or an array on the device `host_evaluated` binds on (`on_host`,
-    read back where it is a GPU's), canonicalized as the bind takes it (`types`, its canonical avals), cast
-    to a stated output dtype first as JAX folds a constant's conversion (`_cast`). The output is placed as
-    the bind places it, an uncommitted array on that device, so a program reading it reads what the bind
-    gave (an attention mask's constants the algebra's normal form folds, row 15369); none for a primitive
+    program compiled: an `iota`'s counts along its dimension, a selection's cases by a predicate, or an
+    elementwise primitive's (`SCALAR_FOLDED`) entries each by the scalars' exact rule (`scalar_folded`)
+    over its operands' broadcast entries, each operand a host value or an array on the device
+    `host_evaluated` binds on (`on_host`, read back where it is a GPU's), canonicalized as the bind takes it
+    (`types`, its canonical avals), cast to a stated output dtype first as JAX folds a constant's conversion
+    (`_cast`). The output is placed as the bind places it, an uncommitted array on that device, so a program
+    reading it reads what the bind gave (an attention mask's constants the algebra's normal form folds, row
+    15369); a kernel's scalar fold keeps its own table (`SCALAR_FOLDED`, `emission`). None for a primitive
     or dtype outside the rules, a weak output, a larger array
     or an operand of another device, which `host_evaluated` binds."""
     host = _host_device()
@@ -876,7 +877,7 @@ def _array_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Arra
         with meshless():
             out = jax.lax.iota_p.abstract_eval(**params)[0]
         held = []
-    elif primitive in SCALAR_FOLDED:
+    elif primitive in SCALAR_FOLDED or (primitive is jax.lax.select_n_p and types[0].dtype == np.bool_):
         held = [np.asarray(value, kind.dtype) for value, kind in zip(operands, types, strict=True)]
         with meshless():
             out, _ = primitive.abstract_eval(*types, **params)
@@ -889,6 +890,10 @@ def _array_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Arra
         dimension = params["dimension"]
         made = np.broadcast_to(_cast(np.arange(out.shape[dimension]).reshape(
             [-1 if axis == dimension else 1 for axis in range(len(out.shape))]), out.dtype), out.shape)
+    elif primitive is jax.lax.select_n_p:
+        # A selection by a predicate: its second case where it holds, its first elsewhere.
+        which, otherwise, chosen = held
+        made = np.where(which, chosen, otherwise).astype(out.dtype)
     else:
         if params.get("out_dtype") is not None:
             held = [_cast(value, out.dtype) for value in held]
@@ -962,9 +967,6 @@ def scalar_folded(primitive: jcore.Primitive, operands: Sequence[np.generic],
     if (primitive not in SCALAR_FOLDED or not _integral(dtype)
             or any(value is not None for name, value in params.items() if name not in _READ)):
         return None
-    if primitive is jax.lax.select_n_p and np.result_type(operands[0]) != np.bool_:
-        # A selection by an integer, which past its cases XLA leaves its own; by a predicate, a case each.
-        return None
     if primitive is jax.lax.convert_element_type_p:
         return _converted(operands[0], dtype)
     values = [int(value) for value in operands]
@@ -1035,7 +1037,6 @@ _SCALAR: dict[jcore.Primitive, Callable[..., int | bool]] = {
     jax.lax.shift_left_p: functools.partial(_shifted, jax.lax.shift_left_p),
     jax.lax.shift_right_arithmetic_p: functools.partial(_shifted, jax.lax.shift_right_arithmetic_p),
     jax.lax.shift_right_logical_p: functools.partial(_shifted, jax.lax.shift_right_logical_p),
-    jax.lax.select_n_p: lambda held, which, *cases: cases[which],
 }
 """Each of `SCALAR_FOLDED`'s primitives over its operands as Python's integers (a boolean's 0 or 1), the
 dtype they are held at first: its result before `scalar_folded` wraps it to the output's dtype."""
