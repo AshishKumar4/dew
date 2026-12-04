@@ -310,13 +310,15 @@ def _forked_arms(layout: str, dtype):
     return jax.jit(with_gradients(template)), jax.jit(with_gradients(reference))
 
 
-def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16, channels: int | None = None):
+def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16, channels: int | None = None,
+                                                states: int | None = None):
     """`FORKED[layout]` through the template (`selective_scan`'s `forked`): its output, the row's last state
     and every input's gradient, its given states' included, on par from float64 with the portable scan's
     forked path (`dew.nn.mixers.mamba.selective_scan`'s), over check 1's fewest draws (row 5288), its
-    `channels` the interpreted shape's where None."""
-    _, length, shaped, states = SHAPES["interpreted"]
+    `channels` and `states` the interpreted shape's where None."""
+    _, length, shaped, held_states = SHAPES["interpreted"]
     channels = shaped if channels is None else channels
+    states = held_states if states is None else states
     rows = len(FORKED[layout][0])
     template, reference = _forked_arms(layout, dtype)
 
@@ -328,7 +330,8 @@ def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16,
         dfinal = rng.standard_normal((rows, channels, states)).astype(np.float32).astype(dtype)
         return (*inputs, given, (dy, dfinal))
 
-    suffix = f", {channels} channels" if channels != shaped else ""
+    suffix = "".join(f", {n} {what}" for n, full, what in ((channels, shaped, "channels"),
+                                                          (states, held_states, "states")) if n != full)
     assert_as_exact(template, reference, draws,
                     f"the selective template, a forked call, {layout}{suffix}", seeds=FEWEST_SEEDS,
                     truth_fn=reference)
@@ -341,8 +344,11 @@ def test_the_template_is_as_exact_over_a_forked_call_interpreted(layout):
     channels: its backward interprets a program a row's channel, and at the shape's 256 a draw took 621 s
     of a CI task (row 6294), 99 s on an idle host against 50 at 128. A forked slot's reads and stores take
     the program's columns as its other operands do, which the unforked sites hold over two blocks; the GPU
-    flow runs it at 256 (tests/test_gpu_recurrence.py)."""
-    the_template_is_as_exact_over_a_forked_call(layout, channels=128)
+    flow runs it at 256 (tests/test_gpu_recurrence.py). Its four states each a thread's own loop step, as
+    sixteen are, the slots' reads and stores of every state the same code (a state loop the interpreter
+    walked a callback an access, 229 of the cell's 379 cold CPU-s at sixteen, tmp/Recurrence/cpuprof); the
+    GPU flow runs sixteen."""
+    the_template_is_as_exact_over_a_forked_call(layout, channels=128, states=4)
 
 
 @pytest.mark.parametrize("route", ROUTES)
