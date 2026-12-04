@@ -1249,7 +1249,7 @@ def _query_key_split(call: Call) -> tuple[int, int]:
     over: the widest whole number of value tiles (`Call.value_block`) dividing the value width whose streams
     (each step's values, output gradient and corrected values' gradient `[C, vq]`, its memories `[block,
     vq]`, the queries', keys' and scores' gradient's blocks) fit the block's shared memory
-    (`generation.shared_budget`) and their live registers (`_query_key_held`) at the widest block that holds
+    (`targets.shared_budget`) and their live registers (`_query_key_held`) at the widest block that holds
     them (`_query_key_blocks`), a tile where none does:
     an fp32 call's two parts at Qwen3.5-27B's widths took 237824 bytes and a 256-wide value row's 215040 on
     an A100, past its 166912 (fp32-plan-sm90 at cdcd620ef, wide-backward). Halved instead, 192 columns took
@@ -1283,7 +1283,7 @@ def _query_key_blocks(call: Call) -> list[int]:
 
 def _query_key_fits(call: Call, vq: int, vb: int, *, holds: bool) -> bool:
     """Whether `_query_key` at value split `vq` and value block `vb` fits the block's shared memory
-    (`generation.shared_budget`) and a thread's registers (`_query_key_held`), its streams one deep, its
+    (`targets.shared_budget`) and a thread's registers (`_query_key_held`), its streams one deep, its
     landing and, where it `holds` its sums, their staging (`_query_key_staging`): each split's bytes the
     launch's own (`shared_allocation`, as `launch_kernel` lays it)."""
     splits = call.value_width // vq

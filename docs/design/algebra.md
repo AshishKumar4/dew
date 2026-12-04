@@ -287,7 +287,7 @@ Each form is priced in time from the device facts Dew already owns, never from f
 - the program model reads `dew.nn.kernels.generation.gpu_target()` (memory bandwidth, dense peaks by precision,
   the part's measured latencies: a kernel's fixed seconds, a loop's and an in-kernel step's), so every process of a pool prices with the same numbers (each given the
   same target: one the pass is told, one a process assumes, or the interpreted templates' on a host of no
-  accelerator, `cost.target`). No price reads
+  accelerator, `setting.target`). No price reads
   links: every registered rule either keeps a reduction's axes and count or joins two reductions into one
   (`joined`; `linear`'s shared operand out of two products), which the device price already prefers, so a
   collective's bytes over `dew.training.distributed.link_figure` would only agree with it. A rule that moves a
@@ -564,9 +564,10 @@ because its Python API is still marked as subject to change.
 | `dew.algebra.fusion` | The compile point's kernels (§2): `fused_program(jaxpr)`, a program with each region a kernel of Dew's takes written as that kernel (an attention, a product the GEMM template takes with its consumers, a norm or SwiGLU), the program itself where none is |
 | `dew.algebra.recognize` | Recognition (§2): a `Family` of calls names its `Candidate`s around an anchor equation, and `recognized(jaxpr, index, families)` returns the regions proven to compute a family's call whose selector gives it a kernel of Dew's |
 | `dew.algebra.normal_form` | `canonical(closed)`, the normal form recognition compares programs in (§2): nested programs inlined, constants of masks and divisors folded, each equation in the one form every spelling of its arithmetic takes |
-| `dew.algebra.derive` | A monoid walk's declaration (`Reduction`) and its derived forms; the derivation context every derivation keys on (`context`) |
+| `dew.algebra.derive` | A monoid walk's declaration (`Reduction`) and its derived forms as terms, stored and keyed by this module's code (`stored.key`); the derivation context every derivation keys on (`context`) |
+| `dew.algebra.walks` | A walk's derived forms as the functions a template calls (`derive`), each form's terms evaluated over a tile as Dew computes them (`evaluator`, `value_of`); read where a form runs, never by the derivation, so no change to it keys a stored entry |
 | `dew.algebra.scan`, `dew.algebra.carry` | A recurrence's declaration (`Scan`) and its chunk forms, split into what every chunk computes at once and what its carry runs in sequence |
-| `dew.algebra.forms` | What every derivation shares: the derived forms (`Derived`), their refusal and their evaluation |
+| `dew.algebra.forms` | What every derivation shares: the derived forms (`Derived`), their refusal and a declaration traced with Dew's products as one each (`inlined`) |
 | `dew.algebra.generate` | The dev-time generator (§6.11): `Cases`, `StableForm`, `DECLARATIONS`, `generate` and its `--check` |
 | `dew.algebra.acceptance` | §1.5's acceptance cases, declared stable forms, generated beside it (`acceptance_derived.py`) |
 | `dew.algebra.bits` | Bit-level forms (§7): a declared GF(2)-linear transform of a stored word, its cheapest instruction form over the integer pipes and its proof |
@@ -639,7 +640,7 @@ class Term(Expr):
   - a `Protected` span (§6.10) is one marked call, a `leaf` for each of its outputs, its equations kept as
     they are;
   - every value the window reads but does not compute becomes a `leaf`.
-- `terms.forms_value(region, forms, values)` evaluates the extracted roots together. A splice rebuilds
+- `walks.forms_value(region, forms, values)` evaluates the extracted roots together. A splice rebuilds
   each shared equation once from its interned parameters (`program._splices`).
 - A surviving custom-derivative call (`custom_jvp_call`, `custom_vjp_call`, in a program no transform has traced
   through) is a region of its own: its `call_jaxpr` is rewritten in place (a declared site's body is a marked
@@ -786,7 +787,7 @@ Notes on the table:
 A reduction names its monoid in the language (`Term.reduce`'s name), from the closed set the language holds
 (the reductions' declarations, `terms.OPERATIONS`: `sum`, `max`, `min`). There is no open registry: the derivation reads each monoid's
 algebra in its own rules (`derive.py`'s `summed` and `peaked` facts, the walked merge's `max` and `add`, the
-softmax's rescaling by `exp(k_carried - k_new)`) and its identity in `derive._identity` (a sum's zero, a
+softmax's rescaling by `exp(k_carried - k_new)`) and its identity in `walks._identity` (a sum's zero, a
 maximum's least value), so a new reduction is a new declaration with the rules and the identity that read
 it, each held by the laws (`tests/test_algebra_laws.py`). An open `Monoid` registry, whose
 combine and identity were jaxprs a rule could read, was the earlier draft: no reduction the templates take
@@ -816,10 +817,10 @@ class Rules:
 RULES: Mapping[str, Rules]                   # every registered set, by name
 def register(rules: Rules) -> None: ...
 def admitted(accurate: bool, *, dev: bool = False) -> tuple[Rules, ...]   # the sets numerics and a mode allow
-ARMS: Mapping[str, Rules]                    # a derivation's own sets a receipt's arm may leave out (carried)
-def armed(sets: Rules) -> Rules: ...         # registers one in ARMS
-def nameable() -> frozenset[str]: ...        # every registered non-dev set and each of ARMS
 def admits(sets: Rules) -> bool: ...         # whether the pass runs it: none an arm leaves out
+
+ARMS: tuple[Rules, ...]                      # dew.algebra.program: a derivation's own sets an arm may leave out
+def nameable() -> frozenset[str]: ...        # dew.algebra.program: every registered non-dev set and each of ARMS
 ```
 
 - A set's rules are egglog `rewrite`/`birewrite`/`rule` objects in its `ruleset`.
@@ -836,7 +837,7 @@ def admits(sets: Rules) -> bool: ...         # whether the pass runs it: none an
   (`ARMS`: the carry split's, which then extracts its traced forms). A derivation's defining set (the
   attention derivation's `decoupled`, a scan's own identities, `linear_scan`'s, which no `Rules` holds)
   makes its program, which no arm has without it, so no arm names it. Every nameable set's saturation reads
-  `admits`, and every derivation keys on the sets left out (`derive.context`), so arms share no derivation.
+  `admits`, and every derivation keys on the sets left out (`setting.context`), so arms share no derivation.
 
 ### 6.5 Cost and extraction
 
@@ -894,8 +895,8 @@ actual capacity still governs which compiler and training plans fit; it is not c
   infinity. So a gate at least IEEE fp32's refuses BF16x6 and x9, whose digits match, by their bfloat16
   parts' range, and TF32x3 on both counts: its digits (two parts of 11) and its range, TF32's largest
   `(2 - 2^-10) 2^127` beneath float32's `(2 - 2^-23) 2^127` for all their exponents' width. Consumers
-  include Triton ports (`programs.triton_dot_precision`), Mosaic TPU fp32 products
-  (`programs.mosaic_tpu_fp32_precision`), and the GEMM template's fp32 split count
+  include Triton ports (`error.triton_dot_precision`), Mosaic TPU fp32 products
+  (`error.mosaic_tpu_fp32_precision`), and the GEMM template's fp32 split count
   (`templates.product.bf16_part_count`). An XLA recurrence state dot still states `Precision.HIGHEST`:
   XLA routes by shape and its CPU elemental emitter took no named algorithm at a `[1, 1]` dot
   (F64 and BF16x6 alike, M-JS-159).
@@ -939,7 +940,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   transcendental units, which no primary source states) is priced by none, and a form is cheaper only where it
   takes fewer seconds and no more of that work (`cost.cheaper`), so it is cheaper whatever the rate. A process
   of no accelerator prices as the interpreted templates' H100 (or the device an interpreted check assumes), a GPU no row names by its family's and its
-  runtime's facts (`cost.target`):
+  runtime's facts (`setting.target`):
   - XLA's fusion (`cost.fused`), for the compile-time pass over a program, error-aware extraction and the
     derived scan's carry split (`carry.split`, whose carry runs as a loop XLA lowers, a chunk an iteration, its
     work that reads the state spanning that loop's one iteration, priced at the loop's step,
@@ -1058,7 +1059,7 @@ def rewritten_program(closed: jax.extend.core.Jaxpr, *, saturation: Saturation =
     # a jit's own trace at the compile point, rewritten where the switch is on, its regions written as
     # Dew's kernels where they take them (§2's fusion and recognition); the same inputs, outputs, avals and
     # shardings, and `closed` itself where neither changes it (the numerics read from the trace context, the
-    # prices from `cost.target`)
+    # prices from `setting.target`)
 
 def rewritten(fn: Callable, *, saturation: Saturation = SATURATION, static_argnums=None,
               static_argnames=None, kernels: bool = False) -> Callable: ...
@@ -1073,7 +1074,7 @@ class Passes:                         # dew._cache
     on: bool = True                   # the pass runs
     target: str | None = None         # the GpuTarget whose facts it prices for; None: the process's own
     checked: bool = False             # each derivation's greedy extraction held to the exact optimum
-    without: frozenset[str] = frozenset()   # the sets a receipt's arm leaves out (rules.nameable, §6.4)
+    without: frozenset[str] = frozenset()   # the sets a receipt's arm leaves out (program.nameable, §6.4)
     dev: frozenset[str] = frozenset()       # cost-qualified dev-time sets enabled (rules.enabling_dev)
 
 ALGEBRA = jax.make_user_context(default_value=Passes())   # dew._cache, in JAX's trace context
@@ -1309,7 +1310,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   stored across processes in Dew's cache (`dew.algebra.stored`), keyed by everything they read: the
   declaration's traced program (its structural digest and its captured constants), its walked axes, the
   tile's shapes and dtypes, its numerics' class and limits, the context it is priced and traced in
-  (`derive.context`, in a canonical form), the rule sets it saturates with (by name, each as `rules.py`'s
+  (`setting.context`, in a canonical form), the rule sets it saturates with (by name, each as `rules.py`'s
   source registers it), the algebra's code and egglog's and JAX's versions. The program's digest states a
   primitive by its name, so a program is keyed only where each primitive it holds, at every depth, is the
   one JAX binds to that name (`jax.lax`, `jax.extend.core.primitives`): a region tells primitives apart by
@@ -1336,7 +1337,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   the order of their values, each reduction's length's power and whether it counts exactly, each product's
   contracted length's power and whether it is at most 256 (`engine.reduced`, `engine.contracted`, the facts'
   own), and every other value as it is (an extent of none or one, a literal, a bound, a captured constant a
-  host holds) beside what every derivation reads (`derive.context`, 64-bit values and JAX's promotion modes
+  host holds) beside what every derivation reads (`setting.context`, 64-bit values and JAX's promotion modes
   among it); every rule reads an extent only as that (equal to another, ordered, its power), so forms derived
   at one size of a class compute the declaration at every other. A class is taken only under the source's rule
   sets (`rules.sourced`: a set registered at run time states no such contract). Its canonical sizes are the
@@ -1369,7 +1370,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   on its own GPU prices by the facts the driver reports (`generation.runtime_facts`) and derives its first
   step's forms into its own cache.
 
-Production derives these forms at trace time (`derive.derive`, `scan.derive_scan`). The component pilots
+Production derives these forms at trace time (`walks.derive`, `scan.derive_scan`). The component pilots
 in §6.11 emit checked-in cases without replacing the launches. Generating and taking a complete template
 still needs its own qualification (row 3272). A declaration states semantics only: plain JAX on whole
 operands, or token functions along a walked axis. It never states a hand-written form.

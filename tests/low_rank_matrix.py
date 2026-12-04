@@ -114,9 +114,8 @@ def _step(case: dict[str, str], variables, kernel: str, dtype=None):
     the other choices XLA over the whole step: its pullback too, which runs outside the forward's call
     (`with_gradients`) and selects the backward's products there (row 12755: named in the forward alone, the
     fused form's input gradient took the template on an sm90). Its adapted model is built within the step
-    from `case` at `dtype` (`_adapted`), as the truth builds its own: `dew.lora` makes an adapted model's
-    class in a function, which no statement holds, so a step closing over one has none and a GPU tier's
-    prepare holds none of its programs (row 15362)."""
+    from `case` at `dtype` (`_adapted`), as the truth builds its own, so making the step computes nothing
+    (a GPU tier's prepare computes on no device but the host's)."""
     def projected(factors, x):
         model, _ = _adapted(case, dtype)
         return model.apply(_merged(variables, factors), x)

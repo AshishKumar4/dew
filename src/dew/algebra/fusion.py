@@ -58,7 +58,7 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._facts import Held
-from dew.nn import derivatives
+from dew.nn import derivative_kinds
 from dew.nn.kernels import generation
 from dew.nn.nested import nested
 from dew.nn.programs import RaggedLayout, entrywise, ragged_layout, with_equations
@@ -428,8 +428,8 @@ def _named_value(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
 def activation_name(equation: jcore.JaxprEqn, shape: tuple[int, ...] | None = None) -> str | None:
     """The gated activation replayed on a tile, never the marked body's kernel. For region discovery,
     require the stated tile shape; without one use the equation's output shape."""
-    kind = equation.params.get("kind") if equation.primitive is derivatives.marked_call_p else None
-    if isinstance(kind, derivatives.Activation) and kind.gated and len(equation.invars) == 2:
+    kind = equation.params.get("kind") if equation.primitive is derivative_kinds.marked_call_p else None
+    if isinstance(kind, derivative_kinds.Activation) and kind.gated and len(equation.invars) == 2:
         if shape is None:
             (out,) = equation.outvars
             shape = _shape(out)
@@ -729,17 +729,17 @@ written takes (train 1515's P8-F1). Set, it is a context variable every held dec
 def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hashable, Hashable]:
     """The context a kernel of Dew's is chosen in, which every held kernel decision of the algebra's keys
     (`_cache.holding`: a region's fusion, its written program, a recognition, an attention call's kernel):
-    the derivation's (`derive.context`: the mesh, the target priced for, the numerics and precision) beside
+    the derivation's (`setting.context`: the mesh, the target priced for, the numerics and precision) beside
     the thread's trace context (`options.trace_context`), reusing a precomputed `base` where given. Individual
     launch refusals are recorded and validated per entry by `_cache.holding` through `report.refusals_of`
     (`_facts.traced_fact`), so a refusal on one launch invalidates only entries that read that launch's
     refusals."""
     if base is not None:
         return base
-    from dew.algebra import derive
+    from dew.algebra import setting
     from dew.nn.kernels.options import trace_context
 
-    return derive.context(), trace_context()
+    return setting.context(), trace_context()
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:

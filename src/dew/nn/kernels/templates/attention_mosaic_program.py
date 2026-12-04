@@ -24,7 +24,7 @@ from jax.core import ShapedArray, Tracer
 from jax.experimental import pallas as pl
 
 from dew import _cache
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
     after_walk,
@@ -32,11 +32,11 @@ from dew.nn.kernels.templates import (
     axes,
     band,
     bundles,
-    emission,
     handoffs,
     layout,
     mosaic,
     operands,
+    operation_work,
     outputs,
     placed,
     resources,
@@ -225,7 +225,7 @@ def query_rows(family: mosaic.Family, dtype, rows: int) -> int:
 
 
 def bundle_of(tiles: "Tiles | BackwardTiles", dtype, *,
-              target: generation.GpuTarget | None = None) -> mosaic.Family:
+              target: targets.GpuTarget | None = None) -> mosaic.Family:
     """The bundle `tiles` run on: `target`'s (or the current device's `generation.gpu_target`) layout their
     family names, which their legality matched (`MosaicForward.legal`). A config names its physical layout;
     which configs a call derives is the qualification's (`layouts`), so a config pinned on a family not yet
@@ -256,7 +256,7 @@ def backward_family(family: mosaic.Family, tiles: "BackwardTiles") -> mosaic.Fam
     read from registers)."""
     side = min(tiles.block_q, tiles.block_k)
     return family.specialized(side, side) if side < family.role_rows else family
-"""The instruction families this mainloop runs on (`generation.family`), each by its bundle: wgmma's. A
+"""The instruction families this mainloop runs on (`targets.family`), each by its bundle: wgmma's. A
 family without one (mma.sync's, until its thin mainloop) takes another mainloop (`MosaicForward.eligible`,
 `MosaicBackward.eligible`)."""
 
@@ -717,13 +717,13 @@ def approximate(hooks: Hooks, tile: tuple[int, int], value_width: int, *, differ
                 query: tuple | None = None, output: jax_core.Jaxpr | None = None) -> bool:
     """Whether a launch running `hooks` on `tile` takes the hardware's approximate transcendentals
     (`Family.kernel`'s `approx_math`): only where no hook computes one Mosaic GPU approximates
-    (`emission.APPROXIMATED`), with `differentiated` the score hook's pullback too. The mainloop's own
+    (`operation_work.APPROXIMATED`), with `differentiated` the score hook's pullback too. The mainloop's own
     exponentials hold check 1 at ex2.approx; a hook's need not: on an H100 a softcap's tanh.approx (2^-11
     relative) beside an initial state put the state's sums' gradient at 7.04 times the reference's error from
     float64, every hook on par with exact math (the hooked backward, HOOKS-FIX-h100). `output` the output
     hook's program as its launch traced it once (`output_program`), which it reads where given."""
     traced = _hook_jaxprs(hooks, tile, value_width, differentiated=differentiated, query=query, output=output)
-    return not any(_primitives(jaxpr) & emission.APPROXIMATED for jaxpr in traced)
+    return not any(_primitives(jaxpr) & operation_work.APPROXIMATED for jaxpr in traced)
 
 
 def reducing(family: mosaic.Family, consumers: int, hooked: bool, *, scaled: bool = False,

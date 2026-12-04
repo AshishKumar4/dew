@@ -32,7 +32,7 @@ from test_attention_triton import SCORE_HOOKS, score_hooks
 
 from dew._devices import cuda_builds
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
     assembled,
     attention as template,
@@ -57,7 +57,7 @@ FAMILY_GPUS = ("sm80", "sm86", "sm90", "sm100", "sm120")
 """One GPU of each family's distinct facts, the hooked and cached gate cells' (row 12438): an A100's mma.sync
 at 164 KiB of shared memory, an A10's at 99 KiB, an H100's wgmma, a B200's tcgen05, consumer Blackwell's;
 an L4 (sm89) is an A10's family and shared memory for every 16-bit call the gates compile
-(`generation.GpuTarget`), so its hookless cells alone are its own."""
+(`targets.GpuTarget`), so its hookless cells alone are its own."""
 
 
 BACKWARD_GATED = gate_generations(tpu=True, needs=lambda family, architecture: (
@@ -164,7 +164,7 @@ def _least_beyond(op, ba, generation_name: str):
     holds one: the least the model says its launches stage."""
     with generation.assumed(generation_name):
         target = generation.gpu_target()
-        own = generation.shared_budget(target)
+        own = targets.shared_budget(target)
 
     def derived(factor: float):
         grown = dataclasses.replace(target, shared_limit=int(own * factor))
@@ -270,7 +270,7 @@ decode-only gate)."""
 
 
 def _int8_derives(query, cache, scales, positions: int, keys: int, rows: int,
-                  target: generation.GpuTarget) -> bool:
+                  target: targets.GpuTarget) -> bool:
     """Fast model-only derivation check for int8 decode at pytest collection time (rows 11724, 11883,
     11898-11900, 11923-11932): avoids invoking ptxas certification (`attention_decode.planned`) on every CI
     shard during module import; full certified planning runs inside the test itself."""
@@ -474,6 +474,35 @@ def test_a_paged_decode_step_compiles_spill_free_at_its_plans_tiles(generation_n
     cases = [KernelCase(f"paged-decode-p{page}", lambda: (decode, (query, pool, pool, table)))]
     with generation.assumed(generation_name):
         found = compile_mosaic_kernels(cases, generation_name)
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
+def test_a_narrow_heads_rotation_on_a_decode_steps_rows_compiles(generation_name):
+    """A decode token's query of 32-wide heads under its rotation (`rope.rotation_prologue`, its angles and
+    halves 16 columns), over 64 cached keys, through the public call on the template, lowered and compiled
+    by ptxas for `generation_name` on this CPU: every launch within its shared memory and spilling nothing.
+    Its 16-row tile's mma.sync layout tiles 32 columns, which lay out no 16-column value, so its launches
+    take the rotation where their layout holds it or before the launch (`MosaicForward._launch_legal`);
+    held at 16 rows, its certification raised as it lowered, a bf16 decoder's decode step on an H100 and an
+    A100 (rows 15358, 15364)."""
+    from dew.nn.rope import rotation_prologue
+
+    width, keys = 32, 64
+    query = jax.ShapeDtypeStruct((1, 1, 4, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, keys, 2, width), jnp.bfloat16)
+    angles = jax.ShapeDtypeStruct((1, width // 2), jnp.float32)
+
+    def decode(query, key, value, cos, sin):
+        return scaled_dot_product_attention(query, key, value, implementation="template",
+                                            query_prologue=rotation_prologue(cos, sin, width, 1))
+
+    with generation.assumed(generation_name):
+        found = compile_mosaic_kernels(
+            [KernelCase(f"rotated-decode-{width}", lambda: (decode, (query, key, key, angles, angles)))],
+            generation_name)
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
 

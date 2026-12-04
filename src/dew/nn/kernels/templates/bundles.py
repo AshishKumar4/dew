@@ -10,7 +10,7 @@ differs: `mosaic_sm80.Mma` (mma.sync on cp.async), `MmaFed` (mma.sync on consume
 `CHUNKS` (tcgen05 on producer rings, its accumulators persisted on one CTA or a pair's, or a product's in
 registers), `mosaic_tpu.MXU`. A
 device takes the most capable legal component of each kind its facts state (`compositions`: its issuers and
-loaders, stated per device in `generation.Architecture`, never implied by a generation's number), each
+loaders, stated per device in `targets.Architecture`, never implied by a generation's number), each
 composition as the device runs it (`Family.on`: its cluster and block scales the device's), and a launch the
 first composition, by issuer, that takes its call (`groups`), so no CUDA device from sm80 leaves Mosaic (row
 4727, row 4738). A launch names its bundle by the bundle's `name` (`named`). A TPU core's bundle is a launch's
@@ -25,7 +25,7 @@ from typing import ClassVar
 
 import jax.numpy as jnp
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import targets
 from dew.nn.kernels.templates import fed, mosaic, mosaic_sm80, mosaic_sm90, mosaic_sm100, placed, ring_family
 from dew.nn.kernels.templates.axes import whole
 
@@ -140,7 +140,7 @@ COMPOSITIONS: dict[str, tuple[Composition, ...]] = {
     # A TPU core's MXU, for a launch written wholly against the family's seams.
     "tpu": (Composition(lambda dtype: _mxu(), lambda launch: launch.tpu),),
 }
-"""Every bundle, by matrix issuer (`generation.Architecture.issuers`' names), each issuer's in preference
+"""Every bundle, by matrix issuer (`targets.Architecture.issuers`' names), each issuer's in preference
 order: the one declaration a launch's selection (`groups`) and its tile's name (`named`) both read."""
 
 
@@ -155,15 +155,15 @@ def _mxu() -> mosaic.Family:
 def groups(generation_name: str, dtype, *, stated: bool = False, scoped: bool = False, tpu: bool = False,
            produced: bool = False, walked: bool = False) -> tuple[tuple[mosaic.Family, ...], ...]:
     """The bundles a launch on a device of `generation_name` (`'sm80'`, the assumed or a real one's) may run
-    for operands of `dtype`, by matrix issuer, most capable first (`generation.Architecture.issuers`, stated
+    for operands of `dtype`, by matrix issuer, most capable first (`targets.Architecture.issuers`, stated
     per device, never implied by a generation's number): each issuer's compositions (`COMPOSITIONS`) that
     take the launch (`Launch`: `stated`, `scoped`, `tpu`, `produced`, `walked`) and the device runs
     (`legal`), in the issuer's order. A launch takes the first group whose bundles take its call, so a
     device's own issuer runs it where it can and the next where not. None where the device issues none of
     them (a CPU, a GPU before Ampere)."""
-    architecture = generation.architecture(generation_name)
+    architecture = targets.architecture(generation_name)
     if architecture is None or (architecture.family != "tpu"
-                                and generation.capability(generation_name) is None):
+                                and targets.capability(generation_name) is None):
         return ()
     launch = Launch(stated=stated, scoped=scoped, tpu=tpu, produced=produced, walked=walked)
     found = (tuple(family.for_generation(generation_name)
@@ -174,7 +174,7 @@ def groups(generation_name: str, dtype, *, stated: bool = False, scoped: bool = 
     return tuple(group for group in found if group)
 
 
-def legal(family: mosaic.Family, architecture: generation.Architecture) -> bool:
+def legal(family: mosaic.Family, architecture: targets.Architecture) -> bool:
     """Whether a device of `architecture` runs `family`'s components: its loader the copy Mosaic GPU moves the
     device's blocks by (`Architecture.tma`: TMA rings from sm90, cp.async before it, whose waits Mosaic
     lowers for no TMA device), its cluster within the multiprocessors the device's multicast reaches
@@ -218,7 +218,7 @@ def layouts(generation_name: str, dtype, rows: int | None = None, *, stated: boo
     return tuple(sorted(flat, key=lambda family: -useful_rows(family, rows)))
 
 
-def named(name: str, dtype, target: generation.GpuTarget | None) -> mosaic.Family:
+def named(name: str, dtype, target: targets.GpuTarget | None) -> mosaic.Family:
     """The bundle named `name` (`mosaic.Family.name`, a launch's tile's) for operands of `dtype`: the
     composition declared so (`COMPOSITIONS`), as a device of `target` runs it (`mosaic.Family.for_generation`,
     as `groups` composes it there), or as no one device runs it where None (a term measured per device at the

@@ -15,7 +15,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu.utils import WARPS_IN_WARPGROUP as WARPS
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import targets
 from dew.nn.kernels.templates import resources
 from dew.nn.kernels.templates.bodies import MOVES, RESIDENT
 
@@ -144,7 +144,7 @@ class Schedule:
                                            sum(self.role(name).arrivals for name in handoff.released_by))
                      for handoff in self.handoffs)
 
-    def scratch(self, target: generation.GpuTarget) -> tuple:
+    def scratch(self, target: targets.GpuTarget) -> tuple:
         """Each hand-off's allocations (`stated`), in turn."""
         return tuple(shape.scratch(target) for shape in self.stated())
 

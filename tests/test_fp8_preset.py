@@ -1069,7 +1069,7 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
     """An MLP whose projections DeepSeek-V3's blockwise FP8 recipe takes in its role runs them as one chain
     (`projections.recipe_chain`): an ungated one's up and down (row 8547), a gated one's gate, up and down,
     its gated product in the up projection's epilogue (row 12689). One recipe region of the recipe's
-    derivative where the projections apart held one each (`dew.nn.derivatives.Surrogate`), its rows any
+    derivative where the projections apart held one each (`dew.nn.derivative_kinds.Surrogate`), its rows any
     count (laid in whole blocks), and its output and every gradient, the rows' and every kernel's, bitwise
     the projections apart with its activation between them (`projections.recipe_projection`)."""
     from jax._src.ad_checkpoint import saved_residuals
@@ -1077,7 +1077,7 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
     from reference_error import equations
 
     from dew.nn.activations import gated_product, ungated_activation
-    from dew.nn.derivatives import Surrogate
+    from dew.nn.derivative_kinds import Surrogate
     from dew.nn.mlp import GatedMLP
     from dew.nn.numerics import projection_role
     from dew.nn.residuals import Residual, recomputing
@@ -1176,18 +1176,19 @@ def _bits(leaf) -> np.ndarray:
 ])
 def test_an_mlp_the_chain_cannot_read_runs_its_projections_apart(kind, activation):
     """An MLP the recipe's chain cannot run as its projections apart, ungated or gated, runs them apart, one
-    recipe region each (`dew.nn.derivatives.Surrogate`): an activation given as a function of its own, which
-    the chain would call on its rows flattened and padded (a function of one placement or mixing positions
-    reads them otherwise); kernels of two dtypes, whose products promote apart (a bf16 up projection's into a
-    float32 down projection's, its output float32); rows a sequence axis splits, which the chain would
-    flatten past the hidden activation's placement; float64, which its quantizing epilogue does not write;
-    and a projection promoting its operands by a function of its own, which the chain would skip."""
+    recipe region each (`dew.nn.derivative_kinds.Surrogate`): an activation given as a function of its own,
+    which the chain would call on its rows flattened and padded (a function of one placement or mixing
+    positions reads them otherwise); kernels of two dtypes, whose products promote apart (a bf16 up
+    projection's into a float32 down projection's, its output float32); rows a sequence axis splits, which
+    the chain would flatten past the hidden activation's placement; float64, which its quantizing epilogue
+    does not write; and a projection promoting its operands by a function of its own, which the chain would
+    skip."""
     from flax.linen.dtypes import promote_dtype as flax_promote_dtype
     from jax.sharding import AbstractMesh, AxisType
     from reference_error import equations
 
     from dew.nn.dense import Dense
-    from dew.nn.derivatives import Surrogate
+    from dew.nn.derivative_kinds import Surrogate
     from dew.nn.mlp import GatedMLP
     from dew.nn.numerics import projection_role
 

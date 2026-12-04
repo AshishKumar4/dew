@@ -86,7 +86,7 @@ from egglog import (
 )
 from jax.extend import core as jcore
 
-from dew.algebra import cost, engine, extract, records, terms
+from dew.algebra import cost, engine, extract, records, setting, terms
 from dew.algebra.cost import Work
 from dew.algebra.forms import Program, Refused, aval
 
@@ -1187,14 +1187,14 @@ _CONSTRUCTED = frozenset(map(terms.ref, CONSTRUCTORS))
 
 def _work(node: Chunk, extents: Extents, shape_of, precision: jax.lax.PrecisionLike) -> Work:
     """A node's own work and dependent steps at the chunk's extents: products as fp32 products at `precision`
-    (`product.product_mode`), elementwise work on the CUDA cores, exponentials on the special-function units,
-    a reduction's and a product's kernel (each a root of XLA's fusion, `cost.work`'s) and its result kept on
-    chip (`cost.kept`, at a lane's bytes; a token step's state so too), and a loop's and a substitution's
-    rows a step each, whose launches the step's latency holds (`GpuTarget.step_seconds`, a loop iteration's,
-    measured with its kernels)."""
+    (`product_modes.product_mode`), elementwise work on the CUDA cores, exponentials on the special-function
+    units, a reduction's and a product's kernel (each a root of XLA's fusion, `cost.work`'s) and its result
+    kept on chip (`cost.kept`, at a lane's bytes; a token step's state so too), and a loop's and a
+    substitution's rows a step each, whose launches the step's latency holds (`GpuTarget.step_seconds`, a
+    loop iteration's, measured with its kernels)."""
     c, k, v, d = extents.tokens, extents.keys, extents.values, extents.decay_keys
     r = c // extents.readout_stride
-    product = functools.partial(cost.product_work, precision=precision)
+    product = functools.partial(cost.product_work, precision=precision, on=setting.target())
     kept = cost.kept
 
     if terms.args_of(node, Chunk.loop) is not None or terms.args_of(node, Chunk.plain) is not None:

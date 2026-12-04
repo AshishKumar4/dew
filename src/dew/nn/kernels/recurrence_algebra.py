@@ -27,7 +27,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn import derivatives
+from dew.nn import derivative_kinds, derivatives
 from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2, raised_exactly
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
@@ -359,7 +359,7 @@ def _remembered_tangent(issue, name, primals, tangents):
 
 
 remembered = derivatives.contracted("test_the_chunked_delta_rule_holds_every_order")(
-    derivatives.declared_tangent(derivatives.Protected(), _remembered, _remembered_tangent,
+    derivatives.declared_tangent(derivative_kinds.Protected(), _remembered, _remembered_tangent,
                                  nondiff_argnums=(2, 3)))
 
 
@@ -572,7 +572,7 @@ def derived_tile(name: str, apart: int = 0, behind: int = 0):
     algebra over them from these forms, the hand forms' own arithmetic in their order (FS-DERIVED-ID1/2). A
     readout `apart` from its group's writes is the declaration's own form at that group (`scores_of`'s
     `apart`); a tile declaring none refuses it."""
-    from dew.algebra import SATURATION, derive
+    from dew.algebra import SATURATION, derive, walks
     axes = {"products": ("rows", "columns"), "decays": ("rows", "columns"),
             "scales": ("rows",) if name == "pairs" else ("columns",)}
     declared = TILES[name]
@@ -582,7 +582,7 @@ def derived_tile(name: str, apart: int = 0, behind: int = 0):
         declared = functools.partial(declared, apart=apart)
     if behind:
         declared = functools.partial(declared, behind=behind)
-    return derive.derive(derive.Reduction(declared, axes, walked="columns", exponent="e"), accurate=False,
+    return walks.derive(derive.Reduction(declared, axes, walked="columns", exponent="e"), accurate=False,
                          saturation=SATURATION)
 
 

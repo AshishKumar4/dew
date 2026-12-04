@@ -52,8 +52,9 @@ from jax.custom_derivatives import zero_from_primal
 from dew import _cache
 from dew._facts import Held
 from dew.algebra import bits
-from dew.nn.derivatives import KernelGlue, contracted, declared_tangent, with_gradients_formed
-from dew.nn.kernels import generation, selection, xla_products
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, declared_tangent, with_gradients_formed
+from dew.nn.kernels import generation, selection, targets, xla_products
 from dew.nn.kernels.formats import (
     PACKED_FORMATS,
     Bf16Window,
@@ -775,7 +776,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                                         dense=dense)
         launch = grouped_matmul.launched(*call, product=product, whole=whole)
         # A kernel gradient is one product: no launch takes it apart.
-        direct = not interpret and not generation.tpu(generation.gpu_target())
+        direct = not interpret and not targets.tpu(generation.gpu_target())
         if callable(launch) and not _UNBUILT.get():
             return launch()
         if launch is not None:  # a launch weighed unbuilt, or the whole call's (`XLA`), its tables kept
@@ -974,7 +975,7 @@ def _packed_finish(launch, bound, bank: NvFp4, count: int, *, dense: bool, inter
     (XLA's output conversion takes it free; the epilogue slowed it 0.5-1.6%), a bank's scalar scales (their
     gather unmeasured), a decode's rows, interpreted, a TPU's or a placed scale."""
     if (_UNBUILT.get() or dense or not bank.columned or bank.shape[0] < 2
-            or xla_products.interpreted(interpret_on_cpu) or generation.tpu(generation.gpu_target())
+            or xla_products.interpreted(interpret_on_cpu) or targets.tpu(generation.gpu_target())
             or count <= NVFP4_DECODE_ROWS or not launched_whole(bank.scale)):
         return None
     raised = round(np.log2(bits.NVFP4_OWED))
@@ -1600,7 +1601,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                                     interpret=interpret),
                              scatter)
         if not callable(launch) or _UNBUILT.get():
-            direct = not interpret and not generation.tpu(generation.gpu_target())
+            direct = not interpret and not targets.tpu(generation.gpu_target())
             return _portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                              scatter, joined, beside, chained, direct_bf16=direct)
         return launch()

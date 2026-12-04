@@ -11,7 +11,8 @@ from flax.typing import PrecisionLike
 
 from dew.nn.kernels import xla_products
 from dew.nn.kernels.templates.gemm import sides
-from dew.nn.precision import at_least_fp32, effective_precision, precision_names
+from dew.nn.precision import at_least_fp32
+from dew.nn.precision_values import effective_precision, precision_names
 from dew.nn.sharding import explicit_spec
 
 

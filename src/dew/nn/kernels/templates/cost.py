@@ -1,11 +1,11 @@
 """The kernel cost vocabulary (`Work`) and the template's tile walk over it (`walked`), from a GPU's facts
-(`generation.GpuTarget`): docs/design/algebra.md §6.5, kernel-templates.md's toolkit. A program of a tile walk
+(`targets.GpuTarget`): docs/design/algebra.md §6.5, kernel-templates.md's toolkit. A program of a tile walk
 does tensor-core FLOPs, stages bytes through shared memory (its operand tiles written there and read back by
 its matrix instructions), evaluates special-function exponentials and does fp32 operations on the vector units
 (the CUDA cores', a TPU's VPU: the algebra between its products); its units overlap, so its time is the
 longest unit's at its rate (`walked`, ties broken by the units in series, `dew.algebra.cost.Walk`). The tensor
 cores' rate is the generation's (`GpuTarget.tensor_rate`), the vector and special-function rates its
-architecture's (`generation.Architecture.vector_per_clock`, `exponentials_per_clock`), shared memory's its
+architecture's (`targets.Architecture.vector_per_clock`, `exponentials_per_clock`), shared memory's its
 multiprocessor's (`Multiprocessor.shared_bytes_per_clock`). Nothing ranks a launch's configs by it
 (bible §6: configs are derived); the derivation prices a form a template's algebra takes by it
 (`dew.algebra.derive`, `dew.algebra.carry`)."""
@@ -23,7 +23,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import targets
 
 if TYPE_CHECKING:
     import numpy as np
@@ -37,12 +37,15 @@ def estimate(flops: float, *arrays, transcendentals: float = 0) -> pl.CostEstima
                            bytes_accessed=stored(*arrays))
 
 
-def stored(*arrays) -> int:
-    """The bytes `arrays` take in memory, each once (`resources.stored_bytes`: a packed dtype's two elements a
-    byte); a semaphore's or a barrier's none, an extended dtype of no data (a GEMM's tail flags)."""
-    from dew.nn.kernels.templates import resources
+def stored_bytes(shape: tuple, dtype) -> int:
+    """The bytes an array of `shape` and `dtype` takes in memory, a packed dtype's two elements a byte."""
+    return math.prod(shape) * jax.dtypes.itemsize_bits(dtype) // 8
 
-    return int(sum(resources.stored_bytes(array.shape, array.dtype) for array in arrays
+
+def stored(*arrays) -> int:
+    """The bytes `arrays` take in memory, each once (`stored_bytes`: a packed dtype's two elements a byte); a
+    semaphore's or a barrier's none, an extended dtype of no data (a GEMM's tail flags)."""
+    return int(sum(stored_bytes(array.shape, array.dtype) for array in arrays
                    if not jnp.issubdtype(array.dtype, jax.dtypes.extended)))
 
 
@@ -235,9 +238,9 @@ class Work:
     `dew.algebra.bits.BitForm.work`), issued on the FMA pipe beside the fp32 lanes' FFMA at their own rate
     (`Architecture.integer_multiply_adds_per_clock`), their seconds the fp32 lanes' unit's (`units`)."""
     unpriced_operations: float = 0.0
-    """Elementwise operations no rule prices (`emission.operation_work`: an atan2's, an erf_inv's, which no
-    kernel's body holds and no probe has measured), one an output element, at no rate (`units`): a form
-    taking more of them is never cheaper (`dew.algebra.cost.cheaper`), its price never a guess."""
+    """Elementwise operations no rule prices (`operation_work.operation_work`: an atan2's, an erf_inv's,
+    which no kernel's body holds and no probe has measured), one an output element, at no rate (`units`): a
+    form taking more of them is never cheaper (`dew.algebra.cost.cheaper`), its price never a guess."""
     fused_multiply_adds: float = 0.0
     """The adds the assembler fuses into the multiply each alone reads (FFMA, ptxas's --fmad, its default),
     an element each, their multiplies among `operations`: a body's multiply whose one use is an add of its
@@ -361,7 +364,7 @@ class Rates(NamedTuple):
 
 
 @functools.cache
-def rates(target: generation.GpuTarget, *, device: bool) -> Rates:
+def rates(target: targets.GpuTarget, *, device: bool) -> Rates:
     """`target`'s rate of each unit `units` prices, per second: the tensor cores' 16-bit, TF32 and FP8 modes
     (FP8's the 16-bit one's where the generation states none, its codes unpacked into 16-bit products), the
     vector units (the CUDA cores, a TPU's VPU), the special-function units, shared memory, the on-chip memory
@@ -397,7 +400,7 @@ def rates(target: generation.GpuTarget, *, device: bool) -> Rates:
     # Pallas template stages its tiles in (`Work.shared_bytes`), at the chip's VMEM rate (its one core a tile
     # walk's multiprocessor, `multiprocessors=1`), where it was work no rate priced and a TPU template's
     # forms were compared without it (row 8729); an unmeasured TPU's is none.
-    architecture, held, tpu = target.architecture, target.architecture.multiprocessor, generation.tpu(target)
+    architecture, held, tpu = target.architecture, target.architecture.multiprocessor, targets.tpu(target)
     tensor = rate(target.tensor_rate("16bit"))
     eight = rate(target.tensor_rate("8bit"))
     if device:
@@ -498,7 +501,7 @@ def most(works: Sequence[Work]) -> Work:
                  chains=sum(works, Work()).chains)
     return dataclasses.replace(taken, issue_excess=max(0.0, issued(taken) - max(map(issued, works))))
 
-def latency_bound(work: Work, at: Rates, target: generation.GpuTarget, *, held: float) -> float:
+def latency_bound(work: Work, at: Rates, target: targets.GpuTarget, *, held: float) -> float:
     """`work`'s issue slots (`issued`) at the rate `at` takes them, when a multiprocessor's schedulers hold
     `held` warps issuing it: a warp issues once a `Multiprocessor.issue_interval` clocks, so a scheduler of
     fewer warps than that interval issues that share of its clocks (`issue_interval / warps` the issue
@@ -515,9 +518,9 @@ def latency_bound(work: Work, at: Rates, target: generation.GpuTarget, *, held: 
 
 
 def multiplied(field: str, flops: float) -> Work:
-    """A product's `flops` in the unit its mode takes (`product.product_mode`'s field): on the CUDA cores
-    (`operations`, `Precision.HIGHEST`'s fp32), each multiply an operation and its add fused into it, an FFMA
-    a pair (`Work.fused_multiply_adds`)."""
+    """A product's `flops` in the unit its mode takes (`product_modes.product_mode`'s field): on the CUDA
+    cores (`operations`, `Precision.HIGHEST`'s fp32), each multiply an operation and its add fused into it,
+    an FFMA a pair (`Work.fused_multiply_adds`)."""
     if field != "operations":
         return dataclasses.replace(Work(), **{field: flops})
     return Work(operations=flops / 2, fused_multiply_adds=flops / 2)
@@ -541,14 +544,14 @@ def spanned(work: Work, latency: float | None) -> tuple[float, float]:
     return (0.0, work.span) if latency is None else (work.span * latency, 0.0)
 
 
-def step_latency(target: generation.GpuTarget, *, device: bool) -> float | None:
+def step_latency(target: targets.GpuTarget, *, device: bool) -> float | None:
     """A dependent step's latency on a schedule's path: XLA's loop iteration (`GpuTarget.step_seconds`) for
     the whole device's; a template's in-kernel step, a tile's dependent reduction within a program
     (`GpuTarget.kernel_step_seconds`), for a tile walk's. None where the GPU's was not measured."""
     return target.step_seconds if device else target.kernel_step_seconds
 
 
-def path(work: Work, target: generation.GpuTarget) -> float:
+def path(work: Work, target: targets.GpuTarget) -> float:
     """The seconds of `work`'s longest dependent path in a template's walk: its span at an in-kernel step's
     latency (`spanned`) or its longest chain at the part's latencies (`chained`), the larger; the one peak
     every price of a walk reads, the greedy (`walked`) and the algebra's exact extractor's
@@ -556,7 +559,7 @@ def path(work: Work, target: generation.GpuTarget) -> float:
     return max(spanned(work, step_latency(target, device=False))[0], chained(work, target))
 
 
-def chained(work: Work, target: generation.GpuTarget) -> float:
+def chained(work: Work, target: targets.GpuTarget) -> float:
     """The longest of `work`'s paths (`Work.chains`) at `target`'s part's latencies: a path's events waited
     one after another, C, its copies waited whole among them (none fewer than none: a walk's end trips
     counted in place of steady ones subtract a steady trip's, `_Counting`'s corrections, as a ring's copies'
@@ -580,7 +583,7 @@ def chained(work: Work, target: generation.GpuTarget) -> float:
     return max(map(seconds, work.chains), default=0.0)
 
 
-def walked(work: Work, target: generation.GpuTarget) -> float:
+def walked(work: Work, target: targets.GpuTarget) -> float:
     """The seconds a program of a template's tile walk spends on `work` by the work-span model: its units'
     work overlapped, each at its rate on one multiprocessor, the longest unit's time (`units`), or its span
     at an in-kernel step's latency where longer (`spanned`); its device bytes the launch's, which a form of
@@ -588,7 +591,7 @@ def walked(work: Work, target: generation.GpuTarget) -> float:
     return max(*units(work, rates(target, device=False))[0], path(work, target))
 
 
-def seconds(work: Work, target: generation.GpuTarget) -> float:
+def seconds(work: Work, target: targets.GpuTarget) -> float:
     """The seconds a step of launches one after another spends on `work` on `target` by the work-span model:
     its units' work overlapped at the whole device's rates (`units`), or its span at an in-kernel step's
     latency where longer (`spanned`), and each of its kernels' launch (`GpuTarget.launch_seconds`, none
@@ -611,7 +614,7 @@ def spread[Count: (int, "np.ndarray")](programs: Count, over: int) -> Count:
     return -(-programs // over)
 
 
-def sharing(programs: int, resident: int, target: generation.GpuTarget) -> int:
+def sharing(programs: int, resident: int, target: targets.GpuTarget) -> int:
     """The programs of a launch of `programs`, `resident` a multiprocessor at most, each multiprocessor of
     `target` runs at once: no more than its programs spread over the multiprocessors where it knows them
     (`spread`); `resident` where it knows none."""
@@ -637,7 +640,7 @@ def streamed(per_program_bytes: float, busiest: int, bandwidth: float, multiproc
     return busiest * per_program_bytes * multiprocessors / bandwidth
 
 
-def launch_seconds(work: Work, programs: int, target: generation.GpuTarget, *,
+def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
                    resident: int = 1, warps: float = 0.0, serial: bool = False) -> float:
     """One kernel launch's seconds on `target` for `programs` programs at `resident` programs per
     multiprocessor, each issuing over `warps` warps (`emission.warps_of`; 0 where unknown): the longer of

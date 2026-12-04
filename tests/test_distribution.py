@@ -178,7 +178,8 @@ def test_a_pool_caches_by_default_only_where_its_processes_share_the_directory(t
     )
     out = tmp_path / "out"
     out.mkdir()
-    for name in ("JAX_COMPILATION_CACHE_DIR", "JAX_ENABLE_COMPILATION_CACHE"):
+    # The user's own default alone: no cache a run or the fleet names (`dew._cache`'s DEW_XLA_CACHE_ROOT).
+    for name in ("JAX_COMPILATION_CACHE_DIR", "JAX_ENABLE_COMPILATION_CACHE", "DEW_XLA_CACHE_ROOT"):
         monkeypatch.delenv(name, raising=False)
     done = launch("--processes-per-host", "2", "--", sys.executable, "-c", program,
                   str(tmp_path / "home"), str(out), "shared" if shared else "apart", devices=1, timeout=150)
