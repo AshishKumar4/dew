@@ -20,7 +20,7 @@ import threading
 import types
 import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
-from typing import Literal, NamedTuple, cast, overload
+from typing import Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -2290,7 +2290,7 @@ def real(argument: f64Like) -> float:
     return float(_literal(argument, f64))
 
 
-_VECTOR = cast(CallDecl, expr_parts(Vec[i64](i64(0))).expr).callable
+_VECTOR = made_by(Vec[i64](i64(0)))
 """A `Vec`'s constructor, as its declaration names it, typed or not (`integers`)."""
 
 
