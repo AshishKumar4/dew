@@ -1692,8 +1692,7 @@ the store holds them (`encoded`)."""
 
 _READ_AT: dict[tuple[int, str], int | None] = {}
 """The modification time each store was at as a cache of it (`_VERDICTS`, `_CHOICES`) last read or wrote it,
-by that cache and the store's path: a store another writer changed since (a shared cache's bundle merged into
-it, tests/remote_cache.py) is read again (`_current`)."""
+by that cache and the store's path. A shared writer's new records are read again by `_current`."""
 
 
 def _modified(path: str) -> int | None:
@@ -1782,24 +1781,22 @@ def _store_entries(cache: dict[str, dict[str, _records.JSON]], key_field: str, v
     """Merge a batch with the current on-disk store under its one writer lock."""
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with filelock.FileLock(dest + '.lock'):
-        kept = [entry for entry in _stored(dest) if not (
-            isinstance(entry, dict) and isinstance(key := entry.get(key_field), str) and key in written)]
-        added = [{key_field: key, value_field: value} for key, value in written.items()]
+        kept = []
+        accepted = dict(written)
+        for entry in _stored(dest):
+            key = entry.get(key_field) if isinstance(entry, dict) else None
+            if not isinstance(key, str) or key not in accepted:
+                kept.append(entry)
+            elif key_field == "certified" and _refuses(entry.get(value_field)) and not _refuses(accepted[key]):
+                # Keep a concurrent enclosing executable's refusal over an earlier standalone success.
+                del accepted[key]
+                kept.append(entry)
+        added = [{key_field: key, value_field: value} for key, value in accepted.items()]
         write_atomically(dest, json.dumps({"target": target, "data": [*kept, *added]}))
         with _LOADING:
             # The store as written, read again only where another writer changes it (`_current`).
             cache[dest] = _indexed_entries([*kept, *added], key_field, value_field)
             _READ_AT[(id(cache), dest)] = _modified(dest)
-
-
-def kept_entry(held: Mapping[str, _records.JSON], incoming: Mapping[str, _records.JSON]
-               ) -> Mapping[str, _records.JSON]:
-    """Of two entries a store of `_store_entries`' holds under one key, its own (`held`) and another store's
-    (`incoming`: a shared cache's bundle restored into it), the one it keeps: a certification verdict that
-    refuses a kernel (`Binary.refused`) over one that refuses none, whichever arrived first, as an enclosing
-    compile's refusal of a config certified alone is the launch's (row 15328); else the one held. A verdict
-    this checkout cannot rebuild refuses nothing it can read, and displaces none."""
-    return incoming if _refuses(incoming.get("verdict")) and not _refuses(held.get("verdict")) else held
 
 
 def _refuses(payload: _records.JSON) -> bool:

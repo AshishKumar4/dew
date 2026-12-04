@@ -493,7 +493,6 @@ def ran_in_processes(base: list[str], resumes: bool,
         recycles += 1
         ci.restored(last[5], before, out)
         aside.write_text(json.dumps(sorted({*done_before, *(ci.grading.node_of(case) for case in earlier)})))
-        environment = {**environment, ci.recycle.CONTINUES: "1"}
     # Its last's result, its output every process's.
     returncode, output, expired, dump, opened, wrote, evidence = last
     last = (returncode, "\n".join([*outputs, output]), expired, dump, opened, wrote, evidence)

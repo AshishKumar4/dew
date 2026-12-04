@@ -24,9 +24,6 @@ SELECTED = "DEW_RECYCLE_SELECTED"
 """What names the file a row's first process writes the node ids its session selected to
 (`pytest_collection_finish`): every test the row must report, whatever a later process's collection finds
 (ci.py's `tested`)."""
-CONTINUES = "DEW_CONTINUES_ROW"
-"""Set in each later process of one row's task (ci.py's `tested`): the shared XLA cache's bundles it writes
-keep every program it fetched, its row's earlier processes' among them (tests/remote_cache.py)."""
 
 _session: dict[str, Any] = {}
 

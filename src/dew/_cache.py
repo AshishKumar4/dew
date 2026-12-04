@@ -123,7 +123,10 @@ def default_compilation_cache_dir() -> str:
     """
     if jax.config.jax_compilation_cache_dir:
         return jax.config.jax_compilation_cache_dir
-    return os.path.join(dew_cache_dir(), 'xla', f"python{sys.version_info.major}.{sys.version_info.minor}")
+    minor = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    if root := os.environ.get("DEW_XLA_CACHE_ROOT"):
+        return os.path.join(root, f"jax-{jax.__version__}", f"jaxlib-{_jaxlib()}", minor)
+    return os.path.join(dew_cache_dir(), 'xla', minor)
 
 
 def kept_beside(name: str, *, variable: str | None = None, configured: bool = False) -> Path | None:
@@ -211,6 +214,9 @@ def enable_compilation_cache(path: str):
     os.makedirs(path, exist_ok=True)
     with _UNCACHED:
         moved = jax.config.jax_compilation_cache_dir not in (None, path)
+        if (root := os.environ.get('DEW_XLA_CACHE_ROOT')) and Path(path).is_relative_to(root):
+            # Retention is a maintenance operation, never a concurrent reader/writer's eviction.
+            jax.config.update('jax_compilation_cache_max_size', -1)
         jax.config.update('jax_compilation_cache_dir', path)
         if moved:
             # JAX settles its cache at the process's first compile and keeps it; `reset_cache` forgets
