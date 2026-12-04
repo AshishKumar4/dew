@@ -504,111 +504,38 @@ def test_a_row_runs_again_only_where_a_module_comes_or_goes_beside_one_its_tests
         assert run() == runs, path
 
 
-def suite_step(tmp_path: Path, ref: str, proven: str, policy: str, verdict: int) -> list[list[str]]:
-    """The armada commands ci.yml's suite step gives, its own script run in bash for a push of `ref` with
-    the proven job's output `proven` and the cache's `policy`, beside an armada whose stored verdict at the
-    commit exits `verdict` (0 green, 1 red, 2 none): each call's words, a call a list."""
+def public_step(job):
     import yaml
 
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-    [step] = [step for step in workflow["jobs"]["test"]["steps"]
-              if step.get("name") == "Run the suite and the multi-host gangs on armada"]
-    script = step["run"].replace("${{ github.sha }}", "a" * 40).replace("${{ github.ref_name }}", ref)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(parents=True)
-    calls = tmp_path / "calls"
-    (bin_dir / "armada").write_text(f'#!/bin/sh\necho "$*" >> {calls}\n'
-                                    f'[ "$1" = verdict ] && exit {verdict}\nexit 0\n')
-    (bin_dir / "armada").chmod(0o755)
-    subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=120,
-                   env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PROVEN": proven,
-                        "DEW_TEST_CACHE": policy, "GITHUB_REF_NAME": ref, "RUNNER_TEMP": str(tmp_path),
-                        "ARMADA_URL": "http://127.0.0.1:9", "ARMADA_TOKEN": ""})
-    return [line.split() for line in calls.read_text().splitlines()] if calls.exists() else []
+    config=yaml.safe_load((ROOT/'.github/workflows/ci.yml').read_text())
+    return next(step['run'] for step in config['jobs'][job]['steps'] if 'run' in step)
 
 
-def commands(calls: list[list[str]]) -> list[str]:
-    """Each armada call's command (`suite_step`)."""
-    return [call[0] for call in calls]
+def test_public_ci_uses_the_newest_trusted_receipt_at_the_exact_sha(tmp_path,monkeypatch):
+    """GitHub orders statuses newest first; another writer and yesterday's green cannot mask today's red."""
+    gh=tmp_path/'gh';gh.write_text('#!/bin/sh\nset -eu\ntest "$1" = api\ntest "$2" = "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100"\nexec jq -c "$4" "$RECEIPTS"\n');gh.chmod(0o755)
+    receipts=tmp_path/'receipts.json';monkeypatch.setenv('RECEIPTS',str(receipts));monkeypatch.setenv('PATH',str(tmp_path)+':'+os.environ['PATH'])
+    monkeypatch.setenv('GITHUB_REPOSITORY','org/project');monkeypatch.setenv('GITHUB_SHA','a'*40)
+    def item(owner,state):return {'context':'land-queue','creator':{'login':owner},'state':state}
+    for expected in ['failure','error','success']:
+        receipts.write_text(json.dumps([item('outside','success'),item('AshishKumar4',expected),item('AshishKumar4','success')]))
+        result=subprocess.run(['bash','-c',public_step('fleet')],capture_output=True,text=True,timeout=4)
+        assert result.returncode==int(expected!='success') and json.loads(result.stdout)['state']==expected
 
 
-def test_a_proven_push_runs_no_suite_though_its_stored_verdict_is_red(tmp_path):
-    """Main's push of a tip the land queue graded green, its own CI run red on a row the regrade passed,
-    carries the queue's proof: the suite step submits no suite, whatever the stored verdict or the cache's
-    policy (a train that changed what every test reads runs main's push with the cache off); an unproven push
-    with a red verdict, or with the cache off, runs it (train 237's review, P1: the proof skipped the gangs
-    alone)."""
-    def ran(ref: str, proven: str, policy: str, verdict: int) -> bool:
-        place = tmp_path / ref.replace("/", "-") / policy / (proven or "unproven")
-        calls = suite_step(place, ref, proven, policy, verdict)
-        return "run" in commands(calls)
-
-    assert not ran("main", "4242", "on", 1) and not ran("main", "4242", "off", 1)
-    assert ran("main", "", "off", 0) and ran("fix/lane", "", "on", 1)
-
-
-def test_the_lint_job_runs_every_gate_on_armada_against_the_merge_base_and_shows_a_red_ones_findings(
-        tmp_path):
-    """CI's lint job runs each gate of tools/check_gates on an armada container of its own, given the commit's
-    merge-base with main as BASE, so the job lasts as long as its slowest gate rather than their sum on the
-    runner (the maintainer, 2026-10-28: the lint job set trains' wall at 35-41 min); a train's gates start at
-    its priority. A red gate's last lines are in the job's log under its name, and the job fails (Main,
-    2026-11-14: base's duplicate-text red named no copy in its log)."""
-    import yaml
-
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-    # The step that maps the gates onto armada, by what it runs, whatever it is titled.
-    [step] = [step for step in workflow["jobs"]["lint"]["steps"]
-              if "armada map" in step.get("run", "") and "gates_told.py" in step.get("run", "")]
-    gates = [line.split("\t")[0] for line in (ROOT / "tools/check_gates").read_text().splitlines()
-             if line and not line.startswith("#")]
-    # A checkout whose main moved on past its merge-base, as CI's (fetch-depth 0) holds it.
-    checkout = tmp_path / "checkout"
-    (checkout / "tools").mkdir(parents=True)
-    # A blank line among the gates, as check_gates may hold: no item of armada's, and no gate's name moves.
-    gates_text = (ROOT / "tools/check_gates").read_text().replace("\n", "\n\n", 1)
-    (checkout / "tools/check_gates").write_text(gates_text)
-    (checkout / "tools/armada").mkdir()
-    (checkout / "tools/armada/gates_told.py").write_text((ROOT / "tools/armada/gates_told.py").read_text())
-    git(checkout, "init", "-q", "-b", "main")
-    git(checkout, "add", "-A")
-    git(checkout, "commit", "-qm", "base")
-    base = git(checkout, "rev-parse", "HEAD").strip()
-    git(checkout, "checkout", "-qb", "head")
-    git(checkout, "commit", "-q", "--allow-empty", "-m", "a head")
-    git(checkout, "checkout", "-q", "main")
-    git(checkout, "commit", "-q", "--allow-empty", "-m", "main moves on")
-    git(checkout, "update-ref", "refs/remotes/origin/main", "main")
-    git(checkout, "checkout", "-q", "head")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    # Each gate green but the one `RED` names, whose task printed its finding.
-    (bin_dir / "armada").write_text(
-        f'#!/bin/sh\necho "$*" > {tmp_path}/words\ncat > {tmp_path}/items\n'
-        f'python3 -c "import json, os, sys\n'
-        f'for i, g in enumerate(open(sys.argv[1]).read().splitlines()):\n'
-        f'    red = g == os.environ.get(\'RED\')\n'
-        f'    print(json.dumps({{\'index\': i, \'item\': g, \'exitCode\': int(red), \'seconds\': 1.0,'
-        f' \'tail\': \'==src/a.py:[1:8]\\\\n==src/b.py:[3:10]\' if red else \'\'}}))" {tmp_path}/items\n')
-    (bin_dir / "armada").chmod(0o755)
-    for ref, priority, red in (("fix/lane", [], ""), ("main", ["--priority=5"], gates[-1])):
-        script = step["run"].replace("${{ github.sha }}", "a" * 40).replace("${{ github.ref_name }}", ref)
-        environment = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "GITHUB_REF_NAME": ref,
-                       "RUNNER_TEMP": str(tmp_path), "RED": red}
-        ran = subprocess.run(["bash", "-c", script], cwd=checkout, capture_output=True, text=True, timeout=60,
-                             env=environment)
-        assert ran.returncode == (1 if red else 0), ran.stdout + ran.stderr
-        # Each gate's verdict as armada gave it (RUNNER_TEMP/lint.jsonl, which gates_told.py reads), and a red
-        # one's tail, which the job shows under its name.
-        told = [json.loads(line) for line in (tmp_path / "lint.jsonl").read_text().splitlines()]
-        assert {each["item"]: each["exitCode"] for each in told} == {gate: int(gate == red) for gate in gates}
-        assert {each["item"]: each["tail"] for each in told if each["exitCode"]} == (
-            {red: "==src/a.py:[1:8]\n==src/b.py:[3:10]"} if red else {})
-        assert all(line in ran.stdout for line in ("==src/a.py:[1:8]", "==src/b.py:[3:10]")) == bool(red)
-        assert set((tmp_path / "items").read_text().split()) == set(gates)
-        words = (tmp_path / "words").read_text().split()
-        assert {f"--commit={'a' * 40}", base} <= set(words)
-        assert [word for word in words if word.startswith("--priority")] == priority
+def test_public_pr_lint_uses_the_merge_base_and_surfaces_the_actual_failing_check(tmp_path):
+    checkout=tmp_path/'repo';tools=checkout/'tools';tools.mkdir(parents=True);(tools/'armada').mkdir()
+    (tools/'armada/ci.py').write_text("print('3.12')\n");(checkout/'.python-version').write_text('3.12\n')
+    (tools/'install_environment.sh').write_text('test -d "$VIRTUAL_ENV"\n')
+    (tools/'check.sh').write_text('printf "%s\\n" "$BASE" > seen-base\ncat lint-result\nexit "$RED"\n')
+    fake=tmp_path/'uv';fake.write_text('#!/bin/sh\nfor last;do :;done\nmkdir -p "$last/bin"\n');fake.chmod(0o755)
+    git(checkout,'init','-q','-b','main');git(checkout,'add','.');git(checkout,'commit','-qm','base');base=git(checkout,'rev-parse','HEAD').strip()
+    git(checkout,'checkout','-qb','head');git(checkout,'commit','--allow-empty','-qm','head');git(checkout,'checkout','-q','main');git(checkout,'commit','--allow-empty','-qm','new main');git(checkout,'update-ref','refs/remotes/origin/main','main');git(checkout,'checkout','-q','head')
+    (checkout/'lint-result').write_text('file.py:44: actual finding\n');env={**os.environ,'PATH':str(tmp_path)+':'+os.environ['PATH']}
+    for red in (0,1):
+        result=subprocess.run(['bash','-c',public_step('lint')],cwd=checkout,env={**env,'RED':str(red)},capture_output=True,text=True,timeout=8)
+        assert result.returncode==red and (checkout/'seen-base').read_text().strip()==base
+        assert 'file.py:44: actual finding' in result.stdout
 
 
 def test_a_test_past_the_group_target_is_flagged_and_a_new_one_fails(ci, tmp_path, monkeypatch, capsys):
