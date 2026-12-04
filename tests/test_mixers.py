@@ -204,9 +204,7 @@ def assert_packs_as_alone(kind):
     documents = DOCUMENTS
     total = sum(documents)
     model = tiny(mixer=mixers.build(kind, **fields), max_seq_len=max(128, total + PADDING), **overrides)
-    tokens = jax.random.randint(jax.random.key(3), (1, total), 0, VOCAB)
-    variables = model.init(jax.random.key(4), tokens)
-    assert_packed_as_alone(model, variables, f"packed {kind}", SEEDS[kind])
+    assert_packed_as_alone(model, f"packed {kind}", SEEDS[kind])
 
 
 COMPRESSED = {"hca": {"compressor": "hca", "compress_rate": 4},
@@ -252,10 +250,7 @@ def test_a_packed_row_pools_each_documents_compressed_windows_as_it_alone_does(c
     total = sum(DOCUMENTS)
     model = tiny(mixer=mixers.build("deepseek_v4", **fields, **COMPRESSED[compressor]),
                  max_seq_len=max(128, total + PADDING), **overrides)
-    variables = jax.jit(model.init)(jax.random.key(4), jax.random.randint(jax.random.key(3), (1, total), 0,
-                                                                          VOCAB))
-    assert_packed_as_alone(model, variables, f"packed deepseek_v4 {compressor}",
-                           SEEDS[f"deepseek_v4 {compressor}"])
+    assert_packed_as_alone(model, f"packed deepseek_v4 {compressor}", SEEDS[f"deepseek_v4 {compressor}"])
 
 
 @pytest.mark.check1_shards(seeds=16, per_task=8)
@@ -270,21 +265,22 @@ def test_a_packed_row_of_kpool_attention_without_tails_computes_what_its_documen
     total = sum(DOCUMENTS)
     model = tiny(mixer=mixers.build("kpool_sparse_attention", index_kpool_always_select_tail=False),
                  max_seq_len=max(128, total + PADDING))
-    variables = model.init(jax.random.key(4), jax.random.randint(jax.random.key(3), (1, total), 0, VOCAB))
-    assert_packed_as_alone(model, variables, "packed kpool_sparse_attention without tails",
+    assert_packed_as_alone(model, "packed kpool_sparse_attention without tails",
                            SEEDS["kpool_sparse_attention notail"])
 
 
-def assert_packed_as_alone(model, variables, what: str, seeds: int):
+def assert_packed_as_alone(model, what: str, seeds: int):
     """Check 1 of `model`'s packed row of `DOCUMENTS` against each document run alone, logits and
     parameter gradients, each draw fresh tokens, parameters and cotangents with the residual channels
     consistently permuted (`residual_orders`), the float64 truth each document alone. A model that selects
     draws inputs its packed row's selections clear by MARGIN (`selection_margins.clearing`), so its
-    float32 and float64 runs select alike."""
+    float32 and float64 runs select alike; one whose packed row sows no selection, its capture's tree
+    empty by its shapes alone, draws every seed's own inputs, as clearing would."""
     documents = DOCUMENTS
     total = sum(documents)
     initialize = jax.jit(model.init)
-    width = residual_width(variables)
+    shapes = jax.eval_shape(initialize, jax.random.key(4), jax.ShapeDtypeStruct((1, total), jnp.int32))
+    width = residual_width(shapes)
 
     def drawn(seed):
         tokens = jax.random.randint(jax.random.key(3 + 3 * seed), (1, total), 0, VOCAB)
@@ -312,7 +308,9 @@ def assert_packed_as_alone(model, variables, what: str, seeds: int):
     dew = jax.jit(functools.partial(evaluated, model, packed=True))
     reference = jax.jit(functools.partial(evaluated, model, packed=False))
     truth = jax.jit(functools.partial(evaluated, model.clone(dtype=jnp.float64), packed=False))
-    assert_as_exact(dew, reference, clearing(drawn, clears), what, seeds=seeds, truth_fn=truth)
+    selects = jax.tree.leaves(jax.eval_shape(captured, shapes, jax.ShapeDtypeStruct((1, total), jnp.int32)))
+    assert_as_exact(dew, reference, clearing(drawn, clears) if selects else drawn, what, seeds=seeds,
+                    truth_fn=truth)
 
 
 def embedded(module, tokens):
@@ -342,24 +340,27 @@ def test_no_token_reaches_another_document(kind):
     tokens = jax.random.randint(jax.random.key(3), (1, total), 0, VOCAB)
     changed = tokens.at[:, :first].set((tokens[:, :first] + 7) % VOCAB)
     changed = changed.at[:, first + second:].set((changed[:, first + second:] + 5) % VOCAB)
-    variables = model.init(jax.random.key(4), tokens)
+    variables = jax.jit(model.init)(jax.random.key(4), tokens)
     weight = jax.random.normal(jax.random.key(5), (1, total, VOCAB))
     weight = weight.at[:, :first].set(0).at[:, first + second:].set(0)
     tokens_at = coordinates(segments=segments, positions=positions, max_segments=3)
 
-    def second_document(row, model=model, variables=variables):
+    @jax.jit
+    def second_document(variables, row):
+        """One program over both rows, the row its argument: the second document's logits, the parameters'
+        gradients and the gradient at its embedded tokens."""
         def loss(variables, inputs):
             logits = model.apply(variables, row, input_embeddings=inputs, coordinates=tokens_at)
             return jnp.sum(logits * weight), logits[:, first:first + second]
 
         inputs = model.apply(variables, row, method=embedded)
-        (_, logits), (grads, at_inputs) = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(
+        (_, logits), (grads, at_inputs) = jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(
             variables, inputs)
         return logits, grads, at_inputs[:, first:first + second]
 
-    moved = second_document(changed)
+    moved = second_document(variables, changed)
     for (path, mine), theirs in zip(jax.tree_util.tree_leaves_with_path(moved),
-                                    jax.tree.leaves(second_document(tokens)), strict=True):
+                                    jax.tree.leaves(second_document(variables, tokens)), strict=True):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs),
                                       err_msg=jax.tree_util.keystr(path))
 

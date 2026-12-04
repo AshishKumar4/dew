@@ -85,6 +85,9 @@ class Scenario:
     claims: Callable[[Mapping, Path], None] | None = None
     """What a cell's trained run is held to, read from its run directory, where its run is its training (`run`
     None); none past its training's own."""
+    trains: Callable[[Mapping], bool] | None = None
+    """Where `run` trains some cells and does more for others, the cells whose run is their training alone
+    (`trained`'s, held to nothing past it)."""
 
     def cells(self) -> list[dict]:
         """The scenario's cells: a covering set of what it admits in which every value of every axis occurs
@@ -102,11 +105,10 @@ class Scenario:
         if self.claims is not None:
             self.claims(cell, run)
 
-    @property
-    def trains_alone(self) -> bool:
-        """Whether a cell's run is its training (`run` None): a first cell's is the resume claim's
-        uninterrupted run, held to `claims` there, never trained again apart."""
-        return self.run is None
+    def trains_alone(self, cell: Mapping) -> bool:
+        """Whether `cell`'s run is its training (`run` None, or a cell `trains` names): a first cell's is the
+        resume claim's uninterrupted run, held to `claims` there, never trained again apart."""
+        return self.run is None or (self.trains is not None and self.trains(cell))
 
     def firsts(self) -> list[dict]:
         """The cells where the scenario holds the claims a run of its own shows: its first cell at each value
@@ -229,8 +231,12 @@ def assert_served_as_its_forward(served: TextGeneration, serve: Callable[[list[l
 
     wide, weights = float64_twin(served, canonical)
     least = NARROW_MARGIN if jnp.dtype(compute) == jnp.bfloat16 else MARGIN
+    walks: dict[bytes, tuple[np.ndarray, float]] = {}
 
     def walked(prompt: np.ndarray) -> tuple[np.ndarray, float]:
+        """`prompt`'s float64 greedy walk and its least top-2 margin, walked once a prompt."""
+        if (key := prompt.tobytes()) in walks:
+            return walks[key]
         margins = []
 
         def margined(sequence, logits):
@@ -239,7 +245,8 @@ def assert_served_as_its_forward(served: TextGeneration, serve: Callable[[list[l
 
         with jax.enable_x64(new_val=True):
             sequence = greedy_walk(wide, weights, prompt[None], steps, margined)
-        return sequence[0], min(margins)
+        walks[key] = sequence[0], min(margins)
+        return walks[key]
 
     def drawn(seed: int) -> np.ndarray:
         return np.random.default_rng([0x5E7, seed]).integers(1, canonical.vocab_size, (prompts, 2)).astype(
@@ -718,7 +725,7 @@ SCENARIOS: Mapping[str, Scenario] = {
         sampled="served", sampled_from="root", apart=("serving",)),
     "Quantized interchange": Scenario(
         {"format": FORMATS, "use": ("train", "serve")}, quantized_interchange, quantized_run,
-        "quantized_served", "root"),
+        "quantized_served", "root", trains=lambda cell: cell["use"] == "train"),
     "Published diffusion pipelines": Scenario(
         {"family": _pipelines(), "dtype": ("float32", "bfloat16")}, published_pipeline,
         sampled="pipeline_sampled", sampled_from="root"),
@@ -732,8 +739,8 @@ def _named(cell: Mapping) -> str:
 
 CELLS = [pytest.param(name, cell, id=f"{name}-{_named(cell)}")
          for name, scenario in SCENARIOS.items() for cell in scenario.cells()
-         if not (scenario.trains_alone and cell in scenario.firsts())]
-"""Every scenario's cells but the first cells of one whose run is its training (`Scenario.trains_alone`): the
+         if not (scenario.trains_alone(cell) and cell in scenario.firsts())]
+"""Every scenario's cells but the first cells whose run is their training (`Scenario.trains_alone`): the
 resume claim's uninterrupted run is theirs, held to their claims there
 (`test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled_programs`)."""
 
@@ -775,7 +782,7 @@ def test_a_scenarios_run_resumed_ends_on_its_uninterrupted_run_from_its_compiled
     samples = scenario.sampled is not None and scenario.sampled_from == "run"
     with sampling_process(MODULE) if samples else contextlib.nullcontext() as sampling:
         whole = assert_resumes_onto_its_uninterrupted_run(scenario.trained(cell, tmp_path), tmp_path)
-        if scenario.trains_alone and scenario.claims is not None:
+        if scenario.trains_alone(cell) and scenario.claims is not None:
             scenario.claims(cell, whole)
         if sampling is not None:
             samples_from_its_cached_programs(name, cell, whole, tmp_path, first=sampling)

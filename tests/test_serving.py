@@ -49,6 +49,9 @@ BUDGETS = [5, 9, 3, 12, 7]
 MESH_SEEDS = 16
 """The mesh server's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for` (2026-10-21,
 on armada: 16 for each of the three meshes)."""
+INTERPRETED_BUDGETS = [2, 3, 1, 4, 2]
+"""`PROMPTS`' budgets where an interpreted kernel runs each step's launches: a few tokens a request, each
+ending at its own step."""
 
 
 @pytest.mark.mesh(devices=2)
@@ -70,9 +73,9 @@ def test_a_server_over_split_rows_takes_its_projections_on_each_devices_rows(sta
                                    Layout(min_shard=1, tolerance=1.0)))
     with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as routes):
-        _, tickets = served_alongside(placed, slots=2, admission=2)
+        _, tickets = served_alongside(placed, slots=2, admission=2, budgets=INTERPRETED_BUDGETS)
         alone = [served(prompt, budget, key=index)
-                 for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+                 for index, (prompt, budget) in enumerate(zip(PROMPTS, INTERPRETED_BUDGETS, strict=True))]
     assert any(route.choice is generation.Choice.GROUPED_MATMUL and route.kernel == "mosaic"
                for route in routes), routes
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
@@ -96,7 +99,7 @@ def test_a_server_decoding_on_one_device_prefills_its_split_rows_through_each_de
     prefilling = MeshSpec().build(jax.devices()[1:3])
     # Prompts two at a time, each admission's rows split one a prefilling device: a lone row's admission
     # splits over none, which no launch takes whole on that mesh and the chosen kernel would refuse.
-    requests = list(zip(PROMPTS[:4], BUDGETS[:4], strict=True))
+    requests = list(zip(PROMPTS[:4], INTERPRETED_BUDGETS[:4], strict=True))
     with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic")):
         server = Server.from_task(placed, slots=4, capacity=128, admission=2, prefill_mesh=prefilling)
         tickets = [server.submit(prompt, budget, key=index)
@@ -382,18 +385,20 @@ def test_a_host_tier_of_more_states_than_pages_reads_each_state_back():
                            rounds=(1,) * len(requests), budget=8, seeds=(256, 256))
 
 
-def served_alongside(bound, slots=4, admission=2, **options):
+def served_alongside(bound, slots=4, admission=2, budgets=BUDGETS, **options):
     """Every prompt submitted at once, plus the longest again once it is done,
     through a server with `options`; returns the server and the tickets."""
-    return served_by(Server.from_task(bound, slots=slots, capacity=128, admission=admission, **options))
+    return served_by(Server.from_task(bound, slots=slots, capacity=128, admission=admission, **options),
+                     budgets)
 
 
-def served_by(server):
-    """`served_alongside`'s requests through `server`; returns the server and the tickets."""
+def served_by(server, budgets=BUDGETS):
+    """`served_alongside`'s requests, `PROMPTS` at `budgets`, through `server`; returns the server and the
+    tickets."""
     tickets = [server.submit(prompt, budget, key=index)
-               for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+               for index, (prompt, budget) in enumerate(zip(PROMPTS, budgets, strict=True))]
     server.run()
-    tickets.append(server.submit(PROMPTS[2], BUDGETS[2], key=2))
+    tickets.append(server.submit(PROMPTS[2], budgets[2], key=2))
     server.run()
     return server, tickets
 

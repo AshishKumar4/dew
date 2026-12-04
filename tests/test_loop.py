@@ -113,14 +113,18 @@ def test_checkpointed_passes_preserve_logits_and_gradients(backprop_steps, stack
     def result(model):
         return jax.jit(_logits_and_gradients(model))
 
+    def reaches(outputs, inputs):
+        """The cut's reach on each of the gate's own draws: the embeddings train only where no cut holds
+        them, and the looped block's layers train either way."""
+        gradients = outputs['gradients']['params']
+        assert bool(jnp.any(gradients['embed_tokens']['embedding'])) == (backprop_steps is None)
+        assert bool(jnp.any(gradients['layers_1']['mlp']['down_proj']['kernel']))
+
     # Eight rows of sixteen tokens: a norm's scale sums its gradient over enough of them to resolve.
     draw = with_logit_cotangent(drawn(plain, 16, 8), VOCAB, 0x100)
     assert_as_exact(result(checkpointed), result(plain), draw,
                     f'{stack_scan} {backprop_steps} checkpointed', seeds=marked_seeds(request),
-                    truth_fn=result(plain.clone(dtype=jnp.float64)))
-    gradients = result(checkpointed)(*draw(0))['gradients']['params']
-    assert bool(jnp.any(gradients['embed_tokens']['embedding'])) == (backprop_steps is None)
-    assert bool(jnp.any(gradients['layers_1']['mlp']['down_proj']['kernel']))
+                    truth_fn=result(plain.clone(dtype=jnp.float64)), held=reaches)
 
 
 UNROLLED = (0, 1, 2, 1, 2, 3)
@@ -292,17 +296,13 @@ def test_an_implicit_loop_at_zero_theta_computes_the_decoder_it_loops(steps):
                     "gradients": {**gradients, "params": {**gradients["params"], "loop_theta": theta}}}
         return jax.jit(run)
 
+    def moves(outputs, inputs):
+        """θ drawn at zero, and its own gradient nonzero, on each of the gate's own draws."""
+        assert not np.any(np.asarray(inputs[0]["params"]["loop_theta"]))
+        assert np.any(np.asarray(outputs["gradients"]["params"]["loop_theta"]) != 0)
+
     assert_as_exact(_results(looped.apply), decoder(jnp.float32), draw, f"an implicit loop of {steps}",
-                    seeds=IMPLICIT_SEEDS[steps], truth_fn=decoder(jnp.float64))
-    variables, ids, cotangent = draw(0)
-    assert not np.any(np.asarray(variables["params"]["loop_theta"]))
-
-    # One program: run eagerly, the loop's pullback compiled 650 programs, 18 s of a cold run (row 7666).
-    @jax.jit
-    def pulled(params, ids, cotangent):
-        return jax.vjp(lambda params: looped.apply({"params": params}, ids), params)[1](cotangent)[0]
-
-    assert np.any(np.asarray(pulled(variables["params"], ids, cotangent)["loop_theta"]) != 0)
+                    seeds=IMPLICIT_SEEDS[steps], truth_fn=decoder(jnp.float64), held=moves)
 
 
 def _theta_method(module, ids):
@@ -379,15 +379,19 @@ def test_an_implicit_loop_with_a_theta_per_pass_reads_each_pass_its_own(steps):
     def unrolled(model):
         return lambda variables, ids: model.apply(variables, ids, method=_theta_method)
 
+    def reads(outputs, inputs):
+        """θ's two rows on each of the gate's own draws, the first trained and the second only where a
+        third pass reads it."""
+        assert inputs[0]["params"]["loop_theta"].shape == (2, looped.emb_features)
+        gradient = np.asarray(outputs["gradients"]["params"]["loop_theta"])
+        assert np.any(gradient[0] != 0)
+        assert np.any(gradient[1] != 0) == (steps == 3)
+
     # Its unrolled form is Dew's own (`dew_path`): an invariance claim, held against it compiled alike.
     assert_as_exact(_results(looped.apply), dew_path(_results(unrolled(looped))), draw,
                     f"a θ per pass at {steps}",
-                    seeds=PER_PASS_SEEDS, truth_fn=_results(unrolled(looped.clone(dtype=jnp.float64))))
-    variables, ids, cotangent = draw(0)
-    assert variables["params"]["loop_theta"].shape == (2, looped.emb_features)
-    gradient = _results(looped.apply)(variables, ids, cotangent)["gradients"]["params"]["loop_theta"]
-    assert np.any(np.asarray(gradient[0]) != 0)
-    assert np.any(np.asarray(gradient[1]) != 0) == (steps == 3)
+                    seeds=PER_PASS_SEEDS, truth_fn=_results(unrolled(looped.clone(dtype=jnp.float64))),
+                    held=reads)
 
 
 EXIT_SEEDS = {"whole stack": 128}
