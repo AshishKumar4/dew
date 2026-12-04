@@ -680,8 +680,7 @@ def entries(ci, python: str, timings: dict, target: float, cache: str, stamped: 
     return entries + [
         {"name": f"{python}-prepare-{index}", "python": python, "tests": TOKEN + name, "split": group,
          "rows": [ci.row(python, name, group)], **stamped,
-         "weight": measured.get(ci.row(python, name, group), PREPARE_SECONDS)
-         + (ci.COLD_SECONDS if cache != "on" else 0.0)}
+         "weight": measured.get(ci.row(python, name, group), PREPARE_SECONDS)}
         for index, (name, group) in enumerate(rows_, start=1) if (name, group) not in found]
 
 
