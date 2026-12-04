@@ -625,16 +625,24 @@ def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, s
         output = _read(h, _scaled(q, decay), along, scale) + _read(update, q, along, scale) + r
         return _scaled(h, factors) + update, output
     if not affine.per_key:
-        correction = jnp.sum(c[:, None] * h, axis=0)
-        transitioned = _scaled(h - b[:, None] * (strength * correction)[None, :], factors)
+        # A correction only where the form has one: replayed absent (zero strength and reads), its transpose
+        # still multiplied the memory's cotangent by the zero write key and summed it over the keys, so an
+        # overflowing cotangent at one key (an inf the recurrence a token at a time also reaches) spread NaN
+        # to every key (row 15313).
+        transition = h
+        if affine.correction is not None:
+            correction = jnp.sum(c[:, None] * h, axis=0)
+            transition = h - b[:, None] * (strength * correction)[None, :]
+        transitioned = _scaled(transition, factors)
         h = transitioned + b[:, None] * u[None, :]
         if readout is None:
             return h, None
         return h, (_read(transitioned, readout[0], along, scale)
                    + _read((b, u), readout[0], along, scale) + readout[1])
     decayed = _scaled(h, factors)
-    correction = jnp.sum(c[:, None] * decayed, axis=0)
-    h = decayed + b[:, None] * (u - strength * correction)[None, :]
+    if affine.correction is not None:
+        u = u - strength * jnp.sum(c[:, None] * decayed, axis=0)
+    h = decayed + b[:, None] * u[None, :]
     return (h, None) if readout is None else (h, _read(h, readout[0], along, scale) + readout[1])
 
 
