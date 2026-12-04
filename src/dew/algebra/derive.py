@@ -4,11 +4,11 @@ value, one tile's step into it, the merge of two states (a split walk's, the wor
 outputs a finished state gives and the outputs along the walked axis a tile gives alone.
 
 The declaration, traced at one tile, enters the e-graph as terms (`terms.region`). Facts the rules read are
-saturated first (`WALKING`): each value's walked axis (from each operand's, through the layouts, reductions
+saturated first (`_walking`): each value's walked axis (from each operand's, through the layouts, reductions
 and products that move it), which values read no walked reduction (`local`), which reductions sum or take
 the maximum along the walked axis (`summed`, `peaked`), which values are functions of walked maxima alone
 (`anchor`), and which scale as `exp(-k)` with such a value `k` (`scales`: `exp(x - k)` and what multiplies,
-selects or sums it). The derivation's rules (`DECOUPLED`) then say what a step, a merge, a finish and a
+selects or sums it). The derivation's rules (`_decoupled`) then say what a step, a merge, a finish and a
 carried state read of each value (`Term.stepped`, `merged`, `finished`, `held`): each distributes over the
 language, and at a walked reduction a monoid's identity holds (the maximum of the carried and the tile's; a
 sum's carried plus the tile's), a sum that scales with an anchor rescaled by `exp(k_carried - k_new)` first
@@ -122,7 +122,7 @@ class Reduction:
 
 
 # The facts the derivation reads (§6.3), each registered from a parameter's own values or saturated by
-# `WALKING`.
+# `_walking`'s rules.
 
 
 @function(merge=lambda old, new: old)
@@ -482,19 +482,6 @@ def _floored():
         name="floored")
 
 
-FLOORED = _floored()
-"""A floored maximum's readings: its floor taken once, at its identity (`_floors`)."""
-
-_WALKING_BASE = _walking()
-_WALKING_SCALED_BASE = _walking(scaled=True)
-_SHAPES_BASE = _shapes()
-_MOMENT_WALKING = ruleset(*derive_moments.moment_walking(local, summed, walked, zero), name="moment walking")
-_MOMENT_SHAPES = ruleset(*derive_moments.moment_shapes(), name="moment shapes")
-WALKING = _WALKING_BASE | _MOMENT_WALKING
-WALKING_SCALED = _WALKING_SCALED_BASE | _MOMENT_WALKING
-"""`WALKING` for a declaration that states its own rescale (`Reduction.rescale`), which carries a scaled
-exponential's factor."""
-SHAPES = _SHAPES_BASE | _MOMENT_SHAPES
 
 
 def _parts_of(value: Callable, accumulated, added) -> Accumulated | Added | None:
@@ -637,20 +624,6 @@ _DECOUPLED_RESCALED_RECEIPT = ("docs/design/algebra.md §6.9; tests/test_algebra
                                "measured M-ET-80 (the accurate form's derived training step on the "
                                "route, GH200) and M-ET-76 (its kernels at the stability entries, "
                                "A100 and GH200)")
-_DECOUPLED_BASE = _decoupled()
-_DECOUPLED_RESCALED_BASE = _decoupled(rescaling=True)
-_MOMENT_DECOUPLED = ruleset(*derive_moments.moment_decoupled(slot), name="moment decoupled")
-_DECOUPLED_CORE = rules.Rules("decoupled", "reorders", _DECOUPLED_BASE, receipt=_DECOUPLED_RECEIPT)
-_DECOUPLED_RESCALED_CORE = rules.Rules("decoupled rescaled", "reorders", _DECOUPLED_RESCALED_BASE,
-                                       receipt=_DECOUPLED_RESCALED_RECEIPT)
-DECOUPLED = rules.Rules("decoupled", "reorders", _DECOUPLED_BASE | _MOMENT_DECOUPLED,
-                        receipt=_DECOUPLED_RECEIPT)
-"""The derivation's rules, run beside the engine's sets (`rules.admitted`) and never among them."""
-DECOUPLED_RESCALED = rules.Rules("decoupled rescaled", "reorders",
-                                 _DECOUPLED_RESCALED_BASE | _MOMENT_DECOUPLED,
-                                 receipt=_DECOUPLED_RESCALED_RECEIPT)
-"""`DECOUPLED` for a declaration that states its own rescale (`Reduction.rescale`)."""
-PLAIN = _plain()
 
 
 class _DerivationSchedule(NamedTuple):
@@ -662,18 +635,57 @@ class _DerivationSchedule(NamedTuple):
     moments: bool
 
 
-_CORE_PLAIN = _DerivationSchedule(_WALKING_BASE, _SHAPES_BASE, _DECOUPLED_CORE, moments=False)
-_CORE_RESCALED = _DerivationSchedule(
-    _WALKING_SCALED_BASE, _SHAPES_BASE, _DECOUPLED_RESCALED_CORE, moments=False)
-_FULL_PLAIN = _DerivationSchedule(WALKING, SHAPES, DECOUPLED, moments=True)
-_FULL_RESCALED = _DerivationSchedule(WALKING_SCALED, SHAPES, DECOUPLED_RESCALED, moments=True)
+class _Sets(NamedTuple):
+    """The derivation's own rulesets (`_sets`): its schedules, base or moment-extended and plain or
+    rescaled (`_schedule_for`), its plain walked reductions' (`_plain`'s) and its floored maxima's."""
+
+    core_plain: _DerivationSchedule
+    core_rescaled: _DerivationSchedule
+    full_plain: _DerivationSchedule
+    full_rescaled: _DerivationSchedule
+    plain: Schedule
+    """A walked reduction whose operands are local: its monoid alone (`local_of`)."""
+    floored: Schedule
+    """A floored maximum's readings: its floor taken once, at its identity (`_floors`)."""
+
+
+@functools.cache
+def _sets() -> _Sets:
+    """The derivation's rulesets, built at a process's first derivation, not at import: their egglog
+    construction took about a second of every process importing the algebra (each test file's collection,
+    `import dew.nn`), most of it the moments' (`derive_moments.moment_decoupled`). The walking rules
+    saturate first: each value's walked axis; the decoupled ones then say what a step, a merge and a finish
+    of each walked reduction is; a declaration that states its own rescale (`Reduction.rescale`) walks and
+    decouples with the scaled exponential's factor carried (`_walking(scaled=True)`,
+    `_decoupled(rescaling=True)`)."""
+    walking, walking_scaled, shapes = _walking(), _walking(scaled=True), _shapes()
+    moment_walking = ruleset(*derive_moments.moment_walking(local, summed, walked, zero),
+                             name="moment walking")
+    moment_shapes = ruleset(*derive_moments.moment_shapes(), name="moment shapes")
+    decoupled, decoupled_rescaled = _decoupled(), _decoupled(rescaling=True)
+    moment_decoupled = ruleset(*derive_moments.moment_decoupled(slot), name="moment decoupled")
+
+    def schedule(walks, decouples, receipt: str, name: str, *, moments: bool) -> _DerivationSchedule:
+        return _DerivationSchedule(walks | moment_walking if moments else walks,
+                                   shapes | moment_shapes if moments else shapes,
+                                   rules.Rules(name, "reorders", decouples | moment_decoupled if moments
+                                               else decouples, receipt=receipt), moments=moments)
+
+    return _Sets(schedule(walking, decoupled, _DECOUPLED_RECEIPT, "decoupled", moments=False),
+                 schedule(walking_scaled, decoupled_rescaled, _DECOUPLED_RESCALED_RECEIPT,
+                          "decoupled rescaled", moments=False),
+                 schedule(walking, decoupled, _DECOUPLED_RECEIPT, "decoupled", moments=True),
+                 schedule(walking_scaled, decoupled_rescaled, _DECOUPLED_RESCALED_RECEIPT,
+                          "decoupled rescaled", moments=True),
+                 _plain(), _floored())
 
 
 def _schedule_for(region: terms.Region, *, rescaled: bool) -> _DerivationSchedule:
     """Select base or moment-extended derivation schedules once from `derive_moments.may_have_moments`."""
+    sets = _sets()
     if derive_moments.may_have_moments(region):
-        return _FULL_RESCALED if rescaled else _FULL_PLAIN
-    return _CORE_RESCALED if rescaled else _CORE_PLAIN
+        return sets.full_rescaled if rescaled else sets.full_plain
+    return sets.core_rescaled if rescaled else sets.core_plain
 
 
 _REDUCE = terms.ref(Term.reduce)
@@ -1021,7 +1033,8 @@ def _derived_afresh(declaration: Reduction, names: tuple[str, ...], walked_axes:
     extraction (`_derived`'s, where no store holds them), on a fresh e-graph whose rule sets, the ones its
     saturations run, are declared once a thread (`program.fresh_graph`)."""
     derivation = _schedule_for(region, rescaled=declaration.rescale is not None)
-    with program.fresh_graph(derivation.walking, PLAIN, rules.FACTS, derivation.shapes, FLOORED,
+    own = _sets()
+    with program.fresh_graph(derivation.walking, own.plain, rules.FACTS, derivation.shapes, own.floored,
                              derivation.decoupled.ruleset, *(sets.ruleset for sets in admitted)) as graph:
         return _derived_on(graph, declaration, names, walked_axes, closed, region, admitted, saturation,
                            began, derivation)
@@ -1039,7 +1052,7 @@ def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
 
     graph.run(derivation.walking.saturate())
     _register_local_opaques(graph, region, derivation.walking, bound)
-    graph.run(PLAIN.saturate())
+    graph.run(_sets().plain.saturate())
     reductions = _walked_reductions(graph, region, ref)
     if derivation.moments:
         anchors = tuple(term for term in reductions if _holds(graph, anchored_first(ref(term))))
@@ -1073,7 +1086,7 @@ def _derived_on(graph: EGraph, declaration: Reduction, names: tuple[str, ...],
     _, before = extract.cheapest(graph, declared, cost.model(region, schedule))
     floors = _floors(graph, region, reductions)
     facts = seq(rules.FACTS.saturate(), derivation.shapes.saturate(), derivation.walking.saturate(),
-                FLOORED.saturate())
+                _sets().floored.saturate())
     _decoupled_through(graph, region, facts, derivation.decoupled)
     saturated = program.saturate(graph, region, (*admitted, derivation.decoupled),
                                  saturation, facts)
@@ -1421,7 +1434,7 @@ def _checked(record: Mapping, back: Mapping[int, int], tile: _Tile,
 
 
 def _decoupled_through(graph: EGraph, region: terms.Region, facts: Schedule, decoupled: rules.Rules) -> None:
-    """The derivation's readings run through `region`'s terms alone first (`DECOUPLED`, its facts saturated
+    """The derivation's readings run through `region`'s terms alone first (`decoupled`, its facts saturated
     after each pass): each reading meets the language at the region's depth, before the engine's sets grow
     the graph toward their limits, so a limit the engine reaches never stops a form."""
     for _ in range(4 * max(region.depth, 1) + 8):
@@ -1699,7 +1712,7 @@ def _floors(graph: EGraph, region: terms.Region, reductions: Sequence[Term]) -> 
     """Each walked maximum's floor where the declaration reads it only floored, `max(m, c)` at one finite
     literal value `c` (attention's `max(m, least)`), else None: the walk carries it floored from `c` (its
     identity, `init`), so each of its states is at least `c` (`at_least`) and a floor of one is the state
-    itself (`FLOORED`), the per-step floor and the correction's shift dropped (row 3520: the hand walk
+    itself (`_floored`), the per-step floor and the correction's shift dropped (row 3520: the hand walk
     carries its maximum floored from the least finite value)."""
     places = {terms.key(reduction): index for index, reduction in enumerate(reductions)
               if _role(reduction) == "max"}
