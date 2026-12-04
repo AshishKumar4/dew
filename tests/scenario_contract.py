@@ -261,26 +261,27 @@ def written(cache: Path) -> set[str]:
 
 def assert_resumes_onto_its_uninterrupted_run(prepared: Recorded | Called, root: Path) -> Path:
     """Resume equals the uninterrupted run, and a resumed run reuses its compiled programs (testing.md's
-    contracts): `prepared`'s run uninterrupted and, beside it, paused at `PAUSE`, then resumed
-    (`resumption`), each in a fresh process compiling into one persistent cache. The run pauses before its
-    end, and resumed ends at the uninterrupted run's step holding everything its final checkpoint holds
-    (`checkpointed`), bit for bit; and its process, to its end (its final validation and checkpoint too),
-    compiles no program the runs before it did not: it writes nothing to the cache (`written`), and found
-    programs there. A checkpoint that holds an average (`TrainState.ema`) restores it from its difference to
-    the weights, a program the save that wrote it compiles (`dew.checkpoints._state_trees.decoded_ahead`):
-    the run resumed a second time from the same pause, its own copy of the paused run in a fresh process
-    beside the first, is held alike, both against the cache the runs before them left, and each ends where
-    the uninterrupted run ends. The uninterrupted run's directory, which a claim of `prepared`'s trained run
-    reads after (a sampling's, `assert_samples_from_its_cached_programs`). The resumed run's process starts
-    beside the runs it resumes (`Recorded.process`), its imports run while they train."""
+    contracts): `prepared`'s run uninterrupted, then paused at `PAUSE` over the programs the uninterrupted run
+    compiled, then resumed (`resumption`), each in a fresh process compiling into one persistent cache. The
+    run pauses before its end, and resumed ends at the uninterrupted run's step holding everything its final
+    checkpoint holds (`checkpointed`), bit for bit; and its process, to its end (its final validation and
+    checkpoint too), compiles no program the runs before it did not: it writes nothing to the cache
+    (`written`), and found programs there. A checkpoint that holds an average (`TrainState.ema`) restores it
+    from its difference to the weights, a program the save that wrote it compiles
+    (`dew.checkpoints._state_trees.decoded_ahead`): the run resumed a second time from the same pause, its own
+    copy of the paused run in a fresh process beside the first, is held alike, both against the cache the runs
+    before them left, and each ends where the uninterrupted run ends. The uninterrupted run's directory, which
+    a claim of `prepared`'s trained run reads after (a sampling's, `assert_samples_from_its_cached_programs`).
+    The resumed run's process starts beside the runs it resumes (`Recorded.process`), its imports run while
+    they train."""
     whole_phase, paused_phase, resumed_phase = resumption(root)
     cache = Path(str(resumed_phase.cache))
     with contextlib.ExitStack() as processes:
         resumes = [(resumed_phase, processes.enter_context(prepared.process()))]
-        # Two processes of their own, run side by side: each its own run directory, one cache, compiling
-        # alike.
-        with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            (whole, _), (paused, _) = pool.map(prepared.trained, (whole_phase, paused_phase))
+        # Two processes of their own, one after the other: each its own run directory over one cache, the
+        # paused run reading the programs the uninterrupted one compiled.
+        whole, _ = prepared.trained(whole_phase)
+        paused, _ = prepared.trained(paused_phase)
         end = Checkpoints(str(whole)).latest
         assert end is not None and 0 < Checkpoints(str(paused)).latest < end
         if Checkpoints(str(paused)).stored().get("ema") is not None:
@@ -367,7 +368,14 @@ def first_steps(objective_of: Callable[[bool], object], laid: Callable[[str, int
     from dew.training.ahead import step_batch
 
     stash = load("layout_parity").stash
-    built, drawn = {}, {}
+    built, drawn, batches = {}, {}, {}
+
+    def batch_of(rows: str, seed: int) -> Mapping:
+        """Draw `seed`'s batch as `rows` lays it, laid once: every arm and truth that reads it reads one
+        batch, as its data path laid it."""
+        if (rows, seed) not in batches:
+            batches[rows, seed] = laid(rows, seed)
+        return batches[rows, seed]
 
     def trainer_of(rows: str, devices: int, split: int, wide: bool) -> Trainer:
         trainer = Trainer(objective_of(wide), optax.chain(stash(), optax.sgd(1e-3)), key=jax.random.key(0),
@@ -397,14 +405,15 @@ def first_steps(objective_of: Callable[[bool], object], laid: Callable[[str, int
                 # A copy a call: the step donates the state it is handed.
                 return jax.tree.map(jnp.copy, jax.device_put(state, shardings))
 
-            batch = shard_batch(trainer.device_mesh, step_batch(trainer, laid(rows, 0), DataPartition()))
+            batch = shard_batch(trainer.device_mesh, step_batch(trainer, batch_of(rows, 0), DataPartition()))
             built[rows, devices, split, wide] = trainer, trainer.compile(placed(), batch), placed
         return built[rows, devices, split, wide]
 
     def run(arm: tuple[str, int, int], seed) -> dict:
         rows, devices, split = arm
         trainer, step, placed = compiled(rows, devices, split)
-        batch = shard_batch(trainer.device_mesh, step_batch(trainer, laid(rows, int(seed)), DataPartition()))
+        batch = shard_batch(trainer.device_mesh, step_batch(trainer, batch_of(rows, int(seed)),
+                                                            DataPartition()))
         state, loss, *_ = step(placed(), batch)
         return {"loss": loss, "gradient": jax.device_get(trainer.stored(state).opt_state[0]["gradient"])}
 
