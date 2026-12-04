@@ -118,8 +118,11 @@ class TapRule:
             if key in params:
                 params[key] = _wide(params[key])
         if isinstance(params.get("precision"), jax.lax.DotAlgorithm | jax.lax.DotAlgorithmPreset):
-            # An explicit algorithm fixes its products' and sums' format: the replay's are float64's.
-            params["precision"] = jax.lax.DotAlgorithmPreset.F64_F64_F64
+            # An explicit algorithm fixes its products' and sums' format: the replay's are float64's, the
+            # float64 operands' own product at full precision. A float64 algorithm named instead
+            # (F64_F64_F64) is one XLA:CPU's elemental dot refuses at some shapes ("Algorithm not
+            # supported by the ElementalDotEmitter").
+            params["precision"] = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
         operands = [_widened(value) for value in inputs]
         # A reduce_precision's float64 evaluation keeps its value, the rounding it is weighed; any other
         # operation whose meaning is its format's (`FORMATTED`: a bit cast, a step to a neighbour) runs at the
