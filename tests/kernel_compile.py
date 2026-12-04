@@ -12,6 +12,7 @@ verdict on everything else.
 import atexit
 import base64
 import contextlib
+import copy
 import dataclasses
 import functools
 import hashlib
@@ -807,7 +808,7 @@ def compile_mosaic_kernels(cases, generation: str, builds: tuple[str, ...] | Non
     if _BINARY_CAPABILITY and _BINARY_CAPABILITY[0] != wanted and apart_records.RECORDS not in os.environ:
         return compiled_apart(wanted, test, call)
     _BINARY_CAPABILITY[:] = _BINARY_CAPABILITY or [wanted]
-    found = _compiled_here(cases, generation, builds)
+    found = _compiled_here(cases, generation, builds, test=test)
     if apart_records.RECORDS in os.environ:
         apart_records.written(Path(os.environ[apart_records.RECORDS]), test, call, found)
     elif _undumped(found):
@@ -1053,7 +1054,8 @@ def _compiled_reports(modules: Mapping[str, str], generation: str, build: str) -
     return found
 
 
-def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None) -> list[dict]:
+def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None, *,
+                   test: str | None = None) -> list[dict]:
     """`compile_mosaic_kernels`' records, compiled in this process: each case run once a build its
     generation's GPUs run (`judged_builds`; this process's own compiler's first, `_ordered_builds`), or once
     each of `builds` among them (a gate stepping a build's launches down by that build's spills alone), its
@@ -1062,15 +1064,18 @@ def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None
     GPU running it runs it: the first run the record, every other beside it (`record['builds']`, row
     10766), each beside another named by its build. A build whose assembler holds every verdict the first
     run's certifications held selects the first run's program without tracing it again (`_judged_alike`,
-    `_selected_alike`: about 40% of a gate's time, each case traced once a build). Another build's run
-    names what its ptxas rejected (`rejected`) apart from what it could not judge for want of PTX
-    (`unjudged`), and the Triton kernels its ptxas never assembled, their figures this process's compile's
-    (`unqualified`)."""
+    `_selected_alike`: about 40% of a gate's time, each case traced once a build), and so does a `test`'s
+    call of another build alone (`each_build`'s) the first build's call of its order made of the same cases
+    (`_paired`). Another build's run names what its ptxas rejected (`rejected`) apart from what it could not
+    judge for want of PTX (`unjudged`), and the Triton kernels its ptxas never assembled, their figures this
+    process's compile's (`unqualified`)."""
     ordered = _ordered_builds(generation)
     if builds is not None and not set(builds) <= set(ordered):
         raise ValueError(f"{generation}'s GPUs run {ordered} under this environment, not {builds}")
     found: list[dict] = []
     judged = ordered if builds is None else tuple(build for build in ordered if build in builds)
+    paired, made = _paired(test, generation, judged, [case.name for case in cases]), {}
+    keeping = test is not None and len(judged) == 1 and judged[0] in cuda_builds()
     for case in cases:
         runs: dict[str, dict] = {}
         # The first run's certifications, each made under that run's judge alone (`report.certified`'s key
@@ -1087,10 +1092,14 @@ def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None
                 # build's remakes them as that build assembles them (`_Rebuilt`).
                 rebuilt = _Rebuilt(build, generation) if build not in cuda_builds() else None
                 first = next(iter(runs.values()), None)
+                if first is None and paired is not None:
+                    first, certified = paired[case.name]
                 if (first is not None and rebuilt is not None
                         and (alike := _judged_alike(first, certified, rebuilt)) is not None):
                     _selected_alike(run, first, alike, generation, build, rebuilt)
                 else:
+                    if paired is not None:
+                        _diverged(test, generation, build)
                     if rebuilt is not None:
                         rebuilt = _Rebuilt(build, generation)
                     certifying = len(report.certifications())
@@ -1107,7 +1116,49 @@ def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None
         record, *others = runs.values()
         record["builds"] = dict(zip(list(runs)[1:], others, strict=True))
         found.append(record)
+        if keeping:
+            made[case.name] = (copy.deepcopy(record), certified)
+    if keeping:
+        _FIRST_CALLS.setdefault((test, generation), []).append(made)
     return found
+
+
+_FIRST_CALLS: dict[tuple[str, str], list[dict[str, tuple[dict, tuple]]]] = {}
+"""Each test's calls of its generation's first build alone (`each_build`'s, `_compiled_here`), in order: each
+case's record by its name (a copy, whatever the test does with its own), with the certifications its run
+made."""
+
+_PAIRED: dict[tuple[str, str, str], int] = {}
+"""Each test's calls so far of another build alone, by its generation and that build: how many held every
+verdict of the first build's call of their order (`_paired`), -1 once one did not."""
+
+
+def _paired(test: str | None, generation: str, judged: tuple[str, ...], names: list[str]) -> dict | None:
+    """The first build's call of `test` (`_FIRST_CALLS`) that a call of another build alone (`judged`) pairs
+    with: the one of its order among that build's calls, of the same cases (`names`), while every earlier
+    call of that build held its pair's every verdict; None for any other call.
+
+    A gate stepping each build down by that build's spills alone (`each_build`: its refusals in a scope of
+    its own) makes its calls of each build in one order: each call's refusals are those the gate made from
+    the records of that build's calls before it. Where each of those held every verdict its pair held, its
+    records were its pair's, so the gate refused alike and this call derives under the refusals its pair
+    derived under: its every case's program is its pair's where its verdicts hold (`_judged_alike`'s audit).
+    One call that does not hold ends the pairing for the rest of the test (`_diverged`)."""
+    if test is None or len(judged) != 1 or judged[0] in cuda_builds():
+        return None
+    calls = _FIRST_CALLS.get((test, generation), [])
+    index = _PAIRED.setdefault((test, generation, judged[0]), 0)
+    if index < 0 or index >= len(calls) or list(calls[index]) != names:
+        _PAIRED[(test, generation, judged[0])] = -1
+        return None
+    _PAIRED[(test, generation, judged[0])] = index + 1
+    return calls[index]
+
+
+def _diverged(test: str | None, generation: str, build: str) -> None:
+    """A call of `build` alone that did not hold its pair's every verdict: the pairing ends for `test`."""
+    if test is not None:
+        _PAIRED[(test, generation, build)] = -1
 
 
 def _judged_alike(first: dict, certified: tuple, judge: "_Rebuilt") -> list | None:

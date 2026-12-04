@@ -904,6 +904,82 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
         assert other["made"] == fill["made"], other["made"]
 
 
+PAIRED_BUILDS = """
+import dataclasses, json, sys
+import kernel_compile as kc
+import test_kernel_configs as configs
+from dew.nn.kernels.templates import report
+
+traced, lowered_for, remade = [], kc.lowered_for, kc._Rebuilt._assembled
+planted = sys.argv[1] == "planted"
+
+
+def counting(*args, **kwargs):
+    traced.append(True)
+    return lowered_for(*args, **kwargs)
+
+
+refusing = set()
+
+
+def assembling(self, module, binary):
+    made = remade(self, module, binary)
+    # The second build's first call alone (the third call).
+    if planted and len(calls) == 3 and made.kind == "mosaic_gpu" and module in (refusing or {module}):
+        refusing.add(module)
+        return dataclasses.replace(made, spilled=64)
+    return made
+
+
+kc.lowered_for, kc._Rebuilt._assembled = counting, assembling
+calls = []
+[case] = [each.case for each in configs._gate_cases("sm90", "forward")[:1]]
+for build in kc.each_build("sm90"):
+    for _ in range(2):
+        traced.clear()
+        calls.append(build)
+        [found] = kc._compiled_here([case], "sm90", (build,), test="paired")
+        calls_made = len(traced)
+        kernels = [[kernel["kernel"], kernel["registers"], kernel["spilled"], kernel["cap"]]
+                   for kernel in found["kernels"]]
+        print(json.dumps({"build": build, "traced": calls_made, "same": "same" in found,
+                          "lowered": found["lowered"], "certifications": found["certifications"],
+                          "kernels": kernels}))
+"""
+"""One of the H100 gate's forward cases compiled in a fresh process as a gate stepping each build alone
+compiles it (`kernel_compile.each_build`, `_compiled_here(builds=(build,), test=...)`), twice a build:
+`plain`, or `planted` with the second build's assembler refusing its first kernel in its first call alone.
+Each call's build, how many times it traced the case, whether it took its pair's program and its record."""
+
+
+@COMPILES_ON_CPU
+@lowers("sm90")
+@pytest.mark.parametrize("mode", ["plain", "planted"])
+def test_a_build_compiled_alone_takes_its_pairs_program_while_every_call_before_held(mode):
+    """A gate's calls of the second CUDA build alone (`each_build`), each paired with the first build's call
+    of its order (`kernel_compile._paired`): each holding every verdict its pair held takes its pair's
+    program untraced, its record the one tracing makes (its program, certifications and each kernel's
+    registers, spilled bytes and cap). Where the second build's first call refuses a kernel its pair held,
+    that call traces and steps, and every call after it traces too, though its verdicts would hold: a
+    gate's refusals after a call that did not hold are no longer its pair's (BIBLE §7: the recurrence
+    template's gates stepped each build apart, tracing every case once a build)."""
+    run = subprocess.run([sys.executable, "-c", PAIRED_BUILDS, mode], capture_output=True, text=True,
+                         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=1500)
+    assert run.returncode == 0, run.stderr[-3000:]
+    first0, first1, second0, second1 = (json.loads(line) for line in run.stdout.splitlines()[-4:])
+    assert (first0["traced"], first1["traced"]) == (1, 1), (first0, first1)
+    if mode == "plain":
+        assert (second0["traced"], second1["traced"]) == (0, 0) and second0["same"] and second1["same"]
+        for second in (second0, second1):
+            assert {key: second[key] for key in ("lowered", "kernels")} == {
+                key: first0[key] for key in ("lowered", "kernels")}, (second, first0)
+    else:
+        refused = [certified for certified in second0["certifications"]
+                   if any(verdict for *_, verdict in certified["kernels"].values())]
+        assert second0["traced"] == 1 and refused and second0["lowered"] != first0["lowered"], second0
+        assert second1["traced"] == 1 and not second1["same"], second1
+
+
 GATHERED_ON_A_B200 = {
     "input gradient, its rows gathered": ("gmm", (4096, 1024), (4, 8192, 1024), (4096,)),
     "kernel gradient, its tokens gathered": ("tgmm", (2048, 1024), (4096, 8192), "tokens"),
