@@ -12,7 +12,7 @@ from flax import linen as nn
 from dew.nn.flops import counted_flops, parameter_flops
 from dew.nn.inputs import PLAIN_CALL, TOKENWISE, MixerCall, routing_blocks
 from dew.nn.mixer_base import MixerBase, MixerContext
-from dew.nn.precision import projection_role
+from dew.nn.numerics import projection_role
 from dew.nn.protocols import ProjectionGroup, Routes, RoutesExperts, declared_groups
 from dew.nn.residuals import MLP_RESIDUALS
 

@@ -643,7 +643,7 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   ports of fla's and mamba_ssm's kernels; the SSD's training takes its port on an A100 and an H100) under the
   default numerics multiplies its fp32 products in one TF32, as fla's and mamba_ssm's own kernels do, where it
   took an fp32 product's accuracy (BF16x6): its state is about 2^13 further from float64 than before, as its
-  upstream's is. A run whose configured precision is above the default (`dew.nn.precision.ACCURATE`'s
+  upstream's is. A run whose configured precision is above the default (`dew.nn.numerics.ACCURATE`'s
   'highest') is declined by the ports and trains on the portable math in IEEE float32, as before.
 
 - `ControlPPOObjective` and `DreamerV3Objective` ignore repeated filler rows (`VALID_ROWS`), draw entropy,
@@ -1281,7 +1281,7 @@ pointer from now on: its 0.1.1 installs nothing and names the index.
   `Precision.HIGHEST`; a model's `precision` field still sets its own. A float32 run on an A100 trained
   2.8 times slower for the pin. A router's logits, a vocabulary head's (the loss's) and a recurrence's
   state products keep IEEE float32 where nothing states a precision, each for its stated reason.
-- One typed record of a run's numerics, `trainer.precision` (`dew.nn.precision.Numerics`), set once
+- One typed record of a run's numerics, `trainer.precision` (`dew.nn.numerics.Numerics`), set once
   and recorded with the run: its dtypes (`Dtypes`: parameters, compute and outputs, Flax's
   `param_dtype` and `dtype`, the usual ones by Lightning's names in `DTYPE_PRESETS`: "bf16-mixed" by
   default, "32-true", "bf16-true", "16-mixed"), its matmul

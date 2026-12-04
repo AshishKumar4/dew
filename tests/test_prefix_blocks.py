@@ -126,7 +126,7 @@ def test_a_saved_prefix_runs_bundle_serves_as_the_runs_own_task(tmp_path):
     from dew.data.dataset import Loader
     from dew.interop.pretrained import Pretrained
     from dew.nn.kernels import generation
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
     from dew.objectives.lm import Samples
     from dew.registry import ModelConfig, to_record
     from dew.training import Trainer

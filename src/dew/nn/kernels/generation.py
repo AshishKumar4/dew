@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from jax.sharding import AbstractMesh, Mesh
 
     from dew.nn.derivatives import TangentKind
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
 
     from .selection import Refusal
 
@@ -226,7 +226,7 @@ def numerics() -> Numerics:
     compile caches on them (`dew._cache.NUMERICS`), so a function jitted under one run's traces again
     under another's."""
     from dew import _cache
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
 
     held = _cache.NUMERICS.value
     return Numerics() if held is None else held
@@ -235,7 +235,7 @@ def numerics() -> Numerics:
 @contextlib.contextmanager
 def run_precision(policy: Numerics) -> Iterator[None]:
     """Within the block, programs trace under a run's numerics' products and forms
-    (`dew.nn.precision.Numerics`): every product that states no precision at `policy.matmul`
+    (`dew.nn.numerics.Numerics`): every product that states no precision at `policy.matmul`
     (`jax.default_matmul_precision` through `configured_precision`; "default" leaves JAX's configuration
     as it stands), and each op's accurate form where its forms are "accurate", the attention template's
     among them, which reads them here (`numerics`, the one seam of a run's forms). The dtypes are the

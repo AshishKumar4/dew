@@ -36,9 +36,8 @@ from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import AttentionMixer
 from dew.nn.mla import MultiHeadLatentAttention
 from dew.nn.mlp import GatedMLP
+from dew.nn.numerics import ACCURATE, Numerics
 from dew.nn.precision import (
-    ACCURATE,
-    Numerics,
     compensated_add,
     compensated_difference,
     exact_products,
@@ -1329,7 +1328,7 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
     from dew.nn import precision
     from dew.nn.attention import reference_only
     from dew.nn.kernels import recurrence_chunk
-    from dew.nn.precision import Dtypes, Numerics
+    from dew.nn.numerics import Dtypes, Numerics
 
     def admits(supports, dtype) -> bool:
         requirement = next(one for one in supports if one.code == "precision")

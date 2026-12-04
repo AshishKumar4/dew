@@ -49,7 +49,7 @@ from dew.inference import TextGeneration
 from dew.inference.serving import PagedKV, Server
 from dew.nn.kernels.generation import run_precision
 from dew.nn.mixer_base import MixerBase
-from dew.nn.precision import numerics_of
+from dew.nn.numerics import numerics_of
 from dew.quantization import QuantizedDtype
 from dew.registry import mixers, to_record
 from dew.sampling import Sampling, Speculative

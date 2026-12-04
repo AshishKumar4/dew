@@ -30,7 +30,7 @@ from safetensors.numpy import load_file
 from dew.interop import Pretrained, diffusion_gemma as adapter
 from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation
-from dew.nn.precision import ACCURATE
+from dew.nn.numerics import ACCURATE
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
 
