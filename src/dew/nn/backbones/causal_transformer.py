@@ -1831,9 +1831,9 @@ class CausalTransformer(LinearProducts):
                                                    layers=layers or self.loop.layers, **options))
 
     @nn.nowrap
-    def with_loop(self, loop: Loop) -> Self:
+    def with_loop(self, loop: Loop | None) -> Self:
         """This model running `loop` in place of its own, whole (`Looping.with_loop`): its block, passes,
-        recompute, exits, θ and messages as `loop` states them."""
+        recompute, exits, θ and messages as `loop` states them; None runs its stack once."""
         return self.clone(loop=loop)
 
     @nn.nowrap

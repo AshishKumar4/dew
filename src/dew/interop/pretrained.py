@@ -807,12 +807,20 @@ class Pretrained:
         each layer's differential folded into its output projection (`dew.nn.dex.folded`).
         """
         from dew.batch import thaw
+        from dew.interop.layouts import source_layout
         from dew.nn.projections import model_tree
-        from dew.nn.protocols import Differential
+        from dew.nn.protocols import Differential, Looped
 
         family = decoders.families().get(str(self.config.get("model_type")))
         if (reason := unwritten_extension(self.model, family)) is not None:
             raise ValueError(reason)
+        if isinstance(self.model, Looped) and self.model.loop is not None and isinstance(
+                looped := source_layout(self.model), Unwritable):
+            # A loop no family's layout holds, which a bundle laid out as the decoder it repeats carries
+            # (`PretrainedDecoder.carrying`) or a loaded source runs (`with_model`): its tensors would write
+            # that decoder without its loop.
+            raise decoder_parts.ExportRefused(
+                f"no Hugging Face layout Dew writes holds this model's loop: {looped.reason}")
         # A tree enters plain: a draw's boxes are its model's table, which no export reads. A stage-local
         # fit's store, and a banked one, is read by its layers' names (`stored_layers`), a bank's rows read
         # home as they are written.
@@ -960,17 +968,24 @@ class PretrainedDecoder(Pretrained):
                  generation_config: Mapping[str, object] | None = None,
                  layout: SourceLayout | None = None) -> PretrainedDecoder:
         """The bundle a run or a decision release holds of `model` (`Pretrained.from_saved`,
-        `dew.decision.sources.PretrainedDecision.of`): a model that reads a context through cross-attention
-        (`CrossAttending`) is its source's extension, which no family writes, so it is laid out as the
-        model without it (`from_model`) and carries the model, a run starting from it reading it and its
-        export refusing it (`Pretrained.export`); any other model is `from_model`'s. `layout` is the
-        laid-out model's where the caller has resolved it already."""
-        from dew.nn.protocols import CrossAttending
+        `dew.decision.sources.PretrainedDecision.of`): a model that extends its source with what no family
+        writes, cross-attention reading a context (`CrossAttending`) or a loop no family's layout holds
+        (`Looping`), is laid out as the model without it (`from_model`) and carries the model, a run
+        starting from it reading it, its loop's parameters among them, and its export refusing it
+        (`Pretrained.export`); any other model is `from_model`'s. `layout` is the laid-out model's where
+        the caller has resolved it already, its loop then one the layout holds."""
+        from dew.interop.layouts import source_layout
+        from dew.nn.protocols import CrossAttending, Looped, Looping
 
-        crossing = isinstance(model, CrossAttending) and model.cross_attention is not None
-        bundle = cls.from_model(model.with_cross_attention(None) if crossing else model, variables,
+        laid = model
+        if isinstance(laid, CrossAttending) and laid.cross_attention is not None:
+            laid = laid.with_cross_attention(None)
+        if (layout is None and isinstance(laid, Looped) and isinstance(laid, Looping)
+                and laid.loop is not None and isinstance(source_layout(laid), Unwritable)):
+            laid = laid.with_loop(None)
+        bundle = cls.from_model(laid, variables,
                                 tokenizer=tokenizer, generation_config=generation_config, layout=layout)
-        return replace(bundle, model=model) if crossing else bundle
+        return bundle if laid is model else replace(bundle, model=model)
 
     @classmethod
     def _of_layout(cls, model: nn.Module, variables: Variables, layout: SourceLayout,
