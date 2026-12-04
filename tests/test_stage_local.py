@@ -731,6 +731,7 @@ def test_a_run_on_the_examples_clock_reads_its_optimizer_as_its_commit_steps_it(
     rows = token_rows(VOCAB, 3 * BATCH, SEQ + 1)
     optimizer = OptimConfig(optimizer=Optax("optax:adafactor"), lr=1e-3, schedule=Cosine(warmup_steps=0))
     run = trainer(decoder(), optimizer, STAGED, 8, ema=None)
-    state = run.fit(Pipeline(Memory(rows)).batch(BATCH), examples=3 * BATCH, log_every=1)
+    # Read as a stream, it counts no steps ahead: its clock is its consumed examples.
+    state = run.fit(Pipeline(Memory(rows)).read("streamed").batch(BATCH), examples=3 * BATCH, log_every=1)
     assert int(state.step) == 3
     assert run.plan["layers_whole_for"]
