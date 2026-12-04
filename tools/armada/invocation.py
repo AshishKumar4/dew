@@ -85,11 +85,17 @@ either as armada's map and judge (ci.py's `site_entries`): map tasks of P units 
 stages or its work take, and one judge."""
 
 SITE = re.compile(r"(?P<test>(?:\w+\.)*test\w*(?:\[[\w-]+\])?)"
-                  r"(?:\.draws-(?P<start>\d+)-(?P<stop>\d+))?")
+                  r"(?:\.draws-(?P<start>\d+)-(?P<stop>\d+)|(?P<inline>\.inline))?")
 """A check-1 site's group in its rows' names (ci.py's `row`), which its tasks' split carries: its test's name
 in its file (ci.py's `sites`), with its parameter's id where the mark is a `pytest.param`'s (`test[id]`), its
 judge's, whose row is the site's verdict; or that and the seeds one of its map tasks draws,
-`<test>.draws-<start>-<stop>`."""
+`<test>.draws-<start>-<stop>`; or that and `.inline`, a task that runs the site whole, drawing and judging
+in one process with neither map tasks nor a judge (ci.py's `site_entries`), whose row is the site's verdict
+as its judge's is (running.py's `split_site`)."""
+
+
+INLINE = ".inline"
+"""What a site's task's split ends with where the task runs the site inline (`SITE`'s `inline`)."""
 
 
 def selected(command: list[str], network: bool, site: bool = False) -> list[str]:
