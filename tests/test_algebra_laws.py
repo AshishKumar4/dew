@@ -8,6 +8,7 @@ form that confuses two axes of one extent shows it in its values (the keys-first
 square tiles alone). The proofs are reduced-tile proofs, shared by the kernel tiles of their structure
 (`algebra_laws`)."""
 
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -134,12 +135,14 @@ def small(walked: int) -> tuple[tuple[int, int, int], ...]:
 
 
 def witness(declaration, shapes, kernel_tile: tuple[int, int, int], found: tuple,
-            walked: int = 2) -> tuple[int, int, int]:
+            walked: int = 2, classes: collections.OrderedDict | None = None) -> tuple[int, int, int]:
     """The smallest tile of `walked` keys whose extents are equal and unequal as the kernel tile's are (an
-    unused axis, 0, apart) and whose forms' structure is `found`, the kernel tile's."""
+    unused axis, 0, apart) and whose forms' structure is `found`, the kernel tile's (its derivation classes
+    `classes`, `algebra_laws.skeletons`)."""
     for rows, keys, width in small(walked):
         tile = (rows, keys, width if kernel_tile[2] else 0)
-        if _pattern(tile) == _pattern(kernel_tile) and laws.skeletons(declaration, shapes(*tile)) == found:
+        if (_pattern(tile) == _pattern(kernel_tile)
+                and laws.skeletons(declaration, shapes(*tile), classes) == found):
             return tile
     raise AssertionError(f"no small tile takes the structure and the equal extents of {kernel_tile}")
 
@@ -162,10 +165,13 @@ def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...]
     held to the exact optimum at the first kernel tile that takes it (the oracle, `exact_oracle`), whose
     forms are the greedy extraction's it holds: the witnesses, no kernel's tiles, derived greedily alone."""
     structures: dict = {}
+    # The declaration's derivation classes held across its tiles, as a kernel's derivation holds them
+    # (`derive.derive`): a tile of a known class binds its class's forms, one derivation a class.
+    classes: collections.OrderedDict = collections.OrderedDict()
     with _greedy():
         for tile in tiles:
-            structures.setdefault((laws.skeletons(declaration, shapes(*tile)), _pattern(tile)), tile)
-        witnesses = [witness(declaration, shapes, tile, found, keys)
+            structures.setdefault((laws.skeletons(declaration, shapes(*tile), classes), _pattern(tile)), tile)
+        witnesses = [witness(declaration, shapes, tile, found, keys, classes)
                      for (found, _), tile in structures.items() for keys in walked]
     for tile in structures.values():
         laws.skeletons(declaration, shapes(*tile))
