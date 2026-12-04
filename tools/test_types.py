@@ -17,6 +17,7 @@ tools/check_gates runs it as the test-types gate.
 
 import argparse
 import collections
+import os
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,12 @@ def main() -> int:
     top = Path(git("rev-parse", "--show-toplevel").strip())
     merge = git("merge-base", options.base, "HEAD").strip()
     files = touched(merge)
+    if os.environ.get("DEW_LINT_SCOPE") == "seed":
+        # Preserve rename pairs, include every other tracked test under its own name. The base tree
+        # contributes only diagnostics it actually has: a newly added file has no prior findings.
+        for file in git("ls-files", "-z", "--", "tests").split("\0"):
+            if file.endswith(".py"):
+                files.setdefault(file, file)
     if not files:
         return 0
     # The base's checkout beside this one, on its disk: never /tmp, memory on a planner's machine (bible §8).
