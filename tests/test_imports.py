@@ -38,10 +38,11 @@ IMAGE_GENERATION = ("dew.data.images", "dew.data.audio", "dew.data.video", "dew.
 """Image generation's and media's modules: shared diffusion math (`dew.diffusion.process`, its schedules)
 and text encoders are any domain's."""
 
-LAUNCH_MACHINERY = ("tokamax", "dew.nn.kernels.tuning")
-"""What a kernel's launch runs on, tokamax's ops and Dew's launch base over them (`tuning.KernelOp`): loaded
-where a kernel first launches or derives its config, never by a run's configuration (row 5556: `import
-dew.config` loaded tokamax through ten launch modules, about 1.3 s of a start)."""
+LAUNCH_MACHINERY = ("dew.nn.kernels.tuning",)
+"""What a kernel's launch runs on, Dew's launch base over tokamax's ops (`tuning.KernelOp`): loaded where a
+kernel first launches or derives its config, never by a run's configuration (row 5556: `import dew.config`
+loaded it through ten launch modules). tokamax itself is `import dew`'s, which makes its JAX user contexts
+beside Dew's before any trace (`dew._cache._tokamax_contexts`, row 6133)."""
 
 FOREIGN = {
     "dew.config": (*IMAGE_GENERATION, "dew.objectives.lm", "dew.decision",
