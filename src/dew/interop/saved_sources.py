@@ -393,16 +393,42 @@ def _write_held(release: Path, run: SavedRun, ema: bool | None) -> None:
     write_atomically(release / HELD_FILE, json.dumps(Held.of(run, ema).record()))
 
 
+def held_names(record: Mapping[str, object]) -> frozenset[str]:
+    """The paths `record`, a step's inference declaration, names that its run holds a copy of: its tokenizer,
+    named beside its files' hashes (`tokenizer_files`), which each save of the run copies into it
+    (`dew.inference.tasks.hold_tokenizer`) and every load reads from there by those hashes, on any host
+    (`dew.data.text.HFTokenizer.held`). A release such a path lies within serves the run nothing it does not
+    hold (row 15377)."""
+    tokenizer, files = record.get("tokenizer"), record.get("tokenizer_files")
+    if isinstance(tokenizer, str) and isinstance(files, Mapping):
+        return frozenset({tokenizer})
+    return frozenset()
+
+
+def _holds(run: str, record: Mapping[str, object]) -> bool:
+    """Whether the run in `run` holds the copy of every path `record` names that it holds
+    (`held_names`): its tokenizer's, whole (`held_place`, its `HELD_FILES` written last)."""
+    from dew.data.text import HELD_FILES, held_place
+
+    files = record.get("tokenizer_files")
+    return isinstance(files, Mapping) and (held_place(run, {str(path): str(digest) for path, digest in
+                                                            files.items()}) / HELD_FILES).exists()
+
+
 def release_sources(record: Mapping[str, object]) -> dict[str, JSON]:
     """The cache releases `record`, a step's inference declaration, names paths within, each mapped to the
     saved run it holds as its own record states it (`HELD_FILE`): a path within a directory of this host's
-    cache's `RELEASES` that holds that record names it; any other path names none. A run's checkpoints
-    carry it (`RELEASE_SOURCES`, `with_release_sources`), so a host lacking a release writes its own of the
-    same saved run (`releases_here`)."""
+    cache's `RELEASES` that holds that record names it; any other path names none, nor does one the run
+    holds a copy of (`held_names`: its tokenizer, which a load reads from the run itself). A run's
+    checkpoints carry it (`RELEASE_SOURCES`, `with_release_sources`), so a host lacking a release writes its
+    own of the same saved run (`releases_here`)."""
     cache = Path(dew_cache_dir()) / RELEASES
     sources: dict[str, JSON] = {}
     named = {key: json_value(field, key) for key, field in record.items() if key != RELEASE_SOURCES}
+    held = held_names(record)
     for name in strings_of(named):
+        if name in held:
+            continue
         path = Path(name)
         if not path.is_absolute() or not path.is_relative_to(cache) or path == cache:
             continue
@@ -424,7 +450,8 @@ def with_release_sources(artifact: JSON) -> JSON:
 
 
 def releases_here(record: Mapping[str, object], *, mesh: MeshSpec | Mesh | None = None,
-                  layout: Layout | None = None, trust: Sequence[str] = ()) -> Mapping[str, object]:
+                  layout: Layout | None = None, trust: Sequence[str] = (),
+                  run: str | None = None) -> Mapping[str, object]:
     """`record`, a step's inference declaration, with each path it names within a cache release its map
     lists (`RELEASE_SOURCES`) that this host lacks named within this host's release of the saved run that
     release holds, which `released_run` writes here as the first load did, where the load places it
@@ -433,11 +460,23 @@ def releases_here(record: Mapping[str, object], *, mesh: MeshSpec | Mesh | None 
     processes of a pool agree on which releases any of them lacks, and then all write theirs of those, in
     one order; a release every process holds is read where it lies. A saved run a lacking release holds
     that this host lacks too is refused, naming it; a path within a release the map does not list is the
-    record's as it stands."""
+    record's as it stands. A release whose every path the record names is one the step's run (`run`) holds
+    a copy of (`held_names`: a tokenizer a run warm-started from a saved run read within its release, which
+    a checkpoint written before such paths were left out lists) is not lacking: the path is read from the
+    run (row 15377: a fresh host needed the parent's whole 30 GB run to rebuild tokenizer files the run
+    held)."""
     listed = record.get(RELEASE_SOURCES)
     if not isinstance(listed, dict):
         return record
-    lacking = [root for root in sorted(listed) if any(from_every_process(not Path(root).is_dir()))]
+    named = list(strings_of({key: json_value(field, key) for key, field in record.items()
+                             if key != RELEASE_SOURCES}))
+    held = held_names(record) if run is not None and _holds(run, record) else frozenset()
+
+    def served(root: str) -> bool:
+        return all(name in held for name in named if Path(name).is_relative_to(root))
+
+    lacking = [root for root in sorted(listed)
+               if any(from_every_process(not Path(root).is_dir() and not served(root)))]
     if not lacking:
         return record
     held = {root: Held.read(json_value(listed[root], root)) for root in lacking}
@@ -448,7 +487,7 @@ def releases_here(record: Mapping[str, object], *, mesh: MeshSpec | Mesh | None 
             f"this step reads the releases of saved runs that this host lacks, and the runs as well "
             f"({missing or 'on another process of the pool'}): place each run where its record names it")
     fields = {key: json_value(field, key) for key, field in record.items() if key != RELEASE_SOURCES}
-    names = list(strings_of(fields))
+    names = named
     renamed: dict[str, str] = {}
     sources = {root: json_value(source, root) for root, source in listed.items() if root not in held}
     for root, source in held.items():
