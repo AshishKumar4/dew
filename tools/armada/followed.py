@@ -92,6 +92,8 @@ STARTED = "start:"
 `start:unfollowed` for one no event sees."""
 PEAK = "peak:"
 """What the most GPU memory the process held is logged as, read before jax's backend closes."""
+ARENA = "arena:"
+"""Peak allocator pool reservation, including free regions inside the arena (distinct from bytes in use)."""
 VISIT = "visit"
 """A switch of the owner of what runs (`switch`): a file's tests begin, or the session's end does."""
 UNOPENED = "unopened:"
@@ -104,7 +106,7 @@ WHY = "\x00why:"
 """What an unfollowed start is logged beside as: what it started and from where (`described`), the reason its
 file keeps no key, evidence and no input; led by a NUL, which no path a run reads holds, so no input is taken
 for it (review: `why:` was a name a checkout file could have)."""
-EVIDENCE = (READ, STARTED, PEAK, CLOSED, VISIT, UNOPENED, WHY)
+EVIDENCE = (READ, STARTED, PEAK, ARENA, CLOSED, VISIT, UNOPENED, WHY)
 """What a log holds beside the record's inputs."""
 decided: dict[types.CodeType, bool] = {}
 placing = threading.local()
@@ -838,6 +840,7 @@ def recorded(path: Path) -> dict[str, dict]:
     files = list(dict.fromkeys(visited(lines)))
     shared = [item for name, item in lines if name == SHARED]
     peaks = [int(item[len(PEAK):]) for item in shared if item.startswith(PEAK)]
+    arenas = [int(item[len(ARENA):]) for item in shared if item.startswith(ARENA)]
     out = {}
     for file in files:
         # Up to the end of its last visit: the next owner's visit, or the log's end.
@@ -858,6 +861,7 @@ def recorded(path: Path) -> dict[str, dict]:
             "reads": sorted({item[len(READ):] for name, item in lines if name in (file, SHARED)
                              and item.startswith(READ)} | child["reads"] | shared_child["reads"]),
             "peak": max(held) if len(files) == 1 and whole and held else None,
+            "arena": max(arenas) if len(files) == 1 and whole and arenas else None,
             # Why a file keeps no key: what it or a child started that no record follows, a log unclosed or
             # uncounted, a checkout file opened to write (no part of whether it keeps one).
             "why": None if whole and not written else sorted(

@@ -1,12 +1,15 @@
 """A dataset's facts (`Dataset.facts`), read without opening a reader: what its stores state, then what
 each step makes of them, in order. They say what the first batch the chain makes holds."""
 
+import dataclasses
 import itertools
 import json
+import threading
 
-from dew.data import Files, Loading, mix
+from dew.data import Files, Loading, Memory, mix
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
+from dew.data.pipeline import Configured, Pipeline
 
 SCHEMAS_READ: list[str] = []
 """Each store whose files' schema a `SchemaCounted` read, by its URL."""
@@ -19,6 +22,54 @@ class SchemaCounted(Files):
     def arrow(self):
         SCHEMAS_READ.append(str(self.url))
         return Files.arrow.func(self)
+
+
+@dataclasses.dataclass(frozen=True)
+class Met(Memory):
+    """Records whose first memory read waits at `met` for another store's first memory read."""
+
+    met: threading.Barrier | None = dataclasses.field(default=None, compare=False)
+    waited: list = dataclasses.field(default_factory=list, compare=False)
+
+    def records(self, read):
+        if read == "memory" and not self.waited:
+            self.waited.append(read)
+            self.met.wait()
+        return super().records(read)
+
+
+class Widest:
+    """The widest `x` a store holds, measured over each store a memory read reads."""
+
+    fact = "widest"
+
+    def __call__(self, records):
+        return max(records[index]["x"] for index in range(len(records)))
+
+
+@dataclasses.dataclass(frozen=True)
+class Shifted:
+    by: int
+
+    def __call__(self, row):
+        return {**row, "x": row["x"] + self.by}
+
+
+def shifted(facts):
+    return Shifted(facts["widest"])
+
+
+def test_two_stores_measured_whole_under_their_holdouts_are_read_at_once(tmp_path):
+    """A memory read compiling a mix of two stores' held-out parts measures each store whole, reading
+    the two at once, where one lock had each read wait on the other's (row 15391): each first read
+    waits for the other's, which a lock held across them never lets come."""
+    met = threading.Barrier(2, timeout=10)
+    parts = [Pipeline(Met([{"x": first + index} for index in range(6)], identity=name, met=met)
+                      ).holdout(records=2)[0] for first, name in ((0, "a"), (10, "b"))]
+    pipeline = mix(parts, seed=0).map(Configured(shifted, needs=("widest",), measures=Widest())).batch(2)
+    loader = compile(pipeline, read="memory", loading=Loading(workers=0))
+    # Each row shifted by the wider store's widest `x`, the bound a mixture's step takes.
+    assert min(next(loader.train(DataPartition()))["x"]) >= 15
 
 
 def test_a_seeded_streamed_mix_of_raw_parquet_stores_reads_no_schema_to_compile(tmp_path):
