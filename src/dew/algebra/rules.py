@@ -53,7 +53,7 @@ def shape(term: Term) -> Vec[i64]: ...
 @function(merge=lambda old, new: old)
 def dtype(term: Term) -> String: ...
 """The scalar dtype name of `term` (`np.dtype(...).name`: `'float32'`, `'bfloat16'`, `'bool'`), stated for
-every traced term by `program.stated` and propagated by `FACTS` so `cost.work` prices conversions and
+every traced term by `engine.stated` and propagated by `FACTS` so `cost.work` prices conversions and
 divisions at their real dtypes (row 12974)."""
 
 
@@ -100,14 +100,14 @@ def dyadic_scale(term: Term) -> Unit: ...
 
 @function
 def matrix(term: Term) -> Unit: ...
-"""A value of rank two (`program.stated`): each operand a rule moves a matrix product past is one, as a
+"""A value of rank two (`engine.stated`): each operand a rule moves a matrix product past is one, as a
 product's parameters hold whatever its operands' ranks."""
 
 
 @function(merge=lambda old, new: old)
 def lifted(extent: Vec[i64], axis: i64Like) -> i64: ...
 """The parameters of a broadcast of a vector to a matrix of `extent`, the vector along `axis`
-(`program.stated` states each the region's matrices take)."""
+(`engine.stated` states each the region's matrices take)."""
 
 
 @function
@@ -146,14 +146,14 @@ def counting_sum(term: Term) -> Unit: ...
 
 @function(merge=lambda old, new: old)
 def log2_bound(term: Term) -> i64: ...
-"""A value's magnitude's power of two (`terms.Magnitude`), a number bound: the region's (`program.stated`), or
+"""A value's magnitude's power of two (`terms.Magnitude`), a number bound: the region's (`engine.stated`), or
 what a reordering rule states of the intermediate it makes (`made`). A value no number bounds has none."""
 
 
 @function(merge=lambda old, new: old)
 def log2_floor(term: Term) -> i64: ...
 """A value's floor away from zero's power of two, `2**floor <= |x|` of a number (`terms.Apart.floor`, the
-region's `floors`, `program.stated`): what its reciprocal is at most, which a guarded reuse reads (`_reuse`).
+region's `floors`, `engine.stated`): what its reciprocal is at most, which a guarded reuse reads (`_reuse`).
 A value nothing holds away from zero has none."""
 
 
@@ -165,7 +165,7 @@ in their domain."""
 
 @function(merge=lambda old, new: old)
 def least() -> i64: ...
-"""The least power of two a normal value of the program's narrowest float takes (`program.stated`): a
+"""The least power of two a normal value of the program's narrowest float takes (`engine.stated`): a
 reciprocal under it would flush to zero on a lane that flushes, where the quotient it replaces keeps its
 value (§6.3)."""
 
@@ -173,13 +173,13 @@ value (§6.3)."""
 @function(merge=lambda old, new: old)
 def narrowed(term: Term) -> i64: ...
 """The index of the conversion back to a value's own float (`stock`'s `convert_<dtype>`), stated of a value
-of a float narrower than float32 (`terms.WIDENED`, `program.stated`): a widened sum's result returned in
+of a float narrower than float32 (`terms.WIDENED`, `engine.stated`): a widened sum's result returned in
 it."""
 
 
 @function(merge=lambda old, new: old)
 def reach() -> i64: ...
-"""The largest power of two a value of the program may take finite, the narrowest float's (`program.stated`):
+"""The largest power of two a value of the program may take finite, the narrowest float's (`engine.stated`):
 a reordering's new intermediate under it is finite wherever the program is, as a bound of numbers alone holds
 the program's values (§6.3, `dominated`)."""
 
@@ -213,7 +213,7 @@ so a rule that asks it does not fire."""
 @function(merge=lambda old, new: old)
 def sum_length(term: Term) -> i64: ...
 """A reduction's length's power of two, `ceil(log2(...))` of the elements it sums into each of its own
-(`program.stated`): a reordering that sums anew over the same axes of a value of the same shape bounds its
+(`engine.stated`): a reordering that sums anew over the same axes of a value of the same shape bounds its
 new sum by it."""
 
 

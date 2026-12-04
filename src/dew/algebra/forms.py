@@ -1,8 +1,8 @@
-"""What every derivation shares (`derive`, `scan`, `carry`): the forms a declaration derives (`Derived`),
-those forms with their math rewritten by the engine (`rewritten`), its refusal (`Refused`), the reading of a
-declaration's jaxpr (what a value reads, an equation's evaluation, a value's array type), a declaration
-traced with Dew's products as one each (`inlined`), an extracted form's value (`evaluated`, `evaluator`), and
-the one switch the templates take their derived forms behind (`derived`)."""
+"""What every derivation shares (`derive`, `scan`, `carry`): the forms a declaration derives (`Derived`), its
+refusal (`Refused`), the reading of a declaration's jaxpr (what a value reads, an equation's evaluation, a
+value's array type), a declaration traced with Dew's products as one each (`inlined`), an extracted form's
+value (`evaluated`, `evaluator`), and the one switch the templates take their derived forms behind
+(`derived`)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import numpy as np
 from jax.core import ShapedArray
 from jax.extend import core as jcore
 
-from dew.algebra import program, terms
+from dew.algebra import terms
 from dew.nn import programs
 from dew.nn.derivatives import Protected, marked_call_p, stated_operation
 from dew.nn.kernels.templates.layout import PLACEMENTS
@@ -155,38 +155,6 @@ def aval(atom) -> ShapedArray:
     if not isinstance(atom.aval, ShapedArray):
         raise Refused(f"a value of no array type ({atom.aval}) in the declaration")
     return atom.aval
-
-
-def rewritten(derived: Derived, *, accurate: bool, saturation: program.Saturation) -> Derived:
-    """`derived`'s forms, each traced where it is called and its math rewritten by the engine before it is
-    evaluated (`program.rewrite`: every window a rule reads in its cheapest form under the program's cost,
-    each rewrite in the kernel report): the derivation's forms joined to the e-graph's rules, `accurate`
-    admitting exact rewrites only. The empty state (`init`) takes shapes, not values: as it is. A rewritten
-    form computes its form's values (check 1 holds it, tests/test_algebra_join.py); it is cheaper where a
-    rule found a cheaper form, the form as derived where none did."""
-
-    def through(form: Callable | None) -> Callable | None:
-        if form is None:
-            return None
-
-        def call(*arguments, **keywords):
-            # Its arrays traced, its other arguments (a mainloop's issuer, a flag) bound as they are.
-            arrays, fill = programs.holes((arguments, keywords),
-                                          lambda leaf: isinstance(leaf, (jax.Array, np.ndarray)))
-
-            def traced(*values):
-                given, named = fill(values)
-                return form(*given, **named)
-
-            closed, shapes = jax.make_jaxpr(traced, return_shape=True)(*arrays)
-            outputs = program.rewrite(closed, arrays, accurate=accurate, saturation=saturation)
-            return jax.tree.unflatten(jax.tree.structure(shapes), outputs)
-
-        return call
-
-    return derived._replace(step=through(derived.step), merge=through(derived.merge),
-                            finish=through(derived.finish), mapped=through(derived.mapped),
-                            backward=through(derived.backward), prepare=through(derived.prepare))
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

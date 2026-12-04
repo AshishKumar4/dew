@@ -979,7 +979,7 @@ def refusal_record(identity: str, config: Hashable, names: frozenset[str]) -> di
 
 
 def rewrite_record(made) -> dict[str, JSON]:
-    """A region the algebra pass rewrote as a compile traced its program (`dew.algebra.program.AlgebraReport`,
+    """A region the algebra pass rewrote as a compile traced its program (`dew.algebra.engine.AlgebraReport`,
     `report.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes and
     limits, its price before and after, its seconds, the roots its splice took, and whether an earlier
     window of its structure derived it."""
@@ -1304,8 +1304,9 @@ class FitSearch[LossT, EffectsT]:
         # Each program the search traced, its whole algebra pass in seconds (`report.passes`), beside the
         # regions' own: what the pass cost this plan's compiles.
         passes: list[JSON] = list(report.passes()[passed:])
-        # Its stored derivations' lookups by outcome (`report.record_stored`): a miss, an entry that failed to
-        # read or a derivation not stored is a cold derivation's seconds this plan's traces paid.
+        # Its stored derivations' lookups by outcome (`dew.algebra.records.record_stored`): a miss, an entry
+        # that failed to read or a derivation not stored is a cold derivation's seconds this plan's traces
+        # paid.
         stored: dict[str, JSON] = {str(outcome): count for outcome, count in recorded.stored.items()}
         self.kernels = {"spills": spills, "refused": refused, "rewrites": rewrites, "passes": passes,
                         "stored": stored}
