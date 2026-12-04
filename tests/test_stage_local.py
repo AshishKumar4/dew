@@ -655,3 +655,63 @@ def test_a_scanned_saves_rows_leave_the_devices_while_its_write_is_pending(tmp_p
         leaves = zip(jax.tree.leaves(read[name]), jax.tree.leaves(getattr(written, name)), strict=True)
         for mine, theirs in leaves:
             np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+
+
+def scaled_by_progress() -> optax.GradientTransformationExtraArgs:
+    """Each update scaled by the run's progress where a commit hands it one (a run bounded in examples),
+    as it is otherwise: an entrywise transformation of an extra argument."""
+    def update(updates, state, params=None, *, progress=None, **extra):
+        return (updates if progress is None else jax.tree.map(lambda leaf: leaf * progress, updates)), state
+
+    return optax.GradientTransformationExtraArgs(lambda params: optax.EmptyState(), update)
+
+STAGE_LOCAL = {"adam": lambda: optax.adam(1e-3), "sgd-momentum": lambda: optax.sgd(1e-3, momentum=0.9),
+               "adamw-scheduled": lambda: optax.adamw(optax.cosine_decay_schedule(1e-3, 8), weight_decay=0.1),
+               "progress-scaled": lambda: optax.chain(scaled_by_progress(), optax.sgd(1e-3)),
+               "clipped-adamw": lambda: optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(1e-3)),
+               "mapped-by-row": mapped_by_row,
+               "mapped-two-rows-a-step": functools.partial(mapped_by_row, batch_size=2),
+               # A config's Muon built before the trainer is handed it, read as its config is (Main's
+               # ruling on row 14192: kept whole, its scan stacking its runs within each step).
+               "muon-built": lambda: OptimConfig(optimizer=Muon(), lr=1e-3).build(8)}
+
+"""Transformations whose update reads each stored layer of a stacked leaf by the same expression of that
+layer's entries as over the stored layers (`whole_reading`): each run stays stage-local."""
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize("name", [*STAGE_LOCAL, "uneven", *WHOLE])
+def test_a_transform_that_may_read_a_leaf_whole_keeps_every_layer_whole_and_trains(name):
+    """Over two stages, a transformation given built whose update reads each stored layer of a stacked leaf
+    by the same expression of that layer's entries as over the stored layers keeps each run stage-local
+    (`whole_reading`): optax's Adam and SGD with momentum at a constant rate, AdamW's decay on a schedule,
+    a scale by the run's progress, their moments, decay and scales a number at a time, AdamW after a clip
+    by the global norm, its layers' sum (rows 3995, 4015, 4036), and a loop over a leaf's leading axis
+    (`mapped_by_row`, a chunked Newton-Schulz's `lax.map`), which scans a stack along its own rows, over two
+    runs of unequal depth too.
+    One whose update reads a leaf whole, optax's LAMB, whose trust ratio would take one ratio over both
+    stages, and Adafactor, whose factored moments and block clip read the leaf, given built or named by its
+    import path in an `OptimConfig`, one whose build reads its tree's shapes (a decay masked by rank), one
+    whose sums of squares differ by row and are doubled 64 times (`doubled_gains`), and one through a
+    primitive that takes an entrywise operation's name and reads its operand whole (`spread_sums`), keep
+    every layer whole on every stage, and the run's plan names what kept them whole. No per-layer view of a
+    transform whose reductions only its own code knows is exact short of each layer a leaf of its own, so
+    the run trains as `Layout(stage_local=False)` trains it, and steps. Each transformation is its own case,
+    its own programs compiled (row 4343)."""
+    if name == "uneven":
+        # Two runs of unequal depth, four layers and two that share their keys and values, each output read
+        # against its own run's rows.
+        uneven = decoder(num_layers=6, kv_shared_layers=(4, 5))
+        assert saving(functools.partial(trainer, uneven, optax.adam(1e-3), STAGED, 8, ema=None)) > 0
+        return
+    model, local = decoder(), name in STAGE_LOCAL
+    given = (STAGE_LOCAL if local else WHOLE)[name]()
+    saved = saving(functools.partial(trainer, model, given, STAGED, 8, ema=None))
+    run = trainer(model, given, STAGED, 8, ema=None)
+    assert int(run.fit(stream(), steps=1, log_every=1).step) == 1
+    if local:
+        assert saved > 0
+        assert "layers_whole_for" not in run.plan
+    else:
+        assert saved == 0
+        assert run.plan["layers_whole_for"]
