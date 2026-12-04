@@ -4,15 +4,18 @@ and grouped key heads repeated to the query's (`repeat_kv_heads`).
 """
 
 import math
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from .documents import CrossDocuments, document_ids
-from .kernels.templates import attention as template
 from .precision import at_least_fp32, float32_einsum, operand_precision
 from .visibility import same_chunk, window_sides
+
+if TYPE_CHECKING:
+    from .kernels.templates import attention as template
 
 
 def repeat_kv_heads(x, num_heads: int):
@@ -128,7 +131,7 @@ def _check_runs(key_runs, query_length: int) -> None:
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
               segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None, *, block_groups=None,
               image_groups=None, key_valid=None, key_runs=None, places=None, chunk: int | None = None,
-              query_slots=None, rows: int | None = None) -> template.KeySpans:
+              query_slots=None, rows: int | None = None) -> "template.KeySpans":
     """The keys each query of a call sees as the template's spans (`template.spans`), from the
     coordinates `scaled_dot_product_attention` takes: causality, a window, a chunk of `chunk` places
     (`chunk_mask`), documents (`CrossDocuments` aligned to their last keys), key lengths and starts, block
@@ -140,6 +143,8 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
     its queries' `[B, Q]` and its keys' `[B, K]`. `query_slots` `[B, Q]` are the queries' own keys in a
     cache call, -1 for padding (`template.spans`' `slots`). `rows` is the call's batch, by default the
     coordinates' own, or one where none carries it, which every row shares."""
+    from .kernels.templates import attention as template
+
     pair = places if isinstance(places, tuple) else (places, places)
     _check_runs(key_runs, query_length)
     if rows is None:
@@ -174,6 +179,8 @@ def visibility_mask(query_length: int, key_length: int, causal: bool, sliding_wi
     """The keys each query sees, `[B or 1, 1, Q, K]`: the call's spans (`key_spans`) as a mask
     (`template.dense`), narrowed by `mask`. It is the mask a call's coordinates mean on the paths
     whose kernel does not read them all."""
+    from .kernels.templates import attention as template
+
     seen = template.dense(key_spans(query_length, key_length, causal, sliding_window, segment_ids,
                                     key_value_seq_lengths, key_value_seq_starts, block_groups=block_groups,
                                     image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
@@ -214,6 +221,8 @@ def visible_rows(query_length: int, key_length: int, causal: bool, sliding_windo
     places or another sequence's documents, a row sees its own key where the keys reach it,
     which the program knows as it traces, unless it is a packed row's padding.
     """
+    from .kernels.templates import attention as template
+
     if (mask is None and key_value_seq_lengths is None and key_value_seq_starts is None and key_valid is None
             and key_runs is None and places is None and query_slots is None
             and not isinstance(segment_ids, CrossDocuments)):

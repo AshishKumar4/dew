@@ -13,7 +13,6 @@ from jax.sharding import PartitionSpec as P
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, logical_spec, mesh_axes
 
 from .attention_masks import repeat_kv_heads, structural_mask
-from .kernels.templates import attention as template
 from .sharding import HEADS, KV_HEADS, SCORES, manual_map
 
 
@@ -378,6 +377,8 @@ def exchanged_heads_attention(kernel, query, key, value, shards: int, *, causal,
     weights at their global rows and heads, its sequences whole
     (`template.DropPlaces`), so it drops what one device would.
     """
+    from .kernels.templates import attention as template
+
     mesh = jax.sharding.get_abstract_mesh()
     heads = query.shape[2]
     queries = logical_spec(HEADS, query.shape)
@@ -461,6 +462,8 @@ def gathered_keys_attention(kernel, query, key, value, shards: int, *, causal,
     window: each striped query reads them and ends its keys at its slot, its
     global place, so no structural mask is built either.
     """
+    from .kernels.templates import attention as template
+
     q_len, kv_len = query.shape[1], key.shape[1]
     positions = jnp.arange(q_len)
     key, value = split_with_queries(key, value, tensor_shards(query))

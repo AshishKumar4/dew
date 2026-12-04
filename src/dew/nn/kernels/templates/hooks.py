@@ -13,11 +13,9 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import jax
-from jax._src.pallas.mosaic import core as tpu_core, lowering as mosaic_tpu_lowering
-from jax._src.pallas.mosaic_gpu import core as plgpu_core, lowering as mosaic_gpu_lowering
 
 from dew.nn.derivatives import marked_call_p
-from dew.nn.kernels import generation, launches
+from dew.nn.kernels import generation
 from dew.nn.programs import equations
 
 TRACED_TILE = 16
@@ -115,9 +113,14 @@ def laid(tile: Sequence[str], axes: Sequence[str | None], extents: Mapping[str, 
 
 def lowering_rules(target) -> dict:
     """The rules a hook's operations need on `target`'s Mosaic launches: a TPU core's TensorCore rules; a
-    GPU's at warpgroup semantics."""
+    GPU's at warpgroup semantics. Their lowering modules imported here, where a launch reads them: a model
+    importing attention loads neither (about 0.3 s an interpreter)."""
     if generation.tpu(target):
+        from jax._src.pallas.mosaic import core as tpu_core, lowering as mosaic_tpu_lowering
+
         return mosaic_tpu_lowering.lowering_rules[tpu_core.CoreType.TC]
+    from jax._src.pallas.mosaic_gpu import core as plgpu_core, lowering as mosaic_gpu_lowering
+
     return mosaic_gpu_lowering.mosaic_lowering_rules[plgpu_core.WGxWG_SEMANTICS]
 
 
@@ -132,6 +135,7 @@ def lowers(fn: Callable | None, arguments: Sequence[jax.ShapeDtypeStruct], targe
     compiles them in (`emission.priced`, `emission.forms_of` its family's parameters: a GEMM's accurate ones
     state no `sin`), so a launch admits no operation its count refuses or leaves unpriced. No hook lowers
     anywhere."""
+    from dew.nn.kernels import launches
     from dew.nn.kernels.templates import emission
 
     if fn is None:

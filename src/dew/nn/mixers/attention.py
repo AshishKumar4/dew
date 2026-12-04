@@ -72,7 +72,7 @@ from dew.nn.joined import members_apart, side_by_side
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.selection import select
-from dew.nn.kernels.templates import attention as template, band
+from dew.nn.kernels.templates import band
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.kv_cache import (
     CURSOR,
@@ -2059,6 +2059,8 @@ class CausalSelfAttention(nn.Module):
         slots up to its own (its prefix and its own earlier keys, written this step) within the layer's
         `window`, a padding query over none, each head from its sink where the layer has them. No mask, no
         row copied."""
+        from dew.nn.kernels.templates import attention as template
+
         rows, (pieces, width) = index.shape[0], prompt.shape
         # A padding piece's row is past the cache's; it reads row 0 over no key.
         sources = jnp.concatenate([jnp.arange(rows, dtype=jnp.int32), jnp.where(slots < rows, slots, 0)])
@@ -2150,6 +2152,8 @@ class CausalSelfAttention(nn.Module):
         from its first slot, which bounds the row's first key too. A start that is that alone narrows a
         row only where it holds several documents, which the step decides as it runs (`_attended`).
         """
+        from dew.nn.kernels.templates import attention as template
+
         own_start = None
         if DOCUMENTS in history:
             held = history[DOCUMENTS]
@@ -2246,6 +2250,8 @@ class CausalSelfAttention(nn.Module):
         """The output gate as the attention call's output hook (`scaled_dot_product_attention`'s
         `output_hook`): `gated`'s arithmetic on each output entry, its gate laid as the output is
         (`Kind.OUTPUT`)."""
+        from dew.nn.kernels.templates import attention as template
+
         return Hook(_gate_of(self.ctx.output_gate_activation), (Side(gate, template.Kind.OUTPUT),))
 
     def _output(self, attention, gate, batch: int, length: int, own_value, progress):

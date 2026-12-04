@@ -42,6 +42,7 @@ from numpy.typing import DTypeLike
 from dew import _cache
 from dew.algebra import windows
 from dew.nn import programs
+from dew.nn.decode_geometry import ungrouped_rows
 from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
 from dew.nn.kernels import generation, launches, selection, tuning
 from dew.nn.kernels.templates import (
@@ -53,14 +54,7 @@ from dew.nn.kernels.templates import (
     mosaic,
     report,
 )
-from dew.nn.kernels.templates.attention import (
-    Initial,
-    Kind,
-    kept_dtype,
-    kinds_of,
-    output_hooked_rows,
-    ungrouped_rows,
-)
+from dew.nn.kernels.templates.attention import Initial, Kind, kept_dtype, kinds_of, output_hooked_rows
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.templates.inline_work import SECTOR
