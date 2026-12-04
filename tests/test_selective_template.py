@@ -800,12 +800,13 @@ def _bound(length: int):
     return selective.SELECTIVE.bind(*operands, interpret=True)
 
 
-@pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_a_spill_steps_the_kernel_that_spilled():
     """`Selective.derived` past a compile's spill (`report.refuse`, a refusals scope): a backward kernel that
-    spilled gives the call another config, legal and not the one refused, under which its output and every
-    input's gradient are on par from float64 with the portable scan's (check 1); a forward kernel's spill,
-    whose registers no tile sets, leaves the call no config (rows 3851, 3861)."""
+    spilled gives the call another config, legal and not the one refused; a forward kernel's spill, whose
+    registers no tile sets, leaves the call no config (rows 3851, 3861). Interpreted, the stepped config
+    lowers to the default's programs, so its output and gradients on par from float64 are
+    `test_the_template_is_as_exact_as_its_reference_interpreted[None]`'s check 1, the same programs on the
+    same draws (duplicate census D1, tmp/Recurrence/dupcensus); natively the GPU tier's."""
     bound = _bound(SHAPES["interpreted"][1])
     target = generation.gpu_target('sm90')
     with generation.assumed(target):
@@ -819,7 +820,6 @@ def test_a_spill_steps_the_kernel_that_spilled():
             assert selective.SELECTIVE.derived(bound, target) is None
         assert stepped is not None and stepped != derived
         assert selective.SELECTIVE.legal(bound, stepped, target)
-    the_template_is_as_exact_as_its_reference("interpreted", packed=False, tiles=stepped)
 
 
 PLANNED_VARIANTS = (selective.Tiles(128, 8, 3), selective.Tiles(128, 1, 7), selective.Tiles(128, 2, 6),
