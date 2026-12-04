@@ -679,8 +679,11 @@ class Trainer(Generic[Loss, Effects]):
         run was handed, which its objective runs as it was given (`layerwise`), is trusted to; any other is
         read (`whole_reading`)."""
         built = self._config.stacked() if self._config is not None else self._layerwise
+        # Its update read as the commit calls it: handed the run's progress where the run is bounded in
+        # examples (`Transaction.bound`).
         return StageLocal.of(self.objective, self.device_mesh, optimizer=None if built else self.optimizer,
-                             local=self.layout.stage_local and self.diloco is None and not self.host_master)
+                             local=self.layout.stage_local and self.diloco is None and not self.host_master,
+                             progressed=self._shape.examples is not None)
 
     def _groups(self, state: TrainState) -> dict[str, str] | None:
         """Where the optimizer's split sent each parameter (`OptimConfig.groups`), read under the axes the

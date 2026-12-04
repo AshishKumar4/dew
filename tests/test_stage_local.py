@@ -26,7 +26,9 @@ from token_support import token_rows
 
 from dew.batch import FROZEN, merge
 from dew.checkpoints import Checkpoints, _Laid
+from dew.data import Memory
 from dew.data.dataset import Loader
+from dew.data.pipeline import Pipeline
 from dew.distributed.batches import shard_batch
 from dew.lora import Adapter, LoRA
 from dew.nn.backbones.layer_names import stacked_rows
@@ -34,6 +36,7 @@ from dew.objectives.lm import LMObjective
 from dew.optim import (
     Adam,
     AdamW,
+    Cosine,
     Muon,
     Optax,
     OptimConfig,
@@ -715,3 +718,19 @@ def test_a_transform_that_may_read_a_leaf_whole_keeps_every_layer_whole_and_trai
     else:
         assert saved == 0
         assert run.plan["layers_whole_for"]
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.mesh(devices=8)
+def test_a_run_on_the_examples_clock_reads_its_optimizer_as_its_commit_steps_it():
+    """Over two stages, a run bounded in examples whose optimizer's rate is a cosine over the run's
+    progress (`Cosine`, no decay horizon of its own, read over its progress) and whose rule reads a leaf
+    whole (Adafactor named by its import path) trains its steps to its bound, every layer whole on every
+    stage: its update read as its commit steps it, handed the run's progress, never as a run handed none,
+    which no update on the run's progress takes (row 15381: such a run died before its first step)."""
+    rows = token_rows(VOCAB, 3 * BATCH, SEQ + 1)
+    optimizer = OptimConfig(optimizer=Optax("optax:adafactor"), lr=1e-3, schedule=Cosine(warmup_steps=0))
+    run = trainer(decoder(), optimizer, STAGED, 8, ema=None)
+    state = run.fit(Pipeline(Memory(rows)).batch(BATCH), examples=3 * BATCH, log_every=1)
+    assert int(state.step) == 3
+    assert run.plan["layers_whole_for"]
