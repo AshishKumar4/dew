@@ -269,6 +269,11 @@ gradient of one consumer's rows walking fewer steps than its stages, a width pad
 certification holds as it compiles them (a tile whose kernels spill refused, its derivation taking the
 next)."""
 
+FAMILY_SHAPES = ("llama up", "deepseek-v3 decode down", "unaligned in whole 16 bytes")
+"""The projections a plain form compiles at on a generation whose family another compiles first
+(`_family_first`): its kernels the family's, a generation's own the tiles its shared memory derives, a dense
+product's, a decode step's and a grouped call's partial runs of whole 16-byte rows."""
+
 CROSSING_SHAPE = "llama up"
 """The projection every other form compiles at: a dtype's, a hook's, a pair's and a running sum's kernel is
 its plain form's crossed with them (`CROSSED_FORMS`' rule), its boundaries the plain form's."""
@@ -640,7 +645,9 @@ def _gate_cases(generation_name: str, form: str) -> list:
     (certification settles a tile by its whole call). Derived where they compile, in the gate's refusals
     (`report.refusals`)."""
     kept: dict = {}
-    for shape in GATE_SHAPES if form in PLAIN_GATE_FORMS else (CROSSING_SHAPE,):
+    shapes = (GATE_SHAPES if _family_first(generation_name) else FAMILY_SHAPES) if form in PLAIN_GATE_FORMS \
+        else (CROSSING_SHAPE,)
+    for shape in shapes:
         for case in _gemm_mainloop_cases(generation_name, shape, form=form, settled=True):
             kept.setdefault(_gate_key(GEMM_SHAPES[shape], case.tile), case)
     return list(kept.values())
@@ -682,23 +689,16 @@ def _boundary(extents: tuple[int, int, int, int], tile) -> tuple:
 
 
 GATE_PARTS = {
-    "plain forwards": ("forward", "forward bf16", "forward fp16", "forward fp8", "cast forward"),
-    "summed forwards": ("forward exact fp32", "paired forward", "paired forward exact fp32",
-                        "paired swiglu forward"),
-    "prologue forwards": ("normed biased forward", "fp16 normed biased forward", "gated forward"),
-    "epilogue forwards": ("residual forward", "two bf16 outputs forward", "scaled forward",
-                          "row scaled forward"),
-    "input gradients": ("input gradient", "input gradient fp16", "input gradient exact fp32",
-                        "normed biased input gradient"),
-    "kernel gradients": ("kernel gradient", "kernel gradient fp32", "kernel gradient fp16",
-                         "kernel gradient exact fp32"),
-    "dense and hooked kernel gradients": ("dense kernel gradient", "dense kernel gradient exact fp32",
-                                          "normed kernel gradient", "exact normed kernel gradient",
-                                          "gated kernel gradient"),
+    "plain forms": PLAIN_GATE_FORMS,
+    "crossed forwards": ("forward bf16", "forward fp16", "forward fp8", "cast forward", "forward exact fp32",
+                         "paired forward", "paired forward exact fp32", "paired swiglu forward",
+                         "normed biased forward", "fp16 normed biased forward", "gated forward",
+                         "residual forward", "two bf16 outputs forward", "scaled forward",
+                         "row scaled forward"),
 }
-"""The compile gate's forms by the part of a generation's a test compiles in one process: a few minutes of
-compiles each, where a test a form paid its process's start, 12.7 s of a form's 68 s on main's CI
-(a86ce63ea3b: 1,920 of the gate's 12,853 row-seconds)."""
+"""The compile gate's forms by the part of a generation's a test compiles in one process, the crossed
+gradients the rest (`_by_part`'s `other`): a test each paid its process's start, 12.7 s of a form's 68 s on
+main's CI (a86ce63ea3b: 1,920 of the gate's 12,853 row-seconds), and a part's compiles stay minutes."""
 
 
 CROSSED_FORMS = {
