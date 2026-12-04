@@ -37,6 +37,7 @@ from gpu_flow import cell
 from kernel_matrix import AXES
 from reference_error import (
     FEWEST_SEEDS,
+    as_given,
     assert_as_exact,
     indexed_recording,
     recorded_names,
@@ -387,7 +388,24 @@ def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS, *, wi
             functools.partial(_drawn, named), with_gradients(truth), FEWEST_SEEDS)) is not None:
         print(f"{site} under the {generation.numerics().forms} forms, its distance against Dew's "
               f"own chunk math's: {distance}", flush=True)
-    assert_as_exact(step, held_to, drawn, site, seeds=seeds, truth_fn=with_gradients(truth))
+    assert_as_exact(step, held_to, drawn, site, seeds=seeds, truth_fn=_truth_where_it_fits(named, truth))
+
+
+def _truth_where_it_fits(case: dict[str, str], truth):
+    """`case`'s truth with its gradients as the gate runs it: on its GPU, but at a model's widths (`widths`,
+    `MODEL_WIDTHS`) on the host's CPU in float64, run as given: a token-at-a-time truth keeps a memory a
+    token, and at Qwen3.5-27B's beside the arms it asked 3.28 GiB past an A100 lane's fraction (rows 15367,
+    15368: RESOURCE_EXHAUSTED in the truth)."""
+    if "widths" not in case:
+        return with_gradients(truth)
+
+    @as_given
+    def on_the_host(*inputs):
+        cpu = jax.devices("cpu")[0]
+        with jax.enable_x64(new_val=True), jax.default_device(cpu):
+            return jax.jit(with_gradients(truth))(*jax.device_put(inputs, cpu))
+
+    return on_the_host
 
 
 def _truth(case: dict[str, str]):
