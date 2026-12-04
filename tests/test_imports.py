@@ -89,6 +89,25 @@ FOREIGN |= {"dew.quantization": ("dew.training",),
 # store's, `dew._code`).
 FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation", "dew.nn.kernels.templates",
                                        "dew.nn.kernels.tuning", "dew.nn.projections", "dew.nn.precision")}
+# An equation's work (`templates.operation_work`) is priced by the target a caller resolves, a correctly
+# rounded division's by its stated count, without the counter, the dispatch or the division's own closure.
+FOREIGN |= {"dew.nn.kernels.templates.operation_work": ("dew.nn.kernels.templates.emission",
+                                                        "dew.nn.kernels.generation", "dew.nn.division",
+                                                        "dew.nn.derivatives", "dew.nn.precision"),
+            "dew.nn.division_primitive": ("dew.nn.division", "dew.nn.binades", "dew.nn.derivatives")}
+FOREIGN |= {"dew.nn.kernels.templates.cost": ("dew.nn.kernels.generation",
+                                              "dew.nn.kernels.templates.resources")}
+# A product's mode (`templates.product_modes`) is priced from the targets' facts and JAX's precision values
+# (`dew.nn.precision_values`) alone, without the precision seams or the kernels' dispatch.
+FOREIGN |= {"dew.nn.precision_values": ("dew.nn.precision", "dew.nn.kernels"),
+            "dew.nn.kernels.templates.product_modes": ("dew.nn.precision", "dew.nn.kernels.generation",
+                                                       "dew.nn.kernels.templates.product",
+                                                       "dew.nn.kernels.templates.emission")}
+# A marked span's kinds and its primitive (`dew.nn.derivative_kinds`) and the placements a walk reads as the
+# identity (`templates.placements`) are leaves of their own, read without the declarations or layout rules.
+FOREIGN |= {"dew.nn.derivative_kinds": ("dew.nn.derivatives", "dew.nn.programs", "dew.nn.kernels"),
+            "dew.nn.kernels.templates.placements": ("dew.nn.kernels.templates.layout", "dew.nn.derivatives",
+                                                    "dew.nn.programs", "dew.nn.kernels.generation")}
 
 # An activation's every user (a schedule's flow among them) loads no kernel until it asks a fused product
 # (`dew.nn.activations.gated_product`), so a toolkit edit re-keys none of its tests (row 6740's cache warmth).

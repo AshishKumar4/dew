@@ -37,7 +37,8 @@ from jax.custom_derivatives import SymbolicZero
 
 from dew.algebra import scan
 from dew.nn import float_bits
-from dew.nn.derivatives import Protected, contracted, declared_tangent
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.kernels import generation, recurrence, selection
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.precision import at_least_fp32

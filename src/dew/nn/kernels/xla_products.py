@@ -15,10 +15,12 @@ from flax.linen.dtypes import promote_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.custom_derivatives import SymbolicZero
 
-from ..derivatives import KernelGlue, Protected, contracted, declared_tangent
+from ..derivative_kinds import KernelGlue, Protected
+from ..derivatives import contracted, declared_tangent
 from ..precision import accumulated, at_least_fp32, ragged, rounded_operand, scaled_partial, stated_algorithm
 from . import generation, targets
-from .templates.product import SCALE_DEPTH, eight
+from .templates.product import SCALE_DEPTH
+from .templates.product_modes import eight
 
 
 def interpreted(interpret_on_cpu: bool) -> bool:

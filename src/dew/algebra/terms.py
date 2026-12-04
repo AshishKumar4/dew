@@ -107,7 +107,8 @@ class Operation:
     larger than its operand's or 1 (`integral`: `ceil(2**-126)` is 1), a bitwise result, a boolean's at most
     1 and an integer's any value of its dtype (`bitwise`: int32's `not(-2**31)` is `2**31 - 1`), a value at
     most 0 where its operand is (`keeps_sign`; a conversion where it keeps the sign, `_keeps_sign`). Which
-    units an operation's work is the kernels' counter states (`emission.SPECIAL_FUNCTIONS`, `cost.work`)."""
+    units an operation's work is the kernels' counter states (`operation_work.SPECIAL_FUNCTIONS`,
+    `cost.work`)."""
 
     symbol: str
     kind: str
@@ -2148,7 +2149,7 @@ def written_as(constructor: str, named: str | None = None) -> str | None:
 
 def spoken_as(equation: jcore.JaxprEqn) -> str | None:
     """The symbol `equation` is spoken as in the language (`_term` makes a term of it), None for one outside
-    it: a protected span is one marked call (`dew.nn.derivatives.Protected`), no equation of it."""
+    it: a protected span is one marked call (`dew.nn.derivative_kinds.Protected`), no equation of it."""
     operation = _in_language(equation)
     return operation.symbol if operation is not None else None
 

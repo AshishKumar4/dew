@@ -40,7 +40,8 @@ from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew._hashing import fmix32
 from dew.nn.aligned import aligned_sum
-from dew.nn.derivatives import Protected, contracted, straight_through
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, straight_through
 from dew.nn.float_bits import binade_of, raised_exactly
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import band, scaled_contraction

@@ -585,8 +585,8 @@ def called(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     jax/_src/ad_checkpoint.py), a custom derivative's primal (`_custom_jvp_vjp_call_lowering`,
     jax/_src/custom_derivatives.py), a custom batching rule's (`custom_vmap_p`'s lowering,
     jax/_src/custom_batching.py) and a marked span
-    (`dew.nn.derivatives.marked_call_p`). XLA sees no call: a result that is the program's own parameter is
-    its operand's buffer, and one that is a cheap value of another is recomputed where it is read, as it
+    (`dew.nn.derivative_kinds.marked_call_p`). XLA sees no call: a result that is the program's own parameter
+    is its operand's buffer, and one that is a cheap value of another is recomputed where it is read, as it
     would be without the call. Its constants are its own (`consts`); a custom rule's leading constants
     (`num_consts`) are among the operands its program reads, one for one. A loop's body runs as many times as
     it steps and a branch's only where it is taken, so neither is a call."""
@@ -621,10 +621,10 @@ UNROUNDED: dict[jcore.Primitive, Callable] = {}
 """Each primitive whose implementation rounds to a format of its own whatever its operands' dtype, to the
 operation it rounds: a function of its operands that computes at their width. JAX's own primitives compute at
 the dtype they are given, so none is here; one of Dew's that fixes a format states its operation where it is
-defined, as it states its derivative there (`dew.nn.precision.correctly_rounded_divide_p`: the quotient).
-What evaluates a traced program wider than it was traced reads this in place of the primitive (a float64
-replay, the rounding model's tapped run): bound on wider operands, the primitive itself would still round
-to its format."""
+defined, as it states its derivative there (`dew.nn.division_primitive.correctly_rounded_divide_p`: the
+quotient). What evaluates a traced program wider than it was traced reads this in place of the primitive (a
+float64 replay, the rounding model's tapped run): bound on wider operands, the primitive itself would still
+round to its format."""
 
 
 def own_derivative(primitive: jcore.Primitive) -> bool:

@@ -254,21 +254,21 @@ def test_a_configured_dot_algorithm_reads_as_the_precision_it_asks(configured, d
     """`jax_default_matmul_precision` takes a dot algorithm preset's name as well as a precision's, and
     a product without a precision of its own asks for the default only where the configured one is
     the default."""
-    from dew.nn import precision
+    from dew.nn import precision_values
     with jax.default_matmul_precision(configured):
-        assert precision.asks_default_precision(None, configured=True) is default
+        assert precision_values.asks_default_precision(None, configured=True) is default
 
 
 def test_a_dot_algorithm_reads_as_its_own_precision_past_the_default():
     """A `jax.lax.DotAlgorithm`, which JAX's precision alias takes beside its presets, asks for more
     than the default precision, by its own name, apart from another algorithm's, so attention takes it
     on its reference path. (CPU's dot refuses a raw algorithm, so only its routing is asked here.)"""
-    from dew.nn import precision
+    from dew.nn import precision_values
     wide = jax.lax.DotAlgorithm(jnp.float32, jnp.float32, jnp.float32)
     narrow = jax.lax.DotAlgorithm(jnp.bfloat16, jnp.bfloat16, jnp.float32)
-    assert not precision.asks_default_precision(wide)
-    assert len(precision.precision_names(wide)) == 1
-    assert precision.precision_names(wide) != precision.precision_names(narrow)
+    assert not precision_values.asks_default_precision(wide)
+    assert len(precision_values.precision_names(wide)) == 1
+    assert precision_values.precision_names(wide) != precision_values.precision_names(narrow)
     # Attention takes it, as it does a preset, on the path that computes it (the reference one).
     from dew.nn.attention import reference_only
     assert reference_only(jnp.zeros(BF16_QKV), dtype=None, precision=narrow, force_fp32_for_softmax=True)
@@ -379,7 +379,7 @@ def test_an_error_free_transform_is_one_protected_span_its_derivative_keeps(name
     is its own span, not only the spans of the transforms it calls."""
     from reference_error import equations
 
-    from dew.nn.derivatives import Protected, marked_call_p
+    from dew.nn.derivative_kinds import Protected, marked_call_p
 
     transform = ERROR_FREE[name]
     a, b = (jnp.asarray(np.random.default_rng(seed).uniform(0.5, 2.0, 8), jnp.float32) for seed in (1, 2))
@@ -414,7 +414,7 @@ def test_a_constant_factor_splits_on_the_host_outside_its_protected_span():
     """A factor known when the product traces (a kernel's static one) splits where it is known: the
     protected span takes the traced operand alone, the constant's halves bound into it, and the product
     and residual are the float64 product's, as an unmarked split's are."""
-    from dew.nn.derivatives import marked_call_p
+    from dew.nn.derivative_kinds import marked_call_p
 
     left = jnp.asarray(np.random.default_rng(3).uniform(-4.0, 4.0, 8), jnp.float32)
     factor = np.float32(1.4426950408889634)
@@ -1311,7 +1311,7 @@ def test_softplus_keeps_its_tail_on_a_tpu(dtype):
 
 def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_states_none():
     """A run's configured product precision (`Numerics.matmul`, `run_precision`) is each route's declaration
-    where a call states none (`dew.nn.precision.effective_precision`): attention hands a call to the
+    where a call states none (`dew.nn.precision_values.effective_precision`): attention hands a call to the
     reference path, which honours it, where whole products of its dtype do not compute the run's
     (`exact_products`: an algorithm narrowing them; a 16-bit or fp32 query at 'highest' keeps the fused
     routes, which multiply whole); a native recurrence keeps an
@@ -1325,7 +1325,7 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
     update by a zero norm) and in the compute dtype otherwise, float32 under 32-true and float64 under a
     float64 run."""
     from dew.newton_schulz import ns_operands
-    from dew.nn import precision
+    from dew.nn import precision, precision_values
     from dew.nn.attention import reference_only
     from dew.nn.kernels import recurrence_chunk
     from dew.nn.numerics import Dtypes, Numerics
@@ -1344,7 +1344,7 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
     with generation.run_precision(Numerics("32-true", matmul="highest")):
         assert not reference_only(query, None, None, force_fp32_for_softmax=True)
         assert not reference_only(query.astype(jnp.bfloat16), None, None, force_fp32_for_softmax=True)
-        assert precision.effective_precision(None) == "highest"
+        assert precision_values.effective_precision(None) == "highest"
         assert not precision.rounds_products() and not recurrence_chunk.fast_rounding(jnp.float32)
         # A 16-bit call's rounded numbers are its intermediates', mamba_ssm's and fla's, its products whole
         # at any precision: the run's fast forms take them at 'highest' too, and its accurate ones never.

@@ -31,7 +31,7 @@ from op_certificates import (
 )
 
 from dew.algebra import ratios, scaled, windows
-from dew.nn.precision import correctly_rounded_divide_p
+from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.programs import dot_arithmetic
 
 STORAGE = {"float32": np.uint32, "bfloat16": np.uint16}
@@ -577,9 +577,9 @@ def _one_minus_square(params, operands, result, fmt):
 
 
 def _correctly_divided(params, operands, result, fmt):
-    """Dew's correctly rounded division's contract (`dew.nn.precision.correctly_rounded_divide_p`): its exact
-    quotient rounded to nearest, whatever the lane's own division reaches, a subnormal operand read as the
-    lane's division reads it and a subnormal quotient kept, which it never flushes."""
+    """Dew's correctly rounded division's contract (`dew.nn.division_primitive.correctly_rounded_divide_p`):
+    its exact quotient rounded to nearest, whatever the lane's own division reaches, a subnormal operand read
+    as the lane's division reads it and a subnormal quotient kept, which it never flushes."""
     hi, lo = _quotient(*_floats(operands, lane().flushes_in(jax.lax.div_p, fmt)))
     return _same(np.asarray(result, np.float64), rounded_on_lane(hi, lo, fmt, flushes=False))
 

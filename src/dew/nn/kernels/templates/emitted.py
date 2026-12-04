@@ -261,9 +261,9 @@ class Role:
     fixed: Work
     walks: tuple[Work, ...]
     tiled: Work = dataclasses.field(default_factory=Work)
-    """One tile's work of a loop its persistent launch visits its tiles by (`derivatives.TileVisit` marks)
-    and no walk step marks: a role finishing each tile (an epilogue's read-out and stores), its walk's tiles
-    their steps' (`walks`)."""
+    """One tile's work of a loop its persistent launch visits its tiles by (`derivative_kinds.TileVisit`
+    marks) and no walk step marks: a role finishing each tile (an epilogue's read-out and stores), its walk's
+    tiles their steps' (`walks`)."""
     endings: tuple["Ending | Choice", ...] = ()
     """Its walks' loops' end trips' work past steady trips' (`Ending`, `_Counting.loop`, where a guard reads
     which trip it is), each loop's at the trips its own steps take (`Emitted.ended`); a conditional's arms'
@@ -273,8 +273,8 @@ class Role:
     arrays' at their layouts' registers, its warpgroup accumulators' (`_words`); none of what ptxas adds
     (addresses, indices, temporaries)."""
     streamed: Work = dataclasses.field(default_factory=Work)
-    """One step of the stream it loads its consumers' rings by (`derivatives.Streamed` marks, a producer's
-    `rings.streamed`), its loads' reads and control a step (`Emitted.streams`)."""
+    """One step of the stream it loads its consumers' rings by (`derivative_kinds.Streamed` marks, a
+    producer's `rings.streamed`), its loads' reads and control a step (`Emitted.streams`)."""
     proven: tuple[float | None, ...] = ()
     """The steps a program of it walks each of its walks (`walks`, alike in order) where its count proves
     them (`emission._proven`: a range of concrete bounds from zero stepped by one, every trip marking the

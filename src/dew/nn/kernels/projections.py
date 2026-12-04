@@ -19,10 +19,8 @@ from dew import _cache
 from dew._facts import Held
 from dew.algebra import bits
 from dew.mesh import mesh_axes, spec_axes
+from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
 from dew.nn.derivatives import (
-    KernelGlue,
-    Protected,
-    Surrogate,
     contracted,
     declared_derivative,
     declared_tangent,

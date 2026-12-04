@@ -237,7 +237,8 @@ def derived(primal: Callable, name: str | Callable[..., str], *, layout: str = "
     first static argument, its rule run under them wherever it runs (`derived_rule`'s `policed`): a scan's
     or a checkpoint's body is traced in the scope a call is written in and differentiated past it, where a
     rule reading the numerics when it ran took the default slope under an accurate scope."""
-    from dew.nn.derivatives import Algebra, Protected, contracted, declared_tangent
+    from dew.nn.derivative_kinds import Algebra, Protected
+    from dew.nn.derivatives import contracted, declared_tangent
 
     def value(*arguments):
         return declared(*arguments)

@@ -36,7 +36,7 @@ from dew.nn.kernels.targets import (
 if TYPE_CHECKING:
     from jax.sharding import AbstractMesh, Mesh
 
-    from dew.nn.derivatives import TangentKind
+    from dew.nn.derivative_kinds import TangentKind
     from dew.nn.numerics import Numerics
 
     from .selection import Refusal

@@ -19,7 +19,8 @@ import jax.numpy as jnp
 
 from dew._cache import unintercepted
 from dew._facts import traced_fact
-from dew.nn.derivatives import KernelGlue, contracted, declared_derivative, with_gradients_formed
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, declared_derivative, with_gradients_formed
 from dew.nn.kernels.templates import attention_route
 from dew.nn.kernels.templates.attention import Hooks, KeySpans, Kind, dense, score_modded
 from dew.nn.kernels.templates.hooks import FieldHook, Hook, Side

@@ -16,7 +16,8 @@ from jax.core import Tracer
 from jax.custom_derivatives import SymbolicZero
 
 from dew.nn import float_bits, precision
-from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import axes as side_axes
 from dew.nn.sharding import (

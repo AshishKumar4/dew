@@ -317,7 +317,7 @@ def test_a_named_products_consumers_are_its_epilogue_its_name_the_launchs_residu
 
 def gated_mlp_product(x, w, up):
     """A gated MLP's gate projection, named for remat (`gate_proj`), and its SwiGLU with `up` as a model takes
-    it (`activations.gated_product`: one marked region, `derivatives.Activation`, whose body is SwiGLU's
+    it (`activations.gated_product`: one marked region, `derivative_kinds.Activation`, whose body is SwiGLU's
     Pallas kernel where an H100's selector chooses it)."""
     from jax.ad_checkpoint import checkpoint_name
 
@@ -336,7 +336,7 @@ def test_a_models_gated_product_is_its_gate_projections_epilogue():
     from contract_support import normal_drawn
     from reference_error import assert_as_exact, with_gradients
 
-    from dew.nn import derivatives
+    from dew.nn import derivative_kinds
 
     shapes = (jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16),
               jax.ShapeDtypeStruct((256, 256), jnp.bfloat16))
@@ -347,7 +347,7 @@ def test_a_models_gated_product_is_its_gate_projections_epilogue():
             (route.choice, route.kernel) for route in found]
         left = [equation for equation in traced.jaxpr.jaxpr.eqns
                 if equation.primitive is jax.lax.dot_general_p
-                or isinstance(equation.params.get("kind"), derivatives.Activation)]
+                or isinstance(equation.params.get("kind"), derivative_kinds.Activation)]
         assert not left, left
     operands = normal_drawn(5101, (256, 512), (512, 256), (256, 256), dtype=jnp.bfloat16)
     cotangent = normal_drawn(5102, (256, 256), dtype=jnp.bfloat16)
@@ -371,9 +371,9 @@ def gated_projection(gate, up, down):
 
 def test_a_gated_product_of_no_product_stays_its_region():
     """A model's SwiGLU (`gated_product`) over projections the program takes as inputs, no product before it:
-    the pass leaves its region whole (`derivatives.Activation`, its body the route its dispatcher chose on an
-    H100), the activation fused into no launch, and the program computes it bit for bit as written."""
-    from dew.nn import activations, derivatives
+    the pass leaves its region whole (`derivative_kinds.Activation`, its body the route its dispatcher chose
+    on an H100), the activation fused into no launch, and the program computes it bit for bit as written."""
+    from dew.nn import activations, derivative_kinds
 
     product = activations.gated_product("swiglu")
     gate, up = (np.random.default_rng(seed).standard_normal((256, 256)).astype(jnp.bfloat16)
@@ -381,7 +381,7 @@ def test_a_gated_product_of_no_product_stays_its_region():
     with generation.assumed("sm90"):
         traced = jax.jit(algebra.rewritten(product, kernels=True)).trace(gate, up)
         assert [equation for equation in traced.jaxpr.jaxpr.eqns
-                if isinstance(equation.params.get("kind"), derivatives.Activation)]
+                if isinstance(equation.params.get("kind"), derivative_kinds.Activation)]
     assert_equal(ran(functools.partial(_passed, product), "a SwiGLU under the pass", gate, up),
                  ran(product, "a SwiGLU as written", gate, up))
 
