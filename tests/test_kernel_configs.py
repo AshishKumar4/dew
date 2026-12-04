@@ -29,6 +29,7 @@ from dew.nn.kernels import (
     gemm,
     generation,
     grouped_matmul,
+    grouped_mosaic,
     grouped_quantized,
     tuning,
 )
@@ -564,7 +565,7 @@ def _grouped_unaligned(generation_name: str, shape: str) -> set[str]:
                 continue
             width = launch._aligned_extents(ba, families[0], target, config=None)[1]["width"]
             if any(width * jnp.dtype(dtype).itemsize % copies.SHARED_ALIGNMENT
-                   for dtype in grouped_matmul._stored_dtypes(ba)):
+                   for dtype in grouped_mosaic._stored_dtypes(ba)):
                 found.add(form)
     return found
 

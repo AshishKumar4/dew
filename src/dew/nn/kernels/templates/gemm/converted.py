@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn.derivatives import contracted, surrogate
-from dew.nn.kernels import gemm, generation, grouped_matmul, selection, xla_products
+from dew.nn.kernels import gemm, generation, grouped_mosaic, selection, xla_products
 from dew.nn.kernels.templates import axes, mosaic, resources
 from dew.nn.kernels.templates.gemm import launched_whole, tiling
 from dew.nn.precision import EXACT_FLOAT32
@@ -46,7 +46,7 @@ class Codes:
 
 
 @dataclasses.dataclass(frozen=True)
-class MosaicConvertedGmm(grouped_matmul.MosaicGmm):
+class MosaicConvertedGmm(grouped_mosaic.MosaicGmm):
     """`MosaicGmm` of a matrix of FP8 codes (`Codes`) beside bfloat16 rows on a family of no FP8
     products: its codes streamed as they lie, K-major, a byte each, each stage converted exactly into the
     consumers' bfloat16 buffers (`packed.CODES`), at the family's own steps. A decode-sized call runs
@@ -128,7 +128,7 @@ class MosaicConvertedGmm(grouped_matmul.MosaicGmm):
         # and its fp32 value an entry).
         share = (config.block_m if isinstance(ba.arguments['tokens'], Codes) else config.block_n)
         converted = 2 * share // config.warpgroups * min(config.block_k, 128)
-        return grouped_matmul._beside(super()._registers(ba, config, merging=merging, target=target),
+        return grouped_mosaic._beside(super()._registers(ba, config, merging=merging, target=target),
                                       converted // resources.THREADS)
 
 
