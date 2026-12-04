@@ -38,8 +38,8 @@ if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
 
 _EXPORTS = {
     "PALLAS_CHOICES": "dew.nn.kernels.generation",
-    "TARGETS": "dew.nn.kernels.generation",
-    "GpuTarget": "dew.nn.kernels.generation",
+    "TARGETS": "dew.nn.kernels.targets",
+    "GpuTarget": "dew.nn.kernels.targets",
     "assumed": "dew.nn.kernels.generation",
     "backend": "dew.nn.kernels.generation",
     "bf16_dot_runs": "dew.nn.kernels.generation",
