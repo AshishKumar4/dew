@@ -1,17 +1,49 @@
 """JAX compile-or-load work in a fleet pytest process, without counting overlapping CPU spans twice."""
 
 import json
+import logging
 import os
 import sys
 import threading
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 
-from jax import monitoring
+from jax import config, monitoring
 
 BACKEND = "/jax/core/compile/backend_compile_duration"
 CACHE = "/jax/compilation_cache/"
+
+
+class MissKeys(logging.Filter):
+    """JAX's emitted lookup keys, only for the agent-managed cache. Do not enable debug output globally."""
+
+    def __init__(self):
+        super().__init__()
+        self.origin = os.environ.get("DEW_XLA_CACHE_ROOT")
+        self.by_path = Counter()
+        self.logger = logging.getLogger("jax._src.compiler")
+        self.level = self.logger.level
+        self.threshold = self.logger.getEffectiveLevel()
+        self.pid = os.getpid()
+        self.lock = threading.Lock()
+        self.logger.addFilter(self)
+        self.logger.setLevel(min(logging.DEBUG, self.threshold))
+
+    def filter(self, record):
+        if (self.origin and os.getpid() == self.pid and record.msg ==
+                "PERSISTENT COMPILATION CACHE MISS for '%s' with key %r"):
+            path = Path(config.jax_compilation_cache_dir or ".")
+            if path.is_relative_to(self.origin):
+                relative = path.relative_to(self.origin) / (record.args[1] + "-cache")
+                with self.lock:
+                    self.by_path[str(relative)] += 1
+        return record.levelno >= self.threshold
+
+    def close(self):
+        self.logger.removeFilter(self)
+        self.logger.setLevel(self.level)
 
 
 class CompileAccounting:
@@ -25,6 +57,9 @@ class CompileAccounting:
         self.cpu_ns = 0
         self.wall_s = 0.0
         self.requests = self.eligible = self.hits = self.writes = 0
+        self.lookup = MissKeys()
+        self.miss_cpu = self.hit_cpu = self.unknown_cpu = 0
+        self.span = None
         # A process killed before cleanup leaves an explicit incomplete receipt.
         self.path.write_text(json.dumps({"pid": self.pid, "complete": False}))
         monitoring.register_event_listener(self.cache_event)
@@ -55,6 +90,9 @@ class CompileAccounting:
         with self.lock:
             if not self.active:
                 self.began_cpu = time.process_time_ns()
+                self.span = self.eligible, self.hits
+            else:
+                self.span = None  # process CPU during concurrent requests cannot be apportioned
             self.active += 1
             self.requests += 1
 
@@ -66,11 +104,19 @@ class CompileAccounting:
                 self.active -= 1
                 self.wall_s += duration
                 if not self.active:
-                    self.cpu_ns += time.process_time_ns() - self.began_cpu
+                    elapsed = time.process_time_ns() - self.began_cpu
+                    self.cpu_ns += elapsed
+                    if self.span is None or self.eligible != self.span[0] + 1:
+                        self.unknown_cpu += elapsed
+                    elif self.hits == self.span[1] + 1:
+                        self.hit_cpu += elapsed
+                    else:
+                        self.miss_cpu += elapsed
 
     def finish(self):
         if os.getpid() != self.pid:
             return
+        self.lookup.close()
         monitoring.unregister_scalar_listener(self.begin)
         monitoring.unregister_event_duration_listener(self.end)
         monitoring.unregister_event_listener(self.cache_event)
@@ -80,6 +126,9 @@ class CompileAccounting:
                       "cache_requests": self.eligible, "cache_hits": self.hits,
                       "cache_misses": self.eligible - self.hits, "cache_write_events": self.writes,
                       "compile_or_load_wall_s": self.wall_s,
+                      "native_misses": dict(self.lookup.by_path), "cpu_during_hit_s": self.hit_cpu / 1e9,
+                      "cpu_during_miss_s": self.miss_cpu / 1e9,
+                      "cpu_during_unattributed_s": (self.unknown_cpu + end_cpu) / 1e9,
                       "cpu_during_compile_or_load_s": (self.cpu_ns + end_cpu) / 1e9}
         # A pytest that never imports the template registry made no stored derivations. Do not
         # initialize the algebra at process shutdown just to report zero lookups.
