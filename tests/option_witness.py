@@ -540,6 +540,42 @@ class Witnessed(typing.NamedTuple):
     held: frozenset[str]
 
 
+class Unset(typing.NamedTuple):
+    """A run's save with no option set (`unset`): where it trains, the run, its saved settings, its loaded
+    task and what that holds, and whether its run exports."""
+
+    root: Path
+    run: RunConfig
+    base: object
+    task: object
+    before: dict[str, object]
+    exports: bool
+
+
+UNSET: dict[tuple, Unset] = {}
+"""Each run's unset save this process made (`unset`), by its builder, objective and settings."""
+
+
+def unset(builder, objective: str, settings: type, root: Path) -> Unset:
+    """The run `builder` makes trained, saved and loaded with no option set, at `root`, once a process: every
+    option a map task witnesses on the run is set beside this one save (each option's own runs named apart,
+    `witnessed_by`), where a save of its own for each tripled its units' cost on one run's options."""
+    key = (builder, objective, settings)
+    if key not in UNSET:
+        from dew.objectives.base import ReleasedTask
+
+        root.mkdir(parents=True)
+        run = builder(root, drawn=False)
+        saved_task = objectives[objective].saved_task
+        released = saved_task is not None and issubclass(saved_task, ReleasedTask)
+        base, task = saved_with(run, root, "unset", settings, {})
+        # A released task's run exports where its model's format holds it (a model with cross-attention
+        # layers its checkpoint keeps alone): its witnesses' exports then hold them too.
+        exports = released and exported(root / "runs" / "unset", root / "exported" / "unset")
+        UNSET[key] = Unset(root, run, base, task, held(task), exports)
+    return UNSET[key]
+
+
 def witnessed_on(builder, objective: str, settings: type, root: Path, elsewhere: frozenset[str] = frozenset(),
                  chosen: frozenset[str] | None = None, part: slice = EVERY) -> Witnessed:
     """The options of `settings` the run `builder` makes saves (`options_of`), and why each the run does not
@@ -551,19 +587,12 @@ def witnessed_on(builder, objective: str, settings: type, root: Path, elsewhere:
     option another run witnessed already (`elsewhere`) is not set again here. Where `chosen` names some, it
     witnesses those of its options alone, so its options' witnesses can run apart (each beside the run's
     own unset save); it holds the rest as ever. Of each option's alternatives it sets `part` alone, so an
-    option of several can run its alternatives apart too (`witnessed_by`)."""
+    option of several can run its alternatives apart too (`witnessed_by`). The run's unset save is made
+    once a process (`unset`), at the `root` of its first witness there, where every witness of the run
+    trains."""
     import dew
-    from dew.objectives.base import ReleasedTask
 
-    root.mkdir(parents=True)
-    run = builder(root, drawn=False)
-    saved_task = objectives[objective].saved_task
-    released = saved_task is not None and issubclass(saved_task, ReleasedTask)
-    base, unset = saved_with(run, root, "unset", settings, {})
-    before = held(unset)
-    # A released task's run exports where its model's format holds it (a model with cross-attention
-    # layers its checkpoint keeps alone): its witnesses' exports then hold them too.
-    exports = released and exported(root / "runs" / "unset", root / "exported" / "unset")
+    root, run, base, _, before, exports = unset(builder, objective, settings, root)
     options = {option.name: option for option in options_of(run, objective, settings, base)}
     holding = frozenset(options)
     options = {name: option for name, option in options.items() if chosen is None or name in chosen}
