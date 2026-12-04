@@ -39,11 +39,10 @@ r2 = _loaded("r2")
 row_place = _loaded("rows").row_place
 
 
-RECORD_FORMAT = 2
-"""The version of a record's form, what `record` writes and `reused` reads: a change to its fields or
-their meaning takes the next, so a branch grading with it never breaks main's records. A change to
-what a record holds (executed.py, followed.py) needs none: they are `SHARED`, so every key moves with
-them."""
+RECORD_FORMAT = 3
+"""A generation of row evidence. Before format 3, child Python could import the editable install's
+builder checkout or run outside the recorded source root. A successful row could omit code it used;
+never reuse that row as proof for a different revision. Compiler and derivation caches are separate."""
 
 
 CACHE_PREFIX = f"testcache/format-{RECORD_FORMAT}"
