@@ -7,7 +7,6 @@ import dataclasses
 import functools
 import os
 import threading
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -687,19 +686,6 @@ def _boundary(extents: tuple[int, int, int, int], tile) -> tuple:
     return (groups == 1, rows // groups < tile.block_m, edge(depth, tile.block_k), edge(width, tile.block_n))
 
 
-GATE_PARTS = {
-    "plain forms": PLAIN_GATE_FORMS,
-    "crossed forwards": ("forward bf16", "forward fp16", "forward fp8", "cast forward", "forward exact fp32",
-                         "paired forward", "paired forward exact fp32", "paired swiglu forward",
-                         "normed biased forward", "fp16 normed biased forward", "gated forward",
-                         "residual forward", "two bf16 outputs forward", "scaled forward",
-                         "row scaled forward"),
-}
-"""The compile gate's forms by the part of a generation's a test compiles in one process, the crossed
-gradients the rest (`_by_part`'s `other`): a test each paid its process's start, 12.7 s of a form's 68 s on
-main's CI (a86ce63ea3b: 1,920 of the gate's 12,853 row-seconds), and a part's compiles stay minutes."""
-
-
 CROSSED_FORMS = {
     "forward bf16": "forward (bf16 operands) and forward fp16 (a 16-bit output's store)",
     "input gradient fp16": "input gradient (its walk) and forward fp16 (16-bit operands)",
@@ -714,28 +700,23 @@ sweep that went red went red together (the red-witness rule's one case a disting
 walk, the operands' and the output's 16-bit class, a prologue, an epilogue, a running sum, a pair)."""
 
 
-def _by_part(names: tuple[str, ...], forms_of: Callable[[str], set[str]]) -> list:
-    """A test each part of `GATE_PARTS` holding forms `forms_of(generation)` names, and one of the forms no
-    part names (`other`), for each generation of `names`, marked as `generations` marks it:
-    `(generation, forms)`, stated without deriving a tile, so collecting the module derives nothing (row
-    5492: a derivation of every case at import cost each of the gate's rows ~41 s)."""
-    parted = {form for forms in GATE_PARTS.values() for form in forms}
-    found = []
-    for param in generations(*names):
-        for name in param.values:
-            forms = forms_of(name) - set(CROSSED_FORMS)
-            parts = {**{part: forms & set(members) for part, members in GATE_PARTS.items()},
-                     "other": forms - parted}
-            found += [pytest.param(name, tuple(sorted(held)), marks=param.marks, id=f"{name}-{part}")
-                      for part, held in parts.items() if held]
-    return found
+def _gated(names: tuple[str, ...]) -> list:
+    """A test each generation of `names`, holding the forms its gate compiles (`_gate_forms`) but those it
+    crosses from others (`CROSSED_FORMS`), marked as `generations` marks it: `(generation, forms)`, stated
+    without deriving a tile, so collecting the module derives nothing (row 5492: a derivation of every case
+    at import cost each of the gate's rows ~41 s). One process a generation: each of its tests paid ~35 s of
+    a process's and its gate's start (the gate's parts at cfb82996772: 9 compiles took 51 s, 28 took 82)."""
+    held = {name: _gate_forms(name) - set(CROSSED_FORMS)
+            for param in generations(*names) for name in param.values}
+    return [pytest.param(name, tuple(sorted(held[name])), marks=param.marks, id=name)
+            for param in generations(*names) for name in param.values if held[name]]
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("generation_name", "forms"), _by_part(gate_generations(stated=True), _gate_forms))
+@pytest.mark.parametrize(("generation_name", "forms"), _gated(gate_generations(stated=True)))
 def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(generation_name, forms):
     """Every distinct GEMM Mosaic GPU kernel of each of `forms` a generation runs at a real projection
-    (`_gate_cases`), a part of the gate's forms a test (`GATE_PARTS`), at the tile its launch settles on as a
+    (`_gate_cases`), a generation's forms a test (`_gated`), at the tile its launch settles on as a
     call (its certification refusing a derived tile whose kernels spill, its derivation taking the next),
     compiled by Mosaic for a compile-only device of the generation on this CPU through ptxas, with the JAX
     this checkout pins. Required launches must spill nothing under every CUDA build the gate judges and state
