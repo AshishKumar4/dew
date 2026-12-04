@@ -867,7 +867,7 @@ def _host_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Array
         return None
     arrays = [np.asarray(value, kind.dtype) for value, kind in zip(canonical, types, strict=True)]
     if params.get("out_dtype") is not None:
-        arrays = [_converted(value, out.dtype) for value in arrays]
+        arrays = [_cast(value, out.dtype) for value in arrays]
     entries = []
     for held in zip(*(np.broadcast_to(array, out.shape).ravel() for array in arrays), strict=True):
         if (folded := scalar_folded(primitive, held, params, out.dtype)) is None:
@@ -878,16 +878,22 @@ def _host_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Array
 
 def _iota_folded(params: Mapping[str, object]) -> TypedNdArray | None:
     """An `iota`'s output as its bind makes it, of an integer dtype and at most FOLDED_ELEMENTS entries: the
-    counts along its dimension, broadcast over its shape and converted to its dtype as JAX folds a constant's
-    conversion (`_converted`); None for a floating one, which `host_evaluated` binds."""
-    if not _integral(params["dtype"]) or math.prod(params["shape"]) > FOLDED_ELEMENTS:
-        return None
+    counts along its dimension, broadcast over its shape and cast to its dtype (`_cast`); None for a
+    floating one, which `host_evaluated` binds."""
     with meshless():
         out = jax.lax.iota_p.abstract_eval(**params)[0]
+    if not _integral(out.dtype) or math.prod(out.shape) > FOLDED_ELEMENTS:
+        return None
     dimension = params["dimension"]
     counts = np.arange(out.shape[dimension]).reshape(
         [-1 if axis == dimension else 1 for axis in range(len(out.shape))])
-    return TypedNdArray(np.broadcast_to(_converted(counts, out.dtype), out.shape), out)
+    return TypedNdArray(np.broadcast_to(_cast(counts, out.dtype), out.shape), out)
+
+
+def _cast(array: np.ndarray, dtype: jax.typing.DTypeLike) -> np.ndarray:
+    """`array` at `dtype` as JAX folds a constant's conversion: its rule's cast (NumPy's `astype`, an integer
+    wrapped at its width), which the rule itself applies to a scalar alone (`_converted`)."""
+    return np.asarray(array).astype(np.dtype(dtype))
 
 
 def admitted(values: Sequence, dtypes: Sequence[jax.typing.DTypeLike]) -> list[np.generic] | None:
@@ -911,16 +917,13 @@ def integral_scalar(value) -> bool:
     return np.ndim(value) == 0 and _integral(np.result_type(value))
 
 
-def _converted(value, dtype: jax.typing.DTypeLike):
-    """`value` as `dtype` holds it, a scalar or an array of its shape: as it is where it is held at `dtype`,
-    else converted as JAX folds a constant's conversion (`convert_element_type`'s constant-folding rule,
-    `partial_eval.const_fold_rules`: NumPy's cast, an integer wrapped at its width), no program traced. The
-    rule folds a scalar alone; an array takes its cast, NumPy's `astype`, entry for entry the same."""
-    kind = ShapedArray(np.shape(value), np.dtype(dtype))
+def _converted(value, dtype: jax.typing.DTypeLike) -> np.generic:
+    """`value` as `dtype` holds it, a scalar: as it is where it is held at `dtype`, else converted as JAX
+    folds a constant's conversion (`convert_element_type`'s constant-folding rule,
+    `partial_eval.const_fold_rules`: NumPy's cast, an integer wrapped at its width), no program traced."""
+    kind = ShapedArray((), np.dtype(dtype))
     if np.result_type(value) == kind.dtype:
-        return np.asarray(value).reshape(-1)[0] if not kind.shape else np.asarray(value)
-    if kind.shape:
-        return np.asarray(value).astype(kind.dtype)
+        return np.asarray(value).reshape(-1)[0]
     folded = partial_eval.const_fold_rules[jax.lax.convert_element_type_p](
         [np.asarray(value)], {"new_dtype": kind.dtype, "weak_type": False, "sharding": None}, [kind])
     # JAX's rule folds every host value of a numeric dtype, none of an extended one, which none admits.
