@@ -144,7 +144,7 @@ class StageLocal:
 
     @classmethod
     def of(cls, objective, mesh: Mesh, *, local: bool = True,
-           optimizer: optax.GradientTransformation | None = None) -> StageLocal:
+           optimizer: optax.GradientTransformation | None = None, progressed: bool = False) -> StageLocal:
         """How a trainer over `mesh` keeps `objective`'s pipelined runs, or on one stage the runs its
         decoder's scan reads (`Objective.stage_sites` at one stage), from its tree's shapes, traced only
         where a run may keep them stage-local: no run where the objective declares none (which a log names
@@ -174,7 +174,7 @@ class StageLocal:
 
         staged = cls(tuple(site for site in declared if not site.gathered and not any(
             site.view.splits(tree) for tree in in_namespace(shapes, site.namespace).values())), mesh)
-        whole = whole_reading(optimizer, shapes, staged)
+        whole = whole_reading(optimizer, shapes, staged, progressed=progressed)
         if whole and stages == 1:
             # One stage's scan stacks its runs within each step instead, as a state on its layers holds them.
             _log.info("the optimizer given built may read a stacked leaf otherwise than layer by layer (%s), "
@@ -585,18 +585,20 @@ def _layered_entries(sites: tuple[DecoderBank, ...], stacked: tuple[Mapping, ...
                  for site, held in zip(sites, stacked, strict=True))
 
 
-def whole_reading(optimizer: optax.GradientTransformation | None, shapes, local: StageLocal) -> list[str]:
+def whole_reading(optimizer: optax.GradientTransformation | None, shapes, local: StageLocal, *,
+                  progressed: bool = False) -> list[str]:
     """Why `optimizer`'s update over a run's leaves stacked as `local` stacks them
     (`StageLocal.staged_shapes`) may compute otherwise than its update over the stored layers: none where,
-    called as a commit calls it (`dew.training.transaction.optimizer_update`, a run's progress handed it
-    or not), every leaf it returns, its update's and its state's, is of the stacked layers' shapes and, row
-    by row, the same expression of its row's leaves over the stack as over each layer (`_expressions`), as
-    optax's moments, decay, rates and schedules are, M3's products batched on the rows, and a clip by the
-    global norm, its layers' sum (rows 3995, 4035, 4036). A reduction or a product across a stacked leaf's
-    layers, a call it cannot see into, a QK-Clip's read of the forward's maxima, or a choice its build
-    makes otherwise over a stacked tree (a mask by rank, a tree of the layers' paths) is named, and keeps
-    every layer whole: LAMB's trust ratio, Adafactor's factored moments. None for Dew's own optimizers
-    (None), which read a stacked leaf as its layers, and for a run with no stacked site."""
+    called as a commit calls it (`dew.training.transaction.optimizer_update`, handed the run's progress where
+    it is `progressed`, a run bounded in examples, as the commit hands it), every leaf it returns, its
+    update's and its state's, is of the stacked layers' shapes and, row by row, the same expression of its
+    row's leaves over the stack as over each layer (`_expressions`), as optax's moments, decay, rates and
+    schedules are, M3's products batched on the rows, and a clip by the global norm, its layers' sum (rows
+    3995, 4035, 4036). A reduction or a product across a stacked leaf's layers, a call it cannot see into, a
+    QK-Clip's read of the forward's maxima, or a choice its build makes otherwise over a stacked tree (a mask
+    by rank, a tree of the layers' paths) is named, and keeps every layer whole: LAMB's trust ratio,
+    Adafactor's factored moments. None for Dew's own optimizers (None), which read a stacked leaf as its
+    layers, and for a run with no stacked site."""
     from dew.gauss_newton import solves_equations
     from dew.optim import clips_qk
     from dew.training.transaction import optimizer_update
@@ -628,31 +630,28 @@ def whole_reading(optimizer: optax.GradientTransformation | None, shapes, local:
         inputs = jax.tree.leaves((local.staged({"params": places[0]}, _row_places)["params"],
                                   local.staged(places[1], _row_places),
                                   local.staged({"params": places[2]}, _row_places)["params"]))
-        refusals: list[str] = []
-        # A run's progress, where it has one, an input of both programs, handed as a commit hands it.
-        clocks: list[tuple] = [()]
-        if isinstance(optimizer, optax.GradientTransformationExtraArgs):
-            clocks.append((jax.ShapeDtypeStruct((), jnp.float32),))
-        for clock in clocks:
-            def update(gradient, opt_state, held, *progress):
-                # As a commit calls it, handed no attention maxima (no QK-Clip, above).
-                return optimizer_update(optimizer, gradient, opt_state, held,
-                                        progress=progress[0] if progress else None)
+        # The run's progress, where its commit hands one, an input of both programs, as the commit hands it:
+        # a run bounded in examples hands an update taking extra arguments its progress, which an update
+        # on the run's progress reads (`optim_schedules`), and any other run none.
+        clock = ((jax.ShapeDtypeStruct((), jnp.float32),)
+                 if progressed and isinstance(optimizer, optax.GradientTransformationExtraArgs) else ())
 
-            returned = jax.eval_shape(update, layer_params, layer_state, layer_params, *clock)
-            made = jax.tree.unflatten(jax.tree.structure(returned), range(len(jax.tree.leaves(returned))))
-            outputs = jax.tree.leaves((local.staged({"params": made[0]}, _row_places)["params"],
-                                       local.staged(made[1], _row_places)))
-            staged = (local.staged_shapes({"params": returned[0]})["params"],
-                      local.staged_shapes(returned[1]))
-            if _schema(jax.eval_shape(update, params, state, params, *clock)) != _schema(staged):
-                refusals.append("an update whose results over the stack are not the stacked layers' shapes")
-                continue
-            # The progress, the layer program's last input, is the same input of the stacked one.
-            given = [*inputs, *range(held_leaves, held_leaves + len(clock))]
-            refusals += _expressions(jax.make_jaxpr(update)(layer_params, layer_state, layer_params, *clock),
-                                     jax.make_jaxpr(update)(params, state, params, *clock), given, outputs)
-    return refusals
+        def update(gradient, opt_state, held, *progress):
+            # As a commit calls it, handed no attention maxima (no QK-Clip, above).
+            return optimizer_update(optimizer, gradient, opt_state, held,
+                                    progress=progress[0] if progress else None)
+
+        returned = jax.eval_shape(update, layer_params, layer_state, layer_params, *clock)
+        made = jax.tree.unflatten(jax.tree.structure(returned), range(len(jax.tree.leaves(returned))))
+        outputs = jax.tree.leaves((local.staged({"params": made[0]}, _row_places)["params"],
+                                   local.staged(made[1], _row_places)))
+        staged = (local.staged_shapes({"params": returned[0]})["params"], local.staged_shapes(returned[1]))
+        if _schema(jax.eval_shape(update, params, state, params, *clock)) != _schema(staged):
+            return ["an update whose results over the stack are not the stacked layers' shapes"]
+        # The progress, the layer program's last input, is the same input of the stacked one.
+        given = [*inputs, *range(held_leaves, held_leaves + len(clock))]
+        return _expressions(jax.make_jaxpr(update)(layer_params, layer_state, layer_params, *clock),
+                            jax.make_jaxpr(update)(params, state, params, *clock), given, outputs)
 
 
 def _schema(tree) -> tuple:
