@@ -449,7 +449,8 @@ running = _sibling("running")
 (targeted, task, told, TOLD_LINES, split_site, site_child, site_environment, asked, later_file, later_judged,
  stages_file, reused_rows, SIDECARS, task_files, ran_pytest, evidence_name, watched_pytest, unrun, unstarted,
  epochs_first, Processes, RECORDS, PLAIN_RECYCLE_AT, ran_in_processes, graded_across, row_tests, tested,
- kept_records, INTERRUPTED, task_environment, reported_cases, read_json, read_text, untracked, restored) = (
+ kept_records, INTERRUPTED, task_environment, reported_cases, read_json, read_text, untracked, restored,
+ stopped_at_deadline, PID_ARTIFACT, marked_pid) = (
     running.targeted, running.task, running.told, running.TOLD_LINES, running.split_site, running.site_child,
     running.site_environment,
     running.asked, running.later_file, running.later_judged, running.stages_file, running.reused_rows,
@@ -458,7 +459,8 @@ running = _sibling("running")
     running.RECORDS, running.PLAIN_RECYCLE_AT, running.ran_in_processes, running.graded_across,
     running.row_tests, running.tested, running.kept_records, running.INTERRUPTED,
     running.task_environment, running.reported_cases, running.read_json, running.read_text,
-    running.untracked, running.restored)
+    running.untracked, running.restored, running.stopped_at_deadline,
+    running.PID_ARTIFACT, running.marked_pid)
 lanes = _sibling("lanes")
 (gpu_tier, marked, test_files, network_files, collected, largest_records, borrowed_records, prepare_shared,
  prepared_row, dry_prepared, lane_units, gpu_prepared, lane_measures, gpu_lane, filed_needs, lane_asked) = (
@@ -523,7 +525,7 @@ def main() -> int:
         return 0
     if args.operation == "pytest":  # argparse keeps the `--` that sets pytest's arguments apart from these
         arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
-        return targeted(args.python, arguments, args.report, args.tests.split(), args.split)
+        return targeted(args.python, arguments, args.report, args.tests.split(), args.split, args.deadline)
     if args.operation == "gpu-lane":
         return lane_asked(parser, args)
     if args.operation == "coverage":
