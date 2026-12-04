@@ -15,7 +15,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn import derivatives
+from dew.nn import derivative_kinds, derivatives
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.mosaic import Family
@@ -35,9 +35,10 @@ class Scheduled(NamedTuple):
     once: Mapping = MappingProxyType({})
 
 
-tile_index = derivatives.marked(derivatives.TileVisit(), lambda counter: counter)
-"""A persistent kernel's tile visit through its mark (`derivatives.TileVisit`), the identity inlined as it
-lowers: the one marker its roles' tile loops take (`tiled`), which a count of its work reads as one tile."""
+tile_index = derivatives.marked(derivative_kinds.TileVisit(), lambda counter: counter)
+"""A persistent kernel's tile visit through its mark (`derivative_kinds.TileVisit`), the identity inlined as
+it lowers: the one marker its roles' tile loops take (`tiled`), which a count of its work reads as one
+tile."""
 
 
 class PersistentWalk:

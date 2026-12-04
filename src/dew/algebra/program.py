@@ -30,7 +30,7 @@ from dew import _cache
 from dew._cache import ALGEBRA
 from dew._facts import Held
 from dew.algebra import carry, cost, engine, extract, fusion, records, rules, setting, terms, walks
-from dew.nn.derivatives import Activation, Algebra, KernelGlue, Surrogate, marked_call_p
+from dew.nn.derivative_kinds import Activation, Algebra, KernelGlue, Surrogate, marked_call_p
 from dew.nn.kernels import generation, targets
 from dew.nn.programs import (
     called,
@@ -380,9 +380,9 @@ def _deriving(accurate: bool, saturation: engine.Saturation) -> Hashable:
     """What a rewrite's derivation reads beside its program, which keeps every rewrite the pass holds
     (`_derived`, `_closed`): the numerics' forms, the saturation, the device it is priced for
     (`setting.target`, resolved: a named target, an assumed generation or the process's own), the matmul
-    precision a product of none stated is priced at (`product.product_mode`) and the rule sets the registry
-    admits for those numerics (`rules.admitted`, by name), so a target assumed, a precision set or a set
-    registered later derives afresh."""
+    precision a product of none stated is priced at (`product_modes.product_mode`) and the rule sets the
+    registry admits for those numerics (`rules.admitted`, by name), so a target assumed, a precision set or a
+    set registered later derives afresh."""
     return (accurate, saturation, cost.pricing_key(setting.target()),
             str(jax.config.jax_default_matmul_precision),
             rules.admitted_names(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get()))

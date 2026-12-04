@@ -11,7 +11,9 @@ import jax
 import jax.extend.core as jax_core
 
 from dew.nn import programs
-from dew.nn.derivatives import KernelGlue, contracted, declared_derivative, declared_tangent
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, declared_derivative, declared_tangent
+from dew.nn.kernels.templates.placements import PLACEMENTS
 from dew.nn.programs import (
     called,
     cumulative,
@@ -93,11 +95,6 @@ def _along(key: str) -> Callable:
 
 
 _cumulated = _along("axis")
-PLACEMENTS = (jax_core.primitives.reshard_p, jax.lax.sharding_constraint_p)
-"""The operations that place a value on a mesh and leave it as it is (each output its operand): a tile is
-placed already, so each is the identity where one is transposed (`_placed`) or walked (`dew.algebra.forms`):
-a GPU's trace of a plain program's attention holds a reshard in its score hook's nested call (rows 9570 and
-9571)."""
 
 
 def placed(eqn) -> bool:

@@ -22,7 +22,7 @@ from .grouped_triton import _gradient_sides, _product_sides
 from .templates import copies
 from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
-from .templates.product import eight
+from .templates.product_modes import eight
 
 if TYPE_CHECKING:
     from .templates import mosaic, resources
@@ -335,9 +335,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return bool(ba.arguments.get('trans_rhs'))
 
     def _fp8(self, ba, dtype, family: mosaic.Family) -> bool:
-        """Whether an FP8 call (`product.eight`) runs here: a forward product on warpgroup MMA, its matrix
-        streamed K-major (`_streamed_matrix`: as Hopper's FP8 tensor cores read both operands), with no hook,
-        its running sum promoted every step (`exact_sums`)."""
+        """Whether an FP8 call (`product_modes.eight`) runs here: a forward product on warpgroup MMA, its
+        matrix streamed K-major (`_streamed_matrix`: as Hopper's FP8 tensor cores read both operands), with
+        no hook, its running sum promoted every step (`exact_sums`)."""
         return (jnp.dtype(dtype) in family.fp8_formats and self.FP8
                 and ba.arguments['hooks'] == NO_HOOKS and ba.arguments.get('paired') is None
                 and bool(ba.arguments.get('exact_sums')))
@@ -1041,7 +1041,7 @@ the same 96 programs, 4.2x XLA's (W50-a100-1-M-NS-19-a100)."""
 @dataclasses.dataclass(frozen=True)
 class MosaicGmm(_Mosaic):
     """`Gmm` through the template's mainloop (`mosaic_gpu.gmm`) on a GPU family's bundle or a TPU core's,
-    exact sums too: an FP8 product's running sum promoted into fp32 every step (`product.eight`)."""
+    exact sums too: an FP8 product's running sum promoted into fp32 every step (`product_modes.eight`)."""
 
     STORES_FORMS: ClassVar[bool] = True
     HANDED_EPILOGUE: ClassVar[bool] = True

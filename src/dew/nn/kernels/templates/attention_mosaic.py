@@ -143,12 +143,13 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 from dew.nn.kernels.templates.attention_mosaic_registers import (
     BackwardRegisters,
     ForwardRegisters,
+    prologue_columns,
     reduces_through_memory,
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles, uses_anchor_key
 from dew.nn.kernels.templates.base import Template
 from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side
-from dew.nn.precision import asks_default_precision
+from dew.nn.precision_values import asks_default_precision
 
 
 @dataclasses.dataclass(frozen=True)
@@ -733,6 +734,17 @@ class MosaicForward(_Mainloop[Tiles]):
         # forward spilled none.
         if (family.name == "wgmma" and val_columns >= 256
                 and ba.arguments.get("residuals", Kept.NONE) is not Kept.NONE):
+            return False
+        # A query prologue its consumers take lays every tile it reads or forms out in the family's
+        # accumulator layout (`attention_mosaic_forward._prologued`), which tiles no value narrower than its
+        # slices (`Family.sliced_columns`): a 32-wide head's rotation over 16-row tiles on mma.sync, its
+        # angles and halves 16 columns of the layout's 32, raised as its launch lowered ("Cannot cast to
+        # layout ... (16, 32) ... operand shape (16, 16)", a bf16 decoder's decode step on an H100 and an
+        # A100, rows 15358 and 15364).
+        if self.query_mod is not None and any(
+                columns % family.sliced_columns
+                for columns in prologue_columns(width, self.query_dtype, self.query_mod, self.query_kinds,
+                                                self.query_dtypes, self.query_widths)):
             return False
         # wgmma's P·V depth (`block_k`) must be a multiple of V's swizzle tile (`swizzle_for(val_columns)`):
         # 64 for >=64-column V blocks, 32 for 32-column V blocks (row 6508).

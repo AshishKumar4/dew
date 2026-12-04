@@ -13,7 +13,8 @@ import jax.numpy as jnp
 import numpy as np
 from flax.typing import PrecisionLike
 
-from dew.nn.derivatives import KernelGlue, contracted, declared_derivative
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, declared_derivative
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.precision import at_least_fp32, exact_products

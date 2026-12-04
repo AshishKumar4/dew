@@ -32,11 +32,11 @@ from dew.nn.kernels.templates import (
     axes,
     band,
     bundles,
-    emission,
     handoffs,
     layout,
     mosaic,
     operands,
+    operation_work,
     outputs,
     placed,
     resources,
@@ -717,13 +717,13 @@ def approximate(hooks: Hooks, tile: tuple[int, int], value_width: int, *, differ
                 query: tuple | None = None, output: jax_core.Jaxpr | None = None) -> bool:
     """Whether a launch running `hooks` on `tile` takes the hardware's approximate transcendentals
     (`Family.kernel`'s `approx_math`): only where no hook computes one Mosaic GPU approximates
-    (`emission.APPROXIMATED`), with `differentiated` the score hook's pullback too. The mainloop's own
+    (`operation_work.APPROXIMATED`), with `differentiated` the score hook's pullback too. The mainloop's own
     exponentials hold check 1 at ex2.approx; a hook's need not: on an H100 a softcap's tanh.approx (2^-11
     relative) beside an initial state put the state's sums' gradient at 7.04 times the reference's error from
     float64, every hook on par with exact math (the hooked backward, HOOKS-FIX-h100). `output` the output
     hook's program as its launch traced it once (`output_program`), which it reads where given."""
     traced = _hook_jaxprs(hooks, tile, value_width, differentiated=differentiated, query=query, output=output)
-    return not any(_primitives(jaxpr) & emission.APPROXIMATED for jaxpr in traced)
+    return not any(_primitives(jaxpr) & operation_work.APPROXIMATED for jaxpr in traced)
 
 
 def reducing(family: mosaic.Family, consumers: int, hooked: bool, *, scaled: bool = False,

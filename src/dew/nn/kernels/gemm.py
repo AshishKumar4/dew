@@ -52,7 +52,8 @@ from jax.custom_derivatives import zero_from_primal
 from dew import _cache
 from dew._facts import Held
 from dew.algebra import bits
-from dew.nn.derivatives import KernelGlue, contracted, declared_tangent, with_gradients_formed
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, declared_tangent, with_gradients_formed
 from dew.nn.kernels import generation, selection, targets, xla_products
 from dew.nn.kernels.formats import (
     PACKED_FORMATS,
