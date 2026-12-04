@@ -75,8 +75,14 @@ class Cost:
     as its unit's, and a cut by it is its mark's declared cut, neither finer nor coarser (`cut`)."""
 
     def unit_at(self, index: int) -> float:
-        """Unit `index`'s seconds: its measured span's, else every span's median (`unit`)."""
-        return next((rate for start, stop, rate in self.spans if start <= index < stop), self.unit)
+        """Unit `index`'s seconds: the slower of its measured span's and the site's unit (`unit`), so a span
+        the last run measured warm prices no unit below what the site's runs, cold ones among them, paid a
+        unit (`unit`, armada's slow side of its retained runs): a span's rate is one run's, its cut that
+        run's (suite 175108Z: test_algebra_laws' backward units 27 to 67 cut by the last run's warm 15.3 to
+        16.6 s a unit into one task of 674 s, which drew them cold at 22.9 s, 949 s, past the 15-minute
+        rule)."""
+        own = next((rate for start, stop, rate in self.spans if start <= index < stop), self.unit)
+        return max(own, self.unit)
 
     def seconds(self, start: int, stop: int) -> float:
         """A task's seconds drawing units `start` to `stop`."""
