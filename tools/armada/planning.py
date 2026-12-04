@@ -317,7 +317,8 @@ def site_classes(python: str, name: str, test: str) -> list[str]:
 
 def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                  kept: Mapping[tuple[str, str], str], timings: dict, target: float,
-                 eager: Container[tuple[str, str]] = (), ceiling: float | None = None) -> list[dict]:
+                 eager: Container[tuple[str, str]] = (), ceiling: float | None = None,
+                 heavy: Container[str] = ()) -> list[dict]:
     """The plan's entries for each site of `marked` (`sites`, by its file) under `python`: a map task each
     `per_task` of its units, or as many as two of `target` hold once their rate is told (`cut_draws`,
     `costs.slowest`), which runs its test over them alone, records their draws among its artifacts and judges
@@ -336,7 +337,8 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     `eager_sites`), whose later tasks, its second stage's and its weighed check's alike, run in the first wave
     beside its first stage's: its judge reads each stage's seeds alone (`_staged` slices them), so its verdict
     is the one it reaches asking, and it asks for nothing its pool holds. No map task holds more work than
-    `ceiling` seconds (`wall_budget`), where given."""
+    `ceiling` seconds (`wall_budget`), where given. A check-1 site whose whole run fits it runs inline, one
+    task and no judge (`inline_entry`)."""
     measured = timings.get("rows", {})
     pace = ci.costs.slowest(timings.get("files", {}))
     print(f"plan: {python}: the slowest serving CPU class at {pace:.2f}x (`costs.slowest`)", file=sys.stderr)
@@ -348,6 +350,10 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
             mark = held[test]
             rates = {weighed: ci.site_rate(python, name, test, mark, timings, weighed=weighed)
                      for weighed in (False, True)}
+            if (inline := inline_entry(python, name, test, mark, rates, timings, pace, ceiling,
+                                       heavy)) is not None:
+                entries.append(inline)
+                continue
             spans = ci.costs.cut_draws(mark, rates, target, pace, ceiling)
             maps = []
             for start, stop in spans:
@@ -363,10 +369,52 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                              "rows": [ci.row(python, name, group)], "weight": weight,
                              **({"later": True} if start >= mark.timed and (name, test) not in eager
                                 else {})})
-            entries += [*maps, {"name": ci.run_keys.site_task(python, name, test), "python": python,
-                                "tests": name, "split": test, "after": [each["name"] for each in maps],
-                                "weight": measured.get(ci.row(python, name, test)) or target}]
+            task = ci.run_keys.site_task(python, name, test)
+            # A judge keeps the veto an inline run of its site measured (`kept_words`).
+            veto = [ci.costs.costed(task, ci.costs.INLINE)]
+            entries += [*maps, {"name": task, "python": python, "tests": name, "split": test,
+                                "after": [each["name"] for each in maps],
+                                "weight": measured.get(ci.row(python, name, test)) or target,
+                                **({"keep": veto} if veto[0] in timings.get("files", {}) else {})}]
     return entries
+
+
+def inline_entry(python: str, name: str, test: str, mark: "Mark", rates: "Mapping[bool, Cost | None]",
+                 timings: dict, pace: float, ceiling: float | None, heavy: Container[str]) -> dict | None:
+    """Test file `name`'s site `test` planned as one task that draws and judges it in one process (its split
+    `<test>.inline`, `invocation.SITE`) under the site's own row, where the slow side of its whole run fits
+    `ceiling` (`costs.inline_seconds`: every stage and its weighed check at the slowest class's `pace`, and
+    its judgement, its judge's word `costs.JUDGED`, else its row's seconds where no run of it inline has
+    timed that row too) and no run of it inline took longer (`costs.INLINE`'s word, which can only bar it:
+    a run that decided at its first stage drew none of the rest). Its use is its own (`keyed`), apart from its
+    judge's. None, the site keeping its map tasks and judge, where any of that is unknown or past `ceiling`,
+    or where its file's tests peak past what a medium container holds (`session.heavy_files`). Its 176 sites
+    of 211 drawing within 450 s ran 213 map tasks and 176 judges, each paying its own start (train
+    20261204T062755Z)."""
+    if ceiling is None or name in heavy:
+        return None
+    task = ci.run_keys.site_task(python, name, test)
+    files = timings.get("files", {})
+    timed = files.get(ci.costs.costed(task, ci.costs.INLINE))
+    judged = files.get(ci.costs.costed(task, ci.costs.JUDGED))
+    if judged is None and timed is None:
+        judged = timings.get("rows", {}).get(ci.row(python, name, test))
+    worst = ci.costs.inline_seconds(mark, rates, judged, pace)
+    if worst is None or worst > ceiling or (timed is not None and timed > ceiling):
+        return None
+    return {"name": f"{task}-inline", "python": python, "tests": name,
+            "split": f"{test}{ci.invocation.INLINE}", "rows": [ci.row(python, name, test)],
+            "weight": max(worst, timed or 0.0), "inline": True,
+            "keep": kept_words(task, files, ci.costs.INLINE)}
+
+
+def kept_words(task: str, files: Mapping[str, float], observed: str) -> list[str]:
+    """The timings of site task `task` among the plan's `files` that its task does not observe (all but its
+    `observed` word), which armada keeps unobserved for it (an entry's `keep`): a run keeps only the timings
+    it reports, so an inline run, timing itself alone, would lose the rates that qualified it, and a run of
+    its map tasks and judge the inline run's veto, and the plans after each would swing between the two."""
+    prefix = ci.costs.costed(task, "")
+    return sorted(key for key in files if key.startswith(prefix) and key != ci.costs.costed(task, observed))
 
 
 def plan(target: float, timings: dict, census: bool = False, reach: dict | None = None) -> list[dict]:
@@ -467,7 +515,8 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         eager = ci.eager_sites(python, [(name, test) for name, held in marked.items() for test in held
                                         if (name, test) not in found])
         entries += [{**entry, **stamped}
-                    for entry in ci.site_entries(python, marked, found, timings, target, eager, budget)]
+                    for entry in ci.site_entries(python, marked, found, timings, target, eager, budget,
+                                                 heavy)]
         # The GPU tier's files prepared dry on the floor Python's CPU (`prepare_entries`), beside its rows,
         # apart from what reach and the census read, each task on a `PREPARE_SIZE` container.
         if python == ci.PYTHONS[0] and not census:
@@ -576,7 +625,9 @@ def keyed(entries: list[dict]) -> list[dict]:
         identity = {"rows": entry.get("rows") or [entry["name"]],
                     "kept": ci.session.KEPT_AT in entry["tests"],
                     "cache": USED_ALIKE.get(entry.get("cache"), entry.get("cache")),
-                    "census": entry.get("census")}
+                    "census": entry.get("census"),
+                    # A site run inline draws and judges its row's every unit, a use apart from its judge's.
+                    **({"inline": True} if entry.get("inline") else {})}
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return [{**entry, "key": key(entry)} for entry in entries]
 

@@ -219,7 +219,10 @@ def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_wai
     # unmeasured map task at the measured ones' rate, 7 s a unit, at which two targets hold the declared 8.
     first = spans[0][1] - spans[0][0]
     measured = {names[0]: 7.0 * first, "3.12:tests/test_site.py#test_site": 3.0}
-    weighed = {entry["name"]: entry["weight"] for entry in ci.plan(30.0, {"rows": measured})}
+    # A run of the site inline measured past the wall cap's budget keeps it sharded (`inline_entry`).
+    task = ci.site_task("3.12", "tests/test_site.py", "test_site")
+    past = {ci.costs.costed(task, ci.costs.INLINE): ci.session.WALL_CAP}
+    weighed = {entry["name"]: entry["weight"] for entry in ci.plan(30.0, {"rows": measured, "files": past})}
     assert [weighed[name] for name in names] == [7.0 * (stop - start) for start, stop in spans]
     assert weighed[ci.site_task("3.12", "tests/test_site.py", "test_site")] == 3.0
     monkeypatch.setenv("DEW_TEST_CACHE", "off")
@@ -674,7 +677,8 @@ def test_a_generated_cell_is_a_site_its_files_check1_shards_literal_declares(ci,
     6444)."""
     written(tmp_path, {"test_site.py": GENERATED})
     assert ci.sites("tests/test_site.py") == {
-        "test_form[heavy-one]": ci.costs.Mark(units=staged_units(128), per_task=16, line=2, timed=128)}
+        "test_form[heavy-one]": ci.costs.Mark(units=staged_units(128), per_task=16, line=2, timed=128,
+                                              check1=True)}
     judges = [entry for entry in ci.plan(30.0, {}) if entry["python"] == "3.12" and "after" in entry]
     assert [entry["split"] for entry in judges] == ["test_form[heavy-one]"]
     for entry in ('"test_form[heavy one]": {"seeds": 128, "per_task": 16}',
@@ -719,8 +723,9 @@ def test_a_judge_judges_its_map_tasks_pooled_draws_from_its_inputs_and_refuses_a
     """Check 1 itself (tests/reference_error.py), as a task runs it: a product on par, marked to draw its 80
     seeds 40 a map task, plans two map tasks, each drawing its seeds into its artifacts and judging nothing,
     and a judge that pools whatever its inputs hold (ARMADA_INPUTS) and passes, the site's row green and
-    timing, beside its pooling, what its map tasks' records say they paid before their first draw and each
-    unit they drew (`site_costs`), which the next plan cuts the site by (`rate`); the file's own row runs the
+    timing, beside its pooling (under its row's name and its own word, `costs.JUDGED`), what its map tasks'
+    records say they paid before their first draw and each unit they drew (`site_costs`), which the next plan
+    cuts the site by (`rate`); the file's own row runs the
     rest of the file alone. A judge whose inputs miss a map task's seeds is refused (the gate's
     PoolRefused), never judged."""
     out = site_checkout(tmp_path, f"""import sys
@@ -765,7 +770,7 @@ def test_site():
     spans = [entries[name]["split"].rpartition(".draws-")[2].split("-") for name in judge["after"]]
     from remote_cache import HOST
 
-    words = {"setup", "unit",
+    words = {"setup", "unit", ci.costs.JUDGED,
              *(ci.costs.span_word(int(start), int(stop), weighed=False) for start, stop in spans),
              *(ci.costs.took_word(int(stop) - int(start), HOST.cpu_class(), weighed=False)
                for start, stop in spans)}
@@ -849,6 +854,166 @@ def test_halved():
 """Two check-1 sites of 16 seeds, each a map task of 40: a product on par, which its first stage decides,
 and a halved one, which its first stage finds something in, so its judge asks for its second stage and then
 fails it."""
+
+
+UNDECIDED = """
+
+from reference_error import as_given
+
+
+def exact(x, w):
+    return np.matmul(np.asarray(x, np.float64), np.asarray(w, np.float64))
+
+
+def rounded(x, w):
+    return exact(x, w).astype(np.float32)
+
+
+def mixed(x, w):
+    # Rounded once and its error scaled 0.8 or 2.4 times by the draw: about PARITY pooled, and spread.
+    reference = rounded(x, w)
+    scale = 1.4 if int(abs(float(np.asarray(x, np.float64).sum())) * 1e3) % 2 else -0.2
+    return (reference + scale * (reference - exact(x, w))).astype(np.float32)
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=40)
+def test_undecided():
+    assert_as_exact(as_given(mixed), as_given(rounded), draw, "a mixed product", seeds=8,
+                    truth_fn=as_given(exact))
+"""
+"""`GATED`'s file's third site: a product rounded once to float32 (its error the same on every host), its
+arm's error that reference's 0.8 or 2.4 times as each draw's inputs choose, about PARITY pooled and spread
+across its 8 seeds and its second stage's 40, which check 1 leaves undecided (Inconclusive)."""
+
+
+INLINE_SITE = SITE.replace(
+    '''    with Path("runs-judge").open("a") as runs:''',
+    '''    if not os.environ.get("DEW_CHECK1_POOL"):
+        # Inline: every seed of both stages drawn here, and judged here.
+        sys.path.insert(0, "src")
+        from draws import drawn
+
+        assert drawn(0, 20).split() == [str(seed) for seed in range(20)]
+        with Path("runs-inline").open("a") as runs:
+            runs.write("x")
+        return
+    with Path("runs-judge").open("a") as runs:''')
+"""`SITE` whose test, run with neither draws handed it nor a pool to judge, draws every seed itself."""
+
+
+def inline_timings(ci, test: str = "test_site", unit: float = 1.0, judged: float | None = 1.0,
+                   told: bool = True, **more: float) -> dict:
+    """Armada's file timings of `test`'s site as its judge reported its map tasks: a setup of 10 s, `unit`
+    seconds a unit (told by a task of two units or more where `told`, else by one of one unit alone), its own
+    pooling `judged` where given, and `more` of the site's words."""
+    task = ci.site_task("3.12", "tests/test_site.py", test)
+    files = {ci.costs.costed(task, "setup"): 10.0, ci.costs.costed(task, "unit"): unit,
+             **({} if told else {ci.costs.costed(task, ci.costs.span_word(0, 1, weighed=False)): unit}),
+             **({} if judged is None else {ci.costs.costed(task, ci.costs.JUDGED): judged}),
+             **{ci.costs.costed(task, word): seconds for word, seconds in more.items()}}
+    return {"files": files}
+
+
+def site_tasks(ci, timings: dict) -> list[dict]:
+    """The 3.12 plan's entries of tests/test_site.py's site under `timings`, its file's own row aside."""
+    return [entry for entry in ci.plan(30.0, timings) if entry["python"] == "3.12"
+            and entry["split"].startswith("test_site")]
+
+
+def test_a_check1_site_whose_whole_run_fits_a_task_runs_inline_under_its_own_row(ci, tmp_path, monkeypatch):
+    """A check-1 site whose every stage, at its measured setup and unit and its judge's own pooling, fits the
+    wall cap's budget on the slowest class (`costs.inline_seconds`) is one task (`<test>.inline`), with no map
+    task and no judge: its row the site's, `file#test`, exactly; its use keyed apart from its judge's, its map
+    tasks' and a kept lookup of its row (`keyed`); and the site's timings its task does not observe kept for
+    it (`keep`). Its task draws and judges every seed in one process, given neither draws nor a pool, and
+    times its run under its own word (`costs.INLINE`), never its row's name, beside the judge's own seconds
+    where its plan read them only under that name, seeded once (`costs.seeded_judgement`); the file's own row
+    leaves the site to it."""
+    out = site_checkout(tmp_path, INLINE_SITE)
+    task = ci.site_task("3.12", "tests/test_site.py", "test_site")
+    row_name = "3.12:tests/test_site.py#test_site"
+    # A judge from before its own word timed its pooling under its row's name alone.
+    timings = {**inline_timings(ci, judged=None), "rows": {row_name: 4.0}}
+    [inline] = site_tasks(ci, timings)
+    assert (inline["name"], inline["split"], inline["rows"], inline["weight"], inline.get("after")) == (
+        f"{task}-inline", "test_site.inline", [row_name], 34.0, None)
+    assert inline["keep"] == [ci.costs.costed(task, "setup"), ci.costs.costed(task, "unit")]
+    sharded = site_tasks(ci, {})
+    kept = {"name": "kept", "tests": "tests/test_site.py#test_site@class:key", "split": "",
+            "rows": inline["rows"], "cache": "on", "census": "0"}
+    keys = [entry["key"] for entry in ci.keyed([kept, *sharded])]
+    assert inline["key"] not in keys and len(sharded) == 4
+    files = tmp_path / ".verdict/files"
+    files.mkdir()
+    (files / "timings.json").write_text(json.dumps(timings))
+    assert entry_task(ci, monkeypatch, inline, out, files=files) == 0
+    [row] = json.loads(out.read_text())["rows"]
+    assert (row["name"], row["exitCode"], row["inline"]) == (row_name, 0, True)
+    judged = ci.costs.costed(task, ci.costs.JUDGED)
+    assert sorted(row["timings"]) == [ci.costs.costed(task, ci.costs.INLINE), judged]
+    assert row["timings"][judged] == 4.0
+    own = next(entry for entry in ci.plan(30.0, timings) if entry["name"] == "3.12-1")
+    assert entry_task(ci, monkeypatch, own, out) == 0
+    [row] = json.loads(out.read_text())["rows"]
+    assert row["name"] == "3.12:tests/test_site.py"
+    assert runs(tmp_path) == [1, 0, 0] and (tmp_path / "runs-inline").read_text() == "x"
+
+
+@pytest.mark.parametrize("case", ["heavy", "untold", "unjudged", "long", "slow-inline", "shards"])
+def test_a_site_whose_whole_run_may_not_fit_a_task_keeps_its_map_tasks_and_judge(ci, tmp_path, case):
+    """A site keeps its map tasks and judge where its whole run inline is not known to fit: its file's tests
+    peak past a medium container (`session.heavy_files`); a rate it needs untold (a task of one unit); its
+    judge's pooling unmeasured; its slow side past the budget; a run of it inline measured past the budget,
+    which bars it whatever its estimate (and never qualifies it, its first stage maybe all it drew); or a
+    `shards` test's units of its own work, which one process might hold all at once."""
+    site_checkout(tmp_path, WITNESS if case == "shards" else SITE)
+    if case == "heavy":
+        (tmp_path / "tests/test_durations.json").write_text(json.dumps(
+            {"tests/test_site.py::test_light": [1.0, None, 0],
+             "tests/test_site.py::test_site": [40.0, None, ci.session.LARGE_FROM + 1]}))
+    timings = inline_timings(ci, told=case != "untold", judged=None if case == "unjudged" else 1.0,
+                             unit=100.0 if case == "long" else 1.0,
+                             **({ci.costs.INLINE: 700.0} if case == "slow-inline" else {}))
+    entries = site_tasks(ci, timings)
+    assert not any(entry.get("inline") for entry in entries)
+    [judge] = [entry for entry in entries if entry.get("after")]
+    # A judge keeps an inline run's veto unobserved (`kept_words`), so the next plan still reads it.
+    task = ci.site_task("3.12", "tests/test_site.py", "test_site")
+    assert judge.get("keep") == ([ci.costs.costed(task, ci.costs.INLINE)] if case == "slow-inline" else None)
+
+
+@pytest.mark.parametrize("test", ["test_on_par", "test_halved", "test_undecided"])
+def test_a_check1_site_run_inline_judges_as_its_map_tasks_and_judge_do(ci, tmp_path, monkeypatch, test):
+    """Check 1 itself (tests/reference_error.py) run inline and as map tasks and a judge over every seed, on
+    the same draws, with the same verdict and the same finding: a product on par passes at its first stage;
+    a halved one, which its first stage finds something in, draws its second stage inline as its later map
+    tasks do and fails it; and a product whose error is about PARITY the reference's, spread by draw
+    (`UNDECIDED`), is left undecided (Inconclusive) either way, all on one host's draws. The inline task's
+    verdict stands under a supervisor whose own environment names draws, records, a pool, an ask and a
+    stages log (`running.site_child`): inherited, a draw would have made it a map task's run, which
+    passes."""
+    out = site_checkout(tmp_path, GATED + UNDECIDED)
+    sharded = planned(ci)
+    judge = sharded[ci.site_task("3.12", "tests/test_site.py", test)]
+    inputs = tmp_path / ".verdict/inputs"
+    for index, name in enumerate(judge["after"]):
+        assert entry_task(ci, monkeypatch, sharded[name], out, artifacts=inputs / "job" / str(index)) == 0
+    assert entry_task(ci, monkeypatch, judge, out, inputs=inputs) == 0
+    [pooled] = json.loads(out.read_text())["rows"]
+    [inline] = [entry for entry in ci.plan(30.0, inline_timings(ci, test)) if entry.get("inline")]
+    wire = ci.check1_wire()
+    poisoned = {wire.DRAWS: "0:4", wire.RECORDS: str(tmp_path / "records"), wire.POOL: str(inputs),
+                wire.LATER: str(tmp_path / "later.json"), wire.STAGES: str(tmp_path / "stages.jsonl")}
+    for environment in ({}, poisoned):
+        with monkeypatch.context() as inherited:
+            for name, value in environment.items():
+                inherited.setenv(name, value)
+            assert entry_task(ci, monkeypatch, inline, out) == 0
+        [row] = json.loads(out.read_text())["rows"]
+        assert (row["name"], row["exitCode"], row.get("first_failure")) == (
+            pooled["name"], pooled["exitCode"], pooled.get("first_failure"))
+    failed = (pooled.get("first_failure") or "").partition(":")[0].rpartition(".")[2]
+    assert failed == {"test_on_par": "", "test_halved": "GateFailure", "test_undecided": "Inconclusive"}[test]
 
 
 def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_first_wave(

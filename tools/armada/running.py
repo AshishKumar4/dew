@@ -40,9 +40,9 @@ def targeted(python: str, arguments: list[str], report: Path, tests: Sequence[st
     site, named = ci.invocation.SITE.fullmatch(split), any("::" in each for each in arguments) and not split
     run = ci.invocation.selected(ci.invocation.pytest_run(python, report), network=False,
                               site=site is not None or named)
+    environment = ci.site_child(ci.invocation.pytest_environment(ci.site_environment(site)), site)
     return subprocess.run([*run, *arguments, *ci.invocation.selection(list(tests), split)],
-                          env=ci.invocation.pytest_environment(ci.site_environment(site)),
-                          check=False).returncode
+                          env=environment, check=False).returncode
 
 
 def task(python: str, tests: list[str], split: str, out: Path, deadline: float, cache: str = "on",
@@ -79,9 +79,9 @@ def task(python: str, tests: list[str], split: str, out: Path, deadline: float, 
     # Every reuse found before any of them starts: a process may leave the checkout changed, and a later
     # key read after it would hash what it left (row 3924's review).
     reading = ci.run_keys.Reading()
-    found = [ci.unrun(python, files, group, ci.invocation.SITE.fullmatch(group), cache, common, network=False,
-                      kept=held, judged=None, deadline=deadline, reading=reading, afford=False)
-             for files, group, held in runs]
+    found = [ci.unrun(python, files, public, site, cache, common, network=False, kept=held, judged=None,
+                      deadline=deadline, reading=reading, afford=False)
+             for files, group, held in runs for site, public in [ci.split_site(group)]]
     rows = [each for reused, _ in found for each in reused]
     code, spent, written = 0, "", []
     for index, ((_, group, held), (_, left_tests)) in enumerate(zip(runs, found, strict=True)):
@@ -101,8 +101,8 @@ def task(python: str, tests: list[str], split: str, out: Path, deadline: float, 
             # process's file it never reached is (`tested`).
             why = (f"not graded: its task's {deadline:.0f} s were spent {spent or 'finding reuse'}, "
                    "before it began")
-            rows += [{**ci.stale_row(python, name, group, f"{why}; it runs again"), "unobserved": True}
-                     for name in left_tests]
+            rows += [{**ci.stale_row(python, name, ci.split_site(group)[1], f"{why}; it runs again"),
+                      "unobserved": True} for name in left_tests]
             continue
         spent = "in " + " ".join(left_tests) + (f" ({group})" if group else "")
         part = out.with_name(f"{out.name}.{index}")
@@ -145,11 +145,34 @@ TOLD_LINES = 5
 """The first and the last lines of a red row's output a task says (`told`)."""
 
 
+def split_site(split: str) -> tuple[re.Match | None, str]:
+    """A task's `split` as its site (`invocation.SITE`, None where it is none) and the group its rows are
+    named by: a site run inline (`<test>.inline`, planning.py's `site_entries`) is its site's row,
+    `file#test`, as its judge's is, so its verdict is the site's wherever it ran; any other split its own."""
+    site = ci.invocation.SITE.fullmatch(split)
+    return site, site["test"] if site is not None and site["inline"] else split
+
+
+def site_child(environment: dict[str, str], site: re.Match | None) -> dict[str, str]:
+    """`environment`, a task's pytest's whole, without the map and judge roles' variables
+    (tests/check1_wire.py's DRAWS, RECORDS, POOL, LATER and STAGES) where its site runs inline
+    (`split_site`): inherited from the supervisor's own environment (`invocation.pytest_environment`), a
+    DRAWS would make the run a map task's, which judges nothing and passes, and a POOL would judge records not
+    its own."""
+    if site is None or not site["inline"]:
+        return environment
+    wire = ci.check1_wire()
+    roles = {wire.DRAWS, wire.RECORDS, wire.POOL, wire.LATER, wire.STAGES}
+    return {name: value for name, value in environment.items() if name not in roles}
+
+
 def site_environment(site: re.Match | None) -> dict[str, str]:
     """What a check-1 site's own task runs its test under (`site`, its group's match of `invocation.SITE`): a
     map task draws its seeds into its artifacts, and its judge pools every map task's from its inputs, its ask
     for its later map tasks (LATER) none before it runs; nothing for any other group."""
-    if site is None:
+    if site is None or site["inline"]:
+        # A site run inline draws and judges in its own process (`split_site`): no draws handed it, no pool
+        # read, no ask for more.
         return {}
     if site["start"] is None:
         # A judge's ask for its later map tasks (`ask_later`), and its stages (`later_judged`), are its own
@@ -172,15 +195,25 @@ def judging(python: str, name: str, site: re.Match | None, row: str, seconds: fl
     where known, which the queue grades a red site on."""
     if not (site and site["start"] is None):
         return {"timings": {row: seconds}}
+    task = ci.run_keys.site_task(python, name, site["test"])
+    if site["inline"]:
+        # Under its own word (`costs.INLINE`): its row's name, which its judge's pooling is timed under too,
+        # prices neither kind of run by the other's; the judge's own seconds seeded where the plan read none
+        # (`costs.seeded_judgement`), before its row's are this run's.
+        files = ci.run_keys.armada_dir("ARMADA_FILES", ci.costs.FILES)
+        return {"timings": {ci.costs.costed(task, ci.costs.INLINE): seconds,
+                            **ci.costs.seeded_judgement(task, row, files)}, "inline": True}
     classes = ci.site_classes(python, name, site["test"])
-    return {"timings": {row: seconds, **ci.site_costs(python, name, site["test"])},
+    return {"timings": {row: seconds, ci.costs.costed(task, ci.costs.JUDGED): seconds,
+                        **ci.site_costs(python, name, site["test"])},
             **({"draw_classes": classes} if classes else {})}
 
 
 def asked(site: re.Match | None) -> dict[str, bool]:
     """A row's ask for more, where its task is a check-1 site's judge that asked for its later map tasks
     (`ask_later`): armada runs them and it judges again (its `more`); nothing else."""
-    return {"more": True} if site and site["start"] is None and ci.later_file().is_file() else {}
+    asking = site and site["start"] is None and not site["inline"] and ci.later_file().is_file()
+    return {"more": True} if asking else {}
 
 
 def later_file() -> Path:
@@ -194,7 +227,7 @@ def later_judged(site: re.Match | None) -> dict[str, bool]:
     STAGES; a weighed check runs only past an undecided second stage), false where every judgement it
     completed decided at its first, absent where it completed none and asked nothing; nothing for any other
     row. The row's record (`record`) keeps it, which the next plan reads (`eager_sites`)."""
-    if not site or site["start"] is not None:
+    if not site or site["start"] is not None or site["inline"]:
         return {}
     logged = [json.loads(line) for line in ci.stages_file().read_text().splitlines() if line.strip()] \
         if ci.stages_file().is_file() else []
@@ -518,7 +551,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     13014)."""
     began = time.monotonic()
     ends = began + deadline  # The task's one end: its reuse's lookups, its epochs and its pytest within it.
-    site = ci.invocation.SITE.fullmatch(group := ci.varied(split, variant))
+    site, group = ci.split_site(ci.varied(split, variant))
     recycle_at = None if site is not None else recycle_at  # A site's task: one test, its draws its artifacts.
     rows, tests = ci.unrun(python, tests, group, site, cache, common, network, kept, judged, deadline,
                            publish_by=publish_by)
@@ -661,11 +694,11 @@ def task_environment(environ: Mapping[str, str], site: re.Match[str] | None, roo
     recorder's log, collection's, the unrecorded files' and its process id), its temporary root `root`, and
     `aside`, the tests a resumed attempt sets aside, where it resumes; with `network`, the Hub open."""
     log, collection, unrecorded, pid = files
-    environment = ci.invocation.pytest_environment({
+    environment = ci.site_child(ci.invocation.pytest_environment({
         **environ, **ci.site_environment(site), "DEW_EXECUTED_LOG": str(log), "PYTEST_DEBUG_TEMPROOT": root,
         "DEW_COLLECTED": str(collection), "DEW_UNRECORDED": str(unrecorded), "DEW_PYTEST_PID": str(pid),
         "DEW_STACKS_READER": str(os.getpid()), **({ci.progress.SET_ASIDE: str(aside)} if aside else {}),
-        **({ci.invocation.SPLIT_EVENLY: "1"} if ci.prepares.prepared_group(group, ci.VARIED) else {})})
+        **({ci.invocation.SPLIT_EVENLY: "1"} if ci.prepares.prepared_group(group, ci.VARIED) else {})}), site)
     if network:
         return {key: value for key, value in environment.items() if key not in ci.invocation.CLOSED_HUB}
     return environment
