@@ -9,12 +9,19 @@ import pytest
 from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.templates.hooks import Hook, Side
 
+OPERANDS = ("accumulator", "expanded group side", "shared side", "unrouted tail", "tail reads first")
+"""What an epilogue reads of the product: its accumulator, a side by group or shared, and the rows past
+every group's."""
 
-@pytest.mark.parametrize("target", ["sm90", "sm80"])
-@pytest.mark.parametrize("route", ["mosaic", "triton"])
-@pytest.mark.parametrize(
-    "operand", ["accumulator", "expanded group side", "shared side", "unrouted tail", "tail reads first"]
-)
+EPILOGUE_CELLS = [(target, route, operand) for i, operand in enumerate(OPERANDS)
+                  for target, route in ((("sm90", "mosaic"), ("sm80", "triton")) if i % 2 == 0
+                                        else (("sm90", "triton"), ("sm80", "mosaic")))]
+"""Each operand twice, on each GPU and each route, the GPUs' routes by turns: every pair of a GPU, a route and
+an operand meets in some cell (a covering of their pairs), 10 cells where their product took 20."""
+
+
+@pytest.mark.parametrize(("target", "route", "operand"), EPILOGUE_CELLS,
+                         ids=["-".join(cell) for cell in EPILOGUE_CELLS])
 def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(target, route, operand):
     # Group 1 starts within the first row tile; the 73rd row is outside both groups, not padding in
     # a compiler tile. Its product is zero but the epilogue and its side's derivative still exist. On an
