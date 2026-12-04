@@ -1,8 +1,6 @@
 """The derivation joined to the engine (docs/design/algebra.md §6.9): attention's walk derived in one e-graph
-with the engine's rule sets (`dew.algebra.derive`), and a recurrence's chunks through forms whose math the
-engine rewrote before evaluating (`dew.algebra.forms.rewritten`), each held to the float64 truth (check 1) as
-the derived forms are (tests/test_algebra_derive.py, tests/test_algebra_scan.py), in the fast class and the
-accurate one."""
+with the engine's rule sets (`dew.algebra.derive`), held to the float64 truth (check 1) as the derived forms
+are (tests/test_algebra_derive.py)."""
 
 import jax
 import jax.numpy as jnp

@@ -54,7 +54,7 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._cache import ALGEBRA
-from dew.algebra import carry, contraction, cost, derive, linear_scan, program, ratios, scaled, terms, windows
+from dew.algebra import carry, contraction, cost, derive, engine, linear_scan, ratios, scaled, terms, windows
 from dew.algebra.forms import Derived, Refused, aval, environment, evaluate, scalar_case_batch
 from dew.nn import float_bits, sharding
 from dew.nn.derivatives import Protected, contracted, declared_tangent
@@ -172,7 +172,7 @@ def _token_types(declaration: Scan, names: Sequence[str], chunk: Mapping) -> tup
     return tuple(map(token, names))
 
 
-def derive_scan(declaration: Scan, *, saturation: program.Saturation,
+def derive_scan(declaration: Scan, *, saturation: engine.Saturation,
                 splits_held: int = derive.FORMS_HELD) -> Derived:
     """`declaration`'s chunk forms (the module's account), split into what every chunk computes at once and
     what its carry computes in sequence (`carry.split`, under `saturation`'s limits, the latest `splits_held`
@@ -269,7 +269,7 @@ def derive_scan(declaration: Scan, *, saturation: program.Saturation,
 
 
 def _prepare_chunk(declaration: Scan, names: Sequence[str], shape: tuple[int, int], carried, affine, chunk,
-                   saturation: program.Saturation, splits: collections.OrderedDict, splits_held: int,
+                   saturation: engine.Saturation, splits: collections.OrderedDict, splits_held: int,
                    issue, transition: bool, window) -> Prepared:
     """Prepare one chunk (or `window` segment) into its carry split and optional transition."""
     read = declaration if window is None else _unreset(declaration)
@@ -893,7 +893,7 @@ erase's own vector (`linear_scan.Parts.erase`), zero where its corrections run a
 
 
 def _form(extents: linear_scan.Extents, corrected: bool,
-          saturation: program.Saturation) -> linear_scan.Form:
+          saturation: engine.Saturation) -> linear_scan.Form:
     """The chunk's form at its extents, derived by the identities of affine scans within `saturation`'s limits
     and extracted by the
     work-span model under XLA's schedule (`linear_scan.derive`) on the target the trace compiles for, which
@@ -906,7 +906,7 @@ def _form(extents: linear_scan.Extents, corrected: bool,
 
 @functools.cache
 def _derived_form(extents: linear_scan.Extents, corrected: bool, target, checked: bool,
-                  saturation: program.Saturation) -> linear_scan.Form:
+                  saturation: engine.Saturation) -> linear_scan.Form:
     """`_form`'s, once for each of its facts, `checked` whether the extractor oracle holds its extraction
     (`Passes.checked`)."""
     from dew.nn.kernels import recurrence_algebra
@@ -923,7 +923,7 @@ def _magnitude(bound: float | tuple[float, float] | None) -> float | None:
 
 def _split(declaration: Scan, names: Sequence[str], chunk: Mapping, affine, form: linear_scan.Form,
            held: tuple, avals: tuple, state: jax.ShapeDtypeStruct, chunk_size: int,
-           saturation: program.Saturation) -> carry.Split:
+           saturation: engine.Saturation) -> carry.Split:
     """The chunk function's split (`carry.split`) at its operand types, its decays, tokens and the form's
     values that read no state (`held`, prepared), its operands bounded as the declaration ranges them
     (`_ranges`), a solve's inverse by its bound."""
