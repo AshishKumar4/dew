@@ -1242,22 +1242,33 @@ def _decay_gradient(dnext, dprev, dtotal, dintra, chunk: int):
     return (dintra + (dnext + dprev)).reshape(batch, heads, padded)
 
 
-def grouped_read_grads(x, dt, da, b, c, dy, entered, leaving, *, chunk: int, interpret: bool):
-    """The grouped C/B part of the upstream SSD backward, over already-formed Mosaic state boundaries.
-    All heads in a group use one C Bᵀ tile. Independent dB/dC blocks include a second state limb
-    exactly when their caller kept it. Return the range terms before the existing prefix adjoint.
-    """
-    groups = c.shape[2]
-    launch = {'chunk': chunk, 'interpret': interpret}
-    cb = _BMM_CHUNK(c, b, None, padded=dt.shape[-1], **launch)
-    db, dnext = _DB(x, leaving[0], b, dt, da, None, groups=groups,
-                    residual=leaving[1] if len(leaving) == 2 else None, key_major=True, **launch)
-    dc, dprev = _DC(dy, entered[0], c, da, None, groups=groups,
-                    residual=entered[1] if len(entered) == 2 else None, key_major=True, **launch)
-    dcb = _DCB(x, dy, dt, da, None, groups=groups, **launch)
+def _read_gradients(x, dy, dt, da, b, c, cb, leaving, entered, seq, *, groups: int, launch: dict,
+                    key_major: bool = False):
+    """The SSD backward's group reads (mamba_ssm's ssd_combined.py:455-500), one sequence for the port's
+    backward (`_scan_bwd`) and the template's grouped read (`grouped_read_grads`): B's and C's gradients from
+    the states leaving and entering each chunk (`leaving`, `entered`: a state and, where its caller kept it,
+    its second limb), `C B^T`'s carried into both, the decay's terms at each chunk's ends (`dnext`, `dprev`)
+    and its within-chunk term summed over the state (`intra`). `(db, dc, dcb, dprev, dnext, intra)`."""
+    db, dnext = _DB(x, leaving[0], b, dt, da, seq, groups=groups, residual=leaving[1] if len(leaving) == 2
+                    else None, key_major=key_major, **launch)
+    dc, dprev = _DC(dy, entered[0], c, da, seq, groups=groups, residual=entered[1] if len(entered) == 2
+                    else None, key_major=key_major, **launch)
+    dcb = _DCB(x, dy, dt, da, seq, groups=groups, **launch)
     db = _BMM_CHUNK_BWD(c, dcb, db, transposed=False, **launch)
     dc = _BMM_CHUNK_BWD(b, dcb, dc, transposed=True, **launch)
-    intra = _DDACS(x, dy, dt, da, cb, **launch).sum(3)
+    intra = jnp.sum(_DDACS(x, dy, dt, da, cb, **launch), axis=3)
+    return db, dc, dcb, dprev, dnext, intra
+
+
+def grouped_read_grads(x, dt, da, b, c, dy, entered, leaving, *, chunk: int, interpret: bool):
+    """The grouped C/B part of the upstream SSD backward, over already-formed Mosaic state boundaries
+    (`_read_gradients`, key-major): all heads in a group use one C Bᵀ tile, its dB/dC blocks a second state
+    limb exactly where their caller kept it. Return the range terms before the existing prefix adjoint.
+    """
+    launch = {'chunk': chunk, 'interpret': interpret}
+    cb = _BMM_CHUNK(c, b, None, padded=dt.shape[-1], **launch)
+    db, dc, dcb, dprev, dnext, intra = _read_gradients(x, dy, dt, da, b, c, cb, leaving, entered, None,
+                                                       groups=c.shape[2], launch=launch, key_major=True)
     # Stable within-chunk derivative is indexed by the position just *before* the gate.
     intra = jnp.pad(intra[..., :-1], ((0, 0), (0, 0), (0, 0), (1, 0)))
     return dc, db, dcb, dprev, dnext, intra
@@ -1312,12 +1323,8 @@ def _scan_bwd(chunk: int, interpret: bool, residual, cotangent):
         **launch)
     dstates, states = (s.reshape(*s.shape[:3], *shape[2:]) for s in (dstates, states))
     dx, ddt, dd = _DX(x, cb, dy, dtp, da, d.astype(jnp.float32), b, dstates, seqp, **launch)
-    db, dnext = _DB(x, dstates, b, dtp, da, seqp, groups=groups, **launch)
-    dc, dprev = _DC(dy, states, c, da, seqp, groups=groups, **launch)
-    dcb = _DCB(x, dy, dtp, da, seqp, groups=groups, **launch)
-    db = _BMM_CHUNK_BWD(c, dcb, db, transposed=False, **launch)
-    dc = _BMM_CHUNK_BWD(b, dcb, dc, transposed=True, **launch)
-    dintra = jnp.sum(_DDACS(x, dy, dtp, da, cb, **launch), axis=3)
+    db, dc, _, dprev, dnext, dintra = _read_gradients(x, dy, dtp, da, b, c, cb, (dstates,), (states,), seqp,
+                                                      groups=groups, launch=launch)
     dacs = _decay_gradient(dnext, dprev, dtotal, dintra, chunk)
     ddt, dA = _CHUNK_CUMSUM_BWD(dacs, ddt, dt, A, **launch)
     # The inputs' cotangents leave only with A's and D's gradients formed (`with_gradients_formed`).
