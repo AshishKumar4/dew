@@ -1682,6 +1682,7 @@ def _topology_ahead(topology: str):
     return compile_ahead(trainer, {"text": np.zeros((trainer.device_mesh.devices.size, 65), np.int32)})
 
 
+@pytest.mark.usefixtures("libtpu_shared")
 def test_a_step_compiles_ahead_here_for_a_tpu_topology_and_states_each_devices_memory(tmp_path):
     """A run's step compiles ahead on this CPU host for a TPU topology it is not running on, its mesh
     built over the topology's devices (`compile_only_tpus`, `jax.experimental.topologies`), as MaxText's
@@ -1726,6 +1727,7 @@ class _Placed:
 
 
 @pytest.mark.mesh(devices=4)
+@pytest.mark.usefixtures("libtpu_shared")
 def test_a_resumed_run_compiles_ahead_for_a_tpu_topology_where_its_checkpoint_left_it(tmp_path):
     """A run trained a step here and compiled ahead for a TPU topology from its checkpoint
     (`AheadTarget.compiled`) compiles the step its resume takes: its stream, a reader with no `close`,
@@ -1758,6 +1760,7 @@ def test_a_resumed_run_compiles_ahead_for_a_tpu_topology_where_its_checkpoint_le
     assert ended.ahead.plan is not None and ended.ahead.devices == 4
 
 
+@pytest.mark.usefixtures("libtpu_shared")
 def test_a_topology_compile_writes_the_persistent_cache_and_compiles_again_past_its_entry(
         tmp_path, monkeypatch):
     """A TPU topology's compile ahead with the persistent cache on writes its executable's entry, keyed by
