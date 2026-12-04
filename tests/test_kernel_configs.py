@@ -5,6 +5,7 @@ are the verdict, runs none of them: the file carries no `kernel` mark."""
 
 import dataclasses
 import functools
+import itertools
 import os
 import threading
 from pathlib import Path
@@ -1845,3 +1846,140 @@ def test_a_build_pinned_to_a_kind_loads_on_no_list_mixing_kinds_in_either_order(
             host_kind(mixed)
         loading = dataclasses.replace(pinned, device_kind=held_kind(mixed))
         assert pinned.differences(loading) != [] and canonical.differences(loading) == []
+
+
+@lowers("sm100")
+@pytest.mark.parametrize("name", GATHERED_ON_A_B200)
+def test_a_b200s_gathered_launch_certifies_its_tcgen05_tile_at_its_first_compile(name):
+    """Each of the B200's gathered launches, certified on a compile-only B200 as a run takes it
+    (`tuning.KernelOp.taken`), takes its derived tcgen05 128 x 128 tile at one certification, nothing
+    spilling: its producer, which gathers a step's rows, starts at its ladder's top (`producers.started`, the
+    program's entry share). At setmaxnreg's least each spilled its load warp's gathers (row 6783): the
+    kernel gradients stepped to 128 x 64 and then to mma.sync, three certifications each; from the least
+    up the ladder, two each, the input gradient two where a constant 40 had held it at one."""
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    launch, arguments = _gathered_on_a_b200(name)
+    [device] = compile_only_gpus("sm100", 1)
+    with report.refusals(), generation.assumed("sm100"), report.certifying(device):
+        before = len(report.certifications())
+        tile = launch.taken(arguments)
+        certified = report.certifications()[before:]
+    assert (tile.family.startswith("tcgen05"), tile.block_m, tile.block_n) == (True, 128, 128), tile
+    assert tile.producers.of(launch.KERNEL) is not None, tile
+    assert len(certified) == 1, [(each.config, [b.spills for b in each.refused]) for each in certified]
+    assert not certified[-1].refused
+
+
+def test_a_refused_gathering_producer_offers_its_whole_ladder_and_its_refused_tile_is_no_pick():
+    """The B200's gathered input gradient's derived tile, its producer at its ladder's top
+    (`producers.started`), refused as a compile finding its kernel spilling refuses it
+    (`report.refuse_launch`): its rungs (`_Mosaic.rungs`) are offered whole, each a lower producer above the
+    least, though no compile refused any of them, so certification asks them in turn, the first that holds
+    taken (`tuning.KernelOp._climbed`); the refused tile is no pin or stored pick (`pinnable`)."""
+    launch, arguments = _gathered_on_a_b200("input gradient, its rows gathered")
+    with report.refusals(), generation.assumed("sm100"):
+        tile = launch.derived(arguments, generation.gpu_target())
+        least = resources.facts().raises().lowest
+        report.refuse_launch(launch, arguments, tile, {launch.KERNEL})
+        ladder = [tile.producers.of(launch.KERNEL),
+                  *(rung.producers.of(launch.KERNEL) for rung in launch.rungs(arguments, tile))]
+        pinnable = launch.pinnable(arguments, tile)
+    assert len(ladder) > 2 and all(high > low > least for high, low in itertools.pairwise(ladder)), ladder
+    assert not pinnable
+
+
+def test_an_mx_products_tile_holds_its_block_scale_rings_in_tensor_memory_too():
+    """An MXFP8 projection's tile on a B200 is legal only where its accumulators and its block-scale rings'
+    tensor memory, live in one scope, fit the device's 512 columns (`stream_tensor_columns`, its rings'
+    physical columns in the layout they are allocated in): 128 x 256 at two 128-deep stages, its
+    accumulators' 512 columns beside its rings' 24 more, refused (B7: the fork's allocator raised at
+    lowering); the tile its launch derives, legal."""
+    from kernel_compile import lowered_for
+
+    product, specs = _mx_projection()
+    with generation.assumed("sm100"), tuning.seen() as seen:
+        lowered_for(product, specs, "sm100")
+    taken = [(observed.op, observed.config, observed.arguments) for observed in seen
+             if isinstance(observed.op, grouped_quantized.MosaicMxGmm)]
+    assert taken
+    wide = tiling.Tiles(128, 256, 128, 2, 1, warpgroups=1, family="tcgen05")
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        assert all(op.legal(ba, config, target) and not op.legal(ba, wide, target)
+                   for op, config, ba in taken)
+        # Its rings' tensor memory, as the layout they are allocated in takes it: a's 8 columns and b's two
+        # 128-row tiles' 16.
+        family = pricing.family_of(wide, jnp.float8_e4m3fn)
+        op, _, ba = taken[0]
+        assert family.stream_tensor_columns(op._allocations(ba, wide, family).blocks, wide.stages) == 24
+
+
+@lowers("sm80")
+def test_a_balanced_tail_of_two_by_two_warps_lowers_its_partials_for_an_a100():
+    """The 4B up projection's dense kernel gradient on an A100 at 128 x 128, one program a multiprocessor
+    (mma.sync's warps two by two, `MmaIssuer.specialized`; its tiles past the multiprocessors' walked by a
+    balanced tail, programs leaving fp32 partials in a workspace), compiled by Mosaic for a compile-only A100:
+    it lowers, each partial read in the accumulator's layout (`Family.fixed_up`), and spills no register (no
+    layout of the loaded partial satisfied the two-by-two accumulator's combine before)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, runs, spills
+
+    [(name, launch, args, options)] = [call for call in _gemm_forms(*GEMM_SHAPES["qwen3.5-4b up"])
+                                       if call[0] == "dense kernel gradient"]
+    with generation.assumed("sm80"):
+        ba = launch.bind(*args, **options)
+        tile = dataclasses.replace(launch.derived(ba, generation.gpu_target()), block_m=128, block_n=128,
+                                   stages=3, programs=1)
+        assert pricing.family_of(tile, jnp.bfloat16).specialized(128, 128).m_warps == 2
+        found = compile_mosaic_kernels([KernelCase(name, lambda: launch.lowering(ba, tile))], "sm80")
+    # Every build's run (`runs`): a spill one build's alone is the tile's.
+    assert not [run.get("error") for run in runs(found) if run.get("error")]
+    assert [len(run["kernels"]) for run in runs(found)] == [1] * len(runs(found)) and spills(found) == {}
+
+
+def test_a_walk_stores_each_output_and_reads_each_epilogue_operand_at_its_dtype():
+    """A decode step's 4096 x 4096 product on an H100 at the derived tile, as the launch prices its walk
+    (`MosaicGmm._priced`, `SplitWalk.seconds`): its output stored at its dtype's bytes, a second
+    fp32 output's and an fp32 residual its epilogue reads adding theirs, each the walk's store of `rows` x
+    `width` elements at the memory's rate; and a kernel gradient split into fp32 partials stores its output
+    at the call's own bf16, half its fp32 partials' pass (`MosaicTgmm._priced`)."""
+    s = jax.ShapeDtypeStruct
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        launch = grouped_matmul.MosaicGmm()
+        rows, width = 16, 4096
+        tokens, kernel = s((rows, 4096), jnp.bfloat16), s((1, 4096, width), jnp.bfloat16)
+        sizes = s((1,), jnp.int32)
+        plain = launch.bind(tokens, kernel, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False,
+                            dense=True)
+        tile = launch.derived(plain, target)
+        residual = s((rows, width), jnp.float32)
+        added = launch.bind(tokens, kernel, sizes, (), (residual,), out_dtype="bfloat16", trans_rhs=False,
+                            interpret=False, dense=True,
+                            hooks=Hooks(epilogue=lambda acc, r: acc + r,
+                                        epilogue_axes=(("rows", "columns"),)))
+        two = launch.bind(tokens, kernel, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False,
+                          dense=True, hooks=Hooks(epilogue=lambda acc: (acc, acc),
+                                                  out_dtypes=("bfloat16", "float32")))
+        priced = {name: launch._priced(ba, tile, target) for name, ba in
+                  (("plain", plain), ("added", added), ("two", two))}
+        # Its output's store at 2 bytes an element; 6 with an fp32 residual read, or a second fp32 output:
+        # each walk's stored steps its held elements' bytes over the device's bandwidth and step, its held
+        # elements its partials' (4 bytes an element, `SplitWalk.passes`, the same rows and width).
+        def stored_bytes(walk) -> float:
+            return 4 * walk.stored / walk.passes
+
+        assert [round(stored_bytes(priced[name]), 9) for name in ("plain", "added", "two")] == [2, 6, 6]
+        seconds = {name: walk.seconds(tile.splits) for name, walk in priced.items()}
+        assert seconds["plain"] < seconds["added"] == seconds["two"]
+
+        gradient = grouped_matmul.MosaicTgmm()
+        ba = gradient.bind(s((24576, 2560), jnp.bfloat16), s((24576, 1024), jnp.bfloat16), sizes,
+                           out_dtype="bfloat16", interpret=False, dense=True)
+        unsplit = gradient.derived(ba, target)
+        # The split's output stored as the unsplit call's (bf16), its fp32 partials' passes apart.
+        walks = {count: gradient._priced(ba, dataclasses.replace(unsplit, splits=count), target)
+                 for count in (1, 4)}
+        assert walks[4].stored == walks[1].stored
+        assert walks[4].stored * 2 == walks[4].passes

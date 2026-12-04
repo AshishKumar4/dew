@@ -14,11 +14,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from egglog import EGraph
-from reference_error import assert_as_exact, assert_computes_the_oracle
+from reference_error import assert_as_exact, assert_computes_the_oracle, equations
 from test_algebra import cheaper_spliced, rows, two_sums
 
 from dew import algebra
-from dew.algebra import cost, program, terms
+from dew.algebra import cost, fusion, program, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options
 from dew.nn.kernels.templates import cost as kernel_cost, report
@@ -816,3 +816,169 @@ def test_a_checkpoints_body_holding_a_span_of_a_constant_lowers_as_written():
                     "a checkpoint's span of a constant beside joined sums", seeds=8)
 
 
+def test_an_infinite_scale_stays_inside_a_maximum():
+    """`max(x * inf)` over `x = [0, 1, ..., 1023]`: `0 * inf` is NaN, so the maximum is NaN; the pass took an
+    infinite scale for a positive one and hoisted it out of the maximum, `max(x) * inf`, infinite, its work
+    the less (spec alignment, 8992). A scale out of an extremum is a finite positive real's alone."""
+    def scaled(x):
+        return jnp.max(x * jnp.inf)
+
+    x = jnp.arange(1024, dtype=jnp.float32)
+    assert np.isnan(np.asarray(jax.jit(algebra.rewritten(scaled))(x)))
+
+
+def test_a_window_proves_nothing_of_a_value_its_program_proves_no_number():
+    """`sum(tanh(a / b) * c)`, its quotient outside the window a reduction heads (three equations deep):
+    `a / b` may be `0 / 0`, so the program proves `tanh` of it no number and bounds nothing it makes; each
+    window cut from it holds no bound and no finiteness the program does not (`program._declared`: the
+    quotient declared as the program proves it, `terms.Proven`), where the window took its input for a finite
+    real and bounded the tanh, its product and its sum, which a reordering reads (spec alignment, 8993)."""
+    from jax.extend import core as jcore
+
+    def program_of(a, b, c):
+        return jnp.sum(jnp.tanh(a / b) * c)
+
+    closed = jax.make_jaxpr(program_of)(*(jnp.ones(8, jnp.float32) for _ in range(3)))
+    whole = terms.region(closed)
+    windows = program._windows(closed.jaxpr)
+    assert windows
+    proven = fusion.proven_ranges(closed.jaxpr)
+    for window, _ in windows:
+        cut = terms.region(jcore.ClosedJaxpr(window, []), program._declared(window, proven))
+        made = [var for equation in window.eqns for var in equation.outvars]
+        assert [var for var in made if cut.held.get(var) is not None and whole.held.get(var) is None] == []
+        assert [var for var in made if cut.apart[var].finite and not whole.apart[var].finite] == []
+
+
+def test_statics_given_both_ways_are_each_taken_as_given_as_jit_takes_them():
+    """Where both spellings are given, jit takes each as given and infers neither from the other: a count
+    static by name alone and passed by position is traced, and a loop over it is refused. The rewritten
+    function binds its statics by the same inference (`jax._src.api_util.infer_argnums_and_argnames`), so it
+    refuses the same call, where its own union of the two spellings bound the count and ran it; passed by
+    name, the rewritten function is on par with the function as written (check 1)."""
+    def repeated(scale, x, y, a, n):
+        for _ in range(n):
+            x = two_sums(x, y, a)[:, None] * x
+        return scale * two_sums(x, y, a)
+
+    statics = {"static_argnums": 0, "static_argnames": "n"}
+    x, y, a = rows(0, (8, 16), (8, 16), (8, 16))
+    for function in (jax.jit(repeated, **statics), algebra.rewritten(repeated, **statics)):
+        with pytest.raises(jax.errors.TracerIntegerConversionError):
+            function(2.0, x, y, a, 2)
+    rewritten = algebra.rewritten(repeated, **statics)
+    assert_as_exact(jax.jit(lambda x, y, a: rewritten(2.0, x, y, a, n=2)),
+                    jax.jit(lambda x, y, a: repeated(2.0, x, y, a, n=2)),
+                    lambda seed: rows(seed, (8, 16), (8, 16), (8, 16)), "statics bound as jit binds them",
+                    seeds=16)
+
+
+def test_a_product_whose_mode_states_no_rounding_is_factored_by_no_rule():
+    """A rule that factors a product makes another in its mode, bounded by that mode's rounding
+    (`terms.contraction_slack`). A scaled operand's product at the default precision is rewritten; the same
+    product under a dot algorithm given by its own types, whose rounding no source states, is left as
+    written: nothing bounds the product a rule would make, so none fires, where the guards read only the
+    operands' powers and the length and factored it as an ordinary product."""
+    x, y, s = rows(1, (64, 32), (32, 16), (64,))
+
+    def scaled(precision):
+        return lambda x, y, s: jnp.dot(jnp.tanh(x) * jnp.tanh(s)[:, None], jnp.tanh(y), precision=precision)
+
+    assert cheaper_spliced(scaled(None), x, y, s)
+    assert not cheaper_spliced(scaled(jax.lax.DotAlgorithm(np.float32, np.float32, np.float32)), x, y, s)
+
+
+def test_a_saturation_of_no_growth_or_depth_is_refused():
+    """A saturation's limits are each at least one (docs/design/algebra.md 6.6): one of none would stop
+    every region before its first iteration and report it saturated."""
+    for limits in ({"growth": 0, "depth": 4}, {"growth": 64, "depth": 0}):
+        with pytest.raises(ValueError):
+            algebra.Saturation(**limits)
+
+
+def test_two_roots_of_one_shared_product_are_made_once():
+    """Two outputs reading products of a shared operand, `a x + a y` and `a y + a x` (`_shared_products`'s
+    terms, in either order): the pass prices them together as one factored product, and the program it
+    writes makes that product once, the second output the first's value; each traced apart wrote the
+    product twice, so the program computed what extraction priced as shared twice (spec alignment, 8995).
+    Its values are the written program's on par from float64 (check 1)."""
+    def both(a, x, y):
+        a, x, y = jnp.tanh(a), jnp.tanh(x), jnp.tanh(y)
+        return jnp.dot(a, x) + jnp.dot(a, y), jnp.dot(a, y) + jnp.dot(a, x)
+
+    shapes = ((256, 64), (64, 64), (64, 64))
+    written = jax.make_jaxpr(algebra.rewritten(both))(*rows(1, *shapes))
+    assert [equation.primitive for equation in equations(written.jaxpr)].count(jax.lax.dot_general_p) == 1
+    assert_as_exact(jax.jit(algebra.rewritten(both)), jax.jit(both), lambda seed: rows(seed, *shapes),
+                    "two roots of one shared product", seeds=16)
+
+
+def _marked_kinds(closed) -> list:
+    """The kind of every marked call `closed` holds, its bodies' included."""
+    from dew.nn.derivatives import marked_call_p
+
+    return [equation.params["kind"] for equation in equations(closed) if equation.primitive is marked_call_p]
+
+
+def test_an_algebra_span_no_rewrite_crosses_keeps_its_marker():
+    """An Algebra span that no rewrite reaches into (`cumsum(sin(x))`, nothing the rules lower) beside two
+    sums the pass joins elsewhere in the program: the joined sums are spliced, and the span stays one marked
+    call of its kind, as written, where one splice anywhere had opened every span for good (spec alignment,
+    8998, §6.10); the program computes what it computes (check 1)."""
+    from dew.nn.derivatives import Algebra, marked
+
+    def both(x, y, a):
+        kept = marked(Algebra(), lambda x: jnp.cumsum(jnp.sin(x), axis=-1))(x)
+        return kept, two_sums(x, y, a)
+
+    assert cheaper_spliced(lambda x, y, a: both(x, y, a)[1], *rows(14, *SHAPES_MARKED))
+    assert _marked_kinds(jax.make_jaxpr(algebra.rewritten(both))(*rows(14, *SHAPES_MARKED))) == [Algebra()]
+    assert_as_exact(jax.jit(algebra.rewritten(both)), jax.jit(both), lambda seed: rows(seed, *SHAPES_MARKED),
+                    "a span no rewrite crosses beside joined sums", seeds=8)
+
+
+EXACT_ON_UNBOUNDED = """
+import json
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from egglog import eq, i64, rule, union, var
+
+from dew import algebra
+from dew.algebra import rules
+from dew.algebra.terms import Term
+
+
+def twice(x):
+    return jnp.abs(jnp.abs(x))
+
+
+x = jnp.asarray(np.random.default_rng(0).standard_normal((5, 38)), jnp.float32)
+closed = jax.make_jaxpr(twice)(x)
+
+
+def magnitudes():
+    return sum(equation.primitive.name == "abs" for equation in algebra.rewritten_program(closed).jaxpr.eqns)
+
+
+before = magnitudes()
+value, root, inner, outer = var("value", Term), var("root", Term), var("inner", i64), var("outer", i64)
+once = rule(eq(value.unary("abs", inner).unary("abs", outer)).to(root)).then(
+    union(root).with_(value.unary("abs", inner)))
+family = rules.RuleFamily("a magnitude's magnitude", (once,), (twice, jnp.abs, None))
+rules.register(rules.Rules.declared("registered exact", "exact", (family,), "a test's"))
+print(json.dumps({"before": before, "after": magnitudes()}))
+"""
+"""A process that rewrites a program of a magnitude's magnitude over an operand nothing bounds, registers an
+exact set that reads it as the magnitude, and rewrites it again."""
+
+
+def test_a_registered_exact_rule_rewrites_a_window_of_values_nothing_bounds():
+    """An exact rule reads no bound, so it fires in a window whose values have none: a registered exact set
+    that reads `abs(abs(x))` as `abs(x)` leaves one magnitude of the two over an input the program states no
+    range of. The pass left every such window as traced, whatever sets were admitted, because no reordering
+    rule could fire in it (`rules.reorderable`)."""
+    done = subprocess.run([sys.executable, "-c", EXACT_ON_UNBOUNDED], capture_output=True, text=True,
+                          check=True, env={**os.environ, "JAX_PLATFORMS": "cpu"})
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == {"before": 2, "after": 1}

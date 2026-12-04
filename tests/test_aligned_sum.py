@@ -938,3 +938,28 @@ def test_a_compensated_sums_levels_merge_where_the_near_one_cancels_to_a_small_r
     np.testing.assert_array_equal(found, np.float32(-(2.0 ** -119) + 2.0 ** -126))
 
 
+def test_a_compensated_aligned_sum_over_terms_of_two_formats_is_one_sum():
+    """`aligned_sum(compensated=True)` over a float64 term and a float32 one under unit weights is 2 in
+    float64:
+    every product aligned under one shift, the widest format's (a tabled step's weights' tangent under its
+    head's review: each lifted to its own format's top, the float32 product read 2^-896 of its value, 1)."""
+    with jax.enable_x64(new_val=True):
+        terms = [(jnp.ones((1,), jnp.float64), jnp.float32(1.0)),
+                 (jnp.ones((1,), jnp.float32), jnp.float32(1.0))]
+        found = aligned_sum(terms, compensated=True)
+    assert found.dtype == jnp.float64
+    np.testing.assert_array_equal(np.asarray(found), np.full((1,), 2.0))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_a_compensated_sum_rounds_a_subnormal_result_by_what_its_first_rounding_left(dtype):
+    """The product (1 + 2^-m)(1 - 2^-(m+1)) rounds to 1 with a positive residual. Scaling it
+    to half a subnormal must round its magnitude up, not to zero, including on the negative side."""
+    limits = np.finfo(dtype)
+    with jax.enable_x64(new_val=dtype == np.float64):
+        term = (jnp.asarray([1, -1], dtype) * dtype(1 + 2.0 ** -limits.nmant),
+                jnp.asarray(1 - 2.0 ** -(limits.nmant + 1), dtype))
+        power = [jnp.int32(limits.minexp - limits.nmant - 1)]
+        found = np.asarray(aligned_sum([term], powers=power, compensated=True))
+    word = np.dtype(f"uint{limits.bits}")
+    np.testing.assert_array_equal(found.view(word), np.array([1, (1 << (limits.bits - 1)) | 1], word))
