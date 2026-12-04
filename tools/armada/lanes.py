@@ -324,12 +324,22 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
     measures = ci.lane_measures(python, units, held, token)
     # No less than its programs' need, nor below it.
     prepared = ci.gpu_measures.prepared_needs(python, tests, ci.tier_wire())
+    # The per-unit process pool is not the entire job allowance; keep the separate reservation for its
+    # children. The outer scheduler retained both, even when this GPU's own cache has no such record.
+    carried = ci.gpu_measures.carried_needs()
+    floors = {name: carried.get(ci.grading.owning(file), (0.0, 0.0)) for name, (file, _, _) in units.items()}
+    minimum = {name: max(prepared.get(name, 0.0), floors[name][1]) for name in tests}
     unheld = ci.gpu_measures.unschedulable(prepared, budget, float(ci.WHOLE_GPU) * total, held)
+    for name in tests:
+        if name not in unheld and minimum[name] > budget:
+            unheld[name] = (f"unschedulable on {held}: the measured unit and its children need "
+                            f"{minimum[name] / 2 ** 30:.2f} GiB, past this lane's {budget / 2 ** 30:.2f} GiB")
     ci.filed_needs(python, units, prepared, unheld, held, token)
     tests = [name for name in tests if name not in unheld]
-    needed = {name: ci.gpu_needs(measures[name], budget, prepared.get(name, 0.0)) for name in tests}
+    needed = {name: ci.gpu_needs(measures[name], budget, max(prepared.get(name, 0.0), floors[name][0]))
+              for name in tests}
     shares = {name: share for name, (share, _) in needed.items()}
-    holds = {name: held for name, (_, held) in needed.items()}
+    holds = {name: max(hold, floors[name][1]) for name, (_, hold) in needed.items()}
     short = ci.gpu_measures.measured_short({name: measures[name] for name in tests}, budget)
     # Before any test writes under tests/, the inputs every file's key hashes.
     common = ci.lane_inputs(python)

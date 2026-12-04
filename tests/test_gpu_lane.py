@@ -235,6 +235,29 @@ def overlapping(runs: list[list[str]]) -> int:
     return max(sum(began <= moment < ended for began, ended in spans) for moment, _ in spans)
 
 
+def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_files(ci, tmp_path, monkeypatch,
+                                                                                      cache_worker):
+    url, stored, _ = cache_worker
+    names = gpu_lane_at(tmp_path, monkeypatch, url, 2)
+    interpreter(tmp_path, "3.12")
+    fetcher(tmp_path)
+    gib = 2 ** 30
+    for name in names:
+        key = ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class())
+        stored["/" + key] = json.dumps({"key": None, "depends": [name], "peak": gib, "shares": 0, "pools": 0}).encode()
+    monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({name: [8 * gib, 25 * gib] for name in names}))
+    out = tmp_path / "verdict.json"
+    assert ci.gpu_lane("3.12", names, out, cache="off", processes=2, deadline=600.0) == 0
+    runs = [lane_runs(tmp_path, Path(name).stem)[0] for name in names]
+    assert [float(share) for share, *_ in runs] == [0.1, 0.1]  # 8 GiB of the GPU's 80 GiB
+    assert overlapping(runs) == 1  # the two 25-GiB reservations do not fit the 40-GiB lane together
+    monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({names[0]: [8 * gib, 50 * gib]}))
+    assert ci.gpu_lane("3.12", names[:1], out, cache="off", processes=2, deadline=600.0) == 0
+    row, = json.loads(out.read_text())["rows"]
+    assert row["exitCode"] != 0 and "measured unit" in row["output"]
+    assert len(lane_runs(tmp_path, Path(names[0]).stem)) == 1
+
+
 def test_a_gpu_lane_runs_each_file_in_a_process_of_its_own_within_its_memory_share(
         ci, tmp_path, monkeypatch, cache_worker):
     """The GPU lane runs each file once, in a process of its own. A file no
