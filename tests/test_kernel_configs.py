@@ -860,7 +860,8 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
     with ThreadPoolExecutor(8) as pool:
         values = list(pool.map(produce, range(128)))
     files = tmp_path / "compile-cache-outbox" / compile_evidence.PREFIX
-    assert [json.loads((files / f"{i:064x}").read_bytes())["text"] for i in range(128)] == [x.text for x in values]
+    kept = [json.loads((files / f"{i:064x}").read_bytes())["text"] for i in range(128)]
+    assert kept == [x.text for x in values]
     assert (writer.queued, writer.skipped) == (128, 0)
 
 
