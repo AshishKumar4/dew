@@ -281,6 +281,34 @@ def halves(spans: template.KeySpans, half: int) -> tuple[template.KeySpans, temp
                                 key_ids=None if ids is None else ids[:, half:], keys=spans.keys - half))
 
 
+def test_hooks_are_a_pytree_whose_values_a_compiled_call_takes():
+    """A compiled call takes the hooks as its argument: new parameter and state values in the same structure
+    (the state's static marks its own, `Initial.valueless`) run the one program it traced, and their
+    gradients flow back into a `Hooks` of the same structure. Traced once whatever the call first imports
+    (row 6133: tokamax made its JAX user contexts as the template's first call imported it, mid-trace, so
+    the second call missed the first's cache and traced again)."""
+    queries, keys = geometry(CASES["causal-window"])
+    spans = template.spans(queries, keys, ROWS, **arguments(CASES["causal-window"]))
+    query, key, value = drawing(queries, keys)(0)
+    traces = []
+
+    def attend(hooks):
+        traces.append(hooks)
+        return template.reference(query, key, value, spans, hooks)
+
+    compiled = jax.jit(attend)
+    alibi = hooks_of(HOOKS["softcap-sinks-alibi"], queries)
+    # Every value doubled, the structure and each leaf's type the hooks' own.
+    steeper = jax.tree.map(lambda leaf: 2 * leaf, alibi)
+    outputs = compiled(alibi), compiled(steeper)
+    assert len(traces) == 1
+    assert not np.array_equal(np.asarray(outputs[0]), np.asarray(outputs[1]))
+    grads = jax.grad(lambda hooks: jnp.sum(attend(hooks)))(alibi)
+    assert jax.tree.structure(grads) == jax.tree.structure(alibi)
+    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(grads))
+    assert np.abs(np.asarray(grads.score.sides[0].value)).sum() > 0
+
+
 CORE_CASES = {
     "causal": ((3, 3), {"causal": True}, [[1, 0, 0], [1, 1, 0], [1, 1, 1]]),
     "a window of two either side": ((4, 4), {"sliding_window": 2},

@@ -12,6 +12,7 @@ import contextvars
 import dataclasses
 import functools
 import hashlib
+import importlib
 import importlib.metadata
 import json
 import logging
@@ -607,6 +608,18 @@ def unintercepted[**Arguments, Result](function: Callable[Arguments, Result]) ->
 INTERCEPTED = _context(default_value=False)
 """Whether Dew installed a layer interceptor in this trace: adapters, input QDQ and Qwix retain
 their individual projection calls. This is independent of Qwix's arithmetic trace key above."""
+
+
+def _tokamax_contexts() -> None:
+    """tokamax's own JAX user contexts, its config options' and its autotuning cache overlay's
+    (tokamax/_src/config.py `_ConfigOption`, tokamax/_src/ops/op.py `AUTOTUNING_CACHE_OVERLAY_JAX_CONFIG`),
+    made here beside Dew's as tokamax is imported: where a kernel's first launch imported it, it made them
+    mid-trace, so every program traced before it missed its cache and traced again (row 6133), and JAX
+    makes a user context only beside no other JAX call. About 1.3 s of `import dew` (row 5556's cost)."""
+    importlib.import_module("tokamax._src.ops.op")
+
+
+_tokamax_contexts()
 
 
 def keeps_picks() -> bool:
