@@ -64,3 +64,62 @@ def test_a_keyed_pin_never_traces_a_grouped_epilogue_at_a_tiles_rows(route):
           tuning.pinned({(grouped_triton.Gmm(), "elsewhere"): 0})):
         actual = jax.jit(product)(x, w)
     np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
+def _plus_first_row(v):
+    """Not row-local: every row reads the first one."""
+    return v + v[:1]
+
+
+def _centred(acc):
+    """Not column-local: every column reads its row's largest."""
+    return acc - acc.max(axis=1, keepdims=True)
+
+
+def _small_ints(shape, seed: int):
+    return jnp.asarray(np.random.default_rng(seed).integers(-3, 4, shape), jnp.bfloat16)
+
+
+@pytest.mark.parametrize("route", ["mosaic", "triton"])
+@pytest.mark.parametrize("hooked", ["prologue", "epilogue"])
+def test_a_hook_reading_another_row_is_xlas_on_a_named_route(hooked, route):
+    """A grouped call of groups [7, 65] whose prologue or epilogue reads another row (`v + v[:1]`), the
+    template named on an H100 (interpreted): its output and both gradients bitwise XLA's whole program's,
+    where a tile computing the hook at its own rows (its group's first row rounded down) gave other rows
+    (row 13734)."""
+    x, w = _small_ints((72, 64), 3), _small_ints((2, 64, 128), 4)
+    sizes = jnp.asarray([7, 65], jnp.int32)
+    cotangent = jnp.asarray(np.random.default_rng(5).integers(-2, 3, (72, 128)), jnp.float32)
+
+    def loss(x, w):
+        out = gemm.gemm(x, w, sizes, out_dtype=jnp.float32, interpret_on_cpu=True,
+                        **{hooked: Hook(_plus_first_row, ())})
+        return jnp.sum(out * cotangent), out
+
+    results = {}
+    for name in (route, "xla"):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul=name):
+            results[name] = jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(x, w)
+    for got, want in zip(jax.tree.leaves(results[route]), jax.tree.leaves(results["xla"]), strict=True):
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
+
+
+@pytest.mark.parametrize("route", ["mosaic", "triton"])
+def test_a_dense_epilogue_reducing_across_its_columns_is_xlas_on_a_named_route(route):
+    """A dense 192 x 64 product of 384 columns whose epilogue subtracts each row's largest
+    (`acc - acc.max(axis=1)`), the template named on an H100 (interpreted): its output and both gradients
+    bitwise XLA's, where its column tiles each took their own largest (49152 of 73728 entries apart,
+    row 15063)."""
+    x, w = _small_ints((192, 64), 1), _small_ints((64, 384), 2)
+    cotangent = jnp.asarray(np.random.default_rng(6).integers(-2, 3, (192, 384)), jnp.float32)
+
+    def loss(x, w):
+        out = gemm.gemm(x, w, None, epilogue=Hook(_centred, ()), out_dtype=jnp.float32, interpret_on_cpu=True)
+        return jnp.sum(out * cotangent), out
+
+    results = {}
+    for name in (route, "xla"):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul=name):
+            results[name] = jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(x, w)
+    for got, want in zip(jax.tree.leaves(results[route]), jax.tree.leaves(results["xla"]), strict=True):
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
