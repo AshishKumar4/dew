@@ -1434,9 +1434,15 @@ jaxlib==0.12.2.post7 ; (os_name != 'nt' and sys_platform == 'darwin') or (sys_pl
     #   qwix
     #   tokamax
 jaxlib==0.12.2.post9 ; sys_platform == 'linux' \
+    --hash=sha256:07e408e76d0d3797c57e2f41a6441620644f8ac835fff9546f7e0b69b30cf803 \
+    --hash=sha256:1d64afc6ebbf14debd0d0eec6b0a53e385e091239ad4e288f787d3119baff910 \
+    --hash=sha256:1dff7a39d351453eb2f20de424f433b4e064ef9a4c6915e58836939973832b98 \
     --hash=sha256:27d7745370f9046a6dfca6b7c60a27723c871cc5e6b222f3c1ded89a0ca1d87b \
+    --hash=sha256:4e5a5191b3e28698b294342a4fec554073a2342e6df503966900f4b41f3dda66 \
     --hash=sha256:5ca69ee7328bf936250fe7b3e44eede4714a79eb7388242f7f090d799157e263 \
+    --hash=sha256:bac05693d18ef2eebcd6616202628e010826893325dd2075d2a7b2794c9954bf \
     --hash=sha256:d2a263b708ac2b214d4e1618c610cdbd9c8babd9f5491e561bdc6698206a017f \
+    --hash=sha256:d4f9ab0b6bfc9d92b85e418fa78cad8b216311aeaf57ee5aaae6af631272d44c \
     --hash=sha256:de8cec4568072224a96dc48cc0336d1888fcc411d3346805cdb61f78239e8df4 \
     --hash=sha256:e06453a70f61e51689baa81aef421d990cb47a39bf0528c9a201b2bdbd572d6b \
     --hash=sha256:fc8e49da71272c834fdcba011617d548c2f83f4fd23e322477fbd5080e267d05
