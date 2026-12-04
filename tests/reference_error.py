@@ -1750,11 +1750,11 @@ def assert_moves(original_fn, changed_fn, draw, label: str, *, seeds: int, truth
     """A change that must move the result beyond rounding (a sensitivity check): over check 1's draws
     (`assert_as_exact`), some leaf of `changed_fn` sits further from the original's float64 run than
     PARITY times `original_fn`'s own rounding, by the lower end of its pooled ratio's interval, so a
-    change rounding could account for passes at a nominal 5e-4 at most over its leaves and both stages
+    change rounding could account for passes at a nominal 5e-4 at most over its leaves and both its stages
     (`_moved`). The truth is `original_fn` on the inputs widened to float64, or `truth_fn`, which must be
     the original's own float64 semantics (an output dtype it closes over), never another computation's.
-    A leaf the original holds exactly moves on any departure from it. Two pre-declared stages, as check
-    1's: at `seeds`, then, where no leaf moved, REDRAW times as many further seeds; still unmoved, it
+    A leaf the original holds exactly moves on any departure from it. Two pre-declared stages of its own:
+    at `seeds`, then, where no leaf moved, REDRAW times as many further seeds; still unmoved, it
     fails, or is Inconclusive where a leaf's interval still reaches above PARITY. Where the change is
     structural and the alternative is bitwise identity (another seed, another mask), exact inequality
     says enough and this is not needed."""
@@ -2126,7 +2126,7 @@ def indexed_recording(stored, site: str, seeds: int, *, inputs_of=None, truth_fn
 
     With `leaves`, the recording is read for those leaves alone (`_of_leaves`): a site whose leaves are
     judged in groups, each its own test, reads each group so, its Dew arm and truth giving that group's
-    leaves. Check 1 judges every leaf on its own tails, so a group draws its second stage on its own
+    leaves. Check 1 judges every leaf on its own tails, so a group draws its later looks on its own
     leaves' account alone, which looks at a passing leaf no more often than the whole site would."""
     if leaves is not None:
         stored = _of_leaves(stored, site, leaves)

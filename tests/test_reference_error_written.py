@@ -78,12 +78,13 @@ def test_a_reference_compiled_without_ynnpacks_fusions_is_held_as_written_too():
                         seeds=8)
 
 
-def test_a_written_comparisons_bound_decides_its_own_second_stage():
-    """A ratio between PARITY and its square (Dew's squared errors twice the reference's, a stable 2 in
-    RMS ratio terms by its log) passes the comparison as written at its first stage, its factors squared
-    (`needs_second_stage`'s and `_staged`'s `power`), where the plain comparison's bound draws the second
-    stage: the written comparison's own bound decides its stage, never the plain one's (head review)."""
-    from dew.parity import NO_ZERO_ROWS, PARITY, _Draws, _staged, needs_second_stage
+def test_a_written_comparisons_bound_decides_its_own_look():
+    """A ratio between PARITY and its square (a stable one in RMS ratio terms by its log) passes the
+    comparison as written at its first look, its factors squared (`staged_site`'s `powers`), where the plain
+    comparison's bound fails it there: the written comparison's own bound decides where it stops, never the
+    plain one's (head review)."""
+    from dew.parity import NO_ZERO_ROWS, PARITY, _Draws, staged_site
+    from dew.parity_stages import looks
 
     ratio = (PARITY + PARITY ** 2) / 2
 
@@ -93,7 +94,8 @@ def test_a_written_comparisons_bound_decides_its_own_second_stage():
         return _Draws(["leaf"], np.full((count, 1), 2 * np.log(ratio)), np.zeros((count, 1)),
                       np.zeros((count, 1, 2)), [[NO_ZERO_ROWS]] * count, np.ones((count, 1), bool), (0,))
 
-    assert needs_second_stage(drawn(0, 64), "plain") and not needs_second_stage(drawn(0, 64), "written",
-                                                                                 power=2)
-    assert _staged(drawn, 64, "written", power=2)[2] == 1
+    ((over, _),), _, _ = staged_site([drawn], 64, ["plain"], [1])
+    assert over
+    ((over, unresolved),), stopped, _ = staged_site([drawn], 64, ["written"], [2])
+    assert not over and not unresolved and stopped == looks(64)[0]
 

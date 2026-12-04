@@ -197,8 +197,8 @@ def _by_class(label: str, references: int, pieces: list) -> dict[str, tuple[Call
 
 def _passes_alone(host: str, drawn_for: Callable, held: int, verdict: Verdict, refused) -> bool:
     """Whether one host class's draws (`_by_class`, `held` of them) pass `verdict`'s check on their own,
-    every draw the class holds judged at once (its verdict's seeds `held`), its labels named with the class
-    (its findings and its stage lines, `_logged`): a class holding fewer than the site's first stage
+    every draw the class holds judged at one look (`staged_site`'s `at`), its labels named with the class
+    (its findings and its stage lines, `_logged`): a class holding fewer than the site's declared seeds
     (`verdict.seeds`), or any draw left undecided past them, does not (row 15169: judged on its first
     stage's prefix, a class passed with a fault on a later draw of its own unread)."""
     if held < verdict.seeds:
