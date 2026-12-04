@@ -76,9 +76,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A correctly rounded fp32 division compiles on a CPU through float64, in a fraction of its software form's
   operations and its correctly rounded results unchanged, and runs eagerly as one program rather than one
   an operation.
-- Dew requires its JAX build 0.12.2.post8, over upstream jax main of 2026-11-30 (version 0.12.2, which no JAX release
-  has yet; 0.12.1.post6 until now), with its jaxlib 0.12.2.post7 on Linux x86_64 and aarch64, macOS arm64 and Windows
-  x86_64 and its CUDA and PJRT plugins 0.12.2.post7 on Linux (post8's native code is post7's). Its fixes are the 0.12.1 builds' eight topics, rebased with their fixes folded in, and
+- Dew requires its JAX build 0.12.2.post9 over upstream JAX main of 2026-11-30. Linux jaxlib and the CUDA/PJRT
+  plugins use post9: Mosaic picks the locked plugin's assembler and libdevice, not the host's other CUDA toolkit.
+  macOS and Windows retain post7 jaxlib until their post9 wheels are available. Its fixes include
   four new ones: in a process driving more than one device, a command buffer's CUDA graph is created with its device
   idle; XLA:CPU's loop-fusion operand budget holds for a fusion pass that may not duplicate alone; XLA:CPU's YNNPACK
   fusion keeps a bfloat16 rounding the program states where excess precision is off; and XLA's deviceless CUB
@@ -643,7 +643,7 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   ports of fla's and mamba_ssm's kernels; the SSD's training takes its port on an A100 and an H100) under the
   default numerics multiplies its fp32 products in one TF32, as fla's and mamba_ssm's own kernels do, where it
   took an fp32 product's accuracy (BF16x6): its state is about 2^13 further from float64 than before, as its
-  upstream's is. A run whose configured precision is above the default (`dew.nn.precision.ACCURATE`'s
+  upstream's is. A run whose configured precision is above the default (`dew.nn.numerics.ACCURATE`'s
   'highest') is declined by the ports and trains on the portable math in IEEE float32, as before.
 
 - `ControlPPOObjective` and `DreamerV3Objective` ignore repeated filler rows (`VALID_ROWS`), draw entropy,
@@ -1281,7 +1281,7 @@ pointer from now on: its 0.1.1 installs nothing and names the index.
   `Precision.HIGHEST`; a model's `precision` field still sets its own. A float32 run on an A100 trained
   2.8 times slower for the pin. A router's logits, a vocabulary head's (the loss's) and a recurrence's
   state products keep IEEE float32 where nothing states a precision, each for its stated reason.
-- One typed record of a run's numerics, `trainer.precision` (`dew.nn.precision.Numerics`), set once
+- One typed record of a run's numerics, `trainer.precision` (`dew.nn.numerics.Numerics`), set once
   and recorded with the run: its dtypes (`Dtypes`: parameters, compute and outputs, Flax's
   `param_dtype` and `dtype`, the usual ones by Lightning's names in `DTYPE_PRESETS`: "bf16-mixed" by
   default, "32-true", "bf16-true", "16-mixed"), its matmul

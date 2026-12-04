@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import abc
 import contextlib
-import contextvars
 import dataclasses
 import functools
 import math
@@ -36,6 +35,7 @@ from typing import TYPE_CHECKING, ClassVar
 import jax
 import jax.numpy as jnp
 
+from dew import _cache
 from dew.nn.kernels.templates import axes
 
 from . import generation, selection, tuning
@@ -2409,8 +2409,8 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     if visible_epilogue and selected.kernel in ('mosaic', 'triton'):
         selected, finish = _output_launch(case.call, selected, arguments, options)
     route = generation.published(selected)
-    if (collected := _WEIGHED.get()) is not None:
-        collected.append((case.call, route.kernel))
+    if (collected := _cache.KERNEL_WEIGHED.value) is not None:
+        collected.found.append((case.call, route.kernel))
     if finish is not None:
         return finish
     if route.kernel == APART.name:
@@ -2423,21 +2423,25 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     return functools.partial(implementation, *bound.args, **bound.kwargs)
 
 
-_WEIGHED: contextvars.ContextVar[list | None] = contextvars.ContextVar('weighed', default=None)
-"""The calls `launched` selects for while `weighed` collects them."""
+class _Weighed:
+    """The calls a `weighed` block collected; hashed by identity, as `dew._cache.KERNEL_WEIGHED` keys on
+    it."""
+
+    def __init__(self) -> None:
+        self.found: list[tuple[base.Call, str]] = []
 
 
 @contextlib.contextmanager
 def weighed() -> Iterator[list[tuple[base.Call, str]]]:
     """Each call traced in the block that `launched` selects for, in order, as its templates' bindings
     (`base.Call`) and the launch it selected (a template's name, 'xla' or `APART`'s): what a pass weighing a
-    region reads of the launches it would make (`fused_gemm.analysis`), whether or not they are built."""
-    found: list[tuple[base.Call, str]] = []
-    token = _WEIGHED.set(found)
-    try:
-        yield found
-    finally:
-        _WEIGHED.reset(token)
+    region reads of the launches it would make (`fused_gemm.analysis`), whether or not they are built. A
+    fresh collection JAX keys its traces on (`dew._cache.KERNEL_WEIGHED`), so a product traced before traces,
+    and is weighed, again: under JAX 0.12.1.post8 a fusion pass's bare product, cached from its first trace,
+    weighed nothing, its residency left unjudged (test_algebra_fusion's neighbour costing a program)."""
+    collected = _Weighed()
+    with _cache.KERNEL_WEIGHED(collected):
+        yield collected.found
 
 
 def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_operands: tuple = (),

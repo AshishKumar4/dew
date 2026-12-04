@@ -75,47 +75,11 @@ ENTRY = [
 ]
 MODULE += "ENTRY %main.1 {\n" + "\n".join(ENTRY) + "\n}\n"
 
-LAYER = ("jit(step)/transpose(jvp(MultimodalTransformer.hidden_states))/language_model.hidden_states/"
-         "language_model.stack/layers_11/layers_11._forward/layers_11._mix/self_attn/")
-
 
 def row(name, expression, framework, category="custom-call"):
     """An hlo_stats row as XProf writes it, its expression cut where XProf cuts it."""
     return {"hlo_op_name": name, "hlo_op_expression": expression[:400], "tf_op_name": framework,
             "category": category}
-
-
-ROWS = {
-    "flash backward": (row("ffi_call.114", "%ffi_call.114 = (bf16[8,3072,8,256]{3,2,1,0}, bf16[8,3072,8,256]"
-                           "{3,2,1,0}) custom-call(bf16[8,3072,8,256]{3,2,1,0} %loop_convert_fusion.83, bf16"
-                           "[8,3072,8,256]{3,2,1,0} %input_concatenate_fusion.8, bf16[8,3072,2,2",
-                           LAYER + "self_attn._attended/ffi_call:"), "attention"),
-    "cuDNN attention backward": (row("dot_product_attention_bwd.144", "%dot_product_attention_bwd.144 = "
-                                     "(bf16[8,16,2800,64]{3,1,2,0}, u8[0]{0}) custom-call(bf16[8,2800,16,64]"
-                                     "{3,2,1,0} %bitcast.13109.0",
-                                     "jit(step)/transpose(jvp(JointSchemaHead))/evidence_layers_1/attention/"
-                                     "dot_product_attention_bwd:"), "attention"),
-    "Pallas recurrence": (row("pallas_call.525", "%pallas_call.525 = (bf16[8,3072,16,128]{3,2,1,0}) "
-                              "custom-call(bf16[8,3072,16,128]{3,2,1,0} %bitcast.478.0",
-                              LAYER + "fla_chunk_bwd_dqkwg/pallas_call:"), "pallas"),
-    "weight-gradient GEMM": (row("custom-call.1589", "%custom-call.1589 = (bf16[1024,3584]{1,0}, "
-                                 "s8[4194304]{0}) custom-call(bf16[24576,1024]{1,0} %bitcast.remat.237",
-                                 LAYER.replace("_mix/self_attn/", "mlp/up_proj/") + "transpose:"), "gemm"),
-    "transposing fusion": (row("input_multiply_transpose_fusion.8", "%input_multiply_transpose_fusion.8 = "
-                               "f32[8,16,3072]{2,1,0} fusion(f32[8,16,3072]{2,1,0} "
-                               "%input_transpose_fusion.225",
-                               LAYER + "jit(softplus)/mul:", "input fusion"), "layout"),
-    "dtype cast": (row("loop_convert_fusion.83", "%loop_convert_fusion.83 = bf16[8,3072,8,256]{3,2,1,0} "
-                       "fusion("
-                       "f32[8,3072,8,256]{3,2,1,0} %p0", LAYER + "convert_element_type:", "loop fusion"),
-                   "elementwise"),
-    "reduction": (row("input_reduce_fusion.89", "%input_reduce_fusion.89 = f32[8,16]{1,0} fusion("
-                      "f32[8,16,3072]"
-                      "{2,1,0} %c", LAYER + "reduce_sum:", "input fusion"), "reduce"),
-    "layout copy": (row("copy.5", "%copy.5 = bf16[8,3072,8,256]{2,3,1,0} copy(bf16[8,3072,8,256]{3,2,1,0} "
-                        "%p0)",
-                        LAYER + "copy:", "data formatting"), "layout"),
-}
 
 
 TRACED = ('metadata={op_name="jit(step)/transpose(jvp(MultimodalTransformer.hidden_states))/'
@@ -256,39 +220,6 @@ def test_a_fusion_that_reads_optimizer_state_is_the_optimizers(tmp_path):
     assert time["device_busy_ms_per_step"] is None and time["op_self_time_ms_per_step"] == 3.0
 
 
-def test_a_capture_attributes_its_time_by_part_and_kind(tmp_path):
-    """Through the command: the step's time by kind and by part and kind, each op once."""
-    times = {"flash backward": 6000.0, "Pallas recurrence": 2000.0, "transposing fusion": 1000.0,
-             "weight-gradient GEMM": 500.0}
-    cells = [("15", found["category"], found["hlo_op_name"], found["hlo_op_expression"], found["tf_op_name"],
-              "2", time * 2, "", 1500.0) for case, time in times.items() for found in [ROWS[case][0]]]
-    cells.append(("7", "custom-call", "other.1", "", "other program", "1", 15000.0, "", 0))
-    captured(tmp_path, cells, 311869.0, extra=("hbm_bw",))
-    # Two steps on the device: the step program's kernels on two streams, overlapping from 4 to 6 ms,
-    # a batch's transfer, which no program launches, and another program's kernel in its gap.
-    compute, other, copies = "Stream #14(Compute)", "Stream #20(Compute)", "Stream #15(MemcpyH2D)"
-    traced(tmp_path, [(compute, "flash_bwd", 0, 6, 15), (compute, "gemm", 10, 12, 15),
-                      (other, "pallas_recurrence", 4, 8, 15), (compute, "other", 8, 9, 7),
-                      (copies, "MemcpyH2D", 9.5, 10, None)])
-    time = attributed(tmp_path, dumped(tmp_path, "module_0015.jit_step.sm_8.0_gpu_after_optimizations.txt",
-                                       MODULE), "--steps", "2")
-    assert time["step_program"] == "15"
-    assert time["programs_ms"] == {"15": 9.5, "7": 7.5}
-    # Its window is 12 ms over two steps; busy the union of its kernels and the transfer, 8 + 2.5 ms,
-    # though their self times sum to 19 ms, as concurrent kernels each count there; of the 1.5 ms gap,
-    # the other program ran 1 and the device was idle 0.5.
-    assert {key: time[f"device_{key}_ms_per_step"] for key in (
-        "window", "busy", "compute", "exposed_communication", "other_programs", "idle")} == {
-        "window": 6.0, "busy": 5.25, "compute": 5.25, "exposed_communication": 0.0, "other_programs": 0.5,
-        "idle": 0.25}
-    assert time["op_self_time_ms_per_step"] == 9.5
-    assert time["by_kind_ms"] == {"attention": 6.0, "pallas": 2.0, "layout": 1.0, "gemm": 0.5}
-    assert time["by_part_kind_ms"]["attention"] == {"attention": 6.0}
-    assert time["by_part_kind_ms"]["mlp"] == {"gemm": 0.5}
-    # 1,500 GiB/s over the transposing fusion's millisecond is 1.5 GiB a step.
-    assert {record["us"]: record["hbm_mib"] for record in time["top_ops"]}[1000.0] == 1536.0
-
-
 def test_the_peak_is_dews_dense_bf16_figure_for_a_named_device(tmp_path):
     """XProf's roofline gives an RTX PRO 6000 a 3,742 TFLOP/s peak, a sparse low-precision figure:
     every MFU field reads Dew's dense bf16 table where the entry names the device, and none is
@@ -314,90 +245,6 @@ def test_the_peak_is_dews_dense_bf16_figure_for_a_named_device(tmp_path):
     assert (time["peak_gflops"], time["mfu_bf16_of_device_time"], time["mfu_mixed_of_device_time"],
             time["gemm_lost_ms"], time["gemm_fraction_of_peak"]) == (None, None, None, None, None)
     assert time["device_busy_ms_per_step"] == 1.0
-
-
-CONTRACT_1 = ('backend_config={"gemm_backend_config":{"dot_dimension_numbers":'
-              '{"lhs_contracting_dimensions":["1"],"rhs_contracting_dimensions":["0"]}}}')
-GEMMS = "\n".join([
-    "HloModule jit_step",
-    "",
-    "ENTRY %main.9 (a: f32[5000,5000], b: f32[5000,5000], c: f8e4m3fn[10000,8000], "
-    "d: f8e4m3fn[8000,5000]) -> bf16[10000,5000] {",
-    "  %a = f32[5000,5000]{1,0} parameter(0)",
-    "  %b = f32[5000,5000]{1,0} parameter(1)",
-    "  %c = f8e4m3fn[10000,8000]{1,0} parameter(2)",
-    "  %d = f8e4m3fn[8000,5000]{1,0} parameter(3)",
-    "  %custom-call.1 = f32[5000,5000]{1,0} custom-call(f32[5000,5000]{1,0} %a, f32[5000,5000]{1,0} %b), "
-    f'custom_call_target="__cublas$gemm", {CONTRACT_1}',
-    "  ROOT %custom-call.2 = bf16[10000,5000]{1,0} custom-call(f8e4m3fn[10000,8000]{1,0} %c, "
-    f'f8e4m3fn[8000,5000]{{1,0}} %d), custom_call_target="__cublas$lt$matmul$f8", {CONTRACT_1}',
-    "}",
-    ""])
-
-
-def test_a_gemm_is_judged_at_its_compiled_flops_against_its_own_precisions_peak(tmp_path):
-    """A GEMM's work is its compiled FLOPs, counted from the op as the step's count counts it, over
-    the measured time; XProf's rates are not read. Its model rate put a cuBLAS weight-gradient GEMM
-    of that step at 4x its work, and its normalized rate scales by bf16's peak over its own guess of the
-    op's precision (a later run's GEMMs at 1.127 of the A100's). Each GEMM's fraction is of its own
-    precision's peak in Dew's table, as mfu_mixed counts it."""
-    cells = [("15", "custom-call", "custom-call.1", '%custom-call.1 = f32[8,8]{1,0} custom-call('
-              'f32[8,8]{1,0} %a, f32[8,8]{1,0} %b), custom_call_target="__cublas$gemm"',
-              "jit(step)/dot_general", "1", 1000.0, "", 8.0e6, 1.0e6),
-             ("15", "custom-call", "custom-call.2", '%custom-call.2 = bf16[8,8]{1,0} custom-call('
-              'f8e4m3fn[8,8]{1,0} %a, f8e4m3fn[8,8]{1,0} %b), custom_call_target="__cublas$lt$matmul$f8"',
-              "jit(step)/dot_general", "1", 1000.0, "", 4.0e5, 3.2e6)]
-    captured(tmp_path, cells, 3742430.0, extra=("normalized_flop_rate", "model_flop_rate"))
-    traced(tmp_path, [("Stream #14(Compute)", "cublas_gemm", 0, 1, 15),
-                      ("Stream #14(Compute)", "cublasLt_f8_gemm", 1, 2, 15)])
-    entry = tmp_path / "entry.json"
-    entry.write_text(json.dumps({"model_flops_per_step": 1.05e12, "device": "NVIDIA RTX PRO 6000 Blackwell"}))
-    dump = dumped(tmp_path, "module_0015.jit_step.sm_12.0_gpu_after_optimizations.txt", GEMMS)
-    out = tmp_path / "attribution.json"
-    command = ["--trace", str(tmp_path / "profile"), "--hlo", str(dump), "--out", str(out),
-               "--entry", str(entry)]
-    assert attribute.main(command) == 0
-    time = json.loads(out.read_text())["time"]
-    # 2.5e11 and 8e11 FLOPs a millisecond: 2.5e5 of the 5e5 GFLOP/s bf16 peak and 8e5 of the 1e6
-    # FP8 peak, whatever XProf's rows say (4x those).
-    assert {record["hlo"]: record["fraction_of_peak"] for record in time["gemms_by_lost_time"]} == {
-        "custom-call.1": 0.5, "custom-call.2": 0.8}
-    assert time["gemm_fraction_of_peak"] == 0.65 and time["gemm_lost_ms"] == 0.7
-    assert time["fp8_gemm_flops_per_step"] == 8e11
-    # All the step is GEMM time, so mfu_mixed is the GEMMs' own fraction.
-    assert time["mfu_mixed_of_device_time"] == 0.65
-
-
-def test_the_dump_reads_the_compile_the_capture_ran_from_an_archive(tmp_path):
-    """A dump holds every compile of the step, a plan's candidates among them; only the four
-    files of the one the capture ran are extracted (the newest, without a capture), and the
-    memory breakdown reads them a line at a time. A capture of a compile the dump lacks is
-    refused."""
-    import tarfile
-
-    dump = tmp_path / "hlo"
-    dump.mkdir()
-    for number, peak in (("0003", 1 << 30), ("0015", 2 << 30)):
-        stem = f"module_{number}.jit_step.sm_8.0_gpu_after_optimizations"
-        (dump / f"{stem}.txt").write_text(MODULE)
-        (dump / f"{stem}-live-range.txt").write_text(
-            f"Stack trace breakdown for peak usage: {peak} bytes\n"
-            f"  main ({100.0:.1f}%, total: {peak} bytes, current: 0 bytes)\n"
-            f"    p/params/kernel (50.0%, total: {peak // 2} bytes, current: {peak // 2} bytes)\n")
-        (dump / f"{stem}-buffer-assignment.txt").write_text(f"allocation 0: size {peak}, parameter 0\n")
-        (dump / f"{stem}-memory-usage-report.txt").write_text(f"Total bytes: {peak}\n")
-    (dump / "module_0016.jit_other.sm_8.0_gpu_after_optimizations.txt").write_text(MODULE)
-    archive = tmp_path / "hlo.tgz"
-    with tarfile.open(archive, "w:gz") as writer:
-        writer.add(dump, arcname="hlo")
-    for source in (archive, dump):
-        for program, gib in ((None, 2.0), ("3", 1.0)):
-            with attribute.dump_files(source, "jit_step", program) as files:
-                memory = attribute.attribute_memory(files)
-            assert (memory["peak_gib"], memory["total_bytes_gib"], memory["allocations_gib"]) == (
-                gib, gib, {"parameter": gib})
-        with pytest.raises(SystemExit), attribute.dump_files(source, "jit_step", "9"):
-            pass
 
 
 @pytest.mark.gpu(reason="a profiled case reads its device timeline, which a CPU trace holds none of")

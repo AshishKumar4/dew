@@ -425,10 +425,16 @@ KERNEL_ROUTES = _context(())
 into: JAX keys its trace caches on their identities, as on `KERNEL_SEEN`'s, so a trace cached before
 traces, and reports its routes, again."""
 
-RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
-"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX keys its trace caches on their
-values' identities so a cached trace records again, and the program is the same under any of them, as
-the persistent cache's key reads none."""
+KERNEL_WEIGHED = _context(None)
+"""The collection a `dew.nn.kernels.grouped_matmul.weighed` block records the calls a dispatch selects for
+into: JAX keys its trace caches on its identity, as on `KERNEL_SEEN`'s, so a product traced before (a
+fusion pass's bare product, weighed for its residency) traces, and records, again, and a trace in another
+thread records into it too (`carried`)."""
+
+RECORDING = (KERNEL_SEEN, KERNEL_ROUTES, KERNEL_WEIGHED)
+"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`, `KERNEL_WEIGHED`): JAX keys its trace
+caches on their values' identities so a cached trace records again, and the program is the same under any
+of them, as the persistent cache's key reads none."""
 
 
 @contextlib.contextmanager
@@ -478,11 +484,11 @@ trace within another's is that draw's (row 12092)."""
 
 NUMERICS = _context(None)
 """The run's numerics `dew.nn.kernels.generation.run_precision` holds in this thread
-(`dew.nn.precision.Numerics`, None outside any), keyed on as `KERNEL_TUNES` is, so a program traced under one
+(`dew.nn.numerics.Numerics`, None outside any), keyed on as `KERNEL_TUNES` is, so a program traced under one
 run's numerics, its outputs' dtype and its ops' forms, traces again under another's."""
 
 PROJECTION_ROLE = _context(None)
-"""The role of the projections a trace is in (`dew.nn.precision.projection_role`), None outside any, keyed on
+"""The role of the projections a trace is in (`dew.nn.numerics.projection_role`), None outside any, keyed on
 as `NUMERICS` is: the run's low-precision recipe reads it as a projection traces (`recipe_role`), so a
 projection jitted under one role (an MLP's, which the recipe takes) traces again under another's (a
 router's, which it keeps)."""

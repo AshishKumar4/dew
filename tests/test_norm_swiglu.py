@@ -12,6 +12,7 @@ distance from float64, not bitwise XLA agreement. Forwards retain each
 model's cast sites.
 """
 
+import dataclasses
 import functools
 import math
 
@@ -724,6 +725,23 @@ def test_large_swiglu_cotangent_is_scaled_by_up_before_the_silu_pull(packed):
         _, reference = jax.vjp(lambda x: jax.nn.silu(x) * up.astype(jnp.float64), gate.astype(jnp.float64))
         (expected,) = reference(dy.astype(jnp.float64))
     np.testing.assert_array_equal(dg, expected.astype(jnp.bfloat16))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_the_accurate_swiglu_gate_gradient_holds_where_the_cotangent_times_up_overflows(packed):
+    """Row 15166: under the accurate numerics the gate's gradient at gate = 0, up = 2 and dy = 2^127 is its
+    finite 2^127, where `dy * up` (the reference's order, the default's) overflows first."""
+    gate = jnp.zeros((1, 32), jnp.bfloat16)
+    up = jnp.full_like(gate, 2.0)
+    dy = jnp.full_like(gate, 2.0 ** 127)
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms="accurate")):
+        if packed:
+            _, pull = jax.vjp(fused_packed(), jnp.stack((gate, up), axis=-2))
+            dg = pull(dy)[0][..., 0, :]
+        else:
+            _, pull = jax.vjp(fused_swiglu(), gate, up)
+            dg, _ = pull(dy)
+    np.testing.assert_array_equal(dg, jnp.full_like(gate, 2.0 ** 127))
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16, jnp.float16])

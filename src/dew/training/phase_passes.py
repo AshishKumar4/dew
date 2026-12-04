@@ -555,7 +555,8 @@ def numerics_record() -> dict[str, JSON]:
     where JAX's is unset, in place of the precision they declare, which names one only beside JAX's own
     setting: "default" and "highest" under JAX's "highest" compute alike (row 13708)."""
     from dew.nn.kernels import generation
-    from dew.nn.precision import Numerics, effective_precision, precision_names
+    from dew.nn.numerics import Numerics
+    from dew.nn.precision import effective_precision, precision_names
     from dew.registry import to_record
 
     numerics = to_record(generation.numerics(), Numerics)
