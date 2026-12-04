@@ -568,8 +568,16 @@ def test_a_sites_cost_counts_what_its_draws_paid_once_with_its_setup(ci):
         drawn((5, 6), 60.0, 310.0, first=310.0, compiled=300.0, weighing=0.0),
         # A weighed task of four units: 30 s of weighing, a first draw of 40 s and three later of 10 s.
         drawn((20, 24), 50.0, 100.0, first=40.0, compiled=25.0, weighing=30.0)], units=20)
-    assert found == {"task.setup": 350.0, "task.unit": 10.0, "task.weighed_unit": 10.0, "task.unit-0-5": 10.0,
-                     "task.unit-5-6": 10.0, "task.weighed_unit-20-24": 10.0}
+    # Its weighed check's setup its own: 50 s before its draws and what they paid once, 30 s more than a
+    # later draw's 10 s and its 30 s of weighing.
+    assert found == {"task.setup": 355.0, "task.weighed_setup": 110.0, "task.unit": 10.0,
+                     "task.weighed_unit": 10.0, "task.unit-0-5": 10.0, "task.unit-5-6": 10.0,
+                     "task.weighed_unit-20-24": 10.0}
+    weighed = ci.costs.recorded("task", found, weighed=True)
+    assert (weighed.setup, ci.costs.recorded("task", found, weighed=False).setup) == (110.0, 355.0)
+    # Timed before a weighed check's setup was its own, it costs the site's.
+    earlier = {"task.setup": 355.0, "task.weighed_unit": 10.0}
+    assert ci.costs.recorded("task", earlier, weighed=True).setup == 355.0
     alone = ci.costs.timed("task", [drawn((0, 1), 60.0, 310.0, first=310.0, compiled=310.0, weighing=0.0)],
                            units=20)
     assert alone == {"task.setup": 60.0, "task.unit": 310.0, "task.unit-0-1": 310.0}
