@@ -63,26 +63,21 @@ def gelu_tanh(x: jax.Array) -> jax.Array:
     relative to its size on an A100 where this form lay 1.1e-7 (each alone 5.6e-8 and 4.9e-8). The
     sigmoid also keeps the tail `1 + tanh` cancels: on a CPU the form lies 3.5e-8 from float64 against
     `jax.nn.gelu`'s 4.5e-8 and torch's 2.8e-8, and 3.1e-7 against 1.3e-4 and 3.4e-5 below x = -3,
-    over 2^22 normal inputs at scale 3. The sigmoid is Dew's one `logistic`, whose derivative is
-    `s(z) s(-z)`: `s (1 - s)` reads the rounded `s(z)`, which from x near 5 in fp32 rounds to 1 and drops
-    the derivative's `x s(z) s(-z) z'`, a derivative of 1 where float64's is 1.0000016. The logistic is read
-    at `-|z|` and reflected (`_reflected_logistic`), so its derived slope `s (1 - s)` reads a value at most
-    1/2, its every bit kept: read at `z`, the rounded `1 - s(z)` past z near 5 cost the derivative's
-    `x s'(z) z'` a fixed 6e-8 of an absolute error, which `x z'` multiplies, twice torch's `1 - tanh^2`'s
-    (the gradient 2.2 times torch's error from float64 over inputs at scale 4)."""
+    over 2^22 normal inputs at scale 3. The sigmoid is Dew's one `logistic` of z itself, its value rounded
+    once, called under the accurate forms (`run_precision`, bound where it is called, so a scanned or
+    recomputed layer reads them too): its engine-derived slope is `s(z) s(-z)`, where the fast forms'
+    `s (1 - s)` reads the rounded `s(z)`, whose `1 - s` past z near 5 cost the derivative's `x s'(z) z'` a
+    fixed 6e-8 of an absolute error, which `x z'` multiplies, twice torch's `1 - tanh^2`'s (the gradient
+    2.2 times torch's error from float64 over inputs at scale 4), and a value read at `-|z|` and reflected,
+    `1 - s(-z)`, rounds once more, which Gemma 3n's vision tower's layer scales carried to 2.4 times the
+    reference's error after one SGD step."""
+    from dew.nn.kernels.generation import numerics, run_precision
+
     work = x.astype(at_least_fp32(x.dtype))
     inner = math.sqrt(8 / math.pi) * (work + 0.044715 * work ** 3)
-    return (work * _reflected_logistic(inner)).astype(x.dtype)
-
-
-def _reflected_logistic(z: jax.Array) -> jax.Array:
-    """`s(z)` as Dew's one `logistic` of `-|z|`, reflected to `1 - s(-z)` where `z` is positive: one logistic
-    of a value at most 1/2, whose derived slope `s (1 - s)` (`dew.algebra.tangent_cases`' `logistic`, the
-    default numerics') keeps every bit of `s(-|z|)`, and whose value rounds once more where it is reflected.
-    The branch at zero takes `z` itself, so the derivative there is the logistic's."""
-    positive = z > 0
-    held = logistic(jnp.where(positive, -z, z))
-    return jnp.where(positive, 1 - held, held)
+    with run_precision(dataclasses.replace(numerics(), forms="accurate")):
+        held = logistic(inner)
+    return (work * held).astype(x.dtype)
 
 
 def quick_gelu(x: jax.Array) -> jax.Array:

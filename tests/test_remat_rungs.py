@@ -118,6 +118,11 @@ armada. Each member stands for the others of its class:
 Every other model's top rung holds its forward to check 1 alone."""
 GRADIENT_SEEDS = dict(GRADIENT_COVERING.values())
 """Each covering member's declared seeds for its gradient."""
+GRADIENT_ROWS = {"gemma4-unified-native-tiny": (8, 16)}
+"""The token rows a covering member's gradient is drawn over where they are not its checkpoint's own
+(`tokens`, ROWS by LENGTH): Gemma 4's head norms' scales sum their gradient over each head's tokens,
+which at 2 by 9 left its recomputed scales' paired ratio unresolved within 512 seeds on 0.12.2.post9
+(the weighed check sized 32 there, 121 s); 8 by 16 resolves at the 8 it declares (15 s)."""
 RESOLVED_SINKHORN = {"hc_sinkhorn_iters": 3, "hc_eps": 1e-2}
 """The Sinkhorn configuration the hyper-connection member's gradient is judged at (`judged`): the same
 code, five alternating normalisations through its loop, at a fixed point its float64 truth resolves. At
@@ -259,7 +264,11 @@ def test_a_checkpoints_top_rung_steps_its_forward_as_it_does(name):
 @pytest.mark.parametrize("name", [name for name in PATHS if name in GRADIENT_SEEDS])
 def test_a_covering_checkpoints_top_rung_steps_its_gradient_as_it_does(name):
     source = loaded(name)
-    _steps_its_gradient(name, source.model, source.variables, (tokens(name),), method="logits")
+    rows = tokens(name)
+    if name in GRADIENT_ROWS:
+        rows = jnp.asarray(np.random.RandomState(0).randint(0, source.model.vocab_size, GRADIENT_ROWS[name]),
+                           jnp.int32)
+    _steps_its_gradient(name, source.model, source.variables, (rows,), method="logits")
 
 
 COMB_DIGITS = 60
