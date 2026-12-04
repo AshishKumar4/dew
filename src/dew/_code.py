@@ -462,33 +462,31 @@ def _snapshot() -> _Tree:
         return _trees[0]
 
 
-KEPT_CLOSURES = 16
-"""The closures of one set of roots kept at once (`_kept_closure`), the most recently made or read: the
-trees a fleet runs side by side (a suite's commit, the lanes'), each closure its own record."""
-
-
 def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ...]]:
     """`closure(*roots)`, kept beside the compilation cache the verdicts it keys live in (`kept_beside`),
-    or where `DEW_CODE_DIR` names (a directory many processes and machines share, as `DEW_DERIVED_DIR` is
-    the derivations'), so a later start reads it, walking nothing. Each closure is a record of its own,
-    named by the walk's policy (`_policy`), the Python that parsed it and the roots, and by its own contents
-    (each module's and each lookup the walk made), so trees whose closures differ (two commits run side by
-    side) keep theirs apart, and trees whose closures agree share one. A start reads the most recent of its
-    roots' records first, the first its tree holds (`_sound`) serving it and kept most recent; the least
-    recent past `KEPT_CLOSURES` are removed. Where none holds, or nothing is kept (a bucket's cache, a
-    read-only home: `dew._cache.keep`), the walk's closure serves the process."""
+    one record a set of roots (the walk's policy, `_policy`, the Python that parsed it and the roots naming
+    it), or where `DEW_CODE_DIR` names (a directory many processes and machines share, as `DEW_DERIVED_DIR`
+    is the derivations'), each closure a record of its own, named by its contents too (each module's and
+    each lookup the walk made), so trees whose closures differ (two commits run side by side) keep theirs
+    apart and trees whose closures agree share one; none is removed there (a node may be reading it: the
+    shared mount's trim removes them). A start reads the most recent of its roots' records first, the first
+    its tree holds (`_sound`) serving it, walking nothing, and kept most recent. Where none holds, or
+    nothing is kept (a bucket's cache, a read-only home: `dew._cache.keep`), the walk's closure serves the
+    process."""
     directory = kept_beside("dew-code", variable="DEW_CODE_DIR")
     if directory is None:
         return closure(*roots)
+    shared = bool(os.environ.get("DEW_CODE_DIR"))
     named = "{}.{}-{}".format(*sys.version_info[:2],
                               hashlib.sha256(json.dumps([roots, _policy()]).encode()).hexdigest()[:16])
-    for kept in _kept(directory, named):
+    for kept in _kept(directory, named) if shared else [directory / named]:
         found = read_kept(kept)
         if isinstance(found, dict) and _sound(found, roots):
             held, at = found["modules"], found["sites"]
             assert isinstance(held, list) and isinstance(at, list)
-            with contextlib.suppress(OSError):
-                os.utime(kept)
+            if shared:
+                with contextlib.suppress(OSError):
+                    os.utime(kept)
             return frozenset(map(str, held)), tuple(map(str, at))
     modules, sites = closure(*roots)
     record: dict[str, JSON] = {"roots": [*roots], "modules": [*sorted(modules)], "sites": [*sites],
@@ -496,10 +494,8 @@ def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ..
                                "looked": {name: _snapshot().get(name)
                                           for name in sorted(_walk().footprint(modules))}}
     own = hashlib.sha256(json.dumps([record["digests"], record["looked"]], sort_keys=True).encode())
-    keep(directory / f"{named}-{own.hexdigest()[:16]}", record, f"the closure of {', '.join(roots)}")
-    for stale in _kept(directory, named)[KEPT_CLOSURES:]:
-        with contextlib.suppress(OSError):
-            stale.unlink()
+    keep(directory / (f"{named}-{own.hexdigest()[:16]}" if shared else named), record,
+         f"the closure of {', '.join(roots)}")
     return modules, sites
 
 
