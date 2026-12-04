@@ -623,8 +623,8 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_from_its_loop_and_r
     looped as it trained, every parameter the first run's final one, its loop's trained θ among them. Its
     release bundle is laid out as the decoder the loop repeats, carrying the looped model
     (`PretrainedDecoder.carrying`), and its export, which would write that decoder without its loop, is
-    refused, naming the loop. A bundle of a looped backbone was refused as it was built, so no run could
-    start from such a run."""
+    refused, the decoder alone being one a family writes. A bundle of a looped backbone was refused as it
+    was built, so no run could start from such a run."""
     from dew.decision.sources import PretrainedDecision
     from dew.inference.tasks import saved_model
     from dew.interop import Pretrained
@@ -650,5 +650,6 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_from_its_loop_and_r
     leaves_alike(started.objective.init(jax.random.key(0))["params"], state.variables["params"])
     released = Pretrained.load(str(source))
     assert isinstance(released, PretrainedDecision) and released.model.loop == loop
-    with pytest.raises(ExportRefused, match="loop"):
+    with pytest.raises(ExportRefused):
         released.export()
+    assert not isinstance(source_layout(released.model.with_loop(None)), Unwritable)
