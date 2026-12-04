@@ -364,6 +364,17 @@ def _weight(equation, params, operands, value, index: int = 0):
         lowest = jnp.min(jnp.where(finite, logits, jnp.inf), params["dimensions"])
         spread = jnp.where(jnp.any(finite, params["dimensions"]), highest - lowest, 0.0)
         return max(terms - 1, 1) * (2 + ULPS["exp"] + spread) * magnitude
+    if primitive is jax.lax.polynomial_p:
+        # A polynomial `sum_i c_i x^i` of degree n, coefficients constant first (`lax.polynomial`), by
+        # Horner's rule, n products and n sums each rounding: at most gamma_2n times sum_i |c_i| |x|^i
+        # (Higham, Accuracy and Stability of Numerical Algorithms, 2nd ed., section 5.1), 2n of it in
+        # units of u to first order. One of degree zero is its constant, rounding nothing.
+        x, coefficients = operands[0], operands[1:]
+        degree = len(coefficients) - 1
+        if not degree:
+            return None
+        return 2 * degree * sum(jnp.abs(coefficient) * jnp.abs(x) ** power
+                                for power, coefficient in enumerate(coefficients))
     if primitive is primitives.one_minus_square_p:
         # The square rounds by its magnitude, which the difference carries, and the difference by its own.
         return jnp.square(operands[0]) + magnitude
