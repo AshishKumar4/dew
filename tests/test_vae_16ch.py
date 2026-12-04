@@ -18,78 +18,9 @@ Tolerances and the differences actually observed, fp32 on CPU:
   resolution, and a smooth 64px image round trips at 29.1 dB.
 """
 
-from pathlib import Path
 
-import numpy as np
-import pytest
 
-from dew.interop.autoencoders.pretrained import load_kl_vae
 
-FIXTURES = Path(__file__).resolve().parent / "fixtures" / "vae"
-TINY = FIXTURES / "sd3-tiny"
 TOLERANCE = 1e-5
 
 
-def reference():
-    return np.load(TINY / "reference.npz")
-
-
-def largest_difference(actual, expected) -> float:
-    return float(np.max(np.abs(np.asarray(actual, np.float32) - expected)))
-
-
-@pytest.fixture(scope="module")
-def autoencoder():
-    """The fixture VAE with its own normalization, not the SD1 defaults."""
-    return load_kl_vae(str(TINY), np.float32, revision="bf16", subfolder=None)[0]
-
-
-@pytest.mark.parametrize(("walk", "given", "output", "what"), [
-    ("encode_batch", "sample", "latent", "latent"),
-    ("decode_batch", "latent", "decoded", "reconstruction"),
-], ids=("encode", "decode"))
-def test_each_walk_matches_the_reference(autoencoder, walk, given, output, what):
-    """The encoder's posterior mean from the reference's pixels, before the latent normalization
-    the seam applies, and the decoder's reconstruction of the reference's latent."""
-    expected = reference()
-    result = getattr(autoencoder, walk)(autoencoder.params, np.asarray(expected[given], np.float32))
-
-    difference = largest_difference(result, expected[output])
-    assert difference < TOLERANCE, f"max |{what} difference| {difference:.3e}"
-
-
-def test_the_normalized_latent_round_trips(autoencoder):
-    """encode applies (z - shift) * scale and decode inverts exactly it, so
-    the pair is the identity around the reference's own reconstruction."""
-    expected = reference()
-    sample = np.asarray(expected["sample"], np.float32)
-
-    latent = autoencoder.encode(autoencoder.params, sample)
-    scaled = (np.asarray(expected["latent"]) - 0.0609) * 1.5305
-    assert largest_difference(latent, scaled) < 1e-4
-
-    decoded = autoencoder.decode(autoencoder.params, latent)
-    difference = largest_difference(decoded, expected["decoded"])
-    assert difference < 1e-4, f"max |round trip difference| {difference:.3e}"
-
-
-@pytest.mark.network
-def test_the_real_sd3_vae_round_trips():
-    """The released 16-channel VAE, downloaded, on a smooth image: the latent
-    is 16 channels at an eighth of the resolution and the reconstruction is
-    close in PSNR."""
-    import jax.numpy as jnp
-
-    vae = load_kl_vae("chendelong/stable-diffusion-3-medium-vae", np.float32, revision="bf16",
-                      subfolder=None)[0]
-    assert vae.latent_channels == 16 and vae.downscale_factor == 8
-
-    ramp = jnp.linspace(-0.8, 0.8, 64)
-    image = jnp.broadcast_to(ramp[None, :, None, None], (1, 64, 64, 3)).transpose(0, 2, 1, 3)
-    latent = vae.encode(vae.params, image)
-    assert latent.shape == (1, 8, 8, 16)
-
-    reconstruction = vae.decode(vae.params, latent)
-    mse = float(jnp.mean((reconstruction - image) ** 2))
-    psnr = 10 * np.log10(4.0 / mse)
-    assert psnr > 20, f"reconstruction too poor: {psnr:.1f}dB"

@@ -29,7 +29,14 @@ from dew.nn import activations
 from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
 from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
-from dew.nn.kernels.generation import INHERENT, Choice, chosen, device_generation, gpu_target
+from dew.nn.kernels.generation import (
+    INHERENT,
+    Choice,
+    chosen,
+    device_generation,
+    gpu_target,
+    symbolic_tangent,
+)
 from dew.nn.kernels.selection import Kernel, Op, Requirement, forced, select
 from dew.nn.kernels.templates.gemm import launched_whole, wide
 from dew.nn.kernels.templates.gemm.hooks import hook_lowers
@@ -98,10 +105,12 @@ class GatedCase:
         projection separately takes a native launch."""
         if self.kernels is None or self.hook is None:
             return False
-        return _paired_launched(
-            self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
-            dense=not self.grouped, group_sizes=self.group_sizes, gather=self.gather,
-            scatter=self.scatter, layer=self.layer)
+        # A dense MLP runs under its template backend (`gated_mlp`), as it is admitted.
+        with contextlib.nullcontext() if self.grouped else _template_backend():
+            return _paired_launched(
+                self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
+                dense=not self.grouped, group_sizes=self.group_sizes, gather=self.gather,
+                scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu)
 
     def wide_launched(self) -> bool:
         """Whether the GEMM template launches the wide split-epilogue product (`wide.gated_product`) and
@@ -118,7 +127,7 @@ class GatedCase:
         sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
         hidden = jax.ShapeDtypeStruct((self.rows.shape[0], gate.shape[-1]), self.dtype)
         epilogue = _wide_epilogue(self.hook, self.dtype, _wide_labels(self.names))
-        with generation.routes(alone=True), _wide_backend():
+        with generation.routes(alone=True), _template_backend():
             try:
                 call, product = gemm._gemm_call(
                     self.rows, wide_kernel, sizes, None, (), (), epilogue, (), (),
@@ -128,7 +137,8 @@ class GatedCase:
                 case = grouped_matmul.grouped_case(*call, product=product, whole=self.whole)
                 if selection.selected(grouped_matmul.GROUPED, case).name != grouped_matmul.MOSAIC.name:
                     return False
-                if not projections.launches(hidden, down, self.dtype, self.precision, whole=self.whole):
+                if not _packed_pull(self.unclamped_swiglu) and not projections.launches(
+                        hidden, down, self.dtype, self.precision, whole=self.whole):
                     return False
             except KernelRefused:
                 return False
@@ -136,11 +146,17 @@ class GatedCase:
         return hook_lowers(self.hook, (tile, tile), gpu_target())
 
 
-def _wide_backend():
-    """Wide composes Mosaic launches. A bare product's measured fallback does not price the whole MLP;
-    an explicit product choice still controls both admission and execution."""
+def _template_backend():
+    """A fused MLP composes Mosaic launches, its children's derivatives among them (`gemm.gemm`'s execution
+    bound to the grouped selector, which a deferred pullback runs under): a bare product's measured fallback
+    does not price the whole MLP (a GH200's dense down dW, an XLA cell, under M-AL-15's paired cell, row
+    15167); an explicit product choice still controls both admission and execution."""
     return (chosen(grouped_matmul="mosaic") if forced(Choice.GROUPED_MATMUL) is None
             else contextlib.nullcontext())
+
+
+def _packed_pull(unclamped_swiglu: bool) -> bool:
+    return unclamped_swiglu and RECOMPUTED.get() == () and gpu_target().architecture.family == "mma.sync"
 
 
 def _recomputes_gate_up() -> bool:
@@ -192,7 +208,11 @@ class _RetainedPair:
         return self.rounded(first, second)[-1:]
 
 
-def _paired_epilogue(hook: Callable, dtype: jnp.dtype, *, dense: bool) -> tuple[Callable, tuple]:
+def _paired_epilogue(hook: Callable, dtype: jnp.dtype, *, dense: bool,
+                     unclamped_swiglu: bool) -> tuple[Callable | None, tuple]:
+    if dense and unclamped_swiglu and RECOMPUTED.get() == () and not RETAINED.get():
+        # Ordinary SwiGLU owns its gate/up pull; keep its projection labels available to outer remat.
+        return None, (dtype, dtype)
     rounded = activations.rounded_gated(hook, dtype)
     # Even a decoder with no local remat installs an empty recompute list. Only an explicit save
     # distinguishes its hidden operand from a caller's checkpoint retaining just gate and up.
@@ -204,7 +224,8 @@ def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, dow
                      dtype: jnp.dtype, precision: PrecisionLike,
                      hook: Callable[[jax.Array, jax.Array], jax.Array], *, whole: bool, dense: bool,
                      group_sizes: jax.ShapeDtypeStruct | None, gather: jax.ShapeDtypeStruct | None,
-                     scatter: jax.ShapeDtypeStruct | None, layer: jax.ShapeDtypeStruct | None) -> bool:
+                     scatter: jax.ShapeDtypeStruct | None, layer: jax.ShapeDtypeStruct | None,
+                     unclamped_swiglu: bool) -> bool:
     """Weigh the same gate/up pair and down call through the GEMM selector, with actual route tables.
     Dense down reads the pair's formed value. Grouped admission checks the side hook as well, so a
     grouped target without the needed prologue will not enter the fused chain."""
@@ -232,7 +253,7 @@ def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, dow
         case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
         return selection.selected(grouped_matmul.GROUPED, case).name
 
-    epilogue, output_dtypes = _paired_epilogue(hook, dtype, dense=dense)
+    epilogue, output_dtypes = _paired_epilogue(hook, dtype, dense=dense, unclamped_swiglu=unclamped_swiglu)
 
     def pair_name(lhs: jax.ShapeDtypeStruct, table: jax.ShapeDtypeStruct | None, after, dtypes: tuple) -> str:
         call, product = gemm._gemm_call(
@@ -330,9 +351,20 @@ WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS)
 FUSED_CELLS: dict[tuple[str | None, tuple | None], tuple[Kernel[GatedCase], str]] = {
     ("sm90", ("NVIDIA GH200 480GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
               (), (Residual.GATED_PRODUCT,))): (FUSED, "M-AL-15"),
+    ("sm90", ("NVIDIA GH200 480GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
+              (), ())): (FUSED, "M-AL-16"),
+    ("sm80", ("NVIDIA A100-SXM4-40GB", jnp.dtype(jnp.bfloat16), (8192, 2560), (2560, 9216), (9216, 2560),
+              (), ())): (WIDE, "M-AL-17"),
 }
 """Whole-MLP receipts only. The retained GH200 producer met parity or better in forward and full training;
-M-AL-12's original wide form lost in training on the A100. Grouped calls have neither measurement."""
+the ordinary GH200 rung's paired gate/up, ordinary SwiGLU and plain down (3d4dd42c56, M-AL-16) met parity in
+both (fused/apart 1.00501 forward, 1.03824 training; A/A 0.98684, 1.00206) at no larger training peak
+(1248855040 against 1248855296 bytes) with native Check 1 green. M-AL-12's original wide form, and its
+packed-pull and ordinary-packed challengers (1.579 training, +30.8% training peak), lost on the A100, where
+its pull's dense tangent summed in fp32 ran its derivative GEMMs in fp32; in 16 bits (M-AL-17) the A100's
+ordinary rung's wide form met parity (wide/apart 0.97123 forward, 1.01946 training; A/A 0.99993, 1.00003)
+at no larger peak (536870912 against 805306368 bytes forward, 1343227136 against 1343227648 training) with
+native Check 1 green. Grouped calls have no measurement."""
 
 GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True)),
                               lambda case: 'apart', declared=FUSED_CELLS)
@@ -474,7 +506,7 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
 
     # Each device reads its own rows and gathers the kernels, so gradients are reduce-scattered back.
     placement = case.placement
-    with _wide_backend() if form == 'wide' else contextlib.nullcontext():
+    with _template_backend():
         if placement is None:
             return products(inputs, *kernels)
         split, gathered, _ = placement
@@ -482,8 +514,8 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
 
 
 @dataclasses.dataclass(frozen=True)
-class _WideMinimalSpec:
-    """Static specification of a minimal-remat wide MLP call (`_wide_minimal_rule`)."""
+class _WideSpec:
+    """Static wide-producer call shared by the retained and rematerialized rules."""
 
     hook: Callable
     epilogue: wide.Gated
@@ -493,12 +525,21 @@ class _WideMinimalSpec:
     interpret_on_cpu: bool
     backend: str | None
 
+    def projections(self, rows, kernel):
+        with self.product_scope():
+            rounded, hidden = gemm.gemm(rows, kernel, epilogue=Hook(self.epilogue), out_dtype=self.dtype,
+                                        out_dtypes=(self.dtype,) * 2, precision=self.precision,
+                                        interpret_on_cpu=self.interpret_on_cpu)
+        for label in self.labels:
+            rounded = checkpoint_name(rounded, label)
+        return rounded, hidden
+
     def product_scope(self):
         # A checkpoint stages the custom JVP after the MLP's selection scope has exited.
         return chosen(grouped_matmul=self.backend) if self.backend is not None else contextlib.nullcontext()
 
 
-def _wide_minimal_primal(spec: _WideMinimalSpec, rows: jax.Array, combined: jax.Array,
+def _wide_minimal_primal(spec: _WideSpec, rows: jax.Array, combined: jax.Array,
                          down: jax.Array) -> jax.Array:
     """Forward-only primal of minimal-remat `wide_products`: writes only the narrowed hidden output."""
     with spec.product_scope():
@@ -508,7 +549,7 @@ def _wide_minimal_primal(spec: _WideMinimalSpec, rows: jax.Array, combined: jax.
                          interpret_on_cpu=spec.interpret_on_cpu)
 
 
-def _wide_minimal_jvp(spec: _WideMinimalSpec, primals, tangents):
+def _wide_minimal_jvp(spec: _WideSpec, primals, tangents):
     """Differentiated path of minimal-remat `wide_products`: writes `(rounded, hidden)` once, names `rounded`
     under `spec.labels`, and feeds formed `hidden` into `down` so `jax.checkpoint` keeps `rounded` only."""
     live = [index for index, tangent in enumerate(tangents) if not isinstance(tangent, SymbolicZero)]
@@ -521,11 +562,7 @@ def _wide_minimal_jvp(spec: _WideMinimalSpec, primals, tangents):
         for index, value in zip(live, moving, strict=True):
             args[index] = value
         rows, combined, down = args
-        rounded, hidden = gemm.gemm(rows, combined, None, epilogue=Hook(spec.epilogue), out_dtype=spec.dtype,
-                                    out_dtypes=(spec.dtype, spec.dtype), precision=spec.precision,
-                                    interpret_on_cpu=spec.interpret_on_cpu)
-        for label in spec.labels:
-            rounded = checkpoint_name(rounded, label)
+        rounded, hidden = spec.projections(rows, combined)
         gate, up = wide.deinterleaved(rounded)
         return gemm.gemm(gate, down, prologue=Hook(spec.hook, (Side(up, ('rows', 'depth')),)),
                          applied=hidden, applied_name=None, out_dtype=spec.dtype, precision=spec.precision,
@@ -536,8 +573,41 @@ def _wide_minimal_jvp(spec: _WideMinimalSpec, primals, tangents):
                        tuple(tangents[index] for index in live))
 
 
-_wide_minimal_rule = contracted("test_a_minimal_remat_wide_mlp_holds_every_order")(
+_wide_minimal_rule = contracted("test_a_wide_mlp_holds_every_order")(
     declared_tangent(KernelGlue(), _wide_minimal_primal, _wide_minimal_jvp, nondiff_argnums=(0,),
+                     symbolic_zeros=True))
+
+
+def _wide_packed_primal(spec, rows, kernel):
+    with spec.product_scope():
+        return wide.gated_product(rows, kernel, spec.hook, out_dtype=spec.dtype, precision=spec.precision,
+                                  interpret_on_cpu=spec.interpret_on_cpu)
+
+
+def _wide_packed_jvp(spec, primals, tangents):
+    """Read the wide producer's rounded residual in its native [run, 2, GROUP] order. The production
+    packed SwiGLU pull writes its cotangent in that same order; plain dense products consume it."""
+    from dew.nn.kernels.xla_products import xla_dot
+
+    rounded, hidden = spec.projections(*primals)
+    packed = activations.packed_gated_product("swiglu")
+
+    def activate(value):
+        return packed(value.reshape(*value.shape[:-1], -1, 2, wide.GROUP)).reshape(hidden.shape)
+
+    def dense(lhs, rhs):
+        # The direction's product in the operands' dtype, as a 16-bit layer's (`dense._widened_tangent`):
+        # reverse mode transposes it into that dtype's products of the cotangent, where one summed in fp32
+        # and rounded transposed into fp32 products behind upcasts (an A100's wide training, two fp32
+        # GEMMs of 6.8 and 7.2 ms against the apart form's 16-bit 3.3 ms ones, row 1958).
+        return xla_dot(lhs, rhs.astype(lhs.dtype), precision=spec.precision).astype(spec.dtype)
+
+    direction = symbolic_tangent(dense, primals, tangents, rounded)
+    return hidden, symbolic_tangent(activate, (rounded,), (direction,), hidden)
+
+
+_wide_packed_rule = contracted("test_a_wide_mlp_holds_every_order")(
+    declared_tangent(KernelGlue(), _wide_packed_primal, _wide_packed_jvp, nondiff_argnums=(0,),
                      symbolic_zeros=True))
 
 
@@ -558,11 +628,18 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
         raise ValueError(f"gated activation {activation!r} has no elementwise hook for wide_products")
     labels = _wide_labels(names)
     epilogue = _wide_epilogue(hook, dtype, labels)
+    packed_pull = _packed_pull(activation == "swiglu" and limit is None)
     combined = wide.interleaved(kernels[0], kernels[1])
-    if epilogue.returned:
-        spec = _WideMinimalSpec(hook, epilogue, labels, dtype, precision, interpret_on_cpu,
-                                forced(Choice.GROUPED_MATMUL))
-        out = _wide_minimal_rule(spec, rows, combined, kernels[2])
+    if packed_pull or epilogue.returned:
+        spec = _WideSpec(hook, dataclasses.replace(epilogue, returned=True), labels, dtype, precision,
+                         interpret_on_cpu, forced(Choice.GROUPED_MATMUL))
+        if packed_pull:
+            hidden = _wide_packed_rule(spec, rows, combined)
+            with chosen(grouped_matmul="xla"):
+                out = gemm.gemm(named_gated_product(hidden), kernels[2], out_dtype=dtype, precision=precision,
+                                interpret_on_cpu=interpret_on_cpu)
+        else:
+            out = _wide_minimal_rule(spec, rows, combined, kernels[2])
     else:
         hidden = wide.gated_product(rows, combined, hook, out_dtype=dtype, saved=epilogue.saved, name=labels,
                                     precision=precision, interpret_on_cpu=interpret_on_cpu)
@@ -579,23 +656,32 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
     checkpoint names. `interpret_on_cpu` is GEMM's interpreter switch."""
     dtype = rows.dtype
     hook = activations.gated_hook(activation, limit)
-    epilogue, output_dtypes = _paired_epilogue(hook, dtype, dense=True)
+    epilogue, output_dtypes = _paired_epilogue(hook, dtype, dense=True,
+                                              unclamped_swiglu=activation == "swiglu" and limit is None)
     retained = isinstance(epilogue, _RetainedPair)
     pair = gemm.gemm(rows, kernels[0], paired=kernels[1], epilogue=Hook(epilogue), out_dtype=dtype,
                      out_dtypes=output_dtypes, named=names[:2] if retained and names is not None else (),
                      precision=precision, interpret_on_cpu=interpret_on_cpu)
     if retained:
-        (hidden,) = pair
-        hidden = checkpoint_name(hidden, Residual.GATED_PRODUCT)
-        out = gemm.gemm(hidden, kernels[2], out_dtype=dtype, precision=precision,
-                        interpret_on_cpu=interpret_on_cpu)
+        out = gemm.gemm(checkpoint_name(pair[0], Residual.GATED_PRODUCT), kernels[2], out_dtype=dtype,
+                        precision=precision, interpret_on_cpu=interpret_on_cpu)
     else:
-        gate, up, hidden = pair
+        gate, up = pair[:2]
         if names is not None:
             gate, up = checkpoint_name(gate, names[0]), checkpoint_name(up, names[1])
-        out = gemm.gemm(gate, kernels[2], prologue=Hook(hook, (Side(up, ('rows', 'depth')),)),
-                        applied=hidden, applied_name=kept_gated_product(), out_dtype=dtype,
-                        precision=precision, interpret_on_cpu=interpret_on_cpu)
+        if epilogue is None:
+            from dew.nn.kernels import xla_products
+
+            # A CPU interpreting the GEMMs (`xla_products.interpreted`) has no Pallas Triton SwiGLU to
+            # lower; XLA's product is its arithmetic, every order of its derivative the kernel's.
+            implementation = "xla" if xla_products.interpreted(interpret_on_cpu) else "auto"
+            hidden = activations.gated_product(activation, implementation=implementation)(gate, up)
+            out = gemm.gemm(hidden, kernels[2], out_dtype=dtype, precision=precision,
+                            interpret_on_cpu=interpret_on_cpu)
+        else:
+            out = gemm.gemm(gate, kernels[2], prologue=Hook(hook, (Side(up, ('rows', 'depth')),)),
+                            applied=pair[2], applied_name=kept_gated_product(), out_dtype=dtype,
+                            precision=precision, interpret_on_cpu=interpret_on_cpu)
     return out if names is None else checkpoint_name(out, names[2])
 
 
