@@ -65,7 +65,6 @@ class Reading:
     parts: dict[str, bytes] = dataclasses.field(default_factory=dict)
     modules: dict[str, dict[str, bytes] | bytes] = dataclasses.field(default_factory=dict)
     durations: dict[str, dict[str, float]] | None = None
-    stored: dict[str, list[str]] | None = None
     cuts: dict[tuple[str, int, bool], list[list[str]]] = dataclasses.field(default_factory=dict)
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
 
@@ -76,12 +75,12 @@ class Reading:
         # Under the lock: the plan's threads share a reading (train 679: a half-parted record cut empty).
         with self.lock:
             if self.durations is None:
-                self.durations, self.stored = parted_record(session.cut_record()), session.stored_cuts()
+                self.durations = parted_record(session.cut_record())
             if (name, count, evenly) not in self.cuts:
                 own = own_tests(name, self.durations.get(name, {}))
                 self.cuts[(name, count, evenly)] = (
                     prepares.prepared_cut(list(own), count) if evenly
-                    else session.planned(name, list(own), list(own.values()), count, self.stored))
+                    else session.planned(name, list(own), list(own.values()), count))
             return self.cuts[(name, count, evenly)]
 
     def named(self, name: str) -> list[str]:
