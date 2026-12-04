@@ -12,6 +12,7 @@ or one that cannot reach it, assembles.
 """
 
 import base64
+import contextlib
 import functools
 import hashlib
 import json
@@ -59,10 +60,9 @@ class Publications:
                         tmp.write(body)
                         tmp.flush()
                         os.fsync(tmp.fileno())
-                        try:
+                        # The identical content key may already have a sealed publication.
+                        with contextlib.suppress(FileExistsError):
                             os.link(staged, target)
-                        except FileExistsError:
-                            pass  # the identical content key already has a publication
                     finally:
                         staged.unlink(missing_ok=True)
             else:
