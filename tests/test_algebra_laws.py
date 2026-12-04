@@ -174,7 +174,20 @@ def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...]
             laws.certified(declaration, shapes(*tile))
 
 
-KERNEL_TILES = tuple(itertools.product(ROWS, KEYS, WIDTHS))
+@functools.cache
+def emitted(dtype) -> tuple[tuple[int, int, int], ...]:
+    """The forward's tiles a mainloop emits at `dtype`: the Pallas-Triton mainloop's (its extents along its
+    queries and keys, each head width's power of two) and on every family of each GPU the Mosaic mainloop's
+    (its rows, its walked extents, each head width's staging), each within the kernel extents
+    (`test_every_mainloop_s_tiles_lie_in_the_kernel_extents`)."""
+    widths = {template.power_of_two(width) for width in range(1, 257)}
+    found = set(itertools.product(attention_triton.EXTENTS, attention_triton.EXTENTS, widths))
+    for name in GPUS:
+        for family in bundles.layouts(name, dtype):
+            extents = attention_mosaic_program.extents(family, dtype, max(KEYS))
+            staged = {attention_mosaic_program._width(width, family, dtype) for width in range(1, 257)}
+            found |= set(itertools.product((extents[-1],), extents, staged))
+    return tuple(sorted(found))
 
 
 FORWARD_CASES = tuple(itertools.product((False, True), (False, True), FACTORS, DTYPES))
@@ -210,7 +223,7 @@ def test_every_structure_of_the_forward_is_certified():
     unit: its structures over the kernel tiles found once, each certified at every walked extent (`WALKED`),
     a declaration's three dtypes a map task, which proves their shared laws once."""
     def certify(base2, keys_first, factor, dtype):
-        _certify_every_structure(*_forward(base2, keys_first, dtype, factor), KERNEL_TILES)
+        _certify_every_structure(*_forward(base2, keys_first, dtype, factor), emitted(dtype))
 
     _certified_in_shards("the forward's structures", FORWARD_CASES, 60, certify)
 
