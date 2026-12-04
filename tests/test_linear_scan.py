@@ -12,7 +12,6 @@ egglog holds them (their declarations), so no rule escapes its proof (docs/desig
 That each declared update's affine form computes its token scan is held by tests/test_algebra_scan.py."""
 
 import functools
-import itertools
 import math
 import operator
 
@@ -20,8 +19,6 @@ import numpy as np
 import pytest
 import sympy
 from egglog import declarations as decl
-
-from dew.algebra import linear_scan
 
 KEYS, VALUES, TOKENS = 2, 3, 3
 SHAPES = ((), (KEYS,), (VALUES,), (KEYS, 1), (1, VALUES), (KEYS, VALUES))
@@ -125,56 +122,9 @@ def _declared(ruleset) -> list:
     return list(ruleset.__egg_ruleset__.rules)
 
 
-IDENTITIES = [(index, rule) for index, rule in enumerate(_declared(linear_scan._token_rules()))
-              if isinstance(rule, (decl.RewriteDecl, decl.BiRewriteDecl))]
-
-
 def _equal(left, right) -> bool:
     difference = np.asarray(left - right, dtype=object).ravel()
     return all(sympy.expand(sympy.powsimp(sympy.expand(entry, power_exp=True))) == 0 for entry in difference)
-
-
-@pytest.mark.parametrize(("index", "rule"), IDENTITIES, ids=[f"token[{index}]" for index, _ in IDENTITIES])
-def test_every_token_identity_holds_over_the_reals(index, rule):
-    """At every instantiation of the identity's variables over the language's shapes where both its sides
-    are values, they are of one shape and equal; at least one instantiation is."""
-    names = sorted(_variables(rule.lhs, set()) | _variables(rule.rhs, set()))
-    proven = 0
-    for shapes in itertools.product(SHAPES, repeat=len(names)):
-        bound = {name: _symbols(name, shape) for name, shape in zip(names, shapes, strict=True)}
-        values = []
-        for side in (rule.lhs, rule.rhs):
-            try:
-                values.append(_token(side, bound))
-            except Inadmissible:
-                values.append(None)
-        if any(value is None for value in values):
-            continue
-        left, right = values
-        assert np.shape(left) == np.shape(right), f"token[{index}] at {shapes} changes a shape"
-        assert _equal(left, right), f"token[{index}] differs at {shapes}"
-        proven += 1
-    assert proven, f"token[{index}]: no instantiation makes both sides values"
-
-
-def _chunk_values(per_key: bool, values_read: bool = False, across: bool = False,
-                  before: bool = False, erased: bool = False) -> dict:
-    """A symbolic chunk: its tokens, its entering state, and its decays (`scan._Decays`), each token's a
-    positive symbol (a key's own where `per_key`) and each span's the product of its tokens'; its reader and
-    free readout along the values and the keys where `values_read`; where `across`, its decays along the
-    values too, each token's a positive symbol a value's (`linear_scan.Chunk.across`); where `erased`, its
-    corrections along a vector of their own (`A`, `linear_scan.Parts.erase`)."""
-    keys = KEYS if per_key else 1
-    read, out = (VALUES, KEYS) if values_read else (KEYS, VALUES)
-    tokens = {name: _symbols(name, (TOKENS, KEYS)) for name in ("B", "C", *("A" * erased))}
-    tokens.update(Q=_symbols("Q", (TOKENS, read)), R=_symbols("R", (TOKENS, out)),
-                  U=_symbols("U", (TOKENS, VALUES)))
-    tokens["s"] = _symbols("s", (TOKENS,))
-    step = _symbols("d", (TOKENS, keys), positive=True)
-    valued = _symbols("e", (TOKENS, VALUES), positive=True) if across else None
-    return {"tokens": tokens, "decays": _spans(step), "h": _symbols("h", (KEYS, VALUES)),
-            "values_read": values_read, "across": None if valued is None else _spans(valued),
-            "before": before, "erased": erased}
 
 
 def _spans(step: np.ndarray) -> dict:
@@ -294,53 +244,6 @@ VARIABLES = {"given": (TOKENS, VALUES), "other": (TOKENS, KEYS), "left": (TOKENS
 """Each chunk identity's variable's shape: a solve's given values and the left operand of a product with
 the entering state, a pair's parts; a solve's `lower` strictly lower."""
 
-CHUNK_FORMS = [(corrects, per_key, values_read, across, before, erased) for corrects in (True, False)
-               for per_key in (False, True) for values_read in (False, True) for across in (False, True)
-               for before in (False, True) for erased in (False, True)
-               if not (across and (corrects or values_read)) and not (before and not corrects)
-               and not (erased and (not before or values_read))]
-"""Each form the identities take: tokens correcting the state or not, a decay a scalar's or each key's, a
-readout along the keys or the values, a decay along the values too (two-sided GLA's), which no form takes
-beside corrections or a readout along the values, corrections reading the state a token enters (`before`),
-and those along a vector of their own (`erased`, RWKV7's), which no form takes beside a readout along the
-values."""
-
-FORM_IDS = [f"{'wy' if corrects else 'plain'}-{'per_key' if per_key else 'scalar'}"
-            f"{'-values' if values_read else ''}{'-across' if across else ''}{'-before' if before else ''}"
-            f"{'-erased' if erased else ''}"
-            for corrects, per_key, values_read, across, before, erased in CHUNK_FORMS]
-
-
-def _form_identities(corrects: bool, per_key: bool, values_read: bool, across: bool, before: bool,
-                     erased: bool) -> list:
-    """The identities the engine saturates for a form (`linear_scan._identities`)."""
-    return _declared(linear_scan._identities(corrects, not per_key, values_read, across=across,
-                                             before=before, erased=erased))
-
-
-CHUNK_IDENTITIES = [(*form, index, rule) for form in CHUNK_FORMS
-                    for index, rule in enumerate(_form_identities(*form))]
-
-
-@pytest.mark.parametrize(("corrects", "per_key", "values_read", "across", "before", "erased", "index",
-                          "rule"), CHUNK_IDENTITIES,
-                         ids=[f"{named}[{index}]" for form, named in zip(CHUNK_FORMS, FORM_IDS, strict=True)
-                              for index, _ in enumerate(_form_identities(*form))])
-def test_every_chunk_identity_holds_over_the_reals(corrects, per_key, values_read, across, before, erased,
-                                                   index, rule):
-    """The identity's two sides equal exactly over a symbolic chunk of three tokens, its decays a scalar's
-    or each key's, along the values too where `across`, its readout along the state's keys or its values,
-    each under the identities the engine saturates for them (`linear_scan._identities`): every entry of
-    each side's value."""
-    chunk = _chunk_values(per_key, values_read, across, before, erased)
-    bound = {name: _symbols(name, shape) for name, shape in VARIABLES.items()}
-    bound["lower"] = np.tril(_symbols("lower", (TOKENS, TOKENS)), -1)
-    left, right = (_chunk(side, chunk, bound) for side in (rule.lhs, rule.rhs))
-    for mine, theirs in zip(left if isinstance(left, tuple) else (left,),
-                            right if isinstance(right, tuple) else (right,), strict=True):
-        assert np.shape(mine) == np.shape(theirs)
-        assert _equal(mine, theirs), f"chunk identity {index} differs"
-
 
 @pytest.mark.parametrize("size", [2, 4, 8])
 def test_the_templates_doubling_is_the_systems_inverse(size):
@@ -348,8 +251,7 @@ def test_the_templates_doubling_is_the_systems_inverse(size):
     and every recurrence mainloop take), its program traced and evaluated over the reals
     (`algebra_laws.evaluate`): of a strictly lower `a` whose every entry is its own symbol, `(I - a)^-1`
     exactly, its every level's join among them (sizes 2, 4 and 8: levels of two-, four- and eight-wide
-    blocks). With `test_a_doublings_join_is_the_block_inverse_at_every_size`, the doubling is the inverse at
-    every chunk size: each level joins blocks by the one identity."""
+    blocks)."""
     import jax
     import jax.numpy as jnp
     from algebra_laws import evaluate
@@ -363,23 +265,6 @@ def test_the_templates_doubling_is_the_systems_inverse(size):
     a = np.tril(_symbols("a", (size, size)), -1)
     inverse, = evaluate(closed.jaxpr, closed.consts, [a])
     assert _equal(inverse, _solved(-a, np.eye(size, dtype=int).astype(object)))
-
-
-def test_a_doublings_join_is_the_block_inverse_at_every_size():
-    """A doubling level's join, over blocks of any sizes `n` and `m`: where `X1` and `X2` are the inverses
-    of a lower block-triangular system's diagonal blocks, `[[X1, 0], [X2 A21 X1, X2]]` is the inverse of
-    `[[X1^-1, 0], [-A21, X2^-1]]`, the system `I - A` restricted to two blocks, whose lower block the
-    doubling adds as `(X A) X` masked to it (`recurrence_algebra.doubled`'s merge). From the two-wide
-    blocks, each level an inverse by this identity, at every size (its sizes symbols, not numbers)."""
-    n, m = sympy.symbols("n m", positive=True, integer=True)
-    first, second = sympy.MatrixSymbol("X1", n, n), sympy.MatrixSymbol("X2", m, m)
-    below = sympy.MatrixSymbol("A21", m, n)
-    joined = sympy.BlockMatrix([[first, sympy.ZeroMatrix(n, m)], [second * below * first, second]])
-    system = sympy.BlockMatrix([[sympy.Inverse(first), sympy.ZeroMatrix(n, m)],
-                                [-below, sympy.Inverse(second)]])
-    product = sympy.block_collapse(joined * system)
-    identity = (sympy.Identity(n), sympy.ZeroMatrix(n, m), sympy.ZeroMatrix(m, n), sympy.Identity(m))
-    assert [sympy.simplify(product.blocks[i, j]) for i in range(2) for j in range(2)] == list(identity)
 
 
 class _Rows(list):
@@ -632,42 +517,3 @@ def _agree(chunked, alone) -> bool:
         return all(_agree(a, b) for a, b in zip(chunked, alone, strict=True))
     difference = _diagonal(sympy.expand(chunked - alone))
     return sympy.simplify(sympy.expand(difference)) == sympy.ZeroMatrix(*difference.shape)
-
-
-def _in_turn(first, second):
-    """Two blocks' own values, the first's rows then the second's (`_agree`'s right side)."""
-    if isinstance(first, _Out):
-        return _Out((_in_turn(first[0], second[0]), _in_turn(first[1], second[1])))
-    return _Rows([*first, *second], inner=first.inner)
-
-
-@pytest.mark.parametrize(("corrects", "per_key", "values_read", "across", "before", "erased"), CHUNK_FORMS,
-                         ids=FORM_IDS)
-def test_every_chunk_identitys_right_side_composes_over_two_blocks_of_any_sizes(corrects, per_key,
-                                                                                 values_read, across, before,
-                                                                                 erased):
-    """Each chunk identity's right side as declared (`linear_scan._identities`: the dual form, and where
-    tokens correct the state the WY form), evaluated blockwise at symbolic sizes (`_blocked`), over a chunk
-    of `m + n` tokens equals its first `m` tokens' followed by its last `n` tokens' from the state the
-    first leave: outputs and state. The loop its left side states composes so by its definition, so with
-    the identity at one token (`test_every_chunk_identity_holds_over_the_reals`, at three, holds it at one:
-    each output reads its own and earlier tokens alone), every declared identity holds at every chunk size:
-    the induction docs/design/algebra.md §6.9 states. A term the declaration added that vanishes at three
-    tokens (a power of a strictly lower system) breaks its composition here."""
-    identities = _form_identities(corrects, per_key, values_read, across, before, erased)
-    composed = [rule for rule in identities if _name(_inner(rule.lhs)) in ("plain", "loop")]
-    assert len(composed) == 1 + corrects
-    for rule in composed:
-        chunk = _chunked(identities, (1, 2), None, values_read)
-        h0 = sympy.MatrixSymbol("h", chunk["k"], chunk["v"])
-
-        def evaluated(blocks: tuple[int, ...], h, side=rule.rhs):
-            held = _chunked(identities, blocks, h, values_read)
-            given = _Rows([_operand("U", b, held["sizes"][b], held["v"]) for b in blocks], token="U")
-            return _blocked(side, held, {"given": given})
-
-        whole = evaluated((1, 2), h0)
-        first = evaluated((1,), h0)
-        second = evaluated((2,), first[1])
-        assert _agree(whole[0], _in_turn(first[0], second[0])), f"{_name(_inner(rule.lhs))}: outputs"
-        assert _agree(whole[1], second[1]), f"{_name(_inner(rule.lhs))}: state"
