@@ -101,6 +101,7 @@ if TYPE_CHECKING:
     from dew.distributed.placement import Layout as Placement, MeshSpec
     from dew.interop.layouts import Unwritable
     from dew.interop.releases import ReleasePlan
+    from dew.nn.numerics import Numerics
 
 TASK_FILE = "decide.json"
 """The file `Decide.save` writes into a run: its calibration, budget and name."""
@@ -446,8 +447,9 @@ class Decide(SavedRunTask, InItsForm):
     which a release of it names again; None for a task read from none."""
     derives_sharing: bool = field(default=True, repr=False, compare=False)
     """Whether the task states how a request's questions share a state where its layout states none
-    (`SegmentLayout.shared_for`), as a task built in code does; one read from a release or a run lays its
-    rows out as they were declared (`released`, `_recorded`), a layout that states none a question a row."""
+    (`SegmentLayout.shared_for`), as a task built in code and one served from a release do (`of`); one a run
+    trains from a release, or read from a run, lays its rows out as they were declared (`released`,
+    `_recorded`), a layout that states none a question a row."""
 
     sharing: tuple[int | None, int | None] | None = field(default=None, repr=False, compare=False)
     """The sharing (`SegmentLayout.shared_state`) the layout the task was given states, and the sharing the
@@ -515,9 +517,14 @@ class Decide(SavedRunTask, InItsForm):
     @classmethod
     def _of(cls, bundle: "PretrainedDecision", *, name: str | None, owned: bool) -> Self:
         """`of`, the bundle's weights packed as a task serves them (`_served`): in place where the
-        caller gives them up (`owned`), else into a tree of the task's own."""
+        caller gives them up (`owned`), else into a tree of the task's own. It serves a request's questions
+        over one copy of its state where the release states no sharing and its backbone and head read each
+        question as its own row (`shared_for`), as a task built in code does; a layout that states its
+        sharing (a question a row among them) keeps it, and a run trained from the release lays its rows
+        out as the release states them (`released`, `declared`). Served a question a row, a 27B peer panel
+        read 84.0M input tokens where one copy of its state read 23.2M (row 15393)."""
         task = cls.released(bundle, name=name)
-        return replace(task, variables=_served(task.model, task.variables, owned=owned))
+        return replace(task, variables=_served(task.model, task.variables, owned=owned), derives_sharing=True)
 
     @classmethod
     def released(cls, bundle: "PretrainedDecision", *, name: str | None = None) -> Self:
@@ -657,7 +664,8 @@ class Decide(SavedRunTask, InItsForm):
 
     @classmethod
     def averaged(cls, runs: Sequence[str], *, step: int | str | None = None, ema: bool | None = None,
-                 calibrate_on: "Iterable[Example | Mapping[str, object]] | Reader | None" = None) -> Self:
+                 calibrate_on: "Iterable[Example | Mapping[str, object]] | Reader | None" = None,
+                 precision: "Numerics | None" = None) -> Self:
         """The task over `runs`' weights as any runs average (`dew.checkpoints.averaged`: their fp32
         mean, each run's at `step`, its latest where None, `SavedRun.at`, and `ema` as `from_run`
         reads them, a LoRA
@@ -666,12 +674,15 @@ class Decide(SavedRunTask, InItsForm):
 
         The runs are one task's: their recorded settings (`DecideSettings`: head, layout, tokenizer,
         special tokens, processor and context encoder) the same; a run whose settings differ is
-        refused (ValueError), naming them. The widths a pass pads to are no part of the weights: the
+        refused (`dew.checkpoints.NotOneModel`, the soup's one refusal), naming them. Whatever numerics
+        each trained under, their weights average in fp32 (`averaged_pinned`), and the average serves
+        under `precision`, the first run's where None (`SavedRun.formed`). The widths a pass pads to are no
+        part of the weights: the
         average's are the widest any run recorded, None where none recorded one. The task's `weights`
         record each run's directory, step and whether its average was read, so it is no one run's:
         `save` writes it to a directory of its own as a run, which `from_run` and `dew.pipeline` then
         load, whatever its layout."""
-        from dew.checkpoints import averaged_pinned
+        from dew.checkpoints import NotOneModel, averaged_pinned
         from dew.inference.tasks import saved_settings
 
         # Its task reads the runs' tokenizer and processor, their paths named where this host holds them.
@@ -690,19 +701,14 @@ class Decide(SavedRunTask, InItsForm):
             differing += _head_changes(settings[0].head, own.head)
             differing += [] if _same_tokenizer(held, tokenizers[0]) else ["tokenizer"]
             if differing:
-                raise ValueError(f"the run in {directory} differs from {runs[0]} in its "
-                                 f"{', '.join(differing)}, so their weights are not one task's to average")
-        # One task's numerics, which every run trained under (`SavedRun.precision`), carried onto the
-        # average (`SavedRun.formed`).
-        for run in pinned[1:]:
-            if run.precision != pinned[0].precision:
-                raise ValueError(f"the run in {run.directory} trained under other numerics than {runs[0]} "
-                                 f"({run.precision} against {pinned[0].precision}), so their weights are "
-                                 f"not one task's to average")
+                raise NotOneModel(f"the run in {directory} differs from {runs[0]} in its "
+                                  f"{', '.join(differing)}, so their weights are not one task's to average")
         average = averaged_pinned(pinned, ema=ema)
         task = cls._recorded(runs[0], recorded[0], average.model.build(), average.variables,
                              Weights(average.runs[0][1], ema=False, averaged=average.runs), None)
         task = pinned[0].formed(replace(task, variables=_served(task.model, task.variables)))
+        if precision is not None:
+            task = replace(task, precision=precision)
         # A pass's question slots are its windows' (`pass_shapes`); the runs' widest options pad its
         # questions.
         widest = max((own.options for own in settings if own.options is not None), default=None)
@@ -1478,17 +1484,33 @@ class Decide(SavedRunTask, InItsForm):
         answered.update({index: future.result() for index, future in futures.items()})
         return [answered[index] for index in range(len(requests))]
 
-    def scoring(self, *, details: bool = False, strict: bool = False,
-                whole: bool = False) -> tuple["WireScoring", Variables]:
+    def scoring(self, *, details: bool = False, strict: bool = False, whole: bool = False,
+                known: Sequence[Mapping[str, object]] | None = None) -> tuple["WireScoring", Variables]:
         """This task as a scoring task of Jev request bodies (`dew.inference.scoring.Scoring`),
         answering each as `systemone` does with these options, and the weights it scores with. The
         scoring task holds none of them: a server holds them resident and hands them to each pass,
         and swaps both whole on a reload (`ScoringServer.reload`), so an answer always pairs this
-        task's calibration with the weights it was fitted to."""
+        task's calibration with the weights it was fitted to.
+
+        A server over it compiles every text pass's program up front (`ScoringServer.from_task`,
+        `pass_shapes`), as unknown online traffic may take any; one of a known offline workload, `known`'s
+        bodies in the order it submits them, compiles the shapes their passes take (`planned_shapes`)
+        alone: a 27B scoring job compiled the nine of the default ladder, about 25 minutes (row 15396)."""
         if strict and details:
             raise ValueError("strict answers hold Jev's fields alone, so they carry no details")
         held = WireScoring(self._weightless, details=details, strict=strict, whole=whole)
-        return held, self.variables
+        if known is None:
+            return held, self.variables
+        # Each known body's text rows as the server admits them, through an admission of their own (the
+        # server's `counts` its own submissions'); a body it refuses takes no pass, so it holds no shape.
+        rows = []
+        for body in known:
+            try:
+                rows.extend(row.encoded for row in held.admit(body).rows if row.media is None)
+            except ValueError:
+                continue
+        fresh = WireScoring(self._weightless, details=details, strict=strict, whole=whole, known=tuple(rows))
+        return fresh, self.variables
 
     def _read_wire(self, request: Mapping[str, object], *, strict: bool
                    ) -> tuple[JSON, dict[str, Question], list[Image.Image], JSON | None]:
@@ -1766,6 +1788,9 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
     decide: Decide
     passes: PassTokens = field(default_factory=PassTokens, compare=False)
     """The tokens each pass shape's text passes computed and their rows held (`PassTokens.metrics`)."""
+    known: tuple[Encoded, ...] | None = field(default=None, compare=False, repr=False)
+    """A known workload's text rows in the order a server takes them (`Decide.scoring`'s `known`), whose
+    passes' shapes alone `compile` compiles; None for unknown traffic, every shape."""
 
     @property
     def model(self) -> DecisionModel:
@@ -1789,8 +1814,9 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                                       variables)
 
     def compile(self, variables: Variables) -> tuple[PassShape, ...]:
-        # The text passes' programs (`Decide.pass_shapes`); a pass of images compiles on its first.
-        return self.decide.compile_scoring(variables)
+        # The text passes' programs (`Decide.pass_shapes`), those a known workload's rows take where it
+        # holds them (`known`, `Decide.planned_shapes`); a pass of images compiles on its first.
+        return self.decide.compile_scoring(variables, rows=self.known)
 
 
 @dataclass(frozen=True)

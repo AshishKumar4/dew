@@ -189,5 +189,40 @@ def test_an_averaged_task_of_any_layout_saves_reloads_and_serves_as_it_was(decid
         task.save(runs[0])
 
 
+@attending("xla")
+def test_runs_of_one_task_average_whatever_numerics_each_trained_under(decide, tmp_path):
+    """Runs of one task trained apart under other numerics (the second's ops in the accurate forms) average
+    into one task (`Decide.averaged`), their weights one fp32 mean whatever numerics serve it: under the
+    first run's numerics, or those its `precision` names (row 15395: refused before, against the averaging
+    contract, `averaged_pinned`)."""
+    from dew.inference.tasks import SavedRun
+    from dew.nn.kernels import generation
+
+    fast = trained_runs(decide, tmp_path, 1, name="fast")
+    with generation.run_precision(replace(generation.numerics(), forms="accurate")):
+        accurate = trained_runs(decide, tmp_path, 1, name="accurate")
+    runs = fast + accurate
+    first, second = (SavedRun.pinned(directory).precision for directory in runs)
+    assert first != second
+    task, named = Decide.averaged(runs), Decide.averaged(runs, precision=second)
+    assert (task.precision, named.precision) == (first, second)
+    for leaf, again in zip(jax.tree.leaves(task.variables), jax.tree.leaves(named.variables), strict=True):
+        np.testing.assert_array_equal(np.asarray(leaf), np.asarray(again))
+
+
+@attending("xla")
+def test_runs_of_other_tasks_are_refused_by_the_soups_one_refusal(decide, tmp_path):
+    """Runs whose tasks lay their rows out otherwise (Laya's markers against a state-first row) are refused
+    by the soup's one typed refusal (`dew.checkpoints.NotOneModel`), naming the layout, which a caller
+    dropping a candidate catches alone (row 15394)."""
+    from dew.checkpoints import NotOneModel
+
+    first = replace(decide, layout=SegmentLayout.state_first_row(max_len=decide.layout.max_len,
+                                                                 head_max_len=decide.layout.head_max_len))
+    runs = trained_runs(decide, tmp_path, 1, name="markers") + trained_runs(first, tmp_path, 1, name="first")
+    with pytest.raises(NotOneModel, match="layout"):
+        Decide.averaged(runs)
+
+
 COMMIT = "0" * 39 + "1"
 """The commit a test hub cache holds its tokenizer snapshot at."""
