@@ -943,7 +943,7 @@ def dtype_parameter(region: terms.Region, index: int, primitive, params):
     elif (op := terms.OPERATIONS.get(primitive)) is not None and op.kind in ("unary", "binary"):
         dtype = params.get("out_dtype")
         if dtype is None:
-            return rules.same_dtype(i64(index))
+            return _bind.fact(rules.same_dtype, index)
     else:
         return None
     return set_(rules.param_dtype(i64(index))).to(String(np.dtype(dtype).name))
@@ -968,16 +968,15 @@ def stated(graph: EGraph, region: terms.Region, *registered) -> dict[Hashable, t
     facts: list = []
     arithmetic = (jax.lax.add_p, ad_util.add_jaxvals_p, jax.lax.mul_p, jax.lax.sub_p, jax.lax.div_p)
     for index, (primitive, params) in enumerate(region.params):
-        parameter = int_(index)
         if primitive in arithmetic and params.get("out_dtype") is None:
-            facts.append(rules.plain(parameter))
+            facts.append(_bind.fact(rules.plain, index))
         if (fact := dtype_parameter(region, index, primitive, params)) is not None:
             facts.append(fact)
         if primitive is jax.lax.broadcast_in_dim_p:
             rank, laid = len(params["shape"]), tuple(params["broadcast_dimensions"])
             missing = [axis for axis in range(rank) if axis not in laid]
             if len(missing) == 1 and laid == tuple(axis for axis in range(rank) if axis != missing[0]):
-                facts.append(rules.along(parameter, int_(missing[0])))
+                facts.append(_bind.fact(rules.along, index, missing[0]))
     facts += [set_(rules.stock(text_(name))).to(int_(index)) for name, index in region.stock.items()]
     facts += _products(region, bound)
     sizes = {size for _, extent in region.shapes for size in extent}
@@ -1108,7 +1107,7 @@ def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -
         # Plain only of one dtype: a product of two makes neither's (`terms.Product.made`), no plain one a
         # rule may move (base review 3232beb7c).
         if len(operands) == 1 and (wanted is None or operands == {jnp.dtype(wanted)}):
-            facts.append(rules.plain(parameter))
+            facts.append(_bind.fact(rules.plain, index))
             if len(extent) == 2 and len(region.shape(args[0])) == len(region.shape(args[1])) == 2:
                 (left_axes, right_axes), batches = jax.tree.map(int, params["dimension_numbers"])
                 if left_axes == (1,) and right_axes in ((0,), (1,)) and batches == ((), ()):

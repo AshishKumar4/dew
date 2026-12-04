@@ -1492,28 +1492,26 @@ def _register_reduction_slots(graph: EGraph, region: terms.Region, reductions: t
 
 
 def _param_move_facts(region: terms.Region) -> list:
-    """Build facts for how each parameter in `region.params` moves, reduces, or contracts axes."""
-    int_ = _bind.int_lit
+    """Build facts for how each parameter in `region.params` moves, reduces, or contracts axes, each of
+    indices alone (`_bind.fact`)."""
+    fact = _bind.fact
     facts = []
     for index, (primitive, params) in enumerate(region.params):
-        parameter = int_(index)
         declared = terms.OPERATIONS.get(primitive)
         kind = None if declared is None else declared.kind
         if kind in ("binary", "unary", "comparison", "cast"):
-            facts.append(keeps(parameter))
+            facts.append(fact(keeps, index))
         elif primitive is jax.lax.broadcast_in_dim_p:
             dims = tuple(int(d) for d in params["broadcast_dimensions"])
-            facts.extend(lays(parameter, int_(axis), int_(to)) for axis, to in enumerate(dims))
+            facts.extend(fact(lays, index, axis, to) for axis, to in enumerate(dims))
         elif primitive is jax.lax.transpose_p:
             permutation = list(params["permutation"])
-            facts.extend(lays(parameter, int_(axis), int_(permutation.index(axis)))
-                         for axis in range(len(permutation)))
+            facts.extend(fact(lays, index, axis, permutation.index(axis)) for axis in range(len(permutation)))
         elif primitive in (jax.lax.squeeze_p, jax.lax.reshape_p):
-            facts.extend(lays(parameter, int_(axis), int_(to))
-                         for axis, to in _moved(primitive, params, region, index))
+            facts.extend(fact(lays, index, axis, to) for axis, to in _moved(primitive, params, region, index))
         elif kind == "reduction":
             reduced = {int(axis) for axis in params["axes"]}
-            facts.extend(reduces(parameter, int_(axis), int_(axis - sum(r < axis for r in reduced)))
+            facts.extend(fact(reduces, index, axis, axis - sum(r < axis for r in reduced))
                          for axis in range(_rank_before(region, index, reduced)) if axis not in reduced)
         elif kind == "product":
             (left_contracted, right_contracted), (left_batch, right_batch) = params["dimension_numbers"]
@@ -1523,16 +1521,16 @@ def _param_move_facts(region: terms.Region) -> list:
             right_free = [axis for axis in range(right_rank) if axis not in right_contracted and
                           axis not in right_batch]
             for position, (left, right) in enumerate(zip(left_batch, right_batch, strict=True)):
-                facts.append(left_of(parameter, int_(int(left)), int_(position)))
-                facts.append(right_of(parameter, int_(int(right)), int_(position)))
+                facts.append(fact(left_of, index, left, position))
+                facts.append(fact(right_of, index, right, position))
             left_at = len(left_batch)
             right_at = left_at + len(left_free)
-            facts.extend(left_of(parameter, int_(axis), int_(left_at + position))
+            facts.extend(fact(left_of, index, axis, left_at + position)
                          for position, axis in enumerate(left_free))
-            facts.extend(right_of(parameter, int_(axis), int_(right_at + position))
+            facts.extend(fact(right_of, index, axis, right_at + position)
                          for position, axis in enumerate(right_free))
-            facts.extend(contracts_left(parameter, int_(int(axis))) for axis in left_contracted)
-            facts.extend(contracts_right(parameter, int_(int(axis))) for axis in right_contracted)
+            facts.extend(fact(contracts_left, index, axis) for axis in left_contracted)
+            facts.extend(fact(contracts_right, index, axis) for axis in right_contracted)
     return facts
 
 
@@ -1549,11 +1547,8 @@ def _register(graph: EGraph, region: terms.Region, closed, names, walked_axes, *
     facts = _least_facts(region, bound)
     facts.extend(_param_move_facts(region))
     # A scalar anchor's axis (`scales`' -1) is none, through every equation.
-    none = int_(-1)
-    for index in range(len(region.params)):
-        parameter = int_(index)
-        facts.extend((lays(parameter, none, none), reduces(parameter, none, none),
-                      left_of(parameter, none, none), right_of(parameter, none, none)))
+    facts.extend(_bind.fact(moves, index, -1, -1)
+                 for index in range(len(region.params)) for moves in (lays, reduces, left_of, right_of))
     for index in range(len(closed.jaxpr.constvars)):
         leaf = ref(Term.leaf(int_(index)))
         facts.extend((local(leaf), unwalked(leaf)))
