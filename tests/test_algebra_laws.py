@@ -159,7 +159,8 @@ def _greedy():
 def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...] = WALKED) -> None:
     """Each distinct structure `declaration`'s forms take over the kernel `tiles`, with each pattern of equal
     extents it takes it at, certified at its witness of each of `walked` keys a tile, and its extraction
-    held to the exact optimum at the first kernel tile that takes it (the oracle, `exact_oracle`)."""
+    held to the exact optimum at the first kernel tile that takes it (the oracle, `exact_oracle`), whose
+    forms are the greedy extraction's it holds: the witnesses, no kernel's tiles, derived greedily alone."""
     structures: dict = {}
     with _greedy():
         for tile in tiles:
@@ -168,19 +169,9 @@ def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...]
                      for (found, _), tile in structures.items() for keys in walked]
     for tile in structures.values():
         laws.skeletons(declaration, shapes(*tile))
-    for tile in witnesses:
-        with _greedy():
-            proven = (laws.real_skeletons(declaration, shapes(*tile)), tile)
-        if proven not in _CERTIFIED:
+    with _greedy():
+        for tile in witnesses:
             laws.certified(declaration, shapes(*tile))
-            _CERTIFIED.add(proven)
-
-
-_CERTIFIED: set = set()
-"""Each witness's forms certified in this process, by their skeleton over the reals and the witness's tile
-(`algebra_laws.real_skeletons`): a declaration's forms at another operand dtype whose skeleton is one already
-certified hold the same proof (its casts the identity, its largest magnitude `LEAST`), so a map task of a
-declaration's three dtypes certifies each structure once."""
 
 
 KERNEL_TILES = tuple(itertools.product(ROWS, KEYS, WIDTHS))

@@ -32,7 +32,6 @@ import dataclasses
 import functools
 import itertools
 import math
-import re
 from collections.abc import Callable, Mapping, Sequence
 
 import jax
@@ -160,22 +159,6 @@ def skeletons(declaration, shapes: Mapping) -> tuple[str, ...]:
     made = derive._derived(declaration, names, walked, shapes, accurate=False, saturation=SATURATION)
     terms = (*made.steps, *made.merges, *made.finishes, *made.outputs)
     return tuple(skeleton(term, made.region) for term in terms if term is not None)
-
-
-FLOATS = tuple(np.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32, jnp.float64))
-"""The floats a skeleton over the reals reads alike (`real_skeletons`)."""
-
-
-def real_skeletons(declaration, shapes: Mapping) -> tuple[str, ...]:
-    """`skeletons` as the proof over the reals reads them: every float dtype one (a cast is the identity
-    over the reals) and each float's largest magnitude its `LEAST`, so the forms of one declaration at its
-    operands' dtypes have one skeleton exactly where they have one certificate (`certify`)."""
-    extremes = {repr(float(sign * jnp.finfo(dtype).max)): name for dtype in FLOATS
-                for sign, name in ((1, "LARGEST"), (-1, "LEAST"))}
-    pattern = re.compile("|".join(re.escape(text) for text in sorted(extremes, key=len, reverse=True)))
-    floats = re.compile("|".join(dtype.name for dtype in FLOATS))
-    return tuple(floats.sub("float", pattern.sub(lambda found: extremes[found.group(0)], form))
-                 for form in skeletons(declaration, shapes))
 
 
 def certified(declaration, shapes: Mapping) -> Certificate:
