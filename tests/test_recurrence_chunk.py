@@ -163,6 +163,10 @@ PACKED_DOCUMENTS = ((0, 23, 40), (9, 48))
 """`draw`'s packed documents, the turned and transition sites' too: each row's documents' first tokens, a
 row's first continuing its given memory."""
 
+MOST_DOCUMENTS = max(len(firsts) + (firsts[0] != 0) for firsts in PACKED_DOCUMENTS)
+"""The most documents a row of `draw`'s packed rows holds (a row whose first document starts past its first
+token continues its given memory, one more): the bound a layer passes its packed call (`max_segments`)."""
+
 
 def marked(documents, length: int) -> np.ndarray:
     """Each row's `documents` (its documents' first tokens) as the `[rows, length]` marks of those tokens."""
@@ -976,8 +980,14 @@ def test_the_templates_gradient_without_the_delta_rule_is_as_exact_as_the_portab
     def restarted(fn):
         return jax.jit(with_gradients(lambda operands: fn(dataclasses.replace(operands, starts=starts))))
 
+    # The many-draw packed sites bounded as a layer bounds its batch (`max_segments`, the draw's most
+    # documents a row): unbounded, the template laid a slot a token, the interpreter walking each dead one
+    # (2 x 71 slots for at most 3 documents a row, tmp/Recurrence/cpuprof). The 8-draw packed sites stay
+    # unbounded, that layout's witnesses.
+    bound = {'max_segments': MOST_DOCUMENTS} if packed and seeds > 8 else {}
+
     def on(kernel):
-        return restarted(functools.partial(chunk_on, kernel, hooks, chunk_size=CHUNK))
+        return restarted(functools.partial(chunk_on, kernel, hooks, chunk_size=CHUNK, **bound))
 
     with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
         assert_as_exact(on('mosaic_gpu'), on('xla'), drawn, f'{hooks} packed={packed} on the template',
