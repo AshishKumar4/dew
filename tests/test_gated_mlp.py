@@ -104,7 +104,7 @@ def test_a_down_only_pull_keeps_named_projections_under_a_plain_checkpoint(decod
                    and aval.shape == (rows.shape[0], gate.shape[-1]) for aval, source in kept)
 
 
-def test_retained_4b_gh200_selects_paired_only_for_the_measured_geometry_and_rung():
+def test_4b_gh200_selects_paired_only_for_its_measured_geometries_and_rungs():
     from dew.nn.mlp import GatedMLP
     from dew.nn.residuals import Residual, recomputing
     from tools.timing_cases import DENSE, TOKENS
@@ -114,17 +114,35 @@ def test_retained_4b_gh200_selects_paired_only_for_the_measured_geometry_and_run
     weights = {"params": {f"{n}_proj": {"kernel": shape(s, jnp.bfloat16)} for n, s in
                           (("gate", (depth, hidden)), ("up", (depth, hidden)), ("down", (hidden, depth)))}}
 
-    def route(*, device="NVIDIA GH200 480GB", tokens=TOKENS, keep=True, limit=None, precision=None):
+    def route(*, device="NVIDIA GH200 480GB", tokens=TOKENS, keep=True, limit=None, precision=None,
+              products=False):
         layer = GatedMLP(hidden_features=hidden, out_features=depth, dtype=jnp.bfloat16, swiglu_limit=limit)
+
+        def train(weights, rows):
+            y, pull = jax.vjp(layer.apply, weights, rows)
+            return pull(y)
+
         with (jax.default_matmul_precision(precision), generation.assumed(generation.gpu_target(device)),
               generation.routes() as routes,
               recomputing((), retained=(Residual.GATED_PRODUCT,) if keep else ())):
-            jax.eval_shape(layer.apply, weights, shape((tokens, depth), jnp.bfloat16))
+            jax.eval_shape(train if products else layer.apply, weights, shape((tokens, depth), jnp.bfloat16))
+        if products:
+            return {entry.kernel for entry in routes if entry.choice == "grouped_matmul"}
         return [entry.kernel for entry in routes if entry.choice == "gated_mlp"]
 
     assert route() == ["fused"]
+    # The measured cell's training step, its reverse mode's products too, runs M-AL-15's Mosaic launches.
+    assert route(products=True) == {"mosaic"}
     assert route(tokens=TOKENS // 2) == ["apart"]
-    assert route(keep=False) == ["apart"]
+    # The ordinary rung's measured cell (M-AL-16): paired, its products Mosaic's.
+    assert route(keep=False) == ["fused"]
+    assert route(keep=False, products=True) == {"mosaic"}
+    assert route(keep=False, tokens=TOKENS // 2) == ["apart"]
+    # The A100's ordinary rung's measured cell (M-AL-17): wide; its retaining rung and other geometries apart.
+    a100 = "NVIDIA A100-SXM4-40GB"
+    assert route(device=a100, keep=False) == ["wide"]
+    assert route(device=a100) == ["apart"]
+    assert route(device=a100, keep=False, tokens=TOKENS // 2) == ["apart"]
     assert route(device="NVIDIA H100 80GB HBM3") == ["apart"]
     assert route(limit=7.0) == ["apart"]
     assert route(precision="highest") == ["apart"]
@@ -196,6 +214,33 @@ def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
 
 
+def test_a_wide_mlps_training_multiplies_its_16_bit_operands_in_16_bits():
+    """Row 1958: the wide form's training step on an sm80 (its packed pull, `_wide_packed_rule`) multiplies
+    no 16-bit operand in a wider dtype: every product of its reverse mode takes 16-bit operands, as a 16-bit
+    layer's does (`dense._widened_tangent`), where its dense pull's fp32 sum transposed into fp32 GEMMs
+    behind upcasts (an A100's 1.579 training ratio)."""
+    from dew.nn.mlp import GatedMLP
+    from dew.nn.programs import equations
+    from dew.nn.residuals import recomputing
+
+    layer = GatedMLP(hidden_features=256, out_features=128, activation="swiglu", dtype=jnp.bfloat16)
+    rows = jnp.ones((64, 128), jnp.bfloat16)
+    params = jax.eval_shape(layer.init, jax.random.key(0), rows)
+
+    def train(params, rows):
+        y, pull = jax.vjp(layer.apply, params, rows)
+        return pull(y)
+
+    with (generation.assumed(generation.gpu_target("sm80")), generation.chosen(gated_mlp="wide"),
+          recomputing(())):
+        program = jax.make_jaxpr(train)(params, rows)
+    products = [equation for equation in equations(program.jaxpr)
+                if equation.primitive is jax.lax.dot_general_p]
+    assert products
+    for equation in products:
+        assert all(atom.aval.dtype == jnp.bfloat16 for atom in equation.invars), equation
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm90", "sm80"])
 def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
@@ -207,7 +252,7 @@ def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, recomputed_inside
     from dew.nn.kernels.lowered import kernel_launches
     from dew.nn.mlp import GatedMLP
-    from dew.nn.residuals import recomputing
+    from dew.nn.residuals import Residual, recomputing
     from tools.timing_cases import DENSE, TOKENS
 
     hidden, depth = DENSE["qwen3.5-4b down"]
@@ -235,6 +280,36 @@ def test_wide_mlp_minimal_remat_lowers_one_wide_forward_gemm(target):
                          for n, s in (("gate", (depth, hidden)), ("up", (depth, hidden)),
                                       ("down", (hidden, depth)))}}
     with generation.chosen(gated_mlp="wide"):
+        if target == "sm80":
+            def ordinary(params, rows, dy):
+                with recomputing(()):
+                    y, pull = jax.vjp(layer.apply, params, rows)
+                    return y, pull(dy)
+
+            for child in ({}, {"grouped_matmul": "mosaic"}):
+                with generation.chosen(**child):
+                    dense = kernel_launches(lowered_for(ordinary, (params, x, x), target))
+                assert sum(n for c, n in dense if c.kind == "mosaic_gpu") == 1, dense
+                assert any(c.name and "swiglu_backward" in c.name for c, _ in dense), dense
+            # A clamped activation uses both wide and down Mosaic products, on the ordinary rung and on
+            # one retaining the gated product. A checkpoint outside the layer's choice must not retrace
+            # either forward launch against the standalone XLA rule.
+            clamped = layer.clone(swiglu_limit=7.0)
+            for saved in ((), (Residual.GATED_PRODUCT,)):
+                def remat_train(params, rows, dy, saved=saved):
+                    def block(p, x):
+                        with recomputing((), retained=saved):
+                            return clamped.apply(p, x)
+
+                    policy = jax.checkpoint_policies.save_only_these_names(*saved)
+                    y, pull = jax.vjp(jax.checkpoint(block, policy=policy), params, rows)
+                    return y, pull(dy)
+
+                remat_calls = kernel_launches(lowered_for(remat_train, (params, x, x), target))
+                for width, outputs in ((depth, 2 * hidden), (hidden, depth)):
+                    assert any(c.kind == "mosaic_gpu" and (TOKENS, width) in c.operands
+                               and (1, width, outputs) in c.operands for c, _ in remat_calls), (
+                        saved, remat_calls)
         launches = kernel_launches(lowered_for(pullback, (params, x, x), target))
         eval_launches = kernel_launches(lowered_for(rematted, (params, x), target))
         decode_launches = kernel_launches(lowered_for(minimal_decode, (params, x), target))
@@ -322,13 +397,14 @@ def test_hopper_production_fused_mlp_uses_chained_dx_and_plain_down_dx():
 
         with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"), tuning.seen() as seen:
             launches = kernel_launches(lowered_for(pullback, (params, x, x), "sm90"))
-        if rung == "retained":
-            # The paired producer exposes just the hidden rows to down. Only differentiation needs
-            # the gate and up rows, saved by the same launch rather than recomputed for their VJP.
+        if rung != "minimal":
+            # Ordinary paired output exposes just gate and up to SwiGLU. Explicitly retaining hidden
+            # instead internalizes those projections in the differentiated producer.
             paired_weights = (1, depth, hidden)
             with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"):
                 eval_launches = kernel_launches(lowered_for(fn, (params, x), "sm90"))
-            for programs, arity in ((eval_launches, 1), (launches, 3)):
+            arities = (1, 3) if rung == "retained" else (2, 2)
+            for programs, arity in zip((eval_launches, launches), arities, strict=True):
                 pair = [(call, times) for call, times in programs if call.kind == "mosaic_gpu"
                         and call.operands.count(paired_weights) == 2 and (TOKENS, depth) in call.operands
                         and any(shape == (TOKENS, hidden) for shape, _ in call.signature[1])]

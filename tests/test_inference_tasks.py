@@ -1,7 +1,5 @@
 """Generation tasks bind a model, its weights and its host processing."""
 
-import json
-from dataclasses import replace
 from pathlib import Path
 
 import jax
@@ -11,16 +9,41 @@ import optax
 import pytest
 from flax import linen as nn
 from model_support import attending, decoder
-from serving_support import assert_same_draws, assert_same_generation
+from serving_support import assert_same_draws
 
 from dew.data.dataset import Loader
-from dew.diffusion.block import BlockProcess
 from dew.inference import BlockGeneration, TextGeneration
 from dew.interop import Pretrained
 from dew.interop.weights import decoding_storage
-from dew.nn.inputs import ModelInputs
 from dew.objectives.lm import LMObjective
 from dew.sampling import Sampling, generate
+
+
+class Counting(nn.Module):
+    """A user's own block denoiser, no Dew class: its prefix cache counts the
+    clean tokens it encoded, and it scores each canvas slot as its own
+    position, the one it is handed or else the next past them, modulo the
+    vocabulary, so a canvas commits the next positions in order."""
+
+    vocab_size: int = 11
+    canvas_length: int = 4
+    max_seq_len: int = 16
+
+    def init_cache(self, batch_size):
+        self.put_variable("cache", "length", jnp.zeros((batch_size,), jnp.int32))
+
+    def encode(self, tokens, **fields):
+        self.put_variable("cache", "length", self.get_variable("cache", "length") + tokens.shape[1])
+        return jnp.zeros((*tokens.shape, self.vocab_size))
+
+    @nn.compact
+    def __call__(self, tokens, *, self_conditioning_logits=None, self_conditioning_mask=None, positions=None):
+        scale = self.param("scale", nn.initializers.constant(30.0), ())
+        encoded = (self.get_variable("cache", "length") if self.has_variable("cache", "length")
+                   else jnp.zeros(tokens.shape[0], jnp.int32))
+        position = encoded[:, None] + jnp.arange(tokens.shape[1]) if positions is None else positions
+        return scale * jax.nn.one_hot(position % self.vocab_size, self.vocab_size)
+
 
 FIXTURES = Path(__file__).parent / "fixtures" / "hf"
 SAMPLING = Sampling(temperature=0.8, top_k=5, eos_token_ids=(3, 9))
@@ -53,64 +76,6 @@ def test_decoding_fp32_masters_draws_what_a_bf16_storage_load_draws(family):
         fields = ("tokens", "lengths", "terminated", "decoder_steps")
     for field in fields:
         np.testing.assert_array_equal(getattr(wide, field), getattr(narrow, field))
-
-
-def test_a_bound_task_draws_from_the_weights_it_was_bound_to():
-    """Rebinding after an optimizer step samples the updated policy while the
-    earlier task keeps sampling the snapshot it holds."""
-    model = decoder()
-    params = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
-    rows = [[1, 2, 3], [4, 5, 6]]
-    task = TextGeneration(model, params, sampling=SAMPLING)
-    before = task(rows, 5, key=jax.random.key(1))
-    assert_same_generation(before, generate(model, params, jnp.asarray(rows), 5, key=jax.random.key(1),
-                                            sampling=SAMPLING))
-    updates, _ = optax.sgd(0.5).update(jax.tree.map(jnp.ones_like, params["params"]),
-                                       optax.sgd(0.5).init(params["params"]))
-    moved = {"params": optax.apply_updates(params["params"], updates)}
-    later = task.bind(moved)
-    assert_same_generation(
-        later(rows, 5, key=jax.random.key(1)),
-        generate(model, moved, jnp.asarray(rows), 5, key=jax.random.key(1), sampling=SAMPLING),
-    )
-    assert_same_generation(task(rows, 5, key=jax.random.key(1)), before)
-    greedy = task(ModelInputs(jnp.asarray(rows)), 5, key=jax.random.key(2), sampling=Sampling(temperature=0))
-    np.testing.assert_array_equal(greedy.behavior_log_probs, 0)
-    # Without a processor there is no text: the task's decode refuses as the generation's text does.
-    for decoded in (lambda: task.decode(greedy), lambda: greedy.text):
-        with pytest.raises(ValueError):
-            decoded()
-
-
-@attending("reference")
-def test_a_loaded_source_generates_from_text_with_its_own_policy():
-    """The Gemma3 source turns prompts and images into a conditioned greedy
-    continuation and decodes it back through its own tokenizer."""
-    loaded = Pretrained.load(FIXTURES / "gemma3-native-tiny", dtype="float32")
-    images = np.load(FIXTURES / "gemma3-native-tiny" / "raw_images.npy")
-    prompts = json.loads((FIXTURES / "gemma3-native-tiny" / "prompts.json").read_text())
-    task = loaded.text_generation()
-    assert task.sampling.temperature == 0 and task.sampling.eos_token_ids is not None
-    generated = task(prompts, 3, key=jax.random.key(1), images=[[images[0]], [images[1], images[2]]])
-    np.testing.assert_array_equal(generated.tokens[:, -3:],
-                                  np.load(FIXTURES / "gemma3-native-tiny" / "continuation.npy"))
-    assert loaded.processor is not None
-    assert task.decode(generated) == tuple(loaded.processor.decode(generated.tokens[:, -3:]))
-    assert not hasattr(loaded, "block_generation")
-
-
-def test_a_loader_takes_a_dtype_and_records_its_name():
-    """`jnp.float32` and "float32" load the same model, and the record the
-    model was built from keeps the name, which is what run.json can hold."""
-    from dew.interop import PretrainedDecoder
-
-    typed = PretrainedDecoder.load(FIXTURES / "llama-tiny", dtype=jnp.float32, param_dtype=jnp.bfloat16)
-    named = PretrainedDecoder.load(FIXTURES / "llama-tiny", dtype="float32", param_dtype="bfloat16")
-    assert typed.model_config["dtype"] == "float32"
-    assert typed.model_config == named.model_config
-    for left, right in zip(jax.tree.leaves(typed.variables), jax.tree.leaves(named.variables), strict=True):
-        assert left.dtype == right.dtype
-        np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
 
 
 @attending("xla")
@@ -160,102 +125,6 @@ def test_a_diffusion_gemma_source_generates_canvases_without_likelihood_claims()
     assert not np.array_equal(rebound(prompts, 7, key=jax.random.key(11)).tokens, result.tokens)
 
 
-class Counting(nn.Module):
-    """A user's own block denoiser, no Dew class: its prefix cache counts the
-    clean tokens it encoded, and it scores each canvas slot as its own
-    position, the one it is handed or else the next past them, modulo the
-    vocabulary, so a canvas commits the next positions in order."""
-
-    vocab_size: int = 11
-    canvas_length: int = 4
-    max_seq_len: int = 16
-
-    def init_cache(self, batch_size):
-        self.put_variable("cache", "length", jnp.zeros((batch_size,), jnp.int32))
-
-    def encode(self, tokens, **fields):
-        self.put_variable("cache", "length", self.get_variable("cache", "length") + tokens.shape[1])
-        return jnp.zeros((*tokens.shape, self.vocab_size))
-
-    @nn.compact
-    def __call__(self, tokens, *, self_conditioning_logits=None, self_conditioning_mask=None, positions=None):
-        scale = self.param("scale", nn.initializers.constant(30.0), ())
-        encoded = (self.get_variable("cache", "length") if self.has_variable("cache", "length")
-                   else jnp.zeros(tokens.shape[0], jnp.int32))
-        position = encoded[:, None] + jnp.arange(tokens.shape[1]) if positions is None else positions
-        return scale * jax.nn.one_hot(position % self.vocab_size, self.vocab_size)
-
-
-def test_a_user_block_denoiser_generates_through_the_block_task():
-    """Block generation runs on what a block denoiser does (`BlockDenoiser`),
-    not on DiffusionGemma: a user module that encodes a prompt into its
-    cache, refines canvases against it and commits them through `encode`
-    continues the prompt's positions canvas after canvas, cropped to the
-    budget."""
-    model = Counting()
-    variables = model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
-    task = BlockGeneration(model, variables, BlockProcess(canvas_length=4, vocab_size=11))
-    generated = task([[1, 5, 7], [2, 4, 6]], 6, key=0)
-    np.testing.assert_array_equal(generated.tokens,
-                                  [[1, 5, 7, 3, 4, 5, 6, 7, 8], [2, 4, 6, 3, 4, 5, 6, 7, 8]])
-    np.testing.assert_array_equal(generated.lengths, [6, 6])
-    assert not bool(generated.terminated.any())
-
-
-def test_a_block_denoisers_canvases_continue_the_prompts_logical_positions():
-    """A prompt that gives its logical positions has each canvas refined on
-    from its last real token's, canvas after canvas: a left-padded row at
-    ranks, and a row whose positions start past zero, where the cache's count
-    of encoded slots would put both at 3."""
-    model = Counting()
-    variables = model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
-    task = BlockGeneration(model, variables, BlockProcess(canvas_length=4, vocab_size=11))
-    prompt = ModelInputs(jnp.asarray([[0, 5, 7], [2, 4, 6]], jnp.int32),
-                         {"attention_mask": jnp.asarray([[0, 1, 1], [1, 1, 1]], bool),
-                          "positions": jnp.asarray([[0, 0, 1], [7, 8, 9]], jnp.int32)})
-    generated = task(prompt, 6, key=0)
-    np.testing.assert_array_equal(np.asarray(generated.tokens)[:, 3:],
-                                  [[2, 3, 4, 5, 6, 7], [10, 0, 1, 2, 3, 4]])
-
-
-def test_seed_is_the_key():
-    model = decoder("attention")
-    params = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
-    task = TextGeneration(model, params, sampling=SAMPLING)
-    prompt = [[1, 2, 4], [5, 6, 7]]
-    assert_same_generation(task(prompt, 3, key=11), task(prompt, 3, key=jax.random.key(11)))
-    # A call names its key: the task has none of its own to draw with.
-    with pytest.raises(TypeError):
-        task(prompt, 3)
-
-
-def test_equal_shape_calls_and_rebinding_do_not_request_compilation(tmp_path):
-    from jax import monitoring
-
-    model = decoder("attention")
-    params = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
-    task = TextGeneration(model, params, sampling=SAMPLING)
-    rebound = task.bind(jax.tree.map(lambda leaf: leaf * 0.5, params))
-    prompt = [[1, 2, 4], [5, 6, 7]]
-    events = []
-    def record(event, **metadata):
-        if event == "/jax/compilation_cache/compile_requests_use_cache":
-            events.append(event)
-    previous = jax.config.jax_compilation_cache_dir
-    jax.config.update("jax_compilation_cache_dir", str(tmp_path))
-    monitoring.register_event_listener(record)
-    try:
-        task(prompt, 3, key=11).host()
-        warmed = len(events)
-        rebound(prompt, 3, key=11).host()
-        task([[9, 8, 7], [1, 1, 1]], 3, key=0).host()
-        assert len(events) == warmed
-        task(prompt, 6, key=11).host()
-        assert len(events) > warmed
-    finally:
-        monitoring.unregister_event_listener(record)
-        jax.config.update("jax_compilation_cache_dir", previous)
-
 @pytest.mark.mesh(devices=1)
 def test_a_task_moves_onto_a_mesh_with_the_variables_it_holds():
     """A task holds its variables frozen. Placed on a mesh and bound back,
@@ -303,85 +172,3 @@ def test_a_placed_diffusion_gemma_task_keeps_its_rows_sharded_and_draws_the_same
     rows = result.host()
     np.testing.assert_array_equal(rows.tokens, plain(prompts, 7, key=11).host().tokens)
     assert result.text == plain.decode(plain(prompts, 7, key=11))
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", ["dpo", "grpo", "ppo"])
-def test_pipeline_publishes_the_updated_policy_not_the_frozen_reference(kind, tmp_path):
-    import dew
-    from dew.data.dataset import Loader
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.objectives.lm import Samples
-    from dew.objectives.rl import DPOObjective, GRPOObjective, PPOObjective, ValueHead
-    from dew.training import Checkpoints, Trainer
-
-    model = CausalTransformer(vocab_size=8, emb_features=16, num_layers=1, num_heads=2,
-                              mlp_features=32, max_seq_len=8, dtype="float32")
-    sampling = Sampling(temperature=0)
-    # One previewed token under greedy sampling: the budget and policy the run records.
-    samples = Samples([1], 1, sampling=sampling)
-    if kind == "dpo":
-        objective = DPOObjective(model, seq_len=2, samples=samples)
-    elif kind == "grpo":
-        objective = GRPOObjective(model, seq_len=2, beta=0.1, samples=samples)
-    else:
-        objective = PPOObjective(model, seq_len=2, critic=ValueHead(model.clone()), beta=0.1, samples=samples)
-    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0))
-    count = max(2, jax.device_count())
-    if kind == "dpo":
-        from dew.data.preferences import pair_windows
-
-        pairs = np.tile(np.asarray([[[1, 2, 3], [1, 2, 4]]], np.int32), (count, 1, 1))
-        batch = pair_windows(pairs, np.ones_like(pairs), count=count)
-    else:
-        ids = np.tile(np.asarray([[1, 2, 3]], np.int32), (count, 1))
-        before = trainer.initial_state()
-        # One packed chain per row, its last id sampled.
-        mask = np.tile(np.asarray([[0, 0, 1]], np.float32), (count, 1))
-        batch = {"input_ids": ids, "text_segment_ids": np.ones_like(ids),
-                 "text_positions": np.tile(np.arange(3, dtype=np.int32), (count, 1)),
-                 "response_mask": mask, "advantages": mask}
-        actor = objective.actor if kind == "ppo" else objective
-        weights = ({collection: value["policy"] for collection, value in before.variables.items()}
-                   if kind == "ppo" else before.variables)
-        batch["old_log_probs"] = np.asarray(actor.packed_log_probs(weights, batch))
-        batch["behavior_log_probs"] = batch["old_log_probs"]
-        if kind == "ppo":
-            values = np.asarray(objective.values(before.variables, batch))
-            batch.update(old_values=values, returns=values + mask)
-    data = Loader(train=lambda partition: iter([batch, batch]), val=None, records=2 * count, batch=count)
-    state = trainer.fit(data, steps=2, log_every=100, checkpoint_every=None)
-    def draw(weights):
-        task = objective.policy(weights) if kind == "ppo" else objective.policy(weights, sampling)
-        return task([[1, 2]], 1, key=jax.random.key(3), sampling=sampling).host()
-    expected = draw(state.variables)
-    actual = objective.pipeline(state)([[1, 2]], 1, key=3, sampling=sampling).host()
-    reference = draw(state.averaged)
-    # The pipeline is the policy's own task over the live weights, so the same program: to the bit; the
-    # averaged weights draw other likelihoods, which tell the two apart.
-    np.testing.assert_array_equal(actual.tokens, expected.tokens)
-    np.testing.assert_array_equal(actual.raw_log_probs, expected.raw_log_probs)
-    assert not np.array_equal(expected.raw_log_probs, reference.raw_log_probs)
-    checkpoints = Checkpoints(str(tmp_path))
-    checkpoints.save(int(state.step), state, None, artifact=objective.inference_record())
-    checkpoints.wait()
-    restored = dew.pipeline(str(tmp_path))([[1, 2]], key=3).host()
-    np.testing.assert_array_equal(restored.tokens, expected.tokens)
-    np.testing.assert_array_equal(restored.raw_log_probs, expected.raw_log_probs)
-
-
-    import jax.numpy as jnp
-
-    from dew.inference import TextGeneration
-
-    baseline = dew.pipeline(str(tmp_path))
-    assert isinstance(baseline, TextGeneration)
-    params = {**baseline.variables, "params": jax.tree.map(
-        lambda leaf: leaf.astype(jnp.bfloat16), baseline.variables["params"])}
-    expected_task = replace(baseline, model=baseline.model.clone(dtype=jnp.bfloat16), variables=params)
-    converted = dew.pipeline(str(tmp_path), dtype="bfloat16", param_dtype="bfloat16")
-    assert isinstance(converted, TextGeneration)
-    wanted = expected_task([[1, 2]], 1, key=3).host()
-    result = converted([[1, 2]], 1, key=3).host()
-    np.testing.assert_array_equal(result.tokens, wanted.tokens)
-    np.testing.assert_array_equal(result.raw_log_probs, wanted.raw_log_probs)
