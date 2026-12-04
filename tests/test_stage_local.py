@@ -723,15 +723,16 @@ def test_a_transform_that_may_read_a_leaf_whole_keeps_every_layer_whole_and_trai
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=8)
 def test_a_run_on_the_examples_clock_reads_its_optimizer_as_its_commit_steps_it():
-    """Over two stages, a run bounded in examples whose windows a pack fills as its documents arrive, so no
-    plan counts its steps ahead, whose optimizer's rate is a cosine over the run's progress (`Cosine`, no
-    decay horizon of its own) and whose rule reads its leaves row by row (AdamW named by its import path),
-    trains to its bound, its layers stacked on each stage: its update read as its commit steps it, handed
-    the run's progress, never as a run handed none, which no update on the run's progress takes (row
-    15381: such a run died before its first step)."""
+    """Over two stages, a run bounded in examples whose windows a pack fills as its streamed documents arrive,
+    so no plan counts its steps ahead, whose optimizer's rate is a cosine over the run's progress (`Cosine`,
+    no decay horizon of its own) and whose rule reads its leaves row by row (AdamW named by its import path),
+    trains to its bound, its layers stacked on each stage: its update read as its commit steps it, handed the
+    run's progress, never as a run handed none, which no update on the run's progress takes (row 15381: such a
+    run died before its first step)."""
     lengths = np.random.default_rng(15381).integers(4, SEQ, size=6 * BATCH)
     documents = [{"text": np.arange(length, dtype=np.int32) % VOCAB} for length in lengths]
     optimizer = OptimConfig(optimizer=Optax("optax:adamw"), lr=1e-3, schedule=Cosine(warmup_steps=0))
     run = trainer(decoder(), optimizer, STAGED, 8, ema=None)
-    state = run.fit(Pipeline(Memory(documents)).pack(SEQ + 1).batch(BATCH), examples=4 * BATCH, log_every=1)
+    packed = Pipeline(Memory(documents)).read("streamed").pack(SEQ + 1).batch(BATCH)
+    state = run.fit(packed, examples=4 * BATCH, log_every=1)
     assert int(state.step) > 0 and "layers_whole_for" not in run.plan
