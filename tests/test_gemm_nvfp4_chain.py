@@ -53,7 +53,7 @@ def test_a_delayed_nvfp4_recipe_chain_is_its_recipe_projections_apart(rows, gate
     scales with the activation between them in XLA (row 12721); a delayed chain given no scales, and a
     current-scaled NVFP4 recipe's, is no chain (None), which the projections apart take, and the current
     recipe refuses scales."""
-    from dew.nn.precision import DTYPE_PRESETS, NVFP4, LowPrecision, Numerics, projection_role
+    from dew.nn.numerics import DTYPE_PRESETS, NVFP4, LowPrecision, Numerics, projection_role
 
     x, matrices, down, cotangent = _operands(12721 + rows, rows, gated)
     scales = _scales(x)
@@ -93,7 +93,7 @@ def test_a_delayed_nvfp4_chain_of_no_rows_or_a_scale_an_array_is_no_chain():
     one zero block, their output no rows and every matrix's gradient zero), and its direct call
     (`nvfp4_chain`) refuses no rows; a tensor scale of more than one value, the rows' or the hidden
     activation's, is refused before any product (row 12721)."""
-    from dew.nn.precision import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
 
     x, (up,), down, _ = _operands(12740, 128, gated=False)
     scales = _scales(x)

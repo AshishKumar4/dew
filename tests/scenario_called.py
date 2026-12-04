@@ -22,7 +22,7 @@ from dew.checkpoints import Checkpoints
 from dew.data import Memory
 from dew.distributed.placement import Layout, MeshSpec
 from dew.nn.kernels.generation import run_precision
-from dew.nn.precision import numerics_of
+from dew.nn.numerics import numerics_of
 from dew.training import Trainer, TrainerAdvanced
 
 STEPS = 3

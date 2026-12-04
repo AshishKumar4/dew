@@ -25,7 +25,7 @@ from torch_layout import node
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.dit import SimpleDiT
 from dew.nn.kernels.generation import run_precision
-from dew.nn.precision import ACCURATE, Numerics
+from dew.nn.numerics import ACCURATE, Numerics
 from dew.optim import (
     Adam,
     Cosine,

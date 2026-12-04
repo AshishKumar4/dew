@@ -77,7 +77,8 @@ from .flops import counted_flops
 from .inputs import CONTEXT, CONTEXT_LENGTHS, CONTEXT_SEGMENTS, CrossContext
 from .kv_cache import Opened, cache_variables, compute_dtype, kept
 from .norms import NormSite
-from .precision import L2NORM_EPS, at_least_fp32, float32_dot_general, l2norm, projection_role, sqrt_or_zero
+from .numerics import projection_role
+from .precision import L2NORM_EPS, at_least_fp32, float32_dot_general, l2norm, sqrt_or_zero
 
 if TYPE_CHECKING:
     from dew.nn.backbones.causal_transformer import CausalTransformer

@@ -1,4 +1,4 @@
-"""The low-precision run numerics (`dew.nn.precision.FP8`, `MXFP8`, `NVFP4`, rows 2513 and 6658): a recipe
+"""The low-precision run numerics (`dew.nn.numerics.FP8`, `MXFP8`, `NVFP4`, rows 2513 and 6658): a recipe
 (DeepSeek-V3's blockwise FP8, MXFP8, NVFP4) on the projections whose role it takes, the rest in the run's
 dtypes."""
 
@@ -16,7 +16,7 @@ from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bou
 
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import generation, low_rank, projections
-from dew.nn.precision import (
+from dew.nn.numerics import (
     FP8,
     NUMERICS_PRESETS,
     PROJECTION_ROLES,
@@ -31,7 +31,7 @@ SEEDS = 64
 """The recipe's check-1 seeds, the projection's and the step's (the step's sized by `seeds_for` on armada)."""
 RECIPE_NUMERICS = {numerics.low_precision.recipe: numerics for numerics in NUMERICS_PRESETS.values()
                    if numerics.low_precision is not None}
-"""Each low-precision recipe's run numerics, as the presets name them (`precision.NUMERICS_PRESETS`)."""
+"""Each low-precision recipe's run numerics, as the presets name them (`numerics.NUMERICS_PRESETS`)."""
 
 
 def mixed(dtype=jnp.bfloat16) -> CausalTransformer:
@@ -91,7 +91,7 @@ def test_a_projection_takes_the_recipe_for_its_role_alone(role):
     FP8 product, which differs from the run's own; any other role's is refused for its role (`kept_role`),
     its output the run's own product exactly, in the run's dtype."""
     from dew.nn.dense import Dense
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     layer = Dense(WIDTH, use_bias=False, dtype=jnp.bfloat16)
     x = jnp.asarray(np.random.default_rng(3).normal(size=(4, WIDTH)), jnp.bfloat16)
@@ -117,7 +117,7 @@ def test_a_biased_projection_whose_bias_joins_its_launch_reports_the_recipe_it_i
     launch's epilogue (`projections.bias_hook`), past the recipe, which still reports the projection's route
     'unquantized' and its reason, as an unbiased one's; its output the run's own product exactly."""
     from dew.nn.dense import Dense
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     kept = () if FP8.low_precision is None else FP8.low_precision.roles
     refused = next(role for role in PROJECTION_ROLES if role not in kept)
@@ -141,7 +141,7 @@ def test_a_grouped_output_projection_takes_the_recipe_group_by_group():
     summed in fp32 by two programs, within two fp32 reductions' bound of each other
     (`assert_fp32_reduction_bound`)."""
     from dew.nn.dense import DenseGeneral
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     layer = DenseGeneral(WIDTH, batch_dims=(0,), axis=-1, use_bias=False, dtype=jnp.float32)
     # [groups, ..., in], as V4's grouped output moves its groups first (`_output`).
@@ -172,7 +172,7 @@ def test_a_retained_jitted_projection_traces_again_under_another_role():
     takes the recipe and a router's, after it, keeps the run's dtypes, each the output a fresh trace under
     its role gives."""
     from dew.nn.dense import Dense
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     layer = Dense(WIDTH, use_bias=False, dtype=jnp.float32)
     x = jnp.asarray(np.random.default_rng(2).normal(size=(4, WIDTH)), jnp.float32)
@@ -195,7 +195,7 @@ def test_a_projection_the_recipe_takes_under_a_product_wrapper_is_refused():
     not."""
     from dew import _cache
     from dew.nn.dense import Dense
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     layer = Dense(WIDTH, dtype=jnp.float32)
     x = jnp.ones((2, WIDTH), jnp.float32)
@@ -212,7 +212,7 @@ def test_an_adapters_fused_product_refuses_a_projection_the_recipe_takes():
     `generation.chosen(low_rank='fused')`, which returns before the layer's own product) on a projection
     the 'fp8' numerics take by role would train it unquantized, silently: refused, and a role the recipe
     keeps is not."""
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     rows, rank = jnp.ones((4, WIDTH), jnp.float32), 4
     kernel, a, b = jnp.ones((WIDTH, WIDTH)), jnp.ones((WIDTH, rank)), jnp.zeros((rank, WIDTH))
@@ -229,7 +229,7 @@ def test_a_projection_the_recipe_leaves_runs_under_a_product_wrapper_as_without_
     as an adapter's fused product it runs as it does in a run of no recipe, bit for bit (row 6914)."""
     from dew import _cache
     from dew.nn.dense import Dense
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     narrow = WIDTH - 32
     layer = Dense(narrow, dtype=jnp.float32)
@@ -262,7 +262,7 @@ def test_experts_the_recipe_leaves_take_their_gate_and_up_as_one_paired_product(
     caller traces in (a block's feed-forward's, `mlp`); experts the recipe takes run their products apart,
     each in the recipe (row 6914)."""
     from dew.nn.moe import paired_projections
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     rng = np.random.default_rng(6914)
     x = jnp.asarray(rng.normal(size=(6, WIDTH)), jnp.float32)
@@ -403,7 +403,7 @@ def test_a_biased_layer_takes_the_recipes_product_and_rounds_once_after_its_bias
     written apart (`laid_projection`) over its bf16 kernel, the bias added to its fp32 sums and rounded
     once, from it in float64 (check 1)."""
     from dew.nn.dense import Dense
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     layer = Dense(128, dtype=jnp.bfloat16, use_bias=True)
 
@@ -437,7 +437,7 @@ def test_an_mxfp8_biased_layer_rounds_its_inputs_to_their_blocks():
     (rounded to 1 by their E4M3 codes under a power-of-two scale) against unit weights give 128, where
     XLA's bf16 product gives 136. Integers, every sum exact."""
     from dew.nn.dense import Dense
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     rows = jnp.full((1, 128), 1.0625, jnp.bfloat16)
     params = {"params": {"kernel": jnp.ones((128, 128), jnp.float32), "bias": jnp.zeros((128,), jnp.float32)}}
@@ -455,7 +455,7 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
     from dew.nn.dense import Dense
     from dew.nn.joined import joined_dense, joins
     from dew.nn.kernels.generation import Choice
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     class Pair(nn.Module):
         @nn.compact
@@ -485,7 +485,7 @@ def test_an_nvfp4_product_of_tiny_operands_is_normal_where_its_value_is():
     from mx_matrix import nvfp4_values
 
     from dew.nn.dense import Dense
-    from dew.nn.precision import NVFP4, projection_role
+    from dew.nn.numerics import NVFP4, projection_role
 
     x = jnp.full((128, 128), 2.0 ** -65, jnp.bfloat16)
     params = {"params": {"kernel": jnp.full((128, 128), 2.0 ** -65, jnp.float32)}}
@@ -505,7 +505,7 @@ def test_an_mxfp8_product_of_operands_whose_scales_are_subnormal_is_their_value(
     (`formats.MxFp8.decoded`), so each product is 1 and the output 32, where the scale read as a float
     flushed to zero."""
     from dew.nn.dense import Dense
-    from dew.nn.precision import MXFP8, projection_role
+    from dew.nn.numerics import MXFP8, projection_role
 
     x = jnp.full((128, 32), 2.0 ** -120, jnp.bfloat16)
     params = {"params": {"kernel": jnp.full((32, 32), 2.0 ** 120, jnp.float32)}}
@@ -563,7 +563,7 @@ def test_a_recipe_projection_on_a_data_parallel_mesh_lowers_for_cuda():
     reading its operands whole refused the unmapped rows."""
     from dew.distributed.placement import MeshSpec
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     numbers = (((2,), (0,)), ((), ()))
     mesh = MeshSpec().build(compile_only_gpus("sm90", 2))
@@ -593,7 +593,7 @@ def test_a_recipe_projection_of_rows_a_data_axis_splits_is_each_devices_own(expl
     projection alone, the matrix's gradient their gradients' sum. Integers, so every quantization and sum is
     exact whatever adds them."""
     from dew.distributed.placement import MeshSpec
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     rng = np.random.default_rng(29)
     rows = jnp.asarray(rng.integers(-3, 4, size=(8, 128, 256)), jnp.float32)
@@ -629,7 +629,7 @@ def test_a_recipes_experts_of_rows_an_explicit_axis_splits_are_each_devices_shar
     with those counts, the matrices' gradient their gradients' sum. Integers, every quantization and sum
     exact."""
     from dew.distributed.placement import MeshSpec
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     rng = np.random.default_rng(31)
     sizes = np.asarray([300, 0, 450, 150])
@@ -672,7 +672,7 @@ def test_the_recipes_projection_is_on_par_with_its_fake_quantized_reference(role
     par with the recipe written apart in float32 over the same groups' whole 128-row blocks
     (`laid_projection`: the fake-quantized reference a recipe is measured against), from it in float64
     (check 1)."""
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     sizes = (200,) if role == "mlp" else (70, 0, 129)
     count = sum(sizes) + (0 if role == "mlp" else 5)
@@ -814,7 +814,7 @@ def test_the_blockwise_recipes_scales_meet_its_products_in_range():
     that keeps the intermediate normal (`precision.twice_scaled`, train 925 F1: left to right it overflowed
     to inf)."""
     from dew.nn.dense import Dense
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     layer = Dense(128, dtype=jnp.bfloat16, use_bias=False)
     params = {"params": {"kernel": jnp.full((128, 128), 2.0 ** -10, jnp.float32)}}
@@ -825,7 +825,7 @@ def test_the_blockwise_recipes_scales_meet_its_products_in_range():
 
 
 def _delayed_nvfp4():
-    from dew.nn.precision import DTYPE_PRESETS, LowPrecision, Numerics
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
 
     return Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="nvfp4",
                                                                              tensor_scaling="delayed"))
@@ -841,7 +841,7 @@ def test_a_delayed_nvfp4_dense_reads_its_history_and_records_its_rows(general):
     module), its product's extents as matrices its history's."""
     from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY, Dense, DenseGeneral
     from dew.nn.kernels import projections
-    from dew.nn.precision import NVFP4, projection_role
+    from dew.nn.numerics import NVFP4, projection_role
 
     rng = np.random.default_rng(12721)
     x = jnp.asarray(rng.normal(size=(100, 128)), jnp.bfloat16)
@@ -999,7 +999,7 @@ def test_a_delayed_nvfp4_gated_mlp_trains_each_projection_on_its_own_history():
     recorded under its history's path, finite."""
     from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY
     from dew.nn.mlp import GatedMLP
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     layer = GatedMLP(hidden_features=2 * WIDTH, out_features=WIDTH, dtype=jnp.bfloat16)
     x = jnp.asarray(np.random.default_rng(12721).normal(size=(64, WIDTH)), jnp.bfloat16)
@@ -1079,7 +1079,7 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
     from dew.nn.activations import gated_product, ungated_activation
     from dew.nn.derivatives import Surrogate
     from dew.nn.mlp import GatedMLP
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
     from dew.nn.residuals import Residual, recomputing
 
     fp8 = RECIPE_NUMERICS["blockwise_fp8"]
@@ -1139,7 +1139,7 @@ def test_an_mlps_recipe_chain_keeps_its_products_under_a_remat_policy_saving_its
     from reference_error import equations
 
     from dew.nn.mlp import GatedMLP
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
     from dew.nn.residuals import Residual
 
     mlp = GatedMLP(hidden_features=256, out_features=128, activation=activation, dtype=jnp.bfloat16)
@@ -1189,7 +1189,7 @@ def test_an_mlp_the_chain_cannot_read_runs_its_projections_apart(kind, activatio
     from dew.nn.dense import Dense
     from dew.nn.derivatives import Surrogate
     from dew.nn.mlp import GatedMLP
-    from dew.nn.precision import projection_role
+    from dew.nn.numerics import projection_role
 
     fp8 = RECIPE_NUMERICS["blockwise_fp8"]
     mixed, wide = kind == "mixed dtypes", kind == "float64"

@@ -20,7 +20,7 @@ from dew.decision.calibration import Calibration
 from dew.decision.layout import Layout, SegmentLayout
 from dew.interop.release import ReleaseDtypes, ReleaseTask
 from dew.interop.release_record import Release
-from dew.nn.precision import Numerics
+from dew.nn.numerics import Numerics
 from dew.registry import dtype_name, from_record, to_record
 
 
