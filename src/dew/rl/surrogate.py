@@ -23,9 +23,8 @@ stop-gradient trick) and of Tunix's `compute_kl_divergence`
 (`verl/trainer/ppo/core_algos.py`, commit 896a9bb). Both projects are
 Apache-2.0, and this file carries their notice.
 
-Where the two references disagree, this file follows verl, whose functions
-tools/parity_rl.py can call directly. Both disagreements are written where
-they happen. Tunix's surrogate
+Where the two references disagree, this file follows verl. Both
+disagreements are written where they happen. Tunix's surrogate
 lives behind a model forward inside `grpo_loss_fn`. It is a reading
 reference; the callable checks run against verl.
 
