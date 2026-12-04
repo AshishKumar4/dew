@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from dew._files import _lock_path, published, replacing, staged, swapped, write_atomically
+from dew._files import _lock_path, published, replacing, staged, swapped, write_atomically, written_once
 
 
 def test_a_write_that_fails_leaves_the_old_file_and_no_temporary(tmp_path):
@@ -37,6 +37,22 @@ def test_concurrent_writers_of_one_file_each_publish_it_whole(tmp_path):
         write.result()
     assert target.read_bytes() in contents
     assert list(tmp_path.iterdir()) == [target]
+
+
+def test_a_file_written_once_is_never_replaced_by_a_later_writer_of_its_name(tmp_path):
+    """Concurrent writers of one name each write it only where it is not there (`written_once`): exactly
+    one publishes, the file a reader opened first is the file that stays (its inode, its contents), and no
+    writer's temporary is left beside it."""
+    target = tmp_path / "closure"
+    contents = [bytes([index]) * 2**20 for index in range(8)]
+    with concurrent.futures.ThreadPoolExecutor(len(contents)) as pool:
+        writes = [pool.submit(written_once, target, content) for content in contents]
+    assert sum(write.result() for write in writes) == 1
+    with open(target, "rb") as reader:
+        held = os.fstat(reader.fileno()).st_ino
+        assert written_once(target, b"another") is False
+        assert reader.read() in contents
+    assert target.stat().st_ino == held and list(tmp_path.iterdir()) == [target]
 
 
 def test_a_directory_is_published_by_the_writer_that_finishes_first_and_kept_whole(tmp_path):

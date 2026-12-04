@@ -1430,6 +1430,12 @@ def test_the_rescues_rounding_reads_a_leading_limb_past_one_digit():
     assert rounded([2 ** 30], -40) == 2.0 ** -10
 
 
+def _pulled_back(product, rows, cotangent):
+    """`product`'s pullback of `cotangent` to its `rows`, one compiled program of the rows, every other
+    operand closed over as the eager call held it."""
+    return jax.jit(lambda r: jax.vjp(product, r)[1](cotangent)[0])(rows)
+
+
 def _cancelling():
     """Codes +1 and -1 at input 0 (the cancellation the rescue tests share), unit block scales, and one
     token at input 0."""
@@ -1478,10 +1484,10 @@ def test_an_nvfp4_products_gathered_gradient_sums_its_routes_before_it_rounds():
     transpose, `factored`)."""
     (codes, scales, token), bank = _cancelling(), _cancelling_bank()
     second = jnp.zeros((512, 128), jnp.float32).at[0, 2].set(1.0)
-    _, pull = jax.vjp(lambda rows: gemm.nvfp4_product(rows, bank, jnp.asarray([1, 1], jnp.int32),
-                                                      jnp.asarray([0, 0], jnp.int32), out_dtype=jnp.float32),
-                      token)
-    (d_token,) = pull(jnp.zeros((2, 128), jnp.float32).at[0, :2].set(2.0 ** 100).at[1, 2].set(2.0 ** -30))
+    routes, picks = jnp.asarray([1, 1], jnp.int32), jnp.asarray([0, 0], jnp.int32)
+    cotangent = jnp.zeros((2, 128), jnp.float32).at[0, :2].set(2.0 ** 100).at[1, 2].set(2.0 ** -30)
+    d_token = _pulled_back(lambda rows: gemm.nvfp4_product(rows, bank, routes, picks, out_dtype=jnp.float32),
+                           token, cotangent)
     want = np.zeros((1, 512), np.float32)
     want[0, 0] = 2.0 ** -38
     np.testing.assert_array_equal(np.asarray(d_token), want)
@@ -1493,9 +1499,9 @@ def test_an_nvfp4_products_gathered_gradient_sums_its_routes_before_it_rounds():
                            jnp.asarray([2.0 ** -8], jnp.float32))
     twice, both = jnp.asarray([2], jnp.int32), jnp.asarray([0, 0], jnp.int32)
     with generation.assumed("sm90"), generation.chosen(nvfp4="packed"):
-        _, pull = jax.vjp(lambda rows: gemm.nvfp4_product(rows, one, twice, both, out_dtype=jnp.float32,
-                                                          interpret_on_cpu=True), token)
-        (d_token,) = pull(jnp.zeros((2, 128), jnp.float32).at[0, 0].set(256.0).at[1, 0].set(-255.5))
+        cotangent = jnp.zeros((2, 128), jnp.float32).at[0, 0].set(256.0).at[1, 0].set(-255.5)
+        d_token = _pulled_back(lambda rows: gemm.nvfp4_product(rows, one, twice, both, out_dtype=jnp.float32,
+                                                               interpret_on_cpu=True), token, cotangent)
     want = np.zeros((1, 512), np.float32)
     want[0, 0] = 2.0 ** -9
     np.testing.assert_array_equal(np.asarray(d_token), want)
@@ -1507,11 +1513,10 @@ def test_an_nvfp4_products_gathered_gradient_sums_its_routes_before_it_rounds():
     thrice = jnp.asarray([0, 0, 0], jnp.int32)
     for kernel in ("packed", "xla"):
         with generation.assumed("sm90"), generation.chosen(nvfp4=kernel):
-            _, pull = jax.vjp(lambda rows: gemm.nvfp4_product(
+            d_token = _pulled_back(lambda rows: gemm.nvfp4_product(
                 rows, mixed, jnp.asarray([1, 2], jnp.int32), thrice, out_dtype=jnp.float32,
-                interpret_on_cpu=True), token)
-            (d_token,) = pull(jnp.zeros((3, 128), jnp.float32).at[0, :2].set(2.0 ** 100)
-                              .at[1, 2].set(256.0).at[2, 2].set(-255.5))
+                interpret_on_cpu=True), token, jnp.zeros((3, 128), jnp.float32).at[0, :2].set(2.0 ** 100)
+                .at[1, 2].set(256.0).at[2, 2].set(-255.5))
         want = np.zeros((1, 512), np.float32)
         want[0, 0] = 2.0 ** -9
         np.testing.assert_array_equal(np.asarray(d_token), want, err_msg=kernel)
@@ -1536,9 +1541,8 @@ def test_an_nvfp4_products_gathered_gradient_keeps_far_routes_apart_and_routes_n
         with generation.assumed("sm90"), generation.chosen(nvfp4=kernel):
             routed = functools.partial(gemm.nvfp4_product, matrix=wide_bank, group_sizes=pair, gather=two,
                                        out_dtype=jnp.float32, interpret_on_cpu=True)
-            _, pull = jax.vjp(routed, tokens2)
-            (d_token,) = pull(jnp.zeros((2, 128), jnp.float32).at[0, :2].set(2.0 ** 120)
-                              .at[1, 2].set(2.0 ** 97).at[1, 3].set(2.0 ** -20))
+            d_token = _pulled_back(routed, tokens2, jnp.zeros((2, 128), jnp.float32).at[0, :2].set(2.0 ** 120)
+                                   .at[1, 2].set(2.0 ** 97).at[1, 3].set(2.0 ** -20))
         want = np.zeros((1, 512), np.float32)
         want[0, 0], want[0, 1] = 2.0 ** -28, 2.0 ** 89
         np.testing.assert_array_equal(np.asarray(d_token), want, err_msg=kernel)
@@ -1548,11 +1552,10 @@ def test_an_nvfp4_products_gathered_gradient_keeps_far_routes_apart_and_routes_n
     three = jnp.zeros((1, 512, 128), jnp.float32).at[0, 0, :3].set(jnp.asarray([1.0, -1.0, 1.0]))
     lone = formats.NvFp4.of(three, scales[None], jnp.asarray([2.0 ** 118], jnp.float32))
     with generation.assumed("sm90"), generation.chosen(nvfp4="xla"):
-        _, pull = jax.vjp(lambda rows: gemm.nvfp4_product(rows, lone, jnp.asarray([1], jnp.int32),
-                                                          jnp.asarray([0], jnp.int32), out_dtype=jnp.float32),
-                          token)
         cotangent = jnp.zeros((1, 128), jnp.float32).at[0, :2].set(2.0 ** 126).at[0, 2].set(2.0 ** -126)
-        (d_token,) = pull(cotangent)
+        one_route, first = jnp.asarray([1], jnp.int32), jnp.asarray([0], jnp.int32)
+        d_token = _pulled_back(lambda rows: gemm.nvfp4_product(rows, lone, one_route, first,
+                                                               out_dtype=jnp.float32), token, cotangent)
     want = np.zeros((1, 512), np.float32)
     want[0, 0] = 2.0 ** -8
     np.testing.assert_array_equal(np.asarray(d_token), want)
@@ -1561,8 +1564,7 @@ def test_an_nvfp4_products_gathered_gradient_keeps_far_routes_apart_and_routes_n
     none, nowhere = jnp.asarray([0, 0], jnp.int32), jnp.zeros((0,), jnp.int32)
     routed = functools.partial(gemm.nvfp4_product, matrix=bank, group_sizes=none, gather=nowhere,
                                out_dtype=jnp.float32)
-    _, pull = jax.vjp(routed, token)
-    (d_none,) = pull(jnp.zeros((0, 128), jnp.float32))
+    d_none = _pulled_back(routed, token, jnp.zeros((0, 128), jnp.float32))
     np.testing.assert_array_equal(np.asarray(d_none), np.zeros((1, 512), np.float32))
 
 
