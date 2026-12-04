@@ -376,6 +376,56 @@ def walked(candidates: Sequence[int], first: int, fits: Callable[[int], bool],
     return None
 
 
+SEARCHED = "the step's search compiled %s at a split of %d (%d rows a microbatch) in %.0f s: %s"
+"""What the search logs of each compile as it judges it (`FitSearch.fits_here`): the rung, the split, its
+microbatch's rows, the compile's seconds and its `Verdict` (a search stopped before its end said nothing of
+the rungs it had refused, 2026-12-03)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Verdict:
+    """Why the search took or refused a compile (`judged`): "fits", with its headroom; "short", by its least
+    headroom, with XLA's temporaries and arguments, what the fit check placed beside them and the terms it
+    admitted by (resident, beside, temporaries); "stopped", XLA's compile stopped past the limit it compiled
+    under (`limit_exited`), short as it states; or "refused", no memory read, a compile that failed, with the
+    refusal it raised."""
+
+    kind: str
+    headroom: int | None = None
+    temp: int | None = None
+    argument: int | None = None
+    beside: int | None = None
+    admitted: tuple[int, int, int] | None = None
+    refusal: str | None = None
+
+    @classmethod
+    def judged(cls, probe: Probe, executable: jax.stages.Compiled | None,
+               refusal: BaseException | None) -> Verdict:
+        """`probe`'s verdict, the executable its fit was judged on, and the refusal its compile raised."""
+        if probe.fits:
+            return cls("fits", probe.headroom)
+        if executable is None:
+            return cls("refused", refusal=None if refusal is None else f"{type(refusal).__name__}: {refusal}")
+        return cls("stopped" if limit_exited(executable) else "short", probe.headroom, probe.temp,
+                   probe.argument, probe.beside, probe.admitted)
+
+    def __str__(self) -> str:
+        def gib(value: int | None) -> str:
+            return "unknown" if value is None else f"{value / 2**30:.2f} GiB"
+
+        if self.kind == "fits":
+            return f"fits, {gib(self.headroom)} to spare"
+        if self.kind == "refused":
+            return f"refused before its memory was read: {(self.refusal or 'no compile')[:400]}"
+        short = None if self.headroom is None else -self.headroom
+        terms = "" if self.admitted is None else (
+            f"; admitted as {gib(self.admitted[0])} resident, {gib(self.admitted[1])} beside and "
+            f"{gib(self.admitted[2])} of temporaries")
+        stopped = " (XLA stopped it past the limit it compiled under)" if self.kind == "stopped" else ""
+        return (f"short by {gib(short)}{stopped}: temporaries {gib(self.temp)}, arguments "
+                f"{gib(self.argument)}, beside {gib(self.beside)}{terms}")
+
+
 @dataclasses.dataclass(frozen=True)
 class Probe:
     """One compile of a plan's search (`searched`, `walked`): the split, the rows of
@@ -1515,10 +1565,14 @@ class FitSearch[LossT, EffectsT]:
             # within its refusals, for its GPU; every other compile within this process's, for this GPU.
             with handed(self.ahead):
                 self.lowered[key] = self.lowering(split)
+        refused = len(self.refusals)
         self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key])
         self.lowered[key] = candidate
         fit, headroom = probe.fits, probe.headroom
         self.probes.append(probe)
+        # Each candidate's verdict as it is reached, its refusal this compile's own where it raised one.
+        _log.info(SEARCHED, self.rung(), split, probe.rows, probe.compile_seconds,
+                  Verdict.judged(probe, judged, self.refusals[-1] if len(self.refusals) > refused else None))
         if not fit and headroom is not None and probe.temp is not None:
             # The live set of the executable its probe's memory is (`measured`'s `judged`), as its shortfall
             # (row 11833: the step's own, beside its sampled twin's miss).
