@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Container, Mapping, Sequence
@@ -48,10 +49,37 @@ def pinned_classes() -> list[str]:
             ([cpu] if isinstance(cpu, dict) else cpu)]
 
 
+class KeyCoverage:
+    """Intersection of the named inputs in observed ordinary green records, not an inference about missing rows."""
+
+    def __init__(self) -> None:
+        self.parts: set[str] | None = None
+        self.rows = 0
+        self.lock = threading.Lock()
+
+    def observe(self, parts: Mapping[str, str] | None) -> None:
+        if parts is None:
+            return
+        with self.lock:
+            if self.parts is None:
+                self.parts = set(parts)
+            else:
+                self.parts.difference_update([part for part in self.parts if part not in parts])
+            self.rows += 1
+
+
+def input_path(part: str) -> str | None:
+    """Physical file behind a literal or code-unit input; synthetic limits and lookup names are not files."""
+    path = part.removeprefix("shared: ").partition("::")[0]
+    return path if path.startswith(("src/", "tests/", "tools/", "locks/")) or path in ci.SHARED or path in (
+        ".armada.json", ".python-version") else None
+
+
 def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
              changed: dict[str, float] | None = None, weights: Mapping[tuple[str, str], float] | None = None,
              alone: dict[str, float] | None = None,
-             candidates: dict[tuple[str, str], str] | None = None) -> dict[tuple[str, str], str]:
+             candidates: dict[tuple[str, str], str] | None = None, impact: dict | None = None
+             ) -> dict[tuple[str, str], str]:
     """The rows of `rows` (each a file and its group, "" for the whole file) that ran green on exactly these
     inputs (`common`, and each file's own, `fresh`) on any class the tasks run on (`pinned_classes`),
     which a task of theirs could land on, read at plan time with the cache's read token (`READ_TOKEN`): a
@@ -71,6 +99,7 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
         return {}
     # The plan's one reading of the checkout, which every row's key reads its inputs from.
     reading = ci.run_keys.Reading()
+    coverage = KeyCoverage() if impact is not None else None
 
     misses: dict[tuple[str, str], list[str]] = {}
     changes: dict[tuple[str, str], list[list[str]]] = {}
@@ -84,6 +113,8 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
             if found is not None and ci.recorded(
                     ci.green_key(python, ci.row(python, name, group), each, found[0]["key"]),
                     token) is not None:
+                if coverage is not None and not ci.invocation.SITE.fullmatch(group):
+                    coverage.observe(found[0].get("parts"))
                 return f"{each}:{found[0]['key']}"
             if found is not None:
                 misses[each_row].insert(0, ci.records.MISSED["kept"])
@@ -91,6 +122,15 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
 
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
         found = {each: kept for each, kept in zip(rows, pool.map(hit, rows), strict=True) if kept}
+    if impact is not None and coverage is not None:
+        ordinary = [r for r in rows if not ci.invocation.SITE.fullmatch(r[1])]
+        misses_by_file: Counter[str] = Counter()
+        for row in ordinary:
+            if row not in found and (why := changes.get(row)):
+                misses_by_file.update({path for part in why[0] if (path := input_path(part)) is not None})
+        impact.update(planned=len(ordinary), kept=sum(r in found for r in ordinary), observed=coverage.rows,
+                      universal_files=sorted({path for part in coverage.parts or () if (path := input_path(part))}),
+                      missed_by_file=dict(misses_by_file))
     missed.update(Counter(misses[e][0] for e in rows if e not in found))
     if changed is not None:
         unkept = [each for each in rows if each not in found]
@@ -418,7 +458,8 @@ def kept_words(task: str, files: Mapping[str, float], observed: str) -> list[str
     return sorted(key for key in files if key.startswith(prefix) and key != ci.costs.costed(task, observed))
 
 
-def plan(target: float, timings: dict, census: bool = False, reach: dict | None = None) -> list[dict]:
+def plan(target: float, timings: dict, census: bool = False, reach: dict | None = None,
+         key_impact: dict | None = None) -> list[dict]:
     """The matrix's entries: about `target` seconds of files each, for each Python. A file no run timed whole
     or at a whole cut is weighed by an estimate (`estimated`: the groups of a cut its runs did time, the rest
     imputed, else its tests' record), never run whole for want of one; a file of neither runs alone, so
@@ -469,8 +510,12 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         weighed = {**{(name, ""): seconds or 0.0 for name, seconds in timed.items() if name not in groups},
                    **{(name, group): weight for name, cut in groups.items() for group, weight in cut}}
         candidates: dict[tuple[str, str], str] = {}
-        found = ci.reusable(python, rows_of, ci.shared(python), missed, changed, weighed, sole, candidates) \
-            if cache != "off" else {}
+        impact = {} if key_impact is not None else None
+        common = ci.shared(python) if cache != "off" else None
+        found = ci.reusable(python, rows_of, common, missed, changed, weighed, sole, candidates, impact) \
+            if common is not None else {}
+        if impact is not None and key_impact is not None and common is not None:
+            key_impact[python] = {**impact, "declared": ci.run_keys.SHARED_PARTS[common]}
         if reach is not None:  # reach.py's: the rows and those kept (None off "on")
             reach[python] = (rows_of, found if cache == "on" else None)
         print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}; of those, looked up "
