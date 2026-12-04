@@ -675,15 +675,12 @@ class Trainer(Generic[Loss, Effects]):
     def _staging(self) -> StageLocal:
         """Where the step keeps each pipelined run stacked by stage (`StageLocal.of`); none for a CPU-owned
         state, which streams its stack's banks, nor a DiLoCo run, whose groups' copies stack apart. An
-        optimizer read layer by layer, its config's (`OptimConfig.stacked`) or one a config built and the
-        run was handed, which its objective runs as it was given (`layerwise`), is trusted to; any other is
-        read (`whole_reading`)."""
+        optimizer read layer by layer (`OptimConfig.stacked`, `layerwise`) is trusted to; any other is read as
+        its commit calls it, handed the run's progress where it is bounded in examples."""
         built = self._config.stacked() if self._config is not None else self._layerwise
-        # Its update read as the commit calls it: handed the run's progress where the run is bounded in
-        # examples (`Transaction.bound`).
+        local = self.layout.stage_local and self.diloco is None and not self.host_master
         return StageLocal.of(self.objective, self.device_mesh, optimizer=None if built else self.optimizer,
-                             local=self.layout.stage_local and self.diloco is None and not self.host_master,
-                             progressed=self._shape.examples is not None)
+                             local=local, progressed=self._shape.examples is not None)
 
     def _groups(self, state: TrainState) -> dict[str, str] | None:
         """Where the optimizer's split sent each parameter (`OptimConfig.groups`), read under the axes the

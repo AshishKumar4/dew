@@ -181,9 +181,13 @@ class Pause:
                              "pause at a fraction that reaches one")
         real = None if tokens is None else math.ceil(self.fraction * tokens)
         consumed = None if examples is None or steps is not None else math.ceil(self.fraction * examples)
-        return (None if step is None or step >= updates * accumulation else step,
-                None if real is None or real >= tokens else real,
-                None if consumed is None or consumed >= examples else consumed)
+        end = None if updates is None else updates * accumulation
+        return _short(step, end), _short(real, tokens), _short(consumed, examples)
+
+
+def _short(at: int | None, end: int | None) -> int | None:
+    """`at`, where it falls short of its budget's `end`; None where it reaches it or either is unset."""
+    return None if at is None or end is None or at >= end else at
 
 
 __all__ = [

@@ -68,12 +68,8 @@ def test_two_stores_measured_whole_under_their_holdouts_are_read_at_once(tmp_pat
                       ).holdout(records=2)[0] for first, name in ((0, "a"), (10, "b"))]
     pipeline = mix(parts, seed=0).map(Configured(shifted, needs=("widest",), measures=Widest())).batch(2)
     loader = compile(pipeline, read="memory", loading=Loading(workers=0))
-    reader = loader.train(DataPartition())
-    try:
-        # Each row shifted by the wider store's widest `x`, the bound a mixture's step takes.
-        assert min(next(reader)["x"]) >= 15
-    finally:
-        reader.close()
+    # Each row shifted by the wider store's widest `x`, the bound a mixture's step takes.
+    assert min(next(loader.train(DataPartition()))["x"]) >= 15
 
 
 def test_a_seeded_streamed_mix_of_raw_parquet_stores_reads_no_schema_to_compile(tmp_path):

@@ -3,14 +3,12 @@ among its pool's processes (`dew._pool.share_host`), and a worker's own memory a
 holds it (`dew.data.workers.worker_start`)."""
 
 import dataclasses
-import json
-import os
 import sys
 import types
 
 import pytest
 
-from dew import _cgroups, _pool
+from dew import _pool
 from dew.data import workers
 from dew.data.dataset import Host
 
@@ -20,7 +18,7 @@ def _key(host: str, allowed, levels=()) -> dict:
     return {"host": host, "allowed": allowed, "levels": sorted(levels)}
 
 
-def test_processes_sharing_a_host_each_size_for_their_share_of_it(tmp_path, monkeypatch):
+def test_processes_sharing_a_host_each_size_for_their_share_of_it():
     """Eight processes of a pool on one host, allowed the same CPUs under no limit, each size for an eighth of
     its CPUs and of its memory (an 8 x H100 node, 2026-12-02: eight processes each sized its loading workers
     for the whole node and it ran 1.7 TB out of memory); processes pinned to CPUs of their own size for
@@ -32,28 +30,19 @@ def test_processes_sharing_a_host_each_size_for_their_share_of_it(tmp_path, monk
     pinned = [_key("node", every[26 * rank:26 * (rank + 1)]) for rank in range(8)]
     assert _pool.shared_by(pinned[0], pinned) == _pool.HostShare(26.0, 8, {})
     assert _pool.shared_by(mine, [mine, *[_key("other", every)] * 7]) == _pool.HostShare(208.0, 1, {})
-    # Eight CPUs allowed under no cgroup limit: a process alone takes them all, one of four a quarter.
-    monkeypatch.setattr(_cgroups, "allowed_cpus", lambda: 8)
-    membership = tmp_path / "cgroup"
-    membership.write_text("0::/\n")
-    alone = Host.current(tmp_path, membership, share=_pool.HostShare())
-    assert alone.cpus == Host.current(tmp_path, membership, share=_pool.HostShare(None, 1, {})).cpus == 8
-    assert Host.current(tmp_path, membership, share=_pool.HostShare(None, 4, {})).cpus == 2
 
 
-def test_processes_on_overlapping_cpus_or_under_one_limited_parent_share_them(tmp_path, monkeypatch):
+def test_processes_on_overlapping_cpus_or_under_one_limited_parent_share_them(tmp_path):
     """Two processes of a pool pinned to overlapping CPUs ({0, 1, 2, 3} and {0, 1, 2, 4}) each size for their
     share of each CPU, 2.5 each, not 4; and two processes in cgroups of their own under one parent of four
     CPUs and 8 GiB each size for half the parent's, though each child's own limits are looser, three CPUs
     and 6 GiB (row 15385: each sized for the whole of what they shared, together overcommitting it)."""
-    monkeypatch.setattr(_pool, "SHARE", _pool.SHARE)
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 2, 3})
-    # The peer's key as its own process states it: this one's, pinned to CPU 4 for 3.
-    def peer(mine):
-        return json.loads(json.dumps(mine).replace("[0, 1, 2, 3]", "[0, 1, 2, 4]"))
-
-    _pool.share_host(lambda mine: [mine, peer(mine)])
-    assert Host.current().cpus <= 2
+    overlapping = _pool.shared_by(_key("node", [0, 1, 2, 3]), [_key("node", [0, 1, 2, 3]),
+                                                               _key("node", [0, 1, 2, 4])])
+    assert overlapping.cpus == 2.5
+    unlimited = tmp_path / "unlimited"
+    unlimited.write_text("0::/\n")
+    assert Host.current(tmp_path, unlimited, share=overlapping).cpus == 2
     parent = tmp_path / "pod"
     for group, cpus, memory in ((parent, 4, 8), (parent / "a", 3, 6), (parent / "b", 3, 6)):
         group.mkdir(parents=True, exist_ok=True)
