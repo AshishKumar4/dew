@@ -449,3 +449,41 @@ def test_a_fused_walk_and_its_dq_reducer_compile_spill_free_on_a_b200(width):
         found = compile_mosaic_kernels([case], "sm100")
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
+
+
+@pytest.mark.parametrize("moves", [False, True], ids=["kept", "moved"])
+@pytest.mark.parametrize("call", ["full", "causal"])
+def test_the_correction_warpgroup_at_d256_holds_protocol_in_every_interleaving(call, moves):
+    """Row 5368: at d256 on 1-consumer `tcgen05.rows`, the dedicated `CORRECTION` warpgroup rescales kept
+    sums in TMEM off the softmax warpgroup's critical path: every interleaving of consumer, correction, and
+    producer/issuer holds without deadlock or race over 5 steps (reusing both factor slots) and at 0- and
+    1-step reaches, both when rescales are skipped (`kept`) and taken (`moved`), and dropping a `factor_ready`
+    wait before reading `factors` is caught as a race."""
+    from ring_protocol import Violation, explore, programs
+
+    query, key = jnp.ones((1, 256, 1, 256), jnp.bfloat16), jnp.ones((1, 320, 1, 256), jnp.bfloat16)
+    spans = template.spans(256, 320, 1, **CALLS[call])
+    threads, arrivals = programs(_placed_forward(ROWS_TILES, spans), query, key, threads=3, rare=moves)
+    consumer_writes = {e.at[0] for e in threads[0] if e.kind == "write" and e.at[0].startswith("smem")}
+    factor_reads = [e for e in threads[1] if e.kind == "read" and e.at[0] in consumer_writes]
+    assert factor_reads, "correction factor load must be traced"
+    assert explore(threads, arrivals) > 0
+    # Negative control: dropping the correction warpgroup's factor_ready waits lets the factor read race
+    # with the consumer's factor write.
+    factor_ready = next(e.at[0] for e in threads[1] if e.kind == "wait")
+    mutated = list(threads)
+    mutated[1] = [e for e in threads[1] if not (e.kind == "wait" and e.at[0] == factor_ready)]
+    with pytest.raises(Violation):
+        explore(mutated, arrivals)
+    if call == "full" and not moves:
+        q1, k1 = jnp.ones((1, 128, 1, 256), jnp.bfloat16), jnp.ones((1, 128, 1, 256), jnp.bfloat16)
+        for steps in (0, 1):
+            short = template.KeySpans(start=jnp.zeros((1, 128), jnp.int32),
+                                      end=jnp.full((1, 128), steps * 64, jnp.int32),
+                                      query_ids=None, key_ids=None, keys=128)
+            short_maps = {5: np.array([[0]], np.int32), 6: np.array([[steps]], np.int32),
+                          7: np.array([[0]], np.int32), 8: np.array([[steps]], np.int32)}
+            short_threads, short_arrivals = programs(_placed_forward(ROWS_TILES, short), q1, k1, threads=3,
+                                                     rare=False,
+                                                     known=lambda idx, _aval, m=short_maps: m.get(idx))
+            assert explore(short_threads, short_arrivals) > 0
