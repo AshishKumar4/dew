@@ -19,7 +19,7 @@ from pathlib import Path
 
 
 def request(url, token, etag=None):
-    headers={'Authorization':'Bearer '+token,'Accept-Encoding':'identity'}
+    headers={'Authorization':'Bearer '+token,'Accept-Encoding':'identity','User-Agent':'dew-ci-store-migration/1'}
     if etag is not None:headers['If-Match']=etag
     return urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=120)
 
