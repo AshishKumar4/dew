@@ -51,7 +51,7 @@ def shape_vec(extent: tuple[int, ...]) -> Vec[i64]:
 @functools.lru_cache(maxsize=8192)
 def fact(made: Callable[..., BaseExpr], *indices: int) -> BaseExpr:
     """Cached `made` of `indices`, each an `i64` literal (`int_lit`): a fact of parameters' and axes' indices
-    alone (`derive._register`'s, `program.stated`'s), one expression in every graph as a literal is, where
+    alone (`derive._register`'s, `engine.stated`'s), one expression in every graph as a literal is, where
     egglog's typed call takes a tenth of a millisecond each."""
     return made(*(int_lit(int(index)) for index in indices))
 

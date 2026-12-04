@@ -15,7 +15,7 @@ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 import jax
 from egglog import DagCostModel, Vec, union
 
-from dew.algebra import cost, extract, forms, printed, program, rules, terms
+from dew.algebra import cost, engine, extract, forms, printed, rules, terms
 from dew.nn import programs
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product
@@ -60,7 +60,7 @@ cheapest, with the cheapest and the most stable extractions."""
 
 
 def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accurate: bool,
-           saturation: program.Saturation, admits: Callable[[Callable, Callable], bool],
+           saturation: engine.Saturation, admits: Callable[[Callable, Callable], bool],
            in_range: Callable[[Callable], bool] | None = None,
            equal: Sequence[tuple[int, int]] = (), variants: int = VARIANTS) -> Choice:
     """`function`'s form chosen for operands of `operands`' shapes and dtypes: its candidates proposed in
@@ -86,16 +86,16 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     timed = cost.model(region, cost.fused(facts))
     admitted = rules.admitted(accurate=False, dev=True)
     tree = jax.tree.structure(shaped)
-    with program.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
-        bundle, roots = program.graphed(region, graph)
+    with engine.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
+        bundle, roots = engine.graphed(region, graph)
         for output, operand in equal:
             if (made := region.outputs[output]) is not None:
                 graph.register(union(made).with_(terms.Term.leaf(len(closed.consts) + operand)))
         _, written_seconds = extract.cheapest(graph, bundle, timed)
-        program.saturate(graph, region, admitted, saturation, facts_settled=True)
-        cheapest, _ = program.extracted(graph, bundle, timed)
+        engine.saturate(graph, region, admitted, saturation, facts_settled=True)
+        cheapest, _ = engine.extracted(graph, bundle, timed)
         proposed = {"cheapest": cheapest,
-                    "stable": program.extracted(graph, bundle, cost.stable(region, cost.fused(facts)))[0]}
+                    "stable": engine.extracted(graph, bundle, cost.stable(region, cost.fused(facts)))[0]}
         for index, forms in enumerate(graph.extract_multiple(list(roots), variants)):
             for number, form in enumerate(forms):
                 proposed[f"root {index}'s form {number}"] = [*cheapest[:index], form, *cheapest[index + 1:]]
@@ -265,8 +265,8 @@ def _lowered(found: Sequence[jax.lax.DotAlgorithmPreset],
 def _priced(region: terms.Region, chosen: list[terms.Term], model: DagCostModel[cost.Seconds]) -> float:
     """The price of `chosen` together under `model`, each shared value once: extracted from an unsaturated
     graph of `region`'s facts holding them, where no rule has made another form of theirs."""
-    with program.fresh_graph(rules.FACTS) as graph:
-        program.graphed(region, graph)
+    with engine.fresh_graph(rules.FACTS) as graph:
+        engine.graphed(region, graph)
         alone = terms.Term.bundle(Vec[terms.Term](*chosen))
         graph.register(alone)
         graph.run(rules.FACTS.saturate())
