@@ -10,6 +10,7 @@ verdict on everything else.
 """
 
 import atexit
+import base64
 import contextlib
 import dataclasses
 import functools
@@ -28,9 +29,11 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
+from unittest import mock
 
 import apart_records
 import compile_evidence
+import compile_records
 import jax
 import jax.experimental.topologies as topologies
 import jax.numpy as jnp
@@ -498,11 +501,20 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
                       same=same["name"])
         return None
     # A process whose persistent compilation cache is on keeps it on here (JAX settles that once a
-    # process): a compile-only device's entry reads back as unloadable, with a warning, and compiles.
+    # process): a compile-only device's entry reads back as unloadable, with a warning, and compiles. Its
+    # record kept by what decides it (`compile_records`), so an unchanged program compiles once a toolchain.
     printing = _dumped(str(compiling)) if compiling is not None else contextlib.nullcontext()
+    mesh = _device(generation, expected.axes) if expected is not None else None
+
+    def compiled() -> dict:
+        executable = lowered.compile()
+        return {"thunks": [[name, base64.b64encode(proto).decode()]
+                           for name, proto in assembled.executable_thunks(executable)],
+                "route": None if mesh is None else _route(lowered, executable, mesh)}
+
     try:
         with printing:
-            executable = lowered.compile()
+            made = compile_records.kept(_record_key(lowered, generation, mesh), compiled)
     except jax.errors.JaxRuntimeError as error:
         asked = report.shared_asked(error)
         if asked is None:
@@ -513,17 +525,68 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     finally:
         if compiling is not None:
             _read_printed(compiling.glob("*.ptx"), modules)
-    thunks = assembled.executable_thunks(executable)
+    thunks = [(name, base64.b64decode(proto)) for name, proto in made["thunks"]]
     if directory is not None:
         record["binaries"] = _executable_binaries(thunks, modules, judge, decoded=decoded)
     if expected is not None:
-        record["route"] = _route(lowered, executable, _device(generation, expected.axes))
+        record["route"] = made["route"]
     record["thunks"] = [name for name, _ in thunks]
     if directory is not None:
         return None
     launched = [(name, kernel[1]) for name, proto in thunks
                 if (kernel := assembled.custom_kernel(proto)) is not None]
     return launched, triton_kernels(lowered)
+
+
+def _native_ptxas(generation: str) -> Path | None:
+    """The ptxas this process's Mosaic GPU assembles `generation`'s kernels with: its own CUDA build's
+    (`_ordered_builds`' first, `dew._devices.cuda_builds`), None where the generation runs none of them."""
+    native = [build for build in _ordered_builds(generation) if build in cuda_builds()]
+    return ptxas_of(native[0]) if native else None
+
+
+def _record_key(lowered, generation: str, mesh: Mesh | None, options: object = None) -> str:
+    """`compile_records.key` of `lowered`'s compile under `options` for the compile-only devices it targets
+    (their kinds) and, for a route, the mesh it is read over, its kernels assembled for `generation` by the
+    ptxas this process's Mosaic GPU compiles with (`_native_ptxas`)."""
+    devices = report.target_devices(lowered)
+    kinds = None if devices is None else [device.device_kind for device in devices]
+    shape = None if mesh is None else dict(mesh.shape)
+    return compile_records.key(lowered, options, (kinds, shape), _native_ptxas(generation), _arch(generation))
+
+
+_LAUNCH_BINARIES = report._launch_binaries
+"""Certification's compile of one launch alone (`report._launch_binaries`), which `_certifications_kept`
+keeps."""
+
+
+@contextlib.contextmanager
+def _certifications_kept(generation: str) -> Iterator[None]:
+    """Within the block, each launch certification compiles alone (`report._launch_binaries`) read from its
+    kept record where one is (`compile_records`), its kernels' binaries as compiled, each but a refused
+    block's read with its launch's model afresh (`Binary.with_model`), its PTX printed again as the compile
+    printed it; else compiled and kept."""
+
+    def launch_binaries(lowered, modules: dict) -> dict:
+        if not modules:
+            return {}
+        with report.kernels_read():
+            options = report.targeted(lowered, None)
+
+        def made() -> dict:
+            compiled = _LAUNCH_BINARIES(lowered, modules)
+            return {"kernels": {name: [module, dataclasses.asdict(dataclasses.replace(binary, modelled=None)),
+                                       binary.blocked is None]
+                                for name, (module, binary) in compiled.items()}}
+
+        kept = compile_records.kept(_record_key(lowered, generation, None, options), made)
+        found = {name: (module, compile_records.binary_of(binary), modelled)
+                 for name, (module, binary, modelled) in kept["kernels"].items()}
+        return {name: (module, binary.with_model(report.traced) if modelled else binary)
+                for name, (module, binary, modelled) in found.items()}
+
+    with mock.patch.object(report, "_launch_binaries", launch_binaries):
+        yield
 
 
 def _executable_binaries(thunks: list[tuple[str, bytes]], modules: Mapping[str, str],
@@ -1130,7 +1193,8 @@ def _run(case, generation: str, record: dict, build: str, *,
     with (tempfile.TemporaryDirectory(prefix="dew-mosaic-") as directory, _cache.uncached(),
           tempfile.TemporaryDirectory(prefix="dew-verdicts-") as verdicts,
           tuning.verdicts_kept_in(verdicts), _judged(build, judge)):
-        _compiled(case, generation, record, directory, earlier=earlier, judge=judge)
+        with _certifications_kept(generation):
+            _compiled(case, generation, record, directory, earlier=earlier, judge=judge)
         _read_kernels(record, generation, build, judge)
     record["build"] = build
 

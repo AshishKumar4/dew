@@ -836,6 +836,77 @@ def test_a_build_holding_the_first_builds_verdicts_selects_its_program_untraced(
     assert refused and not planted["same"] and planted["lowered"] != planted["first"], planted
 
 
+KEPT_COMPILES = """
+import json, os, sys
+import compile_evidence, compile_records
+import jax
+import kernel_compile as kc
+import test_kernel_configs as configs
+from dew.nn.kernels.templates import report
+
+mode, path = sys.argv[1], sys.argv[2]
+store = json.load(open(path)) if os.path.exists(path) else {}
+compile_records.STORE[:] = [store.get, store.__setitem__]
+made = {"launches": 0, "programs": 0}
+launch_binaries, compile_program = kc._LAUNCH_BINARIES, jax.stages.Lowered.compile
+
+
+def launches(*args, **kwargs):
+    made["launches"] += 1
+    return launch_binaries(*args, **kwargs)
+
+
+def programs(self, *args, **kwargs):
+    made["programs"] += 1
+    return compile_program(self, *args, **kwargs)
+
+
+kc._LAUNCH_BINARIES, jax.stages.Lowered.compile = launches, programs
+if mode == "ptxas":
+    stated = compile_evidence.version
+    compile_evidence.version = lambda tool: stated(tool) + " (another build)"
+with report.refusals():
+    [case] = [each.case for each in configs._gate_cases("sm90", "forward")[:1]]
+    [found] = kc._compiled_here([case], "sm90")
+json.dump(store, open(path, "w"))
+kernels = [[kernel["kernel"], kernel["registers"], kernel["spilled"], kernel["cap"]]
+           for kernel in found["kernels"]]
+print(json.dumps({"made": made, "lowered": found["lowered"], "binaries": found["binaries"],
+                  "thunks": found["thunks"], "certifications": found["certifications"], "kernels": kernels}))
+"""
+"""One of the H100 gate's forward cases compiled in a fresh process (`kernel_compile._compiled_here`, its
+first build's record) over a compile record store held in the file argv[2] (`compile_records.STORE`): `fill`
+and `hit` as they are, `ptxas` with the ptxas version every key reads changed, `flag` under another XLA flag
+(XLA_FLAGS, set by the caller): how many launches and programs it compiled, and its record."""
+
+
+@COMPILES_ON_CPU
+@lowers("sm90")
+def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_another_misses(tmp_path):
+    """A case's certification compiles and its program's compile kept by what decides them
+    (`compile_records`): a process reading them back compiles nothing and holds the record the compiles made,
+    its binaries, thunks, certifications' verdicts and each kernel's registers, spilled bytes and cap; a
+    process whose ptxas states another version, or whose XLA flags differ, reads none and compiles each again
+    (BIBLE §7: a gate compiled every unchanged launch again each train)."""
+    store = tmp_path / "store.json"
+
+    def ran(mode: str, flags: str = "") -> dict:
+        environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path),
+                       "XLA_FLAGS": f"{os.environ.get('XLA_FLAGS', '')} {flags}".strip()}
+        run = subprocess.run([sys.executable, "-c", KEPT_COMPILES, mode, str(store)], capture_output=True,
+                             text=True, env=environment, timeout=1500)
+        assert run.returncode == 0, run.stderr[-3000:]
+        return json.loads(run.stdout.splitlines()[-1])
+
+    fill, hit = ran("fill"), ran("hit")
+    assert fill["made"]["launches"] and fill["made"]["programs"], fill["made"]
+    assert hit["made"] == {"launches": 0, "programs": 0}, hit["made"]
+    assert {key: value for key, value in hit.items() if key != "made"} == {
+        key: value for key, value in fill.items() if key != "made"}
+    for other in (ran("ptxas"), ran("flag", "--xla_gpu_enable_command_buffer=")):
+        assert other["made"] == fill["made"], other["made"]
+
+
 GATHERED_ON_A_B200 = {
     "input gradient, its rows gathered": ("gmm", (4096, 1024), (4, 8192, 1024), (4096,)),
     "kernel gradient, its tokens gathered": ("tgmm", (2048, 1024), (4096, 8192), "tokens"),
