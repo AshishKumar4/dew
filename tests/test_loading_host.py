@@ -3,6 +3,8 @@ among its pool's processes (`dew._pool.share_host`), and a worker's own memory a
 holds it (`dew.data.workers.worker_start`)."""
 
 import dataclasses
+import json
+import os
 import sys
 import types
 
@@ -13,22 +15,55 @@ from dew.data import workers
 from dew.data.dataset import Host
 
 
+def _key(host: str, allowed, levels=()) -> dict:
+    """A pool process's `sharing_key`: its host, the CPUs it is allowed, the cgroup levels bounding it."""
+    return {"host": host, "allowed": allowed, "levels": sorted(levels)}
+
+
 def test_processes_sharing_a_host_each_size_for_their_share_of_it():
     """Eight processes of a pool on one host, allowed the same CPUs under no limit, each size for an eighth of
     its CPUs and of its memory (an 8 x H100 node, 2026-12-02: eight processes each sized its loading workers
-    for the whole node and it ran 1.7 TB out of memory); processes pinned to CPUs of their own share the
-    host's memory alone; a process alone keeps the host whole; and the host a process reads is its share."""
-    cpus, memory = _pool.sharing_keys()
-    mine = [cpus, memory]
-    assert _pool.shared_by(mine, [mine] * 8) == _pool.HostShare(8, 8)
-    pinned = [[f"{cpus}-{rank}", memory] for rank in range(7)]
-    assert _pool.shared_by(mine, [mine, *pinned]) == _pool.HostShare(1, 8)
-    assert _pool.shared_by(mine, [mine]) == _pool.HostShare()
-    host = Host(208, 1771 * 2**30)
-    assert host.shared(_pool.HostShare(8, 8)) == Host(26, 1771 * 2**30 // 8)
-    assert host.shared(_pool.HostShare()) == host
+    for the whole node and it ran 1.7 TB out of memory); processes pinned to CPUs of their own size for
+    theirs, the host's memory shared; processes on another host share nothing of this one; and a process
+    alone keeps the host whole."""
+    every = list(range(208))
+    mine = _key("node", every)
+    assert _pool.shared_by(mine, [mine] * 8) == _pool.HostShare(26.0, 8, {})
+    pinned = [_key("node", every[26 * rank:26 * (rank + 1)]) for rank in range(8)]
+    assert _pool.shared_by(pinned[0], pinned) == _pool.HostShare(26.0, 8, {})
+    assert _pool.shared_by(mine, [mine, *[_key("other", every)] * 7]) == _pool.HostShare(208.0, 1, {})
+    assert Host.current(share=_pool.HostShare()) == Host.current(share=_pool.HostShare(None, 1, {}))
     whole = Host.current(share=_pool.HostShare())
-    assert Host.current(share=_pool.HostShare(4, 1)).cpus == max(1, whole.cpus // 4)
+    assert Host.current(share=_pool.HostShare(None, 4, {})).cpus == max(1, whole.cpus // 4)
+
+
+def test_processes_on_overlapping_cpus_or_under_one_limited_parent_share_them(tmp_path, monkeypatch):
+    """Two processes of a pool pinned to overlapping CPUs ({0, 1, 2, 3} and {0, 1, 2, 4}) each size for their
+    share of each CPU, 2.5 each, not 4; and two processes in cgroups of their own under one parent of four
+    CPUs and 8 GiB each size for half the parent's, though each child's own limits are looser, three CPUs
+    and 6 GiB (row 15385: each sized for the whole of what they shared, together overcommitting it)."""
+    monkeypatch.setattr(_pool, "SHARE", _pool.SHARE)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 2, 3})
+    # The peer's key as its own process states it: this one's, pinned to CPU 4 for 3.
+    def peer(mine):
+        return json.loads(json.dumps(mine).replace("[0, 1, 2, 3]", "[0, 1, 2, 4]"))
+
+    _pool.share_host(lambda mine: [mine, peer(mine)])
+    assert Host.current().cpus <= 2
+    parent = tmp_path / "pod"
+    for group, cpus, memory in ((parent, 4, 8), (parent / "a", 3, 6), (parent / "b", 3, 6)):
+        group.mkdir(parents=True, exist_ok=True)
+        (group / "cpu.max").write_text(f"{cpus * 100000} 100000\n")
+        (group / "memory.max").write_text(f"{memory * 2**30}\n")
+        (group / "memory.current").write_text("0\n")
+    membership = tmp_path / "cgroup"
+    membership.write_text("0::/pod/a\n")
+    mine = _pool.sharing_key(tmp_path, membership)
+    theirs = {**mine, "levels": sorted([str(parent), str(parent / "b")])}
+    share = _pool.shared_by(mine, [mine, theirs])
+    assert share.bound == {str(parent): 2, str(parent / "a"): 1}
+    host = Host.current(tmp_path, membership, share=share)
+    assert host.cpus <= 2 and host.memory <= 4 * 2**30
 
 
 @pytest.fixture
