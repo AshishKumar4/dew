@@ -9,6 +9,7 @@ memory is far off that math's at the bound.)"""
 
 import dataclasses
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -140,12 +141,12 @@ def _cancelling(seed):
 
 
 def _through(hooks):
-    """The template's output, final memory and gradients for `hooks` (`chunk_on('mosaic_gpu')`)."""
-    return with_gradients(lambda given: chunk_on('mosaic_gpu', hooks, given))
+    """The template's output, final memory and gradients for `hooks` (`chunk_on('mosaic_gpu')`), compiled
+    once for every draw (its interpreted kernels traced again a draw took the task past 15 minutes)."""
+    return jax.jit(with_gradients(lambda given: chunk_on('mosaic_gpu', hooks, given)))
 
 
-def _token_by_token(operands, cotangent):
-    return with_gradients(lambda given: token_by_token(UNBOUND_QUERIES, given))(operands, cotangent)
+_token_by_token = jax.jit(with_gradients(lambda given: token_by_token(UNBOUND_QUERIES, given)))
 
 
 @COMPILES_ON_CPU
@@ -165,7 +166,7 @@ def test_check_1_rejects_a_zeroed_query_gradient_of_the_cancelling_draws():
     against the portable math's (`chunk_on('xla')`, every gradient its own and the query's zeroed): the
     draws resolve the `scale 2^-20 m` element the loss would drop, so the template's check above holds
     it."""
-    portable = with_gradients(lambda given: chunk_on('xla', EXACT_PAIRS, given))
+    portable = jax.jit(with_gradients(lambda given: chunk_on('xla', EXACT_PAIRS, given)))
 
     def zeroed(operands, cotangent):
         found, grads = portable(operands, cotangent)
