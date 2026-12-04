@@ -1,7 +1,9 @@
 """Shared model requests keep untrusted inputs away from model memory."""
 import contextlib
 import dataclasses
+import tempfile
 import threading
+from pathlib import Path
 
 import pytest
 from model_support import attending
@@ -12,6 +14,13 @@ from tool_support import load, run_from
 def service():
     with run_from("model_service", "site/live/container") as module:
         yield module
+
+
+@pytest.fixture
+def socket_path():
+    """The service's socket at a path within AF_UNIX's 108 bytes, which a CI node's `tmp_path` passes."""
+    with tempfile.TemporaryDirectory(prefix="dew-", dir="/tmp") as directory:
+        yield Path(directory) / "model.sock"
 
 
 def live_kernel(service, tmp_path, served=None):
@@ -111,14 +120,14 @@ class Holding:
         return Held(**{field.name: getattr(scoring, field.name) for field in dataclasses.fields(scoring)})
 
 
-def test_a_guest_refused_before_it_sends_hears_why(service, tmp_path):
+def test_a_guest_refused_before_it_sends_hears_why(service, socket_path):
     """The service refuses a guest as it accepts its connection, writing why and closing it before reading
     its request: a guest's client that sends after that close still reads the refusal, as the site's own
     client (model_client.request) does (row 5334: a refusal written and closed before the test's guest sent
     its request broke its send, the run's one red, at train 758)."""
     import socket
 
-    path = tmp_path / "model.sock"
+    path = socket_path
     shared = service.ModelService(path, None, uids=())
     try:
         refused, later = socket.socket(socket.AF_UNIX), socket.socket(socket.AF_UNIX)
@@ -136,7 +145,7 @@ def test_a_guest_refused_before_it_sends_hears_why(service, tmp_path):
 
 @attending("reference")
 def test_a_guest_whose_request_outlasts_its_connection_stays_admitted_until_the_engine_settles_it(
-        service, tmp_path, monkeypatch):
+        service, tmp_path, socket_path, monkeypatch):
     """A guest's image request the engine runs when its connection's wait runs out keeps the guest's one
     admission: its connection hears the timeout and nothing after it, its request runs on (its cancel
     fails), a second request of the guest's is refused while it runs, and the guest is admitted again once
@@ -145,7 +154,7 @@ def test_a_guest_whose_request_outlasts_its_connection_stays_admitted_until_the_
     holding = Holding()
     _, _, native = live_kernel(service, tmp_path, served=holding)
     monkeypatch.setattr(service, "REQUEST_SECONDS", 5)
-    path = tmp_path / "model.sock"
+    path = socket_path
     with serving(service, native, path):
         try:
             first, lines = connected(path, SLOW)
@@ -166,3 +175,14 @@ def test_a_guest_whose_request_outlasts_its_connection_stays_admitted_until_the_
             assert "result" in reply(lines)
 
 
+
+
+def test_a_service_whose_socket_does_not_bind_closes_without_waiting_for_a_loop(service):
+    """A socket path the kernel refuses (past AF_UNIX's 108 bytes) fails the service's construction, which
+    closes it at once: no serving loop ran, so its close waits for none (it hung the whole file on a CI node
+    whose `tmp_path` passed the bound)."""
+    with tempfile.TemporaryDirectory(prefix="dew-", dir="/tmp") as directory:
+        path = Path(directory) / ("x" * 120) / "model.sock"
+        path.parent.mkdir()
+        with pytest.raises(OSError):
+            service.ModelService(path, None, uids=())

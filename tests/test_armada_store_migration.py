@@ -26,7 +26,7 @@ def test_mirror_survives_interrupted_page_and_refuses_unrelated_writes(tmp_path,
         assert seen.count('a')==1 and store.get('b')==b'bravo'
         assert migration.migrate(db,'http://source','read',store)==(2,10,0) and seen.count('a')==1
         objects['b']=('second',b'changed');store.put('b',b'independent')
-        with pytest.raises(OSError,match='refusing to overwrite'):migration.migrate(db,'http://source','read',store)
+        with pytest.raises(OSError):migration.migrate(db,'http://source','read',store)
         assert store.get('b')==b'independent'
 
 

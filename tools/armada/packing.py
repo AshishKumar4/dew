@@ -21,41 +21,20 @@ def recorded_tests() -> dict[str, list[float]]:
             for name, own in found.items() if own}
 
 
-def stored_weights() -> dict[str, list[float]]:
-    """Each split file's stored cut (`session.CUTS`) that still holds its recorded tests (`own_tests`,
-    `session.holds`) as its groups' recorded seconds, which the plan runs it as (`cuts.weighed`)."""
-    stored, parted, held = ci.session.stored_cuts(), ci.run_keys.parted_record(), {}
-    for name, bounds in stored.items():
-        if (own := ci.run_keys.own_tests(name, parted.get(name, {}))) and ci.session.holds(
-                groups := ci.session.cut_by(list(own), bounds), own, ci.session.held_seconds()):
-            held[name] = [sum(own[node] for node in group) for group in groups]
-    return held
-
-
 def weights(files: list[str], timings: dict, python: str = ci.PYTHONS[0]) -> dict[str, float | None]:
-    """Each file's seconds on armada under `python`: its median, which armada sums over a split file's groups
-    (`task`), or its tests' sum in tests/test_durations.json where that is more: each test's record is its
-    recorded time (`durations`), so a sum past the median may mean the measured runs predate the file's
-    current tests, and the sum is a floor on what it takes. base/kernels' route census, 1,576 tests recorded
-    at 2,654 s in a file main ran in 6 s, was packed by that median with six other files into one task, which
-    ran past its deadline (train 18). Else the recorded sum, scaled by how much slower armada ran the files
-    measured both ways, and never below it, a floor as a measured file's is (a test's cold time outweighs a
-    warm run's measure); else None, for a file nothing has timed."""
-    recorded = {name: sum(tests) for name, tests in ci.recorded_tests().items()}
-    # A file armada holds no timing of weighs its rows' sum at the cut they name (`measured_cut`), which is
-    # what its timing would say: armada keeps a plan's rows from run to run, and drops the file timings a run
-    # did not itself measure (ledger 5579).
-    measured = {}
+    """Each file's seconds on the fleet under `python`, as its runs measured them: its median, or its rows'
+    sum at the cut they name where the timings hold no median of it (`measured_cut`: the fleet keeps a plan's
+    rows from run to run, and drops the file timings a run did not itself measure, ledger 5579); None for a
+    file the fleet has not timed, which then runs alone. No record's seconds weigh it: the durations record
+    times tests on the hosts and caches of the runs it folded, and the fleet measured what its tasks take
+    (829caf4ff's cold suite: groups weighed by the record and a flat cold charge ran a median 13% of their
+    weight)."""
+    measured: dict[str, float | None] = {}
     for name in files:
         held = timings.get("files", {}).get(ci.row(python, name, ""))
         cut = ci.measured_cut(timings, python, name) if held is None else None
-        if held is not None or cut is not None:
-            measured[name] = held if cut is None else cut[0]
-    ratios = sorted(measured[name] / recorded[name] for name in files
-                    if name in measured and recorded.get(name, 0) > 1)
-    slower = ratios[len(ratios) // 2] if ratios else 1.0
-    return {name: max(measured[name], recorded.get(name, 0.0)) if name in measured
-            else recorded[name] * max(slower, 1.0) if name in recorded else None for name in files}
+        measured[name] = held if held is not None else cut[0] if cut is not None else None
+    return measured
 
 
 def measured_cut(timings: dict, python: str, name: str) -> tuple[float, int] | None:
@@ -165,8 +144,3 @@ def borrowed(timings: dict, python: str) -> dict:
     return {**timings, **{key: filled(timings.get(key, {})) for key in ("files", "rows")}}
 
 
-COLD_SECONDS = 360.0
-"""What a task that runs a file adds to its estimate when it runs cold, the test cache's policy off or cold (a
-lock, JAX's build or the recorder changed): the compiles and imports no warm run paid. Train 254's cold suite
-ran about 470 s a task where its plan estimated about 120 (1,389 tasks in 2,700 s on 242 containers,
-2026-10-28)."""

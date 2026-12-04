@@ -92,6 +92,26 @@ def test_a_group_whose_leader_was_reaped_is_signalled_only_where_its_owner_start
         owned.stdout.close()
 
 
+def test_a_leader_that_forks_and_exits_at_once_leaves_what_it_forked_to_its_lifeline():
+    """A started group's command runs only once its lifeline watches its leader (row 15341): each of these
+    leaders forks a child and exits at once, reaped, and its child is its lifeline's, which the group's stop
+    kills. Where the command ran before the lifeline first read the group, a read that listed /proc before
+    the fork and read the leader after its exit found the group empty, the lifeline ended, and the child
+    outlived the stop: 2 to 3 starts in 10 on the fleet (main 829caf4ff)."""
+    for _ in range(20):
+        owned = start([sys.executable, "-c", leader_with_child("")], stdout=subprocess.PIPE, text=True)
+        held = None
+        try:
+            held = child_of(owned)
+            owned.wait()
+            assert stop([owned]) == [] and not running(held)
+        finally:
+            owned.stdout.close()
+            if held is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(held, signal.SIGKILL)
+
+
 def test_a_groups_lifeline_ends_when_the_last_process_its_leader_left_ends():
     """A started group whose leader exits before a process it left, the leader reaped, is still its lifeline's
     while that process runs; when that process ends by itself the lifeline ends too, holding the group's id no
