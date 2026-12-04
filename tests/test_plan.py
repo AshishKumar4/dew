@@ -46,7 +46,7 @@ from dew.telemetry.compiles import Compiles, Ledger
 from dew.training import Trainer, TrainerAdvanced
 from dew.training.compiler import UNPLACED_REFUSED
 from dew.training.memory import recompute_more
-from dew.training.planning import PlanRefused, Trials
+from dew.training.planning import SEARCHED, PlanRefused, Trials
 
 ROWS, SEQ = 32, 16
 BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7) % 64, jnp.int32)}
@@ -299,6 +299,25 @@ def test_a_batch_that_does_not_fit_whole_is_split_before_anything_is_recomputed(
     for planned_leaf, whole_leaf in zip(jax.tree.leaves(state.variables), jax.tree.leaves(unsplit.variables),
                                         strict=True):
         np.testing.assert_allclose(np.asarray(planned_leaf), np.asarray(whole_leaf), rtol=1e-4, atol=1e-5)
+
+
+def test_each_candidate_the_search_refuses_is_logged_with_why_as_it_is_refused(monkeypatch, caplog):
+    """The search logs each compile's verdict as it reaches it (`SEARCHED`, `Verdict`): the whole batch that
+    misses is short, with its headroom, XLA's temporaries and the terms its fit check admitted by; the split
+    that fits says so; one line a compile, in the order of the probes the plan keeps (a search stopped before
+    its end said nothing of the rungs it had refused, 2026-12-03)."""
+    whole, halves = needs(monkeypatch, lm(split=1)), needs(monkeypatch, lm(split=2))
+    free(monkeypatch, (whole + halves) // 2)
+    trainer = lm()
+    with caplog.at_level(logging.INFO, logger="dew.training.planning"):
+        trained(trainer, steps=0)
+    said = [record.args for record in caplog.records if record.msg is SEARCHED]
+    probes = trainer.plan["probes"]
+    assert [(split, verdict.kind) for _, split, _, _, verdict in said] == [
+        (probe["split"], "fits" if probe["fits"] else "short") for probe in probes]
+    for *_, verdict in said:
+        if verdict.kind == "short":
+            assert verdict.headroom < 0 and verdict.temp is not None and verdict.admitted is not None
 
 
 def a_recorded_plan_settles_its_kernel_launches_without_lowering_the_step_for_them():
