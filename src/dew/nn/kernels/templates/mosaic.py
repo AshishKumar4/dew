@@ -768,10 +768,10 @@ class Issuer[Accumulator](abc.ABC):
     template splits fp32 operands into bf16 parts instead."""
 
     fp8_formats: tuple = ()
-    """The 8-bit float formats its products take (`product.eight`), both operands read K-major as Hopper's
-    warpgroup MMA reads them ('Only f16 WGMMA supports transposes'): PTX's e4m3 and e5m2 on warpgroup MMA
-    and tcgen05; none on mma.sync, whose FP8 forms are Ada's and consumer Blackwell's, which no bundle of
-    Dew's runs yet (row 3620)."""
+    """The 8-bit float formats its products take (`product_modes.eight`), both operands read K-major as
+    Hopper's warpgroup MMA reads them ('Only f16 WGMMA supports transposes'): PTX's e4m3 and e5m2 on
+    warpgroup MMA and tcgen05; none on mma.sync, whose FP8 forms are Ada's and consumer Blackwell's, which no
+    bundle of Dew's runs yet (row 3620)."""
 
     block_formats: tuple = ()
     """The operand formats its block-scaled products take, each block of their depth scaled in the

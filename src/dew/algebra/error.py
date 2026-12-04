@@ -18,7 +18,7 @@ from egglog import DagCostModel, Vec, union
 from dew.algebra import cost, engine, extract, forms, printed, rules, terms
 from dew.nn import programs
 from dew.nn.kernels import targets
-from dew.nn.kernels.templates import product
+from dew.nn.kernels.templates import product_modes
 
 _log = logging.getLogger(__name__)
 
@@ -220,10 +220,10 @@ def product_precision(rows: int, depth: int, columns: int, dtype, *,
     (`dew.nn.programs.dot_algorithms`, JAX's own conversion; no list of them here), first those its lowering
     runs as named (`_lowered`: `stated`, its own table, Pallas's Triton lowering's, or a mapping of each to
     the precision it runs it as, Mosaic TPU's; XLA's where not given: every one, on a TPU target XLA:TPU's
-    alone, `product.TPU_ALGORITHMS`), an algorithm it refuses never taken (row 11738); then the cheapest of
-    those on the process's target (`cost.product_work` under XLA's schedule, each at the precision its
-    lowering runs it as, one whose work no rate prices after every priced one, row 10845) that `admits` holds:
-    the
+    alone, `product_modes.TPU_ALGORITHMS`), an algorithm it refuses never taken (row 11738); then the
+    cheapest of those on the process's target (`cost.product_work` under XLA's schedule, each at the
+    precision its lowering runs it as, one whose work no rate prices after every priced one, row 10845) that
+    `admits` holds: the
     site's gate run on its own family at that algorithm (as exact as the accuracy asked, from the float64
     truth), or `at_least` the algorithm its upstream runs. So a site states an accuracy and takes whatever
     product meets it at the best rate: three TF32 passes where one is not enough and IEEE fp32 costs more,
@@ -254,9 +254,9 @@ def _lowered(found: Sequence[jax.lax.DotAlgorithmPreset],
     """Each of `found` a product's lowering runs as named, by what it runs it as, which prices it: `stated`'s
     table (an algorithm, run as named) or mapping (each to the precision it runs it as: Mosaic TPU's, which
     takes no algorithm itself); else XLA's own, every algorithm, but on a TPU target XLA:TPU's alone
-    (`product.TPU_ALGORITHMS`), which refuses every other at its compile."""
+    (`product_modes.TPU_ALGORITHMS`), which refuses every other at its compile."""
     if stated is None:
-        runs = product.TPU_ALGORITHMS if targets.tpu(target) else found
+        runs = product_modes.TPU_ALGORITHMS if targets.tpu(target) else found
         return {preset: preset for preset in found if preset in runs}
     named = stated if isinstance(stated, Mapping) else {preset: preset for preset in stated}
     return {preset: named[preset] for preset in found if preset in named}

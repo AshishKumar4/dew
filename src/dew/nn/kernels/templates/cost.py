@@ -515,9 +515,9 @@ def latency_bound(work: Work, at: Rates, target: targets.GpuTarget, *, held: flo
 
 
 def multiplied(field: str, flops: float) -> Work:
-    """A product's `flops` in the unit its mode takes (`product.product_mode`'s field): on the CUDA cores
-    (`operations`, `Precision.HIGHEST`'s fp32), each multiply an operation and its add fused into it, an FFMA
-    a pair (`Work.fused_multiply_adds`)."""
+    """A product's `flops` in the unit its mode takes (`product_modes.product_mode`'s field): on the CUDA
+    cores (`operations`, `Precision.HIGHEST`'s fp32), each multiply an operation and its add fused into it,
+    an FFMA a pair (`Work.fused_multiply_adds`)."""
     if field != "operations":
         return dataclasses.replace(Work(), **{field: flops})
     return Work(operations=flops / 2, fused_multiply_adds=flops / 2)

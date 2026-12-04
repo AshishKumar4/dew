@@ -88,7 +88,6 @@ from .kernels.templates import band
 from .kernels.xla_products import committed_context
 from .precision import (
     EXACT_FLOAT32,
-    asks_default_precision,
     at_least_fp32,
     at_precision,
     capped_logits,
@@ -99,6 +98,7 @@ from .precision import (
     float32_einsum,
     sums_in_float64,
 )
+from .precision_values import asks_default_precision
 from .sharding import SCORES, sequence_shards, varied_alike, varying_like
 from .visibility import window_sides
 
