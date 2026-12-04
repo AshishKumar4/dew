@@ -212,7 +212,7 @@ COMPARISONS = _symbols(lambda operation: operation.kind == "comparison")
 RESCALE = "rescale"
 """A binary no program holds: a derived walk's rescale of a carried state from its first operand's anchor to
 its second's where the declaration states its own (`derive.Reduction.rescale`), evaluated by that function
-(`forms.evaluator`) and priced as an exponential (`cost.work`); no rule rewrites it."""
+(`walks.evaluator`) and priced as an exponential (`cost.work`); no rule rewrites it."""
 
 
 class Term(Expr):
@@ -2154,20 +2154,6 @@ def spoken_as(equation: jcore.JaxprEqn) -> str | None:
     return operation.symbol if operation is not None else None
 
 
-def forms_value(region_: Region, forms: Sequence[Term], values: Sequence) -> list[jax.Array]:
-    """Chosen `forms`' values over `region_`'s leaves' `values` together, each term any of them shares
-    evaluated once (`dew.algebra.program._splices`: roots priced together are made together)."""
-    known: dict[Hashable, jax.Array] = {}
-
-    def value(term: Term) -> jax.Array:
-        named = key(term)
-        if named not in known:
-            known[named] = value_of(term, value, region_, values)
-        return known[named]
-
-    return [value(form) for form in forms]
-
-
 def _held(value: np.ndarray | complex) -> np.ndarray | complex:
     """A literal's value as a region holds it, its own copy and its type (a `TypedNdArray`'s aval, its weak
     type and placement): JAX's literal may view a NumPy scalar a function captured, which its caller may
@@ -2310,69 +2296,6 @@ def integers(argument: Vec[i64]) -> tuple[int, ...]:
         else:
             return tuple(values)
     raise TypeError(f"{argument!r} is no Vec[i64] literal")
-
-
-def value_of(term: Term, value: Callable[[Term], jax.Array], region_: Region, leaves: Sequence) -> jax.Array:
-    """One term's value, its operands' from `value`, each equation of several operands bound over them aligned
-    as the lax function it came from aligns them (`jax_core.auto_insert_reshard`): a literal or a constant
-    beside a value a checked `shard_map`'s manual axes vary varies as it does."""
-    if (args := args_of(term, Term.leaf)) is not None:
-        return leaves[integer(args[0])]
-    if (args := args_of(term, Term.literal)) is not None:
-        return region_.literals[integer(args[0])]
-
-    def bound(left: Term, right: Term, index: i64Like) -> jax.Array:
-        primitive, given = region_.params[integer(index)]
-        return primitive.bind(*jax_core.auto_insert_reshard(value(left), value(right)), **given)
-
-    if (args := args_of(term, Term.dot)) is not None:
-        return bound(args[0], args[1], args[2])
-    for constructor in (Term.binary, Term.compare):
-        if (args := args_of(term, constructor)) is not None:
-            # An operation's name stands between its two operands.
-            return bound(args[0], args[2], args[3])
-    if (args := args_of(term, Term.select)) is not None:
-        return jax.lax.select_n_p.bind(*_aligned_explicit(*(value(operand) for operand in args)))
-    if (args := args_of(term, Term.clamp)) is not None:
-        # A clamp binds as itself, its derivative JAX's own (zero at a bound, where a maximum and a
-        # minimum would halve it), keeping JAX's placement from its middle operand.
-        return jax.lax.clamp_p.bind(*jax_core.auto_insert_reshard(*(value(operand) for operand in args)))
-    # Each other constructor's primitive parameters, by index, last after its operand and its other arguments.
-    for constructor in (Term.unary, Term.convert, Term.shaped, Term.reduce):
-        if (args := args_of(term, constructor)) is not None:
-            primitive, given = region_.params[integer(args[-1])]
-            if primitive is jax.lax.logistic_p:
-                # A logistic, a program's own or Dew's read as it (`normal_form._computed`), computed as Dew's
-                # one logistic (`activations.logistic`: its arithmetic `precision.logistic_value`, never a
-                # backend's, a v5e's approximate one or Mosaic's under `approx_math`; its tangent declared, so
-                # a rewritten program JAX differentiates keeps a number where `e^-x` overflows), rounded once
-                # to its operand's dtype.
-                from dew.nn.activations import logistic
-
-                operand = value(args[0])
-                return logistic(operand).astype(jnp.result_type(operand))
-            made = primitive.bind(value(args[0]), **given)
-            # A barrier of one value binds as a primitive of many results, its one result its value.
-            return made[0] if primitive.multiple_results else made
-    raise ValueError(f"a term of no known constructor: {term}")
-
-
-def _aligned_explicit(*operands: jax.Array) -> tuple[jax.Array, ...]:
-    """Align operands of `select_n`: `auto_insert_reshard` plus resharding any replicated operand
-    (`explicit_spec is None`) onto the explicit placement shared by split siblings of the same shape, which
-    JAX's `select_n` requires under `AxisType.Explicit`."""
-    from dew.nn.sharding import explicit_spec
-
-    aligned = tuple(jax_core.auto_insert_reshard(*operands))
-    specs = [explicit_spec(operand) if isinstance(operand, jax.Array) else None for operand in aligned]
-    found = next(((spec, operand.shape) for operand, spec in zip(aligned, specs, strict=True)
-                  if spec is not None), None)
-    if found is None:
-        return aligned
-    split, shape = found
-    return tuple(jax.sharding.reshard(operand, split)
-                 if isinstance(operand, jax.Array) and spec is None and operand.shape == shape
-                 else operand for operand, spec in zip(aligned, specs, strict=True))
 
 
 def _sort(declared: TypeOrVarRef) -> type[BaseExpr]:

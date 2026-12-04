@@ -425,7 +425,7 @@ def _switch(printer: _Printer, equation: jcore.JaxprEqn) -> None:
 
 def _dews_logistic(equation: jcore.JaxprEqn) -> bool:
     """Whether `equation` is Dew's one logistic as its declaration binds it (`recognize._read_as`): a form
-    the evaluator writes through it (`terms.value_of`) prints a call of it, its declared derivative kept."""
+    the evaluator writes through it (`walks.value_of`) prints a call of it, its declared derivative kept."""
     from dew.algebra import recognize
 
     return (equation.primitive is jcore.primitives.custom_jvp_call_p

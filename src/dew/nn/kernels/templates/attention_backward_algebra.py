@@ -8,7 +8,8 @@ import functools
 
 import jax.numpy as jnp
 
-from dew.algebra import SATURATION, derive
+from dew.algebra import SATURATION, derive, walks
+from dew.algebra.forms import Derived
 from dew.nn.kernels.templates import attention_algebra as algebra, attention_gradient as gradient
 from dew.nn.kernels.templates.attention import REFERENCE_PRECISION
 from dew.nn.precision import float32_einsum
@@ -94,7 +95,7 @@ def softmax_cotangents(logits, products, peak, total, anchor, delta, keep=None, 
 
 @functools.cache
 def derived_cotangents(keys_first: bool, dropped: bool, masked: bool, how: algebra.Recompute = algebra.PLAIN,
-                       accurate: bool = False, anchored: bool = False) -> derive.Derived:
+                       accurate: bool = False, anchored: bool = False) -> Derived:
     """The backward tile's derived softmax algebra (`softmax_cotangents`' forms, the fast class): each
     mainloop's backward launch forms its
     tile's products and logits and takes its weights and score cotangents from these forms, its mask an
@@ -106,28 +107,28 @@ def derived_cotangents(keys_first: bool, dropped: bool, masked: bool, how: algeb
             "delta": ("rows",), **({"keep": tile} if dropped else {}), **({"seen": tile} if masked else {}),
             **({"at_anchor": tile} if accurate or anchored else {})}
     declared = functools.partial(softmax_cotangents, keys_first=keys_first, how=how, accurate=accurate)
-    return derive.derive(derive.Reduction(declared, axes, walked="keys", exponent="e"), accurate=accurate,
+    return walks.derive(derive.Reduction(declared, axes, walked="keys", exponent="e"), accurate=accurate,
                          saturation=SATURATION)
 
 @functools.cache
 def derived_weights(keys_first: bool, how: algebra.Recompute = algebra.PLAIN,
-                    accurate: bool = False) -> derive.Derived:
+                    accurate: bool = False) -> Derived:
     """Derived form of `softmax_weights` (`derived_cotangents`'s first half, row 5272)."""
     tile = ("keys", "rows") if keys_first else ("rows", "keys")
     axes = {"logits": tile, "peak": ("rows",), "total": ("rows",)}
     declared = functools.partial(softmax_weights, keys_first=keys_first, how=how, accurate=accurate)
-    return derive.derive(derive.Reduction(declared, axes, walked="keys", exponent="e"), accurate=accurate,
+    return walks.derive(derive.Reduction(declared, axes, walked="keys", exponent="e"), accurate=accurate,
                          saturation=SATURATION)
 
 
 @functools.cache
-def derived_from_weights(keys_first: bool, masked: bool, *, anchored: bool = False) -> derive.Derived:
+def derived_from_weights(keys_first: bool, masked: bool, *, anchored: bool = False) -> Derived:
     """Derived form of `softmax_from_weights` (`derived_cotangents`'s second half, row 5272)."""
     tile = ("keys", "rows") if keys_first else ("rows", "keys")
     axes = {"weights": tile, "products": tile, "anchor": ("rows",), "delta": ("rows",),
             **({"seen": tile} if masked else {}), **({"at_anchor": tile} if anchored else {})}
     declared = functools.partial(softmax_from_weights, keys_first=keys_first)
-    return derive.derive(derive.Reduction(declared, axes, walked="keys", exponent="e"), accurate=False,
+    return walks.derive(derive.Reduction(declared, axes, walked="keys", exponent="e"), accurate=False,
                          saturation=SATURATION)
 
 def softmax_gradients(logits, q, k, values, dout, peak, total, anchor, delta, slope=None, seen=None,
@@ -171,13 +172,13 @@ def softmax_gradients(logits, q, k, values, dout, peak, total, anchor, delta, sl
 @functools.cache
 def derived_backward(scale: float, walked: str, hooked: bool = False, dropped: bool = False,
                      how: algebra.Recompute = algebra.PLAIN, accurate: bool = False,
-                     anchored: bool = False, normalized_values: bool = False) -> derive.Derived:
+                     anchored: bool = False, normalized_values: bool = False) -> Derived:
     """The backward's derived forms (`backward_declaration`'s, of the fast class or `accurate`'s), walked over
     the keys for dQ, over the queries
     for dK and dV, each walked sum's product the mainloop's to issue where it takes the step
     (`Derived.step`'s `stepped`, `Accumulated`: the accurate form's keyed sums and split products); dV's
     operands bf16's where `normalized_values` (`softmax_gradients`)."""
-    return derive.derive(backward_declaration(scale=scale, walked=walked, hooked=hooked, dropped=dropped,
+    return walks.derive(backward_declaration(scale=scale, walked=walked, hooked=hooked, dropped=dropped,
                                               how=how, accurate=accurate, anchored=anchored,
                                               normalized_values=normalized_values),
                          accurate=accurate, saturation=SATURATION)
