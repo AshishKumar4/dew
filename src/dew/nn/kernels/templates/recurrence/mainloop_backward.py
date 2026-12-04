@@ -468,8 +468,14 @@ def _local_back_held(call: Call, vb: int) -> Held:
         [*narrow, f32(pair, vb), *held_tile(given, pair, vb)])
     # A block of query rows' keys against its queries read transposed (`algebra.local_gradient`'s 'local_t'),
     # the blocks' narrow scores before it held; then each block's narrow scores against its rows of a block of
-    # the output's gradient ('local_dv').
-    return Held(phases=(
+    # the output's gradient ('local_dv'), whose multi-part product issues an accumulator a term (or an order,
+    # `Family.apart`) where products overlap: an H100's write-gated forked training stated two where ptxas
+    # held three, planned its consumers at 120 registers and spilled 256 bytes at 128 (ptxas 12.9; post9's
+    # cold start certified it twice).
+    overlapping = call.family.products_overlap and max(held.parts, given.parts) > 2
+    sums = product.accumulators(held.parts, given.parts, grouped=call.grouped_terms) if overlapping else 1
+    apart = ([[*narrow, *[f32(pair, vb)] * sums]] if sums > 1 else [])
+    return Held(phases=(*apart,
         [f32(pair, pair)] * 2 + masks(pair, pair) + [*held_tile(held, pair, pair)] * (blocks - 1)
         + product_fragments(call, (given, pair, call.block), (given, call.block, pair),
                             rhs_transposed=True),
