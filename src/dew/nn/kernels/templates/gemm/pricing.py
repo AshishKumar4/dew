@@ -210,7 +210,7 @@ class Decoded(NamedTuple):
 
 
 def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
-                 decoded: tuple = (None, None), *, issued) -> float | None:
+                 decoded: tuple = (None, None), *, issued, summed: bool = False) -> float | None:
     """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
     (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
     FLOPs at the multiprocessor's tensor rate for the dtype its MMA issues (`issued`, its caller's: an FP8
@@ -220,7 +220,10 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     units overlapped, `cost.units`), a step's `step_shared_bytes` of operands of `itemsizes` (the left's
     and the right's) in their `decoded` forms, and those forms' decodes on their busiest unit
     (`decode_seconds`); None where the target states no tensor rate. A pair's step is a CTA's: its rows by
-    the pair's columns (`tile_columns`)."""
+    the pair's columns (`tile_columns`). An exactly summed step (`summed`) of a family that waits on its
+    products before their partial's add (`mosaic.Issuer.serial_sums`) then waits that long again: the waited
+    product's fixed latency (`GpuTarget.product_latency`) and the add of every accumulator element, an fp32
+    instruction a lane (`Rates.cuda`, two FLOPs a lane)."""
     rates = unit_cost.rates(target, device=False)
     tensor = _tensor_rate(rates, issued)
     shared = rates.shared
@@ -239,7 +242,12 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
         vmem = (moved + 2 * tiles.block_m * columns * 4) / shared if shared is not None else 0.0
         return max(products, dma, vmem) + (target.kernel_step_seconds or 0.0)
     staged = () if shared is None else (moved / shared,)
-    return max(products, decode_seconds(tiles, decoded, rates), *staged)
+    stepped = max(products, decode_seconds(tiles, decoded, rates), *staged)
+    if not (summed and family.serial_sums):
+        return stepped
+    fixed, _ = target.product_latency or (0.0, 0.0)
+    added = 0.0 if rates.cuda is None else tiles.block_m * columns / (rates.cuda / 2)
+    return stepped + fixed + added
 
 
 def decode_seconds(tiles: "Tiles", decoded: tuple, rates: unit_cost.Rates) -> float:
