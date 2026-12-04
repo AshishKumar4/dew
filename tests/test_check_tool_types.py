@@ -136,6 +136,28 @@ def test_a_tools_key_moves_with_the_neighbour_its_execution_environment_imports(
     assert gate.key(script, [], b"shared") != before
 
 
+def test_a_relocated_tool_overlay_rebuilds_its_real_import_paths(gate, tmp_path, monkeypatch) -> None:
+    physical = tmp_path / "retained-overlay"
+    physical.mkdir()
+    site = tmp_path / "base-site"
+    site.mkdir()
+    (site / "cohort_probe.py").write_text("value = 'from the installed base'\n")
+    monkeypatch.setattr(gate.sysconfig, "get_paths", lambda: {"purelib": str(site)})
+    monkeypatch.setattr(gate, "PYTHON", sys.executable)
+    for name in ("old-install", "new-install"):
+        tree = tmp_path / name
+        tree.mkdir()
+        (tree / gate.ENVIRONMENTS).symlink_to(physical, target_is_directory=True)
+        monkeypatch.setattr(gate, "ROOT", tree)
+        python = gate.made([])
+        if name == "old-install":
+            (tree / gate.ENVIRONMENTS).unlink()
+            continue
+        result = gate.subprocess.check_output([str(python), "-c", "import cohort_probe;print(cohort_probe.value)"],
+                                             text=True).strip()
+        assert result == "from the installed base"
+
+
 def test_a_run_parses_each_shared_dependency_once(gate, tmp_path, monkeypatch) -> None:
     """One run of the gate (`main`) keys many tools sharing a dependency, parsing that dependency once, not
     once per tool (`Reads`)."""
