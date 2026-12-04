@@ -681,6 +681,22 @@ def test_a_process_recycle_stopped_keeps_its_bundles_programs_for_the_processes_
     assert kept == {True: {"jit_x-1", "jit_y-1"}, False: {"jit_x-1"}}
 
 
+def test_installed_file_store_exchanges_an_xla_bundle_between_two_directories(tmp_path):
+    script = """
+import pathlib,sys
+import remote_cache
+from dew._cache import enable_compilation_cache
+local = sys.argv[1]
+enable_compilation_cache(local)
+store = remote_cache.install(sys.argv[2], "shared")
+assert store is not None
+key = "digested/cpu-probe"
+store.store.put(key, remote_cache.packed([("jit_x-1", b"compiled")]))
+print(remote_cache.unpacked(store.store.get(key))[0][0][1].decode())
+"""
+    assert "compiled" in run_child(script, str(tmp_path/"local"), (tmp_path/"shared").as_uri())[0]
+
+
 def test_a_url_that_is_no_address_leaves_the_local_cache_as_it_is(tmp_path):
     """A URL that does not parse (an unclosed IPv6 bracket) or names no port is refused with a warning
     when the cache is installed, as one that is no http(s) address is: the run compiles with JAX's own
