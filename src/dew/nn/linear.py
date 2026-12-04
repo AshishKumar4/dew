@@ -922,8 +922,7 @@ def _masked_conv1d(x, kernel, valid, state=None, bias=None, segments=None, parts
     `segments` `[B, S]` makes each packed document convolve alone
     (`causal_conv1d`); the held `state` belongs to the first real token's
     document. Masking an ordinary convolution's input instead reads the zeros in
-    a gap (5.0 off in fp32 on nine slots with holes at 2, 5 and 6,
-    test_the_masked_conv_reads_across_a_gap). `parts` and `dtype` are
+    a gap (5.0 off in fp32 on nine slots with holes at 2, 5 and 6). `parts` and `dtype` are
     `causal_conv1d`'s, applied to the real tokens' outputs.
     """
     width = kernel.shape[1] - 1

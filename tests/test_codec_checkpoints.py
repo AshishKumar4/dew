@@ -4,10 +4,8 @@ Each one computes its format's own reference forward over the same files,
 saves back to the bytes it was read from, and reloads to the same logits:
 ModelOpt's NVFP4 and its per-layer FP8 and NVFP4 table, compressed-tensors'
 NVFP4 with input QDQ under either local-scale rounding, and weight-only FP8
-and NVFP4 storage. The weight readers, activation quantizers and gradients
-the forwards compose are each format's own file's: tests/test_modelopt_nvfp4.py,
-tests/test_modelopt_mixed.py, tests/test_nvfp4_qdq.py and
-tests/test_nvfp4_storage.py.
+and NVFP4 storage. ModelOpt's per-layer table's weight readers are its own
+file's (tests/test_modelopt_mixed.py).
 """
 
 import json

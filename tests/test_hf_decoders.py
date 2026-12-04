@@ -141,7 +141,7 @@ TINY = ("qwen3-tiny", "gemma3-tiny", "llama-tiny", "mistral-tiny", "qwen2-tiny",
         "gpt-bigcode-tiny", "starcoder2-tiny")
 # A multi-head GPTBigCode's record is GPT-2's, so a weight translation from
 # the record alone reads GPT-2's Conv1D layout; the loader names the source's
-# family, and tests/test_hf_bigcode_starcoder2.py holds it to the reference.
+# family, which `test_fp32_logits_match_the_reference_implementation` holds to the reference.
 CLASSIC = ('bloom-tiny', 'gpt-neo-tiny', 'phi-tiny', 'falcon-tiny', 'falcon-mha-tiny', 'gptj-tiny',
            'phi3-tiny', 'gpt-bigcode-tiny', 'starcoder2-tiny')
 DEEPSEEK = ("deepseek-v3-tiny", "deepseek-v32-tiny")
