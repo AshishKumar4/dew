@@ -1366,16 +1366,19 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
 
     A leaf passes when its pooled ratio (`_pooled`) is at most PARITY and its seeds resolve it: the
     ratio's bootstrap interval over them (widened to hold the ratio) lying wholly at or under PARITY, or
-    no wider than PARITY. Check 1 judges a site at pre-declared looks (`parity_stages.looks`: `seeds` and
-    (1 + REDRAW) times as many where `seeds` is 64 or fewer, else from 64 to that), each spending an equal
-    share of its budgets
-    (`parity.staged_site`): the site stops where every leaf passes, its ratio over the look's seeds and its
-    rows and values over every seed it evaluated, and fails where a leaf's ratio is over PARITY or a value
-    is not finite; at its last look a leaf over PARITY fails, a finding in the code or the reference arm,
-    and one still inconclusive is Inconclusive, never a pass, and its site is sized again (`seeds_for`). A
-    pass certifies the ratio at most PARITY² and an over by its ratio above one, each at a nominal 5e-4
-    over every look (CONFIDENCE). Every judgement's stage and look are logged (STAGES_LOG). A leaf the
-    reference holds exactly on every seed, Dew must too.
+    no wider than PARITY. Check 1 judges a site at pre-declared looks (`parity_stages.looks`,
+    `parity.staged_site`). Where `seeds` is 64 or fewer, they are its two stages: where every leaf passes
+    at the declared seeds the site passes, and where any does not (over PARITY, inconclusive, failing a row
+    or a value) it draws REDRAW times as many further seeds and every leaf is judged again over all of them.
+    Where `seeds` is larger, they run from 64 seeds, doubling, beside each multiple of `seeds` to (1 + REDRAW)
+    times it, each spending an equal share of its budgets: the site stops where every leaf passes, its
+    ratio over the look's seeds (before its last look by its interval wholly at or under PARITY) and its
+    rows and values over every seed it evaluated, and fails where a leaf's interval lies wholly over PARITY
+    or a value is not finite. At its last look a leaf over PARITY fails, a finding in the code or the
+    reference arm, and one still inconclusive is Inconclusive, never a pass, and its site is sized again
+    (`seeds_for`). A pass certifies the ratio at most PARITY² and an over by its ratio above one, each at a
+    nominal 5e-4 over every look (CONFIDENCE). Every judgement's stage and look are logged (STAGES_LOG). A
+    leaf the reference holds exactly on every seed, Dew must too.
 
     `library_fn`, the owner's exception under BIBLE §7 (recorded on ledger row `library_row`): where Dew's
     arm decomposes a product the reference computes whole and the library's own accuracy at the

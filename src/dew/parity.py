@@ -58,18 +58,22 @@ LOOK_RESAMPLES = 40_000
 check 1's budgets (`_staged`), 5e-4 over as many as nine looks, which 2,000 resamples cannot interpolate."""
 CONFIDENCE = 0.999
 """Check 1's stated confidence in its ratio's decisions: a pass certifies a leaf's RMS ratio no more
-than PARITY², and an over by its ratio that it is above one, each but for a nominal 5e-4 (PASS_BUDGET,
-LOWER_TAIL) over every look a site takes. A leaf failed by a row, a row of float64 zero or a value not
+than PARITY², and an over by its ratio that it is above one, each but for a nominal 5e-4 (PASS_BUDGET or
+two stages' UPPER_TAIL, LOWER_TAIL) over every look a site takes. A leaf failed by a row, a row of float64 zero or a value not
 finite is failed by that rule, over every draw the site evaluated, which certifies no ratio."""
 LOWER_TAIL = 5e-4
-"""The lower tail of a leaf's bootstrap interval, the over side's whole 5e-4: check 1 spends it equally over
-a site's looks (`_staged`), an over decided at any of them. Nominal: the rates hold as far as the percentile
-bootstrap's endpoint coverage does. An interval read outside the looks (a sizing's) reads it whole."""
+"""The lower tail of a leaf's bootstrap interval, the over side's whole 5e-4: a site of more than FLOOR
+seeds spends it equally over its looks (`staged_site`), an over decided at any of them; one of FLOOR or
+fewer, judged at its two stages, decides an over at its last alone, reading it whole, as an interval read
+outside the looks (a sizing's) does. Nominal: the rates hold as far as the percentile bootstrap's endpoint
+coverage does."""
 PASS_BUDGET = 5e-4
-"""The pass side's whole budget, spent equally over a site's looks (`_staged`), a pass possible at any."""
+"""The pass side's whole budget, spent equally over the looks of a site of more than FLOOR seeds
+(`staged_site`), a pass possible at any."""
 UPPER_TAIL = 2.5e-4
-"""The upper tail of an interval read outside check 1's looks: a sizing's (`_sized`) and a moved check's
-(tests/reference_error.py's `assert_moves`), as each stage of check 1's earlier two read it."""
+"""The upper tail at each of the two stages of a site of FLOOR seeds or fewer (`staged_site`): the pass
+side's 5e-4 spent equally over them, a pass possible at either; and of an interval read outside check 1's
+looks, a sizing's (`_sized`) and a moved check's (tests/reference_error.py's `assert_moves`)."""
 FEWEST_SEEDS = 8
 """The fewest seeds check 1 judges by, an engineering minimum and no statistical threshold: over very few
 seeds a bootstrap has so few distinct resamples that its interval can sit wholly to one side of PARITY by
@@ -561,9 +565,11 @@ def _status(ratio: float, low: float, high: float, *, contained: bool = True, li
     ratio's high end at most PARITY times `limit`, whether the interval lies wholly at or under `limit` or
     is resolved (no wider than PARITY) with the ratio under it, and an over its low end above one.
     Straddling `limit` and wider than PARITY, the leaf is inconclusive, as is a ratio or end that is not a
-    number. Not `settled` (a look before a site's last, `staged_site`), a resolved interval straddling
-    `limit` with the ratio above it is inconclusive too, the site drawing on: an over before the last look is
-    its interval wholly above `limit`, which its tail bounds, as the second stage alone decided overs. Not
+    number. Not `settled` (a look before a sequential site's last, `staged_site`), a resolved interval
+    straddling `limit` is inconclusive too, whatever its ratio, the site drawing on: a decision before the
+    last look is its interval wholly to one side of `limit`, which its tails bound (a resolved pass at a
+    look of fewer seeds than a site declares passed faults its two stages caught, tests/test_check1_power.py,
+    and the second stage alone decided overs). Not
     `contained`, the earlier rule: the interval as it is, a leaf over `limit` by its ratio wherever the
     interval does not straddle it unresolved."""
     if not contained:
@@ -577,8 +583,8 @@ def _status(ratio: float, low: float, high: float, *, contained: bool = True, li
         return "pass"
     if low > limit:
         return "over"
-    if _resolves(low, high):
-        return "pass" if ratio <= limit else "over" if settled else "inconclusive"
+    if _resolves(low, high) and settled:
+        return "pass" if ratio <= limit else "over"
     return "inconclusive"
 
 
@@ -1731,8 +1737,9 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
     the over side's budget and the pass side's (LOWER_TAIL, PASS_BUDGET): the site stops at the first look
     where every leaf of every reference passes, its ratio over the look's seeds (`_judgement`'s `rated`) and
     every other rule over every seed it evaluated, or where a leaf is decided failed (DECIDING: its ratio's
-    interval wholly over its bound, a value not finite); at the last look its verdicts are final, a resolved
-    interval over its bound failing (`_status`'s `settled`) and a leaf its pooled ratio leaves inconclusive
+    interval wholly over its bound, a value not finite); before its last look a ratio decides by its
+    interval wholly to one side of its bound alone, and at the last its verdicts are final, a resolved
+    interval deciding either way (`_status`'s `settled`) and a leaf its pooled ratio leaves inconclusive
     asked of its typical draw. The site evaluates its draws to each look as it reaches it, and
     to `evaluated` where its draws hold that many already (a judge's pool, whose map tasks drew them), every
     rule but the ratio's then read over all of them. Each reference's findings, as `_judgement` gives them,
@@ -1742,8 +1749,8 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
     `_passes_alone`).
 
     A site of FLOOR seeds or fewer, and a caller's looks, are judged as check 1's two stages judged them
-    (`two_stages`): at its earlier tails and their interval (`_judged`), an over decided at its last look
-    alone and a value not finite at any, so no site's power is less than those stages gave it."""
+    (`two_stages`): at their tails, a resolved interval deciding at either, an over decided at its last look
+    alone and a value not finite at any, so no such site's power is less than those stages gave it."""
     planned = looks(seeds) if at is None else tuple(at)
     two_stages = at is not None or seeds <= FLOOR
     tails = ((LOWER_TAIL, UPPER_TAIL) if two_stages
@@ -1758,7 +1765,8 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
             held = reach
         last = index == len(planned) - 1
         found = [_judgement(part, label, tails, typical=last, ratio_rule=ratio_rule, power=power,
-                            deferring=deferring, rated=look, looked=not two_stages, settled=last)
+                            deferring=deferring, rated=look, looked=not two_stages,
+                            settled=last or two_stages)
                  for part, label, power in zip(draws, labels, powers, strict=True)]
         deciding = {"not finite"} if two_stages else DECIDING
         failed = any(finding.rule in deciding for over, _ in found for finding in over)
