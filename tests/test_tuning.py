@@ -679,3 +679,67 @@ def _foreign(lowered) -> tuple[str, ...]:
     return tuning.reach(tuning.Seen(), lowered).foreign
 
 
+def _certified(spilled: int) -> dict:
+    """A certification verdict of one Mosaic GPU kernel spilling `spilled` bytes: accepting its config
+    where none, refusing it otherwise (`Binary.refused`)."""
+    return {"kernel": ("module", assembled.Binary("kernel", "launch", 168, 0, "mosaic_gpu", spilled=spilled))}
+
+
+@pytest.mark.parametrize("first", ["accepted", "refused"])
+def test_a_verdicts_refusal_wins_over_its_acceptance_whichever_arrives_first(tmp_path, first):
+    """A launch's certification stored as accepted and as refused, by two writers in either order
+    (`tuning.store_verdict`): each record written once, none replaced, and every read of the launch's verdict
+    (`stored_verdict`), the second writer's own among them, takes the refusal, as a later enclosing
+    executable's refusal won over an earlier standalone success when the store was one file rewritten under
+    a lock (row 15328), which the fleet's shared mount serialized and failed to read (ESTALE, 165d03f2b)."""
+    accepted, refused = _certified(0), _certified(64)
+    order = [accepted, refused] if first == "accepted" else [refused, accepted]
+    with tuning.verdicts_kept_in(str(tmp_path)):
+        returned = [tuning.store_verdict("sm90", "launch key", verdict) for verdict in order]
+        stored = tuning.stored_verdict("sm90", "launch key")
+    assert all(verdict == refused for verdict in returned[1:]) and stored == refused, (returned, stored)
+    records = sorted(path.relative_to(tmp_path).parts[1] for path in tmp_path.rglob("*.json"))
+    assert records == ["accepted", "refused"], records
+
+
+def test_a_verdict_read_accepted_is_read_refused_once_another_writer_refuses_it(tmp_path):
+    """A process that read a launch's acceptance (`stored_verdict`, held for the process) reads its refusal
+    once another writer stores one (its record written by that process, not through this one's store):
+    an acceptance is read again past a refusal; a refusal is final (row 15328)."""
+    with tuning.verdicts_kept_in(str(tmp_path)):
+        tuning.store_verdict("sm90", "launch key", _certified(0))
+        assert tuning.stored_verdict("sm90", "launch key") == _certified(0)
+        directory = tuning._records_dir("sm90")
+        # Another process's refusal, written as its store writes one.
+        tuning._write_record(directory, tuning.REFUSED, "launch key", "certified", "verdict",
+                             tuning.encoded(_certified(64)))
+        assert tuning.stored_verdict("sm90", "launch key") == _certified(64)
+
+
+def test_a_verdicts_records_are_written_once_by_concurrent_writers(tmp_path):
+    """Eight threads storing a launch's acceptance and refusal at once, with no lock: each kind's record
+    written once and never replaced (its file the one the first writer linked, kept past a later writer of
+    its kind), every refusing writer's returned verdict and every read after them the refusal."""
+    barrier = threading.Barrier(8)
+    returned: dict = {}
+
+    def writer(index: int) -> None:
+        with tuning.verdicts_kept_in(str(tmp_path)):
+            barrier.wait()
+            returned[index] = tuning.store_verdict("sm90", "launch key", _certified(64 * (index % 2)))
+
+    threads = [threading.Thread(target=writer, args=(index,)) for index in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    with tuning.verdicts_kept_in(str(tmp_path)):
+        directory = tuning._records_dir("sm90")
+        inodes = {kind: os.stat(tuning._record_path(directory, kind, "launch key")).st_ino
+                  for kind in (tuning.ACCEPTED, tuning.REFUSED)}
+        tuning.store_verdict("sm90", "launch key", _certified(0))
+        assert {kind: os.stat(tuning._record_path(directory, kind, "launch key")).st_ino
+                for kind in inodes} == inodes
+        assert tuning.stored_verdict("sm90", "launch key") == _certified(64)
+    # A refusing writer reads its refusal back, the one record of its kind whichever wrote it.
+    assert len(returned) == 8 and all(returned[index] == _certified(64) for index in (1, 3, 5, 7)), returned
