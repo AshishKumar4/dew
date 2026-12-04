@@ -36,6 +36,33 @@ def test_an_exact_gelu_holds_every_order(edge):
                     plain_fn=plain)
 
 
+@pytest.mark.parametrize("wrapped", ["called", "scanned", "rematted"])
+def test_a_logistics_slope_is_the_numerics_where_it_is_called(wrapped):
+    """Dew's logistic (an engine-derived tangent) called under `run_precision(accurate)` takes the accurate
+    slope `s(x) s(-x)`, 4.25e-18 at x = 40 (where the default `s (1 - s)` reads 0), the scope written around
+    the call alone, whether called, scanned (`lax.scan`) or rematted (`jax.checkpoint`): a scanned or
+    rematted body is traced in its scope and differentiated past it, where a rule reading the numerics as
+    it ran took the default slope (as Dew's scanned and rematted layers do)."""
+    from dew.nn.activations import logistic
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import Numerics
+
+    def body(x):
+        with generation.run_precision(Numerics(forms="accurate")):
+            return logistic(x)
+
+    def site(x):
+        if wrapped == "scanned":
+            return jax.lax.scan(lambda carry, item: (carry, body(item)), 0.0, x)[1]
+        if wrapped == "rematted":
+            return jax.checkpoint(body)(x)
+        return body(x)
+
+    x = jnp.full((2,), 40.0, jnp.float32)
+    slope = jax.grad(lambda x: site(x).sum())(x)
+    np.testing.assert_allclose(np.asarray(slope), np.exp(-40.0), rtol=1e-5)
+
+
 @pytest.mark.parametrize("edge", EDGES)
 def test_silu_holds_every_order(edge):
     """`activations.silu` (`x / (1 + e^-x)`, Dew's one logistic: its exp accurate and a true division, its
@@ -402,6 +429,42 @@ def test_a_default_precision_call_holds_every_order_it_takes(edge):
     assert_contract(precision.at_precision('default')(product), primals, direction, cotangent,
                     f"a default-precision call {edge}", truth_fn=product, plain_fn=product,
                     without=OWN_FORWARD_ORDERS)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_scheduled_call_holds_every_order_of_its_own_derivative(edge):
+    """`derivatives.scheduled` over a function of its own (a product's tanh under a held matmul precision,
+    TF32's, which no suite default is, its operands' tangents tied by `with_tangents_formed_at`): every
+    order finite wherever float64 is a normal float32 and the plain function's is; its gradient the
+    function's own under the precision, bit for bit; and every product its gradient's program traces at the
+    held precision, its backward's too."""
+    from reference_error import equations
+
+    from dew.nn.derivatives import scheduled, with_tangents_formed_at
+
+    def product(x, w):
+        return jnp.tanh(x @ w)
+
+    held = scheduled(product, held=lambda: jax.default_matmul_precision("tensorfloat32"),
+                     tangents=lambda moving: with_tangents_formed_at(moving, (1,)))
+    primals = normal_draw(15342, (4, 8), (8, 3), scale=EDGES[edge])
+    direction = normal_draw(15343, (4, 8), (8, 3), scale=EDGES[edge])
+    (cotangent,) = normal_draw(15344, (4, 3))
+    assert_contract(held, primals, direction, cotangent, f"scheduled {edge}", plain_fn=product)
+
+    def gradient(fn):
+        return jax.grad(lambda x, w: jnp.sum(fn(x, w)), argnums=(0, 1))
+
+    with jax.default_matmul_precision("tensorfloat32"):
+        own = gradient(product)(*primals)
+    for found, wanted in zip(gradient(held)(*primals), own, strict=True):
+        np.testing.assert_array_equal(found, wanted)
+    program = jax.make_jaxpr(gradient(held))(*primals)
+    precisions = [equation.params["precision"] for equation in equations(program)
+                  if equation.primitive.name == "dot_general"]
+    # The product and its two transposes, each at the held precision.
+    tf32 = (jax.lax.Precision.HIGH, jax.lax.Precision.HIGH)
+    assert len(precisions) >= 3 and all(each == tf32 for each in precisions), precisions
 
 
 @pytest.mark.parametrize("edge", EDGES)

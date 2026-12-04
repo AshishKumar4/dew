@@ -287,17 +287,19 @@ def _started(command: Sequence[str], **options) -> subprocess.Popen:
     process = None
     try:
         owned.extend(os.pipe2(os.O_CLOEXEC))
-        read, write = owned
+        owned.extend(os.pipe2(os.O_CLOEXEC))
+        read, write, watching, watches = owned
         # Isolated (-I): run as a script, this file's own directory would otherwise lead sys.path, where
         # dew's io.py and logging.py stand in for the standard library's.
-        line = subprocess.Popen([sys.executable, "-I", __file__, str(read)], pass_fds=(read,),
-                                start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
+        line = subprocess.Popen([sys.executable, "-I", __file__, str(read), str(watches)],
+                                pass_fds=(read, watches), start_new_session=True, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         unheld = line
         _close(owned, read)
+        _close(owned, watches)
         owned.extend(os.pipe2(os.O_CLOEXEC))
         owned.extend(os.pipe2(os.O_CLOEXEC))
-        held, release, told, failed = owned[1:]
+        held, release, told, failed = owned[2:]
         process = subprocess.Popen([sys.executable, "-I", "-S", "-c", GATE, str(held), str(failed), defaults,
                                     program, *command], start_new_session=True,
                                    pass_fds=(*passed, held, failed), **options)
@@ -309,6 +311,11 @@ def _started(command: Sequence[str], **options) -> subprocess.Popen:
             _LIFELINES[process.pid] = (write, line)
             owned.remove(write)
             unheld = None
+        # Released once the lifeline watches the leader (`lifeline`'s first read of the group): a group read
+        # first after its leader forked and exited could miss the process it left, as /proc is listed before
+        # each process in it is read, and the lifeline would end and leave that process (row 15341).
+        if not os.read(watching, 1):
+            raise OSError("the group's lifeline ended before it watched the group")
         os.write(release, b"1")
         # Closed by the command's execution, or written with its error.
         number = b"".join(iter(lambda: os.read(told, 64), b""))
@@ -476,7 +483,7 @@ def _watched(pid: int, group: int) -> int | None:
     return None
 
 
-def lifeline(owner: int) -> None:
+def lifeline(owner: int, watches: int) -> None:
     """A group's lifeline, reading its owner pipe `owner`: the group's leader, written as the group starts,
     then the pipe's close, the owner gone or the group stopped, upon which it kills the group. It watches
     every process of the group by a descriptor of that process (`_watched`), reading the group again as each
@@ -485,7 +492,11 @@ def lifeline(owner: int) -> None:
     that left a process it watched nothing of the group: that process's end went unseen, and its owner's end
     killed whatever group held the id by then). One whose processes outlive its leader is still killed with
     its owner: by its id, while a process it watches is alive, which keeps the id the group's. An owner gone
-    before it named a group leaves none to kill."""
+    before it named a group leaves none to kill. It writes `watches` once it watches the leader, which its
+    owner waits for before the command runs (`_started`), so every later read of the group follows the end
+    of a process it watched and lists every process that one left: a first read after the leader forked and
+    exited could list /proc before the process it left existed and read the leader after it ended, and end
+    with that process running (row 15341)."""
     named = os.read(owner, 32).strip()
     if not named:
         return
@@ -504,8 +515,10 @@ def lifeline(owner: int) -> None:
                     held[pid] = found
         return unwatched
 
+    unwatched = read()
+    os.write(watches, b"1")
+    os.close(watches)
     while True:
-        unwatched = read()
         if not held and not unwatched:
             return
         # Readable as the owner's pipe closes, or as a process of the group ends; where one cannot be watched
@@ -515,6 +528,7 @@ def lifeline(owner: int) -> None:
             break
         for pid in [pid for pid, found in held.items() if found in ready]:
             os.close(held.pop(pid))
+        unwatched = read()
     unwatched = read()
     alive = [found for found in held.values() if not select.select([found], [], [], 0)[0]]
     if alive or (unwatched and members(group)):
@@ -522,4 +536,4 @@ def lifeline(owner: int) -> None:
 
 
 if __name__ == "__main__":
-    lifeline(int(sys.argv[1]))
+    lifeline(int(sys.argv[1]), int(sys.argv[2]))

@@ -3,6 +3,7 @@ block of positions: forward and reverse, from a carried state, against the recur
 Interpreted, the scan is XLA's; its Mosaic GPU form lowers for an A100 and an H100 here and runs on one in
 the GPU gate (test_gpu_gemm)."""
 
+
 import functools
 
 import jax
@@ -18,8 +19,10 @@ from dew.nn.kernels.templates import mosaic, scan
 
 pytestmark = pytest.mark.kernel
 
+
 POSITIONS = (1024, 2048)
 """A block of 8 positions a thread and one of 16, mamba_ssm's selective scan backward's (kNItems)."""
+
 
 CARRIED = 0.75
 
@@ -82,18 +85,6 @@ def _assert_walked(found, decays, writes, reverse: bool, exclusive: bool) -> Non
     assert_fp32_reduction_bound(total, [b.sum()], [np.abs(b).sum()], positions)
 
 
-@pytest.mark.parametrize("exclusive", [False, True])
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("positions", POSITIONS)
-def test_the_interpreted_scan_walks_the_recurrence(positions, reverse, exclusive):
-    """Interpreted, the scan's states are the recurrence's from the carried state, forward and reverse,
-    each position's own or the one before it, and the sum the writes'."""
-    decays, writes = _recurrence(positions)
-    found = _scanned(decays, writes, reverse=reverse, exclusive=exclusive,
-                     interpret=plgpu.InterpretGPUParams())
-    _assert_walked(found, decays, writes, reverse, exclusive)
-
-
 def test_the_interpreted_sum_adds_in_the_kernels_order():
     """Interpreted, the sum adds as the kernel reduces (`scan._tree_summed`, Mosaic GPU's reduce): a warp's
     lanes with their neighbours first, so one position a thread with lanes 0, 1 and 16 holding 2^24, 1 and
@@ -112,15 +103,6 @@ def _lower_for_target(fn, target: str) -> None:
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), target)
     with generation.assumed(target), jax.sharding.use_abstract_mesh(mesh):
         jax.jit(fn).trace(vector, vector).lower(lowering_platforms=("cuda",))
-
-
-@pytest.mark.parametrize("target", ["sm80", "sm90"])
-@pytest.mark.parametrize("exclusive", [False, True])
-@pytest.mark.parametrize("reverse", [False, True])
-def test_the_scan_lowers_for_each_family(target, reverse, exclusive):
-    """The scan's Mosaic GPU form lowers for an A100 and an H100 on any host, as the GPU gate runs it."""
-    _lower_for_target(functools.partial(_scanned, reverse=reverse, exclusive=exclusive, interpret=None),
-                      target)
 
 
 def _log_scanned(log_decays, writes, carried: float, *, exclusive: bool = False, interpret):

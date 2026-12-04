@@ -257,7 +257,7 @@ def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: flo
     # (`watched`): each is the input of every file the task runs; and every file of the checkout as it stood
     # then, so a file the run wrote is told from one it read alone (`watched.changed`, `record`).
     before = ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS)
-    opens = ci.watched.Opens(os.getcwd(), frozenset({str(ci.session.DURATIONS), str(ci.session.CUTS)}))
+    opens = ci.watched.Opens(os.getcwd(), frozenset({str(ci.session.DURATIONS)}))
     done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                  env=dict(environment))
 

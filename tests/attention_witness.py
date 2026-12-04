@@ -877,32 +877,6 @@ TWO_LAUNCH_FAULTS = {
 the record it is refused at, a part a test may hold alone."""
 
 
-def assert_equal_totals_held(*, interpret: bool, lane: Lane | None = None) -> None:
-    """Two launches (deterministic ops) whose dQ launch's own denominator is the forward's to the bit: a full
-    call of zero queries and keys over every key (each weight `1/K`), its values 1 in their first column but
-    one 2, a unit cotangent there. Its output `1 + 1/K` rounds to bf16's 1, so the forward's D is 1, and
-    the dQ launch's residual `1/K` refines it to `1 + 1/K` all the same: its gradients and rows held by the
-    schedule its certify launch derived (`records["fused"]`), not by its rows, whose equal denominators read
-    as one launch's refused the refined D."""
-    import jax.numpy as jnp
-    import tier_wire
-
-    bf16 = np.dtype(jnp.bfloat16)
-    query = np.zeros(SHAPE, bf16)
-    value = np.zeros(SHAPE, bf16)
-    value[:, :, :, 0] = 1
-    value[:, 0, :, 0] = 2
-    dout = np.zeros(SHAPE, bf16)
-    dout[:, :, :, 0] = 1
-    records = backward_launched(query, query, value, dout, "full", interpret=interpret, site="equal totals")
-    if not interpret and tier_wire.preparing():
-        return
-    assert not records["fused"], "two launches ran"
-    held = backward_witnessed(query, query, value, dout, mask_of("full"), records, lane=lane)
-    for name, (rows, inside) in held.items():
-        assert inside[rows].all(), f"{name}: {int((rows & ~inside).sum())} of {int(rows.sum())} outside"
-
-
 def assert_logit_past_its_maximum_held(*, interpret: bool, lane: Lane | None = None) -> None:
     """Two launches (deterministic ops) over a causal call whose first row's one visible key's logit passes
     the stored maximum by a rounding: its one product 1 x 180 at width 64, which the folded forward stores

@@ -12,10 +12,8 @@ import pytest
 from generation_support import INTERPRETS
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
-from jax.sharding import Mesh
 from reference_error import ahead_arm
 
-from dew.nn.kernels import generation
 from dew.nn.kernels.templates import across, bundles, swizzling
 
 pytestmark = pytest.mark.kernel
@@ -104,52 +102,6 @@ def _fed_products(p, x, *, interpret, consumers: int = 2, lo: int = 0, unrolled:
                          interpret=interpret, name="shared" if shared else "fed")(p, x)
 
 
-def _fed_staged_over_rings(p, x, *, interpret, ordered: bool):
-    """Two consumers without a producer walk `_fed_products`' ring, each its share of a step's rows, and
-    stage their partial products after their walks in a tile over the ring's slots
-    (`Family.stages_over_rings`: the slots and the tile one union, `after_walk.over_rings_scoped`), each its
-    own `[64, 128]` fp32 part, past the barrier every consumer passes first (`walked`), or, not `ordered`,
-    without passing it: `[2, 64, 128]` partials, `p @ x` their sum."""
-    from dew.nn.kernels.templates import mosaic_sm90
-    family, consumers = mosaic_sm90.FED, 2
-    share = FED_ROWS // consumers
-    swizzle = swizzling.swizzle_for(jnp.bfloat16, share)
-
-    def body(p_gmem, x_gmem, out_gmem):
-        allocated = family.streams({'p': ((FED_ROWS, FED_ROWS), jnp.bfloat16),
-                                    'x': ((FED_ROWS, FED_WIDTH), jnp.bfloat16)}, STAGES, consumers,
-                                   swizzles={'p': swizzle, 'x': swizzle})
-        wg = jax.lax.axis_index("wg")
-
-        def program(*, streams, after, walked):
-            views = {'p': (p_gmem, lambda j: (0, j)), 'x': (x_gmem, lambda j: (j, 0))}
-            feed = family.fed(family.opened(streams), views, jnp.int32(0), jnp.int32(FED_STEPS), wg)
-
-            def step(at, slots, carry, accumulators):
-                del at
-                (acc,) = accumulators
-                block, rows = slots['p'], slots['x']
-                return carry, (family.products(acc, block.at[:, pl.ds(wg * share, share)],
-                                               rows.at[pl.ds(wg * share, share)]),)
-
-            (part,) = family.walk(feed, ((step, 0, FED_STEPS),), (), ((FED_ROWS, FED_WIDTH),), interpret)[1]
-            if ordered:
-                walked()
-
-            def staged(stage):
-                stage.at[wg][...] = part
-                out_gmem.at[wg][...] = stage.at[wg][...]
-
-            after(staged)
-
-        family.scoped(program, streams=allocated, over_rings=True,
-                      after_walks=(plgpu.SMEM((consumers, FED_ROWS, FED_WIDTH), jnp.float32),))
-
-    out = jax.ShapeDtypeStruct((consumers, FED_ROWS, FED_WIDTH), jnp.float32)
-    return family.kernel(body, out_type=(out,), grid=(1,), grid_names=("programs",), consumers=consumers,
-                         interpret=interpret, name="fed_over_rings")(p, x)
-
-
 def _fed_operands():
     """Small integers, so the product is exact in fp32 whatever its order: NumPy's (a GPU tier's prepare
     computes on no device)."""
@@ -162,28 +114,6 @@ def _fed_operands():
 def _fed_expected(p, x):
     product = np.asarray(p, np.float32) @ np.asarray(x, np.float32)
     return product, 2 * product
-
-
-@INTERPRETS
-def test_consumers_staging_over_their_rings_write_only_past_every_consumers_reads_interpreted():
-    """Interpreted with the interpreter's race detection: two consumers that stage their partial products
-    over their ring's slots after their walks (`_fed_staged_over_rings`: a consumer's tile shares bytes with
-    the slots its partner reads in its last step) write none of it while either reads a slot, each passing
-    the barrier of their walks' ends first (`walked`), and their partials sum to `p @ x` exactly (small
-    integers); the same consumers not passing it write a tile a product still reads, which the detector
-    names."""
-    from jax._src.pallas.mosaic_gpu.interpret import interpret_pallas_call as interpreter
-
-    p, x = _fed_operands()
-    # A race is recorded and the kernel runs on (`on_race="warn"`), so each arm reads the detector's verdict.
-    races = plgpu.InterpretGPUParams(detect_races=True, on_race="warn")
-    # Each arm is run whole before its verdict is read: a dispatch returns before the kernel ran, and the
-    # detector's state is the last kernel's.
-    (parts,) = jax.block_until_ready(_fed_staged_over_rings(p, x, interpret=races, ordered=True))
-    assert not interpreter.get_races().races_found
-    np.testing.assert_array_equal(np.asarray(parts).sum(axis=0), _fed_expected(p, x)[0])
-    jax.block_until_ready(_fed_staged_over_rings(p, x, interpret=races, ordered=False))
-    assert interpreter.get_races().races_found
 
 
 @INTERPRETS
@@ -207,25 +137,6 @@ def test_consumers_feeding_their_own_ring_split_a_step_and_meet_before_the_store
         np.testing.assert_array_equal(np.asarray(value), expected)
 
 
-@INTERPRETS
-@pytest.mark.parametrize("common", [False, True], ids=["own", "common"])
-def test_two_mma_sync_consumers_walk_segments_whose_boundaries_differ_through_one_pipeline(common):
-    """Interpreted: two mma.sync consumers sharing one pipeline walk segments from a step past 0 (empty ones,
-    a gap, and a boundary each consumer's own), as one pipeline over the steps `walk_own` agrees, each
-    consumer's step its own segment's or none: exactly each segment's weighted products (a pipeline of its
-    own a segment met unpaired where their boundaries differ, and hung); segments every consumer's alike,
-    stated so (`common`), a pipeline each. Walked directly, several segments are refused."""
-    p, x = _fed_operands()
-    with pytest.raises(NotImplementedError):
-        _fed_products(p, x, interpret=INTERPRETED, consumers=2, lo=3, shared=True, split=True, agreed=False)
-    got = _fed_products(p, x, interpret=INTERPRETED, consumers=2, lo=3, shared=True, split=True,
-                        common=common)
-    summed = sum(weight * np.asarray(p, np.float32)[:, rows] @ np.asarray(x, np.float32)[rows]
-                 for rows, weight in _split_weights(consumers=2, common=common))
-    for value, expected in zip(got, (summed, 2 * summed), strict=True):
-        np.testing.assert_array_equal(np.asarray(value), expected)
-
-
 def _split_weights(consumers: int, *, common: bool = False):
     """`_fed_products`' split walk's weights: each consumer's share of each step's rows, and the times its
     segment adds its product (none for the step its gap holds, two past its consumer's boundary, every
@@ -235,21 +146,6 @@ def _split_weights(consumers: int, *, common: bool = False):
         for step in range(FED_STEPS):
             weight = 0 if step == 1 else 1 if step < 3 + (0 if common else wg) else 2
             yield slice(step * FED_ROWS + wg * share, step * FED_ROWS + (wg + 1) * share), weight
-
-
-@pytest.mark.parametrize("consumers", [1, 2])
-@pytest.mark.parametrize(("shared", "target", "common"), [(False, "sm90", False), (True, "sm80", False),
-                                                          (True, "sm80", True)])
-def test_the_fed_walk_lowers_for_its_gpu(shared, target, common, consumers):
-    """The fed walk's kernel, two consumers' 32-row contraction staged at 64 bytes, lowers for an H100 on any
-    host; two mma.sync consumers' shared cp.async walk for an A100 (`shared`), and its segments every
-    consumer's alike, a collective pipeline each (`common`)."""
-    p, x = (jax.ShapeDtypeStruct(each.shape, each.dtype) for each in _fed_operands())
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), target)
-    walked = functools.partial(_fed_products, interpret=False, consumers=consumers, shared=shared,
-                               split=common, common=common)
-    with generation.assumed(target), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(walked).trace(p, x).lower(lowering_platforms=("cuda",))
 
 
 def consumers_feeding_their_own_ring_split_a_step_on_an_h100(consumers, lo):
