@@ -7,8 +7,10 @@ one handed to the run, W&B tracking and publishing, a kernel tuner on a GPU, and
 data, model or mesh refuses. The options each kind takes from Python and the rest of the command line
 are tests/test_run_options.py's, its runs tests/run_kinds.py's. Nothing here reads a config's fields back."""
 
+import dataclasses
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -134,9 +136,54 @@ def test_a_kinds_run_handed_a_step_compiled_ahead_for_other_devices_refuses_it(k
                 "8", "--target.capacity-gib", "80", "--target.path", str(step),
                 **{"trainer.steps": 2})
     assert ended.value.code == 0 and step.exists()
+    from dew._cli.main import main
+
+    record = set_record(*train_record(kind, tmp_path, "handed", **{"trainer.steps": 2}))
     with pytest.raises(ValueError):
-        trained(kind, tmp_path, "handed", **{"trainer.steps": 2, "trainer.ahead": str(step)})
+        main(["train", str(record / "run.json"), "--ahead", str(step)])
     assert not any(path.name.isdigit() for path in (tmp_path / "runs" / "handed").iterdir())
+
+
+@attending("xla")
+@pytest.mark.parametrize("kind", ["jepa"])
+def test_a_kinds_run_moved_whole_resumes_where_it_lies(kind, tmp_path):
+    """A run's directory moved whole, under another name, resumes there from its record (`dew train
+    moved/run.json`), nothing written where its record names (row 15382: the run started afresh in the
+    directory its record named, its first one gone)."""
+    from dew._cli.main import main
+
+    run = trained(kind, tmp_path, "first", **{"trainer.steps": 1})
+    moved = tmp_path / "elsewhere" / "copied"
+    moved.parent.mkdir()
+    shutil.move(run, moved)
+    record = json.loads((moved / "run.json").read_text())
+    record["fields"]["trainer"]["steps"] = 2
+    (moved / "run.json").write_text(json.dumps(record))
+    assert main(["train", str(moved / "run.json")]) == 0
+    assert saved(moved)[-1] == 2 and not run.exists()
+
+
+@attending("xla")
+@pytest.mark.parametrize("kind", ["jepa"])
+def test_a_kinds_run_resumes_from_its_record_with_its_step_compiled_ahead_gone(kind, tmp_path):
+    """A run whose launch handed it a step compiled ahead resumes from its saved record once that file is
+    gone, compiling its own step: a record an earlier Dew saved naming the file, and the record of a run
+    holding one (`RunConfig.save`), which names none (row 15386: a checkpoint copied alone, or its scratch
+    disk cleaned, kept `dew train run.json` from continuing the run)."""
+    from dew._cli.main import main
+
+    run = trained(kind, tmp_path, "kept", **{"trainer.steps": 1})
+    gone = str(tmp_path / "gone.dew-aot")
+    earlier = json.loads((run / "run.json").read_text())
+    earlier["fields"]["trainer"].update(ahead=gone, steps=2)
+    (run / "run.json").write_text(json.dumps(earlier))
+    assert main(["train", str(run / "run.json")]) == 0
+    assert saved(run)[-1] == 2
+    resumed = RunConfig.load(str(run))
+    handed = dataclasses.replace(resumed, trainer=dataclasses.replace(resumed.trainer, ahead=gone, steps=3))
+    handed.save(str(run))
+    assert main(["train", str(run / "run.json")]) == 0
+    assert saved(run)[-1] == 3
 
 
 def an_lm_run_measures_its_kernel_launches_as_set(tmp_path):
