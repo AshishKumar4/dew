@@ -156,8 +156,8 @@ def exported(source, directory: Path, written: Path) -> tuple[dict, dict, dict, 
 
 
 def assert_greedy_as_exact(source) -> None:
-    """Four greedy tokens from both rows, held as tests/test_generate_reference.py holds greedy
-    decoding: with E the reference's largest decode logit error from float64, every step's float64
+    """Four greedy tokens from both rows, held as a greedy decode is: with E the reference's largest
+    decode logit error from float64, every step's float64
     top-2 margin exceeds 2 FACTOR E, so the ids are exact, and each chosen token's log probability is
     within 2 FACTOR E of float64's."""
     loaded, inputs, reference = source

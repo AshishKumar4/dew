@@ -7,8 +7,8 @@ The raw model's likelihoods are held over every draw. A policy's, which read
 its top-k support, and a comparison of two generations' tokens hold over draws
 whose steps clear MARGIN at the policy's cutoff, so the float64 forward keeps
 the support and the tokens the float32 one kept; the selection at a near tie is
-the sampler's, held by tests/test_decoding_strategies.py's planted ties, and the
-logits it reads are the raw likelihoods'. What is one computation, or a token,
+the sampler's, and the logits it reads are the raw likelihoods'. What is one
+computation, or a token,
 is held exactly.
 """
 

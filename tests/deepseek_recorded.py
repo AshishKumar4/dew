@@ -1,8 +1,7 @@
 """Dew's DeepSeek runs held to a release's own recorded runs (tools/deepseek_v41_reference.py and
-tools/deepseek_v4_dspark_reference.py, `--record`; tests/test_deepseek_v41_recorded.py and
-tests/test_deepseek_v4_dspark.py): over drawn rows whose every selection clears the gate's margin
-(tests/selection_margins.py), a forward's logits and a cached run with DSpark's drafts, each summarized over
-seeds with its float64 truth for check 1."""
+tools/deepseek_v4_dspark_reference.py, `--record`; tests/test_deepseek_v41_recorded.py): over drawn
+rows whose every selection clears the gate's margin (tests/selection_margins.py), a forward's logits and a
+cached run with DSpark's drafts, each summarized over seeds with its float64 truth for check 1."""
 
 import functools
 from collections.abc import Iterable

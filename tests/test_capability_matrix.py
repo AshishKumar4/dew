@@ -22,10 +22,9 @@ declarations, never by trying an operation and skipping what raises:
   is refused for the missing fact (`dew.nn.protocols.Lacks`, whose
   `capability` is one the family lacks), not by any other error.
 
-A family Dew registers without a fixture here fails
-`test_every_registered_family_has_a_fixture`, and an objective without a row
-fails `test_every_registered_objective_has_a_row`, so a new family or
-method extends this matrix before it lands.
+A family Dew registers without a fixture here, or an objective without a row,
+stops this file's collection by name (`registered`), so a new family or method
+extends this matrix before it lands.
 """
 
 from __future__ import annotations
