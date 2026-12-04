@@ -633,7 +633,13 @@ def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, s
         if affine.correction is not None:
             correction = jnp.sum(c[:, None] * h, axis=0)
             transition = h - b[:, None] * (strength * correction)[None, :]
-        transitioned = _scaled(transition, factors)
+        # The scalar decay as a product of no contraction: the same multiply forward, its decay's cotangent
+        # one contraction over the state where a reduction of rounded products took a turned call's
+        # forked log decay gradient to 1.59 times the token walk's (a read of the decayed reader instead
+        # underflows a reader the state's magnitude rescues).
+        transitioned = (_scaled(transition, factors) if split_read else
+                        lax.dot_general(transition, decay[0].astype(transition.dtype), (((), ()), ((), ())),
+                                        precision=lax.Precision.HIGHEST))
         h = transitioned + b[:, None] * u[None, :]
         if readout is None:
             return h, None
