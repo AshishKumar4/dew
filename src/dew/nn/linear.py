@@ -69,6 +69,7 @@ from .sharding import (
     LogicalAxes,
     automatic_axes,
     constrain,
+    explicit_spec,
     grouped_heads,
     manual_map,
     on_shards,
@@ -157,6 +158,15 @@ def _row_split(x) -> MeshAxes | None:
     automatic = set(automatic_axes())
     if not automatic:
         return None
+    if jax.sharding.get_abstract_mesh().explicit_axes:
+        # An Explicit axis places the operand by its type, not by the context's rules: its rows split where
+        # its type splits them alone (a whole operand on a mesh whose rules name the rows' axis was mapped
+        # as split, row 15340).
+        placed = explicit_spec(x)
+        if placed is None or any(entry is not None for entry in placed.spec[1:]):
+            return None
+        rows = placed.spec[0]
+        return rows if rows is not None and automatic <= set(mesh_axes(rows)) else None
     residual, hidden = (tuple(logical_spec(axes, x.shape)) for axes in (RESIDUAL, MLP_HIDDEN))
     if any(entry is not None for spec in (residual, hidden) for entry in spec[1:]):
         return None
