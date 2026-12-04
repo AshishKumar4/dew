@@ -109,12 +109,16 @@ CASES = (
 (`kernel_matrix.covering("low_rank")`, regenerated where the axes or the route's support change)."""
 
 
-def _step(model, variables, kernel: str):
+def _step(case: dict[str, str], variables, kernel: str, dtype=None):
     """The adapted projection's training step as `run(factors, x, cotangent)`, `low_rank` named `kernel` and
     the other choices XLA over the whole step: its pullback too, which runs outside the forward's call
     (`with_gradients`) and selects the backward's products there (row 12755: named in the forward alone, the
-    fused form's input gradient took the template on an sm90)."""
+    fused form's input gradient took the template on an sm90). Its adapted model is built within the step
+    from `case` at `dtype` (`_adapted`), as the truth builds its own: `dew.lora` makes an adapted model's
+    class in a function, which no statement holds, so a step closing over one has none and a GPU tier's
+    prepare holds none of its programs (row 15362)."""
     def projected(factors, x):
+        model, _ = _adapted(case, dtype)
         return model.apply(_merged(variables, factors), x)
 
     step = with_gradients(projected)
@@ -130,9 +134,8 @@ def _truth(case: dict[str, str], variables):
     widened, not another projection initialised in float64, both formed within the truth's x64 scope
     (`assert_as_exact`), where float64 exists."""
     def truth(*inputs):
-        wide_model, _ = _adapted(case, jnp.float64)
         wide_variables = jax.tree.map(lambda leaf: leaf.astype(jnp.float64), variables)
-        return _step(wide_model, wide_variables, "xla")(*inputs)
+        return _step(case, wide_variables, "xla", jnp.float64)(*inputs)
 
     return truth
 
@@ -162,12 +165,13 @@ def an_adapted_projections_training_step_is_on_par(case: tuple[str, ...]) -> Non
     combination = dict(zip(AXES["low_rank"], case, strict=True))
     # Its frozen base formed on the host's CPU and held as NumPy's: a GPU tier's prepare computes on no other
     # device (its default a compile-only GPU's, row 8022).
-    model, variables = drawn_on_the_host(_adapted, combination, held=True)
+    _, variables = drawn_on_the_host(_adapted, combination, held=True)
     truth = _truth(combination, variables)
     draw = _drawn(combination, variables)
     with generation.routes() as routes:
-        assert_as_exact(jax.jit(_step(model, variables, "fused")), jax.jit(_step(model, variables, "xla")),
-                        draw, "-".join(case), seeds=SEEDS, truth_fn=truth)
+        assert_as_exact(jax.jit(_step(combination, variables, "fused")),
+                        jax.jit(_step(combination, variables, "xla")), draw, "-".join(case), seeds=SEEDS,
+                        truth_fn=truth)
     recorded = {(found.choice, found.kernel) for found in routes}
     unnamed = sorted(pair for pair in recorded if pair[0] not in CHOICES and pair[1] != "xla")
     assert ("low_rank", "fused") in recorded and not unnamed, (sorted(recorded), unnamed)
@@ -187,8 +191,8 @@ def per_shard(choice: str, kernel: str) -> dict:
 
     del choice
     case = dict(zip(AXES["low_rank"], next(case for case in CASES if case[0] == "sm90"), strict=True))
-    model, variables = _adapted(case)
-    return {"data": Shard(_step(model, variables, kernel), _drawn(case, variables),
+    _, variables = _adapted(case)
+    return {"data": Shard(_step(case, variables, kernel), _drawn(case, variables),
                           lambda mesh: [PartitionSpec(), PartitionSpec("data"), PartitionSpec("data")],
                           _truth(case, variables),
                           SEEDS, "data", context=lambda: nn.logical_axis_rules(DEFAULT_RULES))}
