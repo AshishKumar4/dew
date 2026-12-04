@@ -62,7 +62,7 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
         plan.a_recorded_plan_settles_its_kernel_launches_without_lowering_the_step_for_them,
         plan.a_step_guided_by_its_profile_is_the_step_the_run_takes_and_trains_as_exactly,
         plan.a_step_under_its_room_without_recomputation_plans_a_step_that_fits_there,
-        plan.test_a_step_that_fails_on_its_first_run_states_the_room_outside_xla_s_pool)
+        plan.a_step_that_fails_on_its_first_run_states_the_room_outside_xla_s_pool)
     admitted = communicators.a_program_on_this_gpu_is_admitted_against_the_room_its_pool_left
     loaded = communicators.a_program_loaded_from_the_compilation_cache_is_admitted_from_its_kept_communicators
     repeats, conv = (
