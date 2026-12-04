@@ -252,4 +252,6 @@ def test_a_polynomial_weighs_as_horners_rule_rounds_it():
     wide, held = np.asarray(x, np.float64), [np.float64(np.float32(c)) for c in coefficients]
     np.testing.assert_allclose(values, sum(c * wide ** power for power, c in enumerate(held)), rtol=1e-13)
     terms = sum(abs(c) * np.abs(wide) ** power for power, c in enumerate(held))
-    np.testing.assert_allclose(scales, 2 * 2 * terms * 2.0 ** -24, rtol=1e-12)
+    # Each draw's displacement is read off the value in float64, 2^-29 of the tap at float32's u
+    # (rounding_bound's module docstring).
+    np.testing.assert_allclose(scales, 2 * 2 * terms * 2.0 ** -24, rtol=2.0 ** -29)
