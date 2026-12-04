@@ -837,27 +837,31 @@ def test_a_build_holding_the_first_builds_verdicts_selects_its_program_untraced(
     assert refused and not planted["same"] and planted["lowered"] != planted["first"], planted
 
 
-def test_a_failed_optional_store_never_retries_or_holds_other_kernel_checks(monkeypatch):
+def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
     import compile_evidence
 
-    work = []
-    calls = []
-    def refused(key, token, body, *, tries, until):
-        calls.append((key, tries, until))
-        return False
-
+    monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path))
     monkeypatch.setenv("DEW_XLA_CACHE_URL", "http://unreached.invalid")
     monkeypatch.setenv("DEW_XLA_CACHE_TOKEN", "test")
-    monkeypatch.setattr(compile_evidence, "WRITES", compile_evidence.WriteBudget(5.0))
+    writer = compile_evidence.Publications()
+    monkeypatch.setattr(compile_evidence, "WRITES", writer)
     monkeypatch.setattr(compile_evidence.records, "recorded", lambda *_: None)
-    monkeypatch.setattr(compile_evidence.records, "written", refused)
-    def compiled():
-        work.append(1)
-        return compile_evidence.Evidence("assembler output", None, None)
 
-    for key in ("one", "two", "three"):
-        assert compile_evidence.evidence(key, compiled).text == "assembler output"
-    assert len(work) == 3 and len(calls) == 1 and calls[0][1] == 1
+    def never_write(*args, **kwargs):
+        pytest.fail("a test waited for its optional store")
+
+    monkeypatch.setattr(compile_evidence.records, "written", never_write)
+    def produce(i):
+        key = compile_evidence.PREFIX + f"{i:064x}"
+        return compile_evidence.evidence(key, lambda: compile_evidence.Evidence(str(i), None, None))
+
+    with ThreadPoolExecutor(8) as pool:
+        values = list(pool.map(produce, range(128)))
+    files = tmp_path / "compile-cache-outbox" / compile_evidence.PREFIX
+    assert [json.loads((files / f"{i:064x}").read_bytes())["text"] for i in range(128)] == [x.text for x in values]
+    assert (writer.queued, writer.skipped) == (128, 0)
 
 
 KEPT_COMPILES = """
