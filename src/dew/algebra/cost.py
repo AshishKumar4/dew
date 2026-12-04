@@ -97,7 +97,7 @@ def _shapes(graph: EGraph, operands, held: dict | None) -> list[tuple[int, ...]]
     return known if len(known) == len(shapes) else None
 
 
-def _operation_work(primitive, inputs, outputs, params, on: GpuTarget | None = None,
+def _operation_work(primitive, inputs, outputs, params, on: GpuTarget,
                     fp32: bool | None = None) -> Work:
     """`emission.operation_work`, the kernels' counter's one rule, imported where a price first asks: the
     emission's module loads the templates' resources, which no process reading the algebra alone imports (the
@@ -108,7 +108,7 @@ def _operation_work(primitive, inputs, outputs, params, on: GpuTarget | None = N
 
 
 def _priced(primitive, params, shapes: list[tuple[int, ...]], made: tuple[int, ...],
-            on: GpuTarget | None = None, dtype=None, *,
+            on: GpuTarget, dtype=None, *,
             in_dtypes: list[np.dtype | None] | None = None) -> Work:
     """Price the traced widths, without borrowing the synthetic vector dtype as evidence of fp32 work."""
     out_dt = VALUE if dtype is None else dtype
@@ -120,7 +120,7 @@ def _priced(primitive, params, shapes: list[tuple[int, ...]], made: tuple[int, .
 
 
 def _elementwise(graph: EGraph, primitive, params, operands, held: dict | None,
-                 on: GpuTarget | None = None, *, parameter=None, predicate: bool = False) -> Work:
+                 on: GpuTarget, *, parameter=None, predicate: bool = False) -> Work:
     """Price the operands' dtype facts and the equation's stated result dtype. A borrowed e-graph cannot
     evaluate the output term in a cost callback, only its supplied operands and parameter index."""
     shapes = _shapes(graph, operands, held)
