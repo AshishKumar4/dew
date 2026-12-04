@@ -52,7 +52,8 @@ from . import norms
 from .activations import silu
 from .attention_masks import repeat_kv_heads
 from .blocks import normal_kernel
-from .derivatives import Protected, contracted, declared_derivative
+from .derivative_kinds import Protected
+from .derivatives import contracted, declared_derivative
 from .flops import conv_flops, delta_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall, coordinates_of
 from .joined import joined_dense, joins

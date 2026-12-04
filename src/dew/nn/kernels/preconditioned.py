@@ -18,7 +18,8 @@ from __future__ import annotations
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn.derivatives import Protected, contracted, declared_tangent
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.precision import at_least_fp32, broadcast_summed, l2norm
 
 from . import recurrence

@@ -1043,7 +1043,8 @@ def held_logistics_swiglu(a, b):
     """A SwiGLU whose sigmoid states Dew's one logistic's operation (`Protected.computes`) but is declared
     with a rule of its own, no tangent: one a fused call written in its place would not keep (train 1026's
     F6 review: the primal alone read as Dew's logistic would have fused it)."""
-    from dew.nn.derivatives import Protected, declared_tangent
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.derivatives import declared_tangent
     from dew.nn.precision import logistic_value
 
     held = declared_tangent(Protected(computes=logistic_value), _held_logistic, _no_tangent)

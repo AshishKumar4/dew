@@ -18,7 +18,8 @@ import jax.numpy as jnp
 import numpy as np
 from numpy.lib.array_utils import normalize_axis_tuple
 
-from dew.nn.derivatives import Protected, contracted, declared_tangent
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.float_bits import (
     exact_power2,
     float_bits,

@@ -23,7 +23,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax.custom_derivatives import zero_from_primal
 
-from dew.nn.derivatives import KernelGlue, contracted, straight_through, with_gradients_formed
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, straight_through, with_gradients_formed
 from dew.nn.float_bits import binade_of
 from dew.nn.kernels import generation, selection, tuning
 from dew.nn.kernels.templates.attention import (

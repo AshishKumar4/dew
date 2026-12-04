@@ -2148,7 +2148,7 @@ def written_as(constructor: str, named: str | None = None) -> str | None:
 
 def spoken_as(equation: jcore.JaxprEqn) -> str | None:
     """The symbol `equation` is spoken as in the language (`_term` makes a term of it), None for one outside
-    it: a protected span is one marked call (`dew.nn.derivatives.Protected`), no equation of it."""
+    it: a protected span is one marked call (`dew.nn.derivative_kinds.Protected`), no equation of it."""
     operation = _in_language(equation)
     return operation.symbol if operation is not None else None
 

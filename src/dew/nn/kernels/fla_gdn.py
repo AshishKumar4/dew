@@ -29,7 +29,7 @@ import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 from jax.experimental import pallas as pl
 
-from dew.nn import derivatives, programs
+from dew.nn import derivative_kinds, derivatives, programs
 from dew.nn.kernels import launches, recurrence, recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import (
     _CHUNK,
@@ -1182,7 +1182,7 @@ def _rule_bwd(scale: float, chunk: int, interpret: bool, keep: bool, wide: bool,
 
 
 chunk_gated_delta_rule = derivatives.contracted("test_the_delta_rule_ports_hold_their_orders")(
-    derivatives.declared_derivative(derivatives.KernelGlue(), _rule, _rule_fwd,
+    derivatives.declared_derivative(derivative_kinds.KernelGlue(), _rule, _rule_fwd,
                                     _rule_bwd, nondiff_argnums=(7, 8, 9, 10, 11)))
 """fla's chunked gated delta rule on the ported kernels: `(o, final)` for `q`, `k` `[B, T, H, K]`
 (normalized as the caller wants them), `v` `[B, T, HV, V]`, the per-token natural log decay `g`

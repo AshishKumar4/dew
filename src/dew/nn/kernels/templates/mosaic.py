@@ -40,7 +40,7 @@ from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache
 from dew.algebra import bits
-from dew.nn import derivatives
+from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import (
     across,
@@ -405,14 +405,14 @@ def converts(dtype) -> bool:
             or jnp.dtype(dtype) in (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2)))
 
 
-step_index = derivatives.marked(derivatives.WalkStep(), lambda index: index)
-"""A walk step's index through its mark (`derivatives.WalkStep`), the identity inlined as it lowers: the one
-marker every kernel's walk takes its steps by (`stepped`; the decode merge's chunks, `merged._chunks`)."""
+step_index = derivatives.marked(derivative_kinds.WalkStep(), lambda index: index)
+"""A walk step's index through its mark (`derivative_kinds.WalkStep`), the identity inlined as it lowers: the
+one marker every kernel's walk takes its steps by (`stepped`; the decode merge's chunks, `merged._chunks`)."""
 
-share_issues = derivatives.marked(derivatives.Issued(), jnp.logical_not)
+share_issues = derivatives.marked(derivative_kinds.Issued(), jnp.logical_not)
 """Whether a consumer's share issues its products, of whether it is `idle` (`Issuer.issued_unless`), through
-its mark (`derivatives.Issued`), its negation inlined as it lowers: the predicate a count of its launch's work
-takes at the steps its launch states issue (`cost.Stated.issued`, row 14227)."""
+its mark (`derivative_kinds.Issued`), its negation inlined as it lowers: the predicate a count of its
+launch's work takes at the steps its launch states issue (`cost.Stated.issued`, row 14227)."""
 
 
 def stepped(segments) -> tuple:

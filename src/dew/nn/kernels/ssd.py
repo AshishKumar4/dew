@@ -36,7 +36,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.typing import DTypeLike
 
-from dew.nn import derivatives, programs
+from dew.nn import derivative_kinds, derivatives, programs
 from dew.nn.kernels import launches
 from dew.nn.precision import accurate_exp, vanishing
 
@@ -868,7 +868,7 @@ def _ssd_rule(chunk_size: int, platform: str, held: int, apart: int = 0):
         return dx, db, dc, da, dstate, dtaken
 
     return derivatives.contracted("test_the_tpu_ssd_scan_holds_its_orders")(
-        derivatives.declared_derivative(derivatives.KernelGlue(), primal, forward, backward))
+        derivatives.declared_derivative(derivative_kinds.KernelGlue(), primal, forward, backward))
 
 
 def _chunk_scan(x, b, c, a, state, forked, chunk_size: int, platform: str,

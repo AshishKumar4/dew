@@ -56,7 +56,8 @@ from jax.extend.core import primitives
 from dew import _cache, algebra
 from dew.algebra import cost as algebra_cost, program as algebra_program
 from dew.nn import programs
-from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select

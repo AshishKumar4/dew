@@ -39,7 +39,8 @@ from dew.algebra.scan import Reads
 from dew.batch import document_firsts
 from dew.mesh import mesh_axes
 from dew.nn import norms
-from dew.nn.derivatives import KernelGlue, Protected, contracted, declared_tangent, with_gradients_formed_at
+from dew.nn.derivative_kinds import KernelGlue, Protected
+from dew.nn.derivatives import contracted, declared_tangent, with_gradients_formed_at
 from dew.nn.inputs import cu_seqlens
 from dew.nn.kernels import recurrence_coupled
 from dew.nn.nested import nested

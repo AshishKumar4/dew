@@ -29,7 +29,8 @@ from dew._hashing import fmix32
 from dew.algebra.scan import Reads, turned
 from dew.nn.activations import logistic, silu
 from dew.nn.aligned import aligned_sum
-from dew.nn.derivatives import KernelGlue, Protected, contracted, with_gradients_formed
+from dew.nn.derivative_kinds import KernelGlue, Protected
+from dew.nn.derivatives import contracted, with_gradients_formed
 from dew.nn.norms import OutputNorm, output_normed
 from dew.nn.precision import accurate_exp, at_least_fp32, l2norm, softplus, stochastic_bf16
 
