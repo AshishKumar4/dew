@@ -364,10 +364,10 @@ def test_only_the_heads_own_rereadings_authorize_a_count_against_its_base(lint, 
 
 
 def test_the_base_is_held_along_its_first_parents_and_a_head_by_its_net_change(lint, tmp_path):
-    """Main's published history is held step by step along its first parents: a lane that dropped an entry,
-    restored it and dropped it again for good lands tightened, its restoring commit no step of main's
-    (62009f8a8, a test cut's history); a lane whose net change raises a count lands a raise, held at the
-    merge that brought it to main."""
+    """Main's published history is held step by step along its first parents and a head by its net change:
+    a lane that dropped an entry, restored it and dropped it again for good is no loosening, as a head or
+    landed, its restoring commit no step of main's (62009f8a8, a test cut's history); a lane whose net change
+    raises a count lands a raise, held at the merge that brought it to main."""
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
@@ -380,6 +380,7 @@ def test_the_base_is_held_along_its_first_parents_and_a_head_by_its_net_change(l
             {"tests/test_a.py": "a = 1\n"})
     subprocess.run(["git", "rm", "-q", "tests/test_a.py"], cwd=repo, check=True)
     _commit(repo, _inventory({"tests/test_b.py": 2}), "the cut drops a for good")
+    assert list(lint.ratchet(repo, "main")) == []
     _merged(repo, "cut", "main", _inventory({"tests/test_b.py": 2}), "main lands the cut")
     assert list(lint.ratchet(repo, "main")) == []
     subprocess.run(["git", "checkout", "-q", "-b", "raise"], cwd=repo, check=True)
