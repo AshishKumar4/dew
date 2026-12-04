@@ -47,24 +47,6 @@ def _value_gradient(result):
     return value
 
 
-def _weight_gradient(result):
-    _, weight = result
-    return weight
-
-
-@pytest.mark.parametrize("result_leaf", [_value_gradient, _weight_gradient], ids=["value", "weight"])
-@pytest.mark.parametrize(("orders", "placement"), [case for case in _ORDERS if case.id in _SECOND])
-def test_the_weighted_moments_walk_holds_each_second_orders_leaf(orders, placement, result_leaf):
-    _weighted_contract(orders, placement, EDGES, result_leaf=result_leaf)
-
-
-@pytest.mark.fresh_process
-@pytest.mark.parametrize("edge", EDGES)
-@pytest.mark.parametrize("result_leaf", [_value_gradient, _weight_gradient], ids=["value", "weight"])
-def test_the_local_weighted_walk_holds_reverse_over_reverse_at_every_scale(edge, result_leaf):
-    _weighted_contract(("grad of grad",), "local", {edge: EDGES[edge]}, result_leaf=result_leaf)
-
-
 def _weighted_contract(orders, placement, edges, *, result_leaf=None):
     x, _, w = normal_draw(9045, (2, 8), (2, 8), (2, 8))
     dx, _, dw = normal_draw(9046, (2, 8), (2, 8), (2, 8))

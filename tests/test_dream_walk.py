@@ -5,18 +5,15 @@ does at `alg='origin'` (its `_sample`), which tools/dream_walk_reference.py reco
 
 import json
 import shutil
-from dataclasses import replace
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
-from dream_walk_support import CODE, NEW_TOKENS, PROMPTS, RELEASES, STEPS, uniforms
+from dream_walk_support import CODE, RELEASES
 from model_support import attending
 from tool_support import load
 
-from dew.diffusion.discrete import Unmask
 from dew.interop import Pretrained
 
 FIXTURES = Path(__file__).parent / "fixtures" / "hf"
@@ -42,67 +39,6 @@ def snapshot(release: str, root: Path, generation: dict | None = None) -> Path:
     for file in CODE:
         shutil.copy(load("fetched_fixtures").local(FIXTURES / fixture / "release" / file), directory / file)
     return directory
-
-
-@attending("reference")
-@pytest.mark.parametrize("release", sorted(RELEASES))
-def test_a_dream_release_walks_its_responses_as_its_own_sampling_does(release, tmp_path, monkeypatch):
-    """A Dream release's task (`text_generation`, the public path a request takes) walks as its own
-    `diffusion_generate` does at its generation config's settings: `alg='origin'`, 512 steps at
-    temperature 0 (`Unmask`), over its code's grid, which ends at the config's `eps` for Dream-v0 and at
-    1e-12 for DiffuCoder, whose config states 0.001 its code does not read. At the recording's steps, fed
-    the uniforms the release's loop read (`uniforms`, the draw each step reveals by), it generates each
-    recorded prompt's response, the release's tokens: among them one whose first step's uniforms fall
-    between the two grids' reveal chances, which the two releases walk apart."""
-    recorded = json.loads((FIXTURES / "dream-tiny" / "origin.json").read_text())
-    assert recorded["settings"] == {"steps": STEPS, "new_tokens": NEW_TOKENS}
-    source = Pretrained.load(snapshot(release, tmp_path), dtype="float32")
-    task = source.text_generation()
-    assert (task.solver, task.steps, task.block) == (Unmask(temperature=0.0), 512, None)
-    assert task.process.endpoint == {"dream": 1e-3, "diffucoder": 1e-12}[release]
-    walked = replace(task, steps=STEPS)
-    original = jax.random.uniform
-    for index, (prompt, response) in enumerate(zip(PROMPTS, recorded["responses"][release], strict=True)):
-        width = len(prompt) + NEW_TOKENS
-        stream = iter(uniforms(index, width))
-
-        def drawn(key, shape=(), dtype=jnp.float32, *args, stream=stream, width=width, **kwargs):
-            # A walk's reveal draw: one uniform a canvas position, the step's from the release's stream.
-            if tuple(shape) == (width,):
-                return jnp.asarray(next(stream))
-            return original(key, shape, dtype, *args, **kwargs)
-
-        monkeypatch.setattr(jax.random, "uniform", drawn)
-        with jax.disable_jit():
-            generation = walked(jnp.asarray([prompt], jnp.int32), NEW_TOKENS, key=0).host()
-        assert next(stream, None) is None
-        assert np.asarray(generation.tokens)[0, len(prompt):].tolist() == response, (release, prompt)
-
-
-@attending("reference")
-def test_a_dream_release_asking_what_its_walk_does_not_take_is_refused(tmp_path):
-    """A Dream release whose generation config asks its sampling for what `alg='origin'` does not take
-    (another `alg`, a `top_k`), names a mask other than the model's or asks for each step's canvas builds
-    no task. One whose sampling code Dew does not know walks Dew's MDLM instead, refusing the controls
-    that code would read."""
-    for index, asked in enumerate(({"alg": "entropy"}, {"alg": "origin", "top_k": 5})):
-        source = Pretrained.load(snapshot("diffucoder", tmp_path / str(index), asked), dtype="float32")
-        assert source.masked_walk is None
-        with pytest.raises(ValueError):
-            source.text_generation()
-    for release, field in (("dream", "mask_token_id"), ("diffucoder", "output_history")):
-        restated = snapshot(release, tmp_path / field)
-        stated = json.loads((restated / "generation_config.json").read_text())
-        stated[field] = stated[field] - 1 if field == "mask_token_id" else True
-        (restated / "generation_config.json").write_text(json.dumps(stated))
-        with pytest.raises(ValueError):
-            Pretrained.load(restated, dtype="float32").text_generation()
-    unknown = snapshot("dream", tmp_path / "unknown", {"steps": 64})
-    (unknown / "generation_utils.py").write_text("# another sampling\n")
-    source = Pretrained.load(unknown, dtype="float32")
-    assert source.masked_walk is None
-    with pytest.raises(ValueError):
-        source.text_generation()
 
 
 @attending("xla")

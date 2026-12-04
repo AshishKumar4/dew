@@ -862,10 +862,10 @@ installs both; the version to judge is the deployment's, not whatever executable
 @functools.cache
 def installed_ptxas(build: str) -> Path | None:
     package, _ = BUILD_NVCC[build]
-    try:
-        found = importlib.util.find_spec(package)
-    except ModuleNotFoundError:
+    root, _, _ = package.partition(".")
+    if importlib.util.find_spec(root) is None:
         return None
+    found = importlib.util.find_spec(package)
     if found is not None:
         for directory in found.submodule_search_locations or ():
             binary = Path(directory) / 'bin' / 'ptxas'
