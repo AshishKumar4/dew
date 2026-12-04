@@ -21,7 +21,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.parity_stages import SIZING_FROM, looks, staged_units
+from dew.parity_stages import FLOOR, SIZING_FROM, looks, staged_units
 
 FACTOR = 2.0
 
@@ -1726,7 +1726,8 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
                 ) -> tuple[list[tuple[list[Finding], list[Finding]]], int, list["_Draws"]]:
     """Check 1 over a site's references, `drawn_for[index](start, stop)` reference `index`'s draws of seeds
     start to stop, judged under `labels[index]` with every factor to `powers[index]`, at the site's looks
-    (`looks(seeds)`, from min(FLOOR, seeds) to (1 + REDRAW) times `seeds`), each spending an equal share of
+    (`looks(seeds)`: `seeds` and its last where it is FLOOR or fewer, else from FLOOR to (1 + REDRAW) times
+    `seeds`), each spending an equal share of
     the over side's budget and the pass side's (LOWER_TAIL, PASS_BUDGET): the site stops at the first look
     where every leaf of every reference passes, its ratio over the look's seeds (`_judgement`'s `rated`) and
     every other rule over every seed it evaluated, or where a leaf is decided failed (DECIDING: its ratio's
@@ -1738,22 +1739,29 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
     the look the site stopped at and each reference's draws it evaluated. `deferring`, a site that declares
     its weighed check: a worst row one element of Dew's rules is left to that check. `at`, looks of the
     caller's in place of the site's (a host class judged alone on every draw it holds, check1_judge's
-    `_passes_alone`)."""
+    `_passes_alone`).
+
+    A site of FLOOR seeds or fewer, and a caller's looks, are judged as check 1's two stages judged them
+    (`two_stages`): at its earlier tails and their interval (`_judged`), an over decided at its last look
+    alone and a value not finite at any, so no site's power is less than those stages gave it."""
     planned = looks(seeds) if at is None else tuple(at)
-    tails = (LOWER_TAIL / len(planned), PASS_BUDGET / len(planned))
+    two_stages = at is not None or seeds <= FLOOR
+    tails = ((LOWER_TAIL, UPPER_TAIL) if two_stages
+             else (LOWER_TAIL / len(planned), PASS_BUDGET / len(planned)))
     held, draws = 0, [None] * len(labels)
-    for at, look in enumerate(planned):
+    for index, look in enumerate(planned):
         reach = max(look, evaluated or 0)
         if reach > held:
             # Each reference's draws to the look, the ones evaluated already kept (an arm runs once a draw).
             draws = [fn(held, reach) if part is None else part.joined(fn(held, reach))
                      for fn, part in zip(drawn_for, draws, strict=True)]
             held = reach
-        last = at == len(planned) - 1
+        last = index == len(planned) - 1
         found = [_judgement(part, label, tails, typical=last, ratio_rule=ratio_rule, power=power,
-                            deferring=deferring, rated=look, looked=True, settled=last)
+                            deferring=deferring, rated=look, looked=not two_stages, settled=last)
                  for part, label, power in zip(draws, labels, powers, strict=True)]
-        failed = any(finding.rule in DECIDING for over, _ in found for finding in over)
+        deciding = {"not finite"} if two_stages else DECIDING
+        failed = any(finding.rule in deciding for over, _ in found for finding in over)
         if last or failed or not any(over or unresolved for over, unresolved in found):
             return found, look, draws
     raise AssertionError("a site's looks end at their last")
@@ -2070,8 +2078,8 @@ def _enough_seeds(seeds: int, label: str) -> None:
 def judge(draw, seeds: int, label: str, *, examples: bool = False,
           conditioning: Conditioning | None = None) -> None:
     """Check 1 over `draw(seed)`, each a draw's three trees of arrays alike, ours, the reference's and the
-    float64 truth's (`_evidence`): its looks (`_staged`, from min(FLOOR, `seeds`) to (1 + REDRAW) times
-    `seeds`, stopping where every leaf passes), every leaf's pooled ratio, rows and values judged, and with
+    float64 truth's (`_evidence`): its looks (`_staged`, `parity_stages.looks`, stopping where every leaf
+    passes), every leaf's pooled ratio, rows and values judged, and with
     `examples` each leaf's first axis its independent examples. With `conditioning`, the weighed check
     (`Weighed`): each draw adds its inputs, `(ours, reference, truth, inputs)`, and both arms are judged in
     units of the reference's rounding there, a caller's second judgement where the unweighted one stays

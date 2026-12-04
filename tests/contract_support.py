@@ -78,9 +78,9 @@ class Entries(NamedTuple):
 def cancelling_orbit(key_heads: int, heads: int, values: int) -> int:
     """The draws `cancelling_entries` takes to write every value coordinate it moves through once: a value
     head of a key head's group and a column a draw, `heads // key_heads` of the one and `values` of the other,
-    so an exact fixture declaring this many seeds, at most min(32, its declared) (`parity_stages.FLOOR`),
-    holds every coordinate at its first look (check 1 looks further only past a failure, which a coordinate
-    never written cannot raise)."""
+    so an exact fixture declaring this many seeds, at most `parity_stages.FLOOR`, holds every coordinate at
+    its first look, its declared seeds (check 1 looks further only past a failure, which a coordinate never
+    written cannot raise)."""
     return heads // key_heads * values
 
 
