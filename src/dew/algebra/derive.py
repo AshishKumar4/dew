@@ -1001,12 +1001,12 @@ def _traced_tile(declaration: Reduction, names: tuple[str, ...], walked_axes: Ma
 
 def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict | None]:
     """The forms at `tile`, stored or derived afresh and stored, and the record the store read or wrote
-    (none where it reads and writes none): the extractor's oracle derives each afresh and reads and writes no
-    store."""
+    (none where it reads and writes none). Under the extractor's oracle (`Passes.checked`, which `context`
+    keys) an entry is one a derivation the oracle held wrote, keyed by the oracle's own inputs too
+    (`extract.oracle`): its verdict, a function of the e-graph the key derives and of those, is the same
+    evidence read as derived; a derivation it refuses (`extract.Dearer`, a solve HiGHS ends short) writes
+    none."""
     declaration, names, shapes = tile.declaration, tile.names, tile.shapes
-    if ALGEBRA.value.checked:
-        return _derived_afresh(declaration, names, tile.walked_axes, tile.closed, tile.region, admitted,
-                               tile.saturation, tile.began), None
     # Stored across processes, keyed by everything the forms read (`stored.key`), its sets by their names
     # where the source registers them all (`rules.sourced`). Both derive from the one live set of rules.
     sourced = [sets.name for sets in admitted]
@@ -1014,7 +1014,8 @@ def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict 
         names, tuple(sorted(tile.walked_axes.items())),
         tuple((n, tuple(shapes[n][0]), np.dtype(shapes[n][1]).name) for n in names), tile.accurate,
         (tile.saturation.growth, tile.saturation.depth), declaration.walked, declaration.exponent,
-        tuple(sorted(declaration.ranges.items())), declaration.exact, declaration.rescale is None, context()))
+        tuple(sorted(declaration.ranges.items())), declaration.exact, declaration.rescale is None, context(),
+        extract.oracle() if ALGEBRA.value.checked else None))
     if name is not None and (
             read := stored.loaded(name, tile.region, tile.assembled(), rescaled=tile.rescaled)) is not None:
         return read
@@ -1416,17 +1417,19 @@ def _class_record(tile: _Tile, admitted: tuple[rules.Rules, ...], parts: Hashabl
 def _checked(record: Mapping, back: Mapping[int, int], tile: _Tile,
              admitted: tuple[rules.Rules, ...]) -> None:
     """The oracle's hold of a class's `record` bound at `tile` (`_classed`'s, its extents mapped by `back`)
-    to a derivation afresh there: the tables it appends are the ones the class's bound (each fact it states
-    of these sizes the one the class's canonical sizes stated, mapped); `Diverged` otherwise."""
+    to a derivation of its own there (`_held`: stored where the oracle held one, else derived afresh): the
+    tables it appends are the ones the class's bound (each fact it states of these sizes the one the class's
+    canonical sizes stated, mapped); `Diverged` otherwise."""
     closed, region = _traced(tile.declaration, tile.names, tile.shapes)
-    traced = (len(region.params), len(region.literals), len(region.shapes))
-    made = _derived_afresh(tile.declaration, tile.names, tile.walked_axes, closed, region, admitted,
-                           tile.saturation, tile.began)
-    try:
-        fresh = stored.record_of(made.region, *traced, _encoded(made))
-    except stored.Unstated as unstated:
-        _log.info("a class's tables not held to a derivation's: %s", unstated)
-        return
+    own = _traced_tile(tile.declaration, tile.names, tile.walked_axes, tile.shapes, closed, region,
+                       tile.accurate, tile.saturation, tile.began, tile.facts)
+    made, fresh = _held(own, admitted)
+    if fresh is None:
+        try:
+            fresh = stored.record_of(made.region, *own.traced, _encoded(made))
+        except stored.Unstated as unstated:
+            _log.info("a class's tables not held to a derivation's: %s", unstated)
+            return
     bound = [stored.encoded_parameter(primitive, _resized(values, back))
              for primitive, values in map(stored.parameter, record["params"])]
     if (fresh["params"], fresh["literals"]) != (bound, record["literals"]):
