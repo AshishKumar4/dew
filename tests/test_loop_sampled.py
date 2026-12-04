@@ -173,6 +173,14 @@ DECIDED = {**WEIGHED, "input-lm": {"input_lm": 0.5}}
 next-token term (`input_lm`), whose causal read of the rows runs the backbone again."""
 
 
+CONTEXT_CONDITIONING = 8
+"""The weighed check's declared seeds for the context-encoding decision (`seeds_for(..., conditioning=True)`
+on the fleet): its cross-attention's one-element gates (alpha_cross_attn, alpha_dense), beside the embedding
+and a norm's scale, left the unweighted check undecided at its `PASS_SEEDS` and at 512 seeds over larger
+inputs alike (a gate's single number spreads one draw's ratio; the gate's own hint, fewer shared factors),
+where each element weighed by the reference's own rounding there decides at 8."""
+
+
 @pytest.mark.parametrize("count", [3])
 def test_a_decision_heads_cap_program_whose_backbone_encodes_its_context_runs_both_passes_at_the_count(count):
     """A decision run whose backbone encodes each row's context in a pass of its own (`context_encoder=
@@ -214,7 +222,7 @@ def test_a_decision_heads_cap_program_whose_backbone_encodes_its_context_runs_bo
     # Each count's own model is Dew's (`dew_path`): an invariance claim, held against it compiled alike.
     assert_as_exact(jax.jit(counted_gradient(capped, batch)), dew_path(jax.jit(own)), draw,
                     f"a context-encoding decision at {count} passes", seeds=PASS_SEEDS,
-                    truth_fn=jax.jit(own_in_float64))
+                    truth_fn=jax.jit(own_in_float64), conditioning=CONTEXT_CONDITIONING)
 
 
 class _Kept(DeviceStep):
