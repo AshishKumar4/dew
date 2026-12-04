@@ -25,6 +25,7 @@ recomputed weights, at keys an ulp apart in fp32 (100, 16 ulps)."""
 import contextlib
 import dataclasses
 import functools
+import math
 from collections.abc import Callable
 
 import jax
@@ -109,30 +110,47 @@ class Family:
         return dataclasses.replace(self, draw=draw, dtype=dtype)
 
 
+def _bucket(shape: tuple) -> int:
+    """`shape`'s count of values rounded up to a power of two: the size its draw compiles at (`_normal`)."""
+    return 1 << max(math.prod(shape) - 1, 0).bit_length()
+
+
 @functools.partial(jax.jit, static_argnums=1)
-def _normal_drawn(seed, shapes: tuple) -> list:
-    streams = jax.random.split(jax.random.key(seed), len(shapes))
-    return [jax.random.normal(stream, shape) for stream, shape in zip(streams, shapes, strict=True)]
+def _streams(seed, count: int):
+    return jax.random.split(jax.random.key(seed), count)
+
+
+@functools.partial(jax.jit, static_argnums=1)
+def _normal_drawn(stream, size: int):
+    return jax.random.normal(stream, (size,))
 
 
 def _normal(seed: int, *shapes) -> list[np.ndarray]:
-    """Standard-normal fp32 arrays of `shapes`, one stream each: one compiled program a set of shapes,
-    where op by op the draws took a third of a family's test (ledger 3902), on the host (a GPU tier
-    prepare's compile-only GPU computes nothing, `arm_arithmetic.ahead_on_the_host`)."""
+    """Standard-normal fp32 arrays of `shapes`, one stream each, on the host (a GPU tier prepare's
+    compile-only GPU computes nothing, `arm_arithmetic.ahead_on_the_host`). A shape's draw is the first of
+    its count of values of its stream's flat draw at its `_bucket`, the same bits as a draw at the shape
+    (threefry, partitionable, draws each value from its flat position alone), so a process compiles one
+    draw a bucket where it compiled one a set of shapes: the file's draws took 58 of a cold process's first
+    60 s, before any test ran (its families' first draws, `_drawn_first`), and op by op a third of a
+    family's test (ledger 3902)."""
+    shapes = tuple(map(tuple, shapes))
     with ahead_on_the_host(wherever=True):
-        return [np.array(drawn, np.float32) for drawn in _normal_drawn(seed, tuple(map(tuple, shapes)))]
+        streams = _streams(seed, len(shapes))
+        return [np.array(_normal_drawn(stream, _bucket(shape)), np.float32)[:math.prod(shape)].reshape(shape)
+                for stream, shape in zip(streams, shapes, strict=True)]
 
 
 @functools.partial(jax.jit, static_argnums=3)
-def _uniform_drawn(seed, low, high, shape: tuple):
-    return jax.random.uniform(jax.random.key(seed), shape, jnp.float32, low, high)
+def _uniform_drawn(seed, low, high, size: int):
+    return jax.random.uniform(jax.random.key(seed), (size,), jnp.float32, low, high)
 
 
 def _uniform(seed: int, low: float, high: float, shape=()) -> np.ndarray:
-    """fp32 draws uniform in `[low, high)`, compiled and drawn as `_normal`'s."""
+    """fp32 draws uniform in `[low, high)`, compiled and drawn as `_normal`'s: a bucket's flat draw's
+    first values."""
     shape = (shape,) if isinstance(shape, int) else tuple(shape)
     with ahead_on_the_host(wherever=True):
-        return np.asarray(_uniform_drawn(seed, low, high, shape))
+        return np.asarray(_uniform_drawn(seed, low, high, _bucket(shape)))[:math.prod(shape)].reshape(shape)
 
 
 ROWS = 32

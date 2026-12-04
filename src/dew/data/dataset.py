@@ -375,23 +375,24 @@ class Host:
         bound the host's. Under a memory limit the page cache the kernel reclaims first (`inactive_file`) is
         room, as the kubelet counts a container's working set: a run that has read its corpus once holds it
         in cache, charged to its cgroup, and counting that as taken left room for no worker beside it. A
-        level whose charge cannot be read (`cgroups.memory_held`) is bounded by its limit alone. Its share
-        of those, this process's among its pool's (`share`, else as it joined its pool), is the host it sizes
-        by (`shared`)."""
+        level whose charge cannot be read (`cgroups.memory_held`) is bounded by its limit alone. Each is this
+        process's share among its pool's processes on its host (`share`, else as it joined its pool,
+        `dew._pool.HostShare`): the CPUs it is allowed, each over the processes allowed it; each quota and
+        each limit over the processes it bounds; the host's memory over the processes on it; at least one
+        CPU."""
         import psutil
 
+        share = _pool.SHARE if share is None else share
         group = cgroups.own(root, membership)
-        cpus, memory = cgroups.usable_cpus(group, root), psutil.virtual_memory().available
+        cpus = cgroups.allowed_cpus() / share.processes if share.cpus is None else share.cpus
+        for level in cgroups.levels(group, root):
+            if (quota := cgroups.cpus(level)) is not None:
+                cpus = min(cpus, quota / share.bound.get(str(level), 1))
+        memory = psutil.virtual_memory().available / share.processes
         for level, limit in cgroups.memory_limits(root, membership):
-            memory = min(memory, max(0, limit - (cgroups.memory_held(level) or 0)))
-        return cls(cpus, memory).shared(_pool.SHARE if share is None else share)
-
-    def shared(self, share: _pool.HostShare) -> Host:
-        """This host as one of the processes sharing it holds it (`dew._pool.HostShare`, recorded as the
-        process joined its pool): its CPUs and its memory each over the processes sharing them, at least one
-        CPU."""
-        return dataclasses.replace(self, cpus=max(1, self.cpus // share.cpus),
-                                   memory=self.memory // share.memory)
+            left = max(0, limit - (cgroups.memory_held(level) or 0))
+            memory = min(memory, left / share.bound.get(str(level), 1))
+        return cls(max(1, int(cpus)), int(memory))
 
 
 def batch_bytes(batch: Batch) -> int:

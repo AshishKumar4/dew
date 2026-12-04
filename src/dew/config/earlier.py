@@ -50,7 +50,8 @@ def earlier_run(record: Mapping[str, object]) -> Mapping[str, object]:
     `loop_message_additive` true read as unset where it could not be unset (`earlier_retired`, rows 11636,
     11742); its model's attention kernel as the run's (`earlier_attention_kernel`, row 11938); a pin of the
     grouped products' kernel written before SYRK took a choice of its own as SYRK's too
-    (`earlier_grouped_pins`, row 12457); and every
+    (`earlier_grouped_pins`, row 12457); its trainer's step compiled ahead taken off (`earlier_ahead`,
+    row 15386); and every
     field a class lost since, its model's, its source options' and any class record's, left out
     (`earlier_removed`, `dew._records.REMOVED_FIELDS`).
     A configuration written today that names the earlier knobs is refused by name, as any field its class
@@ -68,12 +69,30 @@ def earlier_run(record: Mapping[str, object]) -> Mapping[str, object]:
     # reward by the record of what its import path names (row 11937).
     earlier = earlier_jepa_predictor(earlier_reward(earlier_decision_rows(earlier)))
     earlier = earlier_newton_schulz(earlier_retired(earlier_packed_experts(earlier), additive_unset=additive))
-    # Its optimizer's and trainer's settings by the names a run's surface gives them now (`earlier_surface`).
-    earlier = earlier_surface(earlier)
+    # Its optimizer's and trainer's settings by the names a run's surface gives them now (`earlier_surface`),
+    # and no step compiled ahead (`earlier_ahead`).
+    earlier = earlier_ahead(earlier_surface(earlier))
     # A decision layout recorded by one of the classes it was before (decision-inputs.md §1, row 6140).
     earlier = {name: _records.earlier_layout(_records.json_value(value, name))
                for name, value in earlier.items()}
     return records.earlier_chains(earlier_data_plan(earlier), _chains())
+
+
+def earlier_ahead(record: Mapping[str, object]) -> Mapping[str, object]:
+    """A saved run's record with its trainer's step compiled ahead taken off (`TrainerConfig.ahead`), which a
+    run saved before row 15386 recorded: a launch hands its run that step, and a resume of the record compiles
+    its own unless its launch hands one (`RunConfig.save`)."""
+    fields = record.get("fields")
+    trainer = fields.get("trainer") if isinstance(fields, Mapping) else None
+    if not isinstance(fields, Mapping) or not isinstance(trainer, Mapping):
+        return record
+    tagged = _records.class_record(trainer)
+    held = tagged[1] if tagged is not None else trainer
+    if not isinstance(held, Mapping) or "ahead" not in held:
+        return record
+    kept = {key: value for key, value in held.items() if key != "ahead"}
+    trainer = {**trainer, "fields": kept} if tagged is not None else kept
+    return {**record, "fields": {**fields, "trainer": trainer}}
 
 
 def earlier_attention_kernel(record: Mapping[str, object]) -> Mapping[str, object]:
