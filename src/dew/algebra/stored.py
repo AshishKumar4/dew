@@ -49,6 +49,7 @@ import json
 import logging
 import os
 import re
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -91,8 +92,11 @@ of the source, whose tree holds none (`.gitignore`)."""
 
 
 def directory() -> str:
-    """Where the entries a process writes are, in Dew's cache, read before the read-only ones (`shipped`)."""
-    return os.path.join(dew_cache_dir(), "algebra", "derived")
+    """Where the entries a process writes are, read before the read-only ones (`shipped`): `DEW_DERIVED_DIR`
+    where it is set (a store many processes and machines share, each entry written whole by its one rename,
+    `written`: two writers of one name write one record, its key every input of its derivation), else Dew's
+    cache's."""
+    return os.environ.get("DEW_DERIVED_DIR") or os.path.join(dew_cache_dir(), "algebra", "derived")
 
 
 def shipped() -> str:
@@ -106,8 +110,11 @@ def key(closed, region: terms.Region, sets: Sequence[str], parts: Sequence[objec
     """The entry's name of a derivation of the traced `closed` saturated with the source's rule sets named
     `sets` (`rules.sourced`), in their order, beside `parts` (everything else it reads, `derive._derived`'s),
     each by the algebra's structural key (`terms.plain_key`), every mesh among them by its axes' names and
-    types (`terms.unsized`); None where its program (a primitive its name does not identify, `_bound`), a
-    captured constant (an outer trace's value, or one on a device) or a part is held by identity."""
+    types (`terms.unsized`), and egglog's, JAX's, NumPy's and Python's versions and the code of the algebra
+    (`dew._code.code_digest` of `derive`'s closure: its rules, extractor and pricing among it), so a store
+    shared across machines reads an entry only where every input of its derivation is the reader's; None
+    where its program (a primitive its name does not identify, `_bound`), a captured constant (an outer
+    trace's value, or one on a device) or a part is held by identity."""
     equations = _equations(closed)
     if equations is None or not _bound(equations):
         _log.info("a derivation not keyed: a primitive its name does not identify")
@@ -120,8 +127,8 @@ def key(closed, region: terms.Region, sets: Sequence[str], parts: Sequence[objec
         interned = _inventory(region)
         stated = None if interned is None else terms.plain_key((list(closed.consts), interned, list(sets),
                                                                 tuple(parts),
-                                  importlib.metadata.version("egglog"), jax.__version__,
-                                  _code.code_digest("dew.algebra.derive")))
+                                  importlib.metadata.version("egglog"), jax.__version__, np.__version__,
+                                  sys.version_info[:2], _code.code_digest("dew.algebra.derive")))
     if opaques or stated is None:
         _log.info("a derivation not keyed: a program or part held by identity")
         return None

@@ -33,14 +33,25 @@ EDGES = {
 """Each degenerate input of the derivation: its rows, depth and width."""
 
 
-RUNS = tuple(name for name in ("sm80", "sm90", "sm100") if runnable(name))
-"""The GPUs whose derivations a cell runs, each this process can (`generation_support.runnable`)."""
+GPUS = ("sm80", "sm90", "sm100")
+"""The GPUs whose derivations a cell runs: an A100's, an H100's and a B200's."""
+
+
+RUNS = tuple(name for name in GPUS if runnable(name))
+"""Those this process can run (`generation_support.runnable`)."""
 
 
 FORMS = ("plain", "beside", "paired", "hooked")
 """The forms of call a cell takes through its input: a product, matrices side by side (a second of half the
 width, at least one column), a pair into two outputs, and a prologue on the depth with an epilogue on the
 rows and the columns."""
+
+
+CELLS = [(edge, form, (e + f) % 2 == 0, GPUS[(2 * e + f) % 3])
+         for e, edge in enumerate(EDGES) for f, form in enumerate(FORMS)]
+"""Each edge in each form, dense or grouped and on one GPU's derivation by turns, so that every pair of an
+edge, a form, a layout and a GPU meets in some cell (a covering of their pairs): 44 cells of one GPU each,
+where every edge, form and layout on all three GPUs took 88 cells of three."""
 
 
 def _scaled(x, scale):
@@ -113,31 +124,25 @@ def _run(form: str, operands: dict, sizes, dense: bool, kernel: str | None, gpu:
         return jax.jit(pulled)(*differentiated)
 
 
-DEGENERATE_CELLS = [*((edge, "hooked") for edge in EDGES),
-                    *((edge, form) for edge in ("rows no tile divides", "no width") for form in FORMS
-                      if form != "hooked")]
-"""Each edge in the hooked form (a prologue on the depth, an epilogue on the rows and columns: every operand
-an edge narrows), and the other forms at a partial tile and at no width."""
-
-
-@pytest.mark.parametrize("dense", [True, False], ids=["dense", "grouped"])
-@pytest.mark.parametrize(("edge", "form"), DEGENERATE_CELLS, ids=[f"{e}-{f}" for e, f in DEGENERATE_CELLS])
-def test_a_degenerate_call_is_xlas(edge, form, dense):
-    """`edge`'s rows, depth and width in `form` (`FORMS`), dense or grouped (`_groups`), on an A100, an H100
-    and a B200: the outputs and every gradient bitwise XLA's program's, the call taken by whichever route
-    each GPU's derivation gives (a tile, or none and the next route). Dense and grouped are cases apart, each
-    within its CI group's time (row 14399: a beside or paired edge took both 121-167 s)."""
+@pytest.mark.parametrize(("edge", "form", "dense", "gpu"), CELLS,
+                         ids=[f"{edge}-{form}-{'dense' if dense else 'grouped'}-{gpu}"
+                              for edge, form, dense, gpu in CELLS])
+def test_a_degenerate_call_is_xlas(edge, form, dense, gpu):
+    """`edge`'s rows, depth and width in `form` (`FORMS`), dense or grouped (`_groups`), on `gpu`'s
+    derivation (`CELLS`): the outputs and every gradient bitwise XLA's program's, the call taken by whichever
+    route the GPU's derivation gives (a tile, or none and the next route)."""
+    if gpu not in RUNS:
+        pytest.skip(f"this process runs no {gpu} derivation")
     rows, depth, width = EDGES[edge]
     sizes = _groups(rows, dense)
     label = f"{edge} {form} {'dense' if dense else 'grouped'}"
     operands = _operands(rows, depth, width, 1 if dense else 3, form, seed=zlib.crc32(label.encode()))
     reference = _run(form, operands, sizes, dense, "xla", "sm90")
-    for gpu in RUNS:
-        derived = _run(form, operands, sizes, dense, None, gpu)
-        for got, expected in zip(jax.tree.leaves(derived), jax.tree.leaves(reference), strict=True):
-            assert (got.shape, got.dtype) == (expected.shape, expected.dtype), f"{label} on {gpu}"
-            np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(expected, np.float32),
-                                          err_msg=f"{label} on {gpu}")
+    derived = _run(form, operands, sizes, dense, None, gpu)
+    for got, expected in zip(jax.tree.leaves(derived), jax.tree.leaves(reference), strict=True):
+        assert (got.shape, got.dtype) == (expected.shape, expected.dtype), f"{label} on {gpu}"
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(expected, np.float32),
+                                      err_msg=f"{label} on {gpu}")
 
 
 def _no_groups_derivatives(how, rows, bank, sizes):
