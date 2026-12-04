@@ -1,58 +1,42 @@
 name: Publish a release
-
-# Releases only. Pushes to main ship nothing.
-#
-# A release publishes only what passed on its own commit: the whole CI
-# (lint, package and the suite on armada) runs here on the release's commit,
-# and its package job builds the wheel and sdist, installs them into an empty
-# environment, compiles them, runs their `dew` entry point and trains, then
-# hands that same artifact to the publish job, which attaches it to the release
-# without a rebuild.
-#
-# Dew's package index, https://pypi.dewml.dev/simple, takes the release from
-# those assets (AshishKumar4/jax's publish-package workflow, run with this
-# release's tag): dewml installs from there beside Dew's JAX build, which PyPI
-# does not hold. PyPI's dewml is a pointer that installs nothing and names the
-# index (0.1.1), so no release goes to PyPI.
 on:
   release:
     types: [published]
-
 jobs:
-  ci:
+  verified:
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
-      # CI's proven job may read the runs of a push, and main's the land queue's status; a release's call runs
-      # it all.
-      actions: read
       statuses: read
-    # The test job reaches armada with ARMADA_URL and ARMADA_TOKEN.
-    secrets: inherit
-
-  tag:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - name: The release's tag is the version the package carries
-        run: |
-          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/dew/_version.py)
-          test "$GITHUB_REF_NAME" = "v$version" || {
-            echo "the release is tagged $GITHUB_REF_NAME and dew.__version__ is $version"; exit 1; }
-
-  publish:
-    needs: [ci, tag]
+  attest-and-attach:
+    needs: verified
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: dist
-          path: dist/
-      - name: Attach the tested sdist and wheel to the release
+          persist-credentials: false
+      - name: Verify the fleet-graded distribution before attaching its existing bytes
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY"
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/dew/_version.py)
+          test "$GITHUB_REF_NAME" = "v$version"
+          tag="fleet-dist-$GITHUB_SHA"
+          release=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName,targetCommitish --jq '.targetCommitish')
+          test "$release" = "$GITHUB_SHA"
+          # The private fleet publishes an immutable release candidate, never a production dewml release.
+          mkdir "$RUNNER_TEMP/dist"; cd "$RUNNER_TEMP/dist"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern fleet-receipt.json
+          jq -e --arg sha "$GITHUB_SHA" '.sha==$sha and .package=="pass" and (.generations|length>0) and
+            (.files|length==2) and ([.files[].name|select(endswith(".whl"))]|length==1) and
+            ([.files[].name|select(endswith(".tar.gz"))]|length==1)' fleet-receipt.json >/dev/null
+          jq -r '.files[] | [.name,.sha256] | @tsv' fleet-receipt.json | while read -r name sha; do
+            [[ "$name" =~ ^dewml[-_][A-Za-z0-9_.+-]+$ && "$sha" =~ ^[0-9a-f]{64}$ ]]
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$name"
+            echo "$sha  $name" | sha256sum -c -
+          done
+          gh release upload "$GITHUB_REF_NAME" ./*.whl ./*.tar.gz --repo "$GITHUB_REPOSITORY"

@@ -1,349 +1,65 @@
-# Installs dewml, checks for syntax errors and undefined names, lints and type
-# checks src/dew, and runs the CPU test lane on armada. For more information see:
-# https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python
-
 name: CI
-
 on:
   push:
-    # A train's CI is the land queue's (from the same tools/ci scripts), on the hub. Main's push, the hub's mirror of it, finds the queue's proof of a tip it published; a direct
-    # push to main is its tip's only test. base/kernels is retired: the hub refuses its pushes (row 10798).
-    branches: [ "main" ]
+    branches: [main]
   pull_request:
-    branches: [ "main" ]
-  # A dispatch runs its ref as a push would. No run is the whole suite's: trains are the only check (owner,
-  # 2026-11-13), and every test runs where a change reaches it (Main, 2026-11-14).
+    branches: [main]
   workflow_dispatch:
-  # The release workflow runs all of this on the release's own commit and
-  # publishes only if every job passes.
   workflow_call:
-
 permissions:
   contents: read
-
-# A newer push to the same ref makes the older run's verdict moot.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  # The armada runner every armada job uses: one that waits out a redeploy's refusal of a new job (armada 1626e08),
-  # so a deploy's drain delays a run and never fails it (Main, 2026-11-06), and whose judge's red row says how each
-  # failed map task ended and the tail of what it said (armada f6cc2b3; Main, 2026-11-09), and that shares a run's
-  # pool so no task job takes containers it cannot use (armada 6c7b581; train 757: a job one long task held took 562
-  # and used 122, the other ran out its deadline on 125), and whose map over a commit runs on its .armada.json's CPU
-  # pin, as the lint gates' does (armada d1db76c; 2026-11-10: unpinned maps landed on hosts the pin leaves out), and
-  # whose judges' and later map tasks' jobs run a task's timeout and ten minutes past the run's deadline, so a judged
-  # run whose first wave ran long still judges (armada 080b5dd; train 795: its judges got 192 s and it went ungraded),
-  # and which shows a local plan's stderr, where Dew's plan states its reuse (armada bc61de0), and which
-  # grades a task's kill for memory as a red row of its own beside its rows (armada 84a05a4; 2026-11-16: a
-  # killed test may report none), and which leaves a run ungraded where a judge's map tasks never ran for want
-  # of capacity, never red (armada 0da5300). The pin is armada's main, never a branch off an older pin:
-  # the GPU fleet runs the pinned client too (its `pack` stages a hub-only commit for a TPU run), and 0da5300, cut
-  # from bc61de0, had none (2026-11-16: every hub-only Colab run failed after booking from 23:39Z). And
-  # which asks again, within one outage budget, a refusal that made nothing, keeps a run's deadline its one
-  # end, sizes a task by the cap it runs under and keys a pinned job's environment by its pin (armada 41bff47,
-  # the 2026-11-18 audit's cleanup). Armada 0b42045 grades a task's rows as written under its red exit
-  # (.armada.json's task.redExit), so a packed red runs again alone; puts a pack's part again through a
-  # dropped connection; and bounds an artifact's download by its silence, not its length (2026-11-20).
-  # Armada 69d0186 (wire 16) keeps a green run's log only where .armada.json's task.logs asks, and has a
-  # judge's container take only that judge's map tasks' artifacts (2026-11-25: R2's reads and writes).
-  ARMADA: github:AshishKumar4/armada#69d0186ad318c6bc3bd663a3d46896f529e4deef
-
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 jobs:
-  # A commit this workflow passed on another push, or one the land queue
-  # published, is not proved again: lint and package skip, and the test job
-  # finds armada's verdict. A pull request, a dispatch and the release's call
-  # run everything.
-  proven:
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-      # Main's push reads the land queue's proof of the tip it graded green (.github/actions/proven).
-      statuses: read
-    outputs:
-      run: ${{ steps.find.outputs.run }}
-    steps:
-    - uses: actions/checkout@v4
-      if: github.event_name == 'push'
-    - id: find
-      if: github.event_name == 'push'
-      uses: ./.github/actions/proven
-      with:
-        workflow: ci.yml
-
-  # Lint and the type check beside it: each installs dewml as tools/armada/install.sh
-  # does, with uv, from uv's cache. The site's content is the site build's to check
-  # (site.yml), after a train publishes: a red site holds a deploy, never a train.
   lint:
-    needs: proven
-    if: needs.proven.outputs.run == ''
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-      with:
-        # The merge-base with main, which the gates that hold a checkout to main read (tools/base_history.sh).
-        fetch-depth: 0
-    # A pull request's gates run here, all of them (tools/check.sh): a fork's holds no armada credentials.
-    - if: github.event_name == 'pull_request'
-      uses: astral-sh/setup-uv@v6
-    - if: github.event_name == 'pull_request'
-      name: Every gate (tools/check.sh), on this runner
-      run: |
-        # Every tested Python's environment, which the collection gates run in (tools/check_gates).
-        for tested in $(python3 tools/armada/ci.py pythons); do
-          uv venv -q -p "$tested" ".venv-$tested"
-          VIRTUAL_ENV=$PWD/.venv-$tested sh tools/install_environment.sh cpu
-        done
-        python=$(tr -d '\n' < .python-version)
-        PYTHON=$PWD/.venv-$python/bin/python PATH=$PWD/.venv-$python/bin:$PATH \
-          BASE="$(git merge-base HEAD origin/main)" sh tools/check.sh
-    - if: github.event_name != 'pull_request'
-      uses: oven-sh/setup-bun@v2
-    - if: github.event_name != 'pull_request'
-      name: Install the armada CLI
-      run: bun install --global "$ARMADA"
-    # tools/check_gates, each on an armada container of its own in the commit's environment, all failures
-    # reported, so the job lasts as long as its slowest gate, not their sum on this runner's 4 vCPUs (the
-    # maintainer, 2026-10-28: the lint job set trains' wall at 35-41 min). SLOP020's ratchet among them holds
-    # the tolerance inventory to main's at the merge-base (BASE) and to every parent in the history, which the
-    # container's checkout carries (.armada.json's history), and the site's model list and examples to the
-    # code.
-    - if: github.event_name != 'pull_request'
-      name: Every cheap gate (tools/check.sh), each on armada
-      env:
-        ARMADA_URL: ${{ secrets.ARMADA_URL }}
-        ARMADA_TOKEN: ${{ secrets.ARMADA_TOKEN }}
-      run: |
-        base=$(git merge-base HEAD origin/main)
-        # A push to main's gates start after a train's (the land queue's, at 10), as its suite does. Its
-        # merge-base with main is itself, which no gate can compare a change to: its locks are resolved again
-        # (BASE_GIVEN empty, tools/locks_gate.sh), where a branch's are only where it changed a lock input.
-        case "$GITHUB_REF_NAME" in main) priority=--priority=5 given= ;; *) priority= given=1 ;; esac
-        # Any CPU the region gives: the suite's pin and every other host model the fleet has (AMD's 25/1, 25/17
-        # and 26/17; armada's --cpu takes a list, no wildcard), as a gate reads text and types and its verdict is one
-        # on any host (2026-11-13: small lint maps pinned alone ran out 8 minutes on 25/1 placements; 2026-11-23:
-        # every lane's, 26/17 left out, while a train held 25/17).
-        cpus=$(jq -r '[.task.cpu // empty] | flatten | map("\(.vendor)/\(.family)/\(.model)")
-          + ["AuthenticAMD/25/1", "AuthenticAMD/25/17", "AuthenticAMD/26/17"] | unique | join(",")' .armada.json)
-        # Each gate's outcome as JSON, and a red gate's last lines printed under it, so what a gate found is in this
-        # log, where the land queue's page quotes it (Main, 2026-11-14: base e42ddc2bd's duplicate-text red named no
-        # copy here; its locations were only in armada's task log).
-        status=0
-        # The CI store's token (DEW_XLA_CACHE_TOKEN, a secret armada gives a map's tasks only where named): the
-        # tool-types gates keep each tool's green verdict by its key there and skip a key green before
-        # (tools/check_tool_types.py); with none, every run typed every tool cold, its shards at the item timeout.
-        grep -v -e '^#' -e '^$' tools/check_gates | cut -f1 | armada map --commit=${{ github.sha }} --items=- --size=medium \
-          $priority --cpu="$cpus" --label="lint-$GITHUB_REF_NAME" --secrets=DEW_XLA_CACHE_TOKEN --json -- \
-          sh -c 'venv=$PWD/.venv-$(tr -d "\n" < .python-version); PYTHON=$venv/bin/python PATH=$venv/bin:$PATH BASE="$1" BASE_GIVEN="$3" sh tools/check.sh --gate "$2"' \
-          sh "$base" '{item}' "$given" > "$RUNNER_TEMP/lint.jsonl" || status=$?
-        python3 tools/armada/gates_told.py "$RUNNER_TEMP/lint.jsonl" || status=1
-        exit "$status"
-
-  # The template derivations a release's wheel ships (tools/ci/derived.sh), each CUDA generation's on an armada
-  # container of its own in the commit's environment, whose locks are the egglog and JAX builds every entry's key
-  # states, for each CUDA generation Dew's table states (tools/derived_catalogue.py's GENERATIONS, read at the
-  # commit, its `generations` the package job checks for): a release's run alone, as a pull request's holds no
-  # armada credentials.
-  derived:
-    if: github.event_name == 'release'
-    runs-on: ubuntu-latest
-    outputs:
-      generations: ${{ steps.derived.outputs.generations }}
-    steps:
-    - uses: actions/checkout@v4
-    - uses: oven-sh/setup-bun@v2
-    - name: Install the armada CLI
-      run: bun install --global "$ARMADA"
-    - name: Each generation's derivations, on armada
-      id: derived
-      env:
-        ARMADA_URL: ${{ secrets.ARMADA_URL }}
-        ARMADA_TOKEN: ${{ secrets.ARMADA_TOKEN }}
-      run: |
-        # Each generation's row read whatever armada's exit (1 where an item's command failed, 2 where one could
-        # not run), and printed where any is not green: a generation green with its artifacts lost (`artifactsLost`)
-        # is no catalogue. Each generation's entries are moved to a directory named for it (armada's are by index),
-        # and every one must hold one entry at least (tools/ci/package.sh checks it again before it builds).
-        # The generations, the catalogue's own (generation.TARGETS' CUDA ones), read in the commit's environment
-        # into a file of the task's artifacts, one a line: the task's output itself, never the tail of its log.
-        set +e
-        echo list | armada map --commit=${{ github.sha }} --items=- --artifacts="$RUNNER_TEMP/listed" --json -- \
-          sh -c '.venv-$(tr -d "\n" < .python-version)/bin/python tools/derived_catalogue.py --list > "$1/listed"' \
-          sh '{artifacts}' > "$RUNNER_TEMP/listed.jsonl"
-        listing=$?
-        set -e
-        [ "$listing" = 0 ] || { cat "$RUNNER_TEMP/listed.jsonl"; echo "the catalogue's listing exited $listing"; exit 1; }
-        listed=$(jq -r 'select(has("index") and .kind == "ok" and .exitCode == 0 and (.artifactsLost | not)
-          and .artifacts != null) | .artifacts' "$RUNNER_TEMP/listed.jsonl")
-        [ -n "$listed" ] && [ -r "$listed/listed" ] ||
-          { cat "$RUNNER_TEMP/listed.jsonl"; echo "the catalogue's listing kept no file"; exit 1; }
-        generations=$(grep -E '^sm[0-9]+[a-z]?$' "$listed/listed" | xargs || true)
-        [ -n "$generations" ] || { cat "$RUNNER_TEMP/listed.jsonl"; echo "the catalogue listed no generation"; exit 1; }
-        [ "$(grep -cv '^$' "$listed/listed")" = "$(echo $generations | wc -w)" ] ||
-          { cat "$listed/listed"; echo "the catalogue listed a generation of no CUDA target's name"; exit 1; }
-        echo "generations=$generations" >> "$GITHUB_OUTPUT"
-        set +e
-        printf '%s\n' $generations | armada map --commit=${{ github.sha }} --items=- --size=large \
-          --label="derived-$GITHUB_REF_NAME" --artifacts="$RUNNER_TEMP/runs" --json -- \
-          sh -c 'sh tools/ci/derived.sh "$1" "$2/derived"' sh '{item}' '{artifacts}' > "$RUNNER_TEMP/derived.jsonl"
-        mapped=$?
-        set -e
-        jq -c 'select(has("index")) | {index, item, kind, exitCode, artifacts, artifactsLost}' \
-          "$RUNNER_TEMP/derived.jsonl" | tee "$RUNNER_TEMP/rows.jsonl"
-        [ "$mapped" = 0 ] || { echo "armada map exited $mapped"; exit 1; }
-        mkdir -p "$RUNNER_TEMP/derived"
-        for generation in $generations; do
-          from=$(jq -r --arg g "$generation" 'select(.item == $g and .kind == "ok" and .exitCode == 0
-            and (.artifactsLost | not) and .artifacts != null) | .artifacts' "$RUNNER_TEMP/rows.jsonl")
-          [ -n "$from" ] && [ -n "$(ls "$from/derived"/*.json 2> /dev/null)" ] ||
-            { echo "$generation derived no catalogue"; exit 1; }
-          mv "$from/derived" "$RUNNER_TEMP/derived/$generation"
-          echo "$generation: $(ls "$RUNNER_TEMP/derived/$generation" | wc -l) derivations"
-        done
-    - uses: actions/upload-artifact@v4
-      with:
-        name: derived
-        path: ${{ runner.temp }}/derived/
-        if-no-files-found: error
-
-  # What a release attaches and Dew's index serves, installed the way a user installs it (tools/ci/package.sh):
-  # a release's with the derivations its run made (`derived`), every other run's without.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Isolated pull-request lint and type checks
+        run: |
+          set -euo pipefail
+          for python in $(python3 tools/armada/ci.py pythons); do
+            uv venv -q -p "$python" ".venv-$python"
+            VIRTUAL_ENV="$PWD/.venv-$python" sh tools/install_environment.sh cpu
+          done
+          venv="$PWD/.venv-$(cat .python-version)"
+          BASE=$(git merge-base HEAD origin/main) PYTHON="$venv/bin/python" PATH="$venv/bin:$PATH" sh tools/check.sh
   package:
-    needs: [proven, derived]
-    if: ${{ !cancelled() && needs.proven.outputs.run == '' && needs.derived.result != 'failure' }}
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-      with:
-        python-version-file: .python-version
-    - uses: astral-sh/setup-uv@v6
-    - if: github.event_name == 'release'
-      uses: actions/download-artifact@v4
-      with:
-        name: derived
-        path: ${{ runner.temp }}/derived/
-    - name: Build, check, install and run the sdist and wheel; resolve the accelerator extras
-      env:
-        DEW_DERIVED: ${{ github.event_name == 'release' && format('{0}/derived', runner.temp) || '' }}
-        DEW_GENERATIONS: ${{ github.event_name == 'release' && needs.derived.outputs.generations || '' }}
-      run: sh tools/ci/package.sh dist
-    # A release publishes this sdist and wheel, the ones built and smoked here (python-publish.yml).
-    - if: github.event_name == 'release'
-      uses: actions/upload-artifact@v4
-      with:
-        name: dist
-        path: dist/
-
-  # What the run's suite covers (tools/armada/ci.py policy), read before the test job starts, as its timeout
-  # depends on it: a run reruns what its change reaches from main, and the whole suite where it cannot place it.
-  scope:
-    # A pull request's CI is its lint and package, on hosted runners: a fork's holds no armada credentials, and its
-    # suite runs when a lane's head of it reaches the land queue.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - run: sh tools/ci/package.sh "$RUNNER_TEMP/dist"
+  fleet:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    outputs:
-      policy: ${{ steps.policy.outputs.policy }}
+    timeout-minutes: 240
+    permissions:
+      statuses: read
+      contents: read
     steps:
-    - uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-        # Every commit and tree, and the tip's files as it is checked out: the scope reads names, merge bases and an
-        # earlier .armada.json, whose one blob is fetched as it is read. A full fetch of every branch's history took
-        # 3.4 minutes of a 33-minute train on a slow day, and 17 s against 2 s blobless on armada.
-        filter: blob:none
-    # tools/armada/ci.py runs itself under the one Python every key is computed by (HASHED_BY), through uv.
-    - uses: astral-sh/setup-uv@v6
-    - id: policy
-      run: |
-        DEW_TEST_CACHE=$(python3 tools/armada/ci.py policy origin/main)
-        echo "the test cache's policy: $DEW_TEST_CACHE"
-        echo "policy=$DEW_TEST_CACHE" >> "$GITHUB_OUTPUT"
-
-  test:
-    needs: [proven, scope]
-    runs-on: ubuntu-latest
-    # The suite runs on armada (.armada.json, tools/armada/ci.py): both
-    # Pythons as tasks of about five minutes each on Dew's own armada
-    # deployment, on at most 688 containers (.armada.json's pool): with the
-    # gangs' 12, a run holds up to the deployment's whole fleet, 700 containers
-    # of 4 vCPUs (its 2800-vCPU ceiling, within the account's 3000), which
-    # armada's priorities share with a staged train's and the lanes' jobs, a
-    # train's outranking them both.
-    # A straggler at the end runs again (task.speculative). Tasks share XLA's
-    # compilations through the dew-xla-cache Worker (tests/remote_cache.py).
-    # Its URL and token are the ARMADA_URL and ARMADA_TOKEN secrets.
-    # Suite tasks run on any CPU class (tools/ci/suite.sh says why), a row
-    # recorded, and reused, on the class it ran on.
-    # This job sends the commit, waits, and prints each red row's output; a
-    # failed test, a test skipped on a missing import and a file left
-    # unreported each fail it. A commit armada already graded green is not
-    # run again.
-    # Beside the suite, tests/test_multihost.py runs the multi-process pools
-    # across four containers of an armada gang, one host each, which reach
-    # each other through armada's relay: collectives, the coordinator and
-    # local checkpoints cross separate machines, as no one-host test does.
-    # Its gangs run side by side, one a model's layout parity and one the
-    # rest (each about 5 min), as `ci.py gangs` reads them from the test's
-    # MODELS, so every case runs in one. A commit proven on another push is not run
-    # again. armada's priorities share the fleet with the land queue's trains, and
-    # its one line of waiting holders gives a gang's ranks their containers in turn
-    # (armada#49).
-    concurrency:
-      group: ${{ (github.ref_name == 'main' && 'armada-main') || 'armada' }}
-      cancel-in-progress: false
-      queue: max
-    # A suite runs its deadline and then its judges up to a task's 1,800 s and 600 s more (armada's later waves):
-    # a cold one's 5,400 s, 140 minutes; a warm one's 2,700 s, 90.
-    timeout-minutes: ${{ (needs.scope.outputs.policy != 'on' && 140) || 90 }}
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        # armada sends what the commit adds to its environment's commit,
-        # which it finds in the history.
-        fetch-depth: 0
-    - uses: oven-sh/setup-bun@v2
-    # The plan armada runs here (.armada.json's local plan) runs tools/armada/ci.py under the one Python every
-    # task keys its records by (HASHED_BY), through uv, so it finds the records the tasks wrote.
-    - uses: astral-sh/setup-uv@v6
-    # Installed once, before the suite's and the gangs' clients start together: two bunx runs of one
-    # package at once install it into one place, and one failed copying from bun's cache (train 37's
-    # gangs: "ENOENT: failed copying files from cache to destination for package armada").
-    - name: Install the armada CLI
-      run: bun install --global "$ARMADA"
-    - name: Run the suite and the multi-host gangs on armada
-      env:
-        ARMADA_URL: ${{ secrets.ARMADA_URL }}
-        ARMADA_TOKEN: ${{ secrets.ARMADA_TOKEN }}
-        # The test cache's read-only token, for the plan armada runs here (.armada.json's local plan): the files
-        # whose rows the cache holds for exactly these inputs share tasks of the target's lookups (tools/armada/ci.py
-        # `reusable`, `plan`).
-        # It reads records and never writes them; a fork's pull request receives no repository secret.
-        DEW_XLA_CACHE_READ_TOKEN: ${{ secrets.DEW_XLA_CACHE_READ_TOKEN }}
-        DEW_TEST_CACHE: ${{ needs.scope.outputs.policy }}
-        PROVEN: ${{ needs.proven.outputs.run }}
-      # tools/ci/suite.sh, which this step reads from the ref, holds what the run takes. A push to main the queue
-      # did not grade (a direct push) is its tip's only test, at the staged rung (5), above every lane's run and
-      # below a train, in a concurrency group of its own (the maintainer, 2026-10-29, 2026-10-31), its gangs and
-      # its suite at one priority, so the suite never recalls its own gangs' containers.
-      run: |
-        case "$GITHUB_REF_NAME" in main) priority=5 ;; *) priority= ;; esac
-        ARMADA=armada LABEL="$GITHUB_REF_NAME" PRIORITY="$priority" \
-          OUT="$RUNNER_TEMP/ci" bash tools/ci/suite.sh ${{ github.sha }}
-    - name: Cancel the armada jobs of a cancelled run
-      # A client killed before it cancelled leaves its job running to its deadline, on the fleet the
-      # next run needs: each job the clients named is cancelled (armada's POST /jobs/<id>/cancel, at
-      # the wire version of the client pinned above).
-      if: cancelled()
-      env:
-        ARMADA_URL: ${{ secrets.ARMADA_URL }}
-        ARMADA_TOKEN: ${{ secrets.ARMADA_TOKEN }}
-      run: |
-        for id in $(cat "$RUNNER_TEMP"/ci/*.log "$RUNNER_TEMP"/ci/suite.err 2>/dev/null \
-                    | grep -oE '\bjob [0-9]{14}-[0-9a-f]{8}' | cut -d' ' -f2 | sort -u); do
-          curl -sS -X POST "${ARMADA_URL%/}/jobs/$id/cancel" -H "authorization: Bearer $ARMADA_TOKEN" \
-            -H "armada-protocol: 10" || true
-          echo " cancelled $id"
-        done
+      - name: Require a trusted, green fleet receipt for this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          while true; do
+            # GitHub returns newest first. Never accept an older success over a newer red.
+            receipt=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100" \
+              --jq '[.[] | select(.context == "land-queue" and .creator.login == "AshishKumar4")][0] // {}')
+            case $(jq -r '.state // "pending"' <<< "$receipt") in
+              success) jq '{id, state, created_at, description}' <<< "$receipt"; exit 0 ;;
+              failure|error) jq '{id, state, created_at, description}' <<< "$receipt"; exit 1 ;;
+            esac
+            sleep 30
+          done
