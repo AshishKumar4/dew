@@ -1,4 +1,4 @@
-"""Oja's rule with a gate a value dimension (`recurrence_chunk.chunk_gated_oja_rule`, fla's gated_oja_rule)
+"""Oja's rule with a gate a value dimension (`gated_oja.chunk_gated_oja_rule`, fla's gated_oja_rule)
 on the derived chunk forms of its transposed memory, read along its values: its output, final memory and
 gradients on par with the rule a token at a time from float64 (check 1)."""
 
@@ -21,7 +21,8 @@ from test_recurrence_chunk import (
 )
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_gated_oja_rule, recurrent_gated_oja_rule
+from dew.nn.kernels.gated_oja import chunk_gated_oja_rule, recurrent_gated_oja_rule
+from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 
 ROWS, LENGTH, KEY_HEADS, VALUE_HEADS, KEY_WIDTH, VALUE_WIDTH = 2, 70, 1, 2, 16, 8
 """The values narrower than the keys: the transposed memory's read along its values is the keys' width."""

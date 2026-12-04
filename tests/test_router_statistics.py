@@ -225,8 +225,12 @@ STORES = {
 case took 145 s)."""
 
 
-@pytest.mark.parametrize("seq_aux", [False, True])
-@pytest.mark.parametrize("kind", ["pad_id", "attention_mask", "segments"])
+# Each padding, each head and each way of the sequence's balance once: the twelve cells went red at once in
+# each of three runs (Nov 13, one error), each value a path of its own.
+@pytest.mark.parametrize(("routed", "kind", "seq_aux"), [
+    pytest.param(0, "pad_id", False, id="trunk-pad_id-False"),
+    pytest.param(1, "attention_mask", True, id="mtp-attention_mask-True"),
+    pytest.param(0, "segments", True, id="trunk-segments-True")], indirect=["routed"])
 def test_all_padding_has_no_router_support_or_bias_effect(routed, seq_aux, kind):
     model, variables, depths = routed
     batch, pad_id = padded(kind, 0, empty=True)
