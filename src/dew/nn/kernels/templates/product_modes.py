@@ -76,8 +76,9 @@ def product_mode(precision: jax.lax.PrecisionLike, lhs_dtype, rhs_dtype,
     matrix units' bfloat16 passes (`TPU_PASSES`, a pair of precisions at its higher's), elsewhere TF32 at the
     default precision (the product declaration's, `declared`) and IEEE fp32 above it; any other operand's on
     the CUDA cores. The one rule an XLA product's work is priced by: a term's (`dew.algebra.cost.work`,
-    through `emission.operation_work`) and a chunk form's (`dew.algebra.cost.product_work`); a TPU kernel
-    body's product is its counter's own (`emission._Counting`), whose passes Mosaic TPU's lowering decides."""
+    through `operation_work.operation_work`) and a chunk form's (`dew.algebra.cost.product_work`); a TPU
+    kernel body's product is its counter's own (`emission._Counting`), whose passes Mosaic TPU's lowering
+    decides."""
     arithmetic = programs.dot_arithmetic(precision, lhs_dtype, rhs_dtype)
     if arithmetic is not None and targets.tpu(target):
         named = programs.canonical_precision(precision)

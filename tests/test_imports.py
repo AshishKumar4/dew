@@ -89,6 +89,12 @@ FOREIGN |= {"dew.quantization": ("dew.training",),
 # store's, `dew._code`).
 FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation", "dew.nn.kernels.templates",
                                        "dew.nn.kernels.tuning", "dew.nn.projections", "dew.nn.precision")}
+# An equation's work (`templates.operation_work`) is priced by the target a caller resolves, a correctly
+# rounded division's by its stated count, without the counter, the dispatch or the division's own closure.
+FOREIGN |= {"dew.nn.kernels.templates.operation_work": ("dew.nn.kernels.templates.emission",
+                                                        "dew.nn.kernels.generation", "dew.nn.division",
+                                                        "dew.nn.derivatives", "dew.nn.precision"),
+            "dew.nn.division_primitive": ("dew.nn.division", "dew.nn.binades", "dew.nn.derivatives")}
 # A product's mode (`templates.product_modes`) is priced from the targets' facts and JAX's precision values
 # (`dew.nn.precision_values`) alone, without the precision seams or the kernels' dispatch.
 FOREIGN |= {"dew.nn.precision_values": ("dew.nn.precision", "dew.nn.kernels"),

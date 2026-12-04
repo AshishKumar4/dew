@@ -651,9 +651,9 @@ def test_a_rule_set_registered_after_a_rewrite_reaches_the_programs_rewritten_af
     ids=lambda f: getattr(f, "__name__", None))
 def test_a_functions_work_is_the_units_the_kernels_counter_names(function, exponentials):
     """A region's elementwise function is priced on the units the kernels' counter states it issues on
-    (`emission.SPECIAL_FUNCTIONS`, `cost.work`): an exp and a square root on the special-function units, an
-    erf and an expm1 on the CUDA cores (XLA's polynomial; CUDA's expm1f, FMAs alone), where the algebra's
-    own table charged all four as exponentials (base review 05bd9f77b F2)."""
+    (`operation_work.SPECIAL_FUNCTIONS`, `cost.work`): an exp and a square root on the special-function
+    units, an erf and an expm1 on the CUDA cores (XLA's polynomial; CUDA's expm1f, FMAs alone), where the
+    algebra's own table charged all four as exponentials (base review 05bd9f77b F2)."""
     region = terms.region(jax.make_jaxpr(function)(jnp.ones((64, 64), jnp.float32)))
     price = written_price(region, cost.fused(cost.target("sm90")))
     assert price.work.exponentials == exponentials, price.work

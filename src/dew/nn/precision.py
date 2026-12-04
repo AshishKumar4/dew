@@ -61,7 +61,6 @@ from dew.nn.derivatives import (
 # lowerings and software form its own module's (`dew.nn.division`).
 from dew.nn.division import (
     correctly_rounded_divide as correctly_rounded_divide,
-    correctly_rounded_divide_p as correctly_rounded_divide_p,
     divided as divided,
     lowered_divide as lowered_divide,
 )

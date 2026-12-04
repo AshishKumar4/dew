@@ -23,7 +23,7 @@ from dew.algebra.rules import BOUND_AS, CONTRACTED, dtype as dtype_fact, param_d
 from dew.algebra.terms import RESCALE, Region, Term, args_of, integer, integers, key, text
 from dew.nn import programs
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import cost as kernel_cost
+from dew.nn.kernels.templates import cost as kernel_cost, operation_work
 from dew.nn.kernels.templates.cost import Work
 from dew.nn.kernels.templates.product_modes import product_mode
 
@@ -112,12 +112,10 @@ def _shapes(graph: EGraph, operands, held: dict | None) -> list[tuple[int, ...]]
 
 def _operation_work(primitive, inputs, outputs, params, on: targets.GpuTarget | None = None,
                     fp32: bool | None = None) -> Work:
-    """`emission.operation_work`, the kernels' counter's one rule, imported where a price first asks: the
-    emission's module loads the templates' resources, which no process reading the algebra alone imports (the
-    test cache keys a row on each module it loads)."""
-    from dew.nn.kernels.templates import emission
-
-    return emission.operation_work(primitive, inputs, outputs, params, on, fp32=fp32)
+    """`operation_work.operation_work`, the kernels' counter's one rule, on `on`, else the process's own or
+    the one it assumes (`generation.gpu_target`)."""
+    return operation_work.operation_work(primitive, inputs, outputs, params,
+                                         generation.gpu_target() if on is None else on, fp32=fp32)
 
 
 def _priced(primitive, params, shapes: list[tuple[int, ...]], made: tuple[int, ...],

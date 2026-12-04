@@ -107,7 +107,8 @@ class Operation:
     larger than its operand's or 1 (`integral`: `ceil(2**-126)` is 1), a bitwise result, a boolean's at most
     1 and an integer's any value of its dtype (`bitwise`: int32's `not(-2**31)` is `2**31 - 1`), a value at
     most 0 where its operand is (`keeps_sign`; a conversion where it keeps the sign, `_keeps_sign`). Which
-    units an operation's work is the kernels' counter states (`emission.SPECIAL_FUNCTIONS`, `cost.work`)."""
+    units an operation's work is the kernels' counter states (`operation_work.SPECIAL_FUNCTIONS`,
+    `cost.work`)."""
 
     symbol: str
     kind: str
