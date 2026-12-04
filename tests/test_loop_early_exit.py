@@ -106,7 +106,10 @@ def test_a_loop_over_shared_keys_and_values_computes_its_parts_lifetimes():
     parameter's gradient on par with the parts unrolled here (`_sharing_by_hand`), check 1 against them in
     float64."""
     once, unlooped = _sharing(1), _decoder("gemma4-kvshare")
-    draw = model_draw(once, (2, 12), once.vocab_size)
+    # Eight rows of sixteen tokens: its head norms' scales sum their gradient over each head's tokens, which
+    # at two rows of twelve left the paired ratio of its key norm's unresolved on 0.12.2.post9, and its
+    # one-pass forward sized 16 seeds there.
+    draw = model_draw(once, (8, 16), once.vocab_size)
     assert_as_exact(jax.jit(once.apply), jax.jit(unlooped.apply), draw, "a sharing loop of one pass",
                     seeds=SEEDS["sharing"], truth_fn=jax.jit(unlooped.clone(dtype=jnp.float64).apply))
     twice = _sharing(2)
@@ -118,9 +121,7 @@ def test_a_loop_over_shared_keys_and_values_computes_its_parts_lifetimes():
         return jax.jit(lambda variables, ids, cotangent:
                        with_gradients(lambda v: forward(v, ids))(variables, cotangent))
 
-    # Eight rows of sixteen tokens: its head norms' scales sum their gradient over each head's tokens, which
-    # at two rows of twelve left the paired ratio of its key norm's unresolved on 0.12.2.post9.
-    drawn = with_logit_cotangent(model_draw(once, (8, 16), once.vocab_size), twice.vocab_size, 0xE94)
+    drawn = with_logit_cotangent(draw, twice.vocab_size, 0xE94)
     assert_as_exact(pulled(twice.apply), pulled(unrolled(twice)), drawn, "a sharing loop's backward",
                     seeds=SEEDS["sharing backward"],
                     truth_fn=pulled(unrolled(twice.clone(dtype=jnp.float64))))
