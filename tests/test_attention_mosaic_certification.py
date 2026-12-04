@@ -359,16 +359,18 @@ def test_a_launchs_verdict_reaches_a_fresh_machine_in_its_files_bundle_and_no_ch
 def test_a_launchs_stored_verdict_is_read_where_its_ptxas_build_assembles_and_not_another(tmp_path):
     """A launch certified by one process is certified by its stored verdict in the next where the same ptxas
     build assembles its kernels, and again where another build does at the same path: the ptxas Mosaic GPU
-    names (`_get_assembler`, here `CUDA_HOME`'s, a path holding a parenthesis and a comma) judges a kernel's
-    spills and serialized products, so its build keys the verdict (row 10782: the lowered key named none). The
-    nvcc wheels named it before, never a system CUDA's ptxas (row 7309)."""
+    names (`_get_assembler`, its CUDA root's: here `CUDA_ROOT`'s, a path holding a parenthesis and a comma,
+    which JAX's CUDA directory takes and hands Mosaic GPU, `MOSAIC_GPU_CUDA_ROOT`) judges a kernel's spills
+    and serialized products, so its build keys the verdict (row 10782: the lowered key named none). The nvcc
+    wheels named it before, never a system CUDA's ptxas (row 7309), and `CUDA_HOME` before jax 0.12.2.post9,
+    which reads it for no assembler."""
     from process_support import fresh, keeping_picks
 
     home = tmp_path / "CUDA (13), local"
 
     def run() -> list:
         return fresh(CERTIFIED_FORWARD, cache_dir=tmp_path / "xla", flags=keeping_picks(),
-                     variables={"CUDA_HOME": str(home), "XDG_CACHE_HOME": str(tmp_path / "cache")})
+                     variables={"CUDA_ROOT": str(home), "XDG_CACHE_HOME": str(tmp_path / "cache")})
 
     _ptxas_stating(home, BUILDS[0])
     cold, warm = run(), run()
@@ -382,7 +384,7 @@ def test_a_launchs_stored_verdict_is_read_where_its_ptxas_build_assembles_and_no
 @COMPILES_ON_CPU
 def test_a_cuda_targets_verdict_key_names_the_ptxas_jax_gives_xla_and_none_stating_no_build(tmp_path):
     """XLA assembles a Pallas-Triton kernel with the ptxas in the CUDA directory JAX gives each compile
-    (`CUDA_ROOT`'s here), which Mosaic GPU's assembler does not search: a CUDA target's verdict key names that
+    (`CUDA_ROOT`'s here, Mosaic GPU's too): a CUDA target's verdict key names that
     ptxas's build, so another build at the same path keys a launch afresh, and one stating none (its
     `--version` failing) keys it nowhere, its verdict unstored, where certifying the launch raised (row
     7309)."""
