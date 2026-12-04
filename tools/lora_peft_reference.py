@@ -109,8 +109,7 @@ SGD: dict[str, Any] = {"lr": 0.1}
 """The optimizer of the two training steps a case runs: torch's SGD, at a rate that moves the factors. Not
 AdamW: its second step divides by the root of its second moment, so a gradient entry that cancels
 carries its whole relative error into the step in both runs alike, and the factors it trained did not
-resolve within 512 seeds (armada, 11-06); tests/test_optim.py's
-test_adamw_steps_land_as_near_float64_as_torchs holds Dew's AdamW against torch's."""
+resolve within 512 seeds (armada, 11-06)."""
 
 
 def branch_dropout(adapter, context) -> str | None:
@@ -221,7 +220,7 @@ def drawn_axes(adapter) -> dict:
     return boxed_axes(thaw(abstract(adapter.model.init, jax.random.key(0), jnp.zeros((1, 4), jnp.int32))))
 
 
-def adapter_orders(adapter) -> tuple["Variables", set[str]]:
+def adapter_orders(adapter) -> tuple[Variables, set[str]]:
     """The adapter's frozen base and its factors as one `{"params": ...}` tree, which an order
     permutes whole (tests/residual_orders.py, the factors' residual sides read off their declared
     axes), and the PEFT module paths of the targets whose branch input is the residual stream:
@@ -242,8 +241,8 @@ def adapter_orders(adapter) -> tuple["Variables", set[str]]:
     return whole, residual_inputs
 
 
-def in_order(adapter, whole: "Variables", residual_inputs: set[str], order: np.ndarray,
-             masks: dict[str, np.ndarray] | None) -> tuple["Variables", dict[str, np.ndarray] | None]:
+def in_order(adapter, whole: Variables, residual_inputs: set[str], order: np.ndarray,
+             masks: dict[str, np.ndarray] | None) -> tuple[Variables, dict[str, np.ndarray] | None]:
     """The adapter's variables with the residual stream's units in `order` (`adapter_orders`),
     and `masks`, a dropout mask's last axis moved with its target's branch input where that input
     is the residual stream."""

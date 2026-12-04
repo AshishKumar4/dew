@@ -40,8 +40,6 @@ model_executor/layers/fused_moe/router/grouped_topk_router.py:123-124, 150).
 `unbiased_gate` keeps the released selection and weighs it by the
 unshifted scores, as Dew's router does, and checks on every call that the
 released weights differ from these by the gathered bias and nothing else.
-tests/test_router_source.py holds Dew's router to vLLM's own grouped_topk
-(tools/vllm_router_worker.py) on Kimi Linear's published router.
 
 The tiny config keeps the release's fields and layer pattern at small widths:
 7 layers, KDA on 1-3 and 5-6 and MLA on 4 and 7 (1-based, as the release
@@ -111,7 +109,8 @@ def ieee_only(module) -> int:
     for kernel in vars(module).values():
         while isinstance(kernel, Heuristics):
             kernel = kernel.fn
-        if isinstance(kernel, Autotuner) and any("DOT_PRECISION" in config.kwargs for config in kernel.configs):
+        if isinstance(kernel, Autotuner) and any("DOT_PRECISION" in config.kwargs
+                                                 for config in kernel.configs):
             kernel.configs = [config for config in kernel.configs if config.kwargs["DOT_PRECISION"] == "ieee"]
             held += 1
     return held
@@ -146,7 +145,8 @@ def unbiased_gate(released):
         finally:
             self.moe_renormalize, self.routed_scaling_factor = renormalize, scaling
         logits = torch.nn.functional.linear(
-            hidden_states.reshape(-1, hidden_states.shape[-1]).type(torch.float32), self.weight.type(torch.float32))
+            hidden_states.reshape(-1, hidden_states.shape[-1]).type(torch.float32),
+            self.weight.type(torch.float32))
         scores = logits.sigmoid() if self.moe_router_activation_func == "sigmoid" else logits.softmax(dim=1)
         weight = scores.gather(1, topk_idx)
         with torch.no_grad():
@@ -215,7 +215,8 @@ def main() -> None:
     model = modeling.KimiLinearForCausalLM(configuration.KimiLinearConfig(**copy.deepcopy(config))).float()
     model.config._attn_implementation = "eager"
     scatter(model)
-    tensors = {name: parameter.detach().cpu().contiguous().clone() for name, parameter in model.named_parameters()}
+    tensors = {name: parameter.detach().cpu().contiguous().clone()
+               for name, parameter in model.named_parameters()}
     write_fixture(DESTINATION, tensors, config)
     model, ids, mask, input_ids, attention_mask = fixture_on_gpu(model)
     logits, loss, updated = sgd_step(model, input_ids, attention_mask, lambda name: True)

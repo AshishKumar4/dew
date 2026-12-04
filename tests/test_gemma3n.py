@@ -125,11 +125,7 @@ def test_a_training_step_updates_the_clamped_altup_coefficients_as_the_reference
     leaf (a few rows' errors 1e5 times the median), which no seed count or pooling resolves; layer 1's
     backward amplifies it by cancellation at the gaussian top-k (its 0.95 sparsity) and at AltUp's
     modality router. So the composed gradient is held by check 1 on this decoder without the gaussian
-    top-k (`test_the_dense_decoders_gradient_is_the_references`), and the cancelling pieces at their
-    own sizes, sparsities included, by AltUp's step past its clip
-    (`test_altup_trains_past_its_coefficient_clip_as_the_reference_does`) and the sparse MLP's
-    (`test_the_sparse_mlp_trains_on_padded_rows_as_the_reference_does`,
-    `test_the_sparse_mlp_is_as_exact_as_the_reference_at_each_sparsity`). The Trainer's step is this
+    top-k (`test_the_dense_decoders_gradient_is_the_references`). The Trainer's step is this
     update of the clamped coefficients, under SGD and AdamW, bit for bit
     (`test_steps_from_coefficients_past_the_clip_are_the_steps_from_the_clamped_ones`); an AdamW
     step itself is not held to torch's here, since optax forms Adam's bias corrections in float32

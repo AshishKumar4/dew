@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import threading
 import time
 import uuid
@@ -74,6 +75,13 @@ class CompileAccounting:
                       "cache_misses": self.eligible - self.hits, "cache_write_events": self.writes,
                       "compile_or_load_wall_s": self.wall_s,
                       "cpu_during_compile_or_load_s": (self.cpu_ns + end_cpu) / 1e9}
+        # A pytest that never imports the template registry made no stored derivations. Do not
+        # initialize the algebra at process shutdown just to report zero lookups.
+        report = sys.modules.get("dew.nn.kernels.templates.report")
+        stored = report.stored() if report is not None else {}
+        hits, misses, unstorable = (stored.get(k, 0) for k in ("hit", "miss", "unstorable"))
+        result.update(derivation_hits=hits, derivation_misses=misses, derivation_unstorable=unstorable)
+        print(f"derivation store: {hits} hits, {misses} misses, {unstorable} unstorable", flush=True)
         pending = self.path.with_suffix(".tmp")
         pending.write_text(json.dumps(result))
         pending.replace(self.path)
