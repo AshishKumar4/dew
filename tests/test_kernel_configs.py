@@ -86,6 +86,12 @@ def test_a_launch_clips_its_blocks_to_the_operands():
     assert tiles.bk <= q.shape[-1] and tiles.bv <= v.shape[-1], tiles
 
 
+TRITON_TARGETS = ("sm80", "sm120")
+"""The GPUs the Triton kernels' compile gates take: mma.sync's two shared-memory budgets, an A100's 164 KiB
+and the consumer parts' ~100 KiB (an Ada's 100 KiB the same budget an RTX PRO 6000's is, for the same
+issuer)."""
+
+
 @functools.cache
 def _config_cases(target: str) -> dict:
     """Each declared config's case at each declared shape `target` runs it at (`support.kernel_cases`), by
@@ -93,7 +99,7 @@ def _config_cases(target: str) -> dict:
     return {case.name: case for case in support.kernel_cases(target)}
 
 
-CONFIG_TESTS = [(target, name) for target in ("sm80", "sm89", "sm120") for name in _config_cases(target)]
+CONFIG_TESTS = [(target, name) for target in TRITON_TARGETS for name in _config_cases(target)]
 """A test each declared config at each declared shape and dtype it compiles at (`support.kernel_cases`, an
 fp32 call's keys no wider than `fla_gdn.WIDEST`)."""
 
@@ -110,7 +116,7 @@ def test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_bl
 
 
 @pytest.mark.parametrize("case_index", [0, 1], ids=["kda", "kda-keys-256"])
-@pytest.mark.parametrize("target", ["sm80", "sm89", "sm120"])
+@pytest.mark.parametrize("target", TRITON_TARGETS)
 def test_kimi_delta_attentions_kernels_compile_on_tritons_compiler_within_each_gpus_block(target, case_index):
     """Every kernel of the port's forward and backward at the training shape, lowered as on the GPU and
     compiled by XLA's CUDA backend for a compile-only device on this CPU (tests/kernel_compile.py), within
@@ -536,7 +542,7 @@ def test_every_gemm_form_derives_a_tile_at_every_shape(generation_name, shape):
     bundle refuses, on mma.sync's (row 4727). An eligibility regression fails here rather than leaving the
     compile gate fewer cases."""
     cases = _gemm_mainloop_cases(generation_name, shape)
-    forms, wanted = {case.form for case in cases}, _gate_forms(generation_name)
+    forms, wanted = {case.form for case in cases}, _generation_forms(generation_name)
     # A grouped call's tile stores each group's rows by TMA from a row known only as it runs, so its staged
     # rows must be whole 128-byte units (row 14182: an RTX PRO 6000 faults otherwise, M-FS-115); a grouped
     # form whose output rows are none may derive no Mosaic tile, its call routed elsewhere. Every other form,
@@ -555,7 +561,8 @@ def _grouped_unaligned(generation_name: str, shape: str) -> set[str]:
     with generation.assumed(generation_name):
         target = generation.gpu_target()
         for form, launch, operands, options in _gemm_forms(*GEMM_SHAPES[shape]):
-            if (form not in _gate_forms(generation_name) or not isinstance(launch, grouped_matmul.MosaicGmm)
+            if (form not in _generation_forms(generation_name)
+                    or not isinstance(launch, grouped_matmul.MosaicGmm)
                     or options.get("dense") or options.get("scatter") is not None):
                 continue
             ba = launch.bind(*operands, **options)
@@ -568,9 +575,41 @@ def _grouped_unaligned(generation_name: str, shape: str) -> set[str]:
                 found.add(form)
     return found
 
-def _gate_forms(generation_name: str) -> set[str]:
+PLAIN_GATE_FORMS = ("forward", "input gradient", "kernel gradient", "dense kernel gradient")
+"""The forms the gate compiles on every generation, at each of `GATE_SHAPES`: each product's walk, its
+operands read as given and transposed and its kernel gradient's stages, at every boundary its kernels are
+built for."""
+
+GATE_SHAPES = ("llama up", "qwen3 gate", "deepseek-v3 decode down", "narrow kernel gradient", "unaligned",
+               "unaligned in whole 16 bytes")
+"""The projections a plain form's gate compiles at, one of each boundary its kernels are built for
+(`_boundary`): dense and grouped whole tiles, a group's rows under one tile (a decode step's), a kernel
+gradient of one consumer's rows walking fewer steps than its stages, a width padded and partial runs of whole
+16-byte rows. The other projections' tiles are the derivation's at other extents, which a launch's
+certification holds as it compiles them (a tile whose kernels spill refused, its derivation taking the
+next)."""
+
+CROSSING_SHAPE = "llama up"
+"""The projection every other form compiles at: a dtype's, a hook's, a pair's and a running sum's kernel is
+its plain form's crossed with them (`CROSSED_FORMS`' rule), its boundaries the plain form's."""
+
+
+def _family_first(generation_name: str) -> bool:
+    """Whether `generation_name` is the first of the gate's generations (`gate_generations`, by capability)
+    whose most capable bundle is its family's (`bundles.of`'s name): the one that compiles the family's
+    crossings and its contract, each of its forms' code its family's whatever the generation."""
+    family = bundles.of(generation_name, jnp.bfloat16, stated=True)
+    for param in generations(*gate_generations(stated=True)):
+        for name in param.values:
+            found = bundles.of(name, jnp.bfloat16, stated=True)
+            if found is not None and found.name == family.name:
+                return name == generation_name
+    return False
+
+
+def _generation_forms(generation_name: str) -> set[str]:
     """The forms a generation's GEMM launches emit (`_emitted_forms`), each on the most capable issuer
-    whose bundle takes it (`bundles.groups`): what its compile gate holds."""
+    whose bundle takes it (`bundles.groups`)."""
     forms, taken = set(), set()
     for group in bundles.groups(generation_name, jnp.bfloat16, stated=True):
         own = _emitted_forms(group[0]) - taken
@@ -579,14 +618,21 @@ def _gate_forms(generation_name: str) -> set[str]:
     return forms
 
 
+def _gate_forms(generation_name: str) -> set[str]:
+    """The forms a generation's compile gate holds: every one its launches emit (`_generation_forms`) on
+    the first generation of its family (`_family_first`), the plain ones alone on the others."""
+    forms = _generation_forms(generation_name)
+    return forms if _family_first(generation_name) else forms & set(PLAIN_GATE_FORMS)
+
+
 def _gate_cases(generation_name: str, form: str) -> list:
-    """A form's cases at the projections whose calls differ in what their kernels are built from, each at
-    the tile its launch settles on as a call (`_gemm_mainloop_cases`' `settled`): one projection of each
-    derived tile, boundary and walk (`_gate_key`), a call the gate traces whole (certification settles a tile
-    by its whole call), not every projection that derives the same kernel structure again. Derived where they
-    compile, in the gate's refusals (`report.refusals`)."""
+    """A form's cases, each at the tile its launch settles on as a call (`_gemm_mainloop_cases`' `settled`): a
+    plain form's at each boundary (`GATE_SHAPES`), one projection of each derived tile, boundary and walk
+    (`_gate_key`), every other form's at its crossing (`CROSSING_SHAPE`); a call the gate traces whole
+    (certification settles a tile by its whole call). Derived where they compile, in the gate's refusals
+    (`report.refusals`)."""
     kept: dict = {}
-    for shape in GEMM_SHAPES:
+    for shape in GATE_SHAPES if form in PLAIN_GATE_FORMS else (CROSSING_SHAPE,):
         for case in _gemm_mainloop_cases(generation_name, shape, form=form, settled=True):
             kept.setdefault(_gate_key(GEMM_SHAPES[shape], case.tile), case)
     return list(kept.values())
@@ -701,7 +747,7 @@ def test_each_gemm_mainloop_compiles_at_its_picks_within_each_gpus_resources(gen
         with report.refusals():
             cases = [each.case for each in _gate_cases(generation_name, form)]
             contract = ([each.case for each in _contract_cases(generation_name, form)]
-                        if form in _family_forms(generation_name) else [])
+                        if _family_first(generation_name) and form in _family_forms(generation_name) else [])
             # The contract's witnesses first, each its own kernels' first compile in the process, whose
             # reports the gate reads (Mosaic compiles a module once a process); the gate's launches then
             # certify as they trace.
@@ -860,7 +906,8 @@ def test_each_family_emits_every_launch_form_at_each_consumer_count(generation_n
     # Every contract form is compiled beside the gate's picks (`test_each_gemm_mainloop_compiles_...`).
     assert generation_name in {name for param in generations(*gate_generations(stated=True))
                                for name in param.values}
-    assert _family_forms(generation_name) <= _gate_forms(generation_name)
+    gated = _family_forms(generation_name) if _family_first(generation_name) else set(PLAIN_GATE_FORMS)
+    assert _family_forms(generation_name) & gated <= _gate_forms(generation_name)
     cases = _contract_cases(generation_name)
     launched = {case.form: pricing.family_of(case.tile, jnp.bfloat16) for case in cases}
     assert set(launched) == _emitted_forms(family), sorted(_emitted_forms(family) ^ set(launched))
