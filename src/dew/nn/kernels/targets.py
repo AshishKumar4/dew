@@ -358,6 +358,10 @@ class Measured:
     """A tile copy into shared memory waited on, read from device memory past an L2 eviction (a tile walk's
     step's, `templates.cost.Chain`, `chained`): its fixed seconds and its seconds a byte. None where not
     measured."""
+    summed_walks: bool = False
+    """Whether a paired A/B on the part timed a grouped launch's exactly summed walks against its tensor-core
+    sums at every shape its pricing sums exactly, each within 5%, so an fp32 output at the default precision
+    sums exactly there where that prices no slower (`grouped_mosaic._Mosaic.sums_exactly`, row 15359)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -693,6 +697,13 @@ class GpuTarget:
         return None if part is None else part.launch
 
     @property
+    def summed_walks(self) -> bool:
+        """Whether a grouped fp32 output at the default precision may sum exactly on this part where that
+        prices no slower (`Measured.summed_walks`); False where no one measured it."""
+        part = self.part
+        return part is not None and part.summed_walks
+
+    @property
     def handoff_seconds(self) -> float | None:
         """A GPU-scope semaphore hand-off's seconds between two programs of one launch, measured on the
         part (`Measured.handoff`); None where no one measured it."""
@@ -858,7 +869,8 @@ TARGETS = {target.generation: target for target in (
                         # 5.17 ps a byte over 4 to 64 KiB (from L2, 203.1 ns and 5.06 ps;
                         # FS-4123-LATENCIES2-gh200).
                         'NVIDIA GH200 480GB': Measured(2.51e-6, 3.812e12, launch=0.86e-6, handoff=0.71e-6,
-                                                       loaded_clock=1.358e9, copy=(464.5e-9, 5.17e-12)),
+                                                       loaded_clock=1.358e9, copy=(464.5e-9, 5.17e-12),
+                                                       summed_walks=True),
                         'NVIDIA H200': Measured(2.81e-6, 4.617e12)},
               # PCIe Gen5 x16 (the H100 and H200 datasheets' 128 GB/s both ways, SXM, PCIe and NVL alike);
               # the GH200's NVLink-C2C to its Grace (the GH200 datasheet's 900 GB/s both ways).

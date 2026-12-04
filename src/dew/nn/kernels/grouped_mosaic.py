@@ -531,6 +531,26 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         walk = self._priced(ba, tile, target)
         return math.inf if walk is None else walk.seconds(tile.splits)
 
+    def sums_exactly(self, ba) -> bool:
+        """Whether a call that leaves its sums to the launch (an fp32 output at the default precision,
+        `grouped_matmul.gmm_call`) sums exactly: on a part where a paired A/B measured its exactly summed
+        walks (`GpuTarget.summed_walks`), wherever its exactly summed walk at its derived tile prices no
+        slower than its tensor-core sums' walk at theirs (`_walk_seconds`, each step as its family issues it,
+        `mosaic.Issuer.serial_sums`). Exact sums cost such a walk nothing and bring its fp32 sums within
+        check 1 of XLA's, whose ragged product sums each group apart (row 15359: a GH200's six-group
+        forward at 128 x 128, 2.09x XLA's error at tensor-core sums). A call given its tile (a config, a pin)
+        keeps the sums it was tiled for."""
+        target = self.launch_target()
+        if not target.summed_walks or self.config is not None:
+            return False
+        exact, plain = (type(ba)(ba.op, {**ba.arguments, 'exact_sums': summed}) for summed in (True, False))
+        if self.pinned(plain) is not None:
+            return False
+        summed, tensor = self.derived(exact, target), self.derived(plain, target)
+        if summed is None or tensor is None:
+            return False
+        return self._walk_seconds(exact, summed, target) <= self._walk_seconds(plain, tensor, target)
+
     def completed(self, ba, config):
         from .templates.gemm import producers
         if not isinstance(config, tiling.Tiles):
@@ -1363,7 +1383,8 @@ class MosaicGmm(_Mosaic):
                            stored=_stored_bytes(ba, rows, width), itemsizes=itemsizes,
                            multiprocessors=_multiprocessors(target),
                            step_seconds=pricing.step_seconds(unswapped, target, itemsizes, decoded,
-                                                             issued=ba.arguments['tokens'].dtype),
+                                                             issued=ba.arguments['tokens'].dtype,
+                                                             summed=bool(ba.arguments.get('exact_sums'))),
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target))
 
@@ -1838,7 +1859,8 @@ class MosaicTgmm(_Mosaic):
                            held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
                            stored=jnp.dtype(ba.arguments['out_dtype']).itemsize,
                            itemsizes=itemsizes, multiprocessors=_multiprocessors(target),
-                           step_seconds=pricing.step_seconds(tile, target, itemsizes, issued=tokens.dtype),
+                           step_seconds=pricing.step_seconds(tile, target, itemsizes, issued=tokens.dtype,
+                                                             summed=bool(ba.arguments.get('exact_sums'))),
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target))
 

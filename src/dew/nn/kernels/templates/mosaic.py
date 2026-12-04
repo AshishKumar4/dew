@@ -879,6 +879,13 @@ class Issuer[Accumulator](abc.ABC):
     (`persist`'s `summed`), each window's products in an accumulator of their own promoted into the running
     sum by an IEEE add: a step then needs no consumer issuing its products (`summed_apart`)."""
 
+    serial_sums: bool = False
+    """Whether an exactly summed walk outside its persist (no `sums_in_persist`) waits on each step's
+    products before adding their partial into its running sum in fp32 (`mosaic_gpu._walked_products`), so
+    the products overlap neither that add nor the next step's issue: its step is priced as its products
+    waited on, then the add (`pricing.step_seconds`'s `summed`). Stated only where a measurement shows it:
+    any other family's exactly summed step is priced as its tensor-core sums' step."""
+
     def tensor_columns(self, columns: int, accumulators: int, summed: bool = False) -> int:
         """The tensor memory columns a program's `accumulators` fp32 accumulators of `columns` columns each
         take (`targets.GpuTarget.tmem_columns` bounds them), exactly summed (`summed`, its windows'

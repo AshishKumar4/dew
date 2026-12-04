@@ -63,6 +63,11 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
     products_overlap = True
     in_flight = 1
     retires_register_products = True
+    # Each exactly summed step's products are waited on before their partial's add. On a GH200, 7 interleaved
+    # rounds each (H49, CUPTI), a tensor-bound walk's exact sums ran 1.22x its tensor-core sums' time
+    # (Qwen3-MoE's up forward, 128 x 192 against 128 x 256) and 1.38x (its down kernel gradient, 128 x 128
+    # against 128 x 256). Its walks bound by memory or by their launch ran 0.94-1.05x (row 15359).
+    serial_sums = True
 
     assembled = 26
     """The registers past an MMA's fp32 accumulator a thread's register target holds at least, whatever its
