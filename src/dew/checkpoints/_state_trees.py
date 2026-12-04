@@ -65,7 +65,7 @@ def _profile_record(profiles) -> dict[str, JSON]:
     """What a step records of the profiles it keeps (`Checkpoints.profile_metadata`): the updates each
     holder's averages have taken, one count, or under DiLoCo each group's, whose rejected updates are its
     own; and their relative standard deviations, every group's alike."""
-    from dew._coordination import collective_host
+    from dew.collective import collective_host
 
     # A group's clocks are on its own devices, which a pool's processes split.
     updates, stds = (np.asarray(value) for value in collective_host((profiles.updates, profiles.stds),

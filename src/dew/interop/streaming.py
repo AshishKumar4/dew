@@ -24,8 +24,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._coordination import read_home
 from dew._model_types import LAYER_SCALAR_COLLECTIONS
+from dew.collective import read_home
 from dew.distributed.pages import evict
 from dew.interop.unread import Stored, valued
 from dew.interop.weights import swapped
