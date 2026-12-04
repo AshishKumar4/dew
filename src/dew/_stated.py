@@ -99,6 +99,16 @@ def _stateless(value, at: str, again: Callable[..., JSON]) -> JSON | None:
     return ["stateless", again(kind, at=f"{at} (its type)")]
 
 
+def _quantized_class(value, at: str, again: Callable[..., JSON]) -> JSON | None:
+    """Qwix's quantized class of a model as Dew makes it (`dew.quantization.quantize_with`), which carries its
+    model's name and module: the classes it quantizes and what its methods trace under, its provider's kind
+    and its rules' spec; None for any other value."""
+    if not isinstance(value, type) or "_dew_quantized_trace" not in vars(value):
+        return None
+    return ["quantized class", again(value.__bases__, at=f"{at} (its bases)"),
+            again(vars(value)["_dew_quantized_trace"], at=f"{at} (its trace)")]
+
+
 def _named(value, at: str) -> list | None:
     """`value` as the name its module holds it under (a class, a module's function, a library's jitted one,
     a singleton), where it has one: its definition is its module's code, the process record's. None for a
@@ -117,10 +127,10 @@ def _named(value, at: str) -> list | None:
         return ["named", _coded(module, at), name]
     if isinstance(value, type) and str(getattr(source, "__file__", "")).endswith(".py"):
         # A class a Python module holds under no name of its own was made by a function under that name,
-        # one of however many it made: Qwix's quantized class of a model, its model's name and its provider
-        # and rules its own (two of them stated alike handed one served decoder's compiled arm to another's
-        # quantization, test_memory_composition's red). `NoneType` and an extension's classes stay their
-        # module's by name.
+        # one of however many it made (Qwix's quantized class of a model carries its model's: two of them
+        # stated alike handed one served decoder's compiled arm to another's quantization,
+        # test_memory_composition's red; Dew's own are stated by their trace above). `NoneType` and an
+        # extension's classes stay their module's by name.
         raise Unestablished(f"{at}: the class {module}.{name}, which its module holds under no name of its "
                             "own (made by a function)")
     return None
@@ -297,7 +307,7 @@ def _stated(value, at: str, known: Mapping[int, JSON], walking: tuple[int, ...])
         return ["logger", value.name]
     if isinstance(value, (types.FunctionType, type)) and _walked(value.__module__):
         return _own(value, at, known, walking)
-    if (wrapping := _wrapping(value, at, again)) is not None:
+    if (wrapping := _wrapping(value, at, again) or _quantized_class(value, at, again)) is not None:
         return wrapping
     if (named := _named(value, at)) is not None:
         return named
