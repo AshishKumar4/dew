@@ -505,7 +505,7 @@ def marked_sites(name: str, text: str) -> "dict[str, Mark]":
     staged = loaded(PARITY_STAGES).staged_units
     return {site: costs.Mark(staged(declared) if kind == "check1_shards" else declared, counts["per_task"],
                        line, declared, staged(counts.get("conditioning", 0)),
-                       counts.get("conditioning_per_task", 0))
+                       counts.get("conditioning_per_task", 0), kind == "check1_shards")
             for site, (kind, counts, line) in session.declared_marks(name, text).items()
             for declared in [counts[invocation.SHARDS[kind]]]}
 
@@ -697,7 +697,9 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         file = grading.owning(name)
         ran = executed.get(file, {"depends": None, "reads": [], "peak": None, "shares": 0, "pools": 0})
         why: list[str] = [*(ran.get("why") or ())]  # Each reason the row keeps no key, as its record says.
-        site = invocation.SITE.fullmatch(parsed_row(row_["name"])[2])  # a check-1 judge reads not as its site
+        # A check-1 judge reads not as its site; a site run inline (its row `inline`, running.py's
+        # `judging`) is its own process's run of every draw, read as any row's.
+        site = None if row_.get("inline") else invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
         read = (None if ran["depends"] is None or (site is not None and site["start"] is None) else
                 sorted({*ran["depends"], *(opened or ())}))
         if ran["depends"] is not None:
@@ -709,7 +711,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
             why += (["its task's watch of the checkout was blind"] if inputs_ is None
                     else [f"its task wrote its input {path}" for path in wrote[:6]])
             ran = {**ran, "depends": None if inputs_ is None or wrote else inputs_}
-        judged = site_inputs(python, row_["name"], ran["depends"])
+        judged = ran["depends"] if row_.get("inline") else site_inputs(python, row_["name"], ran["depends"])
         # A check-1 site's map task is never reused (ci.py's `unrun`): its inputs are its judge's, kept among
         # its artifacts (`site_inputs`), and a record of it is read by none (2026-11-25: ~196,000 a day).
         if site is not None and site["start"] is not None:

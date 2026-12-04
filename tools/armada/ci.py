@@ -446,11 +446,12 @@ planning = _sibling("planning")
     planning.stale_row,
     planning.unbaselined, planning.stale_cost, planning.sited, planning.afforded, planning.collect)
 running = _sibling("running")
-(targeted, task, told, TOLD_LINES, site_environment, asked, later_file, later_judged, stages_file,
- reused_rows, SIDECARS, task_files, ran_pytest, evidence_name, watched_pytest, unrun, unstarted,
+(targeted, task, told, TOLD_LINES, split_site, site_child, site_environment, asked, later_file, later_judged,
+ stages_file, reused_rows, SIDECARS, task_files, ran_pytest, evidence_name, watched_pytest, unrun, unstarted,
  epochs_first, Processes, RECORDS, PLAIN_RECYCLE_AT, ran_in_processes, graded_across, row_tests, tested,
  kept_records, INTERRUPTED, task_environment, reported_cases, read_json, read_text, untracked, restored) = (
-    running.targeted, running.task, running.told, running.TOLD_LINES, running.site_environment,
+    running.targeted, running.task, running.told, running.TOLD_LINES, running.split_site, running.site_child,
+    running.site_environment,
     running.asked, running.later_file, running.later_judged, running.stages_file, running.reused_rows,
     running.SIDECARS, running.task_files, running.ran_pytest, running.evidence_name,
     running.watched_pytest, running.unrun, running.unstarted, running.epochs_first, running.Processes,
