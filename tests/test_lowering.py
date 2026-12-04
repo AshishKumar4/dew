@@ -1,5 +1,7 @@
 """A training step lowered for a CUDA GPU on a host without one (`dew.training._lowering`)."""
 
+
+import json
 import math
 import os
 import sys
@@ -42,9 +44,6 @@ def _doubled(x):
                           interpret=not triton_runs(), name="doubled")(x)
 
 
-# The Triton kernels each Pallas kernel a selector can take lowers to, by their `pallas_call` names,
-# and the probe that runs them: an expert layer's forward and backward (`_experts_lowered`), a
-# Mamba-2 layer's (`_mamba2_lowered`), or a model step ("step").
 FAMILIES = {
     ('grouped_matmul', 'pallas'): ("experts", {"pallas_triton_ragged_dot", "tgmm_ragged_dot"}),
     ('rms_norm', 'pallas'): ("step", {"rms_norm_forward", "rms_norm_backward"}),
@@ -60,9 +59,11 @@ FAMILIES = {
         "chunk_cumsum_bwd")}),
 }
 
+
 GPUS = ['sm80', 'sm89', 'sm90', 'sm120']
 """The CUDA generations Dew's sessions take and its measured cells name: the A100's, the L4's, the H100's
 and the G4's."""
+
 
 GMM = 2 * 256 * 128 * 128
 """The multiply-adds of each grouped product of the step `_reported` lowers: forward, input and weight
@@ -289,9 +290,11 @@ PER_SHARD_STEPS = {"expert layer": _expert_layer_step, "rms norm": _norm_step, "
 """Each op whose kernels run per shard (row 1923, bible §7), its step at a number of rows. Each lane adds its
 ops here."""
 
+
 PER_SHARD_KERNELS = {"selective scan": ("selective_scan",), "packed recurrence": ("recurrence", "short_conv")}
 """The name prefixes of an op's own kernels, where its step launches others too (a layer's projections, the
 GEMM's)."""
+
 
 def _own_launches(lowered: jax.stages.Lowered, prefixes: tuple[str, ...] = ("",)) -> list:
     """The Pallas launches of `lowered` (`kernel_calls`, each a compile compiles) whose kernel's name starts
@@ -801,9 +804,6 @@ def test_a_batchs_token_layout_split_over_its_tokens_compiles_no_loop_a_token():
     assert not loops, loops
 
 
-# ------------------------------------------------------------------ a TPU topology, compiled ahead here
-
-
 def _topology_trainer(topology: str, checkpoints=None):
     """A tiny Llama's language-model trainer over the TPU `topology`'s compile-only devices
     (`compile_only_tpus`), its state sharded whole over them."""
@@ -830,6 +830,7 @@ def _topology_ahead(topology: str):
     return compile_ahead(trainer, {"text": np.zeros((trainer.device_mesh.devices.size, 65), np.int32)})
 
 
+@pytest.mark.usefixtures("libtpu_shared")
 def test_a_step_compiles_ahead_here_for_a_tpu_topology_and_states_each_devices_memory(tmp_path):
     """A run's step compiles ahead on this CPU host for a TPU topology it is not running on, its mesh
     built over the topology's devices (`compile_only_tpus`, `jax.experimental.topologies`), as MaxText's
@@ -851,3 +852,91 @@ def test_a_step_compiles_ahead_here_for_a_tpu_topology_and_states_each_devices_m
         loaded.loaded()
 
 
+class _Placed:
+    """A reader of token rows that keeps its place (`get_state`) and has no `close`, noting in `read`
+    each place it reads a batch at."""
+
+    def __init__(self, read: list[int]):
+        self.at, self.read = 0, read
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.read.append(self.at)
+        self.at += 1
+        return {"text": np.full((4, 65), self.at % 256, np.int32)}
+
+    def get_state(self):
+        return json.dumps(self.at).encode()
+
+    def set_state(self, state):
+        self.at = json.loads(state)
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.usefixtures("libtpu_shared")
+def test_a_resumed_run_compiles_ahead_for_a_tpu_topology_where_its_checkpoint_left_it(tmp_path):
+    """A run trained a step here and compiled ahead for a TPU topology from its checkpoint
+    (`AheadTarget.compiled`) compiles the step its resume takes: its stream, a reader with no `close`,
+    reads its first batch from the checkpoint's position, not the start, at the rung its checkpoint
+    records, and nothing is placed on the topology's devices (train 325's review of ledger 2551)."""
+    import optax
+
+    from dew.checkpoints import Checkpoints
+    from dew.data.dataset import Loader
+    from dew.nn.backbones import CausalTransformer
+    from dew.objectives.lm import LMObjective
+    from dew.training import Layout, Trainer
+    from dew.training.targets import AheadTarget
+
+    read: list[int] = []
+    data = Loader(train=lambda partition: _Placed(read), val=None, batch=4, records=None)
+    model = CausalTransformer(vocab_size=256, num_layers=2, num_heads=4, emb_features=128, mlp_features=256,
+                              dtype=jnp.bfloat16)
+    here = Trainer(LMObjective(model, 64), optax.adamw(1e-4), key=jax.random.key(0),
+                   mesh=Mesh(np.asarray(jax.devices()[:4]), ("fsdp",)),
+                   advanced=TrainerAdvanced(layout=Layout(min_shard=1)),
+                   checkpoints=Checkpoints(str(tmp_path / "run")))
+    here.fit(data, steps=1, checkpoint_every=1)
+    assert read[0] == 0
+    read.clear()
+    target = AheadTarget("v5e:2x2", 4, str(tmp_path / "step.dew-aot"))
+    resumed = _topology_trainer("v5e:2x2", checkpoints=Checkpoints(str(tmp_path / "run")))
+    ended = target.compiled(resumed, data, steps=2)
+    assert read and read[0] == 1
+    assert ended.ahead.plan is not None and ended.ahead.devices == 4
+
+
+@pytest.mark.usefixtures("libtpu_shared")
+def test_a_topology_compile_writes_the_persistent_cache_and_compiles_again_past_its_entry(
+        tmp_path, monkeypatch):
+    """A TPU topology's compile ahead with the persistent cache on writes its executable's entry, keyed by
+    the topology, for a process of its devices to read, and a second compile ahead of the same step in this
+    process compiles again past it: a compile-only client reads no entry back, as it has no device to load
+    one onto (Dew's JAX build, post75), where reading one failed ("PjRtCompiler must be constructed with a
+    Client") and each compile ahead ran with the cache turned off."""
+    from jax.experimental.compilation_cache import compilation_cache
+
+    from dew._cache import enable_compilation_cache
+    from dew.training.ahead import compile_ahead
+
+    monkeypatch.setenv("XLA_FLAGS", os.environ.get("XLA_FLAGS", ""))
+    settings = ("jax_compilation_cache_dir", "jax_enable_compilation_cache",
+                "jax_persistent_cache_min_compile_time_secs", "jax_persistent_cache_min_entry_size_bytes")
+    previous = {name: getattr(jax.config, name) for name in settings}
+    try:
+        jax.config.update("jax_enable_compilation_cache", val=True)
+        enable_compilation_cache(str(tmp_path / "cache"))
+        compilation_cache.reset_cache()
+        trainer = _topology_trainer("v5e:2x2")
+        rows = np.zeros((trainer.device_mesh.devices.size, 65), np.int32)
+        before = set((tmp_path / "cache").iterdir())
+        assert compile_ahead(trainer, {"text": rows}).executable
+        written = set((tmp_path / "cache").iterdir()) - before
+        assert written
+        assert compile_ahead(trainer, {"text": rows}).executable
+    finally:
+        for name, value in previous.items():
+            jax.config.update(name, val=value)
+        compilation_cache.reset_cache()

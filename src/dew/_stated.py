@@ -442,8 +442,13 @@ def _computed(value, at: str, again: Callable[..., JSON]) -> JSON | None:
         return program
     if isinstance(value, PjitFunction):
         # A library's jitted function its module names (`jax.nn.silu`) is that name, as the library's code
-        # is its version's; one wrapping the user's code is what it wraps, with its options.
-        if not _sources.hand_written(value.__wrapped__, _walked) and (named := _named(value, at)) is not None:
+        # is its version's; one wrapping the user's code is what it wraps, with its options. One that records
+        # no function it wraps (JAX 0.12.2's jit of a callable that is no function) states nothing: a test's
+        # arm closing over one is its own (main 83c622ee9: test_multimodal_model's trainer step).
+        wrapped = getattr(value, "__wrapped__", None)
+        if wrapped is None:
+            raise Unestablished(f"{at}: a jitted {type(value).__qualname__} recording no function it wraps")
+        if not _sources.hand_written(wrapped, _walked) and (named := _named(value, at)) is not None:
             return named
         return _jitted(value, at, again)
     return None
