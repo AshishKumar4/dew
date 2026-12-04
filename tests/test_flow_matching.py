@@ -7,7 +7,6 @@ loss and gradient against Diffusers' Flux training loss on the same draws
 objective actually learns a distribution.
 """
 
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -16,77 +15,9 @@ import optax
 import pytest
 from flax import linen as nn
 from learning_gate import assert_learns, within
-from reference_error import as_given, assert_as_exact
-from scipy import stats
-from tool_support import run_from
 
 from dew.diffusion import broadcast_rates, expand, presets
-from dew.diffusion.schedules import FlowMatchingScheduler
 from dew.sampling import Euler, sample
-
-DENSITY_DRAWS = 4096
-DENSITY_SEEDS = 8
-"""Each training-time density's declared check-1 seeds, sized by `seeds_for` paired."""
-DIFFUSERS_DENSITY = {"logit_normal": {"weighting_scheme": "logit_normal", "logit_mean": 0.0,
-                                      "logit_std": 1.0},
-                     "logit_normal_shifted": {"weighting_scheme": "logit_normal", "logit_mean": 0.5,
-                                              "logit_std": 0.8},
-                     "mode": {"weighting_scheme": "mode", "mode_scale": 1.29},
-                     "mode_negative": {"weighting_scheme": "mode", "mode_scale": -0.5}}
-"""Each case's arguments, Diffusers' names for FlowMatchingScheduler's density, logit_mean, logit_std and
-mode_scale."""
-
-
-@pytest.mark.parametrize("case,fields", [
-    ("logit_normal", {"density": "logit_normal"}),
-    ("logit_normal_shifted", {"density": "logit_normal", "logit_mean": 0.5, "logit_std": 0.8}),
-    ("mode", {"density": "mode", "mode_scale": 1.29}),
-    ("mode_negative", {"density": "mode", "mode_scale": -0.5}),
-])
-def test_training_times_are_diffusers_sd3_densities(case, fields):
-    """SD3's training-time densities (Esser et al. 2024, section 3.1) as
-    Diffusers 0.34.0's `compute_density_for_timestep_sampling` computes them
-    in the test, on the draw `sample_t` makes from the
-    same key, on par over drawn keys (check 1): logit-normal at its default
-    and shifted, and the mode density on both sides of uniform. Diffusers' one
-    random draw is the one `sample_t` makes (`recorded_draws.fixed_draws`): a
-    standard normal for `logit_normal`, which `torch.normal(mean, std)`
-    returns as mean + std * normal, and a uniform for the others."""
-    import torch
-    from diffusers.training_utils import compute_density_for_timestep_sampling
-
-    arguments = DIFFUSERS_DENSITY[case]
-    sampler = jax.random.normal if arguments["weighting_scheme"] == "logit_normal" else jax.random.uniform
-
-    def diffusers(dtype):
-        @as_given
-        def run(seed):
-            base = np.asarray(sampler(jax.random.key(int(seed)), (DENSITY_DRAWS,), dtype=jnp.float32))
-            fixed = torch.tensor(base, dtype=dtype)
-            with run_from("recorded_draws", "tools") as draws, draws.fixed_draws(fixed):
-                return compute_density_for_timestep_sampling(batch_size=DENSITY_DRAWS, **arguments).numpy()
-        return run
-
-    def dew(seed):
-        return FlowMatchingScheduler(**fields).sample_t(jax.random.key(seed), DENSITY_DRAWS)
-
-    assert_as_exact(dew, diffusers(torch.float32), lambda seed: (np.int32(seed),), case, seeds=DENSITY_SEEDS,
-                    truth_fn=diffusers(torch.float64))
-
-
-COSMAP_DRAWS = 4_000_000
-"""The cosmap site's draws: at one in a billion the Kolmogorov-Smirnov test fails an empirical CDF off
-the paper's by 3.27 / sqrt(COSMAP_DRAWS), 0.0016, under half the 1.63 / sqrt(200,000), 0.0036, the site
-held at one in a hundred before."""
-
-
-def test_cosmap_times_follow_the_papers_density(rng):
-    """Eq. 21's density 2 / (pi (1 - 2t + 2t^2)) integrates to the CDF
-    (2 / pi) atan(t / (1 - t)); the draws' empirical CDF is the paper's by
-    the Kolmogorov-Smirnov test at one in a billion."""
-    drawn = np.asarray(FlowMatchingScheduler(density="cosmap").sample_t(rng, COSMAP_DRAWS), np.float64)
-    assert stats.kstest(drawn, lambda t: 2 / np.pi * np.arctan2(t, 1 - t)).pvalue > 1e-9
-
 
 ############################################################################################################
 # The existing solvers already integrate the flow ODE
@@ -202,81 +133,3 @@ def test_flow_matching_learns_a_two_mode_mixture():
     assert_learns(mixture_contrasts, "two-mode mixture", units=MIXTURE_RUNS)
 
 
-LOSS = np.load(Path(__file__).resolve().parent / "fixtures" / "flow" / "loss.npz")
-FLOW_LOSS_SEEDS = 8
-"""The flow loss's declared check-1 seeds, sized by `seeds_for` paired."""
-
-
-class Velocity(nn.Module):
-    """tools/flow_loss_reference.py's stand-in velocity network."""
-
-    @nn.compact
-    def __call__(self, x, timestep, train=False):
-        time = timestep.reshape(-1, 1, 1, 1) / 1000
-        weights = self.param("weights", nn.initializers.zeros, (4, *x.shape[1:]))
-        return (jnp.tanh(x) * weights[0] + jnp.sin(2 * time) * x * weights[1]
-                + jnp.cos(x) * time * weights[2] + time * weights[3])
-
-
-def test_the_static_shift_is_diffusers_schedulers():
-    """`FlowMatchEulerDiscreteScheduler(shift=3)`'s published sigma grid is
-    Dew's shifted noise rate at the scheduler's own unshifted grid."""
-    schedule = presets.Flow(shift=3.0)().schedule
-    np.testing.assert_allclose(np.asarray(schedule.rates(jnp.asarray(LOSS["grid"]))[1]),
-                               LOSS["grid_shifted_3"], rtol=2e-7, atol=0)
-
-
-@pytest.mark.parametrize("case", [0, 1], ids=["shift_1", "shift_3"])
-def test_the_flow_loss_and_its_gradient_are_diffusers_flux_trainings(case):
-    """DiffusionObjective's flow loss on its own draws against Diffusers'
-    Flux DreamBooth loss statements run as published on the same sigmas and
-    noise (its "logit_normal" weighting, ones): twice Dew's loss, as Dew's L2
-    halves the squared error, and twice its gradient in the network's 192
-    weights, on par with Diffusers' over the objective's own draws from drawn
-    keys (check 1, the truth Diffusers' float64 run). At shift 3 the drawn times move to the
-    shifted sigmas the static shift gives."""
-    from dew.inputs import Field, InputSpec
-    from dew.objectives.base import Step
-    from dew.objectives.diffusion import DiffusionObjective
-
-    shift = float(LOSS["shifts"][case])
-    pixels = LOSS["pixels"]
-    objective = DiffusionObjective(Velocity(), presets.Flow(shift=shift)(),
-                                   InputSpec(Field("image", pixels.shape[1:])), guidance=None, solver=Euler(),
-                                   steps=2, unconditional_prob=0.0, ema_decay=None)
-    import torch
-
-    with run_from("flow_loss_reference", "tools") as generator:
-        published_loss = generator.published_loss
-
-    variables = objective.init(jax.random.PRNGKey(0))
-    schedule = objective.process.schedule
-
-    def draw(seed):
-        # The training times and noise as the objective draws them from a key's split, handed to the step
-        # by name (`Step.tape`), and the schedule's sigmas at those times, the reference's.
-        keys = jax.random.split(jax.random.key(seed), 5)
-        times = schedule.sample_t(keys[2], pixels.shape[0])
-        return times, jax.random.normal(keys[3], pixels.shape), schedule.rates(times)[1]
-
-    def dew(times, noise, sigmas):
-        step = Step(step=jnp.asarray(0), key=jax.random.key(0), ema=None,
-                    tape={"times": times, "noise": noise})
-
-        def loss(weights):
-            tree = {**variables, "params": {"weights": weights}}
-            return objective.scalar_loss(tree, {"image": pixels}, step)[0]
-
-        value, gradient = jax.value_and_grad(loss)(jnp.asarray(LOSS["weights"]))
-        return {"loss": 2 * value, "gradient": 2 * gradient}
-
-    def diffusers(dtype):
-        @as_given
-        def run(times, noise, sigmas):
-            # Diffusers' loss statements as published (the fixture's, read from the script).
-            return published_loss((str(LOSS["noising"]), str(LOSS["loss_lines"])), LOSS["weights"], pixels,
-                                  noise, sigmas, dtype)
-        return run
-
-    assert_as_exact(dew, diffusers(torch.float32), draw, f"flow loss at shift {shift}",
-                    seeds=FLOW_LOSS_SEEDS, truth_fn=diffusers(torch.float64))

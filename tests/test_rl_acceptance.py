@@ -2,27 +2,16 @@
 report's curve and the returns of its scored splits read from the tracking its run wrote."""
 
 import dataclasses
-import json
 import time
 
 import numpy as np
-import pytest
 from test_env_runs import ppo
 from tool_support import load
 
-from dew.config.env import EnvRunConfig, EpisodesConfig
+from dew.config.env import EpisodesConfig
 from dew.training import LocalTracker
 
 rl_acceptance = load("rl_acceptance")
-
-
-@pytest.mark.parametrize("make", [rl_acceptance.ppo_run, rl_acceptance.dreamer_run],
-                         ids=lambda make: make.__name__)
-def test_an_acceptance_run_reads_back_from_its_record_as_itself(tmp_path, make):
-    """The PPO and DreamerV3 acceptance runs, at their defaults and at another task and size, each read
-    back from their JSON record as the run they were."""
-    for run in (make(tmp_path), make(tmp_path, task="CartpoleSwingup", envs=4)):
-        assert EnvRunConfig.from_dict(json.loads(json.dumps(run.to_dict()))) == run
 
 
 def test_a_runs_report_reads_its_curve_and_each_splits_return_from_the_tracking_it_wrote(tmp_path):

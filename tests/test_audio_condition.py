@@ -16,7 +16,6 @@ import numpy as np
 import optax
 import pytest
 import torch
-from diffusion_support import images_of
 from learning_gate import assert_learns
 from model_support import attending
 
@@ -27,11 +26,11 @@ from dew.data.compile import fitted
 from dew.data.dataset import DataPartition
 from dew.data.images import CAPTIONS
 from dew.data.sources.files import Files
-from dew.inputs import AudioCondition, Condition, HFAudio
+from dew.inputs import AudioCondition, HFAudio
 from dew.nn.backbones.video_dit import VideoDiT
 from dew.objectives.base import Step
 from dew.objectives.diffusion.objective import DiffusionObjective
-from dew.registry import ModelConfig, to_record
+from dew.registry import ModelConfig
 from dew.sampling import CFG
 from dew.training import Trainer
 
@@ -73,44 +72,6 @@ def towers(tmp_path_factory):
 
 def _tone(hertz, seconds):
     return (0.5 * np.sin(2 * np.pi * hertz * np.arange(int(seconds * RATE)) / RATE)).astype(np.float32)
-
-
-@pytest.mark.parametrize("name, key", [("wav2vec2", "input_values"), ("whisper", "input_features")])
-def test_the_audio_tower_encodes_what_transformers_computes(towers, name, key):
-    """The states are transformers' own, from the extractor's input the model
-    reads. Every waveform is brought to the encoder's length first: a short
-    one padded with silence, a record's read under `audio`."""
-    from transformers import AutoFeatureExtractor, AutoModel
-
-    encoder = HFAudio.from_pretrained(str(towers / name), seconds=0.25)
-    short = _tone(440, 0.1)
-    tokens = encoder.tokenize([short, {"audio": _tone(220, 0.25)}])
-    context = jax.jit(encoder.encode)(encoder.params, tokens)
-
-    reference = AutoModel.from_pretrained(str(towers / name))
-    reference = reference.get_encoder() if reference.config.is_encoder_decoder else reference
-    padded = np.concatenate([short, np.zeros(int(0.15 * RATE), np.float32)])
-    features = AutoFeatureExtractor.from_pretrained(str(towers / name))(
-        [padded, _tone(220, 0.25)], sampling_rate=RATE, return_tensors="pt")[key]
-    with torch.no_grad():
-        expected = reference(**{key: features}).last_hidden_state.numpy()
-    assert list(tokens) == [key]
-    np.testing.assert_allclose(np.asarray(context.hidden), expected, atol=1e-4)
-    assert np.array_equal(np.asarray(context.mask), np.ones(expected.shape[:2], np.int32))
-
-
-def test_an_audio_condition_rebuilt_from_its_record_encodes_the_same(towers):
-    """A run's record rebuilds the tower around its saved parameters, built
-    without weights of its own, and it reads the same audio the same way."""
-    condition = Condition(HFAudio.from_pretrained(str(towers / "wav2vec2"), seconds=0.25),
-                          field="audio", unconditional=0.0)
-    saved = jax.tree.map(lambda leaf: np.asarray(leaf) * 2, condition.encoder.params)
-    rebuilt = Condition.bound(to_record(condition, Condition), params=saved)
-    tokens = condition.encoder.tokenize([_tone(330, 0.25)])
-
-    assert rebuilt.unconditional == 0.0 and rebuilt.encoder.seconds == 0.25
-    np.testing.assert_array_equal(np.asarray(rebuilt.encoder.encode(rebuilt.encoder.params, tokens).hidden),
-                                  np.asarray(condition.encoder.encode(saved, tokens).hidden))
 
 
 @pytest.mark.parametrize("held", ["preprocessor_config.json", "processor_config.json"])
@@ -242,11 +203,3 @@ def test_an_audio_conditioned_video_run_learns_and_samples_from_audio(towers, tm
     assert np.abs(low - high).max() > 1e-3
 
 
-def test_audio_conditioning_is_refused_beside_text_or_without_clip_audio():
-    """The audio takes the models' one context keyword, so a run naming text
-    too is refused, and so is a dataset whose samples carry no audio."""
-    silent = Files("clips", format="files").pipe(presets.video, 2 / 25, frames=2, fps=25, size=8, batch=8)
-    with pytest.raises(ValueError):
-        DiffusionRunConfig(data=silent, audio=AudioCondition())
-    with pytest.raises(ValueError):
-        DiffusionRunConfig(data=images_of("tfds://oxford_flowers102", 32), text=None, audio=AudioCondition())

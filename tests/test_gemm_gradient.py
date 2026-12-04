@@ -145,7 +145,7 @@ def test_a_dense_kernel_gradient_with_a_prologue_lowers_for_an_a100(rows):
     def scaled(stage, scale):
         return (stage * scale).astype(stage.dtype)
 
-    tiles = tiling.Tiles(128, 64, 32, 3, 1, warpgroups=2, family="mma.sync")
+    tiles = tiling.Tiles(128, 128, 32, 3, 1, warpgroups=2, family="mma.sync")
 
     def dw(x, dy, scale):
         return mosaic_gpu.tgmm(x, dy, jnp.asarray([rows], jnp.int32), tiles=tiles, out_dtype=jnp.float32,
@@ -153,7 +153,7 @@ def test_a_dense_kernel_gradient_with_a_prologue_lowers_for_an_a100(rows):
                                prologue_operands=(scale,), prologue_axes=(("depth",),))
 
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
-    operands = bf16((rows, 128)), bf16((rows, 64)), jax.ShapeDtypeStruct((128,), jnp.float32)
+    operands = bf16((rows, 128)), bf16((rows, 128)), jax.ShapeDtypeStruct((128,), jnp.float32)
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
     with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
         jax.jit(dw).trace(*operands).lower(lowering_platforms=("cuda",))

@@ -899,10 +899,13 @@ Status is each row's highest qualification on base/kernels as of 766585d2bc (row
 | 30 | A frozen bfloat16 matrix's lossless 13-bit window (row 5387) | `formats.Bf16Window` (each column's 128-deep group a base exponent and four exact escapes, each weight its sign, mantissa and a 4-bit offset of a 15-binade window) + `gemm.window_product` (`MosaicWindowPackedGmm`: its three sixteen-word blocks a group and its meta halves, `gmm`'s `scales`, streamed in 256-deep steps, each stage decoded in place by `formats.window_bits`, one decode with the whole-matrix one, which unpacks its planes by shifts and reshapes alone; selector `window`, measured `M-NG-49`, row 13647; a launch reads its planes whole, so planes placed across devices take XLA's decoded product, row 13724) | every weight its bits again, signed zeros, subnormals and escapes among them; bf16 rows, each product exact, fp32 sums rounded once; a staged matrix alone (a swapped call's rows stream no columns' meta); frozen, its gradient the rows' through the decoded matrix | built + interpreted check (`test_bf16_window.py`), every order (`test_contracts_gemm.py`); native and timing pending M-NG-49 |
 
 On the dense paired path, a rung explicitly retaining the gated product without recomputing gate or up feeds its rounded rows
-straight to down. Down dW reads those rows and plain down dX writes their cotangent. The paired producer's
-pullback reads its saved gate and up; inference stores neither. Without that explicit request, including a
-decoder with no local remat inside an outer checkpoint, keep the formed-operand path. No existing preset saves the
-extra hidden residual. Grouped epilogues keep their row-and-column-local VJP and zero unrouted tails. A scatter
+straight to down. At Ampere's ordinary unclamped SwiGLU rung, the wide candidate uses its packed
+SwiGLU VJP on interleaved column runs and plain dense projection derivatives. For the paired producer,
+down dW reads its hidden rows and plain down dX writes their cotangent. The paired producer's
+pullback reads its saved gate and up; inference stores neither. At the ordinary unclamped rung, the paired
+producer can expose gate and up to the usual SwiGLU and plain down, preserving their checkpoint names
+and leaving the activation's saved values and pullback to SwiGLU. Rungs recomputing individual values
+keep the formed-operand path. Grouped epilogues keep their row-and-column-local VJP and zero unrouted tails. A scatter
 changes the cotangent's row order, not the kept operand's; dW still pairs them in expert order. The apart
 and wide forms mark the same down input. A recipe keeping only quantized tiles in registers takes its
 separate projections when a policy explicitly requests a materialized gated residual. The Ampere `wide`
