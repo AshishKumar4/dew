@@ -197,6 +197,10 @@ print(json.dumps({"digest": digest, "kept": sorted(os.listdir(kept)) if os.path.
 """
 
 
+OWN = {"DEW_CODE_DIR": ""}
+"""A process keeping its closures beside its own compilation cache, whatever directory the run shares."""
+
+
 KEPT_AGAIN = """
 import json, sys
 from dew._code import code_digest
@@ -217,7 +221,8 @@ def test_a_kept_closure_is_walked_again_where_a_lookup_it_made_finds_another_fil
     communicators.write_text(communicators.read_text() + "\nfrom dew import _guarded\n")
 
     def digest() -> str:
-        return fresh(KEPT_AGAIN, source=tree, platforms="cpu", cache_dir=tmp_path / "xla")
+        # Kept beside its own cache, not a directory the run shares (`DEW_CODE_DIR`): its tree is its own.
+        return fresh(KEPT_AGAIN, source=tree, platforms="cpu", cache_dir=tmp_path / "xla", variables=OWN)
 
     first = digest()
     (tree / "dew" / "training" / "rungs.py").write_text((tree / "dew" / "training" / "rungs.py").read_text()
@@ -236,9 +241,9 @@ def test_a_closure_is_kept_beside_the_compilation_cache_and_an_unwritable_one_ke
     writable, refusing = tmp_path / "xla", tmp_path / "refusing"
     refusing.mkdir()
     (refusing / "dew-code").write_text("a file, no directory")
-    first = fresh(KEPT, platforms="cpu", cache_dir=writable)
-    again = fresh(KEPT, platforms="cpu", cache_dir=writable)
-    refused = fresh(KEPT, platforms="cpu", cache_dir=refusing)
+    first = fresh(KEPT, platforms="cpu", cache_dir=writable, variables=OWN)
+    again = fresh(KEPT, platforms="cpu", cache_dir=writable, variables=OWN)
+    refused = fresh(KEPT, platforms="cpu", cache_dir=refusing, variables=OWN)
     assert len(first["kept"]) == 1 and first["logged"] == [] and again == first
     assert refused["digest"] == first["digest"]
     assert len(refused["logged"]) == 1 and "not kept" in refused["logged"][0], refused
