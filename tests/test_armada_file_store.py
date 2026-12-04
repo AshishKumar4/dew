@@ -9,8 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.armada import r2
-from tools.armada import trim_file_store as janitor
+from tools.armada import r2, trim_file_store as janitor
 from tools.armada.r2 import FileStore
 
 
@@ -113,7 +112,7 @@ def test_long_keys_and_literal_path_components_round_trip_without_aliasing(tmp_p
 def test_trim_waits_for_every_reader_to_finish_after_supersession(tmp_path):
     store = FileStore(tmp_path)
     store.put("row/k", b"first full value")
-    _, first = store.current("row/k")
+    first = store.current("row/k")[1]
     reader_began = time.time()
     with first.open("rb") as reader:
         for value in (b"second", b"third", b"current"):

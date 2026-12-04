@@ -151,7 +151,7 @@ def dew_inputs(dtype, inputs):
 
 def unet_output(dtype, inputs) -> dict:
     variables, x, noise, text = dew_inputs(dtype, inputs)
-    return {"output": jnp.moveaxis(dew_model().apply(variables, x, noise, text), -1, 1)}
+    return {"output": jnp.moveaxis(dew_model().bind(variables)(x, noise, text), -1, 1)}
 
 
 def trained(dtype, inputs) -> dict:
@@ -167,7 +167,7 @@ def trained(dtype, inputs) -> dict:
     state = optimizer.init(params)
 
     def loss(params):
-        output = model.apply({**variables, "params": params}, x, noise, text)
+        output = model.bind({**variables, "params": params})(x, noise, text)
         return jnp.sum(output * probe), output
 
     found = {}
