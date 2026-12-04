@@ -94,6 +94,10 @@ def pytest_configure(config):
     filled one, 2026-10-31). A run that names its marks, an empty expression included, chooses. And a run that
     runs tests installs the shared compilation cache, before its collection restores the first bundle."""
     global _remote
+    if (artifacts := os.environ.get("ARMADA_ARTIFACTS")) and not config.option.collectonly:
+        from compile_accounting import CompileAccounting
+
+        config.add_cleanup(CompileAccounting(Path(artifacts) / "pytest-compiles").finish)
     if not _marks_named(config):
         config.option.markexpr = load("invocation", "tools/armada").SELECTION[1]
     # On armada, where each task's container starts cold, a cache the tasks share (its bundles keyed by the
