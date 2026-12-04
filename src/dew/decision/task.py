@@ -101,7 +101,6 @@ if TYPE_CHECKING:
     from dew.distributed.placement import Layout as Placement, MeshSpec
     from dew.interop.layouts import Unwritable
     from dew.interop.releases import ReleasePlan
-    from dew.nn.numerics import Numerics
 
 TASK_FILE = "decide.json"
 """The file `Decide.save` writes into a run: its calibration, budget and name."""
@@ -521,8 +520,8 @@ class Decide(SavedRunTask, InItsForm):
         over one copy of its state where the release states no sharing and its backbone and head read each
         question as its own row (`shared_for`), as a task built in code does; a layout that states its
         sharing (a question a row among them) keeps it, and a run trained from the release lays its rows
-        out as the release states them (`released`, `declared`). Served a question a row, a 27B peer panel
-        read 84.0M input tokens where one copy of its state read 23.2M (row 15393)."""
+        out as the release states them (`released`, `declared`): served a question a row, a request reads
+        its state once a question (row 15393)."""
         task = cls.released(bundle, name=name)
         return replace(task, variables=_served(task.model, task.variables, owned=owned), derives_sharing=True)
 
@@ -664,8 +663,7 @@ class Decide(SavedRunTask, InItsForm):
 
     @classmethod
     def averaged(cls, runs: Sequence[str], *, step: int | str | None = None, ema: bool | None = None,
-                 calibrate_on: "Iterable[Example | Mapping[str, object]] | Reader | None" = None,
-                 precision: "Numerics | None" = None) -> Self:
+                 calibrate_on: "Iterable[Example | Mapping[str, object]] | Reader | None" = None) -> Self:
         """The task over `runs`' weights as any runs average (`dew.checkpoints.averaged`: their fp32
         mean, each run's at `step`, its latest where None, `SavedRun.at`, and `ema` as `from_run`
         reads them, a LoRA
@@ -675,8 +673,8 @@ class Decide(SavedRunTask, InItsForm):
         The runs are one task's: their recorded settings (`DecideSettings`: head, layout, tokenizer,
         special tokens, processor and context encoder) the same; a run whose settings differ is
         refused (`dew.checkpoints.NotOneModel`, the soup's one refusal), naming them. Whatever numerics
-        each trained under, their weights average in fp32 (`averaged_pinned`), and the average serves
-        under `precision`, the first run's where None (`SavedRun.formed`). The widths a pass pads to are no
+        each trained under, their weights average in fp32 (`averaged_pinned`), and the average serves under
+        the first run's (`SavedRun.formed`): `runs`' order states it. The widths a pass pads to are no
         part of the weights: the
         average's are the widest any run recorded, None where none recorded one. The task's `weights`
         record each run's directory, step and whether its average was read, so it is no one run's:
@@ -707,8 +705,6 @@ class Decide(SavedRunTask, InItsForm):
         task = cls._recorded(runs[0], recorded[0], average.model.build(), average.variables,
                              Weights(average.runs[0][1], ema=False, averaged=average.runs), None)
         task = pinned[0].formed(replace(task, variables=_served(task.model, task.variables)))
-        if precision is not None:
-            task = replace(task, precision=precision)
         # A pass's question slots are its windows' (`pass_shapes`); the runs' widest options pad its
         # questions.
         widest = max((own.options for own in settings if own.options is not None), default=None)
@@ -1019,15 +1015,18 @@ class Decide(SavedRunTask, InItsForm):
         the program its serving calls read is keyed by, and compiled by XLA at once with the others
         (`dew.nn.kernels.options.compiled_together`). Where the budget declares no options (`Budget`), a
         pass's own decide its program, which it compiles as it comes, and none is compiled here."""
+        return self._compiled(variables, self.pass_shapes if rows is None else self.planned_shapes(rows))
+
+    def _compiled(self, variables: Variables | None, shapes: Sequence[PassShape]) -> tuple[PassShape, ...]:
+        """`compile_scoring` of `shapes`: each text pass's program at them, compiled together, those the
+        probe fits; the shapes compiled, none where the budget declares no options."""
         if self.budget.options is None:
             return ()
         mesh = mesh_of(self.variables if variables is None else variables)
-
         # A layout that keeps a schema whole lays the probe out past a window, or its schema past the
         # context, too small for it, and those shapes compile on their first pass.
         fits_context = self.context_length is None or all(
             len(row.context or ()) <= self.context_length for row in self._probe)
-        shapes = self.pass_shapes if rows is None else self.planned_shapes(rows)
         held = tuple(shape for shape in shapes
                      if fits_context and shape.length >= max(len(row.tokens) for row in self._probe))
         with contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh), compiled_together():
@@ -1494,22 +1493,29 @@ class Decide(SavedRunTask, InItsForm):
 
         A server over it compiles every text pass's program up front (`ScoringServer.from_task`,
         `pass_shapes`), as unknown online traffic may take any; one of a known offline workload, `known`'s
-        bodies in the order it submits them, compiles the shapes their passes take (`planned_shapes`)
-        alone: a 27B scoring job compiled the nine of the default ladder, about 25 minutes (row 15396)."""
+        bodies in the order it submits them to a server taking every waiting request, compiles the shapes
+        their text passes take (`planned_shapes`, each run of text bodies between bodies of images, whose
+        passes take no text) alone, not the whole ladder (row 15396)."""
         if strict and details:
             raise ValueError("strict answers hold Jev's fields alone, so they carry no details")
         held = WireScoring(self._weightless, details=details, strict=strict, whole=whole)
         if known is None:
             return held, self.variables
-        # Each known body's text rows as the server admits them, through an admission of their own (the
-        # server's `counts` its own submissions'); a body it refuses takes no pass, so it holds no shape.
-        rows = []
+        # Each known body's rows as the server admits them, through an admission of their own (the server's
+        # `counts` its own submissions'); a body it refuses takes no pass, so it holds no shape.
+        runs: list[list[Encoded]] = [[]]
         for body in known:
             try:
-                rows.extend(row.encoded for row in held.admit(body).rows if row.media is None)
+                admitted = held.admit(body).rows
             except ValueError:
                 continue
-        fresh = WireScoring(self._weightless, details=details, strict=strict, whole=whole, known=tuple(rows))
+            if any(row.media is not None for row in admitted):
+                runs.append([])
+            else:
+                runs[-1].extend(row.encoded for row in admitted)
+        taken = {shape for rows in runs if rows for shape in self.planned_shapes(rows)}
+        shapes = tuple(shape for shape in self.pass_shapes if shape in taken)
+        fresh = WireScoring(self._weightless, details=details, strict=strict, whole=whole, known=shapes)
         return fresh, self.variables
 
     def _read_wire(self, request: Mapping[str, object], *, strict: bool
@@ -1788,9 +1794,9 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
     decide: Decide
     passes: PassTokens = field(default_factory=PassTokens, compare=False)
     """The tokens each pass shape's text passes computed and their rows held (`PassTokens.metrics`)."""
-    known: tuple[Encoded, ...] | None = field(default=None, compare=False, repr=False)
-    """A known workload's text rows in the order a server takes them (`Decide.scoring`'s `known`), whose
-    passes' shapes alone `compile` compiles; None for unknown traffic, every shape."""
+    known: tuple[PassShape, ...] | None = field(default=None, compare=False, repr=False)
+    """The shapes a known workload's text passes take (`Decide.scoring`'s `known`), which alone `compile`
+    compiles; None for unknown traffic, every shape (`Decide.pass_shapes`)."""
 
     @property
     def model(self) -> DecisionModel:
@@ -1814,9 +1820,9 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                                       variables)
 
     def compile(self, variables: Variables) -> tuple[PassShape, ...]:
-        # The text passes' programs (`Decide.pass_shapes`), those a known workload's rows take where it
-        # holds them (`known`, `Decide.planned_shapes`); a pass of images compiles on its first.
-        return self.decide.compile_scoring(variables, rows=self.known)
+        # The text passes' programs (`Decide.pass_shapes`), those a known workload's passes take where it
+        # holds them (`known`); a pass of images compiles on its first.
+        return self.decide._compiled(variables, self.pass_shapes if self.known is None else self.known)
 
 
 @dataclass(frozen=True)

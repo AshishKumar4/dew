@@ -192,9 +192,8 @@ def test_an_averaged_task_of_any_layout_saves_reloads_and_serves_as_it_was(decid
 @attending("xla")
 def test_runs_of_one_task_average_whatever_numerics_each_trained_under(decide, tmp_path):
     """Runs of one task trained apart under other numerics (the second's ops in the accurate forms) average
-    into one task (`Decide.averaged`), their weights one fp32 mean whatever numerics serve it: under the
-    first run's numerics, or those its `precision` names (row 15395: refused before, against the averaging
-    contract, `averaged_pinned`)."""
+    into one task (`Decide.averaged`), their weights one fp32 mean, served under the numerics of the run
+    named first (row 15395: refused before, against the averaging contract, `averaged_pinned`)."""
     from dew.inference.tasks import SavedRun
     from dew.nn.kernels import generation
 
@@ -204,9 +203,9 @@ def test_runs_of_one_task_average_whatever_numerics_each_trained_under(decide, t
     runs = fast + accurate
     first, second = (SavedRun.pinned(directory).precision for directory in runs)
     assert first != second
-    task, named = Decide.averaged(runs), Decide.averaged(runs, precision=second)
-    assert (task.precision, named.precision) == (first, second)
-    for leaf, again in zip(jax.tree.leaves(task.variables), jax.tree.leaves(named.variables), strict=True):
+    task, turned = Decide.averaged(runs), Decide.averaged(runs[::-1])
+    assert (task.precision, turned.precision) == (first, second)
+    for leaf, again in zip(jax.tree.leaves(task.variables), jax.tree.leaves(turned.variables), strict=True):
         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(again))
 
 
