@@ -330,8 +330,7 @@ def scheduled(function: Callable | None = None, /, *,
         if function is None:
             return (primals[0], moving[0]) if len(primals) == 1 else (tuple(primals), moving)
         dense = tuple(each.instantiate() if isinstance(each, SymbolicZero) else each for each in moving)
-        with around():
-            return jax.jvp(functools.partial(function, *statics), tuple(primals), dense)
+        return jax.jvp(functools.partial(function, *statics), tuple(primals), dense)
 
     return contracted("test_a_scheduled_call_holds_every_order_of_its_own_derivative")(
         declared_tangent(Protected(), value, rule, nondiff_argnums=fixed, symbolic_zeros=True))
