@@ -26,7 +26,7 @@ from jax.sharding import PartitionSpec as P
 from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import grouped_heads, manual_map, varying
 
-from . import generation
+from . import generation, targets
 from .generation import INHERENT, Choice
 from .recurrence_chunk import _VARYING, _per_product
 from .selection import Kernel, Op, Requirement, select
@@ -137,7 +137,7 @@ def wkv4_kernel(key, value, *operands) -> str:
     dtype = jnp.dtype(jnp.result_type(key, value))
     on_gpu = generation.backend() == 'gpu'
     bundled = on_gpu and bundles.of(generation.device_generation(), dtype) is not None
-    family = generation.family(generation.device_generation()) if bundled else None
+    family = targets.family(generation.device_generation()) if bundled else None
     # Any launch operand a checked `shard_map` varies refuses the kernels (`sharding.varying`; replicated
     # keys beside row-varying values among them, ReviewRecurrenceBatch).
     case = WkvCase(varying=bool(varying(key, value, *operands)), dtype=dtype, channels=key.shape[-1],

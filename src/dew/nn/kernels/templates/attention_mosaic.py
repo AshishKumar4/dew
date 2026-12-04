@@ -17,7 +17,7 @@ import jax.numpy as jnp
 import tokamax
 
 from dew._devices import deterministic_ops_requested
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
     assembled,
@@ -214,28 +214,28 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         return 1 - queries * keys / (padded_queries * padded_keys)
 
     def registers(self, ba: tokamax.BoundArguments, config: Config, *,
-                  target: generation.GpuTarget | None = None) -> int | None:
+                  target: targets.GpuTarget | None = None) -> int | None:
         """Live registers per consumer thread at `config` on `target` (overridden by subclasses)."""
         del ba, config, target
         return None
 
-    def register_budget(self, config: Config, target: generation.GpuTarget | None = None) -> int:
+    def register_budget(self, config: Config, target: targets.GpuTarget | None = None) -> int:
         """A consumer thread's share of the registers (`Family.registers`): the family's roles share the
         file (`handoffs.Schedule`, row 11987)."""
         # A consumer's budget is its family's, whatever the operands' dtype (`mosaic.Family.registers`).
         family = bundle_of(config, jnp.bfloat16, target=target)
         return family.registers(config.consumers)
-    def eligible(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
+    def eligible(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         return self.declined(ba, target) is None
 
-    def declined(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> Refusal | None:
+    def declined(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Refusal | None:
         """Why the launch runs no call of `ba` on `target`, or None: its family has no bundle here, the call
         is one it does not take (`refusal`, each reason with its ledger row), it is interpreted in a GPU
         process (`grouped_matmul._Mosaic.eligible`: the interpreter's callbacks are ordered effects, which a
         GPU process's lowering cannot carry), or no config fits the device (`derived`), certification
         refusing each it derives (`tuning`'s `_certified`: an A100's accurate backward 128 wide under a
         temperature, every config spilling at 255 registers, which the Pallas-Triton backward takes)."""
-        name = generation.family(target.generation)
+        name = targets.family(target.generation)
         query = ba.arguments["query"]
         family = self._bundle(target.generation, query.dtype)
         if family is None:
@@ -249,12 +249,12 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
                            f"no config of the Mosaic mainloop fits {target.generation}'s block and registers")
         return None
 
-    def _has_config(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
+    def _has_config(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         """Whether any config fits `ba` on `target` (`derived(ba, target) is not None`); `MosaicForward`
         overrides to check feasibility without tracing kernels through `price_config`."""
         return self.derived(ba, target) is not None
 
-    def uncertified(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> Refusal | None:
+    def uncertified(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Refusal | None:
         """Why the launch the route selected runs no call of `ba` on `target` as the GPU assembles its
         configs (`tuning`'s `_certified`: each that spills or serializes its warpgroup MMAs refused, the next
         derived in its place), or None: a call the route sends here alone is certified, once it is selected
@@ -268,7 +268,7 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
                            f"products as {target.generation}'s assembler builds them")
         return None
 
-    def legal(self, ba: tokamax.BoundArguments, config: Config, target: generation.GpuTarget) -> bool:
+    def legal(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget) -> bool:
         """Whether a launch of `ba` runs at `config` on `target`: the target's family's bundle (`bundle`),
         tiles its program takes (`whole_tiles`), a call the launch takes (`refusal`), and the block and
         registers `Template.legal` holds it to. A pinned or stored config is held to it as a derived one."""
@@ -289,7 +289,7 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
                 and _band_held(self.score_kinds, config)
                 and self.refusal(ba, family) is None and super().legal(ba, config, target))
 
-    def _family(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> mosaic.Family | None:
+    def _family(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> mosaic.Family | None:
         """The target's family's bundle where the launch takes the call there, else None."""
         query = ba.arguments["query"]
         family = self._bundle(target.generation, query.dtype)
@@ -329,24 +329,24 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         """Why the launch takes no call of `ba` on `family`, or None (`refused`)."""
         raise NotImplementedError
 
-    def tmem_columns(self, ba: tokamax.BoundArguments, config: Config, target: generation.GpuTarget) -> int:
+    def tmem_columns(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget) -> int:
         """The tensor-memory columns `config` allocates on `target` (0 where its family allocates none)."""
         del ba, config, target
         return 0
 
     def joined_roles(self, ba: tokamax.BoundArguments, config: Config,
-                     target: generation.GpuTarget) -> tuple:
+                     target: targets.GpuTarget) -> tuple:
         """The raised warpgroup roles joined beside this launch's consumers (`MosaicForward` overrides)."""
         del ba, config, target
         return ()
 
     def _resident_resources(self, ba: tokamax.BoundArguments, config: Config,
-                            target: generation.GpuTarget) -> tuple[int | None, int | None]:
+                            target: targets.GpuTarget) -> tuple[int | None, int | None]:
         """Staged shared bytes and per-consumer registers for `config` on `target`."""
         staged = self.staged_bytes(ba, config, target) if target.shared_limit else None
         return staged, self.registers(ba, config, target=target)
 
-    def resident(self, ba: tokamax.BoundArguments, config: Config, target: generation.GpuTarget) -> int:
+    def resident(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget) -> int:
         """The programs of its launch at `config` a multiprocessor holds at once: its family's residency at
         its registers, shared memory and rounded tensor memory (`resources.register_model`); one on a core
         whose family budgets no registers (a TPU's, `Family.budgets_registers`), and one at the least, a
@@ -420,7 +420,7 @@ class MosaicForward(_Mainloop[Tiles]):
     walk's anchored launches stream the value array the call gives, the keys' columns sliced)."""
 
     def _decides_and_registers(self, ba: tokamax.BoundArguments, config: Tiles,
-                               target: generation.GpuTarget | None = None, *, peaks: bool = False,
+                               target: targets.GpuTarget | None = None, *, peaks: bool = False,
                                columns: int | None = None, decides: bool | None = None,
                                priced: bool = True, masked: bool = False,
                                ) -> tuple[bool, ForwardRegisters, int | None]:
@@ -434,12 +434,12 @@ class MosaicForward(_Mainloop[Tiles]):
             peaks=peaks, columns=columns, decides=decides, priced=priced, masked=masked, target=target)
 
     def deciding(self, ba: tokamax.BoundArguments, config: Tiles,
-                 target: generation.GpuTarget | None = None) -> bool:
+                 target: targets.GpuTarget | None = None) -> bool:
         """`decided` of the call of `ba` at `config` on `target`."""
         return self._decides_and_registers(ba, config, target, priced=False)[0]
 
     def _resident_resources(self, ba: tokamax.BoundArguments, config: Tiles,
-                            target: generation.GpuTarget) -> tuple[int | None, int | None]:
+                            target: targets.GpuTarget) -> tuple[int | None, int | None]:
         decides, _, regs = self._decides_and_registers(ba, config, target)
         staged = self.staged_bytes(ba, config, target, decides=decides) if target.shared_limit else None
         return staged, regs
@@ -448,7 +448,7 @@ class MosaicForward(_Mainloop[Tiles]):
                        table=None, sources=None, scales=None, initial=None, drop=None, start=None, *,
                        peaks: bool = False, columns: int | None = None, decides: bool | None = None,
                        priced: bool = True, masked: bool = False,
-                       target: generation.GpuTarget | None = None,
+                       target: targets.GpuTarget | None = None,
                        ) -> tuple[bool, ForwardRegisters, int | None]:
         """Resolve whether `config` decides its scaled walk, its `ForwardRegisters`, and (when `priced`) its
         register count in one pass (rows 8843, 11987): builds the register facts once and reuses the scaled
@@ -483,7 +483,7 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def decided(self, query, value, score_params, residuals: Kept | None, config: Tiles, table=None,
                 sources=None, scales=None, initial=None, drop=None, start=None, *,
-                target: generation.GpuTarget | None = None) -> bool:
+                target: targets.GpuTarget | None = None) -> bool:
         """Whether its launch at `config` walks unscaled and decides a scaled second walk of a program whose
         rows pass fp32's largest (`after_walk.Decided`, `algebra.may_scale`, rows 5272, 5274): memory-bound
         inference launches (`streams`) and paged/quantized cache walks whose values can pass fp32's largest
@@ -625,7 +625,7 @@ class MosaicForward(_Mainloop[Tiles]):
     def tuning_config(self, config: Hashable) -> Hashable:
         return dataclasses.replace(config, mode=None) if isinstance(config, Tiles) and config.mode else config
 
-    def _with_mode(self, ba, config: Tiles, target: generation.GpuTarget) -> Tiles:
+    def _with_mode(self, ba, config: Tiles, target: targets.GpuTarget) -> Tiles:
         """Bind the program, not its prices. Another part can reuse its assembler verdict when it
         makes the same decisions. Recompute a stored offer's mode at the actual call's extents."""
         if config.mode is not None:
@@ -640,7 +640,7 @@ class MosaicForward(_Mainloop[Tiles]):
         config = self._deferring(ba, family, config, target)
         return dataclasses.replace(config, mode=(self.deciding(ba, config, target=target), in_place))
 
-    def _deferring(self, ba, family: mosaic.Family, config: Tiles, target: generation.GpuTarget) -> Tiles:
+    def _deferring(self, ba, family: mosaic.Family, config: Tiles, target: targets.GpuTarget) -> Tiles:
         """`config` with its register family's main walk deferring its weighted values a step
         (`attention_mosaic_deferred`, FlashAttention 3's PV under the next softmax) where its pin names
         neither and the step's weights carried across it fit the consumers' registers: an H100's derived 64 x
@@ -660,7 +660,7 @@ class MosaicForward(_Mainloop[Tiles]):
         fits = registers is not None and registers <= self.register_budget(config, target)
         return deferring if fits else config
 
-    def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> bool:
+    def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
         """Its launch's (`_launch_legal`), and a fold's natural rewalk at the tiles the config names (the
         derivation's, a tuning neighbour's, a pin's completed one, `completed`), their key tile dividing the
         config's and their consumers at most its, holding too (row 2584); a fold's config that names none
@@ -678,7 +678,7 @@ class MosaicForward(_Mainloop[Tiles]):
         return (config.block_k % relaunch.block_k == 0 and relaunch.consumers <= config.consumers
                 and self._launch_legal(ba, relaunch, target, decides=decides))
 
-    def _launch_legal(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget, *,
+    def _launch_legal(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                       decides: bool | None = None) -> bool:
         """`_Mainloop.legal`'s for one launch at `config`."""
         query = ba.arguments["query"]
@@ -748,7 +748,7 @@ class MosaicForward(_Mainloop[Tiles]):
         page = _page(ba)
         return page is None or all(_pages_hold(page, tile, family) for tile in tiles)
 
-    def derived(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> Tiles | None:
+    def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Tiles | None:
         """Its tiles from the facts (`_derived`): each consumer a unit of queries, the key tile the largest
         its registers and the block hold, two stages; the family's consumers taking turns, a step's softmax
         running under the other's products, the training forward's too (its anchored walk's step is the
@@ -766,12 +766,12 @@ class MosaicForward(_Mainloop[Tiles]):
         are written for (its 128 rows a thread each, 64 keys a step: `_derived` gives it one consumer)."""
         return self._tiles(ba, target)
 
-    def _has_config(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
+    def _has_config(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         """Feasibility check without pricing candidates or deepening stages: `declined` and `uncertified`
         check whether any legal launch exists without tracing kernels through `price_config`."""
         return self._tiles(ba, target, priced=False) is not None
 
-    def _tiles(self, ba: tokamax.BoundArguments, target: generation.GpuTarget, *,
+    def _tiles(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, *,
                skip: mosaic.Family | None = None, refused: Set[Tiles] = frozenset(),
                priced: bool = True) -> Tiles | None:
         """`derived` over the device's families but `skip` (a family whose natural rewalk runs on another,
@@ -802,7 +802,7 @@ class MosaicForward(_Mainloop[Tiles]):
                     return self._deepened(ba, launched, target, refused=refused)
         return None
 
-    def _deepened(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget, *,
+    def _deepened(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                   refused: Set[Tiles] = frozenset(), want: int | None = None) -> Tiles:
         """Deepen a forward ring at its residency via `resources.plan`: compute-bound TMA and cp.async
         forwards up to `max(consumers, 2) + 1`, and streaming decode walks via `streaming` up to `want`
@@ -829,7 +829,7 @@ class MosaicForward(_Mainloop[Tiles]):
                 return candidate
         return config
 
-    def price_config(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget, *,
+    def price_config(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                      issued: bool = False) -> float | None:
         """Price `config`'s main launch on `target` (`cost.launch_seconds` over `emission.work_of`), traced
         through `tuning.lowered_once` under `report.launching`; with `issued`, its programs' warps hiding each
@@ -889,7 +889,7 @@ class MosaicForward(_Mainloop[Tiles]):
                    for kernel, launched in found)
 
     def _choose_consumers(self, ba: tokamax.BoundArguments, candidates: list[Tiles], *,
-                          target: generation.GpuTarget, launch: Callable[[Tiles], Tiles | None] | None = None
+                          target: targets.GpuTarget, launch: Callable[[Tiles], Tiles | None] | None = None
                           ) -> Tiles:
         """Pick the fastest of `candidates`, each a consumer count at each walked tile that fits it
         (`_derived`), priced by `price_config` as it launches (`launch`, `_launchable` where None), storing
@@ -919,7 +919,7 @@ class MosaicForward(_Mainloop[Tiles]):
         return best
 
     def _columns_help(self, ba: tokamax.BoundArguments, config: Tiles,
-                      target: generation.GpuTarget) -> bool:
+                      target: targets.GpuTarget) -> bool:
         """Whether splitting value columns (`config.columns is not None`) relieves shared memory, tensor
         memory, or residency on a `places_on_role` family (`tcgen05.rows`): its consumer registers hold no
         value columns (sums live in tensor memory), so when `columns=None` already fits SMEM and TMEM at the
@@ -938,7 +938,7 @@ class MosaicForward(_Mainloop[Tiles]):
             return True
         return self.resident(ba, config, target) > self.resident(ba, whole, target)
 
-    def offered(self, ba: tokamax.BoundArguments, family: mosaic.Family, target: generation.GpuTarget
+    def offered(self, ba: tokamax.BoundArguments, family: mosaic.Family, target: targets.GpuTarget
                 ) -> tuple[Tiles, ...]:
         """Every config of `family` its derivation searches for the call of `ba` (`_searched`) that is legal,
         as it launches (`_launchable`), preferred configs (`_columns_help`) before deferred same-residency
@@ -974,7 +974,7 @@ class MosaicForward(_Mainloop[Tiles]):
                 return config
         return None
 
-    def _launchable(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget, *,
+    def _launchable(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                     priced: bool = True) -> Tiles | None:
         """`config` as it launches, its natural rewalk's tiles named (`_relaunched`), where that is legal
         (`legal`: a compile's refusal of the launch among its rules, keyed by this config); None where it is
@@ -985,7 +985,7 @@ class MosaicForward(_Mainloop[Tiles]):
         launched = self._relaunched(ba, config, target, priced=priced)
         return launched if launched is not None and self.takes(ba, launched, target) else None
 
-    def streaming(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> Tiles:
+    def streaming(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> Tiles:
         """`config` for a call whose walk the device's memory bounds (`streams`), its key tile the least its
         ring still streams at: a program pays its ring's first `stages` tiles before its first product, and
         a launch of more programs than the device runs at once pays it a program, so the least tile pays
@@ -1022,7 +1022,7 @@ class MosaicForward(_Mainloop[Tiles]):
                 picked = dividing[-1]
         return self._streamed_ring(ba, picked, target)
 
-    def streamings(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget
+    def streamings(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget
                    ) -> tuple[Tiles, ...]:
         """Each key tile a memory-bound walk of `config` may stream at (`streaming`'s offers: the launchable
         tiles dividing the call's keys, least first, else `config`), its ring deepened as `streaming`
@@ -1030,7 +1030,7 @@ class MosaicForward(_Mainloop[Tiles]):
         return tuple(self._streamed_ring(ba, tile, target)
                      for tile in (self._dividing(ba, config, target) or [config]))
 
-    def _dividing(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget
+    def _dividing(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget
                   ) -> list[Tiles]:
         """`config`'s launchable key tiles dividing the call's keys (`_launchable`), least first."""
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
@@ -1041,12 +1041,12 @@ class MosaicForward(_Mainloop[Tiles]):
             if self.keys % extent == 0)
                 if launched is not None]
 
-    def _streamed_ring(self, ba: tokamax.BoundArguments, tile: Tiles, target: generation.GpuTarget) -> Tiles:
+    def _streamed_ring(self, ba: tokamax.BoundArguments, tile: Tiles, target: targets.GpuTarget) -> Tiles:
         """`tile`'s ring as a streaming walk deepens it: up to three stages, half a slice's key tiles."""
         slice_tiles = math.ceil(math.ceil(_keys(ba) / self.splits) / tile.block_k)
         return self._deepened(ba, tile, target, want=min(3, slice_tiles // 2))
 
-    def streamed(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> int:
+    def streamed(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> int:
         """The programs a multiprocessor runs at once to keep its share of the device's stream in flight at
         `config` (`streaming`'s bytes in flight over a program's staged keys and values), at most those it
         holds (`resident`); those it holds where the stream is unmeasured. A memory-bound launch of more
@@ -1059,7 +1059,7 @@ class MosaicForward(_Mainloop[Tiles]):
             return resident
         return max(1, min(resident, math.ceil(in_flight / self._staged_keys(ba, config, target))))
 
-    def _in_flight(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget
+    def _in_flight(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget
                    ) -> float | None:
         """The bytes a multiprocessor keeps in flight to stream its share of the device's memory rate for a
         call its memory bounds (`streams`: `GpuTarget.memory_rate` over its multiprocessors, for the part's
@@ -1071,7 +1071,7 @@ class MosaicForward(_Mainloop[Tiles]):
         return rate / target.multiprocessors * fixed
 
     def _staged_keys(self, ba: tokamax.BoundArguments, config: Tiles,
-                     target: generation.GpuTarget | None = None) -> int:
+                     target: targets.GpuTarget | None = None) -> int:
         """The bytes of keys and values a program's ring keeps in flight at `config`: its key tiles' rows of
         both, at the widths its family stages them (`_width`), in every slot but the one its walk reads
         while the others load (`stages - 1`): counted at all `stages`, an H100's decode step at 8 rows over
@@ -1083,7 +1083,7 @@ class MosaicForward(_Mainloop[Tiles]):
         per_key = sum(_width(array.shape[3], family, query.dtype) for array in (query, value)) * itemsize
         return max(1, config.stages - 1) * config.block_k * per_key
 
-    def _relaunched(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget, *,
+    def _relaunched(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                     priced: bool = True) -> Tiles | None:
         """`config` with its natural rewalk's tiles, a fold's (`Tiles.relaunch`): the largest key tile and the
         most consumers that hold its own registers, each dividing the config's (et-fwdhooks3: at the fold's
@@ -1127,7 +1127,7 @@ class MosaicForward(_Mainloop[Tiles]):
         return None
 
     def _rewalked_apart(self, ba: tokamax.BoundArguments, config: Tiles, family: mosaic.Family,
-                        target: generation.GpuTarget, *, priced: bool = True) -> Tiles | None:
+                        target: targets.GpuTarget, *, priced: bool = True) -> Tiles | None:
         """`config` of a `family` whose program takes no masked rewalk (`Issuer.rewalks`: tcgen05's rows,
         whose consumer gives its issuer a plain walk's weights alone) with its rewalk on the device's register
         family, at the tiles that family's derivation gives the call (`_tiles`), past each a compile refused
@@ -1172,14 +1172,14 @@ class MosaicForward(_Mainloop[Tiles]):
                            scale=self.scale, natural=self.natural, score_mod=self.score_mod,
                            subtracted=subtracted)
 
-    def staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget, *,
+    def staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                      decides: bool | None = None) -> int:
         """The program's shared memory (`_forward_allocations`, `resources.shared_bytes`), at the call's
         widths as the launch stages them (`_width`)."""
         return self._staged_bytes(ba, config, target, products=self._products(ba, config, target),
                                   decides=decides)
 
-    def _scope(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget, *,
+    def _scope(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                products: tuple, decides: bool | None = None) -> resources.Scope:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         query, value = ba.arguments["query"], ba.arguments["value"]
@@ -1229,13 +1229,13 @@ class MosaicForward(_Mainloop[Tiles]):
         return launch_scope(family, allocations, reduced, reduces=forward_reduces(family, reduced),
                             products=products, over_rings=True, values=tpu_values)
 
-    def _staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget, *,
+    def _staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                       products: tuple, decides: bool | None = None) -> int:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         return resources.shared_bytes(family, self._scope(ba, config, target, products=products,
                                                           decides=decides))
     def _products(self, ba: tokamax.BoundArguments, config: Tiles,
-                  target: generation.GpuTarget) -> tuple:
+                  target: targets.GpuTarget) -> tuple:
         """The launch's products at `config` as its program scopes them (`forward_products`): its logits a
         step ahead where it issues them so (`_ahead`), a scaled walk's small weights' accumulator beside its
         sums where its kernel walks scaled (`scales_in_kernel`), and its query in tensor memory where
@@ -1277,16 +1277,16 @@ class MosaicForward(_Mainloop[Tiles]):
         return base
 
     def joined_roles(self, ba: tokamax.BoundArguments, config: Tiles,
-                     target: generation.GpuTarget) -> tuple:
+                     target: targets.GpuTarget) -> tuple:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         return placed.correction_roles(family, config.consumers, self.tmem_columns(ba, config, target),
                                        target.tmem_columns or 0)
 
-    def tmem_columns(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> int:
+    def tmem_columns(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> int:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         return family.product_columns(self._products(ba, config, target))
 
-    def _ahead(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> bool:
+    def _ahead(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
         """Whether the launch at `config` issues its logits a step ahead of their read (`logits_ahead`)."""
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         query, value = ba.arguments["query"], ba.arguments["value"]
@@ -1323,7 +1323,7 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def registers(self, ba: tokamax.BoundArguments, config: Tiles, *, peaks: bool = False,
                   columns: int | None = None, decides: bool | None = None,
-                  masked: bool = False, target: generation.GpuTarget | None = None) -> int | None:
+                  masked: bool = False, target: targets.GpuTarget | None = None) -> int | None:
         """A consumer's registers at `config`: its walk's (`forward_registers`) over the values' columns
         its launch walks (`columns`, a block of them; the config's own by default), or its peak walk's
         (`peaks`, `peaks_registers`), which a training call takes first; None on a family that budgets
@@ -1423,7 +1423,7 @@ class MosaicForward(_Mainloop[Tiles]):
         return None
 
 
-def streams(query, target: generation.GpuTarget) -> bool:
+def streams(query, target: targets.GpuTarget) -> bool:
     """Whether a call's walk the device's memory bounds: the products its keys and values feed, a query row
     of `query`'s `[B, Q, H, D]` each (4 flops a key entry, its logit's and its weighted value's), fewer a byte
     of them than the device's 16-bit products a byte its memory streams, both the cost model's device rates
@@ -1643,7 +1643,7 @@ def _holds_prologue(op: MosaicForward, args: tuple, residuals: Kept, prologue: C
     return holds(op) and (rare or holds(dataclasses.replace(op, scaled=True)))
 
 
-def producer_raised(family: mosaic.Family, target: generation.GpuTarget) -> bool:
+def producer_raised(family: mosaic.Family, target: targets.GpuTarget) -> bool:
     """Whether `family`'s program runs a producer warpgroup lowered beneath its consumers (`Family.roles`'
     role of weight 0) whose registers it gives them: each consumer's (`Family.registers`) past the program's
     even share of the multiprocessor's (`resources.entry_registers`), as a compile that honors the raises
@@ -1740,7 +1740,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                                    *walked_layouts(generation_name, dtype))}
 
     def _walked_legal(self, ba: tokamax.BoundArguments, config: BackwardTiles, family: mosaic.Family,
-                      tiles: BackwardTiles, target: generation.GpuTarget) -> bool:
+                      tiles: BackwardTiles, target: targets.GpuTarget) -> bool:
         """Whether a launch whose products `family` places on a role (`placed.Tcgen05Walked`, row 4839)
         takes the call at its `tiles` (the dK/dV launch's keys first, `placed.KEYS`, at `config.dkv`; the dQ
         launch's queries first, `placed.QUERIES`, at `config`): the fast form of a plain call (no score
@@ -1770,7 +1770,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                   (width, value_width) if family.holds_keys else (width,))["products"]
         return family.product_columns(products) <= (target.tmem_columns or 0)
 
-    def legal(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: generation.GpuTarget) -> bool:
+    def legal(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget) -> bool:
         # The one launch adds each tile's dQ under the first pass's D: the fast form's, a call's of equal
         # head widths, its dK/dV program queries first on the dQ launch's layout or keys first on
         # one whose consumers share a key block (`split_queries`), each consumer's share of a slot's queries
@@ -1880,7 +1880,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             return False
         return _columns_legal(ba, config, family, dtype)
 
-    def walked(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> BackwardTiles | None:
+    def walked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> BackwardTiles | None:
         """The config whose launches tcgen05's walked placements take for the call (`walked_layouts`,
         `placed.Tcgen05Walked`, row 4839), the derivation's search of them by what fits (`legal`: shared
         memory, tensor memory and registers as the model has them): the one launch keys first, its dQ its
@@ -1930,7 +1930,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return tuple(rung for rung in smaller
                      if self.takes(ba, rung, target) and self._regime(ba, rung, target) == regime)
 
-    def _regime(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: generation.GpuTarget
+    def _regime(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
                 ) -> tuple:
         """The assembler's conditions at `config`: each launch's register cap and whether its program moves
         registers, as its kernels' models state them (`resources.register_model` at the registers its
@@ -1938,7 +1938,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         models = [model for _, _, model in self._launch_models(ba, config, target)]
         return (*((model.cap(1), model.moves) for model in models), self.resident(ba, config, target))
 
-    def derived(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> BackwardTiles | None:
+    def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> BackwardTiles | None:
         """Choose among the admitted backward schedules. A fast full pullback can prefer the one-launch
         atomic dQ vs the two fixed-order launches (M-NA-13-A100, M-ET-74, ET-CROSS-h100). A deterministic
         or accurate pullback needs the latter. A query-only pullback has just the ordinary dQ walk: it
@@ -1950,7 +1950,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         candidates = self.candidates(ba, target)
         return self._cheaper(ba, candidates, target) if candidates else None
 
-    def candidates(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> list[BackwardTiles]:
+    def candidates(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> list[BackwardTiles]:
         """The legal one launch and two launches `derived` prices (`_one_launch`, `_two_launches`), each
         deepened (`_deepened`), in that order, at two stages, a slot loading while one is read; where no
         config of two holds the block, at one, each step's slots loaded once the step before read them:
@@ -1982,7 +1982,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return []
 
     def _cheaper(self, ba: tokamax.BoundArguments, candidates: list[BackwardTiles],
-                 target: generation.GpuTarget) -> BackwardTiles:
+                 target: targets.GpuTarget) -> BackwardTiles:
         """The one launch or the two `candidates` hold whose launches the cost model prices least
         (`price_config`), a candidate it cannot price whole never the cheaper beside one it can, as
         `dew.algebra.cost.cheaper` reads it: one whose work the target prices no rate of (`cost.units`'
@@ -2010,7 +2010,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             tuning.store_choice(target.generation, key, (int(best.fused),))
         return best
 
-    def price_config(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: generation.GpuTarget
+    def price_config(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
                      ) -> tuple[bool, float] | None:
         """Price `config`'s launches on `target`, the fused one's or the two's summed (`cost.launch_seconds`
         over `emission.launched_kernels`, each kernel at its own launch's residency, `_launch_models`), traced
@@ -2064,7 +2064,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total
 
-    def _launch_models(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: generation.GpuTarget
+    def _launch_models(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
                        ) -> tuple[tuple[BackwardTiles, int, resources.RegisterModel], ...]:
         """Each launch `config` runs, the dQ launch's first (none where `fused`), then the dK/dV launch's at
         its own tiles (`BackwardTiles.dkv`, the fused launch's too, whose layout may be its own, `dkv_apart`):
@@ -2084,7 +2084,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             for tiles, registers, shared in launches)
 
     def _deepened(self, ba: tokamax.BoundArguments, config: BackwardTiles,
-                  target: generation.GpuTarget) -> BackwardTiles:
+                  target: targets.GpuTarget) -> BackwardTiles:
         """Deepen a backward launch's ring up to `max(consumers, 2) + 1` stages at its residency via
         `resources.plan`, preserving streamed `peak`/`total`/`delta` statistics on fused launches
         (rows 4839, 5272, 10948, 10962)."""
@@ -2139,7 +2139,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return config
 
     def _staged_helps(self, ba: tokamax.BoundArguments, config: BackwardTiles,
-                      target: generation.GpuTarget) -> bool:
+                      target: targets.GpuTarget) -> bool:
         """Whether `config.staged_logits` relieves shared memory (makes an over-budget tile fit or raises
         residency): when the un-staged config already fit shared memory at the same residency and was
         refused for register spills, staging logits in shared memory cannot reduce registers (row 11975)."""
@@ -2149,7 +2149,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return (self.staged_bytes(ba, unstaged, target) > self.program_shared(unstaged, target)
                 or self.resident(ba, config, target) > self.resident(ba, unstaged, target))
 
-    def _one_launch(self, ba: tokamax.BoundArguments, target: generation.GpuTarget, family: mosaic.Family,
+    def _one_launch(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, family: mosaic.Family,
                     fed: list, dkv: dict, *, stages: int) -> BackwardTiles | None:
         """`derived`'s one launch at `stages`: on the fed layout with its consumers (FlashAttention 3's CTA),
         keys first on the dQ launch's layout, or a key block its consumers share; None where none holds."""
@@ -2219,7 +2219,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 return config
         return None
 
-    def _two_launches(self, ba: tokamax.BoundArguments, target: generation.GpuTarget, family: mosaic.Family,
+    def _two_launches(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, family: mosaic.Family,
                       dkv: dict, *, stages: int) -> BackwardTiles | None:
         """`derived`'s two launches at `stages`, the dQ launch then the keys-first dK/dV one; None where none
         holds."""
@@ -2275,7 +2275,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return None
 
     def _scopes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
-                target: generation.GpuTarget) -> list[tuple[mosaic.Family, int, resources.Scope]]:
+                target: targets.GpuTarget) -> list[tuple[mosaic.Family, int, resources.Scope]]:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         query, key, value = (ba.arguments[name] for name in ("query", "key", "value"))
         dtype = query.dtype
@@ -2338,13 +2338,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             for layout, tiles, allocations, reduces, keys_first, is_fused in launches]
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
-                     target: generation.GpuTarget) -> int:
+                     target: targets.GpuTarget) -> int:
         """The larger of its launches' programs' shared memory (`_dq_allocations`, `_dkv_allocations`,
         `resources.shared_bytes`); a fused backward's dK/dV program's alone."""
         return max(resources.shared_bytes(layout, scope)
                    for layout, _, scope in self._scopes(ba, config, target))
     def registers(self, ba: tokamax.BoundArguments, config: BackwardTiles, *,
-                  target: generation.GpuTarget | None = None) -> int | None:
+                  target: targets.GpuTarget | None = None) -> int | None:
         # None on a family that budgets none (`Family.budgets_registers`), which holds every config.
         if not bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers:
             return None
@@ -2352,7 +2352,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return dkv if config.fused else max(dq, dkv)
 
     def _launch_registers(self, ba: tokamax.BoundArguments, config: BackwardTiles, *,
-                          target: generation.GpuTarget | None = None) -> tuple[int, int]:
+                          target: targets.GpuTarget | None = None) -> tuple[int, int]:
         """Each launch's registers a consumer holds (`backward_registers`): the dQ launch's at `config` (none
         runs where `fused`), the dK/dV launch's at its own tiles (`BackwardTiles.dkv`), its consumers
         splitting a slot's queries where it runs keys first on a layout whose consumers feed their rings
@@ -2371,7 +2371,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                  self.score_slopes, drop is not None, config.queries_first, self.score_reads,
                                  bounding_keys(self.form, self.keys))
 
-    def ranks_alone(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
+    def ranks_alone(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         # A backward takes its ranking's first legal config, the assembler judging its registers and its
         # products' issue (a kernel that spills or whose warpgroup MMAs ptxas serializes refused,
         # `assembled.Binary.refused`, and the next ranked in its place): the one its register model proposed

@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn.derivatives import contracted, surrogate
-from dew.nn.kernels import gemm, generation, grouped_mosaic, selection, xla_products
+from dew.nn.kernels import gemm, generation, grouped_mosaic, selection, targets, xla_products
 from dew.nn.kernels.templates import axes, mosaic, resources
 from dew.nn.kernels.templates.gemm import launched_whole, tiling
 from dew.nn.precision import EXACT_FLOAT32
@@ -199,7 +199,7 @@ def _converted(lhs: jax.Array, rhs: jax.Array, interpret: bool) -> jax.Array | N
     and the selector takes it (`FP8_CODES`), each operand padded with zero codes to whole `STEP`s and the
     sums sliced back; None elsewhere."""
     target = generation.gpu_target().generation
-    if (generation.capability(target) is None or generation.fp8_tensor_cores(target)
+    if (targets.capability(target) is None or generation.fp8_tensor_cores(target)
             or lhs.dtype != rhs.dtype or not mosaic.converts(rhs.dtype)):
         return None
     (rows, depth), width = lhs.shape, rhs.shape[0]

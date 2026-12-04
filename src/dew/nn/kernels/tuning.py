@@ -84,7 +84,7 @@ from dew.nn import programs
 from dew.nn.kernels import options
 from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
 
-from . import generation, tuning_evidence
+from . import generation, targets, tuning_evidence
 from .templates import assembled, report
 from .templates.hooks import FieldHook
 
@@ -1232,7 +1232,7 @@ def holdable(value: Hashable | jax.Array) -> bool:
     hold one, though a static argument is hashable: what it holds may change after it is held) and no value
     holding itself (a dataclass a field of its own), within a partial's arguments, a function's defaults
     (keyword-only ones too), a tuple's or frozenset's items, an unchangeable mapping's keys and values
-    (`generation.Frozen`: a GPU target's peaks) or a dataclass's fields alike."""
+    (`targets.Frozen`: a GPU target's peaks) or a dataclass's fields alike."""
     return _holdable(value, set())
 
 
@@ -1247,7 +1247,7 @@ def _holdable(value: Hashable | jax.Array, path: set[int]) -> bool:
     if inspect.isfunction(value):
         return value.__closure__ is None and _held(
             value, (*(value.__defaults__ or ()), *(value.__kwdefaults__ or {}).values()), path)
-    if type(value) is generation.Frozen:
+    if type(value) is targets.Frozen:
         # Its own unchangeable copy (a GPU target's peaks, `GpuTarget.__post_init__`, held whole where every
         # launch of a target is one held trace, row 2102): its keys and values.
         return _held(value, (*value.keys(), *value.values()), path)
@@ -2326,7 +2326,7 @@ class Measurer(NamedTuple):
     store of the timings (`store`, `_store`'s)."""
 
     kind: str
-    target: generation.GpuTarget
+    target: targets.GpuTarget
     measured: Callable[[KernelOp, tokamax.BoundArguments, Sequence[Observed]], Timings]
     store: Callable[[str, Mapping[tuple[tokamax.Op, Hashable], tuple[dict[str, JSON], Timings]]], None]
 
@@ -2342,7 +2342,7 @@ def _measurer(measure: bool) -> Measurer | None:
     return Measurer(device.device_kind, generation.device_target(device), _measured, _store)
 
 
-def _chosen_for(placed: Placement, target: generation.GpuTarget) -> bool:
+def _chosen_for(placed: Placement, target: targets.GpuTarget) -> bool:
     """Whether a launch traced at `placed` was chosen for `target`: the GPU its placement states
     (`gpu_target` within it: the device it assumed, its facts its own, else its mesh's or the attached
     one's) is `target`, its kernels compiled for it, not interpreted. A launch an assumed device chose (an

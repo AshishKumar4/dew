@@ -16,7 +16,7 @@ import jax.numpy as jnp
 
 from dew.nn.kernels.templates import axes
 
-from . import generation
+from . import generation, targets
 from .grouped_launch import INTERPRETED, _GroupedLaunch, walked_rows
 from .grouped_triton import _gradient_sides, _product_sides
 from .templates import copies
@@ -191,7 +191,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         family = pricing.family_of(config, dtype, target)
         columns = pricing.tile_columns(config, family)
         block = (config.block_m, columns, config.block_k)
-        if not family.budgets_registers or generation.tpu(target):
+        if not family.budgets_registers or targets.tpu(target):
             return None
         stored = _stored_dtypes(ba)
         plain = resources.tile_registers(family, config.sharing, block, dtype, stored=stored,
@@ -374,11 +374,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         any tile is searched."""
         from .templates import bundles
 
-        if not generation.tpu(target) and not ba.arguments['hooks'].sides_in_order:
+        if not targets.tpu(target) and not ba.arguments['hooks'].sides_in_order:
             return ()
 
         found = bundles.groups(target.generation, ba.arguments['tokens'].dtype, stated=True,
-                               tpu=generation.tpu(target))
+                               tpu=targets.tpu(target))
         return tuple(tuple(family for family in group if self._takes(ba, family))
                      for group in found if self._takes(ba, group[0]))
 
@@ -649,7 +649,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         unit = family.column_unit(ba.arguments['tokens'].dtype)
         role = family.role_rows * config.sharing
         band = config.grid_block_n
-        steps = ([{'block_k': config.block_k // 2}, {'block_k': config.block_k * 2}] if generation.tpu(target)
+        steps = ([{'block_k': config.block_k // 2}, {'block_k': config.block_k * 2}] if targets.tpu(target)
                  else [{'stages': config.stages - 1}, {'stages': config.stages + 1},
                        {'grid_block_n': max(1, band // 2)}, {'grid_block_n': band * 2}])
         moves = [*steps, {'block_n': config.block_n - unit}, {'block_n': config.block_n + unit},
@@ -699,7 +699,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     def launch_of(self, ba, config: tiling.Tiles, target=None) -> resources.Launch:
         """The launch the planner sizes at `config`'s shape (`resources.plan`): its allocations at a ring
         depth (`_allocations`), its consumers, its registers a consumer thread (`registers`), and at most
-        the stages its program's share of the GPU's block (`generation.shared_budget`) holds of a step's
+        the stages its program's share of the GPU's block (`targets.shared_budget`) holds of a step's
         two operand blocks at an element a byte and its contraction has steps, at least two: the call's a
         launch at `config` runs (`_ran`)."""
         target = generation.gpu_target() if target is None else target
@@ -718,7 +718,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
         steps = self._steps(ba, config, tailed=tailed)
         scope = self._scope(ba, config, family, steps, target)
-        shared = resources.program_shared(generation.shared_budget(target), config.programs)
+        shared = resources.program_shared(targets.shared_budget(target), config.programs)
         most = shared // ((config.block_m + config.block_n) * config.block_k)
         if steps is not None:
             # A ring deeper than its contraction's steps holds no more of them.
@@ -1973,7 +1973,7 @@ def _prologue_tiled(ba) -> bool:
     return any(len(held_axes(axes)) > 1 for axes in ba.arguments['hooks'].prologue_axes)
 
 
-def _multiprocessors(target: generation.GpuTarget) -> int:
+def _multiprocessors(target: targets.GpuTarget) -> int:
     """`target`'s multiprocessors, which the persistent Mosaic GPU launches spread their tiles over."""
     if target.multiprocessors is None:
         raise ValueError(f"{target.generation} states no multiprocessors, which the Mosaic GPU launches read")

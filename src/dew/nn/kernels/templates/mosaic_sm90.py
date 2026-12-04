@@ -1,4 +1,4 @@
-"""The wgmma instruction family's issue and layout facts (Hopper, sm90; `generation.family` 'wgmma') for the
+"""The wgmma instruction family's issue and layout facts (Hopper, sm90; `targets.family` 'wgmma') for the
 templates' Mosaic mainloops, which take every other primitive from the shared toolkit (`mosaic`): a
 warpgroup MMA reads its right operand from shared memory and its left from shared memory or registers,
 accumulates in a warpgroup's registers in the WGMMA layout, and runs asynchronously until waited for."""

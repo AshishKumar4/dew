@@ -252,10 +252,10 @@ def flag_row(entry, pair: int, member):
 
 def step_unit(dtype, target) -> int | None:
     """Step depth of `target`'s primary source-selecting Mosaic bundle for `dtype`, or None if unsupported."""
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import targets
     from dew.nn.kernels.templates import bundles
 
-    if generation.tpu(target):
+    if targets.tpu(target):
         return None
     for group in bundles.groups(target.generation, dtype, stated=True, tpu=False):
         for family in group:

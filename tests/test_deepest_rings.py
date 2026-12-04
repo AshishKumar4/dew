@@ -18,7 +18,7 @@ from kernel_compile import capability, compile_mosaic_kernels, gate_generations,
 from test_attention_mosaic import _residuals
 from test_recurrence_mosaic import resource_operands
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_mosaic_program
 from dew.nn.kernels.templates.recurrence import template as recurrence
 
@@ -83,8 +83,8 @@ ATTENTION_BACKWARD = gate_generations(tpu=True, needs=lambda family, architectur
 `BACKWARD_GATED`: the backward on the bundles its launches take, `runs_backward`)."""
 def _named(architecture) -> str:
     """The earliest generation Dew names of `architecture`, the one `gate_generations` takes for it."""
-    return min((name for name in generation.TARGETS if capability(name) is not None
-                and generation.architecture(name) == architecture), key=capability)
+    return min((name for name in targets.TARGETS if capability(name) is not None
+                and targets.architecture(name) == architecture), key=capability)
 
 
 def _takes(name: str):

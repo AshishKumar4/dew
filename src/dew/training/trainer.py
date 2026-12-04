@@ -71,8 +71,8 @@ from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, pending_amax
 from dew.nn.finite import checked
 from dew.nn.flops import MissingFlopsCount
-from dew.nn.kernels.generation import GpuTarget
 from dew.nn.kernels.options import Compiling, attempting, shapes_of
+from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import report
 from dew.nn.numerics import Numerics
 from dew.nn.sharding import Link, Schedule, boxed, tracing

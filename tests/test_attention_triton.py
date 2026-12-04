@@ -21,7 +21,7 @@ from test_attention_template import (
 )
 
 from dew.nn.attention_masks import alibi_slopes
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
     assembled,
     attention as template,
@@ -889,7 +889,7 @@ def _staged_setup(generation_name: str, dtype, width: int, hooks: tuple, config:
     backward = attention_triton.BackwardTiles(config.block_q, config.block_k, config.warps, config.stages,
                                               config.warps, config.stages)
     score_kinds = tuple(kinds)
-    target = generation.TARGETS[generation_name]
+    target = targets.TARGETS[generation_name]
     arrays = {"query": shape, "value": shape, "query_ids": None,
               "residuals": template.Kept.SPLIT if step else template.Kept.NONE}
     launches = [(attention_triton.TritonForward(score_kinds=score_kinds), config)]
@@ -984,9 +984,9 @@ def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_com
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.templates import report
 
-    limit = generation.TARGETS["sm120"].shared_limit
-    said = dataclasses.replace(generation.TARGETS["sm120"],
-                               shared_limit=generation.TARGETS["sm80"].shared_limit)
+    limit = targets.TARGETS["sm120"].shared_limit
+    said = dataclasses.replace(targets.TARGETS["sm120"],
+                               shared_limit=targets.TARGETS["sm80"].shared_limit)
     spans = template.spans(512, 512, 1, causal=True)
     mesh = kernel_compile._device("sm120")
     shape = jax.ShapeDtypeStruct((1, 512, 2, 256), jnp.bfloat16,

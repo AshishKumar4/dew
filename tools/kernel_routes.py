@@ -122,16 +122,16 @@ def published(config: dict) -> tuple[dict, bool]:
 
 def audited() -> tuple[str, ...]:
     """The devices the report traces each family on (`generation.assumed`): every CUDA generation of
-    `generation.TARGETS` Dew's kernels take (from `generation.BF16_GPU`, `triton_runs`), then Blackwell's
+    `targets.TARGETS` Dew's kernels take (from `generation.BF16_GPU`, `triton_runs`), then Blackwell's
     datacenter part (sm100), while the targets do not list it, and every TPU of the targets Dew's templates
-    run on (`generation.architecture`: each one's capabilities its own)."""
-    from dew.nn.kernels import generation
+    run on (`targets.architecture`: each one's capabilities its own)."""
+    from dew.nn.kernels import generation, targets
 
-    taken = tuple(name for name in generation.TARGETS
-                  if (capability := generation.capability(name)) is not None
+    taken = tuple(name for name in targets.TARGETS
+                  if (capability := targets.capability(name)) is not None
                   and 10 * capability[0] + capability[1] >= generation.BF16_GPU)
-    tpus = tuple(name for name, target in generation.TARGETS.items()
-                 if generation.tpu(target) and generation.architecture(name) is not None)
+    tpus = tuple(name for name, target in targets.TARGETS.items()
+                 if targets.tpu(target) and targets.architecture(name) is not None)
     return (*taken, *(name for name in ("sm100",) if name not in taken), *tpus)
 
 

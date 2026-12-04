@@ -41,7 +41,7 @@ import sympy
 from egglog import declarations
 from jax.extend import core as jcore
 
-from dew.algebra import SATURATION, derive, forms
+from dew.algebra import SATURATION, derive, forms, walks
 from dew.nn import programs
 
 LAWS = ("identity", "associative", "consistent", "declared")
@@ -162,9 +162,9 @@ def skeletons(declaration, shapes: Mapping) -> tuple[str, ...]:
 
 
 def certified(declaration, shapes: Mapping) -> Certificate:
-    """`declaration`'s derived forms (the fast class's, `dew.algebra.derive.derive`) certified at a tile of
+    """`declaration`'s derived forms (the fast class's, `dew.algebra.walks.derive`) certified at a tile of
     `shapes` (`certify`)."""
-    made = derive.derive(declaration, accurate=False, saturation=SATURATION)
+    made = walks.derive(declaration, accurate=False, saturation=SATURATION)
     walked = {name: axes.index(declaration.walked) for name, axes in declaration.operands.items()
               if declaration.walked in axes}
     return certify(init=made.init, step=made.step, merge=made.merge, finish=made.finish,

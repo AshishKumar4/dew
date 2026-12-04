@@ -9,7 +9,7 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 
-from . import generation
+from . import targets
 from .grouped_launch import EXACT_STEP, MOST_STAGES, Tile, _GroupedLaunch, _side_tile_bytes
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 
@@ -24,7 +24,7 @@ class _Triton(_GroupedLaunch[Tile]):
         # Every CUDA GPU the template sends the kernels to (`kernels.gemm`), and
         # a CPU, which interprets them, or traces the CUDA branch a GPU's lowering takes; never a TPU (a
         # paired product the selector hands on apart: `grouped_matmul._mosaic_takes`).
-        return generation.capability(target.generation) is not None and self.derived(ba, target) is not None
+        return targets.capability(target.generation) is not None and self.derived(ba, target) is not None
 
     def derived(self, ba, target) -> Tile | None:
         """The one tile the launch runs on `target`, from facts (the ranked set and its cost model deleted,
@@ -120,7 +120,7 @@ class _Triton(_GroupedLaunch[Tile]):
         # operands are registers' too.
         from .templates import bundles
 
-        dtype, issuer = ba.arguments['tokens'].dtype, generation.family(target.generation)
+        dtype, issuer = ba.arguments['tokens'].dtype, targets.family(target.generation)
         held = int(issuer is None or bundles.named(issuer, jnp.bfloat16, None).operands_in_registers)
         step = self.loaded(config) * jnp.dtype(dtype).itemsize + _side_tile_bytes(
             ba.arguments['prologue_operands'], ba.arguments['hooks'].prologue_axes, self.extents(config))

@@ -29,9 +29,9 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._cache import ALGEBRA
 from dew._facts import Held
-from dew.algebra import cost, engine, extract, fusion, records, rules, terms
+from dew.algebra import carry, cost, engine, extract, fusion, records, rules, terms, walks
 from dew.nn.derivatives import Activation, Algebra, KernelGlue, Surrogate, marked_call_p
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.programs import (
     called,
     control_flow,
@@ -55,15 +55,29 @@ class Rewrite:
     report: engine.AlgebraReport
 
 
+ARMS = (rules.UNDIFFERENTIATED, carry.CARRIED)
+"""Each derivation's own set a receipt's arm may leave out (`passes`' `without`) beside the registered sets:
+one whose derivation still makes a program without it (`carry.CARRIED`: the split's traced forms). A
+derivation's defining set (`derive._sets`' decoupled ones, a scan's own identities, `linear_scan`'s, which no
+`Rules` holds) makes its program, which no arm has without it, and a dev-time set runs at dev time alone:
+neither is an arm's."""
+
+
+def nameable() -> frozenset[str]:
+    """The sets a receipt's arm may leave out: every registered set but a dev-time one, and each of `ARMS`."""
+    registered = frozenset(name for name, sets in rules.RULES.items() if not sets.dev)
+    return registered | {sets.name for sets in ARMS}
+
+
 @contextlib.contextmanager
 def passes(on: bool = True, target: str | None = None, without: Collection[str] = ()) -> Iterator[None]:
     """Within the block, the programs Dew compiles are rewritten (`on`) or not, priced for the GPU `target`
     names (None: the process's own), by every rule set but those `without` names (a receipt's arm, §1.6,
-    `rules.nameable`: a name no arm may leave out is refused, as an arm without it would measure nothing): a
+    `nameable`: a name no arm may leave out is refused, as an arm without it would measure nothing): a
     context of JAX's trace, so a program held across the switch traces afresh (`dew._cache.ALGEBRA`). The
     accuracy gate holds it off for a reference arm and the float64 truth."""
-    if unknown := sorted(set(without) - rules.nameable()):
-        raise ValueError(f"no arm leaves out {unknown}: an arm may leave out {sorted(rules.nameable())}; a "
+    if unknown := sorted(set(without) - nameable()):
+        raise ValueError(f"no arm leaves out {unknown}: an arm may leave out {sorted(nameable())}; a "
                          "dev-time set runs at dev time alone, and a derivation's defining set (decoupled, a "
                          "scan's own identities) makes its program, which no arm has without it")
     with ALGEBRA(dataclasses.replace(ALGEBRA.value, on=on, target=target, without=frozenset(without))):
@@ -424,7 +438,7 @@ def _splices(window: jcore.Jaxpr, yielded: list[jcore.Var], done: Rewrite,
     """The equations each value `window` yields (`yielded`, as the program names them, in program order) is
     made by in its cheapest form (`done`), by the id of the program's equation they stand in for (`made_by`):
     a value another window's form made already (`taken`) kept as that one made it. The forms are traced
-    together, each term the roots share made once (`terms.forms_value`), and each equation spliced in at the
+    together, each term the roots share made once (`walks.forms_value`), and each equation spliced in at the
     first root that reads it, so a value two roots read is computed once, as extraction priced the roots
     together (spec alignment, 8995: each root traced apart emitted a shared product twice); a root of the
     form an earlier root makes is that root's value (`_placed`)."""
@@ -458,7 +472,7 @@ def _splices(window: jcore.Jaxpr, yielded: list[jcore.Var], done: Rewrite,
         chosen.append((out, form, made_at))
     while chosen:
         traced = jax.make_jaxpr(lambda *values, forms=tuple(form for _, form, _ in chosen):
-                                terms.forms_value(done.region, forms, values))(*leaves)
+                                walks.forms_value(done.region, forms, values))(*leaves)
         kept = [(out, form, made_at, made) for (out, form, made_at), made, aval
                 in zip(chosen, traced.jaxpr.outvars, traced.out_avals, strict=True)
                 if isinstance(made, jcore.Var) and made not in traced.jaxpr.invars
@@ -1196,7 +1210,7 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
     return closed if body.made is None else body.made
 
 
-def priced(closed: jcore.Jaxpr, target: generation.GpuTarget) -> cost.Seconds:
+def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
     """`closed` as XLA's fusion runs it on `target`: the equations its outputs read (`_read`: none it leaves
     dead) as terms (`terms.region`) in their e-graph (`engine.graphed`), extracted greedily at XLA's schedule
     (`cost.fused`), which on a graph no rule rewrote is the program as written, each shared value priced
