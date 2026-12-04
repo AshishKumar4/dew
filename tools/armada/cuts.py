@@ -54,15 +54,16 @@ def split(session, tests: list[float], seconds: float, target: float, cut: int =
 def measured_rows(groups: Mapping[str, float]) -> list[float] | None:
     """The seconds of the rows a file's measure is taken from (`measured_cut`), by their `groups` (a whole
     file's row under ""): each group's of a count every group of which has its row (the most groups if
-    several counts do), else its whole row's, else None. A collection's row, a site's judge's and a GPU
-    lane's process variant's are no group of a cut (`CUT`)."""
+    several counts do), in group order, else its whole row's, else None. A collection's row, a site's
+    judge's and a GPU lane's process variant's are no group of a cut (`CUT`)."""
     counts: dict[int, dict[int, float]] = {}
     for group, seconds in groups.items():
         if found := CUT.fullmatch(group):
             counts.setdefault(int(found[2]), {})[int(found[1])] = seconds
     complete = [count for count, held in counts.items() if len(held) == count]
     if complete:
-        return list(counts[max(complete)].values())
+        held = counts[max(complete)]
+        return [held[index] for index in sorted(held)]
     return [groups[""]] if "" in groups else None
 
 
