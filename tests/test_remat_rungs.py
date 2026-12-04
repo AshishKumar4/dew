@@ -120,9 +120,9 @@ GRADIENT_SEEDS = dict(GRADIENT_COVERING.values())
 """Each covering member's declared seeds for its gradient."""
 GRADIENT_ROWS = {"gemma4-unified-native-tiny": (8, 16)}
 """The token rows a covering member's gradient is drawn over where they are not its checkpoint's own
-(`tokens`, ROWS by LENGTH): Gemma 4's head norms' scales sum their gradient over each head's tokens, which at 2
-by 9 left its recomputed scales' paired ratio unresolved within 512 seeds on 0.12.2.post9 (the weighed check
-sized 32 there, 121 s); 8 by 16 resolves at the 8 it declares (15 s)."""
+(`tokens`, ROWS by LENGTH): Gemma 4's head norms' scales sum their gradient over each head's tokens,
+which at 2 by 9 left its recomputed scales' paired ratio unresolved within 512 seeds on 0.12.2.post9
+(the weighed check sized 32 there, 121 s); 8 by 16 resolves at the 8 it declares (15 s)."""
 RESOLVED_SINKHORN = {"hc_sinkhorn_iters": 3, "hc_eps": 1e-2}
 """The Sinkhorn configuration the hyper-connection member's gradient is judged at (`judged`): the same
 code, five alternating normalisations through its loop, at a fixed point its float64 truth resolves. At
