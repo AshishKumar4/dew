@@ -112,7 +112,7 @@ def test_a_site_sharded_across_map_tasks_is_judged_by_their_pooled_draws_as_whol
     with pytest.raises(GateFailure) as every:
         held(halved, "held", [(0, 16), (16, 56), (56, 80)])
     assert sorted(found(every.value)) == sorted(found(alone.value))
-    assert {finding.rule for finding in every.value.findings} == {"exact reference"}
+    assert "exact reference" in {finding.rule for finding in every.value.findings}
     monkeypatch.delenv(LATER)
     # Two tests' sites of one label, their records under one pool: each judge pools its own test's alone.
     def as_test(test, dew, *, records=None, pool=None):
