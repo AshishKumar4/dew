@@ -45,6 +45,7 @@ from egglog.declarations import (
     Declarations,
     FunctionSignature,
     HasDeclarations,
+    LitDecl,
     TypeOrVarRef,
     TypeRefWithVars,
 )
@@ -2244,6 +2245,22 @@ def text(argument: StringLike) -> str:
 def real(argument: f64Like) -> float:
     """An `f64` literal's value (`_literal`): a term's float constants."""
     return float(_literal(argument, f64))
+
+
+_VECTOR = expr_parts(Vec[i64](i64(0))).expr.callable
+"""A `Vec`'s constructor, as its declaration names it, typed or not (`integers`)."""
+
+
+def integers(argument: Vec[i64]) -> tuple[int, ...]:
+    """A `Vec[i64]` literal's values, read off its declaration (`expr_parts`): egglog's `.value` builds an
+    expression of each element first, 80 µs a vector against one (4% of a cold derivation's seconds, an
+    extraction asking each e-class's shape, `cost.shape_of`)."""
+    declared = expr_parts(argument).expr
+    if isinstance(declared, CallDecl) and declared.callable == _VECTOR:
+        values = [part.expr.value for part in declared.args if isinstance(part.expr, LitDecl)]
+        if len(values) == len(declared.args) and all(type(value) is int for value in values):
+            return tuple(values)
+    raise TypeError(f"{argument!r} is no Vec[i64] literal")
 
 
 def value_of(term: Term, value: Callable[[Term], jax.Array], region_: Region, leaves: Sequence) -> jax.Array:
