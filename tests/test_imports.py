@@ -82,9 +82,7 @@ FOREIGN |= {"dew.nn.dense": tuple(f"dew.nn.kernels.templates.{name}" for name in
     "gemm.mosaic_gpu"))}
 FOREIGN |= {"dew.quantization": ("dew.training",),
             **dict.fromkeys(("dew.inputs.condition", "dew.inputs.diffusion", "dew.inputs.encoders",
-                             "dew.inputs.spec"), ("dew.interop",)),
-            # Primitive owners register Pallas Triton lowerings lazily on first pallas_call (row 9794).
-            **dict.fromkeys(("dew.nn.precision", "dew.nn.derivatives"), ("jax._src.pallas.triton",))}
+                             "dew.inputs.spec"), ("dew.interop",))}
 
 # An activation's every user (a schedule's flow among them) loads no kernel until it asks a fused product
 # (`dew.nn.activations.gated_product`), so a toolkit edit re-keys none of its tests (row 6740's cache warmth).
@@ -130,6 +128,30 @@ print(json.dumps(sorted(sys.modules)))
     foreign = FOREIGN[module]
     assert [name for name in loaded
             if name in foreign or name.startswith(tuple(f"{prefix}." for prefix in foreign))] == []
+
+
+@pytest.mark.parametrize("module", ["dew.nn.precision", "dew.nn.derivatives"])
+def test_a_primitive_owner_registers_no_triton_lowering_as_it_is_imported(module):
+    """A module owning primitives, imported in a fresh interpreter, leaves Pallas Triton's lowering rules
+    holding none of Dew's primitives: their Triton lowerings register on a launch's first pallas_call
+    (`dew.nn.kernels.launches`, row 9794), so no Triton kernel lowers only where another module was imported
+    first. Read from the registry itself, which `import dew` loads with tokamax (row 6133)."""
+    script = f"""
+import json, sys
+import {module}
+from jax.extend.core import Primitive
+from jax._src.pallas.triton import lowering
+# Each primitive a Dew module holds, by itself or in a table of them (`dew.algebra.scaled.MADE`).
+owned = {{id(value): f"{{loaded}}.{{value.name}}" for loaded, held in list(sys.modules.items())
+          if loaded.startswith("dew") for each in list(vars(held).values())
+          for value in (each.values() if isinstance(each, dict) else (each,))
+          if isinstance(value, Primitive)}}
+print(json.dumps(sorted(owned[id(rule)] for rule in lowering.triton_lowering_rules if id(rule) in owned)))
+"""
+    run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                         env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)}, timeout=120)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout.splitlines()[-1]) == []
 
 
 def test_a_lazy_packages_listing_names_what_it_exports():
