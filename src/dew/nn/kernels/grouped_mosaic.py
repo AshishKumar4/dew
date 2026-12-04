@@ -1383,10 +1383,11 @@ class MosaicGmm(_Mosaic):
                            stored=_stored_bytes(ba, rows, width), itemsizes=itemsizes,
                            multiprocessors=_multiprocessors(target),
                            step_seconds=pricing.step_seconds(unswapped, target, itemsizes, decoded,
-                                                             issued=ba.arguments['tokens'].dtype,
-                                                             summed=bool(ba.arguments.get('exact_sums'))),
+                                                             issued=ba.arguments['tokens'].dtype),
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
-                           partial_bytes=self._slice_bytes(ba, tile, target))
+                           partial_bytes=self._slice_bytes(ba, tile, target),
+                           serial=pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums')
+                           else 0.0)
 
     def _slice_bytes(self, ba, config: tiling.Tiles, target) -> int:
         """One depth slice's fp32 partials as a split launch at `config` declares them
@@ -1859,10 +1860,11 @@ class MosaicTgmm(_Mosaic):
                            held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
                            stored=jnp.dtype(ba.arguments['out_dtype']).itemsize,
                            itemsizes=itemsizes, multiprocessors=_multiprocessors(target),
-                           step_seconds=pricing.step_seconds(tile, target, itemsizes, issued=tokens.dtype,
-                                                             summed=bool(ba.arguments.get('exact_sums'))),
+                           step_seconds=pricing.step_seconds(tile, target, itemsizes, issued=tokens.dtype),
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
-                           partial_bytes=self._slice_bytes(ba, tile, target))
+                           partial_bytes=self._slice_bytes(ba, tile, target),
+                           serial=pricing.summed_seconds(tile, target) if ba.arguments.get('exact_sums')
+                           else 0.0)
 
     def _partials(self, ba):
         """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_gpu.tgmm`): each slice a group
