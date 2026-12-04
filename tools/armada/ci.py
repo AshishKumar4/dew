@@ -81,10 +81,10 @@ instead of running a file whose key matches, which ran green on exactly these
 inputs there. A row keeps no key, and is never reused, where its run was red,
 where its task's watch of the files it opened was blind, where it read a file
 its own processes wrote, or where it is a group of a file the record its groups
-are cut by does not wholly name (`record`). The records live in the dew-xla-cache Worker
-under `CACHE_PREFIX`. With DEW_TEST_CACHE=off where the plan runs, which its
-entries carry to their tasks (`--cache`), or without the Worker's URL and
-token, a task runs every file; with 'cold', it looks rows up as with 'on',
+are cut by does not wholly name (`record`). The fleet keeps records under `CACHE_PREFIX`
+in its shared filesystem. With DEW_TEST_CACHE=off where the plan runs, which its
+entries carry to their tasks (`--cache`), or without a configured result store,
+a task runs every file; with 'cold', it looks rows up as with 'on',
 its plan weighing every task it runs cold (`policy`).
 
 A row's record also says where its tests read the backend and which are
@@ -113,11 +113,11 @@ DIR/coverage.md, a module a line, the least covered first. `items --scenarios` m
 scenario suite alone (coverage_report.py's `SCENARIO_SUITE`, docs/design/testing.md: a short run a cell
 of each scenario):
 
-    armada map --commit=SHA --artifacts=DIR --items=ITEMS --timeout=6000 --secrets=DEW_XLA_CACHE_TOKEN \
+    armada map --commit=SHA --artifacts=DIR --items=ITEMS --timeout=6000 \
         -- sh -c {item}
 
-A task reads the shared XLA cache as CI's do (--commit gives the checkout, its environments and the
-cache's URL), and has coverage_report.py's `DEADLINE` and armada's timeout past it; a pass with a task
+A task reads the fleet's shared XLA cache and runs in the commit's environment.
+It has coverage_report.py's `DEADLINE` and armada's timeout past it; a pass with a task
 cut short is refused (`report`), its coverage partial. A target well under CI's keeps tasks short.
 """
 
