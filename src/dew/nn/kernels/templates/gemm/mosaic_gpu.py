@@ -2022,6 +2022,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
     rewritten = rewrites(family, k_major, unstaged)
     rows, m, n, g = shape
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
+    dense_steps = walk.steps if dense else None  # the planned walk's, which `issue`'s own `walk` shadows
     consumers = tiles.warpgroups
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
     # A consumer's accumulators: its share of the rows by its columns (`tile_columns`); a cluster's tiles.
@@ -2049,7 +2050,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
             operands=(lhs_gmem, rhs_gmem, side_gmems), tail=tail, programs=pairs, grid=grid,
             tiles=tiles, stepped=stepped, prologue_axes=prologue_axes, interpreted=bool(interpret),
             k_major=k_major, scale_gmems=scale_gmems, table_gmems=table_gmems, origin=origin,
-            dense_steps=walk.steps if dense else None)
+            dense_steps=dense_steps)
 
         def scope(fixed_smems, fixed_barriers, *meeting, streams):
             halves = meeting[0] if meeting else None
@@ -2063,7 +2064,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                 mine_columns = (wg * atoms_each, atoms_each, atoms_each * consumers > block_n // atom)
                 fixed_refs = [smem.at[wg] for smem in fixed_smems]
                 # A dense call's one group: rows 0 to its rows, its steps, stated (`dense`).
-                group = ((0, 0, rows, walk.steps, block_k) if dense
+                group = ((0, 0, rows, dense_steps, block_k) if dense
                          else (head, starts_gmem[g_i], ends_gmem[g_i], steps, block_k))
                 if active:
                     _sides_loaded(family, side_gmems, prologue_axes, fixed, fixed_refs,
