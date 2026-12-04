@@ -202,6 +202,20 @@ class DotArithmetic(NamedTuple):
 # (an X4); six of three parts' nine, the three lowest dropped (BF16x6); all nine (BF16x9).
 _PARTS = {1: 1, 3: 2, 4: 2, 6: 3, 9: 3}
 
+TRITON_ALGORITHMS = tuple(preset for preset in jax.lax.DotAlgorithmPreset
+                          if preset.supported_lhs_types is not None
+                          and preset is not jax.lax.DotAlgorithmPreset.F64_F64_F64)
+"""The dot algorithms Pallas's Triton lowering runs as named (`_dot_general_lowering`): TF32's one and three
+passes and IEEE fp32 as `tt.dot`'s input precisions, each 16-bit one as its operands' own product, and a bf16
+split of fp32 operands (X3, X6, X9) as its parts' bf16 products; of those naming their operand types, it
+refuses fp64's (the default and the FP8 ones name none)."""
+
+MOSAIC_TPU_ALGORITHMS = {jax.lax.DotAlgorithmPreset.BF16_BF16_F32_X3: jax.lax.Precision.HIGH,
+                         jax.lax.DotAlgorithmPreset.F32_F32_F32: jax.lax.Precision.HIGHEST}
+"""The dot algorithms Pallas's Mosaic TPU lowering runs, each by the precision that names it
+(`_dot_general_lowering_rule`: `HIGH` its `contract_precision<bf16x3>`, `HIGHEST` its `<fp32>`); it takes
+no algorithm itself, and the default precision names none."""
+
 
 @functools.cache
 def _preset_arithmetic(preset: jax.lax.DotAlgorithmPreset, lhs, rhs) -> DotArithmetic | None:
