@@ -94,7 +94,7 @@ def migrate(db, source, token, store, prefix='', *, until=None):
 def main(argv):
     if len(argv)!=3:raise SystemExit('usage: python -m tools.armada.migrate_results SOURCE_URL SHARED_DIRECTORY RECEIPT.sqlite < read.token')
     url,directory,record=argv
-    from tools.armada.r2 import FileStore
+    from .r2 import FileStore
     store=FileStore(Path(directory).resolve()); token=sys.stdin.readline().strip()
     if not token:raise ValueError('source read token is empty')
     with sqlite3.connect(record,timeout=60) as db:

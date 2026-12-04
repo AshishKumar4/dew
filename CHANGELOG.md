@@ -1281,7 +1281,7 @@ pointer from now on: its 0.1.1 installs nothing and names the index.
   `Precision.HIGHEST`; a model's `precision` field still sets its own. A float32 run on an A100 trained
   2.8 times slower for the pin. A router's logits, a vocabulary head's (the loss's) and a recurrence's
   state products keep IEEE float32 where nothing states a precision, each for its stated reason.
-- One typed record of a run's numerics, `trainer.precision` (`dew.nn.numerics.Numerics`), set once
+- One typed record of a run's numerics, `trainer.precision` (`dew.nn.precision.Numerics`), set once
   and recorded with the run: its dtypes (`Dtypes`: parameters, compute and outputs, Flax's
   `param_dtype` and `dtype`, the usual ones by Lightning's names in `DTYPE_PRESETS`: "bf16-mixed" by
   default, "32-true", "bf16-true", "16-mixed"), its matmul
