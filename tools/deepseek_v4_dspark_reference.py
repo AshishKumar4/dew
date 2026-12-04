@@ -20,7 +20,7 @@ tensor names and source.json. `--record` writes its recordings beside them
 (`write_recording`): recording.npz, the release's and transformers' outputs
 over drawn rows whose every selection clears the gate's margin
 (tests/selection_margins.py), summarized over seeds with their float64
-truth, for check 1 (tests/test_deepseek_v4_dspark.py), and recording_rows.npz,
+truth, for check 1, and recording_rows.npz,
 the rows each seed drew. `--released` writes tests/fixtures/hf/deepseek-v4-flash-0731
 instead: the release's config.json and tensor_names.json, its weight index
 with the `.scale` partners dropped and the expert index as K.

@@ -20,6 +20,8 @@ from flax.linen.dtypes import canonicalize_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
+from dew.mesh import mesh_axes
+
 from .activations import GATE_ACTIVATIONS, logistic, silu
 from .dense import Dense
 from .derivatives import portable_formed
@@ -34,7 +36,7 @@ from .precision import (
     spread,
     widened_reduction,
 )
-from .sharding import LogicalAxes, constrain, declared
+from .sharding import LogicalAxes, constrain, declared, explicit_spec, whole_along
 
 
 class NormSite(enum.StrEnum):
@@ -797,6 +799,14 @@ def grouped_finished(norm: OutputNorm, out, totals, z, weight, dtype, work):
     return _grouped(norm, out, totals, z, weight, dtype)
 
 
+def _cuts_groups(x, axis: int, groups: int) -> bool:
+    """Whether an Explicit axis splits `x`'s heads (its dimension `axis`) at other than a boundary of its
+    `groups`: a split the groups' reshape cannot place from its operand."""
+    placed = explicit_spec(x)
+    return placed is not None and groups % math.prod(placed.mesh.shape[name]
+                                                     for name in mesh_axes(placed.spec[axis])) != 0
+
+
 def _grouped(norm: OutputNorm, out, totals, z, weight, dtype):
     """`norm` over each group of `norm.heads` heads of `out` `[..., Hv, Dv]` in XLA (`MambaRMSNormGated`'s
     groups), its statistics the group's values' (`rms_statistics`) or, given each head's squares' `totals`
@@ -804,13 +814,22 @@ def _grouped(norm: OutputNorm, out, totals, z, weight, dtype):
     *lead, heads, width = out.shape
     if heads % norm.heads:
         raise ValueError(f"a norm over groups of {norm.heads} heads takes a multiple of them, not {heads}")
+    groups = heads // norm.heads
     wide = at_least_fp32(out.dtype)
     activate = GATE_ACTIVATIONS[norm.activation]
     gate = z.astype(wide)
     rows = gated_rows(norm, out.astype(wide), gate, activate=activate)
-    groups = heads // norm.heads
+    # The gated rows (which a split output or gate splits) split over their heads by an Explicit axis that
+    # cuts a group: each head's sums of squares gathered whole, not its values, which keep their placement.
+    if totals is None and _cuts_groups(rows, -2, groups):
+        totals = jnp.sum(jnp.square(rows), axis=-1)
+    if totals is not None and _cuts_groups(totals, -1, groups):
+        totals = whole_along(totals, totals.ndim - 1)
     if totals is None:
-        inverse = rms_statistics(rows.reshape(*lead, groups, norm.heads * width), norm.epsilon)[1]
+        # The heads split into their groups, then a group's values joined: two reshapes, each of which an
+        # Explicit mesh places from its operand, where one splitting and joining at once it refuses.
+        grouped = rows.reshape(*lead, groups, norm.heads, width).reshape(*lead, groups, norm.heads * width)
+        inverse = rms_statistics(grouped, norm.epsilon)[1]
     else:
         total = jnp.sum(totals.astype(wide).reshape(*lead, groups, norm.heads), axis=-1)
         inverse = rms_of_total(total, norm.heads * width, norm.epsilon)[1]
