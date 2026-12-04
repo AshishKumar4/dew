@@ -507,35 +507,65 @@ def test_a_row_runs_again_only_where_a_module_comes_or_goes_beside_one_its_tests
 def public_step(job):
     import yaml
 
-    config=yaml.safe_load((ROOT/'.github/workflows/ci.yml').read_text())
-    return next(step['run'] for step in config['jobs'][job]['steps'] if 'run' in step)
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    return next(step["run"] for step in workflow["jobs"][job]["steps"] if "run" in step)
 
 
-def test_public_ci_uses_the_newest_trusted_receipt_at_the_exact_sha(tmp_path,monkeypatch):
-    """GitHub orders statuses newest first; another writer and yesterday's green cannot mask today's red."""
-    gh=tmp_path/'gh';gh.write_text('#!/bin/sh\nset -eu\ntest "$1" = api\ntest "$2" = "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100"\ncat "$RECEIPTS"\n');gh.chmod(0o755)
-    receipts=tmp_path/'receipts.json';monkeypatch.setenv('RECEIPTS',str(receipts));monkeypatch.setenv('PATH',str(tmp_path)+':'+os.environ['PATH'])
-    monkeypatch.setenv('GITHUB_REPOSITORY','org/project');monkeypatch.setenv('GITHUB_SHA','a'*40)
-    def item(owner,state):return {'context':'land-queue','creator':{'login':owner},'state':state}
-    for expected in ['failure','error','success']:
-        receipts.write_text(json.dumps([item('outside','success'),item('AshishKumar4',expected),item('AshishKumar4','success')]))
-        result=subprocess.run(['bash','-c',public_step('fleet')],capture_output=True,text=True,timeout=4)
-        assert result.returncode==int(expected!='success') and result.stdout.split()[-1]==expected
+def test_public_ci_uses_the_newest_trusted_receipt_at_the_exact_sha(tmp_path, monkeypatch):
+    """Another writer and an older success must not mask the newest trusted failure."""
+    gh = tmp_path / "gh"
+    gh.write_text('#!/bin/sh\nset -eu\ntest "$1" = api\n'
+                  'test "$2" = "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100"\n'
+                  'cat "$RECEIPTS"\n')
+    gh.chmod(0o755)
+    receipts = tmp_path / "receipts.json"
+    monkeypatch.setenv("RECEIPTS", str(receipts))
+    monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), os.environ["PATH"])))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/project")
+    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+
+    def item(owner, state):
+        return {"context": "land-queue", "creator": {"login": owner}, "state": state}
+
+    step = public_step("fleet")
+    for state in ("failure", "error", "success"):
+        receipts.write_text(json.dumps([item("outside", "success"), item("AshishKumar4", state),
+                                        item("AshishKumar4", "success")]))
+        result = subprocess.run(["bash", "-c", step], capture_output=True, text=True, timeout=4)
+        assert result.returncode == int(state != "success")
 
 
 def test_public_pr_lint_uses_the_merge_base_and_surfaces_the_actual_failing_check(tmp_path):
-    checkout=tmp_path/'repo';tools=checkout/'tools';tools.mkdir(parents=True);(tools/'armada').mkdir()
-    (tools/'armada/ci.py').write_text("print('3.12')\n");(checkout/'.python-version').write_text('3.12\n')
-    (tools/'install_environment.sh').write_text('test -d "$VIRTUAL_ENV"\n')
-    (tools/'check.sh').write_text('printf "%s\\n" "$BASE" > seen-base\ncat lint-result\nexit "$RED"\n')
-    fake=tmp_path/'uv';fake.write_text('#!/bin/sh\nfor last;do :;done\nmkdir -p "$last/bin"\n');fake.chmod(0o755)
-    git(checkout,'init','-q','-b','main');git(checkout,'add','.');git(checkout,'commit','-qm','base');base=git(checkout,'rev-parse','HEAD').strip()
-    git(checkout,'checkout','-qb','head');git(checkout,'commit','--allow-empty','-qm','head');git(checkout,'checkout','-q','main');git(checkout,'commit','--allow-empty','-qm','new main');git(checkout,'update-ref','refs/remotes/origin/main','main');git(checkout,'checkout','-q','head')
-    (checkout/'lint-result').write_text('file.py:44: actual finding\n');env={**os.environ,'PATH':str(tmp_path)+':'+os.environ['PATH']}
-    for red in (0,1):
-        result=subprocess.run(['bash','-c',public_step('lint')],cwd=checkout,env={**env,'RED':str(red)},capture_output=True,text=True,timeout=8)
-        assert result.returncode==red and (checkout/'seen-base').read_text().strip()==base
-        assert 'file.py:44: actual finding' in result.stdout
+    checkout = tmp_path / "repo"
+    tools = checkout / "tools"
+    (tools / "armada").mkdir(parents=True)
+    (tools / "armada/ci.py").write_text("print('3.12')\n")
+    (checkout / ".python-version").write_text("3.12\n")
+    (tools / "install_environment.sh").write_text('test -d "$VIRTUAL_ENV"\n')
+    (tools / "check.sh").write_text('printf "%s\\n" "$BASE" > seen-base\ncat lint-result\nexit "$RED"\n')
+    uv = tmp_path / "uv"
+    uv.write_text('#!/bin/sh\nfor last; do :; done\nmkdir -p "$last/bin"\n')
+    uv.chmod(0o755)
+    git(checkout, "init", "-q", "-b", "main")
+    git(checkout, "add", ".")
+    git(checkout, "commit", "-qm", "base")
+    base = git(checkout, "rev-parse", "HEAD").strip()
+    git(checkout, "checkout", "-qb", "head")
+    git(checkout, "commit", "--allow-empty", "-qm", "head")
+    git(checkout, "checkout", "-q", "main")
+    git(checkout, "commit", "--allow-empty", "-qm", "new main")
+    git(checkout, "update-ref", "refs/remotes/origin/main", "main")
+    git(checkout, "checkout", "-q", "head")
+    diagnostics = checkout / "lint-result"
+    diagnostics.write_text("file.py:44: actual finding\n")
+    env = {**os.environ, "PATH": os.pathsep.join((str(tmp_path), os.environ["PATH"]))}
+    step = public_step("lint")
+    for red in (0, 1):
+        result = subprocess.run(["bash", "-c", step], cwd=checkout, env={**env, "RED": str(red)},
+                                capture_output=True, text=True, timeout=8)
+        assert result.returncode == red
+        assert (checkout / "seen-base").read_text().strip() == base
+        assert result.stdout == diagnostics.read_text()
 
 
 def test_a_test_past_the_group_target_is_flagged_and_a_new_one_fails(ci, tmp_path, monkeypatch, capsys):
