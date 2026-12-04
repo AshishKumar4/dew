@@ -168,8 +168,8 @@ class Scoreboard(NamedTuple):
     (cuBLAS/cuBLASLt, compiled and autotuned on the GPU), each product's routes' rounds and their compiled
     programs' temporaries (`times`: by what it made, each projection's template's then XLA's `Ranged`, then
     the two temporaries' bytes), and the receipt (`evidence`). A product is at parity where the template's
-    rounds lie at or under XLA's, overlapping them or wholly under, holding no more temporaries
-    (`at_parity`: kernel-templates.md §1, compute time and peak memory); a kind takes the template whole only
+    median is within `generation.PARITY` of XLA's, holding no more temporaries (`at_parity`:
+    kernel-templates.md §1, compute time and peak memory); a kind takes the template whole only
     once every product it timed is (bible §6, 2026-11-24: "templates should replace ref routes on parity"),
     and keeps XLA's dot otherwise, its lagging products its derivation's to climb (`winner`), its products at
     parity the template's, each a cell of its own over the receipt's rows (`timings`)."""
@@ -186,11 +186,12 @@ class Scoreboard(NamedTuple):
 
     def at_parity(self, made: Made, projection: str) -> bool:
         """Whether the template at `projection` making `made` is at parity with XLA's dot: its median over
-        XLA's within `generation.PARITY`, or its rounds overlapping XLA's (none past every one of XLA's), and
-        its program's temporaries (its workspace among them) no more than XLA's, both measured."""
+        XLA's within `generation.PARITY` and its program's temporaries (its workspace among them) no more
+        than XLA's, both measured. Overlapping rounds are no parity of their own: a retime's 25 rounds
+        overlapped at a GH200's Qwen3-32B qkv kernel gradient whose median ran 1.072x XLA's (M-NG-85), a loss
+        past 5% (bible §6)."""
         template, reference, (held, theirs) = self.times[made][projection]
-        near = template[1] <= generation.PARITY * reference[1]
-        return (near or template[0] <= reference[2]) and held <= theirs
+        return template[1] <= generation.PARITY * reference[1] and held <= theirs
 
     def winner(self, made: Made) -> str:
         """The route a kind making `made` takes: `TEMPLATE` where every product it timed is at parity

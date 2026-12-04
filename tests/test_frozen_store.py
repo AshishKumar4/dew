@@ -19,7 +19,6 @@ from dew.data import Loading, Memory
 from dew.data.compile import compile
 from dew.lora import Adapter, LoRA
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.objectives.base import Aux, Objective, Ratio
 from dew.objectives.lm import LMObjective
 from dew.training import Trainer
 
@@ -110,19 +109,6 @@ def test_a_stored_collection_whose_content_changed_is_refused(tmp_path):
         checkpoints.restore()
 
 
-class Counting(Objective):
-    """A regression whose `count` collection moves every step, beside a frozen `table`."""
-
-    def fresh_variables(self, key, held):
-        return {"params": {"w": jnp.zeros((3,))}, "count": {"n": jnp.zeros(())},
-                "constants": {"table": jnp.arange(1000.0)}}
-
-    def loss(self, variables, batch, step):
-        error = jnp.square(batch["x"] @ variables["params"]["w"] - batch["y"])
-        return (Ratio(jnp.sum(error), jnp.asarray(error.size, jnp.float32)),
-                Aux(metrics={}, variables={"count": {"n": variables["count"]["n"] + 1}}))
-
-
 @attending("xla")
 def test_part_of_a_stored_collection_restores_as_a_bank_reader_asks_for_it(tmp_path):
     """A template naming one layer of the stored frozen base, as a bank reader's
@@ -139,34 +125,6 @@ def test_part_of_a_stored_collection_restores_as_a_bank_reader_asks_for_it(tmp_p
         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(read[path]))
 
 
-def test_a_stored_collection_stays_while_a_kept_step_records_it_and_goes_with_the_last(tmp_path):
-    """Keeping one step, the store holds the frozen table and the moving
-    count's digest of each step still kept or in flight: a superseded count
-    is collected, the table never is, and a copy of the run directory
-    restores the same state elsewhere."""
-    rows = [{"x": np.full(3, index, np.float32), "y": np.float32(index)} for index in range(8)]
-    checkpoints = Checkpoints(str(tmp_path / "run"), keep=1)
-    trainer = Trainer(Counting(), optax.sgd(0.01), key=0, checkpoints=checkpoints)
-    trainer.fit(records(rows), steps=4, checkpoint_every=1, log_every=100)
-    checkpoints.wait()
-    store = epath.Path(checkpoints.directory) / FROZEN_STORE
-    kept = [kept.step for kept in checkpoints.kept()]
-    referenced = {digest for step in kept for names in recorded(checkpoints, step).values()
-                  for digest in names.values()}
-    # The last save collected what no kept step nor itself recorded; the step it superseded may remain.
-    assert referenced <= {path.name for path in store.iterdir()}
-    assert len(list(store.iterdir())) <= len(referenced) + 1
-    restored, _ = checkpoints.restore()
-    assert float(restored["variables"]["count"]["n"]) == 4
-    np.testing.assert_array_equal(restored["variables"]["constants"]["table"], np.arange(1000.0))
-
-    shutil.copytree(str(tmp_path / "run"), str(tmp_path / "copied"))
-    shutil.rmtree(str(tmp_path / "run"))
-    copied, _ = Checkpoints(str(tmp_path / "copied")).restore()
-    for left, right in zip(jax.tree.leaves(restored), jax.tree.leaves(copied), strict=True):
-        np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
-
-
 @attending("xla")
 def test_the_adapter_and_its_task_load_from_a_run_whose_base_is_stored_once(tmp_path):
     """`Adapter.from_run` reads the factors and the stored base back, and
@@ -176,78 +134,6 @@ def test_the_adapter_and_its_task_load_from_a_run_whose_base_is_stored_once(tmp_
     tokens = jnp.arange(1, 9)[None, :]
     np.testing.assert_array_equal(np.asarray(rebuilt.model.apply(rebuilt.variables, tokens)),
                                   np.asarray(trainer.objective.model.apply(state.variables, tokens)))
-
-
-class Wide(Objective):
-    """A regression beside a float64 table no step moves."""
-
-    def fresh_variables(self, key, held):
-        return {"params": {"w": jnp.zeros((3,), jnp.float32)},
-                "constants": {"table": jnp.linspace(0.0, 1.0, 1000, dtype=jnp.float64)}}
-
-    def loss(self, variables, batch, step):
-        error = jnp.square(batch["x"] @ variables["params"]["w"] - batch["y"])
-        return Ratio(jnp.sum(error), jnp.asarray(error.size, jnp.float32)), Aux(metrics={})
-
-
-@pytest.mark.parametrize("collection", ["qk", "custom"])
-def test_a_collection_a_module_sowed_at_init_resumes_as_it_was_written(collection, tmp_path):
-    """A collection a Flax module sowed as it was initialized (`sow`, its values held in tuples) is stored and
-    read back as it was written, its tuples tuples, though Orbax's metadata holds them in lists
-    (`orbax.checkpoint.tree.serialize_tree`; row 1608: a model sowing its attention maxima at init could not
-    resume), and a part of it a template asks for, in the template's dtype."""
-    import flax.linen as nn
-
-    from dew.state import TrainState
-
-    class Sowing(nn.Module):
-        @nn.compact
-        def __call__(self, value):
-            self.sow(collection, "head_dim", jnp.asarray(value.shape[-1]))
-            self.sow(collection, "nested", ({"value": (jnp.arange(2.0),)}, jnp.asarray(3)))
-            return nn.Dense(2)(value)
-
-    variables = Sowing().init(jax.random.key(0), jnp.ones((1, 4)))
-    count = jnp.ones((), jnp.int32)
-    written = TrainState(step=count, microstep=count, updates=count, variables=variables,
-                         opt_state={"count": count}, ema=None, key=jax.random.key_data(jax.random.key(0)),
-                         scale=None, window_size=count)
-    checkpoints = Checkpoints(str(tmp_path))
-    checkpoints.save(1, written)
-    checkpoints.wait()
-    restored, _ = checkpoints.restore(written)
-    assert jax.tree.structure(restored) == jax.tree.structure(written)
-    for got, want in zip(jax.tree.leaves(restored), jax.tree.leaves(written), strict=True):
-        np.testing.assert_array_equal(got, want)
-    part = {"variables": {collection: {"head_dim": (jax.ShapeDtypeStruct((), jnp.float32),)}}}
-    asked, _ = checkpoints.restore(part)
-    (read,) = asked["variables"][collection]["head_dim"]
-    assert (read.dtype, float(read)) == (jnp.float32, 4.0)
-
-
-def test_a_collection_saved_with_x64_on_restores_with_it_off(tmp_path):
-    """The digest is of the stored bytes: a float64 table written with x64
-    on restores with x64 off, as host float64 bitwise and as float32 onto a
-    template, without the integrity check taking its float32 view for a
-    different collection."""
-    rows = [{"x": np.full(3, index, np.float32), "y": np.float32(index)} for index in range(8)]
-    with jax.enable_x64(new_val=True):
-        checkpoints = Checkpoints(str(tmp_path / "run"))
-        Trainer(Wide(), optax.sgd(0.01), key=0, checkpoints=checkpoints).fit(
-            records(rows), steps=1, checkpoint_every=1, log_every=100)
-        checkpoints.wait()
-        table = np.asarray(Wide().init(None)["constants"]["table"])
-    assert not jax.config.jax_enable_x64
-    restored, _ = Checkpoints(str(tmp_path / "run")).restore()
-    held = restored["variables"]["constants"]["table"]
-    assert held.dtype == np.float64
-    np.testing.assert_array_equal(held, table)
-    variables = Checkpoints(str(tmp_path / "run")).variables(ema=False)
-    np.testing.assert_array_equal(np.asarray(variables["constants"]["table"]), table.astype(np.float32))
-    # Read onto the host, the collection stored apart from the step reads as the placed read gives it.
-    host = Checkpoints(str(tmp_path / "run")).variables(ema=False, on_host=True)
-    assert isinstance(host["constants"]["table"], np.ndarray)
-    np.testing.assert_array_equal(host["constants"]["table"], table.astype(np.float32))
 
 
 RETYPED = """

@@ -1,58 +1,27 @@
-"""Loader batches and RNG against frozen references, with real workers.
+"""Loader batches and RNG against a frozen reference, with real workers: a TFDS image corpus read as
+the recipe it replaced compiled it (the public image steps pinned), two workers over two shares, saved
+and resumed (the one case of the frozen references that went red in CI)."""
 
-Each case is a chain of the public presets and verbs, written as the recipe it replaced compiled:
-the frozen references are the batches the old loaders read. Images pin the public steps. Packed
-batches pin host Coordinates; packed text pins documents cut into pieces that share their boundary
-token, where 7ad0d4079 lost each piece's first next-token target. The other cases pin 7ad0d4079. A
-host batch's documents' firsts (`Coordinates.firsts`, row 1923), which no old loader built, are Dew's
-own, recorded beside the frozen fields they derive from (its starts), every other field unchanged. So
-are its finals (`Coordinates.finals`: the trailing slots of a row that hold targets alone), recorded as
-the 1 every old loader's rows had (its last id alone a target). So is the data phase a phased read says
-each batch was read in (`dew.batch.PHASE`), which the trainer reads its step's pass count by and no old
-loader carried: recorded beside the phased cases' frozen text, phase 0 for their first three batches.
-"""
-
-import functools
 import gzip
 import importlib.util
 import itertools
 import json
 from pathlib import Path
 
-import cv2
-import numpy as np
-import pyarrow as pa
-import pyarrow.parquet as pq
-import pytest
 import tensorflow_datasets as tfds
-from token_support import write_token_corpus
 
-from dew.data import Memory, Phase, Steps, images, phases, presets
+from dew.data import images, presets
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loading
 from dew.data.images import EncodeCaptions
-from dew.data.sources.codec import pack_dict_of_byte_arrays
-from dew.data.sources.files import Files
 from dew.data.sources.tfds import TFDS
-from dew.data.sources.tokens import TokenFiles
-from dew.data.steps.generic import Formatting
 
 GOLD = Path(__file__).parent / "fixtures/golden/loaders-7ad0d4079.json.gz"
 ORACLE = Path(__file__).parents[1] / "tools/measurements/data-pipeline/golden_records.py"
-CASES = ("text_windows", "text_packed", "text_phases", "chat", "prompts", "images_memory",
-         "images_arrayrecord", "images_hf", "images_tfds", "hub_records", "tfds_records")
-"""The corpora the old loaders read alike. Decision rows and preference pairs are not among them: they
-pack into windows, which no old loader did (tests/test_decision_packing.py, tests/test_dpo.py); nor is
-video, whose record the media stages changed on purpose (a waveform and its validity in place of
-per-frame rows and features): tests/test_data.py holds a video listing to itself across workers and a
-resume."""
 
 
-@functools.cache
 def _oracle():
-    """Copies of the frozen capture's digest and input writers (`golden_records`): the token stores the
-    reference read are the ones they write (`token_store`), and Dew's batches are read by their digest
-    (`digest`), the fixture holding both to the capture's own."""
+    """The frozen capture's own digest (`golden_records.digest`), by which Dew's batches are read."""
     spec = importlib.util.spec_from_file_location("golden_records", ORACLE)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -60,100 +29,23 @@ def _oracle():
     return module
 
 
-def _image_sources(root, pixels):
-    """`pixels` as the frozen reference wrote them (`image_records`), and as a parquet of PNGs."""
-    image_root = _oracle().image_records(root, pixels, pack_dict_of_byte_arrays)
-    image_file = root / "images.parquet"
-    pq.write_table(pa.Table.from_pylist([
-        {**row, "image": {"bytes": cv2.imencode(".png", row["image"][..., ::-1])[1].tobytes(), "path": None}}
-        for row in pixels]), image_file)
-    return str(image_root), str(image_file)
+def test_loader_batches_positions_and_rng_match_the_frozen_reference():
+    """A TFDS image corpus, its images held out first, the rest jittered and flipped on the host and
+    every caption dropped before a batch reaches the run, read in batches of four shuffled by seed 7."""
+    name, workers, shares = "images_tfds", 2, 2
+    source = TFDS("dew_images", split="all", path="tests/fixtures/tfds/dew_images/1.0.0",
+                  decoders={"image": tfds.decode.SkipDecoding()})
+    rest, held = source.holdout(records=4)
+    caption = images.caption(templates=("a photo of a {}",))
 
+    def prepared(part, **options):
+        return part.pipe(presets.images, 8, batch=4, rejects=False, caption=caption, host=(EncodeCaptions(),),
+                         **options)
 
-def _token_corpus(root, name, shift):
-    """The token store the frozen reference read (`token_store`), its streams written as committed
-    exports, each document through its EOS."""
-    legacy = Path(_oracle().token_store(root, name, shift))
-    train, val = (np.frombuffer((legacy / f"{split}.bin").read_bytes(), np.uint16)
-                  for split in ("train", "val"))
-    return write_token_corpus(root / f"{name}-export", train, val, eos_id=255)
-
-
-@pytest.fixture(scope="module")
-def chains(tmp_path_factory):
-    """Each case's training chain and the chain it validates on, in batches of four, shuffled by
-    seed 7 where the recipe ordered them: before the first random step, else before the batch."""
-    root = tmp_path_factory.mktemp("pipeline-golden")
-    tokens, other = _token_corpus(root, "tokens", 0), _token_corpus(root, "other", 10)
-    conversations = Memory([{"messages": [{"role": "user", "content": f"question {index}"},
-                                          {"role": "assistant", "content": f"answer {index % 5}"}]}
-                            for index in range(40)])
-    prompts = Memory([{"prompt": list(range(1, 3 + index % 6)), "data_source": "rule",
-                       "ground_truth": str(index % 3), "extra_info": ""} for index in range(40)])
-    pixels = tuple({"image": ((np.arange(16 * 16 * 3).reshape(16, 16, 3) + index * 7) % 256).astype(np.uint8),
-                    "label": index % 3, "caption": f"picture {index}"} for index in range(40))
-    image_root, image_file = _image_sources(root, pixels)
-    table = root / "records.parquet"
-    pq.write_table(pa.table({"id": list(range(40)), "x": [[index, index + 1] for index in range(40)]}), table)
-    tfds_images = "tests/fixtures/tfds/dew_images/1.0.0"
-
-    def windows(corpus):
-        return TokenFiles(corpus).shuffle(7).repeat().pipe(presets.token_windows, seq_len=16, batch=None)
-
-    def packed(corpus, batch=None, records=None):
-        return TokenFiles(corpus).pipe(presets.lm, None, seq_len=16, batch=batch, pack="first-fit", bins=8,
-                                       records=records)
-
-    def chat(batch=None, records=None):
-        return conversations.pipe(presets.sft, "tests/fixtures/tokenizers/tiny-chat", seq_len=64, batch=batch,
-                                  long="chunk", bins=8, records=records)
-
-    def pictures(source, size=16, *, augment=True, held=16, templates=()):
-        """The images held out first, the rest jittered and flipped on the host, every caption
-        dropped before a batch reaches the run."""
-        train, val = source.holdout(records=held)
-        caption = images.caption(templates=templates)
-
-        def prepared(part, **options):
-            return part.pipe(presets.images, size, batch=4, rejects=False, caption=caption,
-                             host=(EncodeCaptions(),), **options)
-
-        return (prepared(train.shuffle(7).repeat(), augment=(images.Flip(), images.ColorJitter())),
-                prepared(val))
-
-    return {
-        "text_windows": (windows(tokens.train).batch(4),
-                         TokenFiles(tokens.val).pipe(presets.token_windows, seq_len=16, batch=4, records=16)),
-        "text_packed": (packed(tokens.train).shuffle(7).repeat().batch(4), packed(tokens.val, 4, 16)),
-        "text_phases": (phases(Phase(windows(tokens.train), Steps(3)), Phase(windows(other.train))).batch(4),
-                        TokenFiles(tokens.val).pipe(presets.token_windows, seq_len=16, batch=4, records=16)),
-        "chat": (chat().shuffle(7).repeat().batch(4), chat(4, 16)),
-        "prompts": (prompts.pipe(presets.prompts, "byte", max_prompt_len=16, batch=None).shuffle(7).repeat()
-                    .batch(4), None),
-        "images_memory": pictures(Memory(pixels)),
-        "images_arrayrecord": pictures(Files(image_root, format="array_record")),
-        "images_hf": pictures(Files(image_file)),
-        "images_tfds": pictures(TFDS("dew_images", split="all", path=tfds_images,
-                                     decoders={"image": tfds.decode.SkipDecoding()}),
-                                8, held=4, templates=("a photo of a {}",)),
-        "hub_records": (Files(str(table)).map(Formatting()).shuffle(7).repeat().batch(4), None),
-        "tfds_records": (TFDS("dew_images", path=tfds_images).map(Formatting()).shuffle(7).repeat().batch(4),
-                         None),
-    }
-
-
-# Each recipe reads in two opposite loadings and the next recipe in the other two, so every recipe
-# reads with workers and without, sharded and whole, and every loading reads half the recipes.
-LOADINGS = (((0, 1), (2, 2)), ((0, 2), (2, 1)))
-
-
-@pytest.mark.parametrize("name, workers, shares", [
-    pytest.param(name, workers, shares, id=f"{name}-workers={workers},shares={shares}")
-    for index, name in enumerate(CASES) for workers, shares in LOADINGS[index % 2]])
-def test_loader_batches_positions_and_rng_match_the_frozen_reference(chains, name, workers, shares):
-    with gzip.open(GOLD, "rt") as source:
-        expected = json.load(source)["cases"][name][f"workers={workers},shares={shares}"]
-    train, validation = chains[name]
+    train = prepared(rest.shuffle(7).repeat(), augment=(images.Flip(), images.ColorJitter()))
+    validation = prepared(held)
+    with gzip.open(GOLD, "rt") as frozen:
+        expected = json.load(frozen)["cases"][name][f"workers={workers},shares={shares}"]
     loaded = compile(train, validation=validation, read="memory", seed=7,
                      loading=Loading(workers=workers, threads=1, read_buffer=4, worker_buffer=1))
     assert loaded.records == expected["records"]

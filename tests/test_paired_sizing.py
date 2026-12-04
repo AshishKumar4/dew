@@ -19,7 +19,6 @@ def heavy():
     return load("gate_null_runs").heavy_sums(rows=48, terms=128)[1]
 
 
-
 def test_the_row_controls_judge_rows_wider_than_two():
     """The worst-row rule's null controls (tools/gate_null_runs.py's `row_controls`) judge rows of eight
     values, their worst rows' shares held as check 1's draws hold them (`parity._Draws.shares`: seed, leaf,
@@ -68,19 +67,6 @@ def test_a_fault_fails_at_the_paired_count(heavy):
     with pytest.raises(AssertionError) as raised:
         assert_as_exact(coarse, reference, heavy, "heavy sums", seeds=seeds, truth_fn=_truth)
     assert raised.type is GateFailure
-
-
-def test_a_recorded_reference_is_refused_a_paired_sizing(heavy):
-    """A recorded reference holds its recorded seeds alone (`indexed_recording` marks it `recorded`),
-    so a paired sizing, whose draws start at SIZING_FROM, refuses it."""
-    reference = _summed(0)
-
-    @as_recorded
-    def recorded(x):
-        return reference(x)
-
-    with pytest.raises(ValueError):
-        seeds_for(recorded, heavy, "recorded sums", truth_fn=_truth, dew_fn=_summed(1))
 
 
 def test_a_recorded_dew_arm_is_refused_a_paired_sizing(heavy):

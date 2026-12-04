@@ -138,16 +138,22 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     # faster on every H100 scoreboard row); where no tile of theirs holds, one. Each at the most programs
     from dew.nn.kernels import generation
     with generation.as_target(target):
-        for consumers in dict.fromkeys((most if whole else 1, 1)):
-            # Default loop uses family's register-budget programs (raising cooperative wgmma/tgmm to
-            # scalar-floor 2 programs drops caps to 80/56 regs, fatal ptxas C7602); `MosaicGmm._tile`
-            # probes higher 1-consumer residencies via `pricing.max_programs` and prices plans together.
-            program_counts = (range(family.programs(consumers), 0, -1)
-                              if programs is None else (programs,))
-            held = [tiled(consumers, count) for count in program_counts]
-            tile = next((tile for tile, balanced in held if balanced), None)
-            if tile := tile or next((tile for tile, _ in held if tile is not None), None):
-                return tile
+        return _first_held(tiled, family, dict.fromkeys((most if whole else 1, 1)), programs)
+
+
+def _first_held(tiled: Callable, family: mosaic.Family, consumers_tried,
+                programs: int | None) -> Tiles | None:
+    """Dew: `derived`'s tile: at each consumer count in turn, the first program count's (the family's
+    register-budget counts, most first, or the call's `programs`) tile staged busy at its balance, else the
+    first that holds at all; None where none does. Raising cooperative wgmma/tgmm to scalar-floor 2 programs
+    drops caps to 80/56 registers, fatal ptxas C7602; `MosaicGmm._tile` probes higher one-consumer
+    residencies via `pricing.max_programs` and prices plans together."""
+    for consumers in consumers_tried:
+        program_counts = range(family.programs(consumers), 0, -1) if programs is None else (programs,)
+        held = [tiled(consumers, count) for count in program_counts]
+        tile = next((tile for tile, balanced in held if balanced), None)
+        if tile := tile or next((tile for tile, _ in held if tile is not None), None):
+            return tile
     return None
 
 
