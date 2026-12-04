@@ -13,15 +13,16 @@ pytestmark = pytest.mark.usefixtures("interpreted_as_an_a100")
 
 
 @pytest.mark.parametrize("options", TEMPLATE_FORMS.values(), ids=TEMPLATE_FORMS)
-@pytest.mark.parametrize("config", PINNED[:3], ids=str)
+@pytest.mark.parametrize("config", PINNED[:1], ids=str)
 @pytest.mark.parametrize("form", BACKWARD_FORMS)
 def test_the_backward_is_on_par_over_every_call_form(form, config, options):
-    """Each call form's keys, fp32, no hooks, at pinned dQ and dK/dV configs, in both forms."""
+    """Each call form's keys, fp32, no hooks, at a pinned dQ and dK/dV config, in both forms (each config's
+    tiles walk the forms alike; tests/test_attention_triton.py's pinned configs take the rest)."""
     check_backward(CASES[form], (), jnp.float32, config, **options)
 
 
 @pytest.mark.parametrize("options", TEMPLATE_FORMS.values(), ids=TEMPLATE_FORMS)
-@pytest.mark.parametrize("config", PINNED[:2], ids=str)
+@pytest.mark.parametrize("config", PINNED[:1], ids=str)
 @pytest.mark.parametrize("form", RUN_CASES)
 def test_the_plain_backward_is_on_par_over_runs(form, config, options):
     """Each query's runs on the plain-JAX mainloop: its query walk takes its ranges as the forward does, and

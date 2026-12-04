@@ -39,7 +39,7 @@ from arm_arithmetic import (
     rounds_nothing,
     unrewritten,
 )
-from float64_terms import SPAN_STEPS, SUMS, _target, evaluated_on, released, static, steps, walked
+from float64_terms import SPAN_STEPS, SUMS, _target, evaluated_on, lowered, released, static, steps, walked
 from jax.extend.core import primitives
 
 from _dew_torch.rounding import DRAWS, ULPS
@@ -238,12 +238,14 @@ def _key(args) -> Hashable:
 
 def _traced(fn, args, key: Hashable) -> tuple:
     """`fn`'s program as written at `args`, traced with the algebra pass off, a reference's
-    (`arm_arithmetic.unrewritten`), and its outputs' tree from the same trace, once a key (`_key`,
-    `TRACED`): a function is its program, as `SCALES` holds it."""
+    (`arm_arithmetic.unrewritten`), as lowering receives it (`float64_terms.lowered`: each of JAX's
+    high-level calls, a checkpoint's and a residual's name among them, the program it expands to, whose
+    roundings the walk weighs as any call's), and its outputs' tree from the same trace, once a key
+    (`_key`, `TRACED`): a function is its program, as `SCALES` holds it."""
     held = TRACED.setdefault(fn, {})
     if key not in held:
         closed, shapes = jax.make_jaxpr(unrewritten(fn), return_shape=True)(*args)
-        held[key] = (closed, jax.tree.structure(shapes))
+        held[key] = (lowered(closed), jax.tree.structure(shapes))
     return held[key]
 
 

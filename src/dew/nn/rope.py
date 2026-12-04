@@ -27,7 +27,7 @@ from jax.typing import DTypeLike
 
 from dew.registry import from_record
 
-from .precision import at_least_fp32
+from .precision import at_least_fp32, rounding_alone
 
 if TYPE_CHECKING:
     from .norms import RowNorm
@@ -353,7 +353,8 @@ def axis_tables[P: (np.ndarray, jax.Array)](positions: P, axes: Sequence[int], t
 
 
 def rotate(x, cos, sin, *, pairs: Literal['half', 'adjacent'] = 'half',
-           span: Literal['leading', 'trailing'] = 'leading', scale: float | None = None):
+           span: Literal['leading', 'trailing'] = 'leading', scale: float | None = None,
+           kernel: bool = False):
     """Rotate the channel pairs of `[B, S, H, D]` heads or `[B, S, D]` rows.
 
     `cos` and `sin` hold one angle a pair, `[S, P]` for one sequence or
@@ -369,6 +370,14 @@ def rotate(x, cos, sin, *, pairs: Literal['half', 'adjacent'] = 'half',
     dtype; `scale` multiplies the whole of x inside it, so a query's
     attention scale narrows once, with the product.
 
+    Each rotated channel is a sum of two products (`_turned`), each step
+    rounded on its own where a CPU traces it (`precision.rounding_alone`), so
+    two programs rotating the same channels round them alike however
+    XLA:CPU fuses them (0.12.2.post9 contracted the sum into a fused
+    multiply-add in one program and not in another). `kernel` states a
+    kernel's body (a template prologue's tile, a hook): its portable
+    arithmetic as written.
+
     The halves rotate as `x1 cos - x2 sin` and `x2 cos + x1 sin`, which is
     `x cos + rotate_half(x) sin` without the rotated copy. On a TPU v6e the
     copy's slice-and-negate ran as separate passes: without it Qwen3-0.6B's
@@ -382,19 +391,31 @@ def rotate(x, cos, sin, *, pairs: Literal['half', 'adjacent'] = 'half',
     start = 0 if span == 'leading' else wide.shape[-1] - 2 * count
     lead, tail = wide[..., :start], wide[..., start + 2 * count:]
     if pairs == 'half':
-        # Each half sliced from the row itself and the cosine's products formed before the sine is read: a
-        # kernel's prologue holds fewer tiles at once (`attention_mosaic_registers.prologue_registers`).
         first, second = wide[..., start:start + count], wide[..., start + count:start + 2 * count]
-        first_cos, second_cos = first * cos, second * cos
-        rotated = [first_cos - second * sin, second_cos + first * sin]
+        rotated = list(_turned(first, second, cos, sin, kernel=kernel))
     else:
         turned = wide[..., start:start + 2 * count]
         split = turned.reshape(*turned.shape[:-1], count, 2)
-        first, second = split[..., 0], split[..., 1]
-        rotated = [jnp.stack([first * cos - second * sin, second * cos + first * sin],
+        rotated = [jnp.stack(_turned(split[..., 0], split[..., 1], cos, sin, kernel=kernel),
                              axis=-1).reshape(turned.shape)]
     out = jnp.concatenate([part for part in (lead, *rotated, tail) if part.shape[-1]], axis=-1)
     return (out if scale is None else out * scale).astype(x.dtype)
+
+
+def _turned(first, second, cos, sin, *, kernel: bool) -> tuple[jax.Array, jax.Array]:
+    """A pair's halves turned: `first cos - second sin` and `second cos + first sin` (`rotate`), the cosine's
+    products formed before the sine is read, so a kernel's prologue holds fewer tiles at once
+    (`attention_mosaic_registers.prologue_registers`). Outside a kernel's body (`kernel`) each product and
+    sum rounds on its own where a CPU traces it (`precision.rounding_alone`): no fusion contracts a product
+    into its sum, so every program rotating the same channels rounds them alike."""
+    def written():
+        first_cos, second_cos = first * cos, second * cos
+        return first_cos - second * sin, second_cos + first * sin
+
+    if kernel:
+        return written()
+    with rounding_alone():
+        return written()
 
 
 def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *,
@@ -444,7 +465,7 @@ class _RotatedRows:
         del positions
         *weight, cos, sin = sides
         normed = tile if self.norm is None else self.norm(tile, *weight)
-        return self._rotated(normed, cos[..., :self.count], sin[..., :self.count])
+        return self._rotated(normed, cos[..., :self.count], sin[..., :self.count], kernel=True)
 
     def whole(self, operand, *sides):
         *weight, cos, sin = sides
@@ -453,8 +474,8 @@ class _RotatedRows:
         # Its angles `[B or 1, T, 1, P]` as `rotate` reads a row's: `[B or 1, T, P]`.
         return self._rotated(normed, cos[:, :, 0, :self.count], sin[:, :, 0, :self.count])
 
-    def _rotated(self, x, cos, sin):
-        turned = rotate(x, cos, sin, span=self.span, scale=self.scale)
+    def _rotated(self, x, cos, sin, *, kernel: bool = False):
+        turned = rotate(x, cos, sin, span=self.span, scale=self.scale, kernel=kernel)
         return turned if self.after is None else turned * self.after
 
 

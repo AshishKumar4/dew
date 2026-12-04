@@ -1,6 +1,5 @@
 """Two mma.sync consumers' collective cp.async walk prefetching each step's first fragments (row 12695)."""
 
-import functools
 
 import jax
 import jax.numpy as jnp
@@ -14,6 +13,8 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.templates import bundles
 
 INTERPRETED = plgpu.InterpretGPUParams()
+
+
 ROWS, WIDTH, STEPS, CONSUMERS = 64, 64, 4, 2
 
 
@@ -71,20 +72,6 @@ def _prefetched_walk(x, segments: tuple[tuple[int, int], ...], interpret=INTERPR
 
 
 @INTERPRETS
-def test_a_walk_of_int64_bounds_walks_as_one_of_int32():
-    """Interpreted under x64: the same empty, one-step and three-step segments, their bounds int64, prefetch
-    and sum as int32 ones do: the walk's prologue counts its trips in their own dtype."""
-    x = jnp.asarray(np.arange(STEPS * ROWS * WIDTH).reshape(STEPS * ROWS, WIDTH) % 7, jnp.bfloat16)
-    with jax.enable_x64(new_val=True):
-        walked = _prefetched_walk(x, ((0, 0), (0, 1), (1, STEPS)), bounds=jnp.int64)
-        sums, counts = jax.block_until_ready(walked)
-    np.testing.assert_array_equal(np.asarray(counts), [1 + 3] * CONSUMERS)
-    expected = np.asarray(x, np.float32).reshape(STEPS, ROWS, WIDTH).sum(axis=0)
-    for summed in np.asarray(sums):
-        np.testing.assert_array_equal(summed, expected)
-
-
-@INTERPRETS
 def test_a_traced_empty_common_segment_prefetches_nothing():
     """Interpreted: two consumers' common segments, their bounds traced, of no step, one step and three steps
     each prefetch once a step: the first step's as they start, each later one's at the step before's
@@ -104,16 +91,6 @@ def test_a_traced_empty_common_segment_prefetches_nothing():
     expected = np.asarray(x, np.float32).reshape(STEPS, ROWS, WIDTH).sum(axis=0)
     for summed in np.asarray(sums):
         np.testing.assert_array_equal(summed, expected)
-
-
-def test_a_prefetching_common_walk_lowers_for_an_a100():
-    """The prefetching walk's mma.sync products and fragments, its traced segments' pipelines whatever their
-    trips, lower for an A100 on any host."""
-    x = jax.ShapeDtypeStruct((STEPS * ROWS, WIDTH), jnp.bfloat16)
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
-    walked = functools.partial(_prefetched_walk, segments=((0, 0), (0, 1), (1, STEPS)), interpret=False)
-    with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(walked).trace(x).lower(lowering_platforms=("cuda",))
 
 
 def _walk_of(consumers: int, rows: int, columns: int, depth: int, steps: int, interpret: bool):

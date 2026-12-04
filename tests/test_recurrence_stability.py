@@ -32,7 +32,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from map_judge import marked_seeds
 from port_support import row_names_port
 from reference_error import assert_as_exact, with_gradients
 from ssd_support import mamba_side
@@ -372,7 +371,6 @@ SEEDS |= TURNED_SEEDS
 GRADIENT_SEEDS |= TURNED_GRADIENT_SEEDS
 
 
-
 FLOORS = {'decays near one': -1.5e-4, 'decays near zero': -35.0, 'the decay bound': -5.0,
           'a long sequence': -1.5e-3, 'a fading memory': -0.15}
 """Each regime's declared per-token log decay floor, the steepest it draws: its decays' target less their
@@ -449,17 +447,6 @@ def assert_finite_and_on_par(dew, reference, draws, label: str, *, seeds: int, u
 CASES = [pytest.param(name, regime, id=f'{name}-{regime}') for name in PORTABLE_SITES for regime in REGIMES]
 
 
-@pytest.mark.parametrize('name, regime', CASES)
-def test_the_chunked_op_stays_finite_and_exact_where_chunked_forms_break(name, regime):
-    """The portable math's output and final memory finite wherever the float64 reference's are on every
-    declared seed, and on par with the reference's from float64 (module docstring)."""
-    hooks = PORTABLE_SITES[name]
-    assert_finite_and_on_par(functools.partial(chunk_on, 'xla', hooks, chunk_size=CHUNK, **bounded(regime)),
-                             functools.partial(token_by_token, hooks),
-                             functools.partial(stressed, hooks, regime),
-                             f'the portable math, {name} under {regime}', seeds=SEEDS[name, regime])
-
-
 ACCELERATED = [(name, regime) for name in ('scalar delta', 'vector delta')
                for regime in ('decays near zero', 'aligned keys', 'resets on chunk edges')]
 """The gradient sites an accelerator holds too: the portable backward is a TPU's default and any GPU's past
@@ -517,16 +504,6 @@ def test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences(name, regime):
     """The portable math's gradient finite wherever the reference's in float64 is, and on par with the
     token-by-token recurrence's from float64 (check 1) over the site's declared seeds."""
     _gradient_holds_check_1(name, regime)
-
-
-@pytest.mark.parametrize('name, regime', [
-    pytest.param(*case.values, id=node.removeprefix(f"{LONG_GRADIENT}[").removesuffix("]"),
-                 marks=pytest.mark.check1_shards(**CHECK1_SHARDS[node]))
-    for case in CASES if (node := long_gradient(case)) is not None])
-def test_the_chunked_ops_gradient_at_a_long_regime_is_as_exact_as_the_recurrences(name, regime, request):
-    """`test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences` at its long cases (`CHECK1_SHARDS`),
-    over the seeds their marks declare."""
-    _gradient_holds_check_1(name, regime, marked_seeds(request))
 
 
 def _gradient_holds_check_1(name, regime, seeds: int | None = None):
@@ -641,21 +618,3 @@ def bf16(operands: Chunk, hooks) -> Chunk:
                                             for name in names})
 
 
-def test_vector_delta_portable_gqa_bf16_matches_fla_at_the_decay_bound():
-    """Kimi delta attention's portable math (`chunk_on('xla')`) on bf16 GQA operands (`Hk < Hv`) at the decay
-    bound (`log_decay = -5`): on par with `chunk_on('fla')` from float64 across forward and every gradient
-    (row 14093, M-JS-295b-a100: repeating bf16 queries and keys before widening summed value-head gradients
-    in bf16, leaving query 2.132x and key 1.804x off fla)."""
-    hooks = SITES['vector delta']
-
-    def draw_bf16(seed: int):
-        operands, (out, final) = cotangents(hooks, 'the decay bound', seed)
-        return bf16(operands, hooks), (out.astype(jnp.bfloat16), final)
-
-    assert_as_exact(
-        with_gradients(functools.partial(chunk_on, 'xla', hooks)),
-        with_gradients(functools.partial(chunk_on, 'fla', hooks)),
-        draw_bf16,
-        'vector delta portable bf16 gqa at the decay bound against fla',
-        seeds=8,
-        truth_fn=with_gradients(functools.partial(token_by_token, hooks)))

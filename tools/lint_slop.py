@@ -2025,19 +2025,19 @@ RULE = "tools/lint_tolerances.py"
 
 
 def _inventory(checkout: Path) -> dict:
-    """The inventory as it is now: read again whenever the file changes, so one process reading two
-    states of a checkout sees each."""
+    """The inventory as it is now: read whenever it is asked for, its parse held by its text, so one
+    process reading two states of a checkout sees each. Its modification time and size were the key: two
+    states of one size written within a clock tick read as one (CI's red of
+    test_the_inventory_holds_a_file_at_its_count_and_only_shrinks, a count of 1 read for 3)."""
     path = checkout / INVENTORY
     if not path.is_file():
         return {}
-    stat = path.stat()
-    return _read_inventory(path, stat.st_mtime_ns, stat.st_size)
+    return _parsed_inventory(path.read_text())
 
 
 @functools.cache
-def _read_inventory(path: Path, mtime: int, size: int) -> dict:
-    del mtime, size  # the cache's key: the file's state
-    return json.loads(path.read_text())
+def _parsed_inventory(text: str) -> dict:
+    return json.loads(text)
 
 
 def _git(checkout: Path, *arguments: str) -> str:

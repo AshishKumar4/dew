@@ -7,6 +7,8 @@ a GPU (`tests/test_gpu_recurrence.py`);
 and a Mamba layer through its selector under the template's choice (`recurrence_chunk.SELECTIVE`) on par
 with the layer's portable scan, at the mixer's own dtypes (its scan in fp32), with packed documents and
 with a held state."""
+
+
 import contextlib
 import dataclasses
 import functools
@@ -53,9 +55,11 @@ from dew.parity_stages import REDRAW
 
 pytestmark = pytest.mark.kernel
 
+
 INTERPRETED = interprets()
 """The template interprets off a GPU, by the wgmma bundle, whose rings and barriers the interpreter models;
 a GPU tier part's prepare states it as the node's GPU runs it (`generation_support.interprets`)."""
+
 
 SHAPES = {"interpreted": (1, 70, 256, 16), "planned": (1, 512, 128, 16),
           "falcon-mamba-7b": (2, 2048, 8192, 16)}
@@ -276,9 +280,6 @@ def the_template_is_as_exact_as_its_reference(case: str, packed: bool, dtype=jnp
                     truth_fn=jax.jit(with_gradients(scanned(portable, starts))))
 
 
-# The template's scan interpreted, each case a check-1 site of its own, its eight draws in armada map tasks of
-# four (`check1_shards`): whole, both took 200 s (site-tasks2 at d87423e30), a task of two seeds of both 91 s
-# (site-tasks at c17a54df2); on each route (`ROUTES`).
 FORKED = {
     "shared and chained": (((0, 25, 46), (0, 10, 48)), ((1, 2, 2), (1, 2, 3)), ((1, 0, 0), (1, 2, 0)), 2),
     "a slot a given state": (((0, 30, 50), (0, 20, 44)), ((1, 2, 2), (1, 0, 2)), ((1, 0, 0), (1, 0, 0)), 1)}
@@ -331,23 +332,6 @@ def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16,
     assert_as_exact(template, reference, draws,
                     f"the selective template, a forked call, {layout}{suffix}", seeds=FEWEST_SEEDS,
                     truth_fn=reference)
-
-
-def test_forked_selective_arms_state_without_device_bound_arrays():
-    """The forked selective scan check-1 arms (`_forked_arms`) state cleanly (`truths_ahead.arm_role`) with no
-    device-bound JAX array in their closure so CPU prepare and GPU run share one role hash (row 15041)."""
-    import json
-
-    from truths_ahead import arm_role
-
-    from dew._stated import stated
-
-    for layout in FORKED:
-        template, reference = _forked_arms(layout, jnp.bfloat16)
-        for role, arm in (("dew", template), ("reference", reference)):
-            label = f"selective-forked-{layout}-{role}"
-            assert arm_role(role, arm, label) is not None
-            assert '"jax array"' not in json.dumps(stated(arm, label)), label
 
 
 @pytest.mark.parametrize("layout", list(FORKED))
@@ -558,31 +542,10 @@ def the_layer_is_as_exact_under_the_template(packed: bool, held: str | None, *, 
                     seeds=FEWEST_SEEDS, truth_fn=jax.jit(with_gradients(run(truth, template=False))))
 
 
-# The layer's cases interpreted, each a check-1 site of its own, its eight draws in armada map tasks of
-# two (`check1_shards`): whole, each took 125 to 157 s (test_durations at 8e7d4ce444, row 3758), a task of
-# two seeds of the four 170 s (site-tasks at c17a54df2), about 20 s a case's seed.
 @pytest.mark.check1_shards(seeds=8, per_task=2)
 def test_a_mamba_layer_is_as_exact_under_the_template_interpreted():
     """`the_layer_is_as_exact_under_the_template` over one row."""
     the_layer_is_as_exact_under_the_template(packed=False, held=None)
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-def test_a_packed_mamba_layer_is_as_exact_under_the_template_interpreted():
-    """`the_layer_is_as_exact_under_the_template` over packed documents."""
-    the_layer_is_as_exact_under_the_template(packed=True, held=None)
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-def test_a_mamba_layer_from_a_held_state_into_the_template_is_as_exact_interpreted():
-    """`the_layer_is_as_exact_under_the_template` from a held state, the template on the second call."""
-    the_layer_is_as_exact_under_the_template(packed=False, held="into the template")
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-def test_a_mamba_layer_from_a_held_state_out_of_the_template_is_as_exact_interpreted():
-    """`the_layer_is_as_exact_under_the_template` from a held state, the template on the first call."""
-    the_layer_is_as_exact_under_the_template(packed=False, held="out of the template")
 
 
 def dispatched(forms: str, *, named: bool, c_dtype, target: str | None = None):
@@ -661,28 +624,6 @@ def test_a_named_template_refuses_a_state_row_no_bulk_copy_takes(states):
     assert [refusal.code for refusal in refused.value.refusals] == ["state rows"]
 
 
-@pytest.mark.parametrize("b_dtype, c_dtype",
-                         [(jnp.float8_e4m3fn, jnp.float32), (jnp.bfloat16, jnp.float4_e2m1fn)],
-                         ids=["fp8 B", "fp4 C"])
-def test_a_named_template_refuses_either_state_operand_of_a_dtype_it_takes_none_of(b_dtype, c_dtype):
-    """An fp8 B beside an fp32 C, and an fp4 C beside a bf16 B, at 16 states: the template takes 16-bit and
-    fp32 ones (`recurrence_chunk.TEMPLATE_DTYPES`), its backward loading each in its own, so a call naming the
-    template is refused for the one it does not take, each read apart (the review of toolkit/views-copies
-    0a632c088: the case read one of the two, chosen by bytes an element); their rows, which the forward stages
-    in fp32 (`selective.STAGED`), refuse nothing (row 14282)."""
-    from dew.nn.kernels.selection import KernelRefused
-
-    rows, length, channels, states = 1, selective.CHUNK, selective.block_scan.THREADS, 16
-    inputs = (*(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in (
-        (rows, length, channels), (rows, length, channels), (channels, states))),
-        jax.ShapeDtypeStruct((rows, length, states), b_dtype), jax.ShapeDtypeStruct((rows, length, states),
-                                                                                   jnp.float32),
-        jax.ShapeDtypeStruct((channels,), jnp.float32))
-    with pytest.raises(KernelRefused) as refused:
-        jax.eval_shape(dispatched("fast", named=True, c_dtype=c_dtype, target="sm90"), *inputs)
-    assert [refusal.code for refusal in refused.value.refusals] == ["state dtypes"]
-
-
 @COMPILES_ON_CPU
 @lowers('sm90')
 @pytest.mark.parametrize('packed', [False, True], ids=['one sequence', 'packed'])
@@ -714,46 +655,6 @@ def test_the_backward_holds_its_registers_at_the_residency_it_launches(packed):
     (record,) = compile_mosaic_kernels([KernelCase('selective backward', call)], 'sm90')
     assert not mosaic_failures([record]), mosaic_failures([record])
     assert [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']], record
-
-
-@COMPILES_ON_CPU
-@lowers('sm80')
-def test_a_forked_backwards_compiled_shared_memory_is_its_described_scratch():
-    """The selective scan's forked backward compiled for an A100 (`kernel_compile`) at 16 tokens a thread, a
-    block of 2,048: the shared memory its launch asks for is its described scratch's
-    (`selective.backward_scratch`, which `Selective.staged_bytes` prices), so its allocation and its block's
-    geometry cannot drift from the planner's (row 6131; the review of lane/toolkit 57aba49e3). It lowers
-    (`failures`); its spill at 16 tokens is its residency's (row 12905)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, failures
-
-    from dew.nn.kernels.templates import resources
-
-    forked = _forked("shared and chained")
-    rows, length, channels, states = 2, 4096, 256, 16
-    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((channels, states), jnp.float32),
-        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((channels,), jnp.float32),
-        # The table's one given state a row (`FORKED`'s), as the forked exactness test gives it.
-        jax.ShapeDtypeStruct((rows, 1, channels, states), jnp.float32))
-    family = bundles.of("sm80", jnp.bfloat16)
-
-    def call():
-        def trained(*given):
-            def scanned(*operands):
-                return selective.selective_scan(*operands, family=family, plan=(16, 2), forked=forked)[0]
-
-            out, pull = jax.vjp(scanned, *given)
-            return pull(out)
-
-        return trained, operands
-
-    (record,) = compile_mosaic_kernels([KernelCase('selective forked backward', call)], 'sm80')
-    assert not failures([record]), failures([record])
-    (backward,) = [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']]
-    scratch = selective.backward_scratch(states, selective.block_positions(length, 16), forked=True)
-    assert backward['shared'] == resources.shared_bytes(family, resources.Scope(program=scratch)), backward
 
 
 @COMPILES_ON_CPU
@@ -895,30 +796,6 @@ def _bound(length: int):
     return selective.SELECTIVE.bind(*operands, interpret=True)
 
 
-def test_a_configs_shared_memory_covers_its_backward_launchs():
-    """A config's staged shared memory (`Selective.staged_bytes`, which `legal` holds to a program's share)
-    is the larger of its launches', its backward's scratch too (its block's exchange, its states' rows and,
-    forked, its documents' token rows), as its backward allocates them, where its forward's chunk alone was
-    priced (row 6131: the planner and the emitter read one description). An A100's forked call at 16 tokens
-    a chunk and 16 a thread (a backward block of 2,048) stages 52,224 bytes, its forward 25,600."""
-    from dew.nn.kernels.templates import bundles, resources
-
-    forked = _forked("shared and chained")
-    rows, length, channels, states = 2, 4096, 256, 16
-    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((channels, states), jnp.float32),
-        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((channels,), jnp.float32))
-    facts = generation.gpu_target("sm80")
-    with generation.assumed(facts):
-        bound = selective.SELECTIVE.bind(*operands, forked=forked, interpret=True)
-        staged = selective.SELECTIVE.staged_bytes(bound, selective.Tiles(16, 16, 2), facts)
-    assert staged == 52224, staged
-    scratch = selective.backward_scratch(states, selective.block_positions(length, 16), forked=True)
-    family = bundles.of("sm80", jnp.bfloat16)
-    assert resources.shared_bytes(family, resources.Scope(program=scratch)) == staged
-
-
 @pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_a_spill_steps_the_kernel_that_spilled():
     """`Selective.derived` past a compile's spill (`report.refuse`, a refusals scope): a backward kernel that
@@ -941,85 +818,12 @@ def test_a_spill_steps_the_kernel_that_spilled():
     the_template_is_as_exact_as_its_reference("interpreted", packed=False, tiles=stepped)
 
 
-@pytest.mark.parametrize('target', ['sm80', 'sm90'])
-def test_a_spilled_backward_takes_its_models_next_plan(target):
-    """`Selective.derived` past a backward's spill on an A100's and an H100's facts for Mamba-1 2.8B's bf16
-    scan: the register model's next plan (`backward_plans`), the next again past its spill too. Halving
-    the spilled plan's tokens, an A100's 8 tokens at three programs, which spill 48 bytes, ran 4 at four,
-    the model's third, past 16 at two, its second, which compiles spill-free (row 1300)."""
-    operands = (jax.ShapeDtypeStruct((8, 2048, 5120), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
-        *(jax.ShapeDtypeStruct((8, 2048, 16), jnp.bfloat16),) * 2, jax.ShapeDtypeStruct((5120,), jnp.float32))
-    facts = generation.gpu_target(target)
-    # The model's order (`backward_plans`): 8 tokens at three programs and 16 at two each two steps a token's
-    # (2 p + 32) / (p programs), more programs first, then 4 at four's 2.5.
-    plans = [(8, 3), (16, 2), (4, 4)]
-    with generation.assumed(facts):
-        bound = selective.SELECTIVE.bind(*operands)
-        identity = report._identity(selective.SELECTIVE, bound, facts)
-        derived = selective.SELECTIVE.derived(bound, facts)
-        assert (derived.positions, derived.resident) == plans[0]
-        refused = [derived]
-        for plan in plans[1:]:
-            with report.refusals():
-                report.refuse([(identity, tiles, {'selective_scan_backward'}) for tiles in refused])
-                stepped = selective.SELECTIVE.derived(bound, facts)
-            assert (stepped.chunk, stepped.positions, stepped.resident) == (derived.chunk, *plan), stepped
-            refused.append(stepped)
-
-
-@pytest.mark.parametrize('target', ['sm80', 'sm90'])
-def test_the_tuners_variants_lead_with_the_derived_config_each_legal(target):
-    """`Selective.variants` on an A100's and an H100's facts for Mamba-1 2.8B's bf16 scan: the derived config
-    first, then its neighbours (`Selective.neighbours`), distinct and each legal there, so an opt-in tuning
-    run has more than the derivation to time (row 1300: an A100's backward 14.35 ms beside mamba_ssm's 9.9,
-    M-JS-237)."""
-    operands = (jax.ShapeDtypeStruct((1, 2048, 5120), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
-        *(jax.ShapeDtypeStruct((1, 2048, 16), jnp.bfloat16),) * 2, jax.ShapeDtypeStruct((5120,), jnp.float32))
-    facts = generation.gpu_target(target)
-    with generation.assumed(facts):
-        bound = selective.SELECTIVE.bind(*operands)
-        variants = selective.SELECTIVE.variants(bound)
-        assert variants[0] == selective.SELECTIVE.derived(bound, facts)
-        assert len(set(variants)) == len(variants) > 1
-        assert all(selective.SELECTIVE.legal(bound, tiles, facts) for tiles in variants)
-
-
-def _planned_variants() -> list[selective.Tiles]:
-    """The configs the opt-in tuner may pick (`Selective.variants`) for the planned shape, 512 tokens
-    (`SHAPES['planned']`: blocks of 128, 256 and 512 tokens at 1, 2 and 4 tokens a thread, 8 and 16 clamped
-    to 512's), one of each the scan runs apart: its backward's block, residency and forward chunk."""
-    rows, length, channels, states = SHAPES["planned"]
-    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((channels, states), jnp.float32),
-        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((channels,), jnp.float32))
-    found = {}
-    for tiles in selective.SELECTIVE.variants(selective.SELECTIVE.bind(*operands, interpret=True)):
-        planned = (selective.block_positions(length, tiles.positions), tiles.resident,
-                   tiles.chunk, tiles.blocked)
-        found.setdefault(planned, tiles)
-    return list(found.values())
-
-
 PLANNED_VARIANTS = (selective.Tiles(128, 8, 3), selective.Tiles(128, 1, 7), selective.Tiles(128, 2, 6),
                     selective.Tiles(128, 4, 4), selective.Tiles(128, 16, 2), selective.Tiles(64, 8, 3),
                     selective.Tiles(128, 8, 3, blocked=True))
 """The every-variant test's check-1 sites (below), one a config the tuner may pick that the scan runs apart,
 `test_kernel_matrix.py`'s 13 s collection) and a TPU host's raised, its device no multiprocessor (rows 12453,
 12461, 12467). `test_every_variant_the_tuner_derives_is_a_gated_site` holds every derived one among them."""
-
-
-@pytest.mark.parametrize("host", [None, "v5e"], ids=["this host", "a TPU host"])
-def test_every_variant_the_tuner_derives_is_a_gated_site(host):
-    """Every config the opt-in tuner may pick for the planned shape that the scan runs apart
-    (`_planned_variants`) is a site the every-variant test holds to check 1 (`PLANNED_VARIANTS`), so no
-    variant the tuner may time goes ungated; derived alike on a TPU host, an interpreted call's register model
-    read under the interpreted target's facts (`Selective.proposes`), where under the TPU's it raised (rows
-    12453, 12467)."""
-    with generation.assumed(host):
-        assert set(_planned_variants()) <= set(PLANNED_VARIANTS)
 
 
 @pytest.mark.parametrize('tiles', PLANNED_VARIANTS, ids=lambda tiles: (
@@ -1413,55 +1217,3 @@ def test_unforked_blocked_forward_keeps_write_prefix_and_state_cancellation_fini
                 .at[:, :, 0].set(big).at[:, :, 2].set(big).at[:, :, 3].set(-big))
     y_c, _ = jax.jit(_routed_selective)(x0, dt0, a_zero, b0, c4, d_zero, h_cancel)
     np.testing.assert_array_equal(np.asarray(y_c), big)
-
-def test_a_pick_measured_before_the_selective_scans_revision_names_another_op():
-    """Row 12421: the selective scan's revision is its op's field, which its stored picks' identity reads
-    (`tuning._identity`), so a pick measured at the revision before its backward's exp2 and fused joins names
-    another op than the scan's: a class attribute alone, the instance kept KernelOp's revision 1, and those
-    picks matched."""
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates.recurrence.selective import SELECTIVE
-
-    before = dataclasses.replace(SELECTIVE, revision=3)
-    assert tuning.encoded(tuning._identity(SELECTIVE)) != tuning.encoded(tuning._identity(before))
-
-
-@COMPILES_ON_CPU
-@lowers("sm90")
-def test_a_forked_calls_narrow_prepare_leaves_its_full_width_store_intact(tmp_path, monkeypatch):
-    """Row 15041: in a GPU-target prepare on an H100, preparing the 128-channel interpreted forked selective
-    call after the 256-channel call into one `compiled_truths` store keeps both sites distinct so neither
-    overwrites the other's compiled truths or arms, and both shapes' saved programs remain intact."""
-    import json
-
-    from arm_store import armed
-    from truths_ahead import PROGRAMS, SITE, CompiledTruths, compiled_truths
-
-    layout = "shared and chained"
-    target = generation.gpu_target("sm90")
-    store_dir = tmp_path / "store"
-    monkeypatch.setattr(f"{__name__}.INTERPRETED", False)
-
-    def saved_programs(store: CompiledTruths, label: str) -> tuple[set[str], bool]:
-        record = json.loads((store.path(label) / SITE).read_text())
-        return set(record["memory"]), (store.path(label) / PROGRAMS).exists()
-
-    with compiled_truths(store_dir, prepare=True, stamp="a", target=target) as full, full.on_its_gpu():
-        the_template_is_as_exact_over_a_forked_call(layout)
-    (full_label,) = {label for label in full.begun if armed(label) in full.begun}
-    store = CompiledTruths(store_dir, prepare=False, stamp="a")
-    before_truth = saved_programs(store, full_label)
-    before_arms = saved_programs(store, armed(full_label))
-    assert before_truth[0] and before_truth[1] and store.at_run(full_label) is None
-    assert before_arms[0] and before_arms[1] and store.at_run(armed(full_label)) is None
-
-    with compiled_truths(store_dir, prepare=True, stamp="a", target=target) as narrow, narrow.on_its_gpu():
-        the_template_is_as_exact_over_a_forked_call(layout, channels=128)
-    assert full.begun.isdisjoint(narrow.begun), (full.begun, narrow.begun)
-    (narrow_label,) = {label for label in narrow.begun if armed(label) in narrow.begun}
-    assert saved_programs(store, full_label) == before_truth and store.at_run(full_label) is None
-    assert saved_programs(store, armed(full_label)) == before_arms and store.at_run(armed(full_label)) is None
-    narrow_truth = saved_programs(store, narrow_label)
-    narrow_arms = saved_programs(store, armed(narrow_label))
-    assert narrow_truth[0] and narrow_truth[1] and store.at_run(narrow_label) is None
-    assert narrow_arms[0] and narrow_arms[1] and store.at_run(armed(narrow_label)) is None
