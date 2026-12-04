@@ -30,6 +30,22 @@ def test_mirror_survives_interrupted_page_and_refuses_unrelated_writes(tmp_path,
         assert store.get('b')==b'independent'
 
 
+def test_time_sliced_task_resumes_its_existing_page_cursor(tmp_path,monkeypatch):
+    from tools.armada.r2 import FileStore
+    keys=['a','b'];seen=[];store=FileStore(tmp_path/'store')
+    def pages(source,token,prefix,cursor):
+        for i,key in enumerate(keys):
+            if i<int(cursor or 0):continue
+            yield [{'key':key,'size':1,'etag':key}],str(i+1) if i==0 else None
+    def get(url,token,etag):seen.append(etag);return io.BytesIO(etag.encode())
+    monkeypatch.setattr(migration,'request',get);monkeypatch.setattr(migration,'pages',pages)
+    with sqlite3.connect(tmp_path/'receipt') as db:
+        assert migration.migrate(db,'http://s','read',store,until=0)==(1,1,0)
+        assert migration.migrate(db,'http://s','read',store,until=0)==(2,2,0)
+        assert db.execute('select pass,cursor from progress').fetchone()==(1,None)
+        assert seen==keys
+
+
 def test_moving_source_is_not_a_verified_migration(tmp_path,monkeypatch):
     from tools.armada.r2 import FileStore
     store=FileStore(tmp_path/'destination')
