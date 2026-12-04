@@ -362,7 +362,7 @@ def shared_parts(python: str, locks: tuple[str, ...] = ()) -> list[tuple[str, by
     parts.append(("data file names", b"".join(
         b"fixture:" + str(path).encode()
         for root in ("tests", "src") for path in sorted(Path(root).rglob("*"))
-        if (path.is_file() and path.suffix != ".py" and not digests.built(path) and path != session.CUTS
+        if (path.is_file() and path.suffix != ".py" and not digests.built(path)
             and digests.FIXTURES not in path.parents and not digests.fetched.manifest(path).is_file()))))
     armada = Path(".armada.json")
     parts.append((".armada.json", armada_seen(armada.read_text() if armada.is_file() else None).encode()))
@@ -427,11 +427,11 @@ def _sibling(name: str):
 
 # The definitions this file's code shares, by concern, each in a module of its own.
 packing = _sibling("packing")
-(recorded_tests, stored_weights, weights, measured_cut, APART, packed, PLACED, PLACED_FILES, policy,
- same_code, at_commit, borrowed, COLD_SECONDS) = (
-    packing.recorded_tests, packing.stored_weights, packing.weights, packing.measured_cut, packing.APART,
+(recorded_tests, weights, measured_cut, APART, packed, PLACED, PLACED_FILES, policy,
+ same_code, at_commit, borrowed) = (
+    packing.recorded_tests, packing.weights, packing.measured_cut, packing.APART,
     packing.packed, packing.PLACED, packing.PLACED_FILES, packing.policy, packing.same_code,
-    packing.at_commit, packing.borrowed, packing.COLD_SECONDS)
+    packing.at_commit, packing.borrowed)
 planning = _sibling("planning")
 (CLASSES, pinned_classes, reusable, eager_sites, green_record, reused_classes, reused, fresh, LATER_JUDGED,
  rate, site_rate, site_costs, site_classes, site_entries, plan, keyed, collect_entries, KEPT_UNFOUND,
@@ -492,18 +492,9 @@ def main() -> int:
     if args.operation == "durations":
         target = json.loads(Path(".armada.json").read_text())["target"]
         before, verdict = session.entries(), json.loads(args.verdict.read_text())
-        # The record main's CI cut its files by, read before its times change it (`cuts.refolded`).
-        cut_by = {name: run_keys.own_tests(name, tests) for name, tests in run_keys.parted_record().items()}
-        rows_of = verdict_rows(verdict)
-        recorded = folded_entries(before, verdict, target, rows_of)
+        recorded = folded_entries(before, verdict, target, verdict_rows(verdict))
         if recorded != before:
             session.DURATIONS.write_text(json.dumps(recorded, indent=0) + "\n")
-        after = {name: run_keys.own_tests(name, tests) for name, tests in run_keys.parted_record().items()}
-        runs = cuts.ran(rows_of)
-        stored = cuts.refolded(session, session.stored_cuts(), runs, target, cut_by, after,
-                               cuts.held(rows_of))
-        if stored != session.stored_cuts():
-            session.CUTS.write_text(json.dumps(stored, indent=0, sort_keys=True) + "\n")
         changed = sorted({grading.owning(node) for node in before.keys() ^ recorded.keys()}
                          | {grading.owning(node) for node in before.keys() & recorded.keys()
                             if before[node] != recorded[node]})

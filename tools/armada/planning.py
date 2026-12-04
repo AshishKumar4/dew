@@ -375,16 +375,16 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     marked `torchax` (`APART`) share tasks only with one another. Each entry carries the test cache's policy,
     DEW_TEST_CACHE here (`policy`), to its task. Under the policy "on", the files whose rows the cache holds
     for exactly these inputs (`reusable`) share tasks of the target's lookups each, which look each up again
-    in their containers, so the verdict names every file and containers scale with the change. Under the
-    policy "off" or "cold" every task that runs a file carries COLD_SECONDS, so armada sizes the pool by the
-    work, not the longest task, as warm estimates did. A site marked one of `session.SHARDS` runs as armada's
+    in their containers, so the verdict names every file and containers scale with the change. Every weight
+    is what the fleet measured the file's rows take (`weights`), cold where its runs ran cold, with no flat
+    charge per task. A site marked one of `session.SHARDS` runs as armada's
     map and judge, apart from its file's tasks (`site_entries`). The `census` (check 1's CENSUS) is the whole
     suite with the cache off, whatever this environment says, each entry carrying it to its task."""
     cache = "off" if census else os.environ.get("DEW_TEST_CACHE") or "on"
     # What every entry carries to its task (.armada.json's command): the cache's policy, the census, and
     # main's commit, which a task's checkout cannot find (`mainline`).
     stamped = {"cache": cache, "census": "1" if census else "0", "main": ci.mainline() or ""}
-    budget = wall_budget(cache)
+    budget = wall_budget()
     every = ci.test_files()
     # Every file's check-1 sites its marks shard, refused where one site's map tasks outnumber what its
     # judges' job takes (`refused_sites`).
@@ -395,7 +395,6 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     for name in every:
         ci.session.shared_setups(name)
     recorded = ci.recorded_tests()
-    stored = ci.stored_weights()
     heavy = ci.session.heavy_files()
     entries = []
     for python in ci.PYTHONS:
@@ -407,14 +406,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         timed = ci.weights(files, timings, python)
         # Each file's rows: a file heavier than the target runs as the groups it is cut into, each a row of
         # its own; a file one group holds runs whole, alone, under its own row.
-        groups: dict[str, list[tuple[str, float]]] = {}
-        held = min(target, budget)
-        for name, seconds in timed.items():
-            if seconds is not None and seconds > held:
-                cut = ci.cuts.weighed(ci.session, recorded.get(name, []), seconds, held,
-                                      ci.measured_cut(timings, python, name), stored.get(name, ()))
-                groups[name] = [(f"{group}/{len(cut)}" if len(cut) > 1 else "", weight)
-                                for group, weight in enumerate(cut, start=1)]
+        groups = file_groups(timed, min(target, budget), recorded, timings, python)
         # Each check-1 site its file's marks shard is a row of its own, its judge's.
         marked = {name: shards[name] for name in files if name in shards}
         rows_of = [(name, "") for name in timed if name not in groups] + [
@@ -465,16 +457,14 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             entries.append({"name": f"{python}-{index}", "python": python, "tests": " ".join(tokens),
                             "split": alone,
                             "rows": [ci.row(python, name, group) for name, group in held_rows],
-                            "weight": weight + (ci.COLD_SECONDS if cache != "on" and any(
-                                each not in found for each in held_rows) else 0.0),
+                            "weight": weight,
                             **({"site": True} if any(each in sited for each in held_rows) else {}),
                             **stamped})
         # The sites to run whose judge's last run needed its later map tasks draw them at once
         # (`eager_sites`).
         eager = ci.eager_sites(python, [(name, test) for name, held in marked.items() for test in held
                                         if (name, test) not in found])
-        entries += [{**entry, "weight": entry["weight"] + (ci.COLD_SECONDS if cache != "on" else 0.0),
-                     **stamped}
+        entries += [{**entry, **stamped}
                     for entry in ci.site_entries(python, marked, found, timings, target, eager, budget)]
         # The GPU tier's files prepared dry on the floor Python's CPU (`prepare_entries`), beside its rows,
         # apart from what reach and the census read, each task on a `PREPARE_SIZE` container.
@@ -486,22 +476,40 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     rest = [] if census else [name for name in every if name not in ci.NEWEST_FILES]
     collecting = ci.collect_entries(rest, timings, target)
     planned = entries + [{**entry, **stamped} for entry in collecting]
-    # What the plan cannot hold within the cap: a file timed past it alone and not cut, a site's unit, a
-    # dry prepare's group; named, so its owner cuts it.
-    over = sorted((round(entry["weight"]), entry["name"]) for entry in planned
-                  if entry["weight"] > ci.session.WALL_CAP * ci.session.WALL_FILL)
-    if over:
-        cap = ci.session.WALL_CAP
-        print(f"plan: {len(over)} tasks weighed past {ci.session.WALL_FILL:.0%} of the {cap:.0f} s cap: "
-              + json.dumps(over[-25:]), file=sys.stderr)
+    told_over_cap(planned)
     return ci.keyed([ci.session.sized(entry, heavy) for entry in planned])
 
 
-def wall_budget(cache: str) -> float:
-    """The seconds of work one task of a plan under the test cache's policy `cache` holds: `WALL_FILL` of the
-    wall cap (`session.WALL_CAP`), less what a cold task adds to its estimate (`COLD_SECONDS`) where the
-    policy is off or cold."""
-    return ci.session.WALL_CAP * ci.session.WALL_FILL - (ci.COLD_SECONDS if cache != "on" else 0.0)
+def file_groups(timed: Mapping[str, float | None], held: float, recorded: Mapping[str, list[float]],
+                timings: dict, python: str) -> dict[str, list[tuple[str, float]]]:
+    """Each file of `timed` heavier than `held` seconds by the groups it is cut into (`cuts.weighed`), each
+    a row of its own: its group's name (`G/N`, none where one group holds it) and weight. A file one group
+    holds runs whole, alone, under its own row, and is not here."""
+    groups = {}
+    for name, seconds in timed.items():
+        if seconds is not None and seconds > held:
+            cut = ci.cuts.weighed(ci.session, recorded.get(name, []), seconds, held,
+                                  ci.measured_cut(timings, python, name))
+            groups[name] = [(f"{group}/{len(cut)}" if len(cut) > 1 else "", weight)
+                            for group, weight in enumerate(cut, start=1)]
+    return groups
+
+
+def told_over_cap(planned: list[dict]) -> None:
+    """Name on stderr the tasks the plan could not hold within the wall cap's budget (`session.WALL_FILL` of
+    `WALL_CAP`): a file timed past it whole and not cut, a site's unit, a dry prepare's group, so its owner
+    cuts it."""
+    over = sorted((round(entry["weight"]), entry["name"]) for entry in planned
+                  if entry["weight"] > ci.session.WALL_CAP * ci.session.WALL_FILL)
+    if over:
+        print(f"plan: {len(over)} tasks weighed past {ci.session.WALL_FILL:.0%} of the "
+              f"{ci.session.WALL_CAP:.0f} s cap: " + json.dumps(over[-25:]), file=sys.stderr)
+
+
+def wall_budget() -> float:
+    """The seconds of work one task holds: `WALL_FILL` of the wall cap (`session.WALL_CAP`), its estimate
+    measured on the fleet as its runs ran, cold or warm (`weights`)."""
+    return ci.session.WALL_CAP * ci.session.WALL_FILL
 
 
 def light_tasks(timed: Mapping[str, float | None], groups: Mapping[str, object],
@@ -592,13 +600,12 @@ def unbaselined(python: str, rows: list[dict], unnamed: Container[str]) -> list[
 def stale_cost(name: str, group: str, reading: "Reading") -> float:
     """What a kept row of test file `name` (in `group`'s group) costs a task that runs it, its record not
     found: its tests' recorded seconds, its check-1 sites' aside, which run apart (`own_tests`; a group's,
-    `members`), each its recorded cost, and what a run cold adds to them (`COLD_SECONDS`), as the plan weighs
-    a cold row; a file the record does not name, that alone."""
+    `members`), each its recorded cost; a file the record does not name, nothing."""
     reading.cut(name, 1)
     own = ci.run_keys.own_tests(name, (reading.durations or {}).get(name, {}))
     evenly = ci.prepares.prepared_group(group, ci.VARIED)
     nodes = ci.run_keys.members(name, cut, reading, evenly=evenly) if (cut := ci.cut_of(group)) else list(own)
-    return sum(own.get(node, 0.0) for node in nodes) + ci.COLD_SECONDS
+    return sum(own.get(node, 0.0) for node in nodes)
 
 
 def sited(group: str) -> bool:
