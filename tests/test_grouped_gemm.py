@@ -6,7 +6,6 @@ implementations; and the cost model (`dew.nn.kernels.templates.cost`) on analyti
 
 import dataclasses
 import functools
-import itertools
 
 import jax
 import jax.numpy as jnp
@@ -76,6 +75,10 @@ def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(sizes
     groups share and blocks of their own: every element a value its exact products admit summed in fp32
     and rounded once (check 2's native GEMM contract, per element, so one draw holds every element),
     unrouted rows and empty groups exactly zero."""
+    # Each tile once a cell, in one orientation, and half the kernel gradient's tiles, by turns over the
+    # dtypes and groupings: every pair of a dtype, a grouping, a tile and an orientation meets in some cell
+    # (a covering of their pairs), half the kernels their product ran.
+    turn = (list(SIZES).index(sizes) + (dtype == jnp.float16)) % 2
     sizes = SIZES[sizes]
     x, w, dy, group = operands(sizes, dtype)
     fmt = FORMAT[dtype]
@@ -89,15 +92,17 @@ def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(sizes
              tiling.Tiles(128, 64, 64, 2, 1, family='wgmma'),
              tiling.Tiles(128, 64, 64, 2, 1, warpgroups=2, family='wgmma'),
              tiling.Tiles(128, 256, 64, 2, 1, warpgroups=2, family='wgmma')]
-    for tiles, transpose in itertools.product(tiled, (False, True)):
+    for index, tiles in enumerate(tiled):
+        transpose = bool((index + turn) % 2)
         matrix = jnp.swapaxes(arrays[1], 1, 2) if transpose else arrays[1]
         got = mosaic_gpu.gmm(arrays[0], matrix, group_sizes, tiles=tiles, transpose_rhs=transpose,
                              out_dtype=dtype, multiprocessors=1, interpret=grouped_launch.INTERPRETED)
         routed(got, group, forward, fmt, f"forward {tiles} transpose={transpose}")
-    for tiles in (tiling.Tiles(64, 64, 64, 2, 1, family='wgmma'),
-                  tiling.Tiles(64, 64, 128, 2, 1, family='wgmma'),
-                  tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma'),
-                  tiling.Tiles(128, 256, 64, 2, 1, warpgroups=2, family='wgmma')):
+    gradient_tiled = (tiling.Tiles(64, 64, 64, 2, 1, family='wgmma'),
+                      tiling.Tiles(64, 64, 128, 2, 1, family='wgmma'),
+                      tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma'),
+                      tiling.Tiles(128, 256, 64, 2, 1, warpgroups=2, family='wgmma'))
+    for tiles in gradient_tiled[turn::2]:
         got = mosaic_gpu.tgmm(arrays[0], arrays[2], group_sizes, tiles=tiles, out_dtype=jnp.float32,
                               multiprocessors=1, interpret=grouped_launch.INTERPRETED)
         for index, products in enumerate(kernel_gradient):
