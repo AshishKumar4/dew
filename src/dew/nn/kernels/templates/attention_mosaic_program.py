@@ -463,10 +463,12 @@ def stagings(family: mosaic.Family) -> tuple[bool, ...]:
 
 
 class _Issuing(NamedTuple):
-    """What an `operands.Issuer` reads of a launch: its family and whether it interprets."""
+    """What an `operands.Issuer` reads of a launch: its family, whether it interprets, and whether its
+    three-part products group their terms by order (`Family.apart`; attention's take each its own)."""
 
     family: mosaic.Family
     interpret: bool
+    grouped_terms: bool = False
 
 
 def issued_into(family: mosaic.Family, acc, parts, rhs, interpret: bool, *,

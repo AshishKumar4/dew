@@ -190,7 +190,7 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
     # where two key blocks' were stated; ptxas took 180 against 158 stated, and at two walk roles 168
     # spilling 28 bytes, row 6233).
     apart = call.family.products_overlap and max(keys.parts, held.parts) > 2
-    sums = (len(product.terms(keys.parts, held.parts)) if apart
+    sums = (product.accumulators(keys.parts, held.parts, grouped=call.grouped_terms) if apart
             else 1 if call.per_key or not call.family.products_overlap else call.width // call.block)
     phase = ([f32(chunk, bv)] * 2 + held_tile(values, chunk, bv) + held_tile(held, call.block, bv)
              + products + [f32(call.block, bv)] * sums)

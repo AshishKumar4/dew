@@ -200,8 +200,9 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
     # the local product's, all in flight at once (`algebra.chunk_output`): two stated, a 192-wide value
     # head's output stated 248 registers where its three accumulators alone held 288 and ptxas serialized
     # them (C7512, row 7151).
-    fresh = (max(len(product.terms(given.parts, memories.parts)),
-                 len(product.terms(held.parts, held.parts)))
+    grouped = call.grouped_terms
+    fresh = (max(product.accumulators(given.parts, memories.parts, grouped=grouped),
+                 product.accumulators(held.parts, held.parts, grouped=grouped))
              if family.products_overlap and max(given.parts, memories.parts, held.parts) > 2 else 1)
     memory = call.width // call.block if fresh == 1 else 1
     values = ([f32(rows, bv)] * (memory + fresh if family.products_overlap else 1)
@@ -226,7 +227,7 @@ def _output_held(call: Call, bv: int, swizzle: int | None = None, *, normed: Nor
         # output ptxas serialized (C7512); every stage at once stated 384 registers where ptxas held an fp32
         # rated scan's output at 248 spilling none, least 240 (the six sums alone; armada
         # recurrence-disjoint-score-proof).
-        sums = len(product.terms(given.parts, given.parts))
+        sums = product.accumulators(given.parts, given.parts, grouped=call.grouped_terms)
         stages = ([f32(rows, rows)] * sums + gated, [f32(rows, rows)] * 3 + masks(rows, rows) + gated,
                   [f32(rows, rows)] * 2 + parts + gated)
     else:
