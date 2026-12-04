@@ -7,6 +7,9 @@ tests/test_attention_mosaic_compile.py, whose length passed SLOP009's."""
 
 
 import dataclasses
+import os
+import shlex
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -40,6 +43,37 @@ print(json.dumps([[found.op, found.stored, {name: module for name, (module, _) i
 """
 """A start's lowering of an H100's attention forward in a process of its own, each launch certified on a
 compile-only H100: each certification's op, whether its verdict was read back, and its kernels' modules."""
+
+
+VERDICT_KEYS = """
+import json
+import sys
+from dew.nn.kernels.templates import report
+
+print(json.dumps({target: report._verdict_key("launch", 1, False, None, target)
+                  for target in sys.argv[1:]}))
+"""
+"""One launch's verdict key (`report._verdict_key`) for each compile target its arguments name, in a process
+of its own: what decides it read afresh."""
+
+
+BUILDS = ("Build cuda_12.9.r12.9/compiler.00000001_0", "Build cuda_12.9.r12.9/compiler.00000002_0")
+"""Two builds a ptxas states of itself (`_ptxas_stating`)."""
+
+
+def _ptxas_stating(directory: Path, build: str | None) -> None:
+    """A ptxas in `directory`'s bin that states `build` as its own (`--version`'s last line), its other lines
+    the installed ptxas's, and assembles as that one does; with `build` None, one whose `--version` fails."""
+    from jax._src.lib import cuda_path
+
+    assert cuda_path is not None, "no installed ptxas to assemble with"
+    installed = shlex.quote(os.path.join(cuda_path, "bin", "ptxas"))
+    stated = ("exit 1" if build is None else
+              f"{installed} --version | sed '$d'; echo {shlex.quote(build)}; exit 0")
+    ptxas = directory / "bin" / "ptxas"
+    ptxas.parent.mkdir(parents=True, exist_ok=True)
+    ptxas.write_text(f'#!/bin/sh\nif [ "$1" = --version ]; then {stated}; fi\nexec {installed} "$@"\n')
+    ptxas.chmod(0o755)
 
 
 @COMPILES_ON_CPU
@@ -215,6 +249,52 @@ def test_a_launchs_verdict_reaches_a_fresh_machine_in_its_files_bundle_and_no_ch
                                      "return 0.5 * width ** -0.5 if scale is None else scale"))
     changed = run("third")
     assert changed and not any(stored for _, stored, _ in changed), changed
+
+
+@COMPILES_ON_CPU
+def test_a_launchs_stored_verdict_is_read_where_its_ptxas_build_assembles_and_not_another(tmp_path):
+    """A launch certified by one process is certified by its stored verdict in the next where the same ptxas
+    build assembles its kernels, and again where another build does at the same path: the ptxas Mosaic GPU
+    names (`_get_assembler`, its CUDA root's: here `CUDA_ROOT`'s, a path holding a parenthesis and a comma,
+    which JAX's CUDA directory takes and hands Mosaic GPU, `MOSAIC_GPU_CUDA_ROOT`) judges a kernel's spills
+    and serialized products, so its build keys the verdict (row 10782: the lowered key named none). The nvcc
+    wheels named it before, never a system CUDA's ptxas (row 7309), and `CUDA_HOME` before jax 0.12.2.post9,
+    which reads it for no assembler."""
+    from process_support import fresh, keeping_picks
+
+    home = tmp_path / "CUDA (13), local"
+
+    def run() -> list:
+        return fresh(CERTIFIED_FORWARD, cache_dir=tmp_path / "xla", flags=keeping_picks(),
+                     variables={"CUDA_ROOT": str(home), "XDG_CACHE_HOME": str(tmp_path / "cache")})
+
+    _ptxas_stating(home, BUILDS[0])
+    cold, warm = run(), run()
+    _ptxas_stating(home, BUILDS[1])
+    reassembled = run()
+    assert cold and not any(stored for _, stored, _ in cold), cold
+    assert all(stored for _, stored, _ in warm), warm
+    assert reassembled and not any(stored for _, stored, _ in reassembled), reassembled
+
+
+@COMPILES_ON_CPU
+def test_a_cuda_targets_verdict_key_names_the_ptxas_jax_gives_xla_and_none_stating_no_build(tmp_path):
+    """XLA assembles a Pallas-Triton kernel with the ptxas in the CUDA directory JAX gives each compile
+    (`CUDA_ROOT`'s here, Mosaic GPU's too): a CUDA target's verdict key names that
+    ptxas's build, so another build at the same path keys a launch afresh, and one stating none (its
+    `--version` failing) keys it nowhere, its verdict unstored, where certifying the launch raised (row
+    7309)."""
+    from process_support import fresh
+
+    root = tmp_path / "cuda"
+
+    def key(build: str | None) -> str | None:
+        _ptxas_stating(root, build)
+        return fresh(VERDICT_KEYS, "sm90", variables={"CUDA_ROOT": str(root)})["sm90"]
+
+    first, other, again, unstated = (key(build) for build in (*BUILDS, BUILDS[0], None))
+    assert first is not None and other is not None and first == again != other
+    assert unstated is None
 
 
 EDITED_FORWARD = """
