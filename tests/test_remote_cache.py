@@ -686,13 +686,13 @@ def test_installed_file_store_exchanges_an_xla_bundle_between_two_directories(tm
 import pathlib,sys
 import remote_cache
 from dew._cache import enable_compilation_cache
-local = pathlib.Path(sys.argv[1])
+local = sys.argv[1]
 enable_compilation_cache(local)
 store = remote_cache.install(sys.argv[2], "shared")
 assert store is not None
 key = "digested/cpu-probe"
 store.store.put(key, remote_cache.packed([("jit_x-1", b"compiled")]))
-print(remote_cache.unpacked(store.store.get(key)))
+print(remote_cache.unpacked(store.store.get(key))[0][0][1].decode())
 """
     assert "compiled" in run_child(script, str(tmp_path/"local"), (tmp_path/"shared").as_uri())[0]
 
