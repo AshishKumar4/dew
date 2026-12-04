@@ -971,7 +971,7 @@ class PretrainedDecoder(Pretrained):
         from dew.nn.protocols import CrossAttending, Looping
 
         crossing = isinstance(model, CrossAttending) and model.cross_attention is not None
-        laid = model.with_cross_attention(None) if crossing else model
+        laid: nn.Module = model.with_cross_attention(None) if crossing else model
         looping = layout is None and isinstance(laid, Looping) and unwritten_loop(laid) is not None
         bundle = cls.from_model(laid.with_loop(None) if looping else laid, variables, tokenizer=tokenizer,
                                 generation_config=generation_config, layout=layout)
