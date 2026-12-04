@@ -70,6 +70,16 @@ def _sizes(specs: list[jax.ShapeDtypeStruct], seed: int, rows: int) -> jax.Array
     return jnp.asarray(sizes)
 
 
+def walked_rows(arguments, *, gradient: bool) -> int:
+    """The rows a grouped call's product walks, from its positional `arguments`: its tokens', or its gather
+    table's where it gathers its tokens; a kernel gradient's (`gradient`) its tokens' table, else its
+    cotangent's, the tokens then whole."""
+    if gradient:
+        tables = (arguments[4] if len(arguments) > 4 else None) or (None, None)
+        return next((table for table in tables if table is not None), arguments[0]).shape[0]
+    return (arguments[7] if len(arguments) > 7 and arguments[7] is not None else arguments[0]).shape[0]
+
+
 class _GroupedLaunch[Config: Hashable](base.Template[Config]):
     """A grouped launch: its config the one it derives (`base.Template.derived`), its group sizes drawn as a
     step routes them."""
