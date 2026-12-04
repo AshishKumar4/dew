@@ -236,8 +236,6 @@ NEWEST_FILES = (
     "tests/test_run_records.py",
     # The command line, through tyro's reading of those annotations.
     "tests/test_config_cli.py", "tests/test_tpu_cli.py",
-    # Serialization.
-    "tests/test_pickle_sources.py",
     # Data loading: providers without TensorFlow (5cec9cc9d, ee7fa9ee0, 20294b686) and a
     # fetcher pool under 3.14's forkserver start (1b8a67804).
     "tests/test_data.py", "tests/test_hf_data.py", "tests/test_data_mixtures.py",
