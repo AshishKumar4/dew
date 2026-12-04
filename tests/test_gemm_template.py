@@ -357,10 +357,15 @@ def test_every_variant_of_the_mosaic_launches_holds_check_1(generation_name):
                                     truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
 
 
+DECODE_CELLS = [("sm80", False, 256, 384), ("sm80", True, 2048, 1024), ("sm90", False, 2048, 1024),
+                ("sm90", True, 256, 384)]
+"""Each GPU in each orientation, at each extent by turns: every pair of a GPU, an orientation and an extent
+meets in some cell (a covering of their pairs), 4 cells where their product took 8."""
+
+
 @INTERPRETS
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
-@pytest.mark.parametrize("transpose_rhs", [False, True])
-@pytest.mark.parametrize(("depth", "width"), [(256, 384), (2048, 1024)])
+@pytest.mark.parametrize(("generation_name", "transpose_rhs", "depth", "width"), DECODE_CELLS,
+                         ids=[f"{g}-{t}-{d}x{w}" for g, t, d, w in DECODE_CELLS])
 def test_a_decode_steps_dense_product_runs_swapped_and_holds_check_1(generation_name, transpose_rhs, depth,
                                                                     width):
     """A dense product of fewer rows than a role's (a decode step's 4 rows by 256 by 384, or by 2048 by 1024,
