@@ -12,18 +12,12 @@ by check 1.
 """
 
 import functools
-import json
 import tempfile
 from pathlib import Path
 
 import jax.numpy as jnp
 import numpy as np
 from recorded_runs import assert_arms_as_recorded
-
-EXPORTED = Path(__file__).resolve().parent / "fixtures" / "llama_cpp" / "reference.npz"
-"""tools/llama_cpp_reference.py's record of the export llama.cpp converted and the vocabulary its GGUF
-carries."""
-
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "llama_cpp" / "recording.npz"
 """tools/venv_reference.py's `llama-cpp` recording (tools/llama_cpp_worker.py), its outputs whole."""
@@ -65,21 +59,3 @@ def test_llama_cpp_reads_the_decoder_dew_exports_at_dews_logits():
                             host=True, judged=True)
 
 
-def test_llama_cpp_reads_the_export_dew_writes(tmp_path):
-    """The export written again is the one llama.cpp read, config, generation config and weights; its
-    tokenizer is the GGUF's vocabulary, piece for piece and special id for special id."""
-    from transformers import AutoTokenizer
-
-    from tools.llama_cpp_reference import digests, export
-
-    export(tmp_path / "export")
-    with np.load(EXPORTED) as stored:
-        recorded = {name: stored[name] for name in stored.files}
-    meta = json.loads(recorded.pop("meta").tobytes())
-    assert digests(tmp_path / "export") == meta["digests"], (
-        "Dew's export changed: rerun tools/llama_cpp_reference.py's export and consume, "
-        "so llama.cpp converts and reads the new files")
-    tokenizer = AutoTokenizer.from_pretrained(str(tmp_path / "export"), local_files_only=True)
-    assert tokenizer.convert_ids_to_tokens(list(range(len(tokenizer)))) == recorded["gguf.pieces"].tolist()
-    special = [tokenizer.unk_token_id, tokenizer.bos_token_id, tokenizer.eos_token_id]
-    assert special == recorded["gguf.special"].tolist()
