@@ -61,9 +61,21 @@ def _doubled(b):
     return 2 * b
 
 
+@_doubled.defjvp
+def _doubled_jvp(primals, tangents):
+    (b,), (db,) = primals, tangents
+    return 2 * b, 2 * db
+
+
 @jax.custom_jvp
 def _tripled(acc):
     return 3 * acc
+
+
+@_tripled.defjvp
+def _tripled_jvp(primals, tangents):
+    (acc,), (d_acc,) = primals, tangents
+    return 3 * acc, 3 * d_acc
 
 
 def _row_and_depth_scaled(x, r, g):
