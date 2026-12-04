@@ -33,10 +33,6 @@
    "comparisons": 4,
    "lane": "Training"
   },
-  "tests/test_audio.py": {
-   "comparisons": 7,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_audio_condition.py": {
    "comparisons": 2,
    "lane": "Training"
@@ -65,10 +61,6 @@
    "comparisons": 8,
    "lane": "Training"
   },
-  "tests/test_codecs.py": {
-   "comparisons": 1,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_data_mixtures.py": {
    "comparisons": 3,
    "lane": "Training"
@@ -81,10 +73,6 @@
    "comparisons": 2,
    "lane": "Training"
   },
-  "tests/test_decision_option_slots.py": {
-   "comparisons": 1,
-   "lane": "Training"
-  },
   "tests/test_decision_questions.py": {
    "comparisons": 2,
    "lane": "Training"
@@ -94,15 +82,11 @@
    "lane": "Models, Serving & RL"
   },
   "tests/test_decoding_components.py": {
-   "comparisons": 5,
+   "comparisons": 1,
    "lane": "Training"
   },
   "tests/test_decoding_strategies.py": {
    "comparisons": 6,
-   "lane": "Training"
-  },
-  "tests/test_deepseek_v2.py": {
-   "comparisons": 5,
    "lane": "Training"
   },
   "tests/test_device_image_augmentation.py": {
@@ -153,10 +137,6 @@
    "comparisons": 10,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_gemma4_moe.py": {
-   "comparisons": 2,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_generate.py": {
    "comparisons": 1,
    "lane": "Training"
@@ -173,10 +153,6 @@
    "comparisons": 2,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_hf_decoder_hybrids.py": {
-   "comparisons": 8,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_hf_decoder_moe.py": {
    "comparisons": 6,
    "lane": "Models, Serving & RL"
@@ -189,20 +165,12 @@
    "comparisons": 3,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_inference_media.py": {
-   "comparisons": 4,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_inference_sampling.py": {
-   "comparisons": 10,
+   "comparisons": 2,
    "lane": "Models, Serving & RL"
   },
   "tests/test_instrumentation.py": {
    "comparisons": 8,
-   "lane": "Training"
-  },
-  "tests/test_jit.py": {
-   "comparisons": 2,
    "lane": "Training"
   },
   "tests/test_k2_horizon.py": {
@@ -229,10 +197,6 @@
    "comparisons": 3,
    "lane": "Training"
   },
-  "tests/test_mamba.py": {
-   "comparisons": 4,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_masked_diffusion_export.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
@@ -257,14 +221,6 @@
    "comparisons": 10,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_moe_biased_exchange.py": {
-   "comparisons": 12,
-   "lane": "Training"
-  },
-  "tests/test_moe_decoder.py": {
-   "comparisons": 5,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_mtp.py": {
    "comparisons": 3,
    "lane": "Training"
@@ -276,10 +232,6 @@
   "tests/test_multiprocess.py": {
    "comparisons": 18,
    "lane": "Training"
-  },
-  "tests/test_muse_glimmer.py": {
-   "comparisons": 2,
-   "lane": "Models, Serving & RL"
   },
   "tests/test_native_rollout_server.py": {
    "comparisons": 1,
@@ -309,10 +261,6 @@
    "comparisons": 4,
    "lane": "Training"
   },
-  "tests/test_quantized.py": {
-   "comparisons": 3,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_qwen_image_vae.py": {
    "comparisons": 2,
    "lane": "Models, Serving & RL"
@@ -329,10 +277,6 @@
    "comparisons": 3,
    "lane": "Models, Serving & RL"
   },
-  "tests/test_rollout.py": {
-   "comparisons": 2,
-   "lane": "Models, Serving & RL"
-  },
   "tests/test_samplers.py": {
    "comparisons": 1,
    "lane": "Models, Serving & RL"
@@ -340,10 +284,6 @@
   "tests/test_source_schedulers.py": {
    "comparisons": 3,
    "lane": "Training"
-  },
-  "tests/test_ssm.py": {
-   "comparisons": 4,
-   "lane": "Models, Serving & RL"
   },
   "tests/test_standalone_evaluation.py": {
    "comparisons": 2,
@@ -395,10 +335,6 @@
   },
   "tests/test_wan_vae.py": {
    "comparisons": 5,
-   "lane": "Models, Serving & RL"
-  },
-  "tests/test_whole_validation.py": {
-   "comparisons": 1,
    "lane": "Models, Serving & RL"
   },
   "tests/test_wrappers.py": {

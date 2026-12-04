@@ -860,6 +860,21 @@ installs both; the version to judge is the deployment's, not whatever executable
 
 
 @functools.cache
+def installed_ptxas(build: str) -> Path | None:
+    package, _ = BUILD_NVCC[build]
+    root, _, _ = package.partition(".")
+    if importlib.util.find_spec(root) is None:
+        return None
+    found = importlib.util.find_spec(package)
+    if found is not None:
+        for directory in found.submodule_search_locations or ():
+            binary = Path(directory) / 'bin' / 'ptxas'
+            if binary.is_file():
+                return binary
+    return None
+
+
+@functools.cache
 def ptxas_of(build: str) -> Path:
     """Use the nvcc version locked for this GPU build, and check that an installed Mosaic plugin of
     that build actually selects the same assembler. The GPU-free gate also rebuilds PTX for a build
@@ -872,15 +887,9 @@ def ptxas_of(build: str) -> Path:
     if len(matches) != 1:
         raise RuntimeError(f"{lock} must pin one {wheel} for the compile gate, found {sorted(matches)}")
     release, = matches
-    found = importlib.util.find_spec(package)
-    if found is None:
-        raise RuntimeError(f"no {package} in this environment: the gate judges {build}'s GPUs' kernels with "
-                           f"its ptxas, CUDA {release}'s")
-    ptxas = Path(next(iter(found.submodule_search_locations or ()))) / "bin" / "ptxas"
-    if not ptxas.is_file():
-        # A namespace another of its wheels installs (a CUDA library's) holds no assembler.
-        raise RuntimeError(f"no ptxas in {package} here ({ptxas}): the gate judges {build}'s GPUs' kernels "
-                           f"with CUDA {release}'s")
+    ptxas = installed_ptxas(build)
+    if ptxas is None:
+        raise RuntimeError(f"no ptxas in {package}: the gate judges {build} with CUDA {release}")
     identity = providers.ptxas_identity(ptxas.resolve())
     if identity is None or identity.version != release:
         raise RuntimeError(f"{ptxas} must be {wheel} {release} from {lock}; read {identity}")
@@ -910,7 +919,7 @@ def judged_builds(generation: str) -> tuple[str, ...]:
     environment's plugin is is refused, never judged under none. Asked once a generation, as nvidia-smi
     answers in seconds."""
     builds = generation_builds(generation)
-    if not cuda_builds() or nvidia_gpus() is None:
+    if not cuda_builds() or nvidia_gpus() is None or all(installed_ptxas(build) for build in BUILD_NVCC):
         return builds
     own = tuple(build for build in builds if build in cuda_builds())
     if not own:
