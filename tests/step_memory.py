@@ -132,24 +132,19 @@ def cases() -> list[tuple[str, str]]:
             + [("attention", feature) for feature in FEATURES[1:]])
 
 
-WITNESSED = (("attention", "ngpt", True), ("mamba2", "plain", False),
-             ("block_sparse_attention", "plain", True), ("attention", "experts", False),
-             ("lightning_attention", "plain", True), ("kimi_delta_attention", "plain", False),
-             ("mamba3", "plain", True), ("parallel", "plain", False))
-"""The cases of `cases()` that went red in CI on their own (Nov 6 to Dec 3), one for each event: the
-mesh errors of block-sparse attention's forward (Nov 22) and of the recurrent states (lightning, Mamba-2 and
-the parallel mixer together, Nov 24 and 25), Mamba-2's set iteration without the copies (Nov 27), nGPT's held
-memory (Dec 1, with the copies again Dec 4), the experts' (Nov 24), Kimi delta's `_grid` (Nov 26) and
-Mamba-3's with the copies (Dec 2). The day every case went red at once (Nov 21, an import every case read)
-is any of them; each way of the copies is held by four."""
+COPIES = {("attention", "ngpt"): True, ("mamba2", "plain"): False, ("mamba3", "plain"): True}
+"""The cases whose red in CI was one way of the copies alone (Nov 6 to Dec 3): Mamba-2's set iteration without
+them (Nov 27), nGPT's held memory and Mamba-3's with them (Dec 2, Dec 4); every other case went red with and
+without them at once each time."""
 
 
 def shard(index: int) -> list[tuple[str, str, bool]]:
-    """`WITNESSED`, the `index`th file of `SHARDS` holding every `SHARDS`th from its own; a case no mixer
-    registers any longer is refused, so a rename drops no witness unseen."""
-    if missing := {(kind, feature) for kind, feature, _ in WITNESSED} - set(cases()):
-        raise ValueError(f"no registered case {sorted(missing)}")
-    return list(WITNESSED[index::SHARDS])
+    """`cases()` the `index`th file of `SHARDS` holds, every `SHARDS`th from its own, each once (each mixer is
+    a path of its own), with or without the trainer's narrow copies in turn, but where its red was one way
+    alone (`COPIES`): the copies are the trainer's alone, apart from any mixer's reverse mode, so each way of
+    them is held by every other case."""
+    return [(kind, feature, COPIES.get((kind, feature), index % 2 == 0))
+            for index, (kind, feature) in enumerate(cases())][index::SHARDS]
 
 
 def holds(kind: str, feature: str, copies: bool) -> None:
