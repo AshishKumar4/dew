@@ -203,11 +203,12 @@ def run_named(named: str, trust: tuple[str, ...]) -> RunConfig:
     # What the caller trusts holds before the run is read or its file runs, a source a run loads there
     # included (`dew.registry.trusts_source`), whether or not the run's record holds every part of it.
     import_trusted(None, trust)
-    path = Path(named)
-    if path.suffix == ".json":
-        return RunConfig.load(str(path), trust=trust)
+    # A record is read where its name says, a bucket's URL whole (`RunConfig.load` opens it as a URI).
+    if named.endswith(".json"):
+        return RunConfig.load(named, trust=trust)
     # The file imports as the module its name names, so a record names what it defines by that
     # module, which the run trusts: `dew train run.json --trust <name>`.
+    path = Path(named)
     built = user_module(path).run
     built = built() if callable(built) else built
     if not isinstance(built, RunConfig):
