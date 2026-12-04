@@ -146,7 +146,7 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
     weights alone (`dew.checkpoints.averaged`) reads them. An export of it to a store is refused before its
     pin writes any release (train 1478's review, P-F3)."""
     from dew.checkpoints import averaged
-    from dew.data.text import tokenizer_for
+    from dew.data.text import HFTokenizer, tokenizer_for
     from dew.decision import Choice, Decide
     from dew.inference.loading import pipeline
     from dew.interop.saved_sources import HELD_FILE, RELEASE_SOURCES, RELEASES, releases_here
@@ -204,8 +204,8 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_
     np.testing.assert_array_equal(answered(pipeline(second, step=2)), stepped)
     resolved = releases_here(listed, run=second)
     assert resolved["tokenizer"] == record["tokenizer"]
-    assert tokenizer_for(str(resolved["tokenizer"]), files=resolved["tokenizer_files"],
-                         held=second).pinned.files == record["tokenizer_files"]
+    tokenizer = tokenizer_for(str(resolved["tokenizer"]), files=resolved["tokenizer_files"], held=second)
+    assert isinstance(tokenizer, HFTokenizer) and tokenizer.pinned.files == record["tokenizer_files"]
     assert not bare.exists() or not any(bare.iterdir())
     # The run averaged with itself: its weights in fp32.
     soup = averaged([second, second], step=1)

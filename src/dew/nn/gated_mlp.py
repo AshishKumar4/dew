@@ -26,7 +26,8 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import SymbolicZero
 
 from dew.nn import activations
-from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections
 from dew.nn.kernels.generation import (

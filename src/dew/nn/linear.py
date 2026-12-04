@@ -52,7 +52,8 @@ from . import norms
 from .activations import silu
 from .attention_masks import repeat_kv_heads
 from .blocks import normal_kernel
-from .derivatives import Protected, contracted, declared_derivative
+from .derivative_kinds import Protected
+from .derivatives import contracted, declared_derivative
 from .flops import conv_flops, delta_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall, coordinates_of
 from .joined import joined_dense, joins
@@ -61,7 +62,8 @@ from .kernels.generation import INHERENT, Choice
 from .kernels.recurrence import CHUNK_SIZE
 from .kernels.selection import Kernel, Op, Requirement, select
 from .norms import gated_rms_normalized
-from .precision import L2NORM_EPS, asks_default_precision, at_least_fp32, compensated_sum, float32_dot_general
+from .precision import L2NORM_EPS, at_least_fp32, compensated_sum, float32_dot_general
+from .precision_values import asks_default_precision
 from .sharding import (
     HEADS,
     MLP_HIDDEN,

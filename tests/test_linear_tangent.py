@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from dew.nn.derivatives import KernelGlue
+from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.kernels import generation
 
 

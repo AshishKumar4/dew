@@ -38,7 +38,8 @@ from flax.typing import Array
 
 from dew._cache import INTERCEPTED
 
-from .derivatives import KernelGlue, contracted, declared_tangent, with_tangents_formed
+from .derivative_kinds import KernelGlue
+from .derivatives import contracted, declared_tangent, with_tangents_formed
 from .kernels import projections
 from .kernels.formats import PACKED_FORMATS, Bf16Window, NvFp4, TernaryWeights
 from .numerics import LowPrecision, refuse_recipe

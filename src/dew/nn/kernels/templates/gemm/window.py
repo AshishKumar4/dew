@@ -12,7 +12,8 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 
-from dew.nn.derivatives import KernelGlue, contracted
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted
 from dew.nn.kernels import gemm, generation, grouped_quantized, selection, xla_products
 from dew.nn.kernels.formats import Bf16Window
 from dew.nn.kernels.templates.gemm import grouped_spec, launched_whole

@@ -237,23 +237,6 @@ def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime,
         assert_as_exact(dew, reference, draws, label, seeds=seeds, truth_fn=truth)
 
 
-@pytest.mark.parametrize('forms', forms_of(SITES['rated']))
-def test_a_ragged_chunks_last_real_write_holds_the_final_memory_interpreted(forms):
-    """The rated scan's 16-bit forward through the template under the decay bound and `forms`, interpreted
-    off a GPU, on par from float64 over check 1's fewest draws with its reference arm (`reference_arm`): the
-    port of mamba_ssm's kernels under the fast forms, whose numbers the template's then are, the recurrence
-    a token at a time under the accurate ones. Its rows end in a ragged chunk (70 tokens), and
-    its last real token's write, which weighs most under a steep decay, is held outside the product as the
-    portable math peels it; the padded last slot's put the final memory 2.0 times the portable math's
-    distance, interpreted and on an H100."""
-    hooks = SITES['rated']
-    with under(forms):
-        assert_as_exact(functools.partial(chunk_on, 'mosaic_gpu', hooks), reference_arm(hooks, forms),
-                        lambda seed: (bf16(stressed(hooks, 'the decay bound', seed)[0], hooks),),
-                        f'the template, rated under the decay bound, its forward ({forms} forms)',
-                        seeds=FEWEST_SEEDS, truth_fn=functools.partial(token_by_token, hooks))
-
-
 CHECK1_SHARDS = {
     "test_each_form_the_template_takes_stays_finite_and_on_par_interpreted[gated-aligned_keys-accurate]":
         {"seeds": 128, "per_task": 32},
@@ -362,7 +345,12 @@ forms' decays only the decay bound's (its own case)."""
 def test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_interpreted(name, regime, forms):
     """`test_each_form_the_template_takes_stays_finite_and_on_par_interpreted` under the regimes of a draw's
     own tokens (`ORDINARY`): the CPU twin of each form's forward cell of the GPU tier's, each case a test of
-    its own seeds, those past a task sharded apart (`SHARDED_ORDINARY`). Sharded together over the most seeds
+    its own seeds, those past a task sharded apart (`SHARDED_ORDINARY`). The rated scan's under the decay
+    bound holds a ragged chunk's last real write: its rows end in a ragged chunk (70 tokens), whose last real
+    token's write, weighing most under a steep decay, the template holds outside the product as the portable
+    math peels it; the padded last slot's put the final memory 2.0 times the portable math's distance,
+    interpreted and on an H100. Its 128 draws held that alone in a test of eight of them, the same programs on
+    the same draws (duplicate census, tmp/Recurrence/dupcensus). Sharded together over the most seeds
     a case declares, every map task set up all 36 cases and drew each one's second stage past its own seeds
     whatever its first decided: 590 of a 714 s task's seconds drawing (train of 2026-11-14 05:20Z)."""
     the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime, 'forward', forms)

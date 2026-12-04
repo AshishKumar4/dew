@@ -53,7 +53,8 @@ import jax.numpy as jnp
 
 from dew.nn import sharding
 from dew.nn.aligned import aligned_sum
-from dew.nn.derivatives import Protected, contracted, declared_tangent
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.float_bits import float_bits, two_factor_reach
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import generation
