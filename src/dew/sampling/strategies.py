@@ -28,7 +28,6 @@ from dew._distributions import counted, row_draw, wellformed
 from dew.batch import Variables, prefix_sum
 from dew.nn import categorical
 from dew.nn.inputs import PredictionPhase, continuation_keys, prompt_major
-from dew.nn.kernels.templates.recurrence.step import donated_state
 from dew.nn.scatter import DROPPED, gather_positions
 from dew.sampling import decoding
 from dew.sampling.decoding import Finish, StepState
@@ -355,7 +354,11 @@ def _sample_rows(state: DecoderState, start: StepState, ops: DecodeOps,
                         None if grammar is None else (grammar, automaton))
         stopped = active & drew.finished.done
         # The loop's next state replaces the one it hands the step: each recurrent state steps in place
-        # (`donated_state`), where written apart the carry copied it back each step (row 14174).
+        # (`donated_state`), where written apart the carry copied it back each step (row 14174). Imported
+        # where a loop steps: the recurrence template's module loads Mosaic GPU's dialects, 2.2 s of every
+        # import of the sampling stack.
+        from dew.nn.kernels.templates.recurrence.step import donated_state
+
         with donated_state():
             following = ops.advance(state, drew.token, active)
         carry = (following, dataclasses.replace(drew.committed, active=active & ~stopped),
@@ -599,6 +602,7 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
         # the buffers the loop carries, which their gather made states of their own, where stepped in place
         # on the gathered rows the loop copied each back.
         from dew.nn.backbones.decoder_stages import scanned
+        from dew.nn.kernels.templates.recurrence.step import donated_state
 
         with donated_state() if scanned() else contextlib.nullcontext():
             state = regrouped_advance(ops, carry.state, rows, selected, real)
