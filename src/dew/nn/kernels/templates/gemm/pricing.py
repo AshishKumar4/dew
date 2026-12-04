@@ -214,8 +214,8 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
     (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
     FLOPs at the multiprocessor's tensor rate for the dtype its MMA issues (`issued`, its caller's: an FP8
-    operand's `Rates.eight` (`product.eight`), fp32's TF32, every other the 16-bit rate, which packed operands
-    decoded before their products take) and its operands' bytes through its shared memory at
+    operand's `Rates.eight` (`product_modes.eight`), fp32's TF32, every other the 16-bit rate, which packed
+    operands decoded before their products take) and its operands' bytes through its shared memory at
     that memory's rate (`templates.cost.rates`, each the architecture's a clock at the part's clock; their
     units overlapped, `cost.units`), a step's `step_shared_bytes` of operands of `itemsizes` (the left's
     and the right's) in their `decoded` forms, and those forms' decodes on their busiest unit
@@ -264,7 +264,8 @@ def decode_seconds(tiles: "Tiles", decoded: tuple, rates: unit_cost.Rates) -> fl
 
 def _tensor_rate(rates, issued) -> float | None:
     """The multiprocessor's tensor rate (`cost.Rates`) for the operands its MMA issues (`step_seconds`): an
-    FP8 operand's (`product.eight`; a 4-bit float, one byte stored, no rate of its own, the 16-bit's)."""
+    FP8 operand's (`product_modes.eight`; a 4-bit float, one byte stored, no rate of its own, the
+    16-bit's)."""
     if product_of.eight(issued):
         return rates.eight or rates.tensor
     return (rates.tf32 or rates.tensor) if jnp.dtype(issued) == jnp.float32 else rates.tensor

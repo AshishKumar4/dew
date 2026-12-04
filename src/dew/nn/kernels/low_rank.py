@@ -13,7 +13,8 @@ from dew.nn.derivatives import contracted, declared_derivative, with_gradients_f
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.gemm import gemm_t, joined_depths
 from dew.nn.numerics import refuse_recipe
-from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, effective_precision
+from dew.nn.precision import EXACT_FLOAT32, at_least_fp32
+from dew.nn.precision_values import effective_precision
 from dew.nn.programs import dot_arithmetic
 from dew.nn.sharding import excess_axes, summed_to
 

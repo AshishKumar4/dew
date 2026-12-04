@@ -25,7 +25,7 @@ from dew.nn import programs
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import cost as kernel_cost
 from dew.nn.kernels.templates.cost import Work
-from dew.nn.kernels.templates.product import product_mode
+from dew.nn.kernels.templates.product_modes import product_mode
 
 
 def target(named: str | None = None) -> targets.GpuTarget:
@@ -274,9 +274,9 @@ def product_work(rows: int, depth: int, columns: int, *, count: int = 1, dtype=j
                  precision: jax.lax.PrecisionLike = None, on: targets.GpuTarget | None = None) -> Work:
     """`count` products of `[rows, depth] @ [depth, columns]` operands of `dtype` at `precision` (the default
     where unstated), in the mode and passes they multiply in on `on` (the price's `target` where None;
-    `product.product_mode`, the kernels' counter's and `work`'s one rule), each a kernel of XLA's fusion, its
-    root, its result of `dtype` kept on chip, written and read (`work`'s products): a chunk form's products
-    (`dew.algebra.linear_scan`, at the precision they run at), Dew's fp32 products."""
+    `product_modes.product_mode`, the kernels' counter's and `work`'s one rule), each a kernel of XLA's
+    fusion, its root, its result of `dtype` kept on chip, written and read (`work`'s products): a chunk
+    form's products (`dew.algebra.linear_scan`, at the precision they run at), Dew's fp32 products."""
     field, passes = product_mode(precision, dtype, dtype, on or target())
     held = Work(kernels=float(count), kept_bytes=kept(rows * columns * count, np.dtype(dtype).itemsize))
     return held + kernel_cost.multiplied(field, 2.0 * rows * depth * columns * count * passes)

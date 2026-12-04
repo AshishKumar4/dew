@@ -65,7 +65,7 @@ from dew.nn.kernels.templates.cost import (
     stored,
 )
 from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Role, mean, merged_walk
-from dew.nn.kernels.templates.product import product_mode
+from dew.nn.kernels.templates.product_modes import product_mode
 from dew.telemetry.instrumentation import BOUNDED
 
 
@@ -2024,8 +2024,8 @@ def operation_work(primitive, inputs: Sequence, outputs: Sequence, params: Mappi
     operation's work (`_operated`); a reduction's one operation an input element; a special function's
     exponentials and a conversion's conversions, one an output element; a product's `2 m n k`, its output's
     elements over its contracted ones, in the mode and passes XLA multiplies it in on `target`
-    (`product.product_mode`: on a TPU, an fp32 product's bfloat16 passes); what moves and computes nothing
-    nothing (`_FREE`: a layout change, a barrier); any other primitive's output elements unpriced
+    (`product_modes.product_mode`: on a TPU, an fp32 product's bfloat16 passes); what moves and computes
+    nothing nothing (`_FREE`: a layout change, a barrier); any other primitive's output elements unpriced
     (`Work.unpriced_operations`). With `forms` (a kernel's: `APPROXIMATE_FORMS`, `ACCURATE_FORMS`), a special
     function issues its form an output element, one with none unpriced; without, an fp32 one on a CUDA
     target XLA's own (`XLA_FORMS`, M-FS-78), any other one exponential an element. An fp32 division on a

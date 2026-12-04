@@ -44,14 +44,8 @@ from dew.nn.derivatives import contracted, declared_tangent, with_gradients_form
 from dew.nn.inputs import cu_seqlens
 from dew.nn.kernels import recurrence_coupled
 from dew.nn.nested import nested
-from dew.nn.precision import (
-    accurate_exp,
-    asks_default_precision,
-    at_least_fp32,
-    exact_products,
-    l2norm,
-    rounds_products,
-)
+from dew.nn.precision import accurate_exp, at_least_fp32, exact_products, l2norm, rounds_products
+from dew.nn.precision_values import asks_default_precision
 from dew.nn.programs import holes
 from dew.nn.residuals import recomputed_memory, recurrence_output
 from dew.nn.sharding import (
@@ -677,9 +671,9 @@ _VARYING = ("a shard_map that checks varying axes holds the operands, and a Pall
 
 
 def upstream_precision(dtype) -> bool:
-    """Whether the run's declaration (`dew.nn.precision.effective_precision`) admits the upstream's products
-    (fla's and mamba_ssm's Triton dots, on a GPU) for a call in `dtype`: a 16-bit call's, exact with fp32
-    sums, where the declaration takes those (`exact_products`); an fp32 call's, TF32, at no more than the
+    """Whether the run's declaration (`dew.nn.precision_values.effective_precision`) admits the upstream's
+    products (fla's and mamba_ssm's Triton dots, on a GPU) for a call in `dtype`: a 16-bit call's, exact with
+    fp32 sums, where the declaration takes those (`exact_products`); an fp32 call's, TF32, at no more than the
     default. Where it does not, no run of the upstream computes at the declared precision: the port hands the
     call over (`_port_precision`), and a test's oracle is the recurrence a token at a time (testing.md)."""
     dtype = jnp.dtype(dtype)

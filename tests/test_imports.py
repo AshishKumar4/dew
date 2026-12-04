@@ -89,6 +89,12 @@ FOREIGN |= {"dew.quantization": ("dew.training",),
 # store's, `dew._code`).
 FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation", "dew.nn.kernels.templates",
                                        "dew.nn.kernels.tuning", "dew.nn.projections", "dew.nn.precision")}
+# A product's mode (`templates.product_modes`) is priced from the targets' facts and JAX's precision values
+# (`dew.nn.precision_values`) alone, without the precision seams or the kernels' dispatch.
+FOREIGN |= {"dew.nn.precision_values": ("dew.nn.precision", "dew.nn.kernels"),
+            "dew.nn.kernels.templates.product_modes": ("dew.nn.precision", "dew.nn.kernels.generation",
+                                                       "dew.nn.kernels.templates.product",
+                                                       "dew.nn.kernels.templates.emission")}
 # A marked span's kinds and its primitive (`dew.nn.derivative_kinds`) and the placements a walk reads as the
 # identity (`templates.placements`) are leaves of their own, read without the declarations or layout rules.
 FOREIGN |= {"dew.nn.derivative_kinds": ("dew.nn.derivatives", "dew.nn.programs", "dew.nn.kernels"),
