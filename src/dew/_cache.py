@@ -374,14 +374,18 @@ class Passes:
     facts it prices them for (a `GpuTarget` name; None for the process's own), whether each template
     derivation's greedy extraction is held to the exact optimum (`checked`, the test suite's oracle,
     `dew.algebra.extract.cheapest`), the rule sets it leaves out (`without`, by name, each of
-    `dew.algebra.rules.nameable`: a receipt's arm, docs/design/algebra.md §1.6 and §6.4), and any
-    cost-qualified dev-time rule sets enabled in scope (`dev`, `dew.algebra.rules.enabling_dev`)."""
+    `dew.algebra.rules.nameable`: a receipt's arm, docs/design/algebra.md §1.6 and §6.4), any
+    cost-qualified dev-time rule sets enabled in scope (`dev`, `dew.algebra.rules.enabling_dev`), and the
+    options HiGHS solves the oracle's programs under (`oracle`, `dew.algebra.extract.oracle`): the exact
+    optimum (no relative gap) and no presolve, whose tightened rows refused a feasible program (a level held
+    within its slack over pieces a millionth of its unit, a decode merge's priced by issue, FS-4132-ILP1)."""
 
     on: bool = True
     target: str | None = None
     checked: bool = False
     without: frozenset[str] = frozenset()
     dev: frozenset[str] = frozenset()
+    oracle: tuple[tuple[str, float | bool], ...] = (("mip_rel_gap", 0.0), ("presolve", False))
 
 ALGEBRA = _context(Passes())
 """The algebra pass's switch (`Passes`), keyed on as `KERNEL_TUNES` is: a program a switch traced is never run

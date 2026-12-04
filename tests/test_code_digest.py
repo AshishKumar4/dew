@@ -244,6 +244,33 @@ def test_a_closure_is_kept_beside_the_compilation_cache_and_an_unwritable_one_ke
     assert len(refused["logged"]) == 1 and "not kept" in refused["logged"][0], refused
 
 
+SHARED = """
+import json, os, sys
+import dew._code
+
+
+def walked(*roots):
+    raise AssertionError(f"walked {roots}")
+
+
+if sys.argv[1] == "read":
+    dew._code.closure = walked
+mine = os.environ["JAX_COMPILATION_CACHE_DIR"] + "/dew-code"
+print(json.dumps({"digest": dew._code.code_digest("dew.communicators"),
+                  "own": sorted(os.listdir(mine)) if os.path.isdir(mine) else []}))
+"""
+
+
+def test_a_closure_kept_in_the_shared_directory_serves_a_process_of_another_cache(tmp_path):
+    """A closure walked with `DEW_CODE_DIR` set is kept there, not beside the process's own compilation
+    cache, and a process of another cache reads it there, walking nothing, to the same digest."""
+    shared = {"DEW_CODE_DIR": str(tmp_path / "shared")}
+    first = fresh(SHARED, "walk", platforms="cpu", cache_dir=tmp_path / "one", variables=shared)
+    second = fresh(SHARED, "read", platforms="cpu", cache_dir=tmp_path / "two", variables=shared)
+    assert len(list((tmp_path / "shared").iterdir())) == 1 and first["own"] == second["own"] == []
+    assert second["digest"] == first["digest"]
+
+
 WHOLE = """
 import importlib, json
 from dew._code import code_digest, whole_digest
