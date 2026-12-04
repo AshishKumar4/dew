@@ -774,7 +774,7 @@ def counting(*args, **kwargs):
 
 def second(found):
     [(build, run)] = found[0]["builds"].items()
-    kernels = [[kernel["kernel"], kernel["registers"], kernel["spills"], kernel["cap"]]
+    kernels = [[kernel["kernel"], kernel["registers"], kernel["spilled"], kernel["cap"]]
                for kernel in run["kernels"]]
     return {"build": build, "lowered": run["lowered"], "first": found[0]["lowered"], "same": "same" in run,
             "certifications": run["certifications"], "kernels": kernels, "models": run["stated_models"],
