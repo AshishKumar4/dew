@@ -254,7 +254,11 @@ def made(requirements: list[str]) -> Path:
     own dependencies are the cohort's other pins."""
     where = ROOT / ENVIRONMENTS / hashlib.sha256(json.dumps(requirements).encode()).hexdigest()[:16]
     python = where / "bin" / "python"
-    if (where / "made").is_file():
+    # The pins alone do not identify an overlay: .pth and beneath point at absolute checkout/install paths.
+    # The same physical worker slot can next be mounted below a different environment root.
+    marker = where / "made"
+    identity = json.dumps([str(ROOT), sysconfig.get_paths()["purelib"], requirements])
+    if python.is_file() and marker.is_file() and marker.read_text() == identity:
         return python
     subprocess.run(["uv", "venv", "--quiet", "--clear", "--python", PYTHON, str(where)], check=True)
     released = [each for each in requirements if not SOURCE.match(each)]
@@ -281,7 +285,7 @@ def made(requirements: list[str]) -> Path:
         paths.append(checkout / "src" if (checkout / "src").is_dir() else checkout)
     paths.append(beneath(Path(site), where / "beneath"))
     Path(site, "_tool_types.pth").write_text("".join(f"{path}\n" for path in paths))
-    (where / "made").write_text(json.dumps(requirements))
+    marker.write_text(identity)
     return python
 
 
@@ -390,8 +394,11 @@ def main() -> int:
         parser.error(f"{sys.executable} is no virtual environment: run this with Dew's "
                      "(.venv-3.12/bin/python)")
     pins, shared, store, reads = releases(), common(), records(), Reads()
+    if os.environ.get("DEW_LINT_SCOPE") == "seed":
+        store = None  # A whole-tree seed checks every tool in its actual environment.
     groups: dict[tuple[str, tuple[str, ...]], list[Path]] = {}
     red = 0
+    infrastructure = False
     named = {(ROOT / path).resolve() for path in args.paths}
     for path in tools():
         if named and path.resolve() not in named:
@@ -420,9 +427,9 @@ def main() -> int:
             continue
         try:
             environment = made(list(requirements)).parents[1] if requirements else Path(sys.prefix)
-        except subprocess.CalledProcessError as failed:
-            print(f"red: {name}'s environment ({' '.join(requirements)}) was not made: {failed}")
-            red += len(wanted)
+        except (OSError, subprocess.CalledProcessError) as failed:
+            print(f"infra: {name}'s environment was not made: {failed}", flush=True)
+            infrastructure = True
             continue
         for path, errors in checked(environment, wanted).items():
             if errors:
@@ -430,8 +437,11 @@ def main() -> int:
                 print("\n".join(errors))
             elif store is not None and path in keys:
                 store.written(f"{STORE}/{keys[path]}", token, b"{}")
-    print(f"tool types: {red} tool(s) red" if red else "tool types: green")
-    return 1 if red else 0
+    if red:
+        print(f"tool types: {red} tool(s) red")
+        return 1
+    print("tool types: infra" if infrastructure else "tool types: green")
+    return 75 if infrastructure else 0
 
 
 if __name__ == "__main__":
