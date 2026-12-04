@@ -52,10 +52,12 @@ def tiny_pipeline(directory: Path, tokenizer_from: Path) -> None:
         down_block_types=("CrossAttnDownBlock2D",) * 3 + ("DownBlock2D",),
         up_block_types=("UpBlock2D",) + ("CrossAttnUpBlock2D",) * 3,
         cross_attention_dim=16, attention_head_dim=4)
-    pipe = StableDiffusionPipeline(
+    # Its components as its own save writes them: a scheduler its signature types as an enum, and no
+    # None for a dropped component.
+    components: dict[str, Any] = dict(
         vae=vae, text_encoder=text, tokenizer=tokenizer, unet=UNet2DConditionModel(**unet_config),
         scheduler=DDIMScheduler(), safety_checker=None, feature_extractor=None, requires_safety_checker=False)
-    pipe.save_pretrained(directory, safe_serialization=True)
+    StableDiffusionPipeline(**components).save_pretrained(directory, safe_serialization=True)
 
 
 def _reverse_script(scratch: Path):
@@ -75,8 +77,9 @@ def _original(pipeline: Path, convert) -> dict:
     is not importable, composed from its functions the same way)."""
     from safetensors.torch import load_file
 
-    unet = convert.convert_unet_state_dict(load_file(pipeline / "unet" / "diffusion_pytorch_model.safetensors"))
-    vae = convert.convert_vae_state_dict(load_file(pipeline / "vae" / "diffusion_pytorch_model.safetensors"))
+    weights = "diffusion_pytorch_model.safetensors"
+    unet = convert.convert_unet_state_dict(load_file(pipeline / "unet" / weights))
+    vae = convert.convert_vae_state_dict(load_file(pipeline / "vae" / weights))
     # A released file names CLIP-L as transformers' CLIPTextModel did before
     # 5.6 flattened it: under `text_model.`.
     text = {name if name.startswith("text_model.") else f"text_model.{name}": value

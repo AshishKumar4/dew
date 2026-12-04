@@ -118,11 +118,11 @@ class StaticTuple:
 class Switch:
     """A choice of a body by a value the program computes (`lax.cond`'s equation, a range rescue run only
     where a tile needs it): `lax.switch` of its index over its branches, each a function of its operands
-    printed before the function choosing it and named after it (`Body.render`); no call another form shares
-    (`_component_sharing` factors calls)."""
+    printed before the function choosing it and named after it (`Body.render`), or, its body None, the
+    function its label names (a module's generated branches each printed once, `generate._emitted`)."""
 
     index: Operand
-    branches: tuple[tuple[str, Body], ...]
+    branches: tuple[tuple[str, Body | None], ...]
     operands: tuple[Operand, ...]
 
 
@@ -151,7 +151,8 @@ class Binding:
                 return [*lhs, *wrapped("    ) = " + callee, arguments, ")")]
             return wrapped(head + callee, arguments, ")")
         if isinstance(self.value, Switch):
-            choices = _tuple(f"{scope}_{label}" for label, _ in self.value.branches)
+            choices = _tuple(label if body is None else f"{scope}_{label}"
+                             for label, body in self.value.branches)
             return wrapped(head + "lax.switch(", [expression(self.value.index), choices,
                                                   *map(expression, self.value.operands)], ")")
         if self.constant and isinstance(self.value, Literal):
@@ -172,7 +173,7 @@ class Body:
         before it, named `name` and the branch's label."""
         branches = "".join(body.render(f"{name}_{label}") + "\n\n" for statement in self.statements
                            if isinstance(statement, Binding) and isinstance(statement.value, Switch)
-                           for label, body in statement.value.branches)
+                           for label, body in statement.value.branches if body is not None)
         lines = wrapped(f"def {name}(", list(self.inputs), "):")
         for statement in self.statements:
             lines.extend([statement] if isinstance(statement, str) else statement.lines(name))
@@ -399,8 +400,9 @@ def _switch(printer: _Printer, equation: jcore.JaxprEqn) -> None:
     index, *operands = equation.invars
     branches = []
     for branch in equation.params["branches"]:
-        # A branch is its jaxpr (JAX 0.12.2's), or a closed one with its constants.
-        jaxpr = getattr(branch, "jaxpr", branch)
+        # A branch's program with its own constants (JAX's closed program is its jaxpr's alias), as `_body`
+        # reads an inlined one.
+        jaxpr: core.Jaxpr = branch.jaxpr
         inner = _Printer()
         inputs = [inner.fresh("x") for _ in jaxpr.invars]
         inner.names.update(zip(jaxpr.invars, inputs, strict=True))
@@ -409,7 +411,7 @@ def _switch(printer: _Printer, equation: jcore.JaxprEqn) -> None:
                 for axis, extent in enumerate(_shaped(var).shape):
                     if isinstance(extent, int) and extent > 1:
                         inner.dimensions.setdefault(extent, Extent(Ref(arg), axis))
-        for var, value in zip(jaxpr.constvars, getattr(branch, "consts", ()), strict=True):
+        for var, value in zip(jaxpr.constvars, branch.consts, strict=True):
             inner.names[var] = inner.fresh("c")
             inner.lines.append(Binding((inner.names[var],), _literal(value), constant=True))
         _body(inner, jaxpr, None)
