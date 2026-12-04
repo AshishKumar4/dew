@@ -720,6 +720,11 @@ def test_a_transform_that_may_read_a_leaf_whole_keeps_every_layer_whole_and_trai
         assert run.plan["layers_whole_for"]
 
 
+def _every_row(record) -> bool:
+    """A filter that keeps every row: a read no plan counts ahead."""
+    return True
+
+
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=8)
 def test_a_run_on_the_examples_clock_reads_its_optimizer_as_its_commit_steps_it():
@@ -731,7 +736,7 @@ def test_a_run_on_the_examples_clock_reads_its_optimizer_as_its_commit_steps_it(
     rows = token_rows(VOCAB, 3 * BATCH, SEQ + 1)
     optimizer = OptimConfig(optimizer=Optax("optax:adafactor"), lr=1e-3, schedule=Cosine(warmup_steps=0))
     run = trainer(decoder(), optimizer, STAGED, 8, ema=None)
-    # Read as a stream, it counts no steps ahead: its clock is its consumed examples.
-    state = run.fit(Pipeline(Memory(rows)).read("streamed").batch(BATCH), examples=3 * BATCH, log_every=1)
+    # Filtered, its rows are not counted ahead: its clock is its consumed examples.
+    state = run.fit(Pipeline(Memory(rows)).filter(_every_row).batch(BATCH), examples=3 * BATCH, log_every=1)
     assert int(state.step) == 3
     assert run.plan["layers_whole_for"]
