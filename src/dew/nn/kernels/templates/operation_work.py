@@ -302,7 +302,7 @@ def operation_work(primitive, inputs: Sequence, outputs: Sequence, params: Mappi
 SOFTWARE_DIVISION: Mapping[tuple[bool, str | None], Work] = {
     (True, None): Work(conversions=6, exponentials=3, fused_multiply_adds=10, integer_operations=95,
                        operations=82),
-    (False, None): Work(conversions=6, integer_operations=95, operations=77),
+    (False, None): Work(conversions=6, integer_operations=95, operations=76),
     (True, "approximate"): Work(conversions=6, exponentials=3, fused_multiply_adds=10, integer_operations=95,
                                 operations=89),
     (False, "approximate"): Work(conversions=6, integer_operations=95, operations=81),
