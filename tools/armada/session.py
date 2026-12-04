@@ -1,13 +1,14 @@
-"""A CI task's pytest session, as the plan (ci.py) and the plugins a task loads into it (split.py,
-executed.py) share it: how pytest runs and what it sees (`pytest_run`, `pytest_environment`), how long it runs
-(`DEADLINE`, `GRACE`), which tests take another path on a GPU (`MARKS`), and how a split file's tests are cut
-(`cut`, `groups`), those of one shared setup together (`SHARED_SETUP`). What it decides changes a task's
-outcome, so the test cache keys every file's record on it (ci.py's `SHARED`); the plan's own code does not,
-and a change to it reruns nothing. The standard library alone: the plan imports it where pytest is not
-installed."""
+"""A CI task's plan as ci.py makes it: how long a task runs (`DEADLINE`, `GRACE`, `WALL_CAP`), what a test
+costs (`cost`, `entries`), how a split file's tests are cut (`cut`, `groups`, `planned`, `kept`), those of one
+shared setup together (`SHARED_SETUP`), and the sites' marks the plan reads from a file's source
+(`declared_marks`). None of it is a test process's input: what a process is started with and runs under is
+invocation.py's, which every row's key covers (ci.py's `SHARED`), and a split file's group is keyed by the
+tests its cut holds (run_keys.py's `members`), so a change here reruns no row whose tests stand. The standard
+library alone: the plan imports it where pytest is not installed."""
 
 import ast
 import functools
+import importlib.util
 import json
 import os
 import re
@@ -17,13 +18,21 @@ from collections.abc import Container, Iterator, Mapping
 from pathlib import Path
 from typing import Literal
 
-DURATIONS = Path("tests/test_durations.json")
-"""Each test's seconds, by its node id, as main's CI fold estimates them (fold.py's `entries`): a number, its
-warm time, where only runs whose programs the shared compilation cache held have timed it; [warm, cold] once
-a run that compiled its programs has, its newest green cold time beside the warm one; and [warm, cold or
-null, peak] once a task that ran it has
-measured its memory, the resident peak in bytes of the newest task that ran it (`entry`), a bound of its
-own above (row 6003). Every cut and weight reads an entry's cost (`cost`), every size its peak (`peak`)."""
+
+def _beside(name: str):
+    """The module `name.py` beside this one, loaded by its path, as ci.py loads its neighbours (run_keys.py's
+    `loaded`): the plan puts nothing on sys.path."""
+    spec = importlib.util.spec_from_file_location(f"armada_{name}", Path(__file__).with_name(f"{name}.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+invocation = _beside("invocation")
+"""What a task's test process is started with and runs under (invocation.py), whose record and site marks the
+plan reads here (`DURATIONS`, `SHARDS`)."""
+DURATIONS, SHARDS = invocation.DURATIONS, invocation.SHARDS
 
 
 type Entry = float | list[float | None]
@@ -70,15 +79,6 @@ def costs(path: Path) -> dict[str, float]:
     if not path.is_file():
         return {}
     return {node: cost(held) for node, held in json.loads(path.read_text()).items()}
-SELECTION = ("-m", "not network")
-"""Which tests CI runs: every one but those marked network, which reach the Hub (`CLOSED_HUB`)."""
-
-CLOSED_HUB = {"HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
-              "HF_ENDPOINT": "http://127.0.0.1:9"}
-"""What a task's tests see of the Hugging Face Hub, which none of them may reach (`SELECTION`): the
-libraries offline, and the Hub's address a closed port for any that would ask it regardless. A test
-that needs the Hub is marked network; one that reads a model or dataset otherwise brings it."""
-
 DEADLINE = 1680.0
 """Seconds a task's tests run before they are interrupted and the files they hold are red: below armada's own
 task timeout (.armada.json's), so the verdict is written."""
@@ -94,97 +94,9 @@ site map tasks at up to 1.21 times what the plan weighed them (test_linear_atten
 timings held no cold run of ran long cold."""
 
 
-BOOT = "import lifetime; lifetime.boot()"
-"""How a task's Python starts (`pytest_run`): with no site (-S), the test cache's recorder first
-(lifetime.py), which then makes the site and runs pytest, so it records the process's whole life."""
-
-
-def pytest_run(python: str, report: Path, *measured: str) -> list[str]:
-    """CI's pytest under `python`, as every task runs it: the recorder booted before the interpreter's site
-    (`BOOT`), CI's `SELECTION`, failures and errors summarized with short tracebacks, a file that does not
-    collect beside those that do, unbuffered (-u) so the output holds every test that finished when a run is
-    cut short, and pytest's JUnit report written to `report`; `measured`, a module and its arguments that run
-    pytest in turn (coverage's `run`). No cache of pytest's own (its cacheprovider), which CI never reads: its
-    write makes a directory of a random name in the checkout, which the recorder saw a run probe and keyed its
-    row by, so no later run's inputs matched it (2026-10-30: 192 records a docs-only change could not reuse).
-    No timed dump of every thread's stack runs beside the tests, as walking threads that run killed the
-    process mid-dump (exit 245, a SIGSEGV, in 3 of 5 runs of a multithreaded interpreted kernel's test,
-    2026-10-25): a caller's deadline ends a hang (ci.py's `tested`: SIGINT, whose report pytest prints where
-    it can handle it, then the group killed past the grace), its stacks read from outside it once as it passes
-    (ci.py's `dumped`), and a fatal signal still prints the stacks (pytest's faulthandler)."""
-    runner = [*measured, "-m", "pytest"] if measured else ["pytest"]
-    return [f".venv-{python}/bin/python", "-S", "-u", "-c", BOOT, *runner, "-q", *SELECTION, "-rfE",
-            "--tb=short", "--continue-on-collection-errors", "-p", "no:cacheprovider", f"--junitxml={report}"]
-
-
-def pytest_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """What CI's pytest runs under: this process's environment but what pytest reads as its own arguments
-    (`UNKEYED`), `environ` over it, the Hub closed, and tools/armada on the path, where the plugins a task
-    loads (split.py, executed.py) import from: what a run selects and loads is its command's alone, which
-    every row's key holds (row 2558: an inherited PYTEST_ADDOPTS could reuse a green row its run would not
-    give), and how it cuts its file its row's alone (`SPLIT_EVENLY`)."""
-    path = os.pathsep.join(filter(None, [str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH")]))
-    inherited = {name: value for name, value in os.environ.items() if name not in (*UNKEYED, SPLIT_EVENLY)}
-    return {**inherited, **environ, **CLOSED_HUB, "PYTHONPATH": path}
-
-
-UNKEYED = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
-"""The variables pytest reads as arguments and plugins to load, which a supervisor's environment may carry
-and no row's key holds: a task's pytest runs without them (`pytest_environment`)."""
-
-
-SHARDS = {"check1_shards": "seeds", "shards": "units"}
-"""The marks of a site too long for one task (pyproject.toml's markers), each by the count it declares:
-`check1_shards(seeds=S, per_task=P)` on a test whose `assert_as_exact` sites (tests/reference_error.py)
-declare S seeds, which check 1's two stages draw (1 + REDRAW) times over; and `shards(units=N,
-per_task=P)` on a test whose work is N units of its own, split the same way (a witness's items). CI runs
-either as armada's map and judge (ci.py's `site_entries`): map tasks of P units each over the units its
-stages or its work take, and one judge."""
-
-SITE = re.compile(r"(?P<test>(?:\w+\.)*test\w*(?:\[[\w-]+\])?)"
-                  r"(?:\.draws-(?P<start>\d+)-(?P<stop>\d+))?")
-"""A check-1 site's group in its rows' names (ci.py's `row`), which its tasks' split carries: its test's name
-in its file (ci.py's `sites`), with its parameter's id where the mark is a `pytest.param`'s (`test[id]`), its
-judge's, whose row is the site's verdict; or that and the seeds one of its map tasks draws,
-`<test>.draws-<start>-<stop>`."""
 PARAM_ID = re.compile(r"[\w-]+")
 """A marked parameter's id (`pytest.param(..., id=...)`), as a site's name carries it (`SITE`): letters,
 digits, `_` and `-`, so its node id, its rows' names and its tasks' split hold it whole."""
-
-
-def selected(command: list[str], network: bool, site: bool = False) -> list[str]:
-    """CI's pytest `command` (`pytest_run`), or with `network` the same selecting the network-marked tests
-    alone, every one the rest of CI sets aside. A site marked one of `SHARDS` runs in its own tasks alone
-    (`site`: its map tasks and its judge, ci.py's `site_entries`), and every other run sets it aside. This
-    module is every row's key's (ci.py's `SHARED`), so a change to what a run selects re-keys every row (row
-    2558)."""
-    at = command.index(SELECTION[1])
-    if network:
-        chosen = "network"
-    else:
-        chosen = SELECTION[1] + ("" if site else "".join(f" and not {kind}" for kind in SHARDS))
-    return [*command[:at], chosen, *command[at + 1:]]
-
-
-def selection(tests: list[str], split: str) -> list[str]:
-    """pytest's arguments that select `tests` as a CI task does: one group of a split file (`split`,
-    split.py), or a check-1 site's test alone (`split` its group, `SITE`)."""
-    site = SITE.fullmatch(split)
-    grouping = ["-p", "split", f"--ci-group={split}"] if split and not site else []
-    named = [f"{name}::{site['test'].replace('.', '::')}" for name in tests] if site else tests
-    return [*named, *grouping]
-
-
-def pytest_command(run: list[str], tests: list[str], split: str) -> list[str]:
-    """CI's pytest `run` over `tests`, with the plugin that records what ran (executed.py), as `selection`
-    selects them."""
-    return [*run, "-p", "executed", *selection(tests, split)]
-
-
-MARKS = ("gpu",)
-"""The marks of tests a GPU runs: its behavioural flows' (tests/test_gpu_*.py, the owner's rule of no unit
-tests on a GPU, ledger 2452), and the few gpu-marked tests not yet a flow's cells. A kernel's tests run on the
-CPU alone, interpreted; each kernel's native run is a flow's cell."""
 
 
 SHARED_SETUP = "shared_setup"
@@ -523,12 +435,6 @@ def own(recorded: Mapping[str, float], sites: Container[str]) -> dict[str, float
     (`declared_marks`, `site_name`), which run apart: what the plan cuts the file by (ci.py's `own_tests`)
     and every task of it cuts alike (split.py)."""
     return {node: seconds for node, seconds in recorded.items() if site_name(node, sites) not in sites}
-
-
-SPLIT_EVENLY = "DEW_SPLIT_EVENLY"
-"""Set to 1 in a dry prepare's task (ci.py's `tested`, from its row's variant): its groups are its file's
-tests cut by their count (tools/armada/prepares.py's `prepared_cut`, split.py), as its plan keys them
-(ci.py's `members`); never inherited (`pytest_environment`), so no other task cuts so."""
 
 
 def cut_record() -> Path:

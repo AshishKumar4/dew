@@ -1,7 +1,7 @@
 """The test cache's recorder of what a task's pytest process executed, read, imported and started, for its
 whole life (row 2560): it starts before the interpreter's site, the environment's `.pth` files and pytest
-(`boot`, which session.py's `pytest_run` launches with `-S`), and writes each event to an append-only log as
-it happens, under the test file it is owed to (`owners`). The supervisor (ci.py's `tested`) reads the log
+(`boot`, which invocation.py's `pytest_run` launches with `-S`), and writes each event to an append-only log
+as it happens, under the test file it is owed to (`owners`). The supervisor (ci.py's `tested`) reads the log
 once the process group has exited (`recorded`), so what ran last, a late sessionfinish hook, an atexit, a
 finalizer, is in it however late it ran, with no report frozen at a hook to outlive.
 
@@ -24,7 +24,7 @@ from pathlib import Path
 
 import followed
 from followed import CLOSED, EVIDENCE, PEAK, READ, SHARED, STARTED, UNOPENED, VISIT, WHY
-from session import DURATIONS
+from invocation import DURATIONS
 
 LOG = "DEW_EXECUTED_LOG"
 """Where the recorder writes its log, named by the supervisor (ci.py's `tested`)."""

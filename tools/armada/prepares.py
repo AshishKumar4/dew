@@ -245,7 +245,7 @@ def prepared_cut(nodes: list[str], count: int) -> list[list[str]]:
     could fill). Cut by count: a selected test prepares wherever its check-1 sites are (tests/conftest.py's,
     `gpu`-marked or not), and the durations record times one at nothing on the CPU, which skips it, so a cut
     by those seconds is as light any way it packs them (train 1247: 18 flows cut 5, 13 and 16 empty
-    groups). What split.py's task of the group keeps (`session.SPLIT_EVENLY`) and ci.py's key holds
+    groups). What split.py's task of the group keeps (`invocation.SPLIT_EVENLY`) and ci.py's key holds
     (`members`), each of the nodes it has: its collection's, or the record's."""
     runs = min(count, len(nodes))
     groups: list[list[str]] = [[] for _ in range(count)]

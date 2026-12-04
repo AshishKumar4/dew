@@ -85,7 +85,7 @@ SHARED = ""
 CLOSED = "closed"
 """The last line of a log the process wrote to its end: its atexit, registered before any other."""
 READ = "read:"
-"""What a read of the backend, or a test's mark of session.py's `MARKS`, is logged as: the GPU tier's
+"""What a read of the backend, or a test's mark of invocation.py's `MARKS`, is logged as: the GPU tier's
 evidence (ci.py's `gpu_tier`), no input."""
 STARTED = "start:"
 """What a process start is logged as: `start:followed` for a child that records itself (followed.py),

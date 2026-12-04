@@ -299,11 +299,11 @@ within it (`refused_sites`)."""
 
 @dataclasses.dataclass(frozen=True)
 class Mark:
-    """A site's mark (`session.SHARDS`): the units its map tasks together take, 0 to `units`, the most of them
-    a map task takes until a task of two or more measures a unit's seconds (`per_task`, `Cost.told`), the line
-    of its test's source that holds the mark, and the units a whole run of its test takes at least, over which
-    its recorded seconds weigh one (`site_entries`): a check-1 site's declared seeds, of (1 + REDRAW) times as
-    many its map tasks draw; a `shards` test's units, every one. A check-1 site's weighed check
+    """A site's mark (`invocation.SHARDS`): the units its map tasks together take, 0 to `units`, the most of
+    them a map task takes until a task of two or more measures a unit's seconds (`per_task`, `Cost.told`), the
+    line of its test's source that holds the mark, and the units a whole run of its test takes at least, over
+    which its recorded seconds weigh one (`site_entries`): a check-1 site's declared seeds, of (1 + REDRAW)
+    times as many its map tasks draw; a `shards` test's units, every one. A check-1 site's weighed check
     (`conditioning`) draws `weighed` units more, `units` to `units + weighed`, at most `weighed_per_task` a
     map task: its draws cost their own, apart from the unweighted check's."""
 

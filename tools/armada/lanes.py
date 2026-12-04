@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 def gpu_tier(python: str) -> dict[str, list[str]]:
     """The test files that take another path on a GPU, each with its evidence: where its tests read the
-    backend and its marks of `session.MARKS`, over every record of its rows, on every class, a split file's
+    backend and its marks of `invocation.MARKS`, over every record of its rows, on every class, a split file's
     under each count of groups it was planned as. A file is out only where every record is of these inputs
     (`fresh`), a CPU task's (`shared`) or a GPU lane's (`lane_inputs`), and says neither, so a file whose
     inputs changed since it ran is in as "changed", and one without a record, or with one the Worker did not
@@ -64,11 +64,11 @@ def gpu_tier(python: str) -> dict[str, list[str]]:
 
 
 def marked(python: str) -> tuple[dict[str, int], dict[str, list[str]]]:
-    """Each test file of this checkout with tests marked one of `session.MARKS`, and how many, as pytest
+    """Each test file of this checkout with tests marked one of `invocation.MARKS`, and how many, as pytest
     collects it on the CPU: what a batch's GPU run holds, whatever the records say; and each such file's
     GPU generations, those its marked tests are pinned to (the mark `generations`, pins.py), none where a
     test of it runs on every one."""
-    return ci.collection.collected(python, " or ".join(ci.session.MARKS), ci.test_files(), pinned=True)
+    return ci.collection.collected(python, " or ".join(ci.invocation.MARKS), ci.test_files(), pinned=True)
 
 
 def test_files() -> list[str]:
@@ -277,7 +277,7 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
     that group's, so every test of a file cut into groups runs once, whatever an earlier run of it held
     (audit, 2026-11-08: the GPU tier's parts named tests an earlier tier ran, so a new one never ran, and a
     test named apart read "no evidence ran"). With `network`, the network lane: each file's
-    network-marked tests alone, which every other task deselects (`session.SELECTION`), run with the Hub
+    network-marked tests alone, which every other task deselects (`invocation.SELECTION`), run with the Hub
     open on a node that reaches it, their records on a class of their own (`device_class`), so the test
     cache reruns only those whose inputs changed (the maintainer, 2026-10-25: no CI run reached the published
     checkpoints' parity tests).
