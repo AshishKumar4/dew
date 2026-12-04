@@ -345,3 +345,47 @@ def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(t
     for one, other in zip(jax.tree.leaves(first), jax.tree.leaves(second), strict=True):
         np.testing.assert_array_equal(np.asarray(one), np.asarray(other))
 
+
+def test_the_oracle_reads_only_entries_a_derivation_it_held_wrote(tmp_path, monkeypatch):
+    """Under the extractor's oracle (`Passes.checked`) a declaration's forms are stored by the derivation the
+    oracle held and read by another process's oracle, not derived again, to the same values; an entry an
+    unchecked derivation wrote never serves the oracle, and a changed oracle option (`extract.ORACLE`, here
+    its seed) derives again (`derive._held`)."""
+    import dataclasses
+
+    from dew._cache import ALGEBRA
+    from dew.algebra import extract
+    from dew.nn.kernels.templates import report
+
+    def summed(values):
+        return jnp.sum(jnp.exp(values), axis=0)
+
+    declaration = derive.Reduction(summed, {"values": ("keys", "width")}, walked="keys", exponent="e")
+    shapes = {"values": ((4, 3), jnp.float32)}
+    tile = {"values": jnp.asarray(np.random.default_rng(6).standard_normal((4, 3)), jnp.float32)}
+
+    def walked(shared: str, cache: str, *, checked: bool):
+        monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path / shared))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / cache))
+        with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=checked)):
+            forms = derive.derive(declaration, accurate=False, saturation=SATURATION)
+            before = dict(report.stored())
+            state = forms.step(forms.init(shapes), tile)
+            after = report.stored()
+        return state, {outcome: after.get(outcome, 0) - before.get(outcome, 0) for outcome in after}
+
+    held, wrote = walked("held", "first", checked=True)
+    read_state, read = walked("held", "second", checked=True)
+    assert wrote.get("miss", 0) >= 1 and read.get("hit", 0) >= 1 and not read.get("miss", 0), (wrote, read)
+    for one, other in zip(jax.tree.leaves(held), jax.tree.leaves(read_state), strict=True):
+        np.testing.assert_array_equal(np.asarray(one), np.asarray(other))
+
+    _, unchecked = walked("unchecked", "third", checked=False)
+    _, after_unchecked = walked("unchecked", "fourth", checked=True)
+    assert unchecked.get("miss", 0) >= 1, unchecked
+    assert after_unchecked.get("miss", 0) >= 1 and not after_unchecked.get("hit", 0), after_unchecked
+
+    monkeypatch.setattr(extract, "ORACLE", {**extract.ORACLE, "random_seed": 1})
+    _, reseeded = walked("held", "fifth", checked=True)
+    assert reseeded.get("miss", 0) >= 1 and not reseeded.get("hit", 0), reseeded
+
