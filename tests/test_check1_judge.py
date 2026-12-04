@@ -173,8 +173,9 @@ def test_a_judge_judges_a_tests_sites_from_its_map_tasks_records_alone(tmp_path,
     """A sharded test's judge (POOL) judges the sites its map tasks' manifests name from their records,
     none of its body run (`judged_from_records`): a product on par passes and a bfloat16 one fails with the
     findings the body's own judge finds; a test whose body expects its site's failure runs its body; a pool
-    missing one map task's draws, short of the first stage's seeds, or drawn at another commit is refused
-    naming the record, never judged."""
+    missing one map task's draws its site's next look needs (a reference exact on every seed, which leaves
+    a look undecided), short of the declared seeds, or drawn at another commit is refused naming the
+    record, never judged."""
     import map_judge
     from check1_judge import judged_from_records
     from check1_wire import DRAWS, POOL, RECORDS
@@ -186,10 +187,10 @@ def test_a_judge_judges_a_tests_sites_from_its_map_tasks_records_alone(tmp_path,
     def halved(x, w):
         return (x.astype(jnp.bfloat16) @ w.astype(jnp.bfloat16)).astype(jnp.float32)
 
-    def body(dew):
-        assert_as_exact(dew, jnp.matmul, a_product_draw, "a product", seeds=16)
+    def body(dew, draw=a_product_draw):
+        assert_as_exact(dew, jnp.matmul, draw, "a product", seeds=16)
 
-    def mapped(root, dew, shards, *, expecting: bool = False):
+    def mapped(root, dew, shards, *, expecting: bool = False, draw=a_product_draw):
         """The test's body as each map task runs it, then its manifest written, as conftest writes it; a body
         `expecting` its site's failure says it decides the verdict itself (`judged_in_its_body`)."""
         for index, (start, stop) in enumerate(shards):
@@ -197,7 +198,7 @@ def test_a_judge_judges_a_tests_sites_from_its_map_tasks_records_alone(tmp_path,
             monkeypatch.setenv(RECORDS, str(root / str(index)))
             if expecting:
                 map_judge.judged_in_its_body("a product")
-            body(dew)
+            body(dew, draw)
             map_judge.manifested(test)
         monkeypatch.delenv(DRAWS)
         monkeypatch.delenv(RECORDS)
@@ -231,12 +232,14 @@ def test_a_judge_judges_a_tests_sites_from_its_map_tasks_records_alone(tmp_path,
     mapped(tmp_path / "expected", halved, [(0, 40), (40, 80)], expecting=True)
     assert not judged(tmp_path / "expected", lambda: judged_from_records(test))
     assert judged(tmp_path / "expected", expecting_the_failure)
-    # One map task's draws missing, or the first stage's seeds short: refused, naming what the pool holds.
-    for path in (tmp_path / "halved" / "1").glob("*.pkl"):
+    # One map task's draws missing where the site's next look needs them, or the declared seeds short:
+    # refused, naming what the pool holds.
+    mapped(tmp_path / "held", halved, [(0, 40), (40, 80)], draw=whole_numbers)
+    for path in (tmp_path / "held" / "1").glob("*.pkl"):
         if ".manifest." not in path.name:
             path.unlink()
     with pytest.raises(PoolRefused) as short:
-        judged(tmp_path / "halved", lambda: judged_from_records(test))
+        judged(tmp_path / "held", lambda: judged_from_records(test))
     assert short.value.held == 40
     mapped(tmp_path / "few", jnp.matmul, [(0, 8)])
     with pytest.raises(PoolRefused) as few:
