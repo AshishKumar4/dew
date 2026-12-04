@@ -333,6 +333,10 @@ class Tiles:
     turns: bool | None = None
     """Its consumers' turns (`Family.turn`): where it issues none ahead by default, else as pinned."""
     persistent: bool | None = None
+    """A program a multiprocessor walking its query tiles in turn (`attention_mosaic_launch._persisted`)
+    wherever its walk takes it (`attention_mosaic_launch.persists`) by default, never where False: on an H100
+    and a GH200, Qwen3-shaped forwards at widths 64 and 128 ran 0.986 to 1.010 the time of a program a query
+    tile (M-NA-100)."""
 
     def __post_init__(self):
         if self.stages < 2:
@@ -1435,12 +1439,14 @@ class TileWalk(NamedTuple):
 
 class Walked(NamedTuple):
     """A launch's walk counted from one traversal of its holders' tiles (`walks`): the steps it takes, every
-    consumer's of a head (`steps`), the steps the longest of its programs walks (`longest`), and the steps of
-    tiles its query blocks see whole (`whole`, `seen_whole`), where asked (else 0)."""
+    consumer's of a head (`steps`), the steps the longest of its programs walks (`longest`), the steps of
+    tiles its query blocks see whole (`whole`, `seen_whole`), where asked (else 0), and the steps each of a
+    head's programs streams, in its tiles' order (`streamed`)."""
 
     steps: int
     longest: int
     whole: int
+    streamed: tuple[int, ...] = ()
 
 
 def walks(spec: algebra.Forward, tile_walk: TileWalk, *, whole: bool = False) -> Walked | None:
@@ -1469,6 +1475,7 @@ def walks(spec: algebra.Forward, tile_walk: TileWalk, *, whole: bool = False) ->
                          "does not count")
     (block_q, block_k), (holders, splits) = tile_walk.blocks, (tile_walk.holders, tile_walk.splits)
     steps = longest = seen = 0
+    streamed = []
     for first in range(0, len(ranges), holders):
         program = ranges[first:first + holders]
         counts = [seen_whole(spec.form, (first + at) * block_q, hi, block_q, block_k, spec.keys, spec.queries,
@@ -1484,7 +1491,8 @@ def walks(spec: algebra.Forward, tile_walk: TileWalk, *, whole: bool = False) ->
             seen += sum(max(0, min(count, stop) - start) for (start, stop), count in zip(walked, counts,
                                                                                          strict=True))
             longest = max(longest, hi - lo)
-    return Walked(steps * tile_walk.sharing, longest, seen * tile_walk.sharing)
+            streamed.append(hi - lo)
+    return Walked(steps * tile_walk.sharing, longest, seen * tile_walk.sharing, tuple(streamed))
 
 
 def seen_whole(form: str, first, walked, block_q: int, block_k: int, keys: int, queries: int | None, *,
@@ -1547,21 +1555,31 @@ def _chosen(condition: bool, chosen, otherwise):
 
 
 def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk,
-           segmented: bool = False) -> Stated | None:
+           segmented: bool = False, programs: int | None = None) -> Stated | None:
     """A launch's statement of its cost (`cost.Stated`), its work its kernel's emission's
     (`emission.costed`): the steps its walk takes, every head's, and its longest program's (`walks`), its
     bytes each buffer its body touches once, which its count finds (audit C3: a backward's row statistics);
     where its query blocks walk the tiles they see whole apart from their masked ones (`segmented`:
     `_Program.segmented` of `forward_whole_run`'s run), those two segments' shares of its steps. None for a
     spans call, whose steps no launch knows (`reached`): its cost counts as unsized, never as 0. The model's
-    share of its work the launch declares apart (`modelled`)."""
+    share of its work the launch declares apart (`modelled`). A persistent launch's `programs` (its grid,
+    `attention_mosaic_launch._persisted`) each visit every `programs`-th of its tiles from its own, a tile
+    each head of a batch row in turn, a causal call's longest first: each tile's work counted at its visit
+    (`Stated.tiles`), its span the most steps one program's visits stream."""
     walked = walks(spec, tile_walk, whole=segmented)
     if walked is None:
         return None
     steps = walked.steps * batch * heads
     whole = walked.whole * batch * heads
     segments = SegmentSteps((whole, steps - whole)) if segmented else None
-    return Stated(steps, longest=walked.longest, segments=segments)
+    if programs is None:
+        return Stated(steps, longest=walked.longest, segments=segments)
+    order = walked.streamed[::-1] if spec.form == "causal" else walked.streamed
+    width = batch * heads
+    visits = [0] * programs
+    for index in range(len(order) * width):
+        visits[index % programs] += order[index // width]
+    return Stated(steps, longest=max(visits), tiles=len(order) * width, segments=segments)
 
 
 def modelled(spec: algebra.Forward, batch: int, heads: int, queries: int, widths: int) -> int | None:
