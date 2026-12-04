@@ -30,19 +30,62 @@ if TYPE_CHECKING:
 
 
 def targeted(python: str, arguments: list[str], report: Path, tests: Sequence[str] = (),
-             split: str = "") -> int:
+             split: str = "", deadline: float = ci.session.DEADLINE) -> int:
     """pytest's exit status on `arguments` (files, node ids and options) and `tests` in `split`'s group, run
     as a CI task runs them (`invocation.pytest_run`, `selection`, `site_environment`): a lane's targeted run
     (tmp/run_tests.py) and the gangs select as CI does, and an option of their own (a `-m` after CI's)
     chooses instead. A file's group sets aside its sites as CI's does (`selected`), which run in their own
     tasks alone (2026-11-02: a targeted group ran a site's every seed itself, 2233 s against CI's 8); a node
-    id named with no split runs what it names, a site too (row 8963: it selected nothing)."""
+    id named with no split runs what it names, a site too (row 8963: it selected nothing). Its pytest is
+    stopped past `deadline` seconds as a task's is (`stopped_at_deadline`), so a run that hangs says where."""
     site, named = ci.invocation.SITE.fullmatch(split), any("::" in each for each in arguments) and not split
     run = ci.invocation.selected(ci.invocation.pytest_run(python, report), network=False,
                               site=site is not None or named)
     environment = ci.site_child(ci.invocation.pytest_environment(ci.site_environment(site)), site)
-    return subprocess.run([*run, *arguments, *ci.invocation.selection(list(tests), split)],
-                          env=environment, check=False).returncode
+    return ci.stopped_at_deadline([*run, *arguments, *ci.invocation.selection(list(tests), split)],
+                                  environment, deadline, python)
+
+
+PID_ARTIFACT = "pytest.pid"
+"""Where among a targeted run's artifacts its pytest's process id is written, whole, as it starts
+(`stopped_at_deadline`): the one process whose stacks are read from outside it (py-spy, `stalls.dumped`), by
+the run past its deadline or by armada's agent before it kills the task. A task's own run writes its pytest's
+beside its verdict (executed.py), and its map tasks' artifacts are its judge's inputs, so it writes none here."""
+
+
+def marked_pid(pid: int) -> Path:
+    """`pid`, the pytest a task runs, written whole among its artifacts (`PID_ARTIFACT`), where armada's
+    agent reads its stacks from before it kills the task: the file."""
+    marked = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS) / PID_ARTIFACT
+    marked.parent.mkdir(parents=True, exist_ok=True)
+    part = marked.with_name(f"{marked.name}.part")
+    part.write_text(str(pid))
+    part.replace(marked)
+    return marked
+
+
+def stopped_at_deadline(command: list[str], environment: Mapping[str, str], deadline: float,
+                        python: str) -> int:
+    """`command`, a pytest run (lifetime.py's boot runs pytest in the process it starts), to `deadline`
+    seconds: its exit status. Its output is the caller's own. Past the deadline it stands as a task's does
+    (`stalls.stood`: its threads' activity, every thread's stack read by py-spy from outside it, and the
+    host), printed and kept among the artifacts (`stalls.kept`), and is then interrupted and its group
+    killed past `GRACE` (2026-12-04: a gang's rank 0 blocked before its rendezvous for 30 minutes with no
+    deadline of its own, and armada's kill left no stack and an empty log). An exit status of a run stopped
+    so that is none, or 0, is 1."""
+    began = time.monotonic()
+    done = ci.child_groups.start(command, env=dict(environment))
+    root = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)
+    pid = ci.marked_pid(done.pid)
+    try:
+        return done.wait(deadline)
+    except subprocess.TimeoutExpired:
+        record = ci.stalls.stood(pid, Path(f".venv-{python}/bin/py-spy"), ci.host.state)
+        kept = ci.stalls.kept(root, "targeted", record, time.time() - (time.monotonic() - began))
+        print(f"\n== past its {deadline:.0f} s deadline, as it stood (kept as {kept.name})\n{record}",
+              flush=True)
+        ci.child_groups.stop([done], grace=ci.session.GRACE, interrupt=signal.SIGINT, settle=ci.SETTLE)
+        return done.returncode or 1
 
 
 def task(python: str, tests: list[str], split: str, out: Path, deadline: float, cache: str = "on",

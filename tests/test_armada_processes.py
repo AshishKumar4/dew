@@ -3,8 +3,10 @@ whose process ended red set aside by no resumed attempt, and a report a killed p
 none."""
 
 import json
+import os
 import subprocess
 import sys
+import time
 
 import pytest
 from armada_support import commit, interpreter, lifetime_task, loaded, written
@@ -195,3 +197,32 @@ def test_each_file_of_a_task_runs_on_the_commits_checkout_whatever_an_earlier_fi
             cache="off")
     rows = {row["name"]: row["exitCode"] for row in json.loads(out.read_text())["rows"]}
     assert rows == {"3.12:tests/test_a.py": 0, "3.12:tests/sub/test_b.py": 1, "3.12:tests/test_c.py": 0}
+
+
+def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci, tmp_path, monkeypatch):
+    """A targeted run (a gang's or a lane's pytest, `targeted`) that hangs past its deadline is read as it
+    stood (`stalls.stood`, its stacks read from outside it at the process its pid marker names), that record
+    printed and kept among its artifacts, and its group then stopped, its exit red; a run within its deadline
+    exits as it exits. Its pytest's pid is written among the artifacts as it starts (`PID_ARTIFACT`), for
+    armada's agent to read its stacks too (2026-12-04: a gang's rank 0 blocked for 30 minutes before its
+    rendezvous, and armada's kill left an empty log)."""
+    monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path / "artifacts"))
+    read = []
+
+    def stood(pid, spy, host) -> str:
+        read.append(int(pid.read_text()))
+        return "STOOD"
+
+    monkeypatch.setattr(ci.stalls, "stood", stood)
+    hanging = [sys.executable, "-c", "import time; time.sleep(600)"]
+    began = time.monotonic()
+    status = ci.stopped_at_deadline(hanging, dict(os.environ), 1.0, "3.12")
+    assert status != 0 and time.monotonic() - began < ci.session.GRACE
+    marked = int((tmp_path / "artifacts" / ci.PID_ARTIFACT).read_text())
+    assert read == [marked]
+    with pytest.raises(ProcessLookupError):
+        os.kill(marked, 0)
+    [kept] = (tmp_path / "artifacts" / "stalls").iterdir()
+    assert kept.read_text().endswith("STOOD")
+    assert ci.stopped_at_deadline([sys.executable, "-c", "raise SystemExit(5)"], dict(os.environ), 60.0,
+                                  "3.12") == 5
