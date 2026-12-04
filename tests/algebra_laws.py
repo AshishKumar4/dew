@@ -28,7 +28,6 @@ form that holds its laws at two and breaks them at more (a sum as a tile's maxim
 no kernel's certificate. That a law proven at three holds at a kernel's extents is not proven: a form whose
 reductions treat their elements alike holds its laws at any extent in every case the suite has seen."""
 
-import collections
 import dataclasses
 import functools
 import itertools
@@ -150,19 +149,14 @@ def _outputs(value) -> tuple:
     return value if isinstance(value, tuple) else (value,)
 
 
-def skeletons(declaration, shapes: Mapping, classes: collections.OrderedDict | None = None
-              ) -> tuple[str, ...]:
+def skeletons(declaration, shapes: Mapping) -> tuple[str, ...]:
     """The structure of `declaration`'s forms at a tile of `shapes` (`dew.algebra.derive.Reduction`'s, each
     operand's shape and dtype): each step's, merge's, finish's and output's along the walked axis
-    (`skeleton`), one for two tiles exactly where their forms compute alike up to the extents they hold.
-    `classes`, where given, holds the declaration's derivation classes across tiles as `derive.derive` holds
-    them: each tile's forms its class's, bound at its sizes, as a kernel's are; else each tile derived
-    afresh."""
+    (`skeleton`), one for two tiles exactly where their forms compute alike up to the extents they hold."""
     names = tuple(declaration.operands)
     walked = {name: axes.index(declaration.walked) for name, axes in declaration.operands.items()
               if declaration.walked in axes}
-    made = derive._derived(declaration, names, walked, shapes, accurate=False, saturation=SATURATION,
-                           classes=classes)
+    made = derive._derived(declaration, names, walked, shapes, accurate=False, saturation=SATURATION)
     terms = (*made.steps, *made.merges, *made.finishes, *made.outputs)
     return tuple(skeleton(term, made.region) for term in terms if term is not None)
 
