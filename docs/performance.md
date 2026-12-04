@@ -821,8 +821,8 @@ batch and two alternating rounds:
 
 fp32 is 4.0% faster at batch 16 and 4.1% at 32. bf16 compiles to the same
 program, and its losses are the same to the bit. The fp32 losses move in the
-8th digit (0.56920904 to 0.56920898 at batch 16), within the forms' fp32
-bound (tests/test_depthwise_conv.py). In bf16 the shifted form would cost
+8th digit (0.56920904 to 0.56920898 at batch 16) in that run; the executable
+shifted-versus-polyphase fp32 bound was cut. In bf16 the shifted form would cost
 65.4 and 107.0 ms.
 
 The published model samples in fp32, so the live sampler's call is faster
@@ -1573,10 +1573,10 @@ mask (`key_value_seq_lengths`), so every real query attends to exactly the
 keys it had. On a GPU, `'auto'` picks cudnn at any sequence length, and an
 explicit `'cudnn'` also takes any length.
 
-`tests/test_kernels.py::test_cudnn_trains_odd_lengths_and_agrees_with_xla`
-checks this at q1024/kv77, q9/kv7 and q333/kv333 causal. The outputs and the
-three input gradients agree with the xla kernel to within two bf16 ulps of
-their scale. At an even length the two kernels are the same distance apart
+The GPU flow `tests/test_gpu_attention.py::test_the_fused_kernels_hold_on_this_gpu`
+calls the odd-length cuDNN helper on its selected cells; it does not promise these three
+historical dimensions or a fixed two-bf16-ulp criterion. In the earlier run, at an even
+length the two kernels were the same distance apart
 (q256: 1.6e-2 at scale 2.9 on the output, 7.8e-2 at scale 15.6 on the
 gradients, both one ulp). If the pad key is left unmasked, the q9/kv7 output
 moves by 0.26 at scale 2.4 and the test fails. If the pad query row is left
@@ -2512,8 +2512,7 @@ isolation the decode write went from 0.113 to 0.099 ms and admission's from
 at 32, 64 and 128 slots, and the run's device busy time went from 2165.6 to
 2149.5 ms at 64 slots and from 3704.2 to 3649.5 ms at 128 (two traced runs
 each, integration `88a13ac4`).
-`tests/test_kv_cache.py::test_a_cache_write_moves_whole_words_with_the_same_bits`
-checks the bits.
+The direct whole-word bit-identity test for this change was cut; the timings above are historical measurements.
 
 The cache's validity, derived, 2026-10-04. Each attention cache stored a
 `[rows, capacity]` mask of its filled slots next to the cursor. Slots fill
