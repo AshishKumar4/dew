@@ -118,8 +118,11 @@ class TapRule:
             if key in params:
                 params[key] = _wide(params[key])
         if isinstance(params.get("precision"), jax.lax.DotAlgorithm | jax.lax.DotAlgorithmPreset):
-            # An explicit algorithm fixes its products' and sums' format: the replay's are float64's.
-            params["precision"] = jax.lax.DotAlgorithmPreset.F64_F64_F64
+            # An explicit algorithm fixes its products' and sums' format: the replay's are float64's, the
+            # float64 operands' own product at full precision. A float64 algorithm named instead
+            # (F64_F64_F64) is one XLA:CPU's elemental dot refuses at some shapes ("Algorithm not
+            # supported by the ElementalDotEmitter").
+            params["precision"] = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
         operands = [_widened(value) for value in inputs]
         # A reduce_precision's float64 evaluation keeps its value, the rounding it is weighed; any other
         # operation whose meaning is its format's (`FORMATTED`: a bit cast, a step to a neighbour) runs at the
@@ -361,6 +364,17 @@ def _weight(equation, params, operands, value, index: int = 0):
         lowest = jnp.min(jnp.where(finite, logits, jnp.inf), params["dimensions"])
         spread = jnp.where(jnp.any(finite, params["dimensions"]), highest - lowest, 0.0)
         return max(terms - 1, 1) * (2 + ULPS["exp"] + spread) * magnitude
+    if primitive is jax.lax.polynomial_p:
+        # A polynomial `sum_i c_i x^i` of degree n, coefficients constant first (`lax.polynomial`), by
+        # Horner's rule, n products and n sums each rounding: at most gamma_2n times sum_i |c_i| |x|^i
+        # (Higham, Accuracy and Stability of Numerical Algorithms, 2nd ed., section 5.1), 2n of it in
+        # units of u to first order. One of degree zero is its constant, rounding nothing.
+        x, coefficients = operands[0], operands[1:]
+        degree = len(coefficients) - 1
+        if not degree:
+            return None
+        return 2 * degree * sum(jnp.abs(coefficient) * jnp.abs(x) ** power
+                                for power, coefficient in enumerate(coefficients))
     if primitive is primitives.one_minus_square_p:
         # The square rounds by its magnitude, which the difference carries, and the difference by its own.
         return jnp.square(operands[0]) + magnitude
