@@ -1027,13 +1027,15 @@ def _hoisted(body: str | printed.Body, branches: dict[printed.Body, str]) -> str
     """`body` with each branch a switch of it chooses (`printed.Switch`) a shared helper's call, `branches`
     naming each distinct branch once (`shared_branch_<n>`, its own switches hoisted first): the same range
     rescue chosen in several forms (the SSD chunk's forward and pullback at each policy) printed once."""
-    if not isinstance(body, printed.Body):
-        return body
+    return body if not isinstance(body, printed.Body) else _hoisted_body(body, branches)
 
+
+def _hoisted_body(body: printed.Body, branches: dict[printed.Body, str]) -> printed.Body:
+    """`_hoisted` of a printed body."""
     def named(branch: printed.Body | None, label: str) -> tuple[str, None]:
         if branch is None:
             return label, None
-        return branches.setdefault(_hoisted(branch, branches), f"shared_branch_{len(branches)}"), None
+        return branches.setdefault(_hoisted_body(branch, branches), f"shared_branch_{len(branches)}"), None
 
     def lifted(statement):
         if not (isinstance(statement, printed.Binding) and isinstance(statement.value, printed.Switch)):
