@@ -5,6 +5,8 @@ whose axes, or whose route's support, change fails here until its cases are rege
 (`kernel_matrix.covering`)."""
 
 import importlib
+import subprocess
+import sys
 from pathlib import Path
 
 import gpu_flow
@@ -75,3 +77,16 @@ def test_every_kernel_an_op_serves_is_run_under_test_by_a_familys_matrix():
     assert not untested, f"kernels no family's matrix runs under test: {untested}"
 
 
+@pytest.mark.parametrize(("flows", "tier"), [(kernel_matrix.FLOWS, "gpu"), (kernel_matrix.TPU_FLOWS, "tpu")],
+                         ids=["gpu", "tpu"])
+def test_every_matrix_flow_is_a_test_its_tier_selects(flows, tier):
+    """Each of a tier's flows (`FLOWS`, `TPU_FLOWS`: node ids) is a test pytest collects under the tier's
+    selection (`-m gpu`, `-m tpu`), whole or in parts, so the tier runs what the matrix declares (review: a
+    helper's name, or an unmarked test, would run nothing)."""
+    command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-m", tier]
+    collected = subprocess.run([*command, *flows], cwd=TESTS.parent, capture_output=True, text=True,
+                               check=False)
+    # A flow in parts (`gpu_flow.in_parts`) collects as its parts' ids, `[part0]` and on.
+    found = {line.strip().split("[")[0] for line in collected.stdout.splitlines()}
+    missing = sorted(set(flows) - found)
+    assert not missing, (missing, collected.stdout[-2000:], collected.stderr[-2000:])
