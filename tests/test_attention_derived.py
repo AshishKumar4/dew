@@ -18,7 +18,7 @@ from generation_support import COMPILES_ON_CPU
 from jax.extend import core as jcore
 from reference_error import assert_as_exact
 
-from dew.algebra import SATURATION, derive
+from dew.algebra import SATURATION, walks
 from dew.nn.kernels import decode_launch, generation
 from dew.nn.kernels.templates import attention as template, attention_algebra as algebra, attention_portable
 from dew.nn.precision import float32_einsum
@@ -72,7 +72,7 @@ def _scaled_walk(*, undifferentiated: bool):
     rewrites only undifferentiated forms take or without them, each tile's maxima, totals and sums."""
     declared = dataclasses.replace(algebra.declaration(base2=True, factor=FACTOR),
                                    undifferentiated=undifferentiated)
-    forms = derive.derive(declared, accurate=False, saturation=SATURATION)
+    forms = walks.derive(declared, accurate=False, saturation=SATURATION)
 
     def run(products, value):
         values = {"logits": products, "values": value}
@@ -148,7 +148,7 @@ def test_an_accurate_walk_over_raw_products_at_a_subnormal_scale_derives():
     which no flushing extremum reads) and walks finite where the reference is: only the extremum's rewrite
     needs a normal scale (`rules.normal_scale`)."""
     raw = float(np.float32(2.0 ** -127))
-    forms = derive.derive(algebra.declaration(base2=False, natural=True, raw=raw), accurate=True,
+    forms = walks.derive(algebra.declaration(base2=False, natural=True, raw=raw), accurate=True,
                           saturation=SATURATION)
     logits, value = draw(3)
     state = walked(forms, [tiles({"logits": logits, "values": value}, tile) for tile in range(KEYS // TILE)])
