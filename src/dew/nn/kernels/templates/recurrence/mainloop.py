@@ -185,6 +185,10 @@ class Tiles:
     """Which BF16 SSD training boundary keeps a residual limb for dA; both outside measured cells."""
     grouped_read: bool = dataclasses.field(default=False, kw_only=True)
     local_scores: bool = dataclasses.field(default=False, kw_only=True)
+    grouped_terms: bool = dataclasses.field(default=False, kw_only=True)
+    """Whether its three-part products' terms of one order share an accumulator (`Family.apart`'s
+    `grouped`, `Call.grouped_terms`): the rung a compile's spill steps an accurate call to before its
+    ladders' (`template.Mosaic._stepped`)."""
     keys: Keys = dataclasses.field(default_factory=Keys, kw_only=True)
     """The key block its launches of their own key block walk where a compile found them spilling with
     their producers' and residents' ladders run out (`template.Mosaic._narrowed`), every other one the
@@ -469,6 +473,8 @@ class Call:
     local_scores: bool = False
     head_slope: bool = False
     unit_write: bool = False
+    grouped_terms: bool = False
+    """Its tiles' (`Tiles.grouped_terms`): what its issuers read (`operands.Issuing`)."""
     compensated_values: bool = True
     """Whether the scores' gradient compensates its value products across the value blocks where they take
     fp32's parts (`mainloop_backward._compensated_values`, rows 15301, 15314); the backward's retry takes the

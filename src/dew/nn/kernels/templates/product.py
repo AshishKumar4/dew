@@ -356,6 +356,18 @@ def joined(x: jax.Array, count: int) -> jax.Array:
     return whole(list(parts))
 
 
+def orders(left: int, right: int) -> tuple[tuple[tuple[int, int], ...], ...]:
+    """`terms` grouped by order, the sum of their parts' orders (terms of one magnitude), smallest first:
+    what an order-grouped product (`Family.apart`'s `grouped`) accumulates together."""
+    return tuple(tuple(group) for _, group in itertools.groupby(terms(left, right), key=sum))
+
+
+def accumulators(left: int, right: int, *, grouped: bool) -> int:
+    """The fresh accumulators a product of `left` and `right` parts takes apart (`Family.apart`): a term
+    each, or an order each where `grouped`."""
+    return len(orders(left, right)) if grouped else len(terms(left, right))
+
+
 def terms(left: int, right: int) -> list[tuple[int, int]]:
     """The pairs `(i, j)` of two operands' parts (`formed`, `left` and `right` of them) a product of them
     issues, smallest first: those whose orders sum under the larger count, each part's bits beside the
