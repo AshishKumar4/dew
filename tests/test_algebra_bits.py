@@ -14,7 +14,7 @@ import pytest
 from arm_arithmetic import drawn_on_the_host
 from low_precision_support import spread
 from map_judge import sharded
-from reference_error import ahead_arm
+from reference_error import ahead_arm, ran_here
 
 from dew.algebra import bits
 
@@ -169,6 +169,14 @@ def test_each_encode_is_the_reference_cast_on_every_fp32_word():
     sharded("every fp32 word's encode", checked, len(cases))
 
 
+def _spread_tile() -> np.ndarray:
+    """A tile whose values span six decades, a block of zeros among them."""
+    rng = np.random.default_rng(4050)
+    x = (rng.standard_normal((64, 8)) * 10.0 ** rng.integers(-3, 3, (64, 8))).astype(np.float32)
+    x[16:32, 3] = 0
+    return x
+
+
 def _quantized_values() -> np.ndarray:
     """An NVFP4 tile's values (each code times its block's scale and the tensor scale, rounded to fp32):
     quotients on and beside e2m1's midpoints and e4m3's values, where an inexact division lands across (XLA's
@@ -180,3 +188,41 @@ def _quantized_values() -> np.ndarray:
     owed = np.float32(bits.NVFP4_OWED) * np.asarray(tensor)
     return np.asarray(ahead_arm(jax.jit(bits.nvfp4_decoded), "an NVFP4 tile's values, decoded")(
         np.asarray(words), np.asarray(scales)), np.float32) * owed
+
+
+@pytest.mark.parametrize("tile", [_spread_tile, _quantized_values], ids=["spread", "quantized values"])
+def test_an_nvfp4_quantized_tile_takes_each_blocks_least_scale_and_decodes_to_its_rounding(tile):
+    """An fp32 tile quantized to NVFP4 (`bits.nvfp4_quantized`): its tensor scale its largest magnitude over
+    6 * 448, each block's scale the least e4m3 at or above the block's largest over it over 6 (at most
+    e4m3's largest), and its decode (`nvfp4_decoded`, times `NVFP4_OWED`) each value over the tensor scale
+    over its block's scale rounded to e2m1 times its block's scale, exactly, every quotient IEEE fp32
+    division's as NumPy divides (row 4050; row 5456: an NVFP4 tile's own values, whose quotients land on
+    the formats' boundaries, took codes and scales across them by XLA's inexact division)."""
+    x = tile()
+
+    def quantized(x):
+        words, scales, tensor = bits.nvfp4_quantized(x)
+        return scales, tensor, bits.nvfp4_decoded(words, scales)
+
+    # Every way run before any is judged (`ran_here`).
+    found = [run(x) for run in ran_here(quantized, f"a tile quantized to NVFP4, {tile.__name__}")]
+    for scales, tensor, decoded in found:
+        _holds_its_least_scales_and_rounding(x, scales, tensor, decoded)
+
+
+def _holds_its_least_scales_and_rounding(x, scales, tensor, decoded):
+    """`x` quantized to NVFP4 (its block `scales`, its `tensor` scale and its `decoded` codes) as
+    test_an_nvfp4_quantized_tile_takes_each_blocks_least_scale_and_decodes_to_its_rounding states it."""
+    largest = np.float32(np.abs(x).max())
+    np.testing.assert_array_equal(np.asarray(tensor), largest / np.float32(6 * 448))
+    table = np.arange(0x7F, dtype=np.uint8).view(ml_dtypes.float8_e4m3fn).astype(np.float32)
+    blocks = np.abs(x).reshape(x.shape[0] // 16, 16, x.shape[1]).max(axis=1)
+    ratio = blocks / np.asarray(tensor) / np.float32(6)
+    # The largest block's ratio is 448 up to its rounding, which may pass it: its scale is e4m3's largest.
+    least = table[np.minimum(np.searchsorted(table, ratio), table.size - 1)]
+    np.testing.assert_array_equal(np.asarray(scales, np.float32), least)
+    each = np.repeat(least, 16, axis=0)
+    quotient = np.where(each > 0, x / np.asarray(tensor) / np.where(each > 0, each, 1), 0).astype(np.float32)
+    rounded = np.clip(quotient, -6, 6).astype(ml_dtypes.float4_e2m1fn).astype(np.float32)
+    decoded = np.asarray(decoded, np.float32) * np.float32(bits.NVFP4_OWED)
+    np.testing.assert_array_equal(decoded, rounded * np.repeat(least, 16, axis=0))
