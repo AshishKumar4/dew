@@ -51,7 +51,9 @@ def gpu_needs(recorded: dict | None, budget: float, least: float = 0.0) -> tuple
     if not measured(recorded):
         return budget, budget
     factor, slack = GPU_HEADROOM
-    share = min(max(recorded["peak"] * factor + slack, least), budget)
+    # BFC can have enough free bytes in aggregate but no region large enough for its next allocation.
+    # Never shrink below an arena which actually held a successful run to size it from live tensors alone.
+    share = min(max(recorded["peak"] * factor + slack, recorded.get("arena") or 0, least), budget)
     return share, min(share * (1 + recorded.get("shares", 0)) + recorded.get("pools", 0), budget)
 
 
