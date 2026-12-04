@@ -458,10 +458,12 @@ class SavedRun:
         """This step with each path its record names within a release of a saved run that this host lacks
         (the release its training host read, which the step names, `RELEASE_SOURCES`) named within this
         host's release of that run, written here where a loader places the weights (`mesh`, `layout`;
-        `saved_sources.releases_here`). Every process of a pool calls it on the one step."""
+        `saved_sources.releases_here`), a path the run holds a copy of read from the run. Every process of a
+        pool calls it on the one step."""
         from dew.interop.saved_sources import releases_here
 
-        return replace(self, record=releases_here(self.record, mesh=mesh, layout=layout, trust=trust))
+        return replace(self, record=releases_here(self.record, mesh=mesh, layout=layout, trust=trust,
+                                                  run=self.directory))
 
     @classmethod
     def declared(cls, directory: str, record: Mapping[str, object], step: int) -> Self:
