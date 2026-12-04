@@ -656,14 +656,19 @@ def cublas_version() -> int | None:
 def unsafe_cublas(devices: Sequence, selected: Callable[[], int | None], driver: str | None) -> str | None:
     """Why a process may not run its GPUs (`devices`, JAX's) under the cuBLAS it selected (`selected()`, its
     version: `cublas_version`), with what runs there; None where it may: any whose architecture holds tensor
-    memory (`tmem_columns` of the target its own generation gives,
-    `dew.nn.kernels.generation.device_target`) is refused under a cuBLAS below 13.2
+    memory (`tmem_columns` of the family its compute capability names, `dew.nn.kernels.targets.architecture`,
+    as its own target's is) is refused under a cuBLAS below 13.2
     (`dew._builds.LEAST_CUBLAS_BESIDE_TENSOR_MEMORY`). cuBLAS is asked only where a GPU holds tensor memory:
     a process of none never loads it here (an emulated device whose cuBLAS cannot start runs on)."""
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import targets
 
-    holding = sorted({device.device_kind for device in devices if device.platform == "gpu"
-                      and generation.device_target(device).architecture.tmem_columns})
+    def tensor_memory(device) -> bool:
+        _, capability = _lowering_target(device)
+        found = None if capability is None else targets.architecture("sm" + capability.replace(".", ""))
+        return found is not None and bool(found.tmem_columns)
+
+    holding = sorted({device.device_kind for device in devices
+                      if device.platform == "gpu" and tensor_memory(device)})
     if not holding:
         return None
     major, minor = LEAST_CUBLAS_BESIDE_TENSOR_MEMORY
