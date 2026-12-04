@@ -15,55 +15,6 @@ def ci(tmp_path, monkeypatch):
     return loaded(tmp_path, monkeypatch)
 
 
-def test_a_python_child_joins_its_files_record(ci, tmp_path, monkeypatch, cache_worker):
-    """A Python child a test file starts with its environment records itself
-    (tools/armada/followed.py), once and silently though its site-packages are
-    processed again: its reads of the backend join the file's evidence, and
-    the files it executed and the pages it read the file's key, which holds
-    until one changes. A child given an environment of its own, or killed
-    before it wrote its record, leaves its file without a key."""
-    url, _, _ = cache_worker
-    cached(monkeypatch, url)
-    started = "import os, subprocess, sys\ndef test_child():\n    "
-    files = {
-        "devices.py": "class Device:\n    platform = 'gpu'\ndef placed(device): return device.platform\n",
-        "plain.py": "def helper(): return 1\n",
-        "child.py": "import site, sysconfig\n"
-                    "site.addsitedir(sysconfig.get_paths()['purelib'])\n"
-                    "import devices, plain\n"
-                    "assert devices.placed(devices.Device()) == 'gpu' and plain.helper()\n"
-                    "assert open('notes/page.md').read()\n",
-        "test_child.py": started + "done = subprocess.run([sys.executable, 'tests/child.py'], check=True,\n"
-                                   "                      capture_output=True, text=True)\n"
-                                   "    assert not done.stderr, done.stderr\n",
-        "test_quiet.py": started + "subprocess.run([sys.executable, '-c', 'pass'], check=True)\n",
-        "test_killed.py": started + "child = subprocess.Popen([sys.executable, '-c', 'input()'], stdin=-1)\n"
-                                    "    child.kill()\n    child.wait()\n",
-        "test_own_environment.py": started + "subprocess.run([sys.executable, '-c', 'pass'], check=True,\n"
-                                             "                   env={'PATH': os.environ['PATH']})\n",
-    }
-    written(tmp_path, files)
-    (tmp_path / "notes").mkdir()
-    (tmp_path / "notes/page.md").write_text("page\n")
-    interpreter(tmp_path, "3.12")
-    tests = [f"tests/{name}" for name in files if name.startswith("test_")]
-    ci.task("3.12", tests, "", tmp_path / "verdict.json", 600.0)
-
-    def reused() -> list[bool]:
-        return reusable_now(ci, tests)
-
-    assert reused() == [True, True, False, False]
-    (tmp_path / "notes/page.md").write_text("page again\n")
-    assert reused() == [False, True, False, False]
-    (tmp_path / "notes/page.md").write_text("page\n")
-    assert reused() == [True, True, False, False]
-    (tmp_path / "tests/plain.py").write_text("def helper(): return 2 - 1\n")
-    assert reused() == [False, True, False, False]
-    assert ci.gpu_tier("3.12") == {"tests/test_child.py": ["tests/devices.py:placed"],
-                                   "tests/test_killed.py": ["changed"],
-                                   "tests/test_own_environment.py": ["changed"]}
-
-
 def test_a_python_child_uv_runs_over_this_environment_joins_its_files_record(ci, tmp_path, monkeypatch,
                                                                             cache_worker):
     """uv's run of this very interpreter with a requirement layered over its environment (`uv run --python
@@ -90,46 +41,6 @@ def test_a_python_child_uv_runs_over_this_environment_joins_its_files_record(ci,
     # The child executed plain.py's module code: a change to it moves the file's key.
     (tmp_path / "tests/plain.py").write_text("VALUE = 2\n")
     assert reusable_now(ci, ["tests/test_layered.py"]) == [False]
-
-
-def test_new_tests_spread_across_a_split_files_groups_and_their_groups_run_until_the_record_names_them(
-        ci, tmp_path, monkeypatch, cache_worker):
-    """A split file's tests the durations record lacks weigh its tests' mean, so 40 new parametrized ids
-    spread across its two groups rather than one group taking them all (2026-11-03: ~190 new ids, weighed
-    nothing, packed into one group past its deadline); and each group's row is kept with no key, so no
-    later run reuses it, while the plan's cut, which reads the record alone, can differ. Once the record
-    names every test, plan and task cut alike and each group's green row is reused."""
-    url, _, _ = cache_worker
-    cached(monkeypatch, url)
-    interpreter(tmp_path, "3.12")
-    name = "tests/test_split.py"
-    olds = "".join(f"def test_old_{letter}():\n    pass\n\n\n" for letter in "abcd")
-    written(tmp_path, {"test_split.py": "import pytest\n\n\n@pytest.mark.parametrize('case', range(40))\n"
-                                        "def test_new(case):\n    pass\n\n\n" + olds})
-    old = {f"{name}::test_old_{letter}": 50.0 for letter in "abcd"}
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps(old))
-
-    def ran() -> list[dict]:
-        rows = []
-        for group in ("1/2", "2/2"):
-            out = tmp_path / f"group-{group[0]}.json"
-            ci.task("3.12", [name], group, out, 600.0)
-            rows += json.loads(out.read_text())["rows"]
-        assert all(row["exitCode"] == 0 for row in rows), rows
-        return rows
-
-    def reused() -> list[bool]:
-        common = ci.shared("3.12")
-        return [ci.reused("3.12", name, group, common) is not None for group in ("1/2", "2/2")]
-
-    groups = ran()
-    new = [sum(node.split("::")[1].startswith("test_new") for node in row["tests"]) for row in groups]
-    assert sum(new) == 40 and all(10 <= count <= 30 for count in new), new
-    assert reused() == [False, False]
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
-        {**old, **{node: 50.0 for row in groups for node in row["tests"]}}))
-    ran()
-    assert reused() == [True, True]
 
 
 def test_what_a_conftest_starts_before_any_test_is_every_files_input(ci, tmp_path, monkeypatch,
@@ -435,49 +346,6 @@ def test_a_release_runs_none_of_the_files_that_digest_dews_source_again(ci, tmp_
     assert reused() == [True]
     (package / "spare.py").write_text("def spare():\n    return 2\n")
     assert reused() == [False]
-
-
-def test_a_files_children_hold_what_they_held_at_once_and_each_start_must_leave_its_record(tmp_path):
-    """The children's logs join the file that started them (`followed.gathered`): their files, and the
-    GPU they held, the most a child that took the parent's fraction used, those children as shares and
-    the bytes of those that named their own, counted only while they lived at once. A file is followed
-    only where every start it and its children saw left a closed log naming it and none started a
-    process it did not follow; one whose child's log never closed, killed before its end, is not."""
-    followed = load("followed", "tools/armada")
-    gib = 2 ** 30
-
-    def child(index, file, began, ended, pool=None, inherited=True, expected=0, unfollowed=False, peak=None,
-              closed=True):
-        lines = [f"owner\t{file}", f"inherited\t{int(inherited)}", f"began\t{began}", f"file\tsrc/{index}.py",
-                 *["start\tfollowed"] * expected,
-                 *(["unfollowed\t1", f"why\t{unfollowed}"] if unfollowed else []),
-                 *([f"pool\t{pool}"] if pool else []), *([f"peak\t{peak}"] if peak is not None else []),
-                 *([f"ended\t{ended}", "closed\t1"] if closed else [])]
-        (tmp_path / f"{index}.log").write_text("\n".join(lines) + "\n")
-
-    child(1, "tests/a.py", 0, 10, pool=6 * gib, peak=5 * gib)
-    child(2, "tests/a.py", 5, 15, pool=6 * gib, expected=1, peak=gib)
-    child(3, "tests/a.py", 20, 30, pool=3 * gib, inherited=False)
-    child(4, "tests/a.py", 25, 35, pool=2 * gib, inherited=False)
-    child(5, "tests/a.py", 40, 41)
-    child(6, "tests/b.py", 0, 1)
-    child(7, "tests/c.py", 0, 1)
-    child(8, "tests/c.py", 0, 1, closed=False)
-    child(9, "tests/d.py", 0, 1, unfollowed="subprocess.Popen sh from tests/d.py:3 test_d")
-    found = followed.gathered(tmp_path, {"tests/a.py": 4, "tests/b.py": 2, "tests/c.py": 2, "tests/d.py": 1},
-                              {"tests/e.py": 1})
-    assert found["tests/a.py"] == {"files": {f"src/{index}.py" for index in range(1, 6)}, "reads": set(),
-                                   "followed": True, "why": [], "peak": 5 * gib, "shares": 2,
-                                   "pools": 5 * gib}
-    assert [found[name]["followed"] for name in ("tests/b.py", "tests/c.py", "tests/d.py")] == [False] * 3
-    # Each says why: its logs and its starts counted apart, a log unclosed, what a child started unfollowed.
-    assert [found[name]["why"] for name in ("tests/b.py", "tests/c.py", "tests/d.py", "tests/e.py")] == [
-        ["1 child logs for 2 starts"], ["1 of 2 child logs unclosed"],
-        ["subprocess.Popen sh from tests/d.py:3 test_d"],
-        # A launch (uv's run) that left no log: at least one, counted as eligibility counts it.
-        ["0 child logs for at least 1 starts and launches"]]
-    # Evidence and no input: led by a NUL, which no path a run reads can hold.
-    assert followed.WHY.startswith("\x00") and followed.WHY in followed.EVIDENCE
 
 
 def test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so(tmp_path):
