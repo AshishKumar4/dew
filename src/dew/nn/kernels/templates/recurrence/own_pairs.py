@@ -867,8 +867,8 @@ def _own_back_refs(refs: tuple, prefixes: int, *, clamped: bool, reading: bool,
 def _strip(call: Call, slots, name: str, scaled: float, e) -> jax.Array:
     """An own pairs' gradient's band read at offset `e` (`key_pairs_own`'s), its row (every token's pair `e`
     back) as a row's vector, its parts summed, scaled as the pairs were."""
-    return functools.reduce(jnp.add, (call.family.rows_of(slots[f"{name}{p}"].at[e])
-                                      for p in range(fp32_operand(call).parts))) * scaled
+    return functools.reduce(jnp.add, (call.family.rows_of(ref.at[e])
+                                      for ref in stream_tile(slots, name, fp32_operand(call)).refs)) * scaled
 
 
 def _own_finished(call: Call, outs: tuple, adds: tuple, at: tuple, keys: int, landing: dict, summed: Operand,
