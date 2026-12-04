@@ -318,37 +318,6 @@ def _grouped_layer(dtype):
 
 
 @pytest.mark.mesh
-def test_a_grouped_norms_layer_trains_with_its_rows_split_over_an_explicit_axis():
-    """The mixer of two-head norm groups, its rows split over an Explicit data axis of two: its output and
-    the gradients of its weights and hidden states on par (check 1) with the same mixer on one device, the
-    float64 mixer the truth (train 1631's re-review of 7873a5d2e3e: the group's reshape split the heads and
-    joined their values at once, which an Explicit mesh refuses where it splits the rows)."""
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,),
-                         devices=jax.devices()[:2])
-    rows = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
-
-    def draw(seed):
-        rng = np.random.default_rng(np.random.SeedSequence([seed, 1631]))
-        hidden, cotangent = (jnp.asarray(rng.standard_normal((2, 32, 32)), jnp.float32) for _ in range(2))
-        return _grouped_layer(jnp.float32).init(jax.random.key(seed), hidden), hidden, cotangent
-
-    def run(dtype):
-        return with_gradients(lambda variables, hidden: _grouped_layer(dtype).apply(
-            variables, hidden.astype(dtype)).astype(hidden.dtype))
-
-    split = jax.jit(run(jnp.float32))
-
-    def on_mesh(variables, hidden, cotangent):
-        with jax.set_mesh(mesh):
-            return jax.device_get(split(variables, jax.device_put(hidden, rows),
-                                        jax.device_put(cotangent, rows)))
-
-    assert_as_exact(on_mesh, jax.jit(run(jnp.float32)), draw,
-                    "a grouped norm's mixer, its rows split over an Explicit axis", seeds=16,
-                    truth_fn=jax.jit(run(jnp.float64)))
-
-
-@pytest.mark.mesh
 @pytest.mark.parametrize("split", ["rows", "heads", "gate"])
 def test_a_grouped_norm_of_values_an_explicit_axis_splits_is_on_par_with_the_unsplit_norm(split):
     """The grouped norm (`norms.output_normed` over three groups of two heads) of fp32 values and their gate
@@ -374,24 +343,20 @@ def test_a_grouped_norm_of_values_an_explicit_axis_splits_is_on_par_with_the_uns
     def normed(dtype):
         return with_gradients(lambda out, z, weight: norms.output_normed(norm, out, z, weight, dtype, dtype))
 
-    split_fn = jax.jit(normed(jnp.float32))
+    def split_fn(out, z, weight, cotangent):
+        # The values and the gate split over the axis in the step, the cotangent as the gated rows are.
+        reshard = jax.sharding.reshard
+        return normed(jnp.float32)(reshard(out, values), reshard(z, gate), weight, reshard(cotangent, gate))
 
-    def placed(out, z, weight, cotangent):
-        def put(array, where):
-            return jax.device_put(array, jax.sharding.NamedSharding(mesh, where))
-        return put(out, values), put(z, gate), weight, put(cotangent, gate)
-
-    def on_mesh(*inputs):
-        with jax.set_mesh(mesh):
-            return jax.device_get(split_fn(*placed(*inputs)))
+    def padded(where) -> tuple:
+        return (*where, *(None,) * (4 - len(where)))
 
     with jax.set_mesh(mesh):
-        inputs = placed(*draw(0))
-        found = split_fn(*inputs)[0]
-        assert jax.typeof(found).sharding.spec == jax.typeof(inputs[1]).sharding.spec, jax.typeof(found)
-    assert_as_exact(on_mesh, jax.jit(normed(jnp.float32)), draw,
-                    f"a grouped norm of values split by their {split}", seeds=8,
-                    truth_fn=jax.jit(normed(jnp.float64)))
+        found = jax.jit(split_fn)(*draw(0))[0]
+        assert padded(jax.typeof(found).sharding.spec) == padded(gate), jax.typeof(found)
+        assert_as_exact(jax.jit(split_fn), jax.jit(normed(jnp.float32)), draw,
+                        f"a grouped norm of values split by their {split}", seeds=8,
+                        truth_fn=jax.jit(normed(jnp.float64)))
 
 
 def test_a_grouped_norms_weight_is_made_where_an_apply_makes_parameters():

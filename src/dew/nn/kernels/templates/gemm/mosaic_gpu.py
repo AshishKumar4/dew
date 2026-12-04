@@ -2022,10 +2022,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
     rewritten = rewrites(family, k_major, unstaged)
     rows, m, n, g = shape
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
-    # A dense call's steps, its walk's as priced (`pricing.tgmm_walk`: its one group's from row 0), a Python
-    # int: an expression of them in the kernel's trace closed over a jax scalar the launch took as an operand
-    # (memref<i32> against i32).
-    dense_steps = walk.steps if dense else None
+    dense_steps = walk.steps if dense else None  # the planned walk's, which `issue`'s own `walk` shadows
     consumers = tiles.warpgroups
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
     # A consumer's accumulators: its share of the rows by its columns (`tile_columns`); a cluster's tiles.
@@ -2070,27 +2067,19 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                 group = ((0, 0, rows, dense_steps, block_k) if dense
                          else (head, starts_gmem[g_i], ends_gmem[g_i], steps, block_k))
                 if active:
-                    # A side operand by group at the tile's (`axes.at_group`).
-                    family.loaded([(side_gmems[i].at[axes.named(prologue_axes[i], {'depth': depth} | (
-                                        axes.at_group(prologue_axes[i], side_gmems[i].shape, g_i)))],
-                                    ref, barrier.at[wg])
-                                   for i, ref, barrier in zip(fixed, fixed_refs, fixed_barriers,
-                                                              strict=True)])
+                    _sides_loaded(family, side_gmems, prologue_axes, fixed, fixed_refs,
+                                  [barrier.at[wg] for barrier in fixed_barriers], depth, g_i)
 
-                def staged_at(index, slots):
-                    # The step of its group's the program walks, from its first (`start`).
-                    step = index + start
-                    if rewritten or k_major:
-                        return _whole_stages(slots, None if rewritten else mine_depth)
-                    if unstaged:
-                        return slots['ring_0'].at[:, mine_depth].transpose((1, 0)), slots['ring_1']
+                def hook_of(step):
                     # A vector read from global memory at the step's rows (`read`).
                     read_refs = {i: side_gmems[i].at[stepped_rows(head, step, block_k, origin)] for i in read}
-                    hook = (None if prologue is None
+                    return (None if prologue is None
                             else (prologue, prologue_axes, stepped, fixed, fixed_refs, read_refs))
-                    return _staged_halves(family, [slots[name] for name in names], (step, *group),
-                                          (mine_depth, mine_columns), hook, halves)
 
+                staged_at = functools.partial(
+                    _tgmm_staged, family=family, stages=names, start=start, group=group,
+                    mine=(mine_depth, mine_columns), staging=(rewritten, k_major, unstaged), hook_of=hook_of,
+                    halves=halves)
                 scaling = scales_of.scaling(step_scales is not None, 1, block_n, 0, mine_depth)
                 return _walked_gradient(family, walk, staged_at, allocations.held, exact_sums,
                                         bool(interpret), scaling, family.summed_window(tiles.block_k))
@@ -2178,6 +2167,32 @@ def _tables_placed(tables: tuple, refs: tuple) -> tuple:
     return tuple(placed), refs
 
 
+def _sides_loaded(family: mosaic.Family, side_gmems: list, prologue_axes: tuple, fixed: tuple, refs: list,
+                  barriers: list, depth, group) -> None:
+    """Dew: a kernel gradient tile's fixed side operands (`stepped_sides`' `fixed`) loaded into `refs`, each
+    at the tile's depth and, by group, at its `group`'s (`axes.at_group`), each behind its barrier."""
+    family.loaded([(side_gmems[i].at[axes.named(prologue_axes[i], {'depth': depth} | (
+                        axes.at_group(prologue_axes[i], side_gmems[i].shape, group)))], ref, barrier)
+                   for i, ref, barrier in zip(fixed, refs, barriers, strict=True)])
+
+
+def _tgmm_staged(index, slots, *, family: mosaic.Family, stages: tuple, start, group: tuple, mine: tuple,
+                 staging: tuple[bool, bool, bool], hook_of: Callable, halves) -> tuple:
+    """Dew: a streamed kernel gradient step's operands (`_walked_gradient`'s `staged`), its step its group's
+    the program walks from its first (`start`): its stages whole where rewritten or K-major (`staging`'s
+    first two), its rows' stage transposed beside the cotangent's where unstaged, else this consumer's
+    halves of its `stages` prepared (`_staged_halves`), the prologue's hook at the step as `hook_of` states
+    it, `mine` the consumer's depth and columns."""
+    rewritten, k_major, unstaged = staging
+    step = index + start
+    if rewritten or k_major:
+        return _whole_stages(slots, None if rewritten else mine[0])
+    if unstaged:
+        return slots['ring_0'].at[:, mine[0]].transpose((1, 0)), slots['ring_1']
+    return _staged_halves(family, [slots[name] for name in stages], (step, *group), mine, hook_of(step),
+                          halves)
+
+
 def _tgmm_gathered(tables: tuple, blocks: dict, interpret: bool) -> dict:
     """Dew: a gathered kernel gradient's streams (`family.streams`' arguments, `_gathered`'s for `gmm`): each
     gathered operand's ring (`ring_0` the rows', `ring_1` the cotangent's) its producer's gather, or
@@ -2204,7 +2219,7 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
     rows', cotangent's and side operands', and `table_gmems` each operand's gather table (a gathered operand's
     step its rows at the table's entries, `rings.Rows` of one row). A dense call's one group (`dense_steps`,
     its steps) starts at row 0 and walks every tile's steps, stated, so its walk's trips are known
-    (`mosaic_sm80._Walk.rotates`: its ring's slots constants)."""
+    (`mosaic_sm80._Walk.rotates`: its ring's slots constants), the walk's as priced (`pricing.tgmm_walk`)."""
     sizes_gmem, blocks_gmem, block_starts_gmem, order_gmem = groups
     lhs_gmem, rhs_gmem, side_gmems = operands
     index = tail_of.ordered(tail, index, programs, interpreted)

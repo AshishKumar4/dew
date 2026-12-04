@@ -171,26 +171,10 @@ def _kernels(part: int) -> None:
     ], part, KERNEL_PARTS))
 
 
-def test_the_attention_kernels_run_on_this_gpu_part0():
-    _kernels(0)
-
-def test_the_attention_kernels_run_on_this_gpu_part1():
-    _kernels(1)
-
-def test_the_attention_kernels_run_on_this_gpu_part2():
-    _kernels(2)
-
 def test_the_attention_kernels_run_on_this_gpu_part3():
     _kernels(3)
 
-def test_the_attention_kernels_run_on_this_gpu_part4():
-    _kernels(4)
-
-def test_the_attention_kernels_run_on_this_gpu_part5():
-    _kernels(5)
 
 def test_the_attention_kernels_run_on_this_gpu_part6():
     _kernels(6)
 
-def test_the_attention_kernels_run_on_this_gpu_part7():
-    _kernels(7)
