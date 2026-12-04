@@ -20,6 +20,10 @@ rule rewrites (a sum that reads a maximum otherwise, an output along the walked 
 leaves its form unpriced, and the declaration is refused (`Refused`). Dew's products in a declaration
 (`float32_einsum`, under a wide arithmetic a choice by platform) enter as their default branch's product and
 are evaluated as Dew's (`float32_dot_general`). The decoupling reorders rounding.
+
+The forms are terms, stored and keyed by this module's code (`stored.key`); the functions a template calls
+evaluate them where they run (`dew.algebra.walks.derive`), apart from it, so no change to how a form is
+evaluated keys a stored entry.
 """
 
 from __future__ import annotations
@@ -62,7 +66,7 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._cache import ALGEBRA, unintercepted
-from dew._facts import Facts, Held, recording, replay
+from dew._facts import Facts, recording, replay
 from dew.algebra import _bind, cost, derive_moments, engine, extract, records, rules, stored, terms
 from dew.algebra.cost import Work
 from dew.algebra.derive_moments import (
@@ -77,7 +81,7 @@ from dew.algebra.derive_moments import (
     scale_slot,
     scaled_second,
 )
-from dew.algebra.forms import Accumulated, Added, Derived, Merged, Refused, evaluated, evaluator, inlined
+from dew.algebra.forms import Refused, inlined
 from dew.algebra.terms import Term
 from dew.nn.kernels import generation
 
@@ -104,7 +108,7 @@ class Reduction:
     exponential: Callable[..., jax.Array] | None = None
     """The implementation of its exponential (`exponent`'s base), `exponential(x, scale=1.0)`, `exp(x scale)`
     in the reals, which its walk's every exponential of that base evaluates by, an exponential of a
-    difference times a literal taking the literal as its `scale` (raw logits', `forms._scaled`): a numerics
+    difference times a literal taking the literal as its `scale` (raw logits', `walks._scaled`): a numerics
     choice of the declaration's (attention's accurate form's `natural_exp`, as exact as the reference's on
     every backend), equal to the plain one in the reals; None for JAX's."""
     rescale: Callable[[jax.Array, jax.Array], jax.Array] | None = None
@@ -481,20 +485,6 @@ def _floored():
         name="floored")
 
 
-
-
-def _parts_of(value: Callable, accumulated, added) -> Accumulated | Added | None:
-    """A reduction's step's parts as a mainloop's own step takes them (`Derived.step`'s `stepped`), each
-    evaluated by `value`: a product's (`Accumulated`), a sum's (`Added`), or None."""
-    if accumulated is not None:
-        factor, weights, values = accumulated
-        return Accumulated(None if factor is None else value(factor), value(weights), value(values))
-    if added is not None:
-        factor, summed, terms_of = added
-        return Added(value(factor), value(summed), value(terms_of))
-    return None
-
-
 def _decoupled(rescaling: bool = False):
     """The derivation's rules (the module's account): each reading distributes over the language, and a walked
     reduction's step, merge and finish are its monoid's, a sum that scales with an anchor rescaled first, by
@@ -771,11 +761,11 @@ class _Forms:
 
 def context() -> tuple:
     """What a derivation reads where it runs beside its declaration and shapes, the key of every derivation a
-    declaration holds (`derive`'s forms, beside the rule sets its numerics admit, `rules.admitted_names`;
-    `scan.derive_scan`'s carry splits): forms traced under one abstract
-    mesh hold its avals in their literals (a sharded step's bound under a local one's mesh refused to lower),
-    and are priced for one target's pricing facts (`cost.pricing_key`), under one run's numerics and
-    precision, with 64-bit values on or off, and under each of JAX's promotion modes (rank and dtype): what a
+    declaration holds (`walks.derive`'s forms, beside the rule sets its numerics admit,
+    `rules.admitted_names`; `scan.derive_scan`'s carry splits): forms traced under one abstract mesh hold its
+    avals in their literals (a sharded step's bound under a local one's mesh refused to lower), and are priced
+    for one target's pricing facts (`cost.pricing_key`), under one run's numerics and precision, with 64-bit
+    values on or off, and under each of JAX's promotion modes (rank and dtype): what a
     declaration's trace may read of JAX's numerics, not the device a trace is assumed for (its capacity
     priced apart, `cost.pricing_key`).
     The extractor oracle may be on or off (`Passes.checked`), and the pass may leave out a registered set
@@ -790,125 +780,6 @@ def context() -> tuple:
 FORMS_HELD = 64
 """The derived forms one declaration keeps, its least recently traced dropped past them: a process's distinct
 meshes, targets, numerics and tile shapes, each a saturation's seconds to derive again."""
-
-
-def derive(declaration: Reduction, *, accurate: bool, saturation: engine.Saturation) -> Derived:
-    """`declaration`'s monoid forms along its walked axis (the module's account), saturated beside the
-    engine's sets `accurate` admits under `saturation`'s limits, each tile shape's rewrite in the kernel
-    report (`records.rewrites`); refused (`Refused`) where a form keeps a reading no rule rewrites."""
-    names = tuple(declaration.operands)
-    walked_axes = {name: axes.index(declaration.walked) for name, axes in declaration.operands.items()
-                   if declaration.walked in axes}
-    # The declaration's own numerics its forms evaluate by (`Reduction.exponential`, `rescale`).
-    declared = {"exponential": None if declaration.exponential is None else
-                (EXPONENTIALS[declaration.exponent], declaration.exponential),
-                "rescale": declaration.rescale}
-    held: collections.OrderedDict = collections.OrderedDict()
-    classes: collections.OrderedDict[Hashable, Held[dict | None]] = collections.OrderedDict()
-
-    def derived_at(keyed: tuple) -> _Forms:
-        shapes = {name: (shape, dtype) for name, shape, dtype in keyed}
-        made = _derived(declaration, names, walked_axes, shapes, accurate, saturation, classes)
-        records.record_rewrite(made.report)
-        return made
-
-    def forms(shapes: Mapping) -> _Forms:
-        # The engine's sets saturate beside the derivation's own (`_derived`), so a set registered after a
-        # shape's forms were derived derives them afresh, as a program's windows do (`program._deriving`);
-        # held through `_cache.holding`, the latest FORMS_HELD.
-        keyed = tuple((name, tuple(shapes[name][0]), np.dtype(shapes[name][1])) for name in names)
-        return _cache.holding(held, (context(), rules.admitted_names(accurate), keyed),
-                              lambda: derived_at(keyed), FORMS_HELD)
-
-    def shaped(values):
-        return {name: (value.shape, value.dtype) for name, value in values.items()}
-
-    def init(shapes):
-        made = forms(shapes)
-        avals = [jax.ShapeDtypeStruct(*shapes[name]) for name in names]
-        slot_terms = (*made.reductions, *made.anchors, *made.scales, *made.scales)
-        slot_floors = (*made.floors, *(math.inf,) * len(made.anchors), *(0.0,) * len(made.scales),
-                       *(1.0,) * len(made.scales))
-        typed = jax.eval_shape(lambda *values: tuple(evaluated(made.region, reduction,
-                                                               [*made.consts, *values], {})
-                                                     for reduction in slot_terms), *avals)
-        return tuple(jnp.full(aval.shape, _identity(reduction, aval.dtype) if floor is None else floor,
-                              aval.dtype)
-                     for reduction, aval, floor in zip(slot_terms, typed, slot_floors, strict=True))
-
-    def carried(made: _Forms, *states) -> dict:
-        return {terms.key(Term.state(i64(index), i64(side))): state[index]
-                for side, state in enumerate(states)
-                for index in range(len(made.steps))}
-
-    def step(state, tiles, *, product=None, stepped=None, outputs: Sequence[int] = ()):
-        made = forms(shaped(tiles))
-        value = evaluator(made.region, [*made.consts, *(tiles[name] for name in names)],
-                          carried(made, state), product=product, **declared)
-        # The tile's outputs along the walked axis `outputs` names (by place), by the same evaluation: a
-        # term both read, once.
-        along = []
-        for index in outputs:
-            if not made.mapped[index] or (output := made.outputs[index]) is None:
-                raise Refused(f"output {index} is no output along the walked axis")
-            along.append(value(output))
-        # The mainloop's own step where it gives one, once, over each reduction's parts as the rules state
-        # them (each value evaluated once), every reduction it leaves (None) by its form. Every value the
-        # step computes whatever the mainloop takes (each reduction of no parts, the outputs along the walk)
-        # before it: none written while its products run (a Hopper group's registers, which ptxas otherwise
-        # serializes, C7513).
-        parts = ((None,) * len(made.steps) if stepped is None else
-                 tuple(_parts_of(value, accumulated, added)
-                       for accumulated, added in zip(made.accumulated, made.added, strict=True)))
-        steps = [value(form) if part is None else None for part, form in zip(parts, made.steps, strict=True)]
-        taken = ((None,) * len(made.steps) if stepped is None
-                 else tuple(stepped(tuple(state), parts, tuple(steps))))
-        stepped = [own if own is not None else made_step if made_step is not None else value(form)
-                   for own, made_step, form in zip(taken, steps, made.steps, strict=True)]
-        return tuple(stepped) if not outputs else (tuple(stepped), tuple(along))
-
-    def merge(a, b, operands=None, *, shapes: Mapping, merged=None):
-        made = forms(shapes)
-        # A merge reads no walked operand (`_derived`), its unwalked ones whole.
-        leaves = [*made.consts, *(None if operands is None or name in walked_axes else operands[name]
-                                  for name in names)]
-        value = evaluator(made.region, leaves, carried(made, a, b), **declared)
-        # The mainloop's own merge where it gives one, once, over each rescaled sum's two factors (`step`'s).
-        taken = (None,) * len(made.merges)
-        if merged is not None:
-            parts = tuple(None if factors is None else Merged(*map(value, factors))
-                          for factors in made.merged)
-            taken = tuple(merged(tuple(a), tuple(b), parts))
-        return tuple(value(form) if own is None else own
-                     for own, form in zip(taken, made.merges, strict=True))
-
-    def finish(state, operands=None, *, shapes: Mapping):
-        made = forms(shapes)
-        leaves = [*made.consts, *(None if operands is None else operands[name] for name in names)]
-        value = evaluator(made.region, leaves, carried(made, state), **declared)
-        # A literal output is its literal; one along the walked axis, `mapped`'s.
-        outputs = [jnp.asarray(literal) if term is None else None if form is None else value(form)
-                   for term, literal, form in zip(made.region.outputs, made.region.literal_outputs,
-                                                  made.finishes, strict=True)]
-        return outputs[0] if len(outputs) == 1 else tuple(outputs)
-
-    def mapped(tiles):
-        made = forms(shaped(tiles))
-        value = evaluator(made.region, [*made.consts, *(tiles[name] for name in names)], {}, **declared)
-        outputs = [value(form) if along and form is not None else None
-                   for form, along in zip(made.outputs, made.mapped, strict=True)]
-        return outputs[0] if len(outputs) == 1 else tuple(outputs)
-
-    def slots(shapes) -> tuple[tuple[str, tuple[int, ...]], ...]:
-        made = forms(shapes)
-        return (*((_role(reduction), made.region.shape(reduction)) for reduction in made.reductions),
-                *(("anchor", made.region.shape(term)) for term in made.anchors),
-                *(("hi", made.region.shape(term)) for term in made.scales),
-                *(("scale", made.region.shape(term)) for term in made.scales))
-
-    return Derived(init, step, merge, finish, mapped,
-                   {"rounding": "reorders", "walked": declaration.walked, "exponent": declaration.exponent,
-                    "rules": ("walking", "decoupled")}, slots=slots)
 
 
 def _role(reduction: Term) -> str:
@@ -1750,14 +1621,6 @@ def _floors(graph: EGraph, region: terms.Region, reductions: Sequence[Term]) -> 
     if facts:
         graph.register(*facts)
     return tuple(held.get(index) for index in range(len(reductions)))
-
-
-def _identity(reduction: Term, dtype) -> float:
-    """A walked reduction's empty value, its monoid's identity: a sum's zero; a maximum's -inf (its dtype's
-    least value where it has no infinity). A correction never reads it unshifted (`least`)."""
-    if _role(reduction) != "max":
-        return 0.0
-    return -math.inf if jnp.issubdtype(dtype, jnp.floating) else float(jnp.iinfo(dtype).min)
 
 
 def _reads_leaves(form: Term) -> set[int]:

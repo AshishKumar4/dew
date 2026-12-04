@@ -392,7 +392,7 @@ class Passes:
     facts it prices them for (a `GpuTarget` name; None for the process's own), whether each template
     derivation's greedy extraction is held to the exact optimum (`checked`, the test suite's oracle,
     `dew.algebra.extract.cheapest`), the rule sets it leaves out (`without`, by name, each of
-    `dew.algebra.rules.nameable`: a receipt's arm, docs/design/algebra.md §1.6 and §6.4), any
+    `dew.algebra.program.nameable`: a receipt's arm, docs/design/algebra.md §1.6 and §6.4), any
     cost-qualified dev-time rule sets enabled in scope (`dev`, `dew.algebra.rules.enabling_dev`), and the
     options HiGHS solves the oracle's programs under (`oracle`, `dew.algebra.extract.oracle`): the exact
     optimum (no relative gap) and no presolve, whose tightened rows refused a feasible program (a level held
