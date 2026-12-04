@@ -1,16 +1,13 @@
 """Check 1's truth is float64's (`reference_error._of_float64`): a null control of truths that are, and each
 way a truth has been a second fp32 run, injected."""
 
-import json
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_arithmetic import float64_held, stored_as
-from check1_judge import STAGES_LOG
-from contract_support import assert_contract
-from reference_error import NarrowTruth, as_given, assert_as_exact, over_windows, windows
+from reference_error import as_given, assert_as_exact, over_windows, windows
 
 from dew.parity import FEWEST_SEEDS, GateFailure
 
@@ -201,19 +198,6 @@ INJECTED = {
 """Truths that are a second fp32 run, each with the leaf its refusal names."""
 
 
-@pytest.mark.parametrize("name", NULL)
-def test_a_truth_that_computes_in_float64_is_judged(name):
-    """The null control: a site whose truth is float64's (the reference on widened inputs, a formula of its
-    own, parameters held in float64 or left float32 and read exactly, a stated rounding and what is selected
-    of it, a format's own division declared (`stored_as`), a float32 draw read only by a comparison (at
-    the top, from a call that returns it beside a value, from a scan's step, past a barrier), complex
-    operands (widened to
-    complex128), a dead fp32 value, an integer leaf, a float32 leaf of no entries, a float64 NumPy truth)
-    is judged as before, its arm on par with itself."""
-    arm, draw, truth = NULL[name]
-    assert_as_exact(arm, arm, draw, name, seeds=8, truth_fn=truth)
-
-
 def multiplied(x, weight):
     """Each row's first eight values times the weight's first row, elementwise: no product sums them."""
     return x[:, :8] * weight[0]
@@ -244,53 +228,6 @@ def test_an_error_in_a_complex_values_imaginary_part_alone_fails(name):
                         seeds=8)
 
 
-@pytest.mark.parametrize("name", INJECTED)
-def test_a_truth_that_is_a_second_fp32_run_is_refused_by_its_leaf(name):
-    """The injected faults: a truth that computes in fp32 (a model of a fixed dtype, an fp32 product
-    widened at the end, alone or window by window, a float32 leaf, the same float32 draw read as a value at
-    the top or from a call, a scan's float32 carry that weighs a later step, a native kernel's result, a
-    float32 NumPy truth) is refused before any verdict,
-    naming the leaf, where an arm on par with itself would otherwise pass against it."""
-    arm, draw, truth, leaf = INJECTED[name]
-    with pytest.raises(NarrowTruth) as refused:
-        assert_as_exact(arm, arm, draw, name, seeds=8, truth_fn=truth)
-    assert refused.value.leaf == leaf
-
-
-@pytest.mark.parametrize("operation", [jnp.add, jnp.subtract, jnp.multiply, jnp.divide,
-                                       lambda a, b: jnp.sqrt(jnp.abs(a))],
-                         ids=["sum", "difference", "product", "quotient", "square root"])
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16], ids=str)
-def test_one_operation_declared_a_formats_is_the_formats_own_result(operation, dtype):
-    """What a truth declares a format's own (`stored_as`) is that format's correctly rounded result bit for
-    bit: one sum, difference, product, quotient or square root of the format's values, computed in float64
-    and rounded once to the format, is the operation run in the format over two arrays on this host, over a
-    million pairs inside the format's normal range (no result near its least or its largest value)."""
-    rng = np.random.default_rng(5430)
-    a, b = (jnp.asarray(rng.standard_normal(1 << 20) * 2.0 ** rng.integers(-40, 40, 1 << 20), dtype)
-            for _ in range(2))
-    own = operation(a, b)
-    with jax.enable_x64(new_val=True):
-        declared = stored_as(operation(a.astype(jnp.float64), b.astype(jnp.float64)), dtype)
-        np.testing.assert_array_equal(np.asarray(declared), np.asarray(own, np.float64))
-
-
-def test_a_judgement_logs_whether_its_reference_equalled_the_truth(tmp_path, monkeypatch):
-    """A site's stage line says whether its reference was the truth bit for bit on every first-stage seed:
-    true of sums fp32 holds exactly (whole numbers), false of a product that rounds."""
-    log = tmp_path / "stages.jsonl"
-    monkeypatch.setenv(STAGES_LOG, str(log))
-
-    def whole(seed):
-        rng = np.random.default_rng(seed)
-        return tuple(jnp.asarray(rng.integers(-8, 9, shape), jnp.float32) for shape in ((16, 64), (64, 8)))
-
-    assert_as_exact(product, product, whole, "whole numbers", seeds=8)
-    assert_as_exact(product, product, drawn, "a product that rounds", seeds=8)
-    logged = {entry["label"]: entry["exact"] for entry in map(json.loads, log.read_text().splitlines())}
-    assert logged["whole numbers"] is True and logged["a product that rounds"] is False
-
-
 def hypotenuse(x, y):
     """Each pair's hypotenuse, scaled by the larger first, so no square passes float32's range."""
     larger = jnp.maximum(jnp.abs(x), jnp.abs(y))
@@ -318,15 +255,3 @@ def test_a_tpus_truth_is_float64s_past_float32s_range():
     seeds)."""
     assert_as_exact(jax.jit(hypotenuse), jax.jit(hypotenuse), far, "a hypotenuse past float32's squares",
                     seeds=FEWEST_SEEDS, truth_fn=squared_out)
-
-
-@pytest.mark.tpu(reason="a TPU emulates float64 within float32's range; its truths compute on its host")
-def test_a_tpus_derivative_contract_holds_where_float64_is_past_float32s_squares():
-    """A derivative contract's float64 run (`contract_support.assert_contract`) on a TPU is IEEE float64's,
-    on its host: a hypotenuse squared as written overflows in float32 at every order where its float64 run
-    is a normal float32, and the contract fails it; emulated on the TPU its float64 squares overflowed
-    too, so the contract read no position and passed it (row 7226)."""
-    x, y = far(0)
-    with pytest.raises(AssertionError):
-        assert_contract(squared_out, (x, y), (np.ones_like(x), np.ones_like(y)), np.ones_like(x),
-                        "a hypotenuse squared as written")

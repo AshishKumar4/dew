@@ -1908,8 +1908,15 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
                    tuple(padded_side(param, padded_q, padded_k, padded_dv, widened=False)
                          for param in hooks.output.sides),
                    queries, keys, table, page, spans.per_span,
-                   tuple(padded_side(param, padded_q, padded_k, padded_d, widened=False)
-                         for param in hooks.query.sides))
+                   tuple(padded_side(param, padded_q, padded_k, _prologue_columns(param, padded_d, widths),
+                                     widened=False) for param in hooks.query.sides))
+
+
+def _prologue_columns(param: Side, width: int, widths: Callable[[int], int]) -> int:
+    """The columns a launch loads a query prologue's parameter at (`padded_side`): a row's entries
+    (`Kind.OUTPUT`, a rotation's angles) at their own, padded as a head is (`widths`), so a consumer holds
+    no zeros past them; every other at the query's padded `width`."""
+    return widths(param.value.shape[-1]) if kind_of(param) is Kind.OUTPUT else width
 
 
 def kept_dtype(dtype) -> str:
@@ -2346,9 +2353,9 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     summed in XLA); the Mosaic one-launch schedule adds dQ's tiles and a key head's query heads' dK and dV
     atomically, in their arrival order. A resumed decode state (`Initial.normalized`) is refused
     (`walked_initial`), as every walk refuses it: its `acc` the output, which the state's gradient would
-    divide by its total again. Under `certify` (a certify form's, `attention_mosaic.backward_certified`) the
-    launch returns last the D `split_delta` took, and the gradients come with the rows of D the launches
-    took (`BackwardRows`)."""
+    divide by its total again. Under `certify` (a certify form's,
+    `attention_mosaic_certified.backward_certified`) the launch returns last the D `split_delta` took, and the
+    gradients come with the rows of D the launches took (`BackwardRows`)."""
     hooks = Hooks() if hooks is None else hooks
     outputs, shift, hooks, call, kinds, starts, cotangent = _launched_gradients(
         launch, query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare)

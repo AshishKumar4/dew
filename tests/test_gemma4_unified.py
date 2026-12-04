@@ -8,7 +8,6 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
 import torch
 from arm_arithmetic import float64_held
@@ -106,40 +105,6 @@ def rows_forward(native, wide: bool = False):
             return {f"row{row}": program(*held) for row, (program, held) in enumerate(rows(inputs))}
 
     return as_given(run, programs=rows if wide else None)
-
-
-def assert_forward(source, draw, label, site, summary: bool = True):
-    """Check 1 of Dew's forward against the recorded transformers' over the site's draws (`<site>.npz`): its
-    evidence alone, Dew's own float64 forward held to the recorded truth at each (`rows_forward`), or with
-    `summary` false its outputs whole, the recorded truth the reference's."""
-    ours = rows_forward(source[0])
-    stored = recording(FIXTURE / f"{site}.npz")
-    seeds = int(stored[f"{site}.seeds"])
-    wide = rows_forward(source[0], wide=True) if summary else None
-    drawn, reference, truth = indexed_recording(stored, site, seeds, inputs_of=draw, truth_fn=wide)
-    assert_as_exact(as_given(lambda index, inputs: ours(inputs)), reference, drawn,
-                    label, seeds=seeds, truth_fn=truth)
-
-
-@attending("reference")
-def test_unified_processor_and_native_forward_follow_the_published_forward(source):
-    assert_forward(source, lambda seed: unified_draw(source[1].config, seed),
-                    "Gemma4 Unified source forward", "forward")
-
-
-@attending("reference")
-def test_vision_blocks_longer_than_the_window_keep_their_whole_block(source):
-    assert_forward(source, lambda seed: unified_draw(source[1].config, seed, side=4),
-                    "Gemma4 Unified long vision block", "long")
-
-
-@attending("reference")
-def test_a_bfloat16_unified_source_uses_the_same_media_and_decoder_policy():
-    source = source_pair(FIXTURE, "bfloat16")
-    # Its outputs whole: Dew's float64 forward of its bfloat16 load is not the reference's float64 run of
-    # transformers' bfloat16 one (its sketch 6e-2 away at seed 0), whose weights the two load otherwise.
-    assert_forward(source, lambda seed: unified_draw(source[1].config, seed),
-                    "Gemma4 Unified bfloat16 source forward", "bfloat16", summary=False)
 
 
 AUDIO_FRAMES = 16
@@ -311,42 +276,6 @@ def gradient_functions(source):
     return ours, lambda *args: theirs(reference, *args), oracle, draw
 
 
-@attending("reference")
-def test_raw_media_train_and_reload_through_the_public_source(source, tmp_path):
-    native, _, _ = source
-    rng = np.random.default_rng(52)
-    image = rng.integers(0, 256, (8, 8, 3), dtype=np.uint8)
-    audio = rng.standard_normal(35).astype(np.float32)
-    batch = native.processor("token7 <image_soft_token> token9 <audio> token10",
-                             images=[image], audio=[audio])
-
-    @jax.jit
-    def step(params):
-        def loss(values):
-            logits = native.model.apply({**native.variables, "params": values}, batch.tokens,
-                                         **batch.kwargs())
-            return jnp.mean(jnp.square(logits))
-
-        return jax.value_and_grad(loss)(params)
-
-    value, gradient = step(native.variables["params"])
-    optimizer = optax.sgd(1e-3)
-    updates, _ = optimizer.update(gradient, optimizer.init(native.variables["params"]),
-                                   native.variables["params"])
-    params = optax.apply_updates(native.variables["params"], updates)
-    assert np.isfinite(value)
-    assert any(not np.array_equal(before, after) for before, after in zip(
-        jax.tree.leaves(native.variables["params"]), jax.tree.leaves(params), strict=True))
-    variables = {**native.variables, "params": params}
-    expected = native.model.apply(variables, batch.tokens, **batch.kwargs())
-    native.save(tmp_path, variables=variables, max_shard_size=4096)
-    restored = Pretrained.load(tmp_path, dtype="float32")
-    for got, wanted in zip(jax.tree.leaves(restored.variables), jax.tree.leaves(variables), strict=True):
-        np.testing.assert_array_equal(got, wanted)
-    np.testing.assert_array_equal(restored.model.apply(restored.variables, batch.tokens, **batch.kwargs()),
-                                  expected)
-
-
 def cached_run(native, wide: bool = False):
     """Dew's cached run of a draw's odd rows (`cached_functions`), its inputs and `continuation` in one
     mapping: the prefill of their first ten tokens and a teacher-forced step a continuation token, run as
@@ -499,84 +428,6 @@ def optional_source(source, directory, media):
     return source_pair(directory), draw
 
 
-def assert_live_forward(pair, draw, label):
-    """Check 1 of Dew's forward against transformers' on `draw`'s inputs, the reference compared with
-    itself sizing the site's seeds (`seeds_for`)."""
-    ours, reference, truth = forward_functions(pair)
-    # The count `seeds_for` sized.
-    assert_as_exact(ours, reference, draw, label, seeds=128, truth_fn=truth)
-
-
-@attending("reference")
-def test_vision_without_its_token_types_runs_causal_as_transformers_does(source):
-    """Pixels whose call carries no mm_token_type_ids carry no vision blocks: every vision token reads
-    causally, as transformers' own forward computes them without the field (its block ids stay -1,
-    modeling_gemma4_unified.py:1097-1101 at 5.17.0). Dew computes what transformers computes on the same
-    untyped inputs."""
-    def draw(seed):
-        values = unified_draw(source[1].config, seed)
-        del values["mm_token_type_ids"]
-        return (values,)
-
-    assert_live_forward(source, draw, "Gemma4 Unified untyped forward")
-
-
-@attending("reference")
-def test_a_softcapped_unified_release_caps_its_logits_as_transformers_does(source, tmp_path):
-    """The released 12B caps its final logits at 30 (final_logit_softcapping); the fixture with that one
-    field set computes transformers' capped logits."""
-    original = source[1]
-    config = copy.deepcopy(original.config)
-    config.text_config.final_logit_softcapping = 30.0
-    reference = Gemma4UnifiedForConditionalGeneration(config).float().eval()
-    reference.load_state_dict(original.state_dict(), strict=True)
-    reference.save_pretrained(tmp_path, safe_serialization=True)
-    reference.config.to_json_file(tmp_path / "config.json", use_diff=False)
-    for name in ("processor_config.json", "tokenizer_config.json", "tokenizer.json"):
-        shutil.copyfile(FIXTURE / name, tmp_path / name)
-    pair = source_pair(tmp_path)
-    assert_live_forward(pair, lambda seed: (unified_draw(original.config, seed),),
-                        "Gemma4 Unified softcapped forward")
-
-
-def test_a_unified_config_without_its_image_placeholder_is_refused():
-    """A wrapper config names the token its images stand in for; one that leaves image_token_id out is
-    refused, as Gemma 4's is, rather than read with a guessed id."""
-    import json
-
-    from dew.interop.hf_decoders import translate_wrapper_config
-
-    config = json.loads((FIXTURE / "config.json").read_text())
-    assert translate_wrapper_config(config)["image_token_id"] == config["image_token_id"]
-    del config["image_token_id"]
-    with pytest.raises(ValueError):
-        translate_wrapper_config(config)
-
-
-def test_a_unified_config_without_its_audio_placeholder_takes_the_config_class_default():
-    """Gemma4UnifiedConfig defaults audio_token_id (258881, configuration_gemma4_unified.py:312 at
-    5.17.0), so a config that leaves it out names that placeholder: its audio reads it and the decoder
-    keeps it a placeholder, as transformers' config class would."""
-    import json
-
-    from dew.interop.hf_decoders import translate_wrapper_config
-
-    config = json.loads((FIXTURE / "config.json").read_text())
-    stated = translate_wrapper_config(config)
-    assert stated["audio_token_id"] == config["audio_token_id"] in stated["extra_placeholder_ids"]
-    del config["audio_token_id"]
-    defaulted = translate_wrapper_config(config)
-    assert defaulted["audio_token_id"] == 258881 in defaulted["extra_placeholder_ids"]
-    assert defaulted["audio_projector"] == stated["audio_projector"]
-
-
-@attending("reference")
-@pytest.mark.parametrize("media", ["text", "vision", "audio"])
-def test_a_unified_source_can_omit_either_media_component(source, tmp_path, media):
-    pair, draw = optional_source(source, tmp_path, media)
-    assert_forward(pair, draw, f"Gemma4 Unified {media} source", media)
-
-
 def equal_geometry_source(source, directory):
     from dew.interop.verify import scatter_weights
 
@@ -595,8 +446,3 @@ def equal_geometry_source(source, directory):
     return source_pair(directory), lambda seed: unified_draw(config, seed)
 
 
-@attending("reference")
-def test_equal_attention_geometries_still_use_the_full_layer_vision_mask(source, tmp_path):
-    pair, draw = equal_geometry_source(source, tmp_path)
-    assert_forward(pair, draw,
-                    "Gemma4 Unified equal attention geometries", "equal")

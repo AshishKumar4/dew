@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import jax
 import numpy as np
-from episode_support import Harness, build, episode_scheduler
+from episode_support import Harness, build, build_ppo, episode_scheduler
 from process_support import serve_mode, worker_parser
 
 from dew.data.dataset import DataPartition
@@ -19,8 +19,6 @@ def replicated_readers(args):
         return verified.append(episode) or 0.
 
     if args.mode == "ppo":
-        from test_ppo import build_ppo
-
         trainer, ppo = build_ppo(verifier)
         ppo = replace(ppo, episodes=replace(ppo.episodes, environment=harness))
         rollout = functools.partial(ppo, objective=ppo.objective)

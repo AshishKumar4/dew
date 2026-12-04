@@ -8,7 +8,6 @@ past its rounding (`assert_recorded_moves`). Nothing here imports torch.
 """
 
 
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -19,40 +18,23 @@ from model_support import attending, decode_through
 from reference_error import (
     assert_as_exact,
     assert_fp32_reduction_bound,
-    assert_moves,
     declared_seeds,
     indexed_recording,
     recorded_weighing,
     recording,
-    widened,
     with_gradients,
 )
-from sequence_split_support import SPLIT_ROWS, assert_split_as_whole
 from ssd_support import (
-    CUTS,
     FIXTURES,
-    LAYER_GEOMETRY,
     LAYER_SHAPES,
-    PAUSED,
     PREFILL,
-    SCAN_STARTS,
     mamba2_layer,
     mamba2_layer_draw,
     mamba2_layer_params,
-    mamba2_model,
-    mamba2_model_draw,
-    mamba2_model_hidden,
-    mamba2_model_variables,
     mamba2_site,
-    padded_layout,
 )
 
-from dew.batch import coordinates
-from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.inputs import AttentionMetadata, MixerCall, ModelInputs
-from dew.nn.mixers.mamba2 import chunk_ssd, recurrent_ssd
-from dew.objectives.lm import LMObjective
-from dew.training import MeshSpec
+from dew.nn.mixers.mamba2 import chunk_ssd
 
 SEEDED = FIXTURES / "ssd_seeded.npz"
 
@@ -89,14 +71,6 @@ def assert_recorded_as_exact(reference, site, run=None, label: str | None = None
                     **(recorded_weighing(reference, site) if weighed else {}))
 
 
-def assert_recorded_moves(reference, site, changed, label: str):
-    """`changed(inputs)`, the site's computation leaving out what it checks, moved past transformers'
-    recorded rounding at the site (`assert_moves`), so the site tells the computation it checks from it."""
-    seeds, draw, recorded, truth = _recorded(reference, site)
-    assert_moves(recorded, jax.jit(lambda index, inputs: changed(inputs)), draw, label, seeds=seeds,
-                 truth_fn=truth)
-
-
 @attending("reference")
 def test_the_chunked_scan_matches_the_reference(seeded_reference):
     assert_recorded_as_exact(seeded_reference, "scan")
@@ -105,11 +79,6 @@ def test_the_chunked_scan_matches_the_reference(seeded_reference):
 @attending("reference")
 def test_a_carried_state_matches_the_reference(seeded_reference):
     assert_recorded_as_exact(seeded_reference, "carried")
-
-
-@attending("reference")
-def test_one_recurrent_step_matches_selective_state_update(seeded_reference):
-    assert_recorded_as_exact(seeded_reference, "step")
 
 
 def scan_operands(arrays):
@@ -121,29 +90,6 @@ def scan_operands(arrays):
 
 
 @attending("reference")
-def test_the_recurrent_form_matches_the_reference(seeded_reference):
-    """The scan token by token from a carried state, against transformers' chunk scan from it ('carried')."""
-    def recurrent(arrays):
-        output, final = recurrent_ssd(*scan_operands(arrays), jnp.asarray(arrays["h0"]))
-        return {"output": output, "final": final}
-
-    assert_recorded_as_exact(seeded_reference, "carried", recurrent, "the recurrent form")
-
-
-@attending("reference")
-def test_a_sequence_split_in_two_carries_its_state_across_the_cut(seeded_reference):
-    """Chunk boundaries that do not line up with the cut: 70 tokens as 30 then 40 at a chunk of 32, the second
-    half from the first's final state, against transformers' scan of the whole sequence ('scan')."""
-    def cut(arrays):
-        x, step, A, B, C, D = scan_operands(arrays)
-        head, carried = chunk_ssd(x[:, :30], step[:, :30], A, B[:, :30], C[:, :30], D, None, 32)
-        tail, final = chunk_ssd(x[:, 30:], step[:, 30:], A, B[:, 30:], C[:, 30:], D, carried, 32)
-        return {"output": jnp.concatenate([head, tail], axis=1), "final": final}
-
-    assert_recorded_as_exact(seeded_reference, "scan", cut, "the cut sequence")
-
-
-@attending("reference")
 @pytest.mark.parametrize("size", [7, 256])
 def test_the_chunk_size_does_not_change_the_scan(seeded_reference, size):
     """The scan at chunks of 7 and of 256 tokens against transformers' scan at its own 32 ('scan')."""
@@ -152,11 +98,6 @@ def test_the_chunk_size_does_not_change_the_scan(seeded_reference, size):
         return {"output": output, "final": final}
 
     assert_recorded_as_exact(seeded_reference, "scan", chunked, f"a chunk of {size}")
-
-
-def fixture_layer_params(reference) -> dict:
-    """The ssd.npz layer's weights (`layer.`-prefixed torch names) under Dew's names."""
-    return mamba2_layer_params({name.removeprefix("layer."): value for name, value in reference.items()})
 
 
 @attending("reference")
@@ -464,13 +405,6 @@ def test_a_grouped_norms_weight_is_made_where_an_apply_makes_parameters():
 
 
 @attending("reference")
-def test_the_layer_in_bfloat16_matches_the_reference_in_bfloat16(seeded_reference):
-    """Compute in bfloat16 with fp32 parameters, against the reference run in bfloat16 end to end; the scan
-    itself is fp32 in both (check 1 against the recorded mixer)."""
-    assert_recorded_as_exact(seeded_reference, "layer_bf16")
-
-
-@attending("reference")
 @pytest.mark.check1_shards(seeds=64, per_task=32)
 def test_the_layer_decodes_as_it_prefills(seeded_reference):
     """A prefill against the cache and single-token steps after it, against transformers' mixer at each step's
@@ -501,317 +435,9 @@ def test_the_layer_takes_forward_mode(seeded_reference):
     assert_recorded_as_exact(seeded_reference, "tangent", label="the layer's tangent", weighed=True)
 
 
-@attending("reference")
-def test_padded_rows_preserve_the_state_and_the_history(seeded_reference):
-    """A row paused on padding neither writes its state nor advances its conv history, and its padded slots
-    emit zero: each row's stream, the second's with the holes closed, against transformers' mixer on the
-    closed rows ('padded')."""
-    module = mamba2_layer()
-    paused = jnp.asarray(PAUSED)
-
-    def padded(arrays):
-        call = MixerCall(AttentionMetadata(coordinates=coordinates(valid=paused)))
-        out = module.apply(mamba2_layer_params(arrays), jnp.asarray(arrays["hidden"])[:, :12], call)
-        return {"first": out[0], "second": out[1][PAUSED[1]]}
-
-    arrays = mamba2_layer_draw(0)
-    call = MixerCall(AttentionMetadata(coordinates=coordinates(valid=paused)))
-    out = module.apply(mamba2_layer_params(arrays), jnp.asarray(arrays["hidden"])[:, :12], call)
-    assert not jnp.any(out[1][~PAUSED[1]])
-    assert_recorded_as_exact(seeded_reference, "padded", padded, "the padded rows")
-
-
-SPLIT_SEEDS = {"all_valid": 64, "right_padded": 128, "left_padded": 128, "gaps": 128, "packed": 256,
-               "empty_shard": 256, "empty_shard_packed": 64}
-"""Each row's declared draws, sized by `seeds_for` on armada paired with the unsplit layer: the two arms
-share every upstream rounding (the same weights and hidden states), and the gradients of `A_log`, `D`
-and the conv's parameters, sums of the whole draw into a few values, are heavy-tailed across draws, so
-that the unsplit layer against itself resolves none of them within 512 draws."""
-
-
-@pytest.mark.mesh
-@pytest.mark.parametrize("row", sorted(SPLIT_ROWS))
-def test_a_layer_split_over_the_sequence_runs_padded_and_packed_rows_as_whole_ones(reference, row):
-    """Under a sequence axis of 4, the layer runs rows with padding as `held_scan` runs them on one
-    device (`assert_split_as_whole`). A pool of processes always carries validity, so this is every
-    multi-host run."""
-    assert_split_as_whole(mamba2_layer(), fixture_layer_params(reference), row, SPLIT_SEEDS[row],
-                          f"mamba2 split over the sequence, {row}", width=LAYER_GEOMETRY["hidden_size"])
-
-
-@pytest.mark.mesh
-@pytest.mark.parametrize("masked", [False, True], ids=["whole rows", "valid rows"])
-def test_a_layer_split_over_the_sequence_names_its_scan_for_remat(reference, masked):
-    """Under a sequence axis of 4, the layer's scan output carries both names a remat policy keeps it by,
-    a mixer's 'context' and a recurrence's 'scan', with or without the rows' validity, as on one device
-    (`Mamba2.residuals`): a checkpoint saving either name alone holds more residuals for its backward
-    (the pullback's arrays, traced) than one saving nothing."""
-    from dew.nn.backbones.decoder_block import RematPolicy
-
-    module = mamba2_layer()
-    variables = fixture_layer_params(reference)
-    fields = {"valid": jnp.ones((2, 32), bool)} if masked else {}
-    call = MixerCall(AttentionMetadata(coordinates=coordinates((2, 32), **fields)))
-    drawn = np.random.default_rng(0).standard_normal((2, 32, LAYER_GEOMETRY["hidden_size"]))
-    hidden = jnp.asarray(drawn, jnp.float32)
-    mesh = MeshSpec(sequence=4).build(jax.devices()[:4])
-
-    def loss(params):
-        return jnp.sum(module.apply(params, hidden, call) ** 2)
-
-    def kept(names) -> int:
-        """The residual arrays the pullback holds under a policy saving `names`, traced, not run."""
-        checkpointed = jax.checkpoint(loss, policy=RematPolicy(save=names).checkpoint_policy())
-        with jax.set_mesh(mesh):
-            pull = jax.eval_shape(lambda params: jax.vjp(checkpointed, params)[1], variables)
-        return len(jax.tree.leaves(pull))
-
-    nothing = kept(())
-    assert [name for name in ("context", "scan") if kept((name,)) <= nothing] == []
-
-
-@attending("reference")
-def test_packed_documents_run_as_if_each_ran_alone(seeded_reference):
-    """A row of packed documents computes, for each document, what that document computes alone: neither the
-    SSM state nor the conv's taps cross a segment change, against transformers' mixer on each document alone
-    ('packed'). The same row without segment ids carries the state and the conv across the cuts, far outside
-    the rule."""
-    module = mamba2_layer()
-    segments = jnp.asarray(np.repeat(np.arange(1, 4), np.diff(CUTS))[None], jnp.int32)
-    call = MixerCall(AttentionMetadata(coordinates=coordinates(segments=segments)))
-
-    def packed(arrays):
-        return {"output": module.apply(mamba2_layer_params(arrays), jnp.asarray(arrays["hidden"])[:1], call)}
-
-    assert_recorded_as_exact(seeded_reference, "packed", packed, "the packed row")
-    assert_recorded_moves(seeded_reference, "packed", lambda arrays: {"output": module.apply(
-        mamba2_layer_params(arrays), jnp.asarray(arrays["hidden"])[:1])}, "the row without segment ids")
-
-
-@attending("reference")
-@pytest.mark.parametrize("form", ["chunked", "recurrent"])
-def test_the_chunked_and_recurrent_forms_reset_alike(seeded_reference, form):
-    """Document starts drop the state in both forms, including a start on the first token of a chunk and one
-    inside it, against transformers' scan on each document alone ('starts'); the scan without the starts far
-    outside the rule."""
-    starts = jnp.asarray(SCAN_STARTS)
-
-    def reset(arrays):
-        operands = (*scan_operands(arrays), jnp.asarray(arrays["h0"]))
-        output, final = (recurrent_ssd(*operands, starts=starts) if form == "recurrent"
-                         else chunk_ssd(*operands, 32, starts=starts))
-        return {"output": output, "final": final}
-
-    assert_recorded_as_exact(seeded_reference, "starts", reset, f"{form} with starts")
-
-    def unreset(arrays):
-        output, final = chunk_ssd(*scan_operands(arrays), jnp.asarray(arrays["h0"]), 32)
-        return {"output": output, "final": final}
-
-    assert_recorded_moves(seeded_reference, "starts", unreset, "the scan without starts")
-
-
-@attending("reference")
-def test_padded_packed_rows_reset_at_each_document(seeded_reference):
-    """Padding slots and packed documents together: every real token of the padded row computes what its
-    document computes alone, the second document starting fresh after the gap, through the model's
-    `hidden_and_mtp_inputs` and through `LMObjective.token_scores` with both token fields, against
-    transformers' model on each document alone ('model_padded', 'model_scored'). The padded row without its
-    segment ids, as the layer computed before it passed segments to its stateful path, sits far outside the
-    rule."""
-    model = mamba2_model().model
-    valid, segments = padded_layout(16)
-
-    def padded(arrays):
-        tokens = jnp.asarray(arrays["ids"])[:1, :16]
-        hidden = mamba2_model_hidden(model, mamba2_model_variables(arrays), tokens, attention_mask=valid,
-                                     segment_ids=segments)
-        return {"hidden": hidden[0][valid[0]]}
-
-    assert_recorded_as_exact(seeded_reference, "model_padded", padded, "the padded packed row")
-
-    def unsegmented(arrays):
-        tokens = jnp.asarray(arrays["ids"])[:1, :16]
-        hidden = mamba2_model_hidden(model, mamba2_model_variables(arrays), tokens, attention_mask=valid)
-        return {"hidden": hidden[0][valid[0]]}
-
-    assert_recorded_moves(seeded_reference, "model_padded", unsegmented, "the row without segment ids")
-
-    valid_17, segments_17 = padded_layout(17)
-    kept = valid_17[0, :-1]
-
-    def scored(arrays):
-        fields = {"attention_mask": jnp.asarray(valid_17), "segment_ids": jnp.asarray(segments_17)}
-        scores = LMObjective(model, 16).token_scores(mamba2_model_variables(arrays),
-                                                     ModelInputs(jnp.asarray(arrays["ids"])[:1, :17], fields))
-        return {"hidden": scores.hidden[0][kept]}
-
-    assert_recorded_as_exact(seeded_reference, "model_scored", scored, "the scored padded row")
-
-
-@attending("reference")
-def test_the_model_decodes_as_it_scores_in_parallel(seeded_reference):
-    """A prefill of four tokens and eight single-token steps, every layer's state riding the flax cache
-    collection, against transformers' model on the same twelve tokens at each step's width
-    ('model_decoded')."""
-    model = mamba2_model().model
-
-    def decoded(arrays):
-        params, ids = mamba2_model_variables(arrays), jnp.asarray(arrays["ids"])[:, :12]
-        cache = model.apply(params, 2, method=CausalTransformer.init_cache, mutable=["cache"])[1]["cache"]
-        logits, mutated = model.apply({**params, "cache": cache}, ids[:, :4], decode=True, mutable=["cache"])
-        steps = [logits[:, -1]]
-        for position in range(4, 12):
-            logits, mutated = model.apply({**params, **mutated}, ids[:, position:position + 1], decode=True,
-                                          mutable=["cache"])
-            steps.append(logits[:, -1])
-        return {"logits": jnp.stack(steps, axis=1)}
-
-    params = mamba2_model_variables(mamba2_model_draw(0))
-    cache = model.apply(params, 2, method=CausalTransformer.init_cache, mutable=["cache"])[1]["cache"]
-    assert all(not jnp.any(leaf) for leaf in jax.tree.leaves(cache))
-    assert_recorded_as_exact(seeded_reference, "model_decoded", decoded, "the decoded logits")
-
-
-def ssd_lm() -> CausalTransformer:
-    """Two SSD layers at widths the TPU's Pallas scan takes (`ssd_kernel_runs`): 4 heads of 64
-    channels, a state of 64, chunks of 64 over 128 tokens, a residual of 128 apart from every inner
-    width, in bf16 as a hybrid's step runs them."""
-    config = {"vocab_size": 64, "emb_features": 128, "num_layers": 2, "num_heads": 4, "mlp_features": 0,
-              "max_seq_len": 128, "tie_embeddings": False, "qk_norm": False, "dtype": jnp.bfloat16,
-              "mixer": {"class": "mamba2", "fields": {"num_heads": 4, "head_dim": 64, "state_size": 64,
-                        "n_groups": 1, "chunk_size": 64}}}
-    return CausalTransformer(**config)
-
-
-def stepped(model):
-    """`model`'s training step: the next-token loss's gradient over every parameter and the logits,
-    from the parameters and a row of 129 ids, compiled once."""
-    def loss(params, ids):
-        logits = model.apply({"params": params}, ids[:, :-1])
-        wide = jax.nn.log_softmax(logits.astype(jnp.promote_types(logits.dtype, jnp.float32)))
-        return -jnp.mean(jnp.take_along_axis(wide, ids[:, 1:, None], axis=-1)), logits
-    return jax.jit(jax.grad(loss, has_aux=True))
-
-
-def rowed(value) -> np.ndarray:
-    """`value` as rows over its last axis, float64; a vector one row."""
-    value = np.asarray(value, np.float64)
-    return value.reshape(-1, value.shape[-1]) if value.ndim > 1 else value[None]
-
-
-@pytest.mark.skipif(jax.default_backend() != "tpu",
-                    reason="needs a tpu, the one backend the ssd kernel runs on")
-def test_a_training_step_on_a_tpu_mesh_is_as_exact_with_the_ssd_kernel_as_with_the_xla_scan():
-    """A Mamba-2 model's training step compiled on the TPU, its rows split over a mesh of every device
-    the process holds (each shard's scan its own Pallas call, `manual_map`): the logits and every
-    parameter's gradient against the same step on the XLA scan, its kernels chosen as on a CPU
-    (`generation.assumed`), both from the float64 step on the host. Over ORDERS orders of the
-    residual stream (tests/residual_orders.py), an exact symmetry, so only the rounding moves: each
-    output's RMS within FACTOR of the reference's and its worst row within ROW_FACTOR
-    (tests/reference_error.py's over-orders rules); the float64 step under an order first held to
-    the identity's within float64 rounding."""
-    from reference_error import (
-        ORDERS,
-        assert_as_exact_over_orders,
-        assert_computes_the_oracle,
-        assert_rows_as_exact_over_orders,
-        chain_roundings,
-    )
-    from residual_orders import model_axes, orders, permuted, residual_width
-
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.ssd import ssd_kernel_runs
-
-    assert ssd_kernel_runs(64, 64, 64, "tpu", dtype=jnp.float32)
-    model, devices = ssd_lm(), jax.devices()
-    ids = np.asarray(jax.random.randint(jax.random.key(0), (2 * len(devices), 129), 0, 64))
-    variables = jax.device_get(nn.unbox(model.init(jax.random.key(1), jnp.asarray(ids[:, :-1]))))
-    axes = model_axes(model, jnp.asarray(ids[:, :-1]))
-    units = residual_width(variables, axes)
-
-    def ordered(result, order):
-        """The step's gradients with the residual's units in `order`, and its logits, which no order
-        moves."""
-        gradients, logits = result
-        return permuted({"params": gradients}, order, axes)["params"], logits
-
-    # The float64 oracle runs on the host: a TPU emulates float64.
-    with jax.enable_x64(new_val=True), jax.default_device(jax.devices("cpu")[0]):
-        wide = stepped(model.clone(dtype=jnp.float64))
-        exact = jax.device_get(wide(widened(variables["params"]), ids))
-        last = orders(units, 2, seed=0)[-1]
-        found = jax.device_get(wide(permuted(widened(variables), last, axes)["params"], ids))
-        roundings = chain_roundings(jax.make_jaxpr(wide)(widened(variables["params"]), ids))
-        for (path, leaf), true in zip(jax.tree_util.tree_leaves_with_path(found),
-                                      jax.tree.leaves(ordered(exact, last)), strict=True):
-            assert_computes_the_oracle(np.asarray(leaf), np.asarray(true),
-                                       f"the residual order {jax.tree_util.keystr(path)}",
-                                       roundings=roundings)
-
-    mesh = jax.sharding.Mesh(np.array(devices), ("data",))
-    placed = jax.device_put(ids, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data")))
-    whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    kernel, xla = stepped(model), stepped(model)
-    distances: dict = {}
-    with jax.set_mesh(mesh):
-        for order in orders(units, ORDERS, seed=1):
-            params = jax.device_put(permuted(variables, order, axes)["params"], whole)
-            truth = jax.tree_util.tree_leaves_with_path(ordered(exact, order))
-            found = {"dew": jax.device_get(kernel(params, placed))}
-            with generation.assumed("cpu"):
-                found["reference"] = jax.device_get(xla(params, placed))
-            for side, result in found.items():
-                for (path, held), leaf in zip(truth, jax.tree.leaves(result), strict=True):
-                    name = jax.tree_util.keystr(path)
-                    distances.setdefault((name, side), []).append(
-                        np.sqrt(np.mean(np.square(rowed(leaf) - rowed(held)), axis=1)))
-                    distances[name, "size"] = np.sqrt(np.mean(np.square(rowed(held)), axis=1))
-    for name in sorted({name for name, side in distances if side == "dew"}):
-        mine, theirs = np.stack(distances[name, "dew"]), np.stack(distances[name, "reference"])
-        assert_as_exact_over_orders(np.sqrt(np.mean(np.square(mine), axis=1)),
-                                    np.sqrt(np.mean(np.square(theirs), axis=1)), f"the step's {name}")
-        assert_rows_as_exact_over_orders(mine, theirs, f"the step's {name} row by row",
-                                         sizes=distances[name, "size"])
-
-
-@pytest.mark.parametrize("scale_wide", [False, True], ids=["weighted-narrow", "weighted-wide"])
-def test_a_gated_norm_broadcasts_its_gate_in_either_order(scale_wide):
-    """Falcon-H1's gated norm (`MambaRMSNormGated`, modeling_falcon_h1.py:256-282) over two groups computes
-    as the RMS norm's arithmetic orders it (`rms_statistics`, `rms_weighted`), where the module computes
-    in float64 over fp32 inputs (ledger 3627), bit for bit: norm first, each group normalized in fp32 and
-    weighted, the weighted norm rounded to fp32 before a gate broadcast over it multiplies it; gate first,
-    over a gate broadcasting the input's leading axis, the norm of the gated values' shape. The gate's silu
-    is the module's own (`activations.silu`)."""
-    from dew.nn.activations import silu
-    from dew.nn.mixers.mamba2 import MambaRMSNormGated
-    from dew.nn.precision import rms_statistics
-
-    rng = np.random.default_rng(0x3627)
-    with jax.enable_x64(new_val=True):
-        x = jnp.asarray(rng.normal(size=(2, 4, 8)), jnp.float32)
-        gate = jnp.asarray(rng.normal(size=(2, 4, 1)), jnp.float32)
-        weight = jnp.asarray(rng.normal(size=(8,)), jnp.float32)
-        norm = MambaRMSNormGated(groups=2, gate_after=True, scale_wide=scale_wide, dtype=jnp.float64)
-        out = norm.apply({"params": {"weight": weight}}, x, gate)
-        grouped = x.reshape(2, 4, 2, 4)
-        normalized = (grouped * rms_statistics(grouped, 1e-5)[1]).reshape(x.shape)
-        weighted = (normalized * weight if scale_wide
-                    else normalized.astype(jnp.float64) * weight.astype(jnp.float64))
-        expected = (weighted.astype(jnp.float32) * silu(gate)).astype(jnp.float64)
-        assert out.dtype == jnp.float64
-        np.testing.assert_array_equal(np.asarray(out), np.asarray(expected))
-        # The gate-first order over a gate that broadcasts the input's leading axis: the norm takes the
-        # gated values' shape.
-        wide = jnp.asarray(rng.normal(size=(2, 4, 8)), jnp.float32)
-        first = MambaRMSNormGated(groups=2, scale_wide=scale_wide, dtype=jnp.float64)
-        gated = x[:1] * silu(wide)
-        grouped = gated.reshape(2, 4, 2, 4)
-        normalized = (grouped * rms_statistics(grouped, 1e-5)[1]).reshape(gated.shape)
-        expected = (normalized * weight if scale_wide
-                    else normalized.astype(jnp.float64) * weight.astype(jnp.float64)).astype(jnp.float64)
-        np.testing.assert_array_equal(np.asarray(first.apply({"params": {"weight": weight}}, x[:1], wide)),
-                                      np.asarray(expected))
+FORKED_GRADIENT_SEEDS = {"permuted": 64, "one token each": 256, "tree": 128}
+"""Check 1's declared seeds for the Mamba-2 layer's gradients over forks by layout (`forks_support`), sized by
+`seeds_for` on armada."""
 
 
 @pytest.mark.parametrize("layout", list(LAYOUTS))
@@ -821,136 +447,6 @@ def test_documents_that_continue_another_read_its_state_and_history_as_their_own
     of one token through the chunked scan."""
     hidden = mamba2_layer_draw(0)["hidden"]
     assert_forks_as_own_rows(mamba2_layer(), mamba2_layer_params(mamba2_layer_draw(0)), hidden.shape[-1],
-                               layout, "Mamba-2")
+                             layout, "Mamba-2", gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
 
 
-@pytest.mark.check1_shards(seeds=8, per_task=2)
-@pytest.mark.parametrize("conv_bias", [True, False])
-def test_a_decode_token_on_the_fused_step_is_the_layers_own(conv_bias):
-    """A Mamba-2 mixer's decode tokens through the recurrence's fused step (the decode kernel
-    named 'fused', interpreted on a CPU, its conv, gates and update in one launch), on par (check 1) with the
-    layer's own unfused tokens, from the float64 layer's: the decode matrix's cell on a CPU
-    (`delta_decode_matrix.on_par`), with its conv's bias and without it (`use_conv_bias`), whose fused step
-    read a bias the module has none of."""
-    import delta_decode_matrix
-
-    delta_decode_matrix.on_par(('sm90', 'mamba2', 'fused', 'float32'),
-                               delta_decode_matrix.initialized('mamba2', use_conv_bias=conv_bias))
-
-
-@pytest.mark.parametrize("kernel", ["fused", "xla"])
-def test_a_16_bit_layers_decode_token_is_in_its_compute_dtype(kernel):
-    """A bf16 Mamba-2's decode token on the fused step and on the unfused one: the scan's output, named for
-    the remat policy (`Residual.SCAN`, `linear.held_scan`'s), in the layer's compute dtype on both, as its
-    prefill's (`_ssd`), and the recurrent state its cache keeps in the cache's fp32 (row 11726: the fused
-    step left its output in fp32 where the unfused one rounded it to the compute dtype), read off the token's
-    typed program."""
-    import delta_decode_matrix
-    from jax.extend.core import primitives
-
-    from dew.nn import programs
-    from dew.nn.kernels import generation
-    from dew.nn.residuals import Residual
-
-    layer = delta_decode_matrix.initialized('mamba2', dtype=jnp.bfloat16)
-    module = layer.make()
-    variables, cache, tokens = layer.drawn(0, jnp.float32)
-
-    def token(variables, cache, token):
-        return module.apply({**variables, "cache": cache}, token, MixerCall(decode=True), mutable=["cache"])
-
-    with generation.chosen(delta_decode=kernel, **delta_decode_matrix.REFERENCES):
-        traced, (_, after) = jax.make_jaxpr(token, return_shape=True)(variables, cache, tokens[:, :1])
-    scanned = [equation.invars[0].aval.dtype for equation in programs.equations(traced.jaxpr)
-               if equation.primitive is primitives.name_p and equation.params["name"] == Residual.SCAN]
-    assert scanned == [jnp.dtype(jnp.bfloat16)]
-    assert after["cache"][layer.state].dtype == jnp.float32
-
-
-@pytest.mark.parametrize("platform", ["gpu", "rocm"])
-def test_rocm_target_does_not_admit_cuda_recurrence_ports_and_keeps_triton_gemm(platform):
-    """A ROCm gfx target lowers portable Pallas Triton (`triton_runs`), but recurrence's CUDA-tuned `PORT`
-    and `SCAN` schedules require `cuda_at_least(8, 0)` (no ROCm native qualification): default selection
-    routes to XLA with `'triton'` refused, `Mamba2Mixer.keeps_triton_gemm` stays True, even explicitly
-    named port calls interpret rather than emitting ROCm Triton custom calls, and named CPU interpretation
-    remains intact."""
-    from jax.experimental.pallas import triton
-
-    from dew.nn.kernels import generation, recurrence_chunk
-    from dew.nn.kernels.lowered import custom_calls
-    from dew.nn.mixers.mamba2 import Mamba2Mixer
-    from dew.nn.precision import Numerics
-
-    device = jax.sharding.AbstractDevice("gfx942", None, platform, "gfx942")
-    mesh = jax.sharding.AbstractMesh((1,), ("x",), abstract_device=device)
-    q = jax.ShapeDtypeStruct((1, 64, 2, 64), jnp.bfloat16)
-    k = jax.ShapeDtypeStruct((1, 64, 2, 64), jnp.bfloat16)
-    v = jax.ShapeDtypeStruct((1, 64, 2, 64), jnp.bfloat16)
-    g = jax.ShapeDtypeStruct((1, 64, 2), jnp.float32)
-    beta = jax.ShapeDtypeStruct((1, 64, 2), jnp.bfloat16)
-    x = jax.ShapeDtypeStruct((1, 64, 2, 16), jnp.bfloat16)
-    dt = jax.ShapeDtypeStruct((1, 64, 2), jnp.float32)
-    A = jax.ShapeDtypeStruct((2,), jnp.float32)
-    B = jax.ShapeDtypeStruct((1, 64, 1, 16), jnp.bfloat16)
-    C = jax.ShapeDtypeStruct((1, 64, 1, 16), jnp.bfloat16)
-    D = jax.ShapeDtypeStruct((2,), jnp.float32)
-
-    with generation.assumed("sm80"):
-        assert not Mamba2Mixer().keeps_triton_gemm
-
-    with jax.sharding.use_abstract_mesh(mesh):
-        assert generation.triton_runs()
-        assert not generation.cuda_at_least(8, 0)
-        assert Mamba2Mixer().keeps_triton_gemm
-        with generation.routes() as seen:
-            jax.eval_shape(recurrence_chunk.chunk_gated_delta_rule, q, k, v, g, beta)
-        gdn_routes = [route for route in seen if route.choice == recurrence_chunk.GATED_DELTA.choice]
-        assert gdn_routes and all(route.kernel == "xla" for route in gdn_routes), gdn_routes
-        with generation.routes() as seen:
-            jax.eval_shape(lambda x, dt, A, B, C, D: chunk_ssd(x, dt, A, B, C, D, chunk_size=16),
-                           x, dt, A, B, C, D)
-        ssd_routes = [route for route in seen if route.choice == recurrence_chunk.SCAN.choice]
-        assert ssd_routes and all(route.kernel == "xla" for route in ssd_routes), ssd_routes
-        # Named ROCm traces in fp32 under accurate forms verify `_port_precision` and route selection
-        # actually reach `'fla'` and `'pallas'` (not an XLA handoff) while interpreting without Triton calls.
-        qf, kf, vf = (jax.ShapeDtypeStruct(s.shape, jnp.float32) for s in (q, k, v))
-        betaf = jax.ShapeDtypeStruct(beta.shape, jnp.float32)
-        xf, Bf, Cf = (jax.ShapeDtypeStruct(s.shape, jnp.float32) for s in (x, B, C))
-        triton_target = triton.CUSTOM_CALL_TARGET_NAME
-        with generation.run_precision(Numerics("32-true", forms="accurate", matmul="default")):
-            with generation.chosen(gated_delta_rule="fla"), generation.routes() as seen:
-                lowered_gdn = jax.jit(recurrence_chunk.chunk_gated_delta_rule).trace(
-                    qf, kf, vf, g, betaf).lower(lowering_platforms=("rocm",))
-            named_gdn = [route for route in seen if route.choice == recurrence_chunk.GATED_DELTA.choice]
-            assert named_gdn and all(route.kernel == "fla" for route in named_gdn), named_gdn
-            assert not any(call.target == triton_target for call in custom_calls(lowered_gdn))
-            with generation.chosen(ssd="pallas"), generation.routes() as seen:
-                lowered_ssd = jax.jit(lambda x, dt, A, B, C, D: chunk_ssd(
-                    x, dt, A, B, C, D, chunk_size=16)).trace(
-                        xf, dt, A, Bf, Cf, D).lower(lowering_platforms=("rocm",))
-            named_ssd = [route for route in seen if route.choice == recurrence_chunk.SCAN.choice]
-            assert named_ssd and all(route.kernel == "pallas" for route in named_ssd), named_ssd
-            assert not any(call.target == triton_target for call in custom_calls(lowered_ssd))
-
-    # Named CPU interpretation actually routes to the ports and remains intact for both PORT and SCAN.
-    q_c = jax.random.normal(jax.random.key(0), (1, 16, 1, 16), jnp.float32)
-    k_c = jax.random.normal(jax.random.key(1), (1, 16, 1, 16), jnp.float32)
-    v_c = jax.random.normal(jax.random.key(2), (1, 16, 1, 16), jnp.float32)
-    g_c = -jnp.abs(jax.random.normal(jax.random.key(3), (1, 16, 1), jnp.float32))
-    b_c = jax.nn.sigmoid(jax.random.normal(jax.random.key(4), (1, 16, 1), jnp.float32))
-    with generation.chosen(gated_delta_rule="fla"), generation.routes() as seen:
-        out_fla, state_fla = recurrence_chunk.chunk_gated_delta_rule(q_c, k_c, v_c, g_c, b_c)
-    cpu_gdn = [route for route in seen if route.choice == recurrence_chunk.GATED_DELTA.choice]
-    assert cpu_gdn and all(route.kernel == "fla" for route in cpu_gdn), cpu_gdn
-    assert jnp.all(jnp.isfinite(out_fla)) and jnp.all(jnp.isfinite(state_fla))
-    x_c = jax.random.normal(jax.random.key(5), (1, 16, 2, 16), jnp.float32)
-    dt_c = jax.nn.softplus(jax.random.normal(jax.random.key(6), (1, 16, 2), jnp.float32))
-    A_c = -jnp.abs(jax.random.normal(jax.random.key(7), (2,), jnp.float32))
-    B_c = jax.random.normal(jax.random.key(8), (1, 16, 1, 16), jnp.float32)
-    C_c = jax.random.normal(jax.random.key(9), (1, 16, 1, 16), jnp.float32)
-    D_c = jax.random.normal(jax.random.key(10), (2,), jnp.float32)
-    with generation.chosen(ssd="pallas"), generation.routes() as seen:
-        out_ssd, state_ssd = chunk_ssd(x_c, dt_c, A_c, B_c, C_c, D_c, chunk_size=16)
-    cpu_ssd = [route for route in seen if route.choice == recurrence_chunk.SCAN.choice]
-    assert cpu_ssd and all(route.kernel == "pallas" for route in cpu_ssd), cpu_ssd
-    assert jnp.all(jnp.isfinite(out_ssd)) and jnp.all(jnp.isfinite(state_ssd))

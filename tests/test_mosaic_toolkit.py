@@ -164,7 +164,7 @@ def _multiplying(family, lhs: str, rhs: str, interpret):
 @pytest.mark.parametrize("unrolled", [False, True])
 @pytest.mark.parametrize("stages", [2, 3, 4, 5])
 def test_a_walk_takes_each_step_of_its_range_once_in_order_at_its_turn(stages, unrolled):
-    """`mosaic.stepping`'s loops, run in turn as a walk's are, take steps `lo` to `hi` once each and in order,
+    """`rings.stepping`'s loops, run in turn as a walk's are, take steps `lo` to `hi` once each and in order,
     each at its counter's slot and rotation, for every start, length and ring origin over three rotations:
     rolled, a step a trip; unrolled, the steps taken one a trip are the fewer than `stages` before the whole
     rotations and the fewer after them, and a rotation's steps know the steps before them in it are the
@@ -181,7 +181,7 @@ def test_a_walk_takes_each_step_of_its_range_once_in_order_at_its_turn(stages, u
                 for hi in range(lo, lo + 3 * stages + 1):
                     taken.clear()
                     singly = 0
-                    for loop in mosaic.stepping(turned, lo, hi, first, stages, unrolled=unrolled):
+                    for loop in rings.stepping(turned, lo, hi, first, stages, unrolled=unrolled):
                         run = loop.step
                         for trip in range(int(loop.lo), int(loop.hi)):
                             before = len(taken)
@@ -1334,7 +1334,7 @@ def _negated(a, b, *, path: str, interpret: bool):
                         acc = family.added_into(acc, jnp.zeros(shape, jnp.float32), interpret)
                     return carry, (acc,)
 
-                walk = (mosaic.Loop(step, 0, 1),)
+                walk = (rings.Loop(step, 0, 1),)
                 _, (value,) = family.accumulated(walk, (), (shape,), interpret)
             if path != "read":
                 plgpu.store(out_smem, -value, optimized=False)

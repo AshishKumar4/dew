@@ -8,7 +8,11 @@ from collections.abc import Callable
 from typing import Any
 
 import jax
+import jax.extend.core as jax_core
 import jax.numpy as jnp
+import numpy as np
+from jax import lax
+from jax._src.interpreters import partial_eval
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import mosaic, resources, swizzling
@@ -24,13 +28,15 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     dq_shared,
     finishes_whole,
     forward_block_plan,
-    peak_hook_tiles,
     powered_in_kernel,
     query_swizzle,
     scopes_products,
     split_queries,
+    tile_lifetimes,
+    tile_values,
     value_columns,
 )
+from dew.nn.programs import branches, called, equations, flattened
 
 
 def _fused_held(logits: tuple, dtype, *, dropped: bool) -> list:
@@ -401,7 +407,7 @@ def _reach_registers(family: mosaic.Family, block_q: int, positions: int, per_sp
 
 
 def peaks_registers(family: mosaic.Family, tiles: Tiles, dtype, *, params: tuple, width: int) -> int:
-    """The registers a peak walk's consumer holds (`attention_mosaic_forward._launch`'s `peaks`, a training
+    """The registers a peak walk's consumer holds (`attention_mosaic_launch._launch`'s `peaks`, a training
     call's first walk): it reads the keys alone for each row's largest logit, so it carries a row's maximum
     and holds a step's logits fp32 and its score hook's parameters (`_hook_live`), its masks' places where
     the keys' indices do not fold, and its logits' product's fragments where its family reads operands from
@@ -508,16 +514,88 @@ class ForwardRegisters:
             scaled_products=self.scaled_products, block_plan=plan, masked=masked))
 
 
+def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chunk: int | None = None,
+                    late: tuple[int, ...] = ()):
+    """The heaviest simultaneous two-dimensional values: output-hook tiles at their replayed chunk
+    width, or query prologue tiles of the candidate's rows and each value's own width; the inputs at the
+    positions `late` held from where the program first reads them (`tile_lifetimes`)."""
+    best = ()
+    peak_bits = 0
+
+    def take(values):
+        nonlocal best, peak_bits
+        tiles = tuple((tile[0], chunk or v.aval.shape[1], v.aval.dtype) for v in values)
+        bits = sum(rows * width * jax.dtypes.itemsize_bits(dtype) for rows, width, dtype in tiles)
+        if bits > peak_bits:
+            best, peak_bits = tiles, bits
+
+    def opened(eq):
+        if eq.primitive is lax.cond_p and isinstance(eq.invars[0], jax_core.Literal):
+            # on_tile runs the selected branch of a literal index, not the more expensive alternative.
+            branch = branches(eq)[int(np.asarray(eq.invars[0].val))]
+            return branch, tuple(branch.consts), eq.invars[1:], None
+        body = called(eq)
+        return None if body is None else (body, tuple(body.consts), eq.invars, None)
+
+    def visit(body, held, aliases, loaded=()):
+        def together(values):
+            return held | {outer for v in values if isinstance(outer := aliases.get(v, v), jax_core.Var)}
+        body, _, _ = flattened(body, opened)
+        # A conditional may return several values of which its caller reads just one. Let JAX prune
+        # the unused branch results and their producers before pricing the surviving program.
+        body, _ = partial_eval.dce_jaxpr(body, used_outputs=True, instantiate=True)
+        take(together(tile_values(body.outvars, tile)))
+        for eq, before, across, during in tile_lifetimes(body, tile, [body.invars[i] for i in loaded]):
+            if eq.primitive is lax.cond_p:
+                take(together(before))
+                for branch in branches(eq):
+                    mapped = {v: aliases.get(arg, arg) if isinstance(arg, jax_core.Var) else arg
+                              for v, arg in zip(branch.invars, eq.invars[1:], strict=True)}
+                    visit(branch, together(across), mapped)
+            else:
+                take(together(during))
+
+    visit(jaxpr, set(), {}, late)
+    return best
+
+
+def _prologue_program(block_q: int, width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
+                      dtypes: tuple[str, ...], widths: tuple[int, ...]):
+    """A query prologue's program on a tile of `block_q` rows, its positions and its parameters, each a tile
+    of its own columns (a width's the query's), as a consumer runs it (`_prologued`)."""
+    def shape(kind: Kind, columns: int) -> tuple[int, ...]:
+        return () if kind is Kind.HEAD else (block_q, columns if kind is Kind.OUTPUT else width)
+
+    params = [jax.ShapeDtypeStruct(shape(kind, columns), kept)
+              for kind, kept, columns in zip(kinds, dtypes, widths, strict=True)]
+    return jax.make_jaxpr(hook)(jax.ShapeDtypeStruct((block_q, width), dtype),
+                                jax.ShapeDtypeStruct((block_q, 1), jnp.int32), *params)
+
+
 def prologue_registers(family: mosaic.Family, block_q: int, width: int, dtype, hook: Callable,
-                       kinds: tuple[Kind, ...], dtypes: tuple[str, ...]) -> int:
+                       kinds: tuple[Kind, ...], dtypes: tuple[str, ...], widths: tuple[int, ...]) -> int:
     """The registers a consumer's query prologue holds before its walk
     (`attention_mosaic_forward._prologued`): the peak overlapping tiles of `block_q` rows, each at the
-    width and dtype of its own value, including the positions and the prologue's parameters."""
-    params = [jax.ShapeDtypeStruct(() if kind is Kind.HEAD else (block_q, width), kept)
-              for kind, kept in zip(kinds, dtypes, strict=True)]
-    closed = jax.make_jaxpr(hook)(jax.ShapeDtypeStruct((block_q, width), dtype),
-                                  jax.ShapeDtypeStruct((block_q, 1), jnp.int32), *params)
-    return resources.live_registers(family, [], peak_hook_tiles(closed.jaxpr, (block_q, None)))
+    width and dtype of its own value, including the positions and the prologue's parameters, each a tile of
+    its own columns (a width's the query's) held from where the prologue first reads it, where the consumer
+    loads it (`peak_hook_tiles`' `late`)."""
+    closed = _prologue_program(block_q, width, dtype, hook, kinds, dtypes, widths)
+    late = tuple(range(2, 2 + len(kinds)))
+    return resources.live_registers(family, [], peak_hook_tiles(closed.jaxpr, (block_q, None), late=late))
+
+
+TRIGONOMETRIC = (lax.sin_p, lax.cos_p, lax.tan_p)
+"""The operations whose exact lowering reduces a large argument through a local array of each thread
+(libdevice's slow trigonometric range reduction), which no register count holds: an H100's forward under a
+prologue computing its angles' sines spilled about 3,000 bytes at every config its registers admitted."""
+
+
+def reduces_through_memory(width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
+                           dtypes: tuple[str, ...], widths: tuple[int, ...]) -> bool:
+    """Whether a query prologue computes a trigonometric function (`TRIGONOMETRIC`), which a consumer
+    holding it would spill: a rotation's angles a kernel takes are a table's (`rope.rotation_prologue`)."""
+    closed = _prologue_program(64, width, dtype, hook, kinds, dtypes, widths)
+    return any(equation.primitive in TRIGONOMETRIC for equation in equations(closed.jaxpr))
 
 
 DQ_ROWS = 7

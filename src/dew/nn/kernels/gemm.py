@@ -1291,7 +1291,10 @@ def _abstract(*arrays) -> tuple:
 
 
 def _scaled_case(launch, tile, product, bound):
-    handoff = tile is None and bound is not None and launch.lacks_hook_span(bound, generation.gpu_target())
+    # A scaled launch hands no epilogue off (`HANDED_EPILOGUE`): one no fragment computes runs on XLA's
+    # sums (row 15323), as one the launch's fragment cannot span does (row 15063).
+    handoff = bound is not None and (bound.arguments['hooks'].handed is not None or (
+        tile is None and launch.lacks_hook_span(bound, generation.gpu_target())))
     return ScaledCase(tile, product, handoff)
 
 
@@ -1490,8 +1493,10 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
         return finish(twice_scaled(acc, *wide[:2]), *held, *wide[2:])
 
     from .templates.gemm.quantized import QuantizedRows
-    emit = (dataclasses.replace(finish, scale_vectors_after=len(tiles))
-            if isinstance(finish, QuantizedRows) else scaled)
+    # A codec's own rows read out as it states them; any other finish scaled entrywise, column-local where
+    # it is (a tcgen05 hook's chunks, `ColumnLocal`).
+    emit = (dataclasses.replace(finish, scale_vectors_after=len(tiles)) if isinstance(finish, QuantizedRows)
+            else ColumnLocal(scaled) if column_local(finish) else scaled)
     side_axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles) + (('rows',),) * len(vectors)
     return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, epilogue=emit,
                          sides=(*tiles, *vectors), side_axes=side_axes,

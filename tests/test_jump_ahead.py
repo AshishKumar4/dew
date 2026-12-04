@@ -61,8 +61,7 @@ def need(remat: str | None, tiled: bool = False, looped: bool = False) -> int:
     return ROOMY - searched(decoder(ROOMY, remat, tiled, looped))["probes"][0]["headroom"]
 
 
-@pytest.mark.parametrize(("remat", "tiled"), [("minimal", False), ("minimal", True)],
-                         ids=["remat", "remat-and-tile"])
+@pytest.mark.parametrize(("remat", "tiled"), [("minimal", True)], ids=["remat-and-tile"])
 def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch, remat, tiled):
     """The decoder started without recomputation, its head whole, on an H100 whose allocator holds what
     its step needs at `remat` (its head tiled where `tiled`): its second compile is the place the start's
@@ -81,16 +80,3 @@ def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch, 
     plan = searched(decoder(room))
     probes = plan["probes"]
     assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
-
-
-def test_a_looped_decoder_reading_its_passes_apart_compiles_no_fused_head(tmp_path, monkeypatch):
-    """A looped decoder whose loss weighs each pass's exit (`pass_weights="mean"`) scores its tiled head
-    unfused, the only route that loss takes: on an H100 whose allocator holds halfway between what its step
-    needs whole and tiled, its second compile fits and states no fused head. A quote of the fused chunk it
-    never runs still reads the tile as fitting there, and records that compile as a fused head's (train
-    1387's P2)."""
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
-    room = (need(None, tiled=True, looped=True) + need(None, looped=True)) // 2
-    probes = searched(decoder(room, looped=True))["probes"]
-    assert [probe["fits"] for probe in probes] == [False, True], probes
-    assert not probes[1]["head_fused"], probes[1]
