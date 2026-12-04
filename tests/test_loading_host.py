@@ -10,7 +10,7 @@ import types
 
 import pytest
 
-from dew import _pool
+from dew import _cgroups, _pool
 from dew.data import workers
 from dew.data.dataset import Host
 
@@ -20,7 +20,7 @@ def _key(host: str, allowed, levels=()) -> dict:
     return {"host": host, "allowed": allowed, "levels": sorted(levels)}
 
 
-def test_processes_sharing_a_host_each_size_for_their_share_of_it():
+def test_processes_sharing_a_host_each_size_for_their_share_of_it(tmp_path, monkeypatch):
     """Eight processes of a pool on one host, allowed the same CPUs under no limit, each size for an eighth of
     its CPUs and of its memory (an 8 x H100 node, 2026-12-02: eight processes each sized its loading workers
     for the whole node and it ran 1.7 TB out of memory); processes pinned to CPUs of their own size for
@@ -32,9 +32,13 @@ def test_processes_sharing_a_host_each_size_for_their_share_of_it():
     pinned = [_key("node", every[26 * rank:26 * (rank + 1)]) for rank in range(8)]
     assert _pool.shared_by(pinned[0], pinned) == _pool.HostShare(26.0, 8, {})
     assert _pool.shared_by(mine, [mine, *[_key("other", every)] * 7]) == _pool.HostShare(208.0, 1, {})
-    assert Host.current(share=_pool.HostShare()) == Host.current(share=_pool.HostShare(None, 1, {}))
-    whole = Host.current(share=_pool.HostShare())
-    assert Host.current(share=_pool.HostShare(None, 4, {})).cpus == max(1, whole.cpus // 4)
+    # Eight CPUs allowed under no cgroup limit: a process alone takes them all, one of four a quarter.
+    monkeypatch.setattr(_cgroups, "allowed_cpus", lambda: 8)
+    membership = tmp_path / "cgroup"
+    membership.write_text("0::/\n")
+    alone = Host.current(tmp_path, membership, share=_pool.HostShare())
+    assert alone.cpus == Host.current(tmp_path, membership, share=_pool.HostShare(None, 1, {})).cpus == 8
+    assert Host.current(tmp_path, membership, share=_pool.HostShare(None, 4, {})).cpus == 2
 
 
 def test_processes_on_overlapping_cpus_or_under_one_limited_parent_share_them(tmp_path, monkeypatch):
