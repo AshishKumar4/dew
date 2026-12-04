@@ -99,25 +99,18 @@ def _stateless(value, at: str, again: Callable[..., JSON]) -> JSON | None:
     return ["stateless", again(kind, at=f"{at} (its type)")]
 
 
-def _quantized_class(value, at: str, again: Callable[..., JSON]) -> JSON | None:
-    """Qwix's quantized class of a model as Dew makes it (`dew.quantization.quantize_with`), which carries its
-    model's name and module: the classes it quantizes and what its methods trace under, its provider's kind
-    and its rules' spec; None for any other value."""
-    if not isinstance(value, type) or "_dew_quantized_trace" not in vars(value):
-        return None
-    return ["quantized class", again(value.__bases__, at=f"{at} (its bases)"),
-            again(vars(value)["_dew_quantized_trace"], at=f"{at} (its trace)")]
-
-
 def _made_class(value, at: str, again: Callable[..., JSON]) -> JSON | None:
-    """A class a function makes of its arguments, carrying that function and those arguments (`_dew_made`:
-    `dew.lora`'s adapted model's, a subclass of its model's class made for its adapter, of the model and the
-    adapter's settings), as that call: the function by its module's name for it, the arguments by value, of
-    which the function makes one class alike (row 15376: refused as a class its module holds under no name
-    of its own, every value closing over an adapted model held no statement); None for any other value."""
+    """A class one of Dew's functions makes, which carries that function and what its making read
+    (`_dew_made`), as them: the function by its module's name for it and what it read by value, of which it
+    makes one class alike. Such a class carries its model's name and module, which state none of it:
+    `dew.lora`'s adapted model's class, of the model and its adapter's settings (row 15376: refused as a
+    class its module holds under no name of its own, every value closing over an adapted model held no
+    statement), and Qwix's quantized class of a model as `dew.quantization.quantize_with` makes it, of the
+    classes it quantizes and what its methods trace under, its provider's kind and its rules' spec. Read
+    from the class's own members alone: a subclass of one is another class. None for any other value."""
     if not isinstance(value, type) or "_dew_made" not in vars(value):
         return None
-    return ["made class", again(vars(value)["_dew_made"], at=f"{at} (the call that made it)")]
+    return ["made class", again(vars(value)["_dew_made"], at=f"{at} (what made it)")]
 
 
 def _named(value, at: str) -> list | None:
@@ -140,8 +133,7 @@ def _named(value, at: str) -> list | None:
         # A class a Python module holds under no name of its own was made by a function under that name,
         # one of however many it made (Qwix's quantized class of a model carries its model's: two of them
         # stated alike handed one served decoder's compiled arm to another's quantization,
-        # test_memory_composition's red; Dew's own are stated by their trace or the call that made them
-        # above). `NoneType` and an
+        # test_memory_composition's red; Dew's own are stated by what made them above). `NoneType` and an
         # extension's classes stay their module's by name.
         raise Unestablished(f"{at}: the class {module}.{name}, which its module holds under no name of its "
                             "own (made by a function)")
@@ -319,8 +311,7 @@ def _stated(value, at: str, known: Mapping[int, JSON], walking: tuple[int, ...])
         return ["logger", value.name]
     if isinstance(value, (types.FunctionType, type)) and _walked(value.__module__):
         return _own(value, at, known, walking)
-    if (wrapping := (_wrapping(value, at, again) or _quantized_class(value, at, again)
-                     or _made_class(value, at, again))) is not None:
+    if (wrapping := _wrapping(value, at, again) or _made_class(value, at, again)) is not None:
         return wrapping
     if (named := _named(value, at)) is not None:
         return named
