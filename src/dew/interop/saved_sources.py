@@ -28,16 +28,11 @@ from jax.sharding import Mesh
 
 from dew._builds import dew_cache_dir
 from dew._code import whole_digest
-from dew._coordination import (
-    agreed_reading,
-    agreed_same,
-    from_every_process,
-    reading_home,
-    seen_by_every_process,
-)
+from dew._coordination import agreed_same, from_every_process, seen_by_every_process
 from dew._files import staged, write_atomically
 from dew._records import JSON, json_value, mapped_strings, strings_of
 from dew.checkpoints import RUN_FILE
+from dew.collective import agreed_reading, reading_home
 from dew.registry import from_record, to_record, trust_sources, trusts_source
 
 if TYPE_CHECKING:

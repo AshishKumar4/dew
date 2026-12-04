@@ -26,8 +26,9 @@ import numpy as np
 from flax import linen as nn
 from jax.typing import ArrayLike
 
-from dew._coordination import agreed, agreed_same, broadcast_from_process_zero, collective_host
+from dew._coordination import agreed, agreed_same, broadcast_from_process_zero
 from dew.batch import VALID_ROWS, Batch, Variables
+from dew.collective import collective_host
 from dew.data.dataset import rows_of
 from dew.diffusion.presets import Preset
 from dew.diffusion.process import Denoiser, Process
