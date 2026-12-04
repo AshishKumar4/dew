@@ -6,6 +6,7 @@ are read through it, so one replaced there is replaced for every caller."""
 import heapq
 import re
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -22,11 +23,12 @@ def recorded_tests() -> dict[str, list[float]]:
 
 
 def weights(files: list[str], timings: dict, python: str = ci.PYTHONS[0]) -> dict[str, float | None]:
-    """Each file's seconds on the fleet under `python`, as its runs measured them: its median, or its rows'
-    sum at the cut they name where the timings hold no median of it (`measured_cut`: the fleet keeps a plan's
-    rows from run to run, and drops the file timings a run did not itself measure, ledger 5579); None for a
-    file the fleet has not timed, which then runs alone. No record's seconds weigh it: the durations record
-    times tests on the hosts and caches of the runs it folded, and the fleet measured what its tasks take
+    """Each file's seconds on the fleet under `python`, as its runs measured them: armada's estimate of its
+    whole runs, or its rows' sum at the cut they name where the timings hold none (`measured_cut`: the fleet
+    keeps a plan's rows from run to run, and drops the file timings a run did not itself measure, ledger
+    5579); None for a file the fleet has not timed whole or at every group of a cut, which the plan estimates
+    (`estimated`). No record's seconds weigh it as measured: the durations record times tests on the hosts
+    and caches of the runs it folded, and the fleet measured what its tasks take
     (829caf4ff's cold suite: groups weighed by the record and a flat cold charge ran a median 13% of their
     weight)."""
     measured: dict[str, float | None] = {}
@@ -41,6 +43,23 @@ def measured_cut(timings: dict, python: str, name: str) -> tuple[float, int] | N
     """What `name` took under `python` at the cut its rows in `timings` name, and that cut's count
     (`cuts.measured_cut`, over its rows by their groups, `grouped_rows`)."""
     return ci.cuts.measured_cut(ci.grouped_rows(timings.get("rows", {})).get((python, name), {}))
+
+
+def estimated(files: list[str], timings: dict, python: str,
+              recorded: Mapping[str, list[float]]) -> dict[str, "ci.cuts.Imputed"]:
+    """For each of `files`, which no run measured whole or at every group of one cut (`weights` gives None),
+    an estimate of its seconds under `python`, never taken for a measure: the cut some of whose groups its
+    rows in `timings` measured, its other groups imputed (`cuts.imputed_cut`, from its tests' times
+    `recorded`), else its tests' times recorded summed. A file of neither is absent, and runs alone."""
+    grouped = ci.grouped_rows(timings.get("rows", {}))
+    found = {}
+    for name in files:
+        tests = recorded.get(name, [])
+        if (cut := ci.cuts.imputed_cut(ci.session, grouped.get((python, name), {}), tests)) is not None:
+            found[name] = cut
+        elif sum(tests) > 0:
+            found[name] = ci.cuts.Imputed(sum(tests), None, 0)
+    return found
 
 
 APART = re.compile(r"\bpytest\.mark\.torchax\b")
