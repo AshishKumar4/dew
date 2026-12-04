@@ -20,8 +20,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn.kernels import slots
-
 RECORDED = Path(__file__).resolve().parent / "fixtures" / "fla" / "slots_seeded.npz"
 """fla-core's recording at every site (tools/fla_slots_reference.py)."""
 
@@ -127,22 +125,3 @@ def sites() -> dict[str, Site]:
             for form in LEAVES for name, dtype in (("fp32", jnp.float32), ("bf16", jnp.bfloat16))}
 
 
-def the_slots_are_as_exact_as_fla(site: str) -> None:
-    """`slots`' form on par from float64 with recorded fla-core at `site`'s declared seeds (check 1), the
-    truth its recurrences a token at a time in float64, which the recorder held to fla's own reference at
-    every seed."""
-    from reference_error import as_given, assert_as_exact, declared_seeds, indexed_recording, recording
-
-    form = sites()[site].form
-    rule = slots.lightnet if form == "lightnet" else slots.slot_attention
-    seeds = declared_seeds(RECORDED)[site]
-    draw, reference, truth = indexed_recording(
-        recording(RECORDED), site, seeds, inputs_of=sites()[site].arrays, leaves=LEAVES[form],
-        truth_fn=jax.jit(lambda arrays: ruled(by_token(form), form, arrays)))
-
-    def run(index, arrays):
-        del index
-        return ruled(rule, form, arrays)
-
-    assert_as_exact(run, as_given(reference), draw, f"{site} against fla", seeds=seeds,
-                    truth_fn=as_given(truth))

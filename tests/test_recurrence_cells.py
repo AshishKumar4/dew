@@ -3,6 +3,7 @@
 the same instruction family, takes the template (docs/design/kernel-templates.md: a declared cell is a
 device generation's, never an instruction family's)."""
 
+
 import contextlib
 import dataclasses
 
@@ -181,6 +182,7 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
     np.testing.assert_array_equal(np.asarray(operands.key), np.asarray(expected))
     assert not np.array_equal(np.asarray(operands.key), np.asarray(plain.key))
     assert site_first['q'].shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
+
 
 @pytest.mark.parametrize('value_width', [16, 18], ids=['unpadded', 'padded'])
 def test_skip_pullback_preserves_range_and_nan_propagation(value_width):
