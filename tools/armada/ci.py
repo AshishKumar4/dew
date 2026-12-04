@@ -247,7 +247,7 @@ NEWEST_FILES = (
     # Host memory a test bounds or records: a pool's export, once bounded by tracemalloc's peak, which moved
     # on 3.14 past half its model in CI's process alone and never saw XLA's buffers, now by resident pages
     # (ledger 3794); and a mixture's compile, its tracemalloc peak recorded.
-    "tests/test_saved_sources.py", "tests/test_mixture_scale.py",
+    "tests/test_saved_pool_exports.py", "tests/test_mixture_scale.py",
 )
 """The files the newest Python runs whole on a pushed run, its cache's policy on or off: those its changes
 broke before, and the ones around the same machinery. It imports every other test file there (`COLLECT`), and

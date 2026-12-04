@@ -304,7 +304,8 @@ def served_site(case: str):
     model, wide = decoder(memory), decoder(memory, dtype=jnp.float64)
     spec = Quantization(patterns=patterns)
     draw_model = model_draw(model, (ROWS, LENGTH), 37)
-    served = quantize_for_serving(model, *draw_model(0)[:1], spec, draw_model(0)[1])[0]
+    variables, ids = draw_model(0)
+    served = quantize_for_serving(model, variables, spec, ids)[0]
 
     def draw(seed: int):
         variables, ids = draw_model(seed)

@@ -1,7 +1,7 @@
 """One process of a real pool writing a model whose weights span the pool through a run's export
 (`dew.interop.saved_sources.export_run`).
 
-Driven by tests/test_saved_sources.py. Every process places one small decoder over a mesh across the
+Driven by tests/test_saved_pool_exports.py. Every process places one small decoder over a mesh across the
 pool, extends each of its layers' attention with DEX (`dew.nn.dex`), whose export folds each output
 projection as it is written, and exports it as a saved run's release, the run's restore
 (`Pretrained.from_saved`) standing in for the placed decoder and the release cut into small shards,
