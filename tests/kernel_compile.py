@@ -29,7 +29,6 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
-from unittest import mock
 
 import apart_records
 import compile_evidence
@@ -510,7 +509,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
         executable = lowered.compile()
         return {"thunks": [[name, base64.b64encode(proto).decode()]
                            for name, proto in assembled.executable_thunks(executable)],
-                "route": None if mesh is None else _route(lowered, executable, mesh)}
+                "route": None if mesh is None else _route(lowered, executable, mesh), "program": True}
 
     try:
         with printing:
@@ -555,37 +554,22 @@ def _record_key(lowered, generation: str, mesh: Mesh | None, options: object = N
     return compile_records.key(lowered, options, (kinds, shape), _native_ptxas(generation), _arch(generation))
 
 
-_LAUNCH_BINARIES = report._launch_binaries
-"""Certification's compile of one launch alone (`report._launch_binaries`), which `_certifications_kept`
-keeps."""
-
-
 @contextlib.contextmanager
 def _certifications_kept(generation: str) -> Iterator[None]:
-    """Within the block, each launch certification compiles alone (`report._launch_binaries`) read from its
-    kept record where one is (`compile_records`), its kernels' binaries as compiled, each but a refused
-    block's read with its launch's model afresh (`Binary.with_model`), its PTX printed again as the compile
+    """Within the block, each launch certification compiles alone (`report.compiling_alone`) read from its
+    kept record where one is (`compile_records`): its executable's thunks as compiled, which certification
+    reads its kernels' binaries from afresh (`report._launch_binaries`), its PTX printed again as the compile
     printed it; else compiled and kept."""
 
-    def launch_binaries(lowered, modules: dict) -> dict:
-        if not modules:
-            return {}
-        with report.kernels_read():
-            options = report.targeted(lowered, None)
-
+    def compiled_alone(lowered, compiled: Callable) -> list[tuple[str, bytes]]:
         def made() -> dict:
-            compiled = _LAUNCH_BINARIES(lowered, modules)
-            return {"kernels": {name: [module, dataclasses.asdict(dataclasses.replace(binary, modelled=None)),
-                                       binary.blocked is None]
-                                for name, (module, binary) in compiled.items()}}
+            return {"thunks": [[name, base64.b64encode(proto).decode()] for name, proto in compiled(lowered)]}
 
-        kept = compile_records.kept(_record_key(lowered, generation, None, options), made)
-        found = {name: (module, compile_records.binary_of(binary), modelled)
-                 for name, (module, binary, modelled) in kept["kernels"].items()}
-        return {name: (module, binary.with_model(report.traced) if modelled else binary)
-                for name, (module, binary, modelled) in found.items()}
+        stated = _record_key(lowered, generation, None, report.targeted(lowered, None))
+        kept = compile_records.kept(stated, made)
+        return [(name, base64.b64decode(proto)) for name, proto in kept["thunks"]]
 
-    with mock.patch.object(report, "_launch_binaries", launch_binaries):
+    with report.compiling_alone(compiled_alone):
         yield
 
 
