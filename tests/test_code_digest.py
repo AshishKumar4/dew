@@ -266,6 +266,29 @@ print(json.dumps({"digest": dew._code.code_digest("dew.communicators"),
 """
 
 
+def test_closures_of_two_trees_kept_in_one_directory_each_serve_their_own(tmp_path):
+    """Two trees whose closures differ (a module of the closure edited, as two commits run side by side)
+    keep their closures in one shared directory side by side, and a start of the first after the second's
+    reads its own, walking nothing."""
+    tree = tmp_path / "src"
+    for name in ("dew", "_dew_torch"):
+        shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
+    communicators = tree / "dew" / "communicators.py"
+    written = communicators.read_text()
+    shared = {"DEW_CODE_DIR": str(tmp_path / "shared")}
+
+    def run(mode: str) -> dict:
+        return fresh(SHARED, mode, source=tree, platforms="cpu", cache_dir=tmp_path / mode, variables=shared)
+
+    first = run("walk")
+    communicators.write_text(written + "\n# another commit's edit\n")
+    other = run("walk")
+    communicators.write_text(written)
+    again = run("read")
+    assert len(list((tmp_path / "shared").iterdir())) == 2 and other["digest"] != first["digest"]
+    assert again["digest"] == first["digest"]
+
+
 def test_a_closure_kept_in_the_shared_directory_serves_a_process_of_another_cache(tmp_path):
     """A closure walked with `DEW_CODE_DIR` set is kept there, not beside the process's own compilation
     cache, and a process of another cache reads it there, walking nothing, to the same digest."""
