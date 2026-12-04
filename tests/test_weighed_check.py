@@ -216,3 +216,42 @@ def test_a_program_holding_a_high_level_call_weighs_as_its_expansion_does():
     np.testing.assert_array_equal(values, bare_values)
     np.testing.assert_array_equal(scales, bare_scales)
     assert (scales > 0).all()
+
+
+def test_a_program_naming_a_dot_algorithm_weighs_its_products_in_float64():
+    """A product that names its dot algorithm (an IEEE float32 one, `F32_F32_F32`) is weighed over the float64
+    product of its widened operands at full precision, whatever shape XLA:CPU's elemental dot emits it at: the
+    rounding scale named the float64 algorithm instead, which that emitter refused ("Algorithm not supported
+    by the ElementalDotEmitter: ALG_DOT_F64_F64_F64"), the weighed check of test_loop_sampled's
+    context-encoding decision with it."""
+    rng = np.random.default_rng(1)
+    x, y = rng.normal(size=(3, 5)).astype(np.float32), rng.normal(size=(5, 2)).astype(np.float32)
+
+    def named(x, y):
+        return jax.lax.dot(x, y, precision=jax.lax.DotAlgorithmPreset.F32_F32_F32,
+                           preferred_element_type=jnp.float32)
+
+    values, scales = rounding_scale(named, x, y)
+    np.testing.assert_allclose(values, np.asarray(x, np.float64) @ np.asarray(y, np.float64), rtol=1e-13)
+    assert np.isfinite(scales).all() and (scales > 0).all()
+
+
+def test_a_polynomial_weighs_as_horners_rule_rounds_it():
+    """A polynomial (`lax.polynomial`, a derived tangent's series) weighs at 2n times the sum of its terms'
+    magnitudes in units of u, Horner's rule's bound for its n products and n sums: one tap of that weight, so
+    its scale is that weight in units of u at every element. The rounding scale refused it by name ("no rule
+    for polynomial"), test_loop_sampled's weighed check with it."""
+    x = np.random.default_rng(2).normal(size=8).astype(np.float32)
+    coefficients = (1.0, 0.5, 1 / 6)
+
+    def series(x):
+        return jax.lax.polynomial(x, coefficients)
+
+    values, scales = rounding_scale(series, x)
+    # The program's coefficients are its float32 constants.
+    wide, held = np.asarray(x, np.float64), [np.float64(np.float32(c)) for c in coefficients]
+    np.testing.assert_allclose(values, sum(c * wide ** power for power, c in enumerate(held)), rtol=1e-13)
+    terms = sum(abs(c) * np.abs(wide) ** power for power, c in enumerate(held))
+    # Each draw's displacement is read off the value in float64, 2^-29 of the tap at float32's u
+    # (rounding_bound's module docstring).
+    np.testing.assert_allclose(scales, 2 * 2 * terms * 2.0 ** -24, rtol=2.0 ** -29)
