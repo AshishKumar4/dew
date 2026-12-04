@@ -104,6 +104,16 @@ query norm's 16 scales spread its gradient's ratio across draws, and the scanned
 initialized draws (zero momentum) spread its step's error wider."""
 
 
+STEP_CONDITIONING = {("altup", False): 512, ("mla", False): 256, ("shared", True): 256}
+"""The weighed check's declared seeds for the steps whose unweighted check stays undecided at STEP_SEEDS
+(`seeds_for(..., conditioning=True)` on the fleet, under the high-level calls' rounding rule, e47c4e8cfee):
+each step's few-element leaves (a norm's scales, AltUp's coefficients) give one draw's error a ratio a
+single number spreads; drawn in map tasks of their own (each test's `check1_shards`), the fleet's sizing run
+at the declared count taking 1,237 s for AltUp's, 482 s for the latent-attention block's and 578 s for the
+shared K/V one's in one task. The routed block's weighed sizing ran past 90 minutes unfinished: it stays
+undecided at STEP_SEEDS until sized."""
+
+
 def wide_step(model):
     """`training_step` on `model` in float64: the truth of a remat check 1."""
     return training_step(model.clone(dtype=jnp.float64))[0]
@@ -162,8 +172,14 @@ def committed(step):
     return run
 
 
-@pytest.mark.parametrize(("shape", "scan"), [("altup", False), ("mla", False), ("sparse", False),
-                                             ("shared", True)])
+@pytest.mark.parametrize(("shape", "scan"), [
+    pytest.param("altup", False, id="altup-False", marks=pytest.mark.check1_shards(
+        seeds=8, per_task=40, conditioning=512, conditioning_per_task=128)),
+    pytest.param("mla", False, id="mla-False", marks=pytest.mark.check1_shards(
+        seeds=8, per_task=40, conditioning=256, conditioning_per_task=128)),
+    pytest.param("sparse", False, id="sparse-False"),
+    pytest.param("shared", True, id="shared-True", marks=pytest.mark.check1_shards(
+        seeds=8, per_task=40, conditioning=256, conditioning_per_task=128))])
 def test_recomputed_blocks_train_the_same_model(shape, scan):
     """`assert_recomputed_blocks_train_the_same_model` over the blocks that went red in CI (Nov 6 to Dec 3)
     but the scanned AltUp and latent-attention ones, whose sized seeds run as map tasks of their own
@@ -219,7 +235,8 @@ def assert_recomputed_blocks_train_the_same_model(shape, *, scan):
         assert_as_exact(committed(rerun), dew_path(committed(run)), draw,
                         f"a recomputed {shape} block's step, scan {scan}",
                         seeds=SIZED_STEP_SEEDS.get((shape, scan), STEP_SEEDS),
-                        truth_fn=committed(wide_step(plain)))
+                        truth_fn=committed(wide_step(plain)),
+                        conditioning=STEP_CONDITIONING.get((shape, scan)))
         moved, state, tokens, key = draw(0)
         key = jax.random.wrap_key_data(key)
         after, _, _, _, aux = run(moved, state, tokens, key)
@@ -274,10 +291,32 @@ def against_full(scan):
             arm(jax.jit(gradient_step(full.clone(dtype=jnp.float64)))))
 
 
+WEIGHED_POLICY = ("all_but_delta_memory", False)
+"""The policy whose unweighted check stays undecided at POLICY_SEEDS, weighed in a test of its own
+(`test_the_all_but_delta_memory_policy_trains_the_same_model_as_full`)."""
+
+POLICY_CONDITIONING = 512
+"""The weighed check's declared seeds for `WEIGHED_POLICY` (`seeds_for(..., conditioning=True)` on the fleet,
+under the high-level calls' rounding rule)."""
+
+
 # Every policy and both stacks went red at once (Nov 6 to Dec 3): one event, each policy run once, the
 # stacks in turn.
-@pytest.mark.parametrize(("policy", "scan"), [(name, bool(index % 2)) for index, name in enumerate(NAMED)])
+@pytest.mark.parametrize(("policy", "scan"), [(name, bool(index % 2)) for index, name in enumerate(NAMED)
+                                              if (name, bool(index % 2)) != WEIGHED_POLICY])
 def test_named_policies_train_the_same_model_as_full(policy, scan):
+    """`assert_policy_trains_the_same_model_as_full` over every named policy but `WEIGHED_POLICY`."""
+    assert_policy_trains_the_same_model_as_full(policy, scan)
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=40, conditioning=512, conditioning_per_task=128)
+def test_the_all_but_delta_memory_policy_trains_the_same_model_as_full():
+    """`assert_policy_trains_the_same_model_as_full` over `WEIGHED_POLICY`, its weighed check's 512 seeds
+    drawn in map tasks of their own."""
+    assert_policy_trains_the_same_model_as_full(*WEIGHED_POLICY, conditioning=POLICY_CONDITIONING)
+
+
+def assert_policy_trains_the_same_model_as_full(policy, scan, *, conditioning=None):
     """Saved and offloaded residuals feed the backward pass the values the
     recomputation would have produced, dropout and MTP included: over drawn
     decoders and keys, a named policy's loss, gradients and metrics on par
@@ -285,7 +324,8 @@ def test_named_policies_train_the_same_model_as_full(policy, scan):
     with stacked(scan):
         full, draw, reference, truth = against_full(scan)
         assert_as_exact(gradient_step(full.clone(remat=policy)), reference, draw,
-                        f"{policy} against full, scan {scan}", seeds=POLICY_SEEDS, truth_fn=truth)
+                        f"{policy} against full, scan {scan}", seeds=POLICY_SEEDS, truth_fn=truth,
+                        conditioning=conditioning)
 
 
 @pytest.mark.parametrize("scan", ["plain", "scanned"])
