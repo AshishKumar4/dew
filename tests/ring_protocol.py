@@ -667,6 +667,11 @@ before it completes, their reads ending then, and arriving at its barrier then: 
 too, only through a wait that observes that arrival."""
 
 
+TMEM_COPIED = "tmem_copied"
+"""A write's mark where a tensor-memory copy (`async_copy_smem_to_tmem`) made it: the tensor core's own write,
+which no generic proxy's fence orders (`_Order.moved`'s fence check reads generic writes alone)."""
+
+
 def _tmem_copy(self: _Interpreter, equation, values) -> list:
     """`async_copy_smem_to_tmem`: reads its SMEM source asynchronously (retired by `tcgen05_commit_arrive`)
     and writes its TMEM destination (ordered before any following `tcgen05_mma` on the issuing warp)."""
@@ -676,7 +681,8 @@ def _tmem_copy(self: _Interpreter, equation, values) -> list:
     smem_count = smem_tree.num_leaves
     leaves = values[2:]
     if isinstance(tmem_ref, Ref):
-        self.emit("write", _slot(tmem_ref, tmem_tree, leaves[smem_count:smem_count + tmem_tree.num_leaves]))
+        self.emit("write", _slot(tmem_ref, tmem_tree, leaves[smem_count:smem_count + tmem_tree.num_leaves]),
+                  TMEM_COPIED)
     if isinstance(smem_ref, Ref):
         self.emit("product", (), (_slot(smem_ref, smem_tree, leaves[:smem_count]),))
     return []
@@ -1663,7 +1669,9 @@ class _Order:
                 self._check_tmem_filled(thread, event, clock)
             self.ordered(event.at, clock, event, write=kind == "write")
             (self.writes if kind == "write" else self.reads).append((event.at, dict(clock), event))
-            if kind == "write":
+            if kind == "write" and event.argument != TMEM_COPIED:
+                # A generic write, which an asynchronous read past it needs a fence after (a tensor-memory
+                # copy's write is the tensor core's own, ordered before its warp's later products).
                 self.unfenced[thread].add(event.at)
         elif kind == "commit":
             self.unfenced[thread].clear()
