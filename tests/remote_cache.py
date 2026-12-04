@@ -65,7 +65,7 @@ import urllib.parse
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
-from check1_wire import DRAWS
+from check1_wire import DRAWS, POOL
 
 FAILURES = 3
 TIMEOUT_SECONDS = 30.0
@@ -946,9 +946,10 @@ def install(url: str, token: str) -> RemoteCache | None:
 
 
 def requested() -> bool:
-    """Whether this process's environment asks for the shared cache: DEW_XLA_CACHE_URL and
-    DEW_XLA_CACHE_TOKEN both set (`install_from_environment`)."""
-    return bool(os.environ.get("DEW_XLA_CACHE_URL") and os.environ.get("DEW_XLA_CACHE_TOKEN"))
+    """Draw workers and ordinary tests share executables. A pooled judge reads its maps' records,
+    not their executable bundles; any local computations still use JAX's own on-disk cache."""
+    return bool(not os.environ.get(POOL) and os.environ.get("DEW_XLA_CACHE_URL")
+                and os.environ.get("DEW_XLA_CACHE_TOKEN"))
 
 
 def install_from_environment() -> RemoteCache | None:
