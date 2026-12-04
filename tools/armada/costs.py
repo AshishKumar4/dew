@@ -21,9 +21,21 @@ of their draws, of its unweighted check's and of its weighed check's apart; each
 armada keeps them among the run's file timings, which the next plan reads (ci.py's `rate`)."""
 
 
+JUDGED = "judged"
+"""The word a site's judge reports its own seconds under (`costed`), beside its row's: its pooling and its
+verdict, which a run of the site inline pays too (`inline_seconds`), apart from that run's own seconds, which
+its row's name also times."""
+
+INLINE = "inline"
+"""The word a site's run inline reports its seconds under (`costed`, running.py's `judging`): what the whole
+of its draws and its judgement took in one task, which can only show a site too long to run so
+(`inline_seconds` qualifies one); a run that decided at its first stage drew neither its later seeds nor its
+weighed check."""
+
+
 def costed(task: str, word: str) -> str:
-    """The timing a site's judge reports its map tasks' `word` of `SITE_COSTS` under, its site's task
-    `task`."""
+    """The timing a site's judge reports its map tasks' `word` of `SITE_COSTS` (or `JUDGED`, `INLINE`) under,
+    its site's task `task`."""
     return f"{task}.{word}"
 
 
@@ -226,11 +238,21 @@ FILES = "/armada/files"
 its plan read among them (`planned`)."""
 
 
-def planned(files: Path) -> Mapping[str, float]:
-    """The file timings the run's plan read (armada's `{timings}`, its estimates of the last runs) in the
-    run's small files `files` (`FILES`); none where it holds none."""
+def planned(files: Path, kind: str = "files") -> Mapping[str, float]:
+    """The file timings (or with `kind` "rows", the row timings) the run's plan read (armada's `{timings}`,
+    its estimates of the last runs) in the run's small files `files` (`FILES`); none where it holds none."""
     found = files / "timings.json"
-    return json.loads(found.read_text()).get("files", {}) if found.is_file() else {}
+    return json.loads(found.read_text()).get(kind, {}) if found.is_file() else {}
+
+
+def seeded_judgement(task: str, row: str, files: Path) -> dict[str, float]:
+    """Site task `task`'s judge's own seconds (`JUDGED`) from its row's (`row`), as the run's plan read them
+    (`planned`), where the plan held no word of the judge's own: a judge from before the word timed itself
+    under its row's name alone, which a run of the site inline then times too (running.py's `judging`), so
+    the run that first replaces it says what it replaced, once; nothing otherwise."""
+    if costed(task, JUDGED) in planned(files) or (seconds := planned(files, "rows").get(row)) is None:
+        return {}
+    return {costed(task, JUDGED): seconds}
 
 
 def kept_told(task: str, found: Mapping[str, float], before: Mapping[str, float]) -> dict[str, float]:
@@ -313,6 +335,30 @@ class Mark:
     timed: int
     weighed: int = 0
     weighed_per_task: int = 0
+    check1: bool = False
+    """Whether it is a check-1 site's (`check1_shards`), whose draws hold a seed's errors each, rather than a
+    `shards` test's units of its own work, which a run of every unit in one process might hold all at once."""
+
+
+def inline_seconds(mark: Mark, rates: Mapping[bool, Cost | None], judged: float | None,
+                   pace: float = 1.0) -> float | None:
+    """The slow side of a check-1 site's whole run in one task, drawing and judging inline (planning.py's
+    `site_entries`): its setup, once for each check it runs, and every unit of check 1's two stages and of its
+    weighed check, each at its measured seconds (`rates` by whether weighed, `Cost.unit_at`), on the slowest
+    class serving the sites' tasks, `pace` times slower (`slowest`); and its judgement, as its judge measured
+    it (`judged`). None where any of that is unknown: a rate a needed check has not told (`Cost.told`), its
+    judgement unmeasured, or a mark that is no check-1 site's (`Mark.check1`)."""
+    needed = [False, True] if mark.weighed else [False]
+    if not mark.check1 or judged is None or any(
+            (cost := rates[weighed]) is None or not cost.told for weighed in needed):
+        return None
+    plain = rates[False]
+    assert plain is not None
+    seconds = plain.setup + sum(plain.unit_at(index) for index in range(mark.units))
+    if mark.weighed and (weighed := rates[True]) is not None:
+        seconds += weighed.setup + sum(weighed.unit_at(index)
+                                       for index in range(mark.units, mark.units + mark.weighed))
+    return seconds * pace + judged
 
 
 def stages_of(mark: Mark) -> list[tuple[int, int]]:
