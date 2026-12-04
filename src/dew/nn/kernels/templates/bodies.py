@@ -26,7 +26,7 @@ def interpreted(interpret) -> plgpu.InterpretGPUParams | None:
 
 def waits(interpret) -> bool:
     """Whether a launch runs as a dependent launch, waiting for the one before it (`dependent`): natively, on
-    a GPU with grid dependency control (`generation.Architecture.dependent_launch`, sm_90 on)."""
+    a GPU with grid dependency control (`targets.Architecture.dependent_launch`, sm_90 on)."""
     return not interpreted(interpret) and generation.gpu_target().architecture.dependent_launch
 
 
@@ -42,7 +42,7 @@ def dependent(entry: Callable, interpret, *, prefetched: Callable | None = None)
     training 1.0 and 1.1% above no dependent launch at entry, within 0.5% of it at the end, pdl-sxm at
     b2b872c91; CUTLASS triggers after its mainloop for the same reason). Mosaic marks the launch
     (`mosaic_gpu.uses_pdl`) and the runtime launches it with programmatic stream serialization. Interpreted,
-    or on a GPU without grid dependency control (`generation.Architecture.dependent_launch`, sm_90 on),
+    or on a GPU without grid dependency control (`targets.Architecture.dependent_launch`, sm_90 on),
     `entry` as it is.
 
     With `prefetched`, `prefetched(*refs)`'s views of any operands each prefetched into L2 before the wait

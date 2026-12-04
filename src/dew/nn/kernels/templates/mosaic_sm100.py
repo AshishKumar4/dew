@@ -30,7 +30,7 @@ from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels import generation, launches
+from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     handoffs,
     mosaic,
@@ -136,7 +136,7 @@ class Signals:
         del released  # a signal is only filled
         return dataclasses.replace(self, arrivals=produced)
 
-    def scratch(self, target: generation.GpuTarget | None = None):
+    def scratch(self, target: targets.GpuTarget | None = None):
         del target
         return plgpu.Barrier(num_arrivals=self.arrivals, num_barriers=self.count,
                              orders_tensor_core=self.tensor_core)
@@ -205,7 +205,7 @@ class Accumulators:
         read = plgpu.Barrier(num_arrivals=self.released, num_barriers=self.count, orders_tensor_core=True)
         return done, read
 
-    def scratch(self, target: generation.GpuTarget) -> tuple:
+    def scratch(self, target: targets.GpuTarget) -> tuple:
         columns = (self.count + self.running) * self.columns
         if target.tmem_columns is None:
             raise ValueError(f"{target.generation} has no tensor memory")

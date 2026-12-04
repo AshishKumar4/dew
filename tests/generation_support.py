@@ -22,7 +22,7 @@ import pytest
 import tier_wire
 from flax.linen.dtypes import canonicalize_dtype
 
-from dew.nn.kernels import gemm, generation
+from dew.nn.kernels import gemm, generation, targets
 
 
 def interprets() -> bool:
@@ -107,14 +107,14 @@ def runnable(name: str) -> bool:
     itself and its block
     holds the shared memory `name`'s launches are sized to (an L4's 99 KiB do not an A100's 163)."""
     current = here()
-    if not current.startswith("sm") or generation.capability(name) is None:
+    if not current.startswith("sm") or targets.capability(name) is None:
         # A TPU's launches a CPU interprets, and that TPU runs.
         return current in ("cpu", name)
     if generation.gpu_target(name).wgmma:
         return name == current
-    return (generation.capability(name) <= generation.capability(current)
-            and generation.shared_budget(generation.gpu_target(name))
-            <= generation.shared_budget(generation.gpu_target(current if tier_wire.preparing() else None)))
+    return (targets.capability(name) <= targets.capability(current)
+            and targets.shared_budget(generation.gpu_target(name))
+            <= targets.shared_budget(generation.gpu_target(current if tier_wire.preparing() else None)))
 
 
 def runs(name: str):
@@ -134,7 +134,7 @@ def lowers_as(name: str) -> bool:
     if not runnable(name):
         return False
     current = here()
-    return current == "cpu" or generation.architecture(name).tma == generation.architecture(current).tma
+    return current == "cpu" or targets.architecture(name).tma == targets.architecture(current).tma
 
 
 def lowers(name: str):
@@ -257,7 +257,7 @@ def on_a_v5e():
     target, which that prepare assumes its node's GPU for."""
     from jax.sharding import AbstractDevice, AbstractMesh
 
-    device = AbstractDevice(device_kind=generation.TARGETS["v5e"].device_kind, num_cores=1, platform="tpu")
+    device = AbstractDevice(device_kind=targets.TARGETS["v5e"].device_kind, num_cores=1, platform="tpu")
     with on_the_host(), generation.assumed("v5e"), jax.sharding.use_abstract_mesh(
             AbstractMesh((1,), ("data",), abstract_device=device)):
         yield

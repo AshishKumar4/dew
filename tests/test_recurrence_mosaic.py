@@ -65,7 +65,7 @@ from test_recurrence_chunk import (
 )
 
 from dew.nn.kda import KimiDeltaAttention
-from dew.nn.kernels import generation, recurrence, recurrence_chunk
+from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
 from dew.nn.kernels.templates import assembled, mosaic, product, report, resources
@@ -364,7 +364,7 @@ def on_the_mainloop(hooks: recurrence.Hooks, case: str, dtype, forms: str = 'fas
             operands.query, operands.key, operands.value, operands.log_decay, operands.beta, operands.state,
             operands.starts)]
         launches = template.planned(*given, tiles=narrowest, family=family, starts=starts)
-        if max(launch.shared for launch in launches) > generation.shared_budget(template.Mosaic.launched()):
+        if max(launch.shared for launch in launches) > targets.shared_budget(template.Mosaic.launched()):
             return None
 
     def rule(given: Chunk, max_segments: int | None = None):
@@ -455,7 +455,7 @@ def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
         the_template_is_as_exact_as_fla(on, recorded_site(case, dtype), ('out', 'final'), label)
 
 
-UNSEEN = generation.GpuTarget("sm87", "NVIDIA Jetson AGX Orin", 163 * 1024, multiprocessors=16,
+UNSEEN = targets.GpuTarget("sm87", "NVIDIA Jetson AGX Orin", 163 * 1024, multiprocessors=16,
                               clock_hz=1.3e9, memory_bandwidth=204.8e9, host_links={})
 """A GPU the facts table names no row of: Jetson AGX Orin's Ampere (mma.sync's family), 163 KB of shared
 memory a block, 16 multiprocessors, its clock and its memory's bandwidth, as its device reports them."""
@@ -919,7 +919,7 @@ def test_a_refusal_under_the_remat_rung_reaches_the_route():
 
 
 def _model(launch: mainloop.Launch, family: mosaic.Family,
-           target: generation.GpuTarget | None = None) -> resources.RegisterModel:
+           target: targets.GpuTarget | None = None) -> resources.RegisterModel:
     """A launch's register model as the compile gate decides on it (`resources.register_model`,
     `kernel_compile.decisions`): its stated registers (`Launch.registers`) at its consumer roles
     (`Launch.consumers`, a walk's `Tiles.walkers`), by the bundle it issues by (`Launch.family`; the solve
@@ -936,7 +936,7 @@ def _model(launch: mainloop.Launch, family: mosaic.Family,
 
 
 def _models(launches: tuple[mainloop.Launch, ...], family: mosaic.Family,
-            target: generation.GpuTarget) -> dict[str, resources.RegisterModel]:
+            target: targets.GpuTarget) -> dict[str, resources.RegisterModel]:
     """Each kernel name's resource envelope across its launches, including backward recomputations."""
     combined: dict[str, mainloop.Launch] = {}
     for launch in launches:
@@ -1253,8 +1253,8 @@ def test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_de
     before it, not a newer one's (an A100's refuses sm_90a), so there the newer targets are the CPU suite's
     alone. A test a group of cases (`GATE_GROUPS`)."""
     if jax.default_backend() == 'gpu':
-        local = generation.capability(generation.device_generation())
-        if local is not None and local < generation.capability(target):
+        local = targets.capability(generation.device_generation())
+        if local is not None and local < targets.capability(target):
             pytest.skip(f"this host's ptxas builds for its {local} GPU and before, not {target}")
     failed = []
     # Each build's ladder its own (`kernel_compile.each_build`): a build that holds keeps its derived tiles.

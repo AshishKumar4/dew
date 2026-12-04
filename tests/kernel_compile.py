@@ -46,8 +46,9 @@ from dew import _cache
 from dew._builds import generation_builds
 from dew._devices import cuda_builds, nvidia_gpus
 from dew.nn.kernels import grouped_matmul, tuning
-from dew.nn.kernels.generation import TARGETS, assumed, capability, compile_only_gpus, gpu_target
+from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import kernel_calls, triton_kernels, unsynced_commits
+from dew.nn.kernels.targets import TARGETS, capability
 from dew.nn.kernels.templates import assembled, report, resources, sass
 
 MOSAIC_REFUSED = re.compile(r"smem_bytes=(\d+) > max_smem_bytes=\d+")
@@ -772,16 +773,16 @@ def gate_generations(dtype=jnp.bfloat16, *, stated: bool = False, scoped: bool =
     `stated`, `scoped` and `tpu`, as it asks `bundles.of`): one for each CUDA architecture Dew names a device
     of whose bundles serve the launch (`bundles.of` not None), the earliest named, so its launches are
     compiled on every family they run on (each architecture's multiprocessor and issuers,
-    `generation.architecture`), never on a typed list (a recurrence gate of sm80 and sm90 alone left seven
+    `targets.architecture`), never on a typed list (a recurrence gate of sm80 and sm90 alone left seven
     sm100 launches unseen). `needs(family, architecture)` is the
     typed fact a cell that is one family's by nature needs of it (an issuer, an instruction); every family's
     where None."""
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import targets
     from dew.nn.kernels.templates import bundles
 
     found: list[tuple[Any, str]] = []
-    for name in sorted((name for name in generation.TARGETS if capability(name) is not None), key=capability):
-        architecture = generation.architecture(name)
+    for name in sorted((name for name in targets.TARGETS if capability(name) is not None), key=capability):
+        architecture = targets.architecture(name)
         family = bundles.of(name, dtype, stated=stated, scoped=scoped, tpu=tpu)
         if family is None or any(architecture == seen for seen, _ in found):
             continue

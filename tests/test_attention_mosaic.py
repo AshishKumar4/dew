@@ -35,7 +35,7 @@ from test_attention_triton import (
     score_hooks,
 )
 
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
     assembled,
     attention as template,
@@ -222,7 +222,7 @@ def interpreted_on(request):
     _INTERPRETED.reset(token)
 
 
-def _device(interpret: bool, target: generation.GpuTarget | None = None):
+def _device(interpret: bool, target: targets.GpuTarget | None = None):
     """The device a site's launches are sized and run for: interpreted on the CPU, which has no instruction
     family of its own, `target`'s facts and bundles, run where the process places them (where None, the GPU
     the interpreted cell runs as, `INTERPRETED_ON`; `generation.assumed`'s `interpreted`); the process's own
@@ -230,7 +230,7 @@ def _device(interpret: bool, target: generation.GpuTarget | None = None):
     return _device_at(interpret, target or _INTERPRETED.get())
 
 
-def _device_at(interpret: bool, where: generation.GpuTarget | str):
+def _device_at(interpret: bool, where: targets.GpuTarget | str):
     """`_device` at `where`, resolved before an arm reads it: an arm a GPU's prepare compiles states what it
     computes (`truths_ahead.arm_role`), which a context variable it reads has no form of (row 12497)."""
     return generation.assumed(where, interpreted=True) if interpret else contextlib.nullcontext()
@@ -246,7 +246,7 @@ def _pinned(forward: attention_mosaic.Tiles | None = None,
 
 def _check_forward(call: str, dtype, shape, *, natural: bool, interpret: bool, width: int = 128,
                    value_width: int = 128, tiles: attention_mosaic.Tiles | None = None,
-                   training: template.Kept = template.Kept.NONE, target: generation.GpuTarget | None = None,
+                   training: template.Kept = template.Kept.NONE, target: targets.GpuTarget | None = None,
                    drop: bool = False, query_scale: float = 1.0, sinks: bool = False,
                    rounds: float | None = None):
     """The forward, or with `training` (what it keeps, `template.Kept`) the training forward's output, over
@@ -306,7 +306,7 @@ def _check_spans(label: str, spans: template.KeySpans | Callable[[], template.Ke
                  interpret: bool, backward: bool = False, form: str = "default", score: tuple = (),
                  gate: bool = False, dtype=jnp.bfloat16, natural: bool = False, seeds: int | None = None,
                  width: int = 64, param_rows: int | None = None, pins: tuple | None = None,
-                 target: generation.GpuTarget | None = None, routed: bool = True,
+                 target: targets.GpuTarget | None = None, routed: bool = True,
                  keys: int | None = None, precision: str | None = None):
     """The forward, or the backward in the form `form` names (`_backward_form`), over `spans` at `_form_tiles`
     (64 wide) under the score hooks `score` (`test_attention_triton.score_hooks`, their parameters and
@@ -475,7 +475,7 @@ def _check_call_form(case: str, *, interpret: bool, backward: bool = False, form
                  width=FORM_WIDTHS.get(form, 64), keys=keys)
 
 def _check_backward(call: str, shape, *, form: str | None, interpret: bool, keys: int | None = None,
-                    residuals_from=None, target: generation.GpuTarget | None = None,
+                    residuals_from=None, target: targets.GpuTarget | None = None,
                     config: attention_mosaic.BackwardTiles | None = None, width: int = 128,
                     value_width: int | None = None, spans: template.KeySpans | None = None,
                     drop: bool = False, kept: template.Kept = template.Kept.SPLIT, dtype=jnp.bfloat16):
@@ -747,7 +747,7 @@ def test_a_training_forwards_output_scales_exactly_with_its_values_however_large
 
 
 UNSEEN = {
-    "hopper-class": generation.GpuTarget("sm90", "Unmeasured Hopper-class GPU", shared_limit=180 * 1024,
+    "hopper-class": targets.GpuTarget("sm90", "Unmeasured Hopper-class GPU", shared_limit=180 * 1024,
                                          multiprocessors=78, clock_hz=1.6e9, memory_bandwidth=2.4e12,
                                          host_links={}),
 }
@@ -816,7 +816,7 @@ def test_a_run_refuses_a_kernel_whose_warpgroup_products_ptxas_serialized_as_a_s
 @pytest.mark.parametrize(("width", "value_width"), [(128, 64), (128, 128), (128, 256), (256, 256)])
 def test_the_derived_tiles_stage_within_a_hoppers_block(width, value_width, residuals):
     """On an H100 the forward's tiles derived from the facts (`MosaicForward.derived`) stage within its
-    block (`generation.shared_budget`), whatever the widths, the training forward's too (its anchored walk
+    block (`targets.shared_budget`), whatever the widths, the training forward's too (its anchored walk
     keeps no value row): no table's tile, which at heads 256 wide staged 320 KiB against its 227 (ledger
     1582); the anchored training forward of values 256 wide rewalks a block of its value columns a launch
     (`Tiles.relaunch_columns`, row 2526). Its registers are the assembler's to judge (`legal`)."""
@@ -826,7 +826,7 @@ def test_the_derived_tiles_stage_within_a_hoppers_block(width, value_width, resi
         derived = op.derived(ba, target)
         assert derived is not None
         assert op.legal(ba, derived, target)
-        assert op.staged_bytes(ba, derived, target) <= generation.shared_budget(target)
+        assert op.staged_bytes(ba, derived, target) <= targets.shared_budget(target)
 
 
 @pytest.mark.parametrize(("target", "width", "hooks", "queries"), [
