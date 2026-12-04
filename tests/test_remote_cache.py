@@ -88,34 +88,48 @@ def test_a_worker_keeps_the_cache_it_shares_unless_the_shared_cache_is_on(tmp_pa
 
 
 def test_a_collection_that_runs_no_test_fetches_no_bundle(cache_worker, tmp_path):
-    """A `pytest --collect-only` (ci.py's `collect`) runs no test, so it fetches no file's bundle. Train
-    459's 3.14 collect tasks restored the bundle of every file they imported, 602,483 programs and 6 GB
-    for 140 files on a Genoa host: 735 s of a collection that took 54 s without them, and the suite ended
-    with them. A run of the same file fetches its bundle."""
+    """Collection and a pooled judge never read or rewrite a draw bundle. A map of the same file does,
+    and its records still let the judge distinguish a passing site from a failing one."""
     import os
     import subprocess
     import sys
+    import xml.etree.ElementTree as ET
+
+    from check1_wire import DRAWS, POOL, RECORDS
 
     url, _, seen = cache_worker
     site = tmp_path / "test_site.py"
-    site.write_text("def test_one():\n    pass\n")
+    site.write_text('''import pytest
+from map_judge import sharded
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_total(extra):
+    pieces = sharded("sum", lambda start, stop: sum(range(start, stop)) + extra, units=3)
+    if pieces is not None:
+        assert sum(pieces) == 3
+''')
     tests = Path(__file__).resolve().parent
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tests), os.environ.get("PYTHONPATH", "")]),
            "DEW_XLA_CACHE_URL": url, "DEW_XLA_CACHE_TOKEN": "token", "JAX_PLATFORMS": "cpu",
            "JAX_COMPILATION_CACHE_DIR": str(tmp_path / "cache"), "JAX_ENABLE_COMPILATION_CACHE": "true"}
-    # The cache on, whether this suite runs cold or not (DEW_TEST_NO_CACHE turns JAX's off for its children).
-    env.pop("DEW_TEST_NO_CACHE", None)
+    for word in ("DEW_TEST_NO_CACHE", DRAWS, POOL, RECORDS):
+        env.pop(word, None)
+    pool = str(tmp_path / "records")
+    junit = tmp_path / "judgement.xml"
 
-    def fetched(*options: str) -> list[str]:
+    def fetched(*options: str, exit_code=0, **role: str) -> list[str]:
         seen.clear()
         command = [sys.executable, "-m", "pytest", "-q", "-p", "conftest", "-p", "no:cacheprovider", *options]
-        done = subprocess.run([*command, str(site)], cwd=tmp_path, env=env, capture_output=True, text=True,
-                              timeout=300)
-        assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+        done = subprocess.run([*command, str(site)], cwd=tmp_path, env={**env, **role}, capture_output=True,
+                              text=True, timeout=300)
+        assert done.returncode == exit_code, done.stdout[-2000:] + done.stderr[-2000:]
         return [path for path in seen if "/bundles/" in path]
 
     assert fetched("--collect-only") == []
-    assert fetched() != []
+    assert fetched(**{DRAWS: "0:3", RECORDS: pool})
+    assert not fetched(f"--junitxml={junit}", exit_code=1, **{POOL: pool})
+    cases = {case.get("name"): case.find("failure") is None for case in ET.parse(junit).iter("testcase")}
+    assert cases == {"test_total[0]": True, "test_total[1]": False}
 
 
 def test_an_unreachable_remote_only_slows_a_task_by_its_first_failed_requests(monkeypatch, tmp_path):
