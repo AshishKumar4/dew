@@ -44,7 +44,7 @@ from dew.algebra import windows
 from dew.nn import programs
 from dew.nn.decode_geometry import ungrouped_rows
 from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
-from dew.nn.kernels import generation, launches, selection, tuning
+from dew.nn.kernels import generation, launches, selection, targets, tuning
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     cost,
@@ -374,7 +374,7 @@ def _sector_bytes(shape: tuple[int, ...], used: tuple[int, ...], element_bytes: 
 
 
 def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacked: jax.ShapeDtypeStruct,
-                      queries: int, width: int, block: int, target: generation.GpuTarget,
+                      queries: int, width: int, block: int, target: targets.GpuTarget,
                       has_initial: bool = False, raw_scale: float | None = None, out_dtype=None,
                       out_heads: int | None = None, family: str | None = None,
                       output_mod: Callable | None = None, output_kinds: tuple[Kind, ...] = (),
@@ -500,7 +500,7 @@ def _triton_slot_steps(total_slices: int) -> float:
     return float(3 * -(-total_slices // width) * width)
 
 
-def priced_launch(launch: MergeLaunch, target: generation.GpuTarget) -> float | None:
+def priced_launch(launch: MergeLaunch, target: targets.GpuTarget) -> float | None:
     """The seconds of one native merge `launch` (`merge_launch`, the signature its execution launches) at its
     planned block (`_planned_block`), as that choice prices it (`cost.launch_seconds`: its programs' waves
     over the multiprocessors, each wave its programs' longest path), on the lowering, block and epilogue
@@ -530,14 +530,14 @@ def _candidate_blocks(width: int, total_slices: int) -> tuple[int, ...]:
 
 def _compute_planned_block(units: windows.Units, padded: jax.ShapeDtypeStruct,
                            stacked: jax.ShapeDtypeStruct, queries: int, width: int,
-                           target: generation.GpuTarget, has_initial: bool, raw_scale: float | None,
+                           target: targets.GpuTarget, has_initial: bool, raw_scale: float | None,
                            out_dtype, out_heads: int | None, output_mod: Callable | None,
                            output_kinds: tuple[Kind, ...],
                            output_specs: tuple[jax.ShapeDtypeStruct, ...], mosaic: bool, normalized: bool,
                            massless: bool) -> tuple[int, cost.Work, int]:
     _, slices, _, _, _ = padded.shape
     total_slices = slices + int(has_initial)
-    family = generation.family(target.generation) if mosaic else None
+    family = targets.family(target.generation) if mosaic else None
     blocks = _candidate_blocks(width, total_slices)
 
     candidates = {block: _launch_for_block(
@@ -555,7 +555,7 @@ def _compute_planned_block(units: windows.Units, padded: jax.ShapeDtypeStruct,
 
 
 def _planned_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacked: jax.ShapeDtypeStruct,
-                   queries: int, width: int, target: generation.GpuTarget, has_initial: bool = False,
+                   queries: int, width: int, target: targets.GpuTarget, has_initial: bool = False,
                    raw_scale: float | None = None, out_dtype=None, out_heads: int | None = None,
                    output_mod: Callable | None = None, output_kinds: tuple[Kind, ...] = (),
                    output_specs: tuple[jax.ShapeDtypeStruct, ...] = (), normalized: bool = False,
@@ -612,7 +612,7 @@ PLANNED_HELD = 256
 
 
 def _channel_block(units: algebra.Forward | windows.Units, padded: jax.ShapeDtypeStruct,
-                   stacked: jax.ShapeDtypeStruct, queries: int, width: int, target: generation.GpuTarget,
+                   stacked: jax.ShapeDtypeStruct, queries: int, width: int, target: targets.GpuTarget,
                    has_initial: bool = False, raw_scale: float | None = None, out_dtype=None,
                    out_heads: int | None = None) -> int:
     """The channels a program of `_kernel` merges for operands `padded` and `stacked` (`_launch`): of the
@@ -625,7 +625,7 @@ def _channel_block(units: algebra.Forward | windows.Units, padded: jax.ShapeDtyp
 
 
 def launch_work(units: algebra.Forward | windows.Units, padded: jax.ShapeDtypeStruct,
-                stacked: jax.ShapeDtypeStruct, queries: int, width: int, target: generation.GpuTarget,
+                stacked: jax.ShapeDtypeStruct, queries: int, width: int, target: targets.GpuTarget,
                 has_initial: bool = False, raw_scale: float | None = None, out_dtype=None,
                 out_heads: int | None = None, output_mod: Callable | None = None,
                 output_kinds: tuple[Kind, ...] = (),
@@ -653,7 +653,7 @@ against 14.5 us, fp16 K32768 d128 84.0 against 21.8), an A100's 1.4 to 3.9 times
 `generation.chosen(merge=...)` overrides (`_uses_mosaic`)."""
 
 
-def _uses_mosaic(target: generation.GpuTarget, output_mod: Callable | None = None, merge: str | None = None
+def _uses_mosaic(target: targets.GpuTarget, output_mod: Callable | None = None, merge: str | None = None
                  ) -> bool:
     """Whether `target` lowers `merged_padded` on Mosaic GPU (NVIDIA sm80+ instruction families) rather than
     the Pallas Triton launch, kept for pre-Ampere CUDA GPUs (`platform="cuda"`, row 9795) and, by default,
@@ -662,7 +662,7 @@ def _uses_mosaic(target: generation.GpuTarget, output_mod: Callable | None = Non
     (`selection.forced`, held in its parameters), names either on a Mosaic GPU family, as an A/B of the two
     does (row 12480: a held config's pin flipped it unseen; row 13170: the choice read as it lowered, past
     the block it was named in)."""
-    family = generation.family(target.generation)
+    family = targets.family(target.generation)
     if family is None or family == "tpu":
         return False
     default = "triton" if target.generation in MOSAIC_SLOWER and output_mod is None else "mosaic"
@@ -774,7 +774,7 @@ def _kernel(padded, stacked, *extra, units: windows.Units, queries: int, width: 
     out_specs = tuple(jax.ShapeDtypeStruct(arg.shape, arg.dtype) for arg in out_args)
     if _uses_mosaic(target, output_mod, merge):
         dtype = None if out_dtype is None else jnp.dtype(out_dtype)
-        family = generation.family(target.generation) or "mma.sync"
+        family = targets.family(target.generation) or "mma.sync"
         out_dtypes = tuple(kept_dtype(arg.dtype) for arg in out_args)
         return MergedPadded(
             units=units, queries=queries, width=width, raw_scale=raw_scale, out_dtype=dtype,

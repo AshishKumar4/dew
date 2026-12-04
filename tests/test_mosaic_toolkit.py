@@ -18,7 +18,7 @@ from jax.sharding import Mesh
 from kernel_compile import gate_generations, stated_outputs
 from reference_error import ahead_arm, equations
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import (
     across,
     bundles,
@@ -1351,7 +1351,7 @@ def test_a_row_shift_takes_each_row_from_its_groups_row_shift_up(shift):
 
 @pytest.mark.gpu(reason="compiles a launch under each lowering semantics and runs it on this GPU")
 @pytest.mark.generations("sm90", "sm100")
-@pytest.mark.skipif(not here().startswith("sm") or not generation.architecture(here()).tma,
+@pytest.mark.skipif(not here().startswith("sm") or not targets.architecture(here()).tma,
                     reason="copies its tiles out by TMA, which a GPU before Hopper has none of (row 10697: "
                            "an A100's compile of it aborted its file's process)")
 @pytest.mark.parametrize("semantics", [plgpu.LoweringSemantics.Lane, plgpu.LoweringSemantics.Warpgroup],

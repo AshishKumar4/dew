@@ -32,7 +32,7 @@ from jax._src.interpreters import partial_eval
 from jax.experimental import pallas as pl
 
 from dew.nn.float_bits import TWO_FACTOR_REACH
-from dew.nn.kernels import generation, launches
+from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     across,
     after_walk,
@@ -367,7 +367,7 @@ def _plain_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
 
 def rewalks_in_place(family: mosaic.Family, query, value, *, masked: bool = False,
                      has_output_mod: bool = False, in_key: bool = False,
-                     target: generation.GpuTarget | None = None) -> bool:
+                     target: targets.GpuTarget | None = None) -> bool:
     """Whether an inference forward walk's natural rewalk runs in place (`masked=True`, rows 10677, 11852):
     shared by `_plain_walk` and `MosaicForward._relaunched` so emission and register planning agree."""
     if not family.rewalks or in_key:

@@ -138,7 +138,7 @@ def named(role: str, inputs) -> str:
 @dataclasses.dataclass
 class CompiledTruths:
     """A store of check-1 sites' float64 programs compiled ahead (`compiled_truths`): `prepare`, whether this
-    process compiles them (for `target`, a GPU's facts, `dew.nn.kernels.generation.GpuTarget`; None for its
+    process compiles them (for `target`, a GPU's facts, `dew.nn.kernels.targets.GpuTarget`; None for its
     own devices) or reads them, at `stamp`."""
 
     directory: Path

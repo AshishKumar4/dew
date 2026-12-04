@@ -1,5 +1,5 @@
 """The mma.sync instruction family's bundle (Ampere and its consumer kin, sm80 to sm89 and consumer
-Blackwell; `generation.family` 'mma.sync') for the templates' Mosaic mainloops (`mosaic.Family`): one
+Blackwell; `targets.family` 'mma.sync') for the templates' Mosaic mainloops (`mosaic.Family`): one
 warpgroup a program, its operand tiles streamed into shared memory by its own cp.async walk (`_streamed`),
 read into registers in the MMA layouts (ldmatrix), and multiplied synchronously (mma.sync) into an
 accumulator the walk carries in registers. An accumulator's value is the next product's left operand in

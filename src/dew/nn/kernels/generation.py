@@ -24,15 +24,13 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from dew.nn.kernels.targets import (
-    TARGETS as TARGETS,
-    Architecture as Architecture,
-    Frozen as Frozen,
-    GpuTarget as GpuTarget,
-    architecture as architecture,
-    capability as capability,
-    family as family,
-    shared_budget as shared_budget,
-    tpu as tpu,
+    TARGETS,
+    Architecture,
+    GpuTarget,
+    architecture,
+    capability,
+    shared_budget,
+    tpu,
 )
 
 if TYPE_CHECKING:

@@ -37,7 +37,7 @@ from test_recurrence_mosaic import (
 )
 
 from dew.nn.backbones.decoder_block import RematPolicy
-from dew.nn.kernels import generation, recurrence
+from dew.nn.kernels import generation, recurrence, targets
 from dew.nn.kernels.recurrence_chunk import Chunk
 from dew.nn.kernels.templates import bundles
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward, template
@@ -223,7 +223,7 @@ def walked_launches(given: Chunk, target, common: dict) -> dict[str, mainloop.La
     """The `WALKED` launches of the call `a_walked_value_row_trains_as_whole_rows_do` runs over `given`'s
     operands at its `common` forms, planned (`template.planned`) at `target`'s facts (a generation's, or a
     target's own), by name."""
-    facts = target if isinstance(target, generation.GpuTarget) else generation.gpu_target(target)
+    facts = target if isinstance(target, targets.GpuTarget) else generation.gpu_target(target)
     operands = (given.query, given.key, given.value, given.log_decay, given.beta, given.state)
     shapes = [None if x is None else jax.ShapeDtypeStruct(x.shape, x.dtype) for x in operands]
     forms = {name: value for name, value in common.items() if name != 'interpret'}
@@ -252,7 +252,7 @@ def a_walked_value_row_trains_as_whole_rows_do(bundled: str, walked, whole) -> N
     walking, taking = walked_launches(sample, walked, common), walked_launches(sample, whole, common)
     for name, launch in walking.items():
         assert launch.resident > 0 and launch.step_bytes < taking[name].step_bytes, (launch, taking[name])
-    facts = walked if isinstance(walked, generation.GpuTarget) else generation.gpu_target(walked)
+    facts = walked if isinstance(walked, targets.GpuTarget) else generation.gpu_target(walked)
     fewer = facts.multiprocessors < generation.gpu_target(whole).multiprocessors
     if not bundle.operands_in_registers and fewer:
         values = 'recurrence_key_values_back'

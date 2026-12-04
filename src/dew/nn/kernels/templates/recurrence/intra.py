@@ -19,7 +19,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, memref
 
-from dew.nn.kernels import generation, recurrence_algebra as algebra
+from dew.nn.kernels import recurrence_algebra as algebra, targets
 from dew.nn.kernels.templates import (
     bundles,
     gathered,
@@ -306,7 +306,7 @@ def _running(call: Call) -> bool:
     _, scope, _, _ = shared_allocation(call, stream_blocks(decays=((rows, keys), gates)),
                                        _prefix_staging(chunk, keys, running=True), {}, issues=False,
                                        swizzles=_plain_decays(running=True))
-    return resources.shared_bytes(call.family, scope(1)) <= generation.shared_budget(call.target)
+    return resources.shared_bytes(call.family, scope(1)) <= targets.shared_budget(call.target)
 
 
 def _prefix_staging(chunk: int, keys: int, *, running: bool) -> tuple:

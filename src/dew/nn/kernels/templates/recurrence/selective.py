@@ -28,7 +28,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew._devices import deterministic_ops_requested
 from dew.nn import derivatives
-from dew.nn.kernels import generation, launches, recurrence_algebra as algebra, tuning
+from dew.nn.kernels import generation, launches, recurrence_algebra as algebra, targets, tuning
 from dew.nn.kernels.chunked_launch import Forked, zero_padded
 from dew.nn.kernels.templates import base, mosaic, report, resources, scan as block_scan, swizzling
 from dew.nn.kernels.templates.axes import whole
@@ -372,7 +372,7 @@ def forward_registers(positions: int, *, packed: bool = False) -> int:
     return vectors * positions + sum(FORWARD_SCALARS.values()) + resources.CONTROL_REGISTERS
 
 
-def forward_programs(positions: int, target: generation.GpuTarget, *, packed: bool = False) -> int:
+def forward_programs(positions: int, target: targets.GpuTarget, *, packed: bool = False) -> int:
     """Resident programs per multiprocessor for `blocked_forward` at `positions` tokens a thread."""
     return max(1, backward_programs(forward_registers(positions, packed=packed), target))
 
@@ -528,7 +528,7 @@ def backward_registers(positions: int, *, forked: bool = False) -> int:
     return vectors * positions + sum(BACKWARD_SCALARS.values()) + resources.CONTROL_REGISTERS
 
 
-def backward_programs(registers: int, target: generation.GpuTarget) -> int:
+def backward_programs(registers: int, target: targets.GpuTarget) -> int:
     """The programs of the backward, one warpgroup and no producer, a multiprocessor of `target` holds at once
     at `registers` a thread: the shared planner's residency (`resources.RegisterModel.resident`) within its
     resident threads."""
@@ -539,14 +539,14 @@ def backward_programs(registers: int, target: generation.GpuTarget) -> int:
     return model.resident(registers)
 
 
-def backward_plan(target: generation.GpuTarget, *, forked: bool = False) -> tuple[int, int]:
+def backward_plan(target: targets.GpuTarget, *, forked: bool = False) -> tuple[int, int]:
     """The backward's tokens a thread and the programs a multiprocessor holds of it at their registers
     (`backward_registers`, `backward_programs`), which its compile caps a thread's registers at
     (`mosaic.compiler_params`' `resident`): the first of `backward_plans`."""
     return backward_plans(target, forked=forked)[0]
 
 
-def backward_plans(target: generation.GpuTarget, *, forked: bool = False) -> list[tuple[int, int]]:
+def backward_plans(target: targets.GpuTarget, *, forked: bool = False) -> list[tuple[int, int]]:
     """The backward's plans (`backward_fits`), fastest first: of the token counts whose registers a thread
     holds, the dependent steps a token, its own two and its block's scans' `2 * SCAN_STEPS` shared by the
     thread's tokens, across the programs a multiprocessor holds at once, ties to more programs (a family
@@ -562,7 +562,7 @@ def backward_plans(target: generation.GpuTarget, *, forked: bool = False) -> lis
     return sorted(backward_fits(target, forked=forked), key=steps)
 
 
-def backward_fits(target: generation.GpuTarget, *, forked: bool = False) -> list[tuple[int, int]]:
+def backward_fits(target: targets.GpuTarget, *, forked: bool = False) -> list[tuple[int, int]]:
     """Each backward token count a thread of `target` holds the registers of, from one doubling
     (`backward_registers`), with the programs a multiprocessor holds of it (`backward_programs`), those
     holding one at least: the plans `backward_plans` ranks and the tuner times (`Selective.neighbours`)."""
@@ -1141,7 +1141,7 @@ class Selective(base.Template[Tiles]):
                               interpret=interpret, plan=(config.positions, config.resident),
                               forked=forked, blocked=config.blocked), None
 
-    def derived(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> Tiles | None:
+    def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Tiles | None:
         """The call's config on `target`: the backward's tokens a thread and residency, its register model's
         fastest plan a compile has not found spilling (`backward_plans`, `report.refused_at`; None where none
         holds): stepped down to half its tokens, an A100's Mamba-1 2.8B training ran 4 tokens at four
@@ -1157,7 +1157,7 @@ class Selective(base.Template[Tiles]):
         chunk, length = CHUNK, ba.arguments["x"].shape[1]
         padded = whole(length, CHUNK)
         while (2 * chunk <= block_scan.THREADS and padded % (2 * chunk) == 0 and self.staged_bytes(
-                ba, Tiles(2 * chunk, *plans[0]), facts) <= generation.shared_budget(facts)):
+                ba, Tiles(2 * chunk, *plans[0]), facts) <= targets.shared_budget(facts)):
             chunk *= 2
         # A launch whose compile found a kernel spilling steps the plan that sets that kernel's registers: the
         # backward's. The forward's registers no tile sets (its chunk's loop is rolled, `UNROLLED`), so a
@@ -1190,17 +1190,17 @@ class Selective(base.Template[Tiles]):
         return [tiles for tiles in (*stepped, *fewer, *chunks, *blocked) if tiles.resident >= 1]
 
     @staticmethod
-    def _facts(ba: tokamax.BoundArguments, target: generation.GpuTarget) -> generation.GpuTarget:
+    def _facts(ba: tokamax.BoundArguments, target: targets.GpuTarget) -> targets.GpuTarget:
         """The facts a call's launches run by: `target`'s, interpreted the interpreted target's
         (`generation.interpreted_target`)."""
         interpreted = ba.arguments.get("interpret", False)
         return generation.interpreted_target() if interpreted else target
 
-    def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> bool:
+    def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
         return (not config.blocked or ba.arguments.get('forked') is None) and super().legal(
             ba, config, self._facts(ba, target))
 
-    def proposes(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget, *,
+    def proposes(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                  held: Callable[[], bool] | None = None) -> bool:
         """`Template.proposes` under the facts the call's launches run by (`_facts`), as `legal` reads
         them: an interpreted call's register model under the interpreted target's, where the device's ran it
@@ -1215,7 +1215,7 @@ class Selective(base.Template[Tiles]):
         """A thread's share of a multiprocessor's registers at the config's residency."""
         return resources.entry_registers(1, config.resident)
 
-    def staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> int:
+    def staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> int:
         """The shared memory of the config's launches, as the toolkit counts a program's
         (`resources.shared_bytes`), the larger of them: the forward's at its chunk (`forward_allocations`)
         and the backward's at its block (`backward_scratch`, no reduction across warps), each what its
@@ -1234,7 +1234,7 @@ class Selective(base.Template[Tiles]):
                                    forked=arguments.get("forked") is not None, blocked=config.blocked)
         return max(forward, resources.shared_bytes(family, resources.Scope(program=scratch, reduces=False)))
 
-    def eligible(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
+    def eligible(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         """Whether a bundle of the template claims the call's GPU (interpreted, the interpreted bundle)."""
         from dew.nn.kernels.templates import bundles
 

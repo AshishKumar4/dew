@@ -10,7 +10,7 @@ import pytest
 from test_algebra_program import written_price
 
 from dew.algebra import cost, program, setting, terms
-from dew.nn.kernels import generation
+from dew.nn.kernels import targets
 from dew.nn.kernels.templates import cost as kernel_cost
 
 
@@ -20,7 +20,7 @@ def test_an_fp32_product_on_a_tpu_is_its_matrix_units_bf16_passes(target_name):
     the default precision, three at HIGH, six at HIGHEST), a bf16 product's work that many times, all of it
     work the TPU's rates price (row 7201: counted as CUDA-core operations, which a TPU states no rate of,
     every product of a scan's chunk forms priced at nothing)."""
-    tpu = generation.TARGETS[target_name]
+    tpu = targets.TARGETS[target_name]
 
     def work(dtype, precision):
         with program.passes(target=target_name):
@@ -37,7 +37,7 @@ def test_device_memory_is_priced_at_the_parts_measured_stream():
     """A GPU's device-memory bytes are priced at its part's measured stream (`GpuTarget.part`,
     tools/device_facts.py's plateau), whatever bandwidth its memory clock and bus state, which no transfer
     reaches; a part no one measured, at its clocks' (row 3612)."""
-    hopper = generation.TARGETS["sm90"]
+    hopper = targets.TARGETS["sm90"]
 
     def memory_rate(device_kind, clocked):
         target = dataclasses.replace(hopper, device_kind=device_kind, memory_bandwidth=clocked)
@@ -87,6 +87,6 @@ def _priced(fn, *shapes, schedule=None):
     where none is given) and its traced program."""
     traced = jax.make_jaxpr(fn)(*(jnp.ones(shape, jnp.float32) for shape in shapes))
     region = terms.region(traced)
-    return written_price(region, schedule or cost.fused(generation.TARGETS["sm90"])), traced
+    return written_price(region, schedule or cost.fused(targets.TARGETS["sm90"])), traced
 
 
