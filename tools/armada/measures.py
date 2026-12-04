@@ -23,6 +23,23 @@ def measured(recorded: dict | None) -> TypeGuard[dict]:
     return recorded is not None and recorded.get("depends") is not None and recorded.get("peak") is not None
 
 
+def carried_needs() -> dict[str, tuple[float, float]]:
+    """Per-file process and child-inclusive byte floors the tier scheduler used for this job.
+
+    The scheduler can have measurements from another node of this class that the GPU worker cannot
+    read from its local store. A missing measurement leaves the lane's existing estimator unchanged.
+    """
+    value = os.environ.get("DEW_GPU_UNIT_NEEDS")
+    if not value:
+        return {}
+    floors: dict[str, tuple[float, float]] = {}
+    for file, (pool, total) in json.loads(value).items():
+        if not (0 <= pool <= total and math.isfinite(total)):
+            raise ValueError(f"invalid GPU pool or total reservation for {file}: {(pool, total)}")
+        floors[file] = float(pool), float(total)
+    return floors
+
+
 def gpu_needs(recorded: dict | None, budget: float, least: float = 0.0) -> tuple[float, float]:
     """The GPU share a test file's process is given, as `XLA_PYTHON_CLIENT_MEM_FRACTION` of it, and what
     the file holds with its children, by its last run's `recorded` peak (tools/armada/executed.py's
@@ -34,7 +51,9 @@ def gpu_needs(recorded: dict | None, budget: float, least: float = 0.0) -> tuple
     if not measured(recorded):
         return budget, budget
     factor, slack = GPU_HEADROOM
-    share = min(max(recorded["peak"] * factor + slack, least), budget)
+    # BFC can have enough free bytes in aggregate but no region large enough for its next allocation.
+    # Never shrink below an arena which actually held a successful run to size it from live tensors alone.
+    share = min(max(recorded["peak"] * factor + slack, recorded.get("arena") or 0, least), budget)
     return share, min(share * (1 + recorded.get("shares", 0)) + recorded.get("pools", 0), budget)
 
 
