@@ -774,7 +774,7 @@ def counting(*args, **kwargs):
 
 def second(found):
     [(build, run)] = found[0]["builds"].items()
-    kernels = [[kernel["kernel"], kernel["registers"], kernel["spills"], kernel["cap"]]
+    kernels = [[kernel["kernel"], kernel["registers"], kernel["spilled"], kernel["cap"]]
                for kernel in run["kernels"]]
     return {"build": build, "lowered": run["lowered"], "first": found[0]["lowered"], "same": "same" in run,
             "certifications": run["certifications"], "kernels": kernels, "models": run["stated_models"],
@@ -798,7 +798,7 @@ with report.refusals():
         made = remade(self, module, binary)
         if made.kind == "mosaic_gpu" and module is not None and module in (planted or {module}):
             planted.add(module)
-            return dataclasses.replace(made, spills=64)
+            return dataclasses.replace(made, spilled=64)
         return made
 
     kc._Rebuilt._assembled = refusing
