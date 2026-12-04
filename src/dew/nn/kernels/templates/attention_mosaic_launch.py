@@ -465,23 +465,23 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                      and registers + 2 * family.row_registers(block_q, jnp.int32)
                      <= family.registers(consumers)))
     # A program a multiprocessor (`_persisted`) wherever its walk takes it, unless its pin says not
-    # (`Tiles.persistent`).
+    # (`Tiles.persistent`): its `programs`, None where its grid is a program a tile.
     multiprocessors = generation.gpu_target().multiprocessors
-    persistent = tiles.persistent is not False and multiprocessors is not None and persists(
+    programs = multiprocessors if tiles.persistent is not False and multiprocessors is not None and persists(
         program, peaks=peaks, training=training, certified=certified, decides=decides, flags=flags,
         splits=splits, page=page, into=read.into, walk_rows=walk_rows, spans=read.spans,
         coded=fwd._codes_of(key, read.hooked.scales) is not None, relayed=layout.relays,
         riding_keys=bool(riding(family, kinds, "keys")),
-        turns=not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns))
+        turns=not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)) else None
     body = _launch_body(program, layout, spec, hooks, heads=heads, kv_heads=kv_heads, group=group, page=page,
                         batch=batch, queries=queries, kinds=kinds, peaks=peaks, training=training,
                         finishes=finishes, certified=certified, interpret=interpret, value_width=value_width,
-                        joined=joined, segmented=segmented, persistent=persistent)
+                        joined=joined, segmented=segmented, persistent=programs is not None)
     entry = functools.partial(_entry, program, layout, body, (scoped, rings, after, products),
                               queries=queries, walk_rows=walk_rows)
     grid, grid_names = (heads, batch, queries // pair * splits), ("heads", "batch", "q_tiles")
-    if persistent:
-        grid, grid_names = (min(math.prod(grid), multiprocessors),), ("tiles",)
+    if programs is not None:
+        grid, grid_names = (min(math.prod(grid), programs),), ("tiles",)
     # Its walk's whole tiles a loop apart from its masked ones where its plain inference walk segments them
     # (the consumer's `walked`: `_Program.segmented` of a causal call's `forward_whole_run`; a peak walk's,
     # a decided one's and a certified one's walk theirs whole), stated so; a persistent launch's tiles one
@@ -489,9 +489,9 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     cost, model = _launch_flops(spec, family, query, keys_count, value_width, tiles, peaks=peaks,
                                 training=training, counted=counted, shared_by=shared_by, splits=splits,
                                 segmented=(segmented and not (training or peaks or decides or certified
-                                                              or persistent)
+                                                              or programs is not None)
                                            and not program.ahead and spec.form == "causal"), parts=parts,
-                                programs=grid[0] if persistent else None)
+                                programs=grid[0] if programs is not None else None)
     reduced = reducing(family, consumers, hook_reduces(hooks) or hooks.output.fn is not None,
                        # A decided walk's second, scaled, reads its keys' magnitudes in the kernel too.
                        magnitudes=(spec.headroom or decides) and not peaks and read.hooked.magnitudes is None,

@@ -1,4 +1,4 @@
-"""The template's grouped products of quantized formats (`grouped_matmul.MosaicGmm`'s and `MosaicTgmm`'s
+"""The template's grouped products of quantized formats (`grouped_mosaic.MosaicGmm`'s and `MosaicTgmm`'s
 specializations): an NVFP4 matrix's packed words and a word-packed one's decoded in the walk
 (`MosaicPackedGmm`, `MosaicWordPackedGmm`), and a product whose rows' and matrix's scales its walk applies a
 step at a time
@@ -16,7 +16,7 @@ import jax.numpy as jnp
 from . import generation
 from .formats import Bf16Window, TernaryWeights
 from .grouped_launch import INTERPRETED
-from .grouped_matmul import MosaicGmm, MosaicTgmm, _beside, _stored_dtypes
+from .grouped_mosaic import MosaicGmm, MosaicTgmm, _beside, _stored_dtypes
 from .templates.gemm import packed, tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import NVFP4, SCALE_DEPTH
