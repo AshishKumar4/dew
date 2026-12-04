@@ -28,8 +28,9 @@ def test_a_file_url_opens_the_filesystem_store_and_it_answers_as_the_worker_does
     store.delete("records/a")
     # A read of a key with none leaves an empty directory (`newest`), which is no key.
     assert store.get("records/a") is None and list(store.keys("records/")) == ["b/c"]
-    with pytest.raises(ValueError, match="no key"):
-        store.get("records/../x")
+    with pytest.raises(ValueError):
+        store.put("records/../x", b"escape")
+    assert store.get("x") is None
 
 
 def test_a_conditional_write_holds_only_on_its_etag_and_a_late_or_replayed_one_never_lands(tmp_path):
@@ -65,7 +66,8 @@ def raced(root: str, writer: int, rounds: int, out: str) -> None:
                                body=json.dumps({"epoch": name}).encode()):
                 won.append((int(tag.strip('"')) + 1 if tag else 1, name))
         except r2.Conflict:
-            pass
+            with store.request("HEAD", "epochs/row") as current:
+                assert int(current.headers["ETag"].strip('"')) > (int(tag.strip('"')) if tag else 0)
     with open(out, "w") as written:
         json.dump(won, written)
 

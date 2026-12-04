@@ -4,10 +4,9 @@
 
 with tools/armada on the path, as `ci.py task --split=G/N` runs it. Every
 container collects the same tests and cuts them as the plan cut the file's
-recorded ones (`session.planned`: by the cut main's CI last ran it as,
-tests/test_cuts.json, while it holds N groups; else `session.cut`, in node-id
-order, each weighing its time in tests/test_durations.json, those marked with
-one shared setup one weight, `session.SHARED_SETUP`, into N runs of consecutive
+recorded ones (`session.planned`: `session.cut`, in node-id order, each
+weighing its time in tests/test_durations.json, those marked with one shared
+setup one weight, `session.SHARED_SETUP`, into N runs of consecutive
 tests whose heaviest is as light as N runs can be; a recorded test the file no
 longer defines is no part of it, `session.standing`), each recorded test kept in its planned group and a test
 the record lacks spread across them (`session.kept`). This keeps the Gth group

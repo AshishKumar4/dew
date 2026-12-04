@@ -182,8 +182,8 @@ def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_wai
     `<test>.draws-<start>-<stop>`, and one judge waiting on them by their names, whose row is the site's,
     `<file>#<test>`; the file's own row sets the site aside, weighed and cut without its seconds. A map
     task weighs what armada measured it at, else its units at the rate of the site's measured map tasks,
-    else the target; the judge, its row's pooling as armada measured it, else the target; a cold plan adds
-    what a cold task pays to each."""
+    else the target; the judge, its row's pooling as armada measured it, else the target; a cold plan weighs
+    them alike, the fleet's measure being of the runs as they ran."""
     site_checkout(tmp_path, site)
     entries = [entry for entry in ci.plan(30.0, {}) if entry["python"] == "3.12"]
     check1 = site is SITE
@@ -207,7 +207,7 @@ def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_wai
     assert weighed[ci.site_task("3.12", "tests/test_site.py", "test_site")] == 3.0
     monkeypatch.setenv("DEW_TEST_CACHE", "off")
     cold = {entry["name"]: entry["weight"] for entry in ci.plan(30.0, {}) if entry["python"] == "3.12"}
-    assert [cold[name] for name in names] == [30.0 + ci.COLD_SECONDS] * len(spans)
+    assert [cold[name] for name in names] == [30.0] * len(spans)
 
 
 def test_a_sites_unmeasured_map_tasks_weigh_its_measured_ones_rate_not_a_record_of_its_judge(ci, tmp_path):
@@ -255,6 +255,52 @@ def test_a_sites_map_tasks_hold_as_many_units_as_two_targets_hold_at_its_measure
           for start in range(4, 20, 3))]
     # 4 seeds in 4 s: the later stage's 16 fit one task within two targets, twice the declared 8.
     assert [split for split, _, _ in maps(30.0, 4.0)] == ["test_site.draws-0-4", "test_site.draws-4-20"]
+
+
+def test_no_task_of_a_plan_is_weighed_past_the_wall_caps_budget(ci, tmp_path):
+    """No task runs past 15 minutes of wall (`session.WALL_CAP`, the owner's rule), so no task's estimate
+    passes `WALL_FILL` of it: a site's map task holds no more of its draws than the budget, where two targets
+    of draws passed the cap (829caf4ff's cold suite: test_linear_attention's draws 80-120, weighed 828 s, ran
+    1,003 s); and light files are packed into as many tasks as hold each within the target, where the fewest
+    their seconds fill put one past it (an eleven-file task weighed under 600 s ran 1,320 s)."""
+    site_checkout(tmp_path)
+    light = {f"3.12:tests/test_{name}.py" for name in "abc"}
+    written(tmp_path, {f"test_{name}.py": "def test_it():\n    pass\n" for name in "abc"})
+    first = ci.site_task("3.12", "tests/test_site.py", "test_site", (0, 4))
+    # 4 seeds in 400 s, 100 s a seed: two targets of 600 s would hold the later stage's 12 in one task.
+    timings = {"rows": {first: 400.0}, "files": dict.fromkeys(light, 60.0)}
+
+    def weights(target: float, rows: set[str] | None = None) -> list[float]:
+        """The 3.12 map tasks' weights, or those of the tasks holding one of `rows`."""
+        return [entry["weight"] for entry in ci.plan(target, timings) if entry["python"] == "3.12"
+                and (".draws-" in entry["split"] if rows is None else set(entry.get("rows", ())) & rows)]
+
+    assert max(weights(600.0)) <= ci.session.WALL_CAP * ci.session.WALL_FILL
+    # Three files of 60 s beside the site's own light test (1 s) at a 100 s target: two tasks would hold one
+    # of 120 s, so three, none past it.
+    packed = weights(100.0, light)
+    assert len(packed) == 3 and max(packed) <= 100.0
+
+
+def test_a_file_cut_finer_than_its_measured_seconds_need_is_cut_afresh(ci, tmp_path):
+    """A file its rows measured at a cut more than twice as fine as its seconds need is cut afresh into the
+    fewest groups the target holds, each its share of those seconds (`cuts.split`): every group of the old
+    cut paid its setup again (829caf4ff's cold suite: 3,401 groups ran a median 26 to 70 s against a 240 s
+    target); a cut within twice what it needs is kept, its groups' compiled programs cached under it."""
+    written(tmp_path, {"test_heavy.py": "".join(f"def test_{index}():\n    pass\n" for index in range(12))})
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
+        {f"tests/test_heavy.py::test_{index}": [10.0, None, 0] for index in range(12)}))
+    interpreter(tmp_path, "3.12")
+
+    def groups(count: int, each: float) -> list[float]:
+        rows = {f"3.12:tests/test_heavy.py#{group}/{count}": each for group in range(1, count + 1)}
+        return [entry["weight"] for entry in ci.plan(100.0, {"rows": rows}) if entry["python"] == "3.12"
+                and entry["split"].endswith(tuple(f"/{n}" for n in range(1, 13)))]
+
+    # Twelve groups of 20 s, 240 s in all at a 100 s target: three groups of 80 s.
+    assert groups(12, 20.0) == [80.0] * 3
+    # Four groups of 60 s: within twice the three its seconds need, kept.
+    assert len(groups(4, 60.0)) == 4
 
 
 def test_a_sites_map_tasks_are_cut_by_their_setup_and_draws_apart_never_task_seconds_over_units(ci, tmp_path):
