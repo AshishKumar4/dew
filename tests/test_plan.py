@@ -1016,3 +1016,28 @@ def test_a_fit_whose_step_fits_only_recomputing_searches_it_once_and_compiles_it
         order = [None, *(remat_record(policy) for policy in DECODER_REMAT[1:])]
         assert all(order.index(probe["remat"]) <= order.index(trainer.plan["remat"]) for probe in probes), (
             [probe["remat"] for probe in probes])
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_the_executable_a_profile_replaces_goes_with_its_program(earlier):
+    """Under AutoPGLE a profile of the admitted step's runs compiles its program again, and the run keeps
+    the guided executable alone: once the compile returns, the one the plan was admitted with is freed
+    and the backend holds as many executables as it did with that one alive, though JAX keeps every
+    executable it compiled of a program while the program's lowering lives. A handoff that kept the
+    admitted executable, or kept both, would hold one more. Where an `earlier` trainer of the same program
+    compiled the unguided step and was dropped, its executable goes with it: nothing the earlier trainer
+    kept holds it alive beside the guided one (rows 7988, 8293: three steps live where two were, on a GH200;
+    row 12131: no executable held past its run)."""
+    if earlier:
+        trained(lm(), steps=0)
+        gc.collect()
+    with autopgle(2):
+        trainer = lm()
+        state, trials = stepped(trainer, trials=functools.partial(Handed, batch=BATCH, profile=COST))
+    assert trainer.plan["pgle"] == {"runs": 2, "bytes": len(COST)}
+    assert trials.unguided is not None and trials.unguided() is None
+    live = live_executables()
+    # Nothing live past what the trial held with the admitted step alive: the earlier trainer's, which no
+    # store keeps (row 12131), may be freed with the unguided lowering the two shared.
+    assert not live - trials.live and int(state.step) == 3, (live - trials.live, trials.live - live,
+                                                              holding(live - trials.live))

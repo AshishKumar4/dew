@@ -21,11 +21,13 @@ import pytest
 import selection_margins
 from flax import linen as nn
 from model_support import largest_difference, stacked, unrolled
-from reference_error import assert_as_exact, dew_path
+from reference_error import as_given, assert_as_exact, dew_path, without_ynn
 
-from dew.distributed.placement import MeshSpec
+from dew.distributed.batches import shard_batch
+from dew.distributed.placement import Layout, MeshSpec
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import REMAT_POLICIES
+from dew.nn.sharding import pipeline_microbatches
 from dew.objectives.base import Step, model_rngs
 from dew.objectives.lm import LMObjective
 from dew.objectives.routing import ExpertBalance
@@ -178,11 +180,13 @@ def committed(step):
     pytest.param("mla", False, id="mla-False", marks=pytest.mark.check1_shards(
         seeds=8, per_task=40, conditioning=256, conditioning_per_task=128)),
     pytest.param("sparse", False, id="sparse-False"),
+    pytest.param("shared", False, id="shared-False"),
     pytest.param("shared", True, id="shared-True", marks=pytest.mark.check1_shards(
         seeds=8, per_task=40, conditioning=256, conditioning_per_task=128))])
 def test_recomputed_blocks_train_the_same_model(shape, scan):
     """`assert_recomputed_blocks_train_the_same_model` over the blocks that went red in CI (Nov 6 to Dec 3)
-    but the scanned AltUp and latent-attention ones, whose sized seeds run as map tasks of their own
+    or a ledger row cites (the plain shared block: rows 5425, 5617) but the scanned AltUp and latent-attention
+    ones, whose sized seeds run as map tasks of their own
     (`test_a_recomputed_scanned_altup_block_trains_the_same_model`,
     `test_a_recomputed_scanned_latent_attention_block_trains_the_same_model`)."""
     assert_recomputed_blocks_train_the_same_model(shape, scan=scan)
@@ -300,12 +304,11 @@ POLICY_CONDITIONING = 512
 under the high-level calls' rounding rule)."""
 
 
-# Every policy and both stacks went red at once (Nov 6 to Dec 3): one event, each policy run once, the
-# stacks in turn.
-@pytest.mark.parametrize(("policy", "scan"), [(name, bool(index % 2)) for index, name in enumerate(NAMED)
-                                              if (name, bool(index % 2)) != WEIGHED_POLICY])
+@pytest.mark.parametrize(("policy", "scan"), [(name, scan) for name in NAMED for scan in (False, True)
+                                              if (name, scan) != WEIGHED_POLICY])
 def test_named_policies_train_the_same_model_as_full(policy, scan):
-    """`assert_policy_trains_the_same_model_as_full` over every named policy but `WEIGHED_POLICY`."""
+    """`assert_policy_trains_the_same_model_as_full` over every named policy, plain and scanned (each went
+    red in CI), but `WEIGHED_POLICY`."""
     assert_policy_trains_the_same_model_as_full(policy, scan)
 
 
@@ -359,3 +362,47 @@ def test_a_recomputed_steps_model_flops_are_its_unrecomputed_steps(scan):
     (whole, counted), (recomputed, _) = compiled(None), compiled("full")
     assert recomputed.model == whole.model >= counted, (recomputed, whole, counted)
     assert recomputed.hardware > whole.hardware, (recomputed, whole)
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("shape", ["dense", "sparse"])
+@pytest.mark.parametrize("scan", [False, True])
+def test_recomputed_pipeline_preserves_updates_and_sown_values(shape, scan):
+    """Over drawn decoders, the remat model's committed step across two
+    pipeline stages of two microbatches each, on par with the plain model's
+    (check 1), both from the plain step's float64 run across the same
+    stages."""
+    with stacked(scan):
+        plain = model_for(shape, num_nextn_predict_layers=0)
+        remat = plain.clone(remat='full')
+        # Eight rows split four ways over data x fsdp hold two a device, which
+        # two microbatches divide.
+        mesh = MeshSpec(fsdp=2, stage=2).build()
+        stepped = training_step(plain)
+        run, _ = stepped
+        rerun, _ = training_step(remat)
+
+        def place(variables, tokens):
+            laid = jax.device_put(variables, Layout(min_shard=16).shardings(mesh, variables))
+            return laid, shard_batch(mesh, tokens)
+
+        @contextlib.contextmanager
+        def staged():
+            with jax.set_mesh(mesh), pipeline_microbatches(2):
+                yield
+
+        def placed(step):
+            # Both arms are Dew's programs, each compiled once as the gate compiles two Dew arms (row 1801).
+            compiled = without_ynn(committed(step))
+
+            @as_given
+            def on_mesh(variables, state, tokens, key):
+                variables, tokens = place(variables, tokens)
+                with staged():
+                    return jax.device_get(compiled(variables, state, tokens, key))
+            return on_mesh
+
+        draw = drawn_steps(plain, stepped, routed=shape == "sparse", within=staged, place=place)
+        assert_as_exact(as_given(placed(rerun)), as_given(placed(run)), draw,
+                        f"a recomputed {shape} pipeline's step, scan {scan}", seeds=STEP_SEEDS,
+                        truth_fn=placed(wide_step(plain)))
