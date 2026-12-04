@@ -9,13 +9,14 @@ import contextvars
 import dataclasses
 import functools
 import os
+import time
 import weakref
 from collections.abc import Callable, Mapping
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from arm_arithmetic import Unrewritten, Written, as_written, unrewritten
+from arm_arithmetic import Unrewritten, Written, as_written, once, shared, unrewritten
 from check1_judge import SWITCHED
 from check1_wire import CENSUS
 
@@ -160,12 +161,19 @@ check 1 between the two across PARITY by host; without the fusions the verdicts 
 of different instruction sets, though the bits still part with the host (docs/performance.md, "The
 SSD kernel's host check 1 without YNNPACK"); and XLA:CPU's fusion choices are not Dew's (rows 4520, 4522).
 The empty list, not the documented `-individual_dot`, because compiler options take no such spelling and
-that one leaves a scan's reductions fused. The census (`CENSUS`) compiles without it (`switched_off`)."""
+that one leaves a scan's reductions fused. The census (`CENSUS`) leaves YNNPACK enabled (`switched_off`)."""
 
 
 def switched_off() -> dict:
-    """WITHOUT_YNN, or none under the census (`CENSUS`), read when the gate compiles."""
-    return {} if os.environ.get(CENSUS) else WITHOUT_YNN
+    """WITHOUT_YNN, or none under the census (`CENSUS`), read when the gate compiles: each
+    but an option the run's own XLA_FLAGS names (`dew._devices.run_flag`, which Dew's policy setting there,
+    `import dew`'s, is none of), as Dew's compile seam takes it (`options.compiler_options`), so an arm the
+    gate compiles and an arm of Dew's own programs (`dew_programs`) compile with the same options."""
+    from dew._devices import run_flag
+
+    if os.environ.get(CENSUS):
+        return {}
+    return {name: value for name, value in WITHOUT_YNN.items() if run_flag(name) is None}
 
 
 def without_ynn(fn, **jit_options):
@@ -178,15 +186,22 @@ def without_ynn(fn, **jit_options):
     with the fusions, as they do. On the CPU lane its compiler options refuse to be nested in another
     jit, differentiated through or batched, so the gate compiles an arm whole; a site passes its arms
     as functions and never calls this. A caller's own compiler options take precedence over
-    WITHOUT_YNN's; `fn` already compiled so is returned as it is."""
+    the switch's, but for the passes it compiles without, which add to its (`options.merged`); `fn` already
+    compiled so is returned as it is."""
     from dew.nn.kernels.generation import placed_platform
+    from dew.nn.kernels.options import merged
 
     if getattr(fn, "without_ynn", False):
         return fn
     own = jit_options.get("compiler_options")
     if placed_platform() == "cpu":
-        jit_options["compiler_options"] = {**switched_off(), **(own or {})}
-    compiled = jax.jit(fn, **jit_options)
+        jit_options["compiler_options"] = merged(switched_off(), own)
+    return _run_as_is(jax.jit(fn, **jit_options), own)
+
+
+def _run_as_is(compiled, own: Mapping | None):
+    """`compiled`, a program of the gate's options, marked one the gate runs as it is (`_compiled`), its
+    caller's `own` options kept for its twin as written (`with_own_options`)."""
     compiled.without_ynn = True
     return with_own_options(compiled, own)
 
@@ -397,7 +412,12 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
     rewrites, its products held from its fusions, the twin an accuracy claim bounds Dew's arm by,
     `_written_twin`), a `without_ynn`
     program from its own function; else with them, as Dew's arm is."""
+    from dew.nn.kernels.options import merged
+
     run = unrewritten if reference and not _declared(fn) else _as_is
+    # One program for each arm's identity, Dew's and every reference's alike, however many labels, cases or
+    # fixtures built it again (`shared`): a task compiles a program once (the owner, 2026-12-03).
+    fn = shared(fn)
     if isinstance(fn, _RunToRun):
         return _RunToRun(_compiled(fn.fn, compile, pairing, reference=reference, written=written), fn.why)
     own = own_options(fn) if written else None
@@ -411,13 +431,22 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
     if getattr(fn, "dew_programs", False):
         plain = _with_options(fn, options) if written else fn
         return run(plain) if compile is jax.jit else _Paired(
-            pairing, run(_with_options(fn, lambda: {**_switched_off_here(), **options()})), run(plain))
+            pairing, run(_with_options(fn, lambda: merged(_switched_off_here(), options()))), run(plain))
     if isinstance(fn, _Windowed):
         return _Windowed(_compiled(fn.fn, compile, pairing, reference=reference, written=written))
     if written:
-        return run(Written(fn, own_options=own)) if compile is jax.jit else _Paired(
-            pairing, run(Written(fn, compile, own_options=own)), run(Written(fn, own_options=own)))
-    return run(compile(fn)) if compile is jax.jit else _Paired(pairing, run(compile(fn)), run(jax.jit(fn)))
+        owned = None if own is None else tuple(sorted(own.items()))
+        return run(once(_twin, fn, jax.jit, owned)) if compile is jax.jit else _Paired(
+            pairing, run(once(_twin, fn, compile, owned)), run(once(_twin, fn, jax.jit, owned)))
+    # Each jit made once a function (`once`), so a reference every label shares is traced once.
+    return run(once(compile, fn)) if compile is jax.jit else _Paired(
+        pairing, run(once(compile, fn)), run(once(jax.jit, fn)))
+
+
+def _twin(fn, compile, owned: tuple | None) -> Written:
+    """`fn`'s twin as written (`Written`) by `compile`, with the compiler options its caller gave it
+    (`owned`, `own_options`' items)."""
+    return Written(fn, compile, own_options=None if owned is None else dict(owned))
 
 
 def _own_function(fn):
@@ -724,3 +753,31 @@ def _holds_program(fn) -> bool:
     while isinstance(fn, (_RunToRun, _Windowed)):
         fn = fn.fn
     return not (_given(fn) or getattr(fn, "dew_programs", False))
+
+
+class ArmClock:
+    """The seconds a map task's draws spent in each of check 1's arms (reference_error's `_drawn`): the
+    float64 truth, Dew's arm, the reference, the further references and the library arm, each to its
+    results' readiness, over its first draw and over every draw (its record's `arms` and `arms_first`,
+    reference_error's `_phases`, beside its `first`, map_judge's `record_units`): what a train recomputes of
+    each arm, which one train measures before any arm is reused across trains."""
+
+    def __init__(self):
+        self.every: dict[str, float] = {}
+        self.first: dict[str, float] = {}
+        self.drawing_first = False
+
+    def timed[T](self, name: str, call: Callable[[], T]) -> T:
+        """`call()`, its seconds to its result's readiness counted to arm `name`."""
+        began = time.perf_counter()
+        result = jax.block_until_ready(call())
+        spent = time.perf_counter() - began
+        self.every[name] = self.every.get(name, 0.0) + spent
+        if self.drawing_first:
+            self.first[name] = self.first.get(name, 0.0) + spent
+        return result
+
+    @staticmethod
+    def kind(arm, reference_fn, library_fn) -> str:
+        """Which of check 1's arms `arm` is, beside the reference and the library arm."""
+        return "reference" if arm is reference_fn else "library" if arm is library_fn else "further"

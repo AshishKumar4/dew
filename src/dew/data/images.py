@@ -120,9 +120,6 @@ class DecodeImage(grain.MapTransform):
         else:
             # A record's own fields: one missing is the chain's mistake, which the read raises, naming it.
             field, row = conventional(element, self.field, IMAGE_FIELDS), element
-            if field not in row:
-                raise KeyError(f"{type(self).__name__} reads {field!r}, which a record holding "
-                               f"{sorted(row)} has none of; name its image's field (field=)")
         try:
             image = _payload(row[field])
             pixels = decode_image(image, at_least=self.at_least) if isinstance(image, bytes) \
@@ -165,31 +162,6 @@ class MinSide:
 
     def __call__(self, element: Batch) -> bool:
         return min(np.shape(element[self.field])[-3:-1]) >= self.size
-
-
-@dataclasses.dataclass(frozen=True)
-class MaxAspect:
-    """Whether the pixels in `field` are at most `ratio` times as long as wide."""
-
-    ratio: float
-    field: str = "image"
-    reason = "too_elongated"
-
-    def __call__(self, element: Batch) -> bool:
-        shorter, longer = sorted(np.shape(element[self.field])[-3:-1])
-        return longer <= self.ratio * shorter
-
-
-@dataclasses.dataclass(frozen=True)
-class NotFlat:
-    """Whether the pixels in `field` hold more than one value."""
-
-    field: str = "image"
-    reason = "flat"
-
-    def __call__(self, element: Batch) -> bool:
-        pixels = np.asarray(element[self.field])
-        return bool(pixels.min() != pixels.max())
 
 
 _INTERPOLATIONS = {"area": "INTER_AREA", "bilinear": "INTER_LINEAR", "bicubic": "INTER_CUBIC",

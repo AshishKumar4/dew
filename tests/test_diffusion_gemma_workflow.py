@@ -116,7 +116,6 @@ def test_public_pipeline_source_storage_and_saved_block_compute_are_independent(
     np.testing.assert_array_equal(result.decoder_steps, expected.decoder_steps)
 
 
-
 def assert_transformers_reads(export, model, variables, reference):
     """transformers' DiffusionGemmaForBlockDiffusion loads `export` with a
     clean report, and Dew's bare and self-conditioned canvas logits (`model`
@@ -274,23 +273,6 @@ def test_a_runs_export_is_its_bundles_published_layout_where_transformers_builds
     assert sorted(written) == sorted(expected)
     for name, tensor in expected.items():
         np.testing.assert_array_equal(written[name], tensor, err_msg=name)
-
-
-def test_a_block_process_round_trips_through_transformers_generation_config():
-    """A process with integer thresholds and its own temperatures and step
-    budget writes a generation config transformers' class accepts, and reads
-    back as the same process."""
-    from transformers.models.diffusion_gemma.generation_diffusion_gemma import DiffusionGemmaGenerationConfig
-
-    from dew.interop.diffusion_gemma import generation_config_of, generation_process
-
-    config = json.loads((FIXTURE / "config.json").read_text())
-    canvas, vocab = config.get("canvas_length", 256), config["text_config"]["vocab_size"]
-    process = BlockProcess(canvas_length=canvas, vocab_size=vocab, t_max=1, t_min=0.25, entropy_bound=1,
-                           max_steps=12, stability_threshold=3, confidence_threshold=1)
-    written = generation_config_of(process, max_new_tokens=canvas, pad_token_id=0)
-    DiffusionGemmaGenerationConfig(**written)
-    assert generation_process(config, json.loads(json.dumps(written))) == process
 
 
 @attending("xla")

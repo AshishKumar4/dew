@@ -105,10 +105,7 @@ def _observation(value: object) -> Observation:
     reward = value.get("reward")
     if not isinstance(context, list) or not isinstance(status, str) or not isinstance(detail, str):
         raise ValueError("sandbox observation needs context ids, a status name and string detail")
-    try:
-        state = EpisodeStatus[status.upper()]
-    except KeyError:
-        raise ValueError(f"unknown sandbox observation status {status!r}") from None
+    state = EpisodeStatus[status.upper()]
     compacted, request = value.get("compacted", False), value.get("request")
     if not isinstance(compacted, bool) or not (request is None or isinstance(request, Mapping)):
         raise ValueError("sandbox observation's compacted is a boolean and its request an object or null")
@@ -125,8 +122,15 @@ def launched(command: tuple[str, ...], limits: SandboxLimits,
     started it ended, the models review).
 
     The launcher applies RLIMIT_CPU, RLIMIT_AS and no core dumps, then execs the command with a minimal
-    environment, which carries a measured parent's coverage startup alone.
+    environment, which carries a measured parent's coverage startup alone. Refused on Windows before
+    anything starts: Windows enforces neither those limits nor a process group the sandbox owns, and a
+    sandboxed command never runs unbounded.
     """
+    if sys.platform == "win32":
+        raise NotImplementedError(
+            "the RL sandbox runs on POSIX alone: its command's CPU time and memory are bounded by "
+            "RLIMIT_CPU and RLIMIT_AS before exec, and its processes ended as a group the sandbox owns, "
+            "neither of which Windows enforces")
     launcher = str(Path(__file__).with_name("_sandbox_exec.py"))
     # A measured parent's coverage startup passes on (`_sandbox_exec.saved_coverage`); nothing else does.
     traced = {name: os.environ[name] for name in ("COVERAGE_PROCESS_CONFIG", "COVERAGE_PROCESS_START")

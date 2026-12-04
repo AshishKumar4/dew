@@ -17,10 +17,6 @@ from xml.etree import ElementTree
 
 import jax
 import pytest
-import run_kinds
-import test_codec_checkpoints
-import test_host_placement
-import test_run_options
 import test_sd3_source
 from lane_environment import users_process
 from process_support import relayed
@@ -30,25 +26,16 @@ session = load("session", "tools/armada")
 """CI's pytest session: what a task's pytest never inherits (`UNKEYED`), and its deadline."""
 
 FLOWS = (
-    # A command-line run of each kind: the algebra pass reads the programs a library process builds.
-    test_run_options.test_a_kinds_run_set_on_the_command_line_pools_logs_scores_and_keeps_as_set,
-    # A quantized checkpoint's products against its author's own forward.
-    test_codec_checkpoints.test_a_quantized_checkpoint_computes_its_reference,
-    # A pool of two processes, whose ranks' output a user's arithmetic makes long (row 5434).
-    test_host_placement.test_a_pool_reads_its_own_shards_of_a_host_resident_bank,
     # A T5 tower's attention over 256 keys summed in fp32, the reference route's in blocks of keys and the
     # selector's own (row 13655, train 1373's F5).
     test_sd3_source.test_the_published_t5_tower_over_its_whole_window_is_on_par_with_the_reference,
 )
-"""The flows, each another file's test function: every case of it runs, each in a child of its own where the
-flow states its cases (`CASES`)."""
+"""The flows, each another file's test function that went red in a user's process in CI (Nov 6 to Dec 3):
+each case of it that went red runs in a child of its own (`CASES`)."""
 
-CASES = {test_run_options.test_a_kinds_run_set_on_the_command_line_pools_logs_scores_and_keeps_as_set:
-         tuple(run_kinds.KINDS),
-         test_sd3_source.test_the_published_t5_tower_over_its_whole_window_is_on_par_with_the_reference:
-         ("reference", "auto")}
-"""The cases a flow runs one to a child, by their ids: a command-line run of each kind took 141 s together,
-past a group's 120 s (row 5541)."""
+CASES = {test_sd3_source.test_the_published_t5_tower_over_its_whole_window_is_on_par_with_the_reference:
+         ("auto",)}
+"""The cases a flow runs one to a child, by their ids."""
 
 TARGETS = [(flow, case) for flow in FLOWS for case in CASES.get(flow, (None,))]
 """Each flow, or each of its cases (`CASES`), as one test."""

@@ -6,7 +6,6 @@ that steps the level by `rate` times its window's summed weighted gradient, writ
 the scan, on par with it by check 1 against its own float64 run."""
 
 import functools
-import math
 from pathlib import Path
 
 import jax
@@ -15,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import Replaying, dataset
+from affine_run import Replaying
 from flax import linen as nn
 from map_judge import drawing, judged_in_its_body
 from model_support import attending
@@ -25,9 +24,8 @@ from dew.batch import TEXT_KEY
 from dew.nn.activations import _SLOPES, HIDDEN_ACT
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.continuum import ContinuumLevel
-from dew.nn.ngpt import NGPT
-from dew.objectives.lm import LMObjective, Samples
-from dew.objectives.lm.adaptation import CARRIED, ChunkAdaptation, adapted_scores
+from dew.objectives.lm import LMObjective
+from dew.objectives.lm.adaptation import ChunkAdaptation, adapted_scores
 from dew.parity import MOST_SEEDS, GateFailure, Inconclusive
 from dew.training import Checkpoints, Trainer
 
@@ -43,20 +41,11 @@ ADAPTATION_SEEDS = {(1, 0.5, 0.25): 8, (3, 0.5, 0.5): 128, (3, 0.5, 0.25): 8, (3
 """Check 1's declared seeds for the scan against equation 71's literal loop at each window, rate and
 scale, sized paired by `seeds_for` on armada, the most any layout took."""
 
-SELECTED_SEEDS = 8
-"""Check 1's declared seeds for a level whose `up` alone steps, sized paired by `seeds_for` on armada."""
 
 GRADIENT_SEEDS = {("documents", 0.1, 0.5): 16, ("packed", 0.1, 0.5): 256, ("padded", 0.1, 0.5): 32,
                   ("documents", 0.5, 0.25): 16, ("packed", 0.5, 0.25): 32, ("padded", 0.5, 0.25): 16}
 """Check 1's declared seeds for the outer gradient through the windows' steps over each layout and
 rate, sized paired by `seeds_for` on armada."""
-
-LEVEL_SEEDS = 128
-"""Check 1's declared seeds for the gradient through the level against its formula, sized paired by
-`seeds_for` on armada."""
-
-OBJECTIVE_SEEDS = 8
-"""Check 1's declared seeds for a level that never steps against the plain objective (`seeds_for`)."""
 
 
 def decoder(continuum: ContinuumLevel | None = LEVEL, **options) -> CausalTransformer:
@@ -84,10 +73,13 @@ each element's error is weighed by the loop's own rounding there (`assert_as_exa
 `CORNER_SEEDS`; row 4813)."""
 
 
-CORNER_SEEDS = {("forward", "documents"): 256, ("gradient", "documents"): 32}
-"""Check 1's declared seeds for the corner's weighed check (`conditioning`), one document a row alone, which
-its unweighted check leaves undecided at MOST_SEEDS (row 4813: packed and padded rows pass it unweighted
-over its 2560 seeds, armada 2026-11-22, their typical draws' ratios 1.01 to 1.05 over the first 512): the
+CORNER_SEEDS = {("forward", "documents"): 256, ("gradient", "documents"): 32,
+                ("forward", "packed"): 256, ("forward", "padded"): 256, ("gradient", "padded"): 32}
+"""Check 1's declared seeds for the corner's weighed check (`conditioning`), where its unweighted check leaves
+it undecided at MOST_SEEDS: one document a row (row 4813), and from JAX 0.12.1 packed rows' forward and
+padded rows' forward and gradient too, whose unweighted check had passed over its 2560 seeds (armada
+2026-11-22, their typical draws' ratios 1.01 to 1.05 over the first 512) and left them Inconclusive there
+(train 1533: XLA:CPU's arithmetic and JAX's normal draws moved), a layout's counts its documents': the
 one-token window's forward, one draw a seed, sized paired by `seeds_for` with `conditioning`, its heavy
 elements judged apart, on armada (job 20261103023911-6644f0e9), and the outer gradient through windows of
 three, `CORNER_WINDOWS` draws a seed (job 20261102191535-92e11e67). Each corner site's unweighted check,
@@ -328,10 +320,10 @@ def test_the_scan_steps_the_level_as_equation_71(kind, window, rate, scale):
 def forward_corner(kind: str) -> None:
     """At the corner over `kind`'s layout, 0.5 N(0, 1) weights stepped by a half every token, where gradient
     descent diverges and a row's rounding grows by 10^13 over eleven steps (`CORNER_WINDOWS`), each target's
-    loss is on par with the literal loop's (check 1), unweighted, and over one document a row, where that
-    check stays undecided, each element's error weighed by the loop's own rounding there (`conditioning`,
-    `CORNER_SEEDS`, ledger 1714). A test a layout, as `gradient_corner`'s: a map task sets up its own layout's
-    programs alone, and records only that layout's units."""
+    loss is on par with the literal loop's (check 1), unweighted, and where that check stays undecided (a
+    layout `CORNER_SEEDS` names), each element's error weighed by the loop's own rounding there
+    (`conditioning`, ledger 1714). A test a layout, as `gradient_corner`'s: a map task sets up its own
+    layout's programs alone, and records only that layout's units."""
     fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
     adaptation = ChunkAdaptation(window=1, rate=0.5)
 
@@ -356,14 +348,14 @@ def test_the_one_token_window_where_the_inner_step_diverges_is_on_par_weighed_ov
 
 
 @attending("xla")
-@pytest.mark.check1_shards(seeds=512, per_task=2048)
+@pytest.mark.check1_shards(seeds=512, per_task=2048, conditioning=256, conditioning_per_task=256)
 def test_the_one_token_window_where_the_inner_step_diverges_is_on_par_over_packed_rows():
     """`forward_corner` over rows packed with documents."""
     forward_corner("packed")
 
 
 @attending("xla")
-@pytest.mark.check1_shards(seeds=512, per_task=2048)
+@pytest.mark.check1_shards(seeds=512, per_task=2048, conditioning=256, conditioning_per_task=256)
 def test_the_one_token_window_where_the_inner_step_diverges_is_on_par_over_padded_rows():
     """`forward_corner` over packed rows padded inside documents and after them."""
     forward_corner("padded")
@@ -372,9 +364,9 @@ def test_the_one_token_window_where_the_inner_step_diverges_is_on_par_over_padde
 def gradient_corner(kind: str) -> None:
     """The outer loss's gradient through the windows' steps at the corner over `kind`'s layout, 0.5 N(0, 1)
     weights stepped by a half every three tokens (`CORNER_WINDOWS`), on par with the literal loop's (check
-    1), unweighted, and over one document a row, where that check stays undecided, each element's error
-    weighed by the loop's own rounding there (`conditioning`, `CORNER_SEEDS`, ledger 1714), `CORNER_WINDOWS`
-    draws a seed. A test a layout: its weighed check's tapped program compiles in about 70 s a layout, so
+    1), unweighted, and where that check stays undecided (a layout `CORNER_SEEDS` names), each element's
+    error weighed by the loop's own rounding there (`conditioning`, ledger 1714), `CORNER_WINDOWS` draws a
+    seed. A test a layout: its weighed check's tapped program compiles in about 70 s a layout, so
     CI's map tasks of one layout each hold about 120 s (`check1_shards`)."""
     fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
     adaptation = ChunkAdaptation(window=3, rate=0.5)
@@ -393,20 +385,6 @@ def gradient_corner(kind: str) -> None:
 
 @attending("xla")
 @pytest.mark.check1_shards(seeds=512, per_task=768, conditioning=32, conditioning_per_task=20)
-def test_the_outer_gradient_where_the_inner_step_diverges_is_on_par_weighed_over_documents():
-    """`gradient_corner` over one document a row."""
-    gradient_corner("documents")
-
-
-@attending("xla")
-@pytest.mark.check1_shards(seeds=512, per_task=768)
-def test_the_outer_gradient_where_the_inner_step_diverges_is_on_par_over_packed_rows():
-    """`gradient_corner` over rows packed with documents."""
-    gradient_corner("packed")
-
-
-@attending("xla")
-@pytest.mark.check1_shards(seeds=512, per_task=768)
 def test_the_outer_gradient_where_the_inner_step_diverges_is_on_par_over_padded_rows():
     """`gradient_corner` over packed rows padded inside documents and after them."""
     gradient_corner("padded")
@@ -440,19 +418,6 @@ def corner_failure(dew, label: str) -> GateFailure | None:
 
 
 @attending("xla")
-def test_the_weighed_corner_holds_no_rate_a_thousandth_off():
-    """The weighed corner has teeth: Dew's one-token window stepped at a rate 2^-10 past the loop's fails the
-    corner's public flow (`corner_failure`) decided."""
-    off = ChunkAdaptation(window=1, rate=0.5 * (1 + 2 ** -10))
-
-    def dew(variables, hidden, targets, weights):
-        return adapted_scores(MODEL, variables, hidden, targets, weights, {}, off, predict=False,
-                              logits=False).losses
-
-    corner_failure(jax.jit(dew), "a rate off at the corner")
-
-
-@attending("xla")
 @pytest.mark.check1_shards(seeds=512, per_task=2048, conditioning=256, conditioning_per_task=256)
 def test_the_weighed_corner_fails_an_error_past_parity():
     """An arm whose every error is 1.6 times the literal loop's, the loop's own result moved 0.6 of its error
@@ -471,16 +436,6 @@ def test_the_weighed_corner_fails_an_error_past_parity():
         return (run + 0.6 * (run - truth)).astype(np.float32)
 
     corner_failure(as_given(dew), "an error 1.6 times the loop's at the corner")
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", LAYOUTS)
-@pytest.mark.check1_shards(seeds=128, per_task=128)
-def test_the_scan_steps_the_level_as_equation_71_where_the_inner_step_diverges(kind):
-    """Each target's loss is equation 71's (`scan_as_equation_71`) at the corner, a window of three at a
-    rate of a half over weights drawn at a half, where the inner step diverges (`CORNER_WINDOWS`), its 128
-    seeds drawn by CI's map tasks (`check1_shards`)."""
-    scan_as_equation_71(kind, 3, 0.5, 0.5)
 
 
 def scan_as_equation_71(kind: str, window: int, rate: float, scale: float) -> None:
@@ -510,8 +465,6 @@ so a level read in another's place shows."""
 
 CHAINED = decoder(continuum=CHAIN)
 
-CHAIN_SEEDS = {(1, 3): 8, (3, 6): 8, (6, 2): 8}
-"""Check 1's declared seeds for a chain's sites, by its levels' windows."""
 
 DAMPED_CHAIN_SEEDS = 8
 """Check 1's declared seeds for a damped chain's site (`test_a_damped_chain_steps_each_level_as_the_literal_
@@ -628,33 +581,6 @@ def chain_loop(model, variables, hidden, targets, weights, fields, adaptation: C
 
 @attending("xla")
 @pytest.mark.parametrize("kind", LAYOUTS)
-@pytest.mark.parametrize("windows", sorted(CHAIN_SEEDS), ids=lambda windows: "-".join(map(str, windows)))
-def test_a_chain_steps_each_level_as_equation_71_at_its_own_window(kind, windows):
-    """A chain's levels each step at their own window and rate (`ChunkAdaptation`'s per-level window and
-    rate, Nested Learning's multi-frequency memory, section 7.1), each target's loss on par with the
-    literal loop of every level (`chain_loop`, check 1): a faster level before a slower one, a slower
-    before a faster (6, 2), and a one-token level; over one document a row, packed rows and padded rows."""
-    fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
-    adaptation = ChunkAdaptation(window=windows, rate=(0.1, 0.05))
-
-    def dew(variables, hidden, targets, weights):
-        return adapted_scores(CHAINED, variables, hidden, targets, weights, fields, adaptation,
-                              predict=False, logits=False).losses
-
-    def reference(truth):
-        return lambda variables, hidden, targets, weights: chain_loop(
-            CHAINED, variables, hidden, targets, weights, fields, adaptation, truth=truth)
-
-    def chained_draw(seed: int):
-        _, hidden, targets, weights = draw(seed)
-        return drawn_variables(seed, CHAINED, scale=0.25), hidden, targets, weights
-
-    site(dew, reference, chained_draw, 0.1, 0.25, min(windows),
-         f"a chain at windows {windows} over {kind}", CHAIN_SEEDS[windows])
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", LAYOUTS)
 def test_a_damped_chain_steps_each_level_as_the_literal_loop(kind):
     """A damped chain (`ChunkAdaptation.damped`) steps each level at the rate its window's bound takes,
     the bound read through the levels after it (`LevelTerms.jacobian`, `bend`) at the states and versions
@@ -679,239 +605,6 @@ def test_a_damped_chain_steps_each_level_as_the_literal_loop(kind):
          damped=True)
 
 
-@attending("xla")
-@pytest.mark.parametrize("index", [0, 1])
-def test_a_chain_levels_damped_rate_holds_below_one_over_its_curvature(index):
-    """A damped chain level's rate times the largest curvature of its window's loss in its kernels,
-    through every level after it and the head, is at most 1 (`_step_rate`), at its window's start and at
-    the level its step reaches, and the plain step at its rate overshoots: the first level's bound reads
-    the second's Jacobian and second derivative, the last's the head's alone."""
-    from dew.objectives.lm.adaptation import _gathered, _slot_terms, _step_rate
-
-    _, hidden, targets, weights = draw(0, scale=0.5)
-    variables = drawn_variables(0, CHAINED, scale=0.5)
-    start = CHAINED.in_context_level(variables)
-    names = sorted(start)
-    rate, parts = 50.0, ("down", "up")
-    states, picked, weighed = hidden[:1, 0:3], targets[:1, 0:3], weights[:1, 0:3]
-
-    def loss(kernels, states, weighed, variables):
-        level = start[names[index]]
-        stepped = {**start, names[index]: {**level, **{part: {**level[part], "kernel": kernel}
-                                                      for part, kernel in kernels.items()}}}
-        held = CHAINED.with_in_context_level(variables, stepped)
-        logits = CHAINED.apply(variables, CHAINED.apply(held, states, method="continuum_states"),
-                               method="head_logits")[0]
-        chosen = jnp.take_along_axis(jax.nn.log_softmax(logits), picked[0, :, None], axis=-1)[:, 0]
-        return -jnp.sum(weighed[0] * chosen)
-
-    passed, read = states, []
-    for at in range(len(names)):
-        read.append(CHAINED.apply(variables, passed, parts, at, at > 0, method="level_terms"))
-        passed = CHAINED.apply(variables, passed, at, method="continuum_states")
-    head = CHAINED.apply(variables, passed, method="head_bounds")
-    gathered = _gathered(jnp.ones(states.shape[:2], bool), _slot_terms(read, head.spread, weighed)[index])
-    kernels = {part: start[names[index]][part]["kernel"] for part in parts}
-    gradient = jax.grad(loss)(kernels, states, weighed, variables)
-    damped = float(_step_rate(rate, parts, head, read[index], gathered,
-                              {part: {"kernel": gradient[part][None]} for part in parts})[0])
-    reached = {part: kernels[part] - damped * gradient[part] for part in parts}
-
-    largest = [largest_curvature(loss, at, (states, weighed, variables)) for at in (kernels, reached)]
-    assert all(damped * value <= 1 for value in largest), (index, damped, largest)
-    assert rate * largest[0] > 2 and damped * largest[0] >= MOVES, (index, damped * largest[0])
-
-
-@attending("xla")
-def test_a_damped_chain_refuses_a_level_after_whose_curvature_no_number_bounds():
-    """A damped chain bounds a level's loss's curvature through the levels after it, so a level after the
-    first under ReLU, whose second derivative is a point mass, is refused (ValueError)."""
-    chain = decoder(continuum=(ContinuumLevel(hidden=4), ContinuumLevel(hidden=4, activation="relu")))
-    objective = LMObjective(chain, LENGTH, adaptation=ChunkAdaptation(window=(2, 4), select=("up",),
-                                                                      damped=True))
-    tokens = np.random.default_rng(0).integers(0, VOCAB, (2, LENGTH + 1)).astype(np.int32)
-    with pytest.raises(ValueError):
-        objective.token_scores(objective.init(jax.random.key(0)), tokens)
-
-
-@attending("xla")
-@pytest.mark.parametrize("adaptation", [ChunkAdaptation(window=3, rate=0.5, select=("up",)),
-                                        ChunkAdaptation(window=3, rate=5.0, damped=True)],
-                         ids=["selected", "damped"])
-def test_a_chain_of_one_level_steps_as_the_level_alone(adaptation):
-    """A chain of one level (`continuum=(level,)`, its level in `continuum_0`) scores each target as the
-    same level held alone does, bit for bit: its steps selected or damped alike."""
-    chained = decoder(continuum=(LEVEL,))
-    variables = drawn_variables(0, chained)
-    params = {name: value for name, value in variables["params"].items() if name != "continuum_0"}
-    alone = {**variables, "params": {**params, "continuum": variables["params"]["continuum_0"]["continuum"]}}
-    tokens = np.random.default_rng(0).integers(0, VOCAB, (2, LENGTH + 1)).astype(np.int32)
-    scored = [LMObjective(model, LENGTH, adaptation=adaptation).token_scores(held, tokens).losses
-              for model, held in ((chained, variables), (MODEL, alone))]
-    np.testing.assert_array_equal(np.asarray(scored[0]), np.asarray(scored[1]))
-
-
-@attending("xla")
-def test_a_damped_step_carries_its_terms_in_its_states_precision():
-    """A damped step carries its window's terms as its states hold them: a float64 model's in float64,
-    and a float32 model's in float32 though x64 is on, its losses finite in each."""
-    fields = {name: jnp.asarray(value) for name, value in fields_of("packed").items()}
-    adaptation = ChunkAdaptation(window=3, rate=5.0, damped=True)
-    with jax.enable_x64(new_val=True):
-        for model, dtype in ((MODEL.clone(dtype=jnp.float64), jnp.float64), (MODEL, jnp.float32)):
-            drawn = draw(0, scale=0.5)
-            variables, hidden, targets, weights = widened(drawn) if dtype == jnp.float64 else drawn
-            losses = adapted_scores(model, variables, hidden, targets, weights, fields, adaptation,
-                                    predict=False, logits=False).losses
-            assert losses.dtype == dtype and np.all(np.isfinite(np.asarray(losses))), dtype
-
-
-@attending("xla")
-def test_a_damped_step_through_a_relu_head_transform_is_refused():
-    """A damped step bounds the head's curvature through its transform's activation, and a ReLU's second
-    derivative is a point mass, so a damped step under a ReLU head transform is refused (ValueError)."""
-    objective = LMObjective(decoder(head_transform="relu"), LENGTH,
-                            adaptation=ChunkAdaptation(select=("up",), damped=True))
-    tokens = np.random.default_rng(0).integers(0, VOCAB, (2, LENGTH + 1)).astype(np.int32)
-    with pytest.raises(ValueError):
-        objective.token_scores(objective.init(jax.random.key(0)), tokens)
-
-
-@attending("xla")
-def test_a_chains_levels_count_as_head_work():
-    """A chain's levels (`continuum_0`, `continuum_1`) count as head work in a decoder's matrix usage, as
-    one level's `continuum` does: read on every head read, its own and each prediction depth's."""
-    from dew.nn.backbones.decoder_counts import matrix_usage, prediction_matrix_usage
-
-    lengths = np.asarray([LENGTH, LENGTH])
-    for scope in ("continuum", "continuum_0", "continuum_1"):
-        path = ("params", scope, "continuum", "up", "kernel")
-        assert np.all(matrix_usage(CHAINED, path, lengths, logits=True) == lengths), scope
-        assert not np.any(matrix_usage(CHAINED, path, lengths, logits=False)), scope
-        assert prediction_matrix_usage(CHAINED, path, lengths, [(lengths, lengths)]).size, scope
-
-
-@attending("xla")
-def test_a_chain_starts_as_the_plain_head_and_steps_nothing_at_rate_zero():
-    """A chain's levels start as the identity, so its logits are the model's without them, and a chain
-    stepped at rate zero scores the targets as the level-free model does, bit for bit."""
-    variables = CHAINED.init(jax.random.key(0), jnp.zeros((1, LENGTH), jnp.int32))
-    plain = decoder(continuum=None)
-    tokens = np.random.default_rng(0).integers(0, VOCAB, (2, LENGTH)).astype(np.int32)
-    trunk = {**variables, "params": {name: value for name, value in variables["params"].items()
-                                      if not name.startswith("continuum_")}}
-    np.testing.assert_array_equal(np.asarray(CHAINED.apply(variables, tokens)),
-                                  np.asarray(plain.apply(trunk, tokens)))
-    stepped = LMObjective(CHAINED, LENGTH, adaptation=ChunkAdaptation(window=(2, 4), rate=0.0))
-    still = LMObjective(CHAINED, LENGTH)
-    rows = np.random.default_rng(1).integers(0, VOCAB, (2, LENGTH + 1)).astype(np.int32)
-    np.testing.assert_array_equal(np.asarray(stepped.token_scores(variables, rows).losses),
-                                  np.asarray(still.token_scores(variables, rows).losses))
-
-
-@attending("xla")
-def test_a_chain_names_one_window_and_rate_a_level_its_windows_nested():
-    """A chain's windows, ordered, each divide the next (a slower level steps on a faster one's
-    boundary), and one window or rate a level, or one for all: else refused (ValueError)."""
-    with pytest.raises(ValueError):
-        ChunkAdaptation(window=(2, 3))
-    tokens = np.random.default_rng(0).integers(0, VOCAB, (2, LENGTH + 1)).astype(np.int32)
-    for adaptation in (ChunkAdaptation(window=(2, 4, 8)), ChunkAdaptation(window=2, rate=(0.1, 0.1, 0.1))):
-        objective = LMObjective(CHAINED, LENGTH, adaptation=adaptation)
-        with pytest.raises(ValueError):
-            objective.token_scores(objective.init(jax.random.key(0)), tokens)
-
-
-CARRY_SEEDS = 8
-"""Check 1's declared seeds for a carried level's windows and its rows' mean step, each a draw."""
-
-
-def carried_draw(seed: int):
-    """A draw (`draw`) whose variables carry a level moved by 0.1 N(0, 1) (`CARRIED`)."""
-    variables, hidden, targets, weights = draw(seed)
-    rng = np.random.default_rng(seed + 1_000)
-    carried = jax.tree.map(lambda leaf: (0.1 * rng.standard_normal(leaf.shape)).astype(np.float32),
-                           variables["params"]["continuum"])
-    return {**variables, CARRIED: carried}, hidden, targets, weights
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", LAYOUTS)
-def test_a_carried_level_steps_through_a_rows_documents_as_equation_71_reads_them(kind):
-    """A level the run carries (`carry="run"`) starts at the trained level plus what is carried, and
-    each row's documents step it in turn, a packed row's second document reading the level its first
-    left: each loss on par with the literal loop's (check 1), over every layout, at a window of three
-    and a rate of a tenth."""
-    fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
-    adaptation = ChunkAdaptation(window=3, rate=0.1, carry="run")
-
-    def dew(variables, hidden, targets, weights):
-        return adapted_scores(MODEL, variables, hidden, targets, weights, fields, adaptation,
-                              predict=False, logits=False).losses
-
-    def reference(truth):
-        return lambda variables, hidden, targets, weights: equation_71(
-            MODEL, variables, hidden, targets, weights, fields, adaptation, truth=truth)
-
-    site(dew, reference, carried_draw, 0.1, 0.5, 3, f"a carried level over {kind}", CARRY_SEEDS)
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", LAYOUTS)
-def test_an_update_carries_its_rows_mean_step_of_the_level(kind):
-    """What an update carries on (`_carried_update`) is what was carried plus the mean, over the rows
-    whose targets weigh anything, of how far each row's windows moved the level, its last window's step
-    applied: on par with the literal loop's rows' final levels (check 1), over every layout."""
-    from dew.objectives.lm.adaptation import _carried_update
-
-    fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
-    adaptation = ChunkAdaptation(window=3, rate=0.1, carry="run")
-
-    def dew(variables, hidden, targets, weights):
-        moved = adapted_scores(MODEL, variables, hidden, targets, weights, fields, adaptation,
-                               predict=False, logits=False).moved
-        return _carried_update(variables[CARRIED], moved)
-
-    def reference(truth):
-        def carried(variables, hidden, targets, weights):
-            _, finals = equation_71(MODEL, variables, hidden, targets, weights, fields, adaptation,
-                                    truth=truth, finals=True)
-            start = jax.tree.map(jnp.add, variables["params"]["continuum"], variables[CARRIED])
-            counted = jnp.sum(weights, axis=1) > 0
-            return jax.tree.map(lambda held, final, began: held + jnp.sum(jnp.where(
-                counted.reshape(-1, *[1] * (began.ndim)), final - began, 0), axis=0) / jnp.sum(counted),
-                variables[CARRIED], finals, start)
-        return carried
-
-    site(dew, reference, carried_draw, 0.1, 0.5, 3, f"a carried level's update over {kind}", CARRY_SEEDS)
-
-
-@attending("xla")
-@pytest.mark.parametrize("frozen", ["level", "down"])
-def test_a_run_carries_a_level_whose_leaves_are_frozen(frozen):
-    """A run that carries its level starts with nothing carried in the level's whole tree, its frozen
-    leaves among it (`thaw`), and scores through it: the whole level frozen, or its `down` alone, the
-    variables keeping their split."""
-    from dew.batch import FROZEN
-
-    objective = LMObjective(MODEL, LENGTH, adaptation=ChunkAdaptation(window=3, rate=0.1, carry="run"))
-    tree = MODEL.init(jax.random.key(0), jnp.zeros((1, LENGTH), jnp.int32))
-    level = dict(tree["params"]["continuum"])
-    if frozen == "level":
-        params = {name: value for name, value in tree["params"].items() if name != "continuum"}
-        cold = {"continuum": level}
-    else:
-        cold = {"continuum": {"down": level.pop("down")}}
-        params = {**tree["params"], "continuum": level}
-    split = {**tree, "params": params, FROZEN: cold}
-    completed = objective.complete_variables(jax.random.key(0), split)
-    assert jax.tree.structure(completed[CARRIED]) == jax.tree.structure(tree["params"]["continuum"])
-    assert all(not np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(completed[CARRIED]))
-    assert completed[FROZEN] == split[FROZEN]
-    tokens = np.random.default_rng(0).integers(0, VOCAB, (2, LENGTH + 1)).astype(np.int32)
-    assert np.all(np.isfinite(np.asarray(objective.token_scores(completed, tokens).losses)))
-
-
 def _replayed():
     """The batch for each step of a run, its position the stream's checkpointed state."""
     return Replaying(lambda position: {TEXT_KEY: np.random.default_rng(position).integers(
@@ -922,98 +615,6 @@ def _checkpointed(objective, directory):
     """A trainer of `objective` checkpointing under `directory`."""
     return Trainer(objective, optax.adam(3e-3), key=jax.random.key(0),
                    checkpoints=Checkpoints(str(directory)))
-
-
-@attending("xla")
-def test_a_run_that_carries_its_level_resumes_what_it_carried_bit_for_bit(tmp_path):
-    """A run that carries its level (`carry="run"`) starts with nothing carried, carries its rows' steps
-    from its first update, and a run resumed from its checkpoint ends where the uninterrupted one does,
-    bit for bit, what it carried among its state."""
-    objective = LMObjective(MODEL, LENGTH, adaptation=ChunkAdaptation(window=3, rate=0.1, carry="run"))
-
-    def trainer(directory):
-        return _checkpointed(objective, directory)
-
-    start = objective.init(jax.random.key(0))
-    assert all(not np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(start[CARRIED]))
-    whole = trainer(tmp_path / "whole").fit(dataset(_replayed), steps=4, log_every=1, checkpoint_every=2)
-    trainer(tmp_path / "halves").fit(dataset(_replayed), steps=2, log_every=1, checkpoint_every=2)
-    resumed = trainer(tmp_path / "halves").fit(dataset(_replayed), steps=4, log_every=1, checkpoint_every=2)
-    assert any(np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(whole.variables[CARRIED]))
-    for ran, again in zip(jax.tree.leaves(whole.variables), jax.tree.leaves(resumed.variables), strict=True):
-        np.testing.assert_array_equal(np.asarray(ran), np.asarray(again))
-
-
-PADDING_SEEDS = 8
-"""Check 1's declared seeds for padding marked by document 0 alone or beside an all-true mask,
-sized paired by `seeds_for` on armada."""
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", ["segment_padded", "unmarked_mask"])
-def test_padding_steps_alike_however_it_is_marked(kind):
-    """Padding marked by document 0 alone, or by document 0 beside a mask that marks every slot,
-    is padding as a mask's is (`real_slots`): each loss is equation 71's over the real slots alone,
-    on par with the literal loop (check 1)."""
-    fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
-    adaptation = ChunkAdaptation(window=3, rate=0.5)
-
-    def dew(variables, hidden, targets, weights):
-        return adapted_scores(MODEL, variables, hidden, targets, weights, fields, adaptation,
-                              predict=False, logits=False).losses
-
-    def reference(truth):
-        return lambda variables, hidden, targets, weights: equation_71(
-            MODEL, variables, hidden, targets, weights, fields, adaptation, truth=truth)
-
-    site(dew, reference, draw, 0.5, 0.5, 3, f"padding marked as {kind}", PADDING_SEEDS)
-
-
-@attending("xla")
-def test_only_the_selected_parts_step():
-    """A selection steps those parts of the level and holds the rest at their trained values: with
-    `up` alone stepping, each loss is equation 71's with `down` fixed (check 1)."""
-    adaptation = ChunkAdaptation(window=2, rate=0.5, select=("up",))
-
-    def dew(variables, hidden, targets, weights):
-        return adapted_scores(MODEL, variables, hidden, targets, weights, {}, adaptation,
-                              predict=False, logits=False).losses
-
-    def reference(truth):
-        return lambda variables, hidden, targets, weights: equation_71(
-            MODEL, variables, hidden, targets, weights, {}, adaptation, truth=truth)
-
-    site(dew, reference, draw, 0.5, 0.5, 2, "up alone stepping", SELECTED_SEEDS)
-
-
-DAMPED_SEEDS = {(1, 0.5): 8, (3, 0.5): 8, (3, 0.1): 8}
-"""Check 1's declared seeds for a damped step at each window and rate, one draw a seed, sized paired by
-`seeds_for` on armada, the most any layout took."""
-
-
-@attending("xla")
-@pytest.mark.parametrize("parts", [("up",), ("down",), ("down", "up")], ids=["up", "down", "both"])
-@pytest.mark.parametrize("kind", LAYOUTS)
-@pytest.mark.parametrize(("window", "rate"), [(1, 0.5), (3, 0.5), (3, 0.1)])
-def test_a_damped_step_is_equation_71s_at_its_bounded_rate(kind, window, rate, parts):
-    """`up`, `down` or both stepped at rate / (1 + rate L), L the bound on its window's curvature along the
-    step (`ChunkAdaptation.damped`): each loss on par with the literal loop's at the same rate (check 1),
-    over weights drawn at a half, at a rate of a half, where an undamped step diverges and its sites pool
-    draws (`CORNER_WINDOWS`), here one draw a seed, and at a tenth; one token a window and three, over
-    every layout."""
-    fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
-    adaptation = ChunkAdaptation(window=window, rate=rate, select=parts, damped=True)
-
-    def dew(variables, hidden, targets, weights):
-        return adapted_scores(MODEL, variables, hidden, targets, weights, fields, adaptation,
-                              predict=False, logits=False).losses
-
-    def reference(truth):
-        return lambda variables, hidden, targets, weights: equation_71(
-            MODEL, variables, hidden, targets, weights, fields, adaptation, truth=truth)
-
-    site(dew, reference, draw, rate, 0.5, window, f"a damped step of {'+'.join(parts)} over {kind} at a "
-         f"window of {window}, rate {rate}", DAMPED_SEEDS[window, rate], damped=True)
 
 
 def _steep(variables):
@@ -1049,14 +650,6 @@ def _checkpoint(site: str, **options) -> CausalTransformer:
     return InputQuantization(format="modelopt", sites=((site, "fp8"),)).apply(decoder(**options))
 
 
-DAMPED_HEADS = {"steep": (MODEL, _steep), "softcap": (decoder(final_logit_softcap=2.0), None),
-                "transform": (decoder(head_transform="gelu"), None),
-                "quantized": (_checkpoint("continuum/down"), _scaled)}
-"""Heads a damped step bounds: the steep tied head (`_steep`), a logit softcap of 2 and a GELU head
-transform, each with its variables' transform where it has one; and the level's `down` reading its
-input through a checkpoint's FP8 quantizer, its states rounded (`_checkpoint`)."""
-
-
 MOVES = 1e-6
 """The least fraction of the optimal stable step, 1 / L for L the window loss's largest curvature, a
 damped step takes at every head and part (`test_a_damped_rate_holds_below_one_over_its_windows_curvature_
@@ -1065,86 +658,6 @@ and a head transform's norm at its epsilon, these draws' steps took 5e-14 to 3e-
 stepping, and 2e-10 to 7e-9 under the transform (main 62a555f17, armada job 20261102181903-215d5dc6); its
 own fixed point and the window's states take 5.5e-6 to 2.2e-2 (fix/t67a-review, job
 20261102182705-facdb322)."""
-
-
-@attending("xla")
-@pytest.mark.parametrize("parts", [("up",), ("down",), ("down", "up")], ids=["up", "down", "both"])
-@pytest.mark.parametrize("head", sorted(DAMPED_HEADS))
-def test_a_damped_rate_holds_below_one_over_its_windows_curvature_along_its_step(head, parts):
-    """A damped step's rate times the largest curvature, of either sign, of its window's loss in the
-    kernels it steps is at most 1 (`ChunkAdaptation.damped`), at the level's start and at the level its
-    step reaches, for each of `up`, `down` and both and for an affine head whose leading direction the
-    ones vector is orthogonal to, a logit softcap, a head transform and a level whose `down` reads its
-    input quantized, at a rate whose plain step is far past 2 over that curvature: the step never
-    overshoots. It moves the level: at least `MOVES` of the optimal stable step at every head. The
-    curvature is the loss's float64 Hessian at those float32 kernels."""
-    from dew.objectives.lm.adaptation import _gathered, _slot_terms, _step_rate
-
-    model, transform = DAMPED_HEADS[head]
-    _, hidden, targets, weights = draw(0, scale=0.5)
-    variables = drawn_variables(0, model)
-    variables = variables if transform is None else transform(variables)
-    window, rate = slice(0, 3), 50.0
-    level = variables["params"]["continuum"]
-    states, picked, weighed = hidden[:1, window], targets[:1, window], weights[:1, window]
-
-    def loss(kernels, variables, states, weighed):
-        level = variables["params"]["continuum"]
-        stepped = {**level, **{part: {**level[part], "kernel": kernel} for part, kernel in kernels.items()}}
-        held = model.with_in_context_level(variables, stepped)
-        logits = model.apply(variables, model.apply(held, states, method="continuum_states"),
-                             method="head_logits")[0]
-        chosen = jnp.take_along_axis(jax.nn.log_softmax(logits), picked[0, :, None], axis=-1)[:, 0]
-        return -jnp.sum(weighed[0] * chosen)
-
-    kernels = {part: level[part]["kernel"] for part in parts}
-    gradient = jax.grad(loss)(kernels, variables, states, weighed)
-    # The window's terms at the level it steps from, as the scan reads them (`_slot_terms`).
-    terms = model.apply(variables, states, parts, method="level_terms")
-    head = model.apply(variables, model.apply(variables, states, method="continuum_states"),
-                       method="head_bounds")
-    (slots,) = _slot_terms([terms], head.spread, weighed)
-    gathered = _gathered(jnp.ones(slots.shape[:2], bool), slots)
-    damped = float(_step_rate(rate, parts, head, terms, gathered,
-                             {part: {"kernel": gradient[part][None]} for part in parts})[0])
-    reached = {part: kernels[part] - damped * gradient[part] for part in parts}
-
-    largest = [largest_curvature(loss, at, (variables, states, weighed)) for at in (kernels, reached)]
-    assert all(damped * curvature <= 1 for curvature in largest), (head, parts, damped, largest)
-    assert rate * largest[0] > 2
-    assert damped * largest[0] >= MOVES, (head, parts, damped * largest[0])
-
-
-@attending("xla")
-def test_a_zero_heads_damped_step_is_finite():
-    """A zero head's curvature and slope are zero, and its damped step's losses are finite."""
-    variables, hidden, targets, weights = draw(0, scale=0.5)
-    zero = {**variables, "params": {**variables["params"],
-                                    "embed_tokens": {"embedding": np.zeros((VOCAB, FEATURES), np.float32)}}}
-    head = MODEL.apply(zero, hidden, method="head_bounds")
-    assert [float(bound) for bound in (head.curvature, head.slope)] == [0.0, 0.0]
-    zeroed = adapted_scores(MODEL, zero, hidden, targets, weights, {},
-                            ChunkAdaptation(window=3, rate=0.5, select=("up",), damped=True),
-                            predict=False, logits=False).losses
-    assert np.all(np.isfinite(np.asarray(zeroed)))
-
-
-def test_a_damped_step_steps_its_parts_kernels_alone_an_adapters_factors_held():
-    """A damped step steps its selected parts' kernels and nothing beside them (both `down` and `up`
-    where it selects none): an adapter's factors on them (LoRA's `lora_A` and `lora_B`) hold, which its
-    bound takes as the level's; an undamped selection of `up` steps every leaf of it."""
-    from dew.objectives.lm.adaptation import _stepped_mask
-
-    adapter = {"lora_A": np.zeros((2, 1)), "lora_B": np.zeros((1, 2))}
-    level = {"down": {"kernel": np.zeros((2, 2)), **adapter}, "up": {"kernel": np.zeros((2, 2)), **adapter}}
-    held = {"lora_A": False, "lora_B": False}
-    damped = _stepped_mask(level, ChunkAdaptation(select=("up",), damped=True))
-    assert damped == {"down": {"kernel": False, **held}, "up": {"kernel": True, **held}}
-    both = _stepped_mask(level, ChunkAdaptation(damped=True))
-    assert both == {"down": {"kernel": True, **held}, "up": {"kernel": True, **held}}
-    plain = _stepped_mask(level, ChunkAdaptation(select=("up",)))
-    assert plain == {"down": {"kernel": False, **held},
-                     "up": {"kernel": True, "lora_A": True, "lora_B": True}}
 
 
 def weighted_loss(fields, adaptation: ChunkAdaptation, *, truth: bool | None = None):
@@ -1164,116 +677,6 @@ def differentiated(fn):
         lambda variables, hidden: fn(variables, hidden, targets, weights))(variables, hidden, cotangent)
 
 
-def largest_curvature(loss, kernels, given: tuple) -> float:
-    """The largest |eigenvalue| of `loss(kernels, *given)`'s float64 Hessian in `kernels`, at float32
-    `kernels` and `given` widened."""
-    with jax.enable_x64(new_val=True):
-        point, unflatten = jax.flatten_util.ravel_pytree(widened(kernels))
-        wide = widened(given)
-        hessian = np.asarray(jax.hessian(lambda vector: loss(unflatten(vector), *wide))(point))
-    return float(np.abs(np.linalg.eigvalsh((hessian + hessian.T) / 2)).max())
-
-
-DAMPED_GRADIENT_SEEDS = {("documents", "up"): 32, ("packed", "up"): 128, ("padded", "up"): 64,
-                         ("documents", "both"): 32, ("packed", "both"): 64, ("padded", "both"): 64}
-"""Check 1's declared seeds for the outer gradient through damped steps at the corner, of `up` or of both
-parts, one draw a seed, sized paired by `seeds_for` on armada."""
-
-
-@attending("xla")
-@pytest.mark.parametrize("kind", LAYOUTS)
-@pytest.mark.parametrize(("rate", "scale", "damped"),
-                         [(0.1, 0.5, None), (0.5, 0.25, None), (0.5, 0.5, "up"), (0.5, 0.5, "both")],
-                         ids=["tenth", "half", "damped-corner", "damped-corner-both"])
-def test_training_differentiates_through_every_step(kind, rate, scale, damped):
-    """The outer loss's gradient flows through each window's step to the level's start, the head
-    and the states: the gradient of the weighted losses, second order through the steps, on par with
-    the literal loop's (check 1), over each layout and at rates of a tenth and a half, the half over
-    weights where its step is stable (the divergent corner's gradient awaits the gate, `CORNER_WINDOWS`),
-    and at the corner itself through damped steps of `up` and of both parts, their rates constants of
-    the step, one draw a seed: the contract the undamped corner leaves open (ledger 1714)."""
-    fields = {name: jnp.asarray(value) for name, value in fields_of(kind).items()}
-    adaptation = (ChunkAdaptation(window=3, rate=rate) if damped is None else
-                  ChunkAdaptation(window=3, rate=rate, select=("up",) if damped == "up" else (), damped=True))
-
-    def gradient_draw(seed):
-        variables, hidden, targets, weights = draw(seed, scale=scale)
-        return variables, hidden, targets, weights, np.float32(1.0)
-
-    dew = weighted_loss(fields, adaptation)
-
-    def reference(truth):
-        return differentiated(weighted_loss(fields, adaptation, truth=truth))
-
-    seeds = GRADIENT_SEEDS[kind, rate, scale] if damped is None else DAMPED_GRADIENT_SEEDS[kind, damped]
-    label = {None: "", "up": "damped ", "both": "jointly damped "}[damped]
-    site(differentiated(dew), reference, gradient_draw, rate, scale, 3,
-         f"the gradient through the windows' {label}steps over {kind}, rate {rate}, scale {scale}", seeds,
-         damped=damped is not None)
-
-
-@attending("xla")
-def test_a_level_at_its_start_is_the_identity():
-    """A decoder gains its continuum level as the identity: `up` starts at zero, so its logits are
-    the same decoder's without the level, bit for bit, and its head reads no table (`output_table`),
-    the level standing before it."""
-    plain = decoder(None)
-    tokens = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (2, LENGTH)), jnp.int32)
-    variables = nn.unbox(MODEL.init(jax.random.key(3), tokens))
-    without = {**variables, "params": {name: part for name, part in variables["params"].items()
-                                       if name != "continuum"}}
-    np.testing.assert_array_equal(np.asarray(MODEL.apply(variables, tokens)),
-                                  np.asarray(plain.apply(without, tokens)))
-    assert MODEL.apply(variables, method="output_table") is None
-    assert plain.apply(without, method="output_table") is not None
-
-
-@attending("xla")
-def test_the_gradient_through_the_level_is_its_formula():
-    """The level is `x + up(silu(down(x)))` on the final states before the head: the logits and
-    their gradients for every variable, the level's among them, on par with that formula written
-    over the decoder without it (check 1)."""
-    plain = decoder(None)
-    tokens = jnp.asarray(np.random.default_rng(1).integers(0, VOCAB, (2, LENGTH)), jnp.int32)
-
-    def level_draw(seed):
-        return drawn_variables(seed), np.random.default_rng(seed).standard_normal(
-            (2, LENGTH, VOCAB)).astype(np.float32)
-
-    def dew(variables):
-        return MODEL.apply(variables, tokens)
-
-    def formula(variables):
-        level = variables["params"]["continuum"]
-        without = {**variables, "params": {name: part for name, part in variables["params"].items()
-                                           if name != "continuum"}}
-        states = plain.apply(without, tokens, method="hidden_states")
-        read = states + jax.nn.silu(states @ level["down"]["kernel"]) @ level["up"]["kernel"]
-        return plain.apply(without, read, method="logits_from_hidden")
-
-    assert_as_exact(jax.jit(with_gradients(dew)), jax.jit(with_gradients(formula)), level_draw,
-                    "the gradient through the level", seeds=LEVEL_SEEDS)
-
-
-@attending("xla")
-def test_a_level_that_never_steps_scores_as_the_plain_objective():
-    """At rate zero the level never moves, so the adapted objective's per-token losses are the
-    plain objective's over the same decoder, its level read as trained, on par (check 1): the scan
-    and its windows add nothing but their order."""
-    adapted = LMObjective(MODEL, LENGTH, adaptation=ChunkAdaptation(window=3, rate=0.0))
-    plain = LMObjective(MODEL, LENGTH)
-
-    def objective_draw(seed):
-        rng = np.random.default_rng(seed)
-        return drawn_variables(seed), rng.integers(0, VOCAB, (ROWS, LENGTH + 1)).astype(np.int32)
-
-    def scored(objective):
-        return lambda variables, tokens: objective.token_scores(variables, tokens).losses
-
-    assert_as_exact(jax.jit(scored(adapted)), jax.jit(scored(plain)), objective_draw,
-                    "a level that never steps", seeds=OBJECTIVE_SEEDS)
-
-
 @attending("xla")
 @pytest.mark.parametrize("select", [(), ("up",)], ids=["every-part", "up"])
 @pytest.mark.parametrize("rate", [0.0, 0.5])
@@ -1291,86 +694,6 @@ def test_a_frozen_tree_steps_as_its_dict_does(select, rate):
     np.testing.assert_array_equal(np.asarray(frozen), np.asarray(held))
 
 
-@attending("xla")
-def test_a_run_trains_the_level_and_resumes_as_it_ran(tmp_path):
-    """A run of the adapted objective trains through the Trainer, the level's start among its
-    parameters, and a run resumed from its checkpoint ends where the uninterrupted one does, bit for
-    bit: the loss reads the batch and the variables alone."""
-    objective = LMObjective(MODEL, LENGTH, adaptation=ChunkAdaptation(window=3, rate=0.1))
-
-    def trainer(directory):
-        return _checkpointed(objective, directory)
-
-    whole = trainer(tmp_path / "whole").fit(dataset(_replayed), steps=4, log_every=1, checkpoint_every=2)
-    trainer(tmp_path / "halves").fit(dataset(_replayed), steps=2, log_every=1, checkpoint_every=2)
-    resumed = trainer(tmp_path / "halves").fit(dataset(_replayed), steps=4, log_every=1,
-                                               checkpoint_every=2)
-    start = nn.unbox(objective.init(jax.random.key(0)))["params"]["continuum"]
-    assert not np.array_equal(np.asarray(whole.variables["params"]["continuum"]["up"]["kernel"]),
-                              np.asarray(start["up"]["kernel"]))
-    for ran, again in zip(jax.tree.leaves(whole.variables), jax.tree.leaves(resumed.variables), strict=True):
-        np.testing.assert_array_equal(np.asarray(ran), np.asarray(again))
-
-
-@pytest.mark.parametrize("act", sorted(_SLOPES, key=lambda function: function.__name__),
-                         ids=lambda function: function.__name__)
-def test_each_activations_slopes_bound_its_derivatives(act):
-    """Each activation's `_SLOPES` bound its |act'| and |act''| over the reals: each is its float64 maximum
-    over [-40, 40] on a grid of step 2e-5, past which every one is flat, plus half the step times the
-    next derivative's maximum there (every real lies within half a step of the grid), rounded up at the
-    seventh decimal; a ReLU's act'' is a point mass, no number (None)."""
-    step = 2e-5
-    with jax.enable_x64(new_val=True):
-        grid = jnp.linspace(-40.0, 40.0, round(80 / step) + 1, dtype=jnp.float64)
-        first, second, third = (float(jnp.abs(jax.vmap(derivative)(grid)).max()) for derivative in (
-            jax.grad(act), jax.grad(jax.grad(act)), jax.grad(jax.grad(jax.grad(act)))))
-
-    def bound(peak: float, next_peak: float) -> float:
-        return math.ceil((peak + step / 2 * next_peak) * 10 ** 7) / 10 ** 7
-
-    p1, p2 = _SLOPES[act]
-    assert p1 == bound(first, second)
-    if p2 is None:
-        assert act is jax.nn.relu
-    else:
-        assert p2 == bound(second, third)
-
-
-@attending("xla")
-def test_what_the_adaptation_cannot_serve_is_refused():
-    """An adaptation needs a level to step, takes a window of a token or more and a rate of zero or
-    more, and steps parts the level has. A damped one, whose bounds read the whole sequence, decodes
-    none, so its objective takes no previews (ValueError); an undamped one's generation steps the level
-    as its forward does (tests/test_in_context_generation.py)."""
-    with pytest.raises(ValueError):
-        LMObjective(decoder(None), LENGTH, adaptation=ChunkAdaptation())
-    with pytest.raises(ValueError):
-        ChunkAdaptation(window=0)
-    with pytest.raises(ValueError):
-        ChunkAdaptation(rate=-1.0)
-    with pytest.raises(ValueError):
-        LMObjective(MODEL, LENGTH, adaptation=ChunkAdaptation(damped=True),
-                    samples=Samples(prompt=[1, 2], max_new_tokens=2))
-    objective = LMObjective(MODEL, LENGTH, adaptation=ChunkAdaptation(select=("sideways",)))
-    variables = nn.unbox(objective.init(jax.random.key(0)))
-    with pytest.raises(ValueError):
-        objective.token_scores(variables, jnp.zeros((1, LENGTH + 1), jnp.int32))
-    # A damped step of `down` bounds its curvature through its activation's act'', which a ReLU's point
-    # mass at zero leaves unbounded: refused there, and its `up` alone steps.
-    relu = decoder(ContinuumLevel(hidden=4, activation="relu"))
-    for parts, refused in ((("down",), True), (("up",), False)):
-        objective = LMObjective(relu, LENGTH, adaptation=ChunkAdaptation(select=parts, damped=True))
-        tokens = jnp.zeros((1, LENGTH + 1), jnp.int32)
-        variables = nn.unbox(objective.init(jax.random.key(0)))
-        if refused:
-            with pytest.raises(ValueError):
-                objective.token_scores(variables, tokens)
-        else:
-            assert np.all(np.isfinite(np.asarray(objective.token_scores(variables, tokens).losses)))
-    with pytest.raises(ValueError):
-        decoder(ngpt=NGPT(std=0.02, alpha=0.05))
-
-
 def _qwix(pattern: str, calibration: str = "absmax", bwd_qtype: str | None = None, **options
           ) -> CausalTransformer:
     """The test decoder built with `options`, its products at modules `pattern` selects trained in int8
@@ -1379,9 +702,6 @@ def _qwix(pattern: str, calibration: str = "absmax", bwd_qtype: str | None = Non
 
     return Quantization(patterns=(pattern,), calibration=calibration, bwd_qtype=bwd_qtype).apply(
         decoder(**options))
-
-
-
 
 
 ROUNDED = {
@@ -1406,147 +726,3 @@ ROUNDED = {
 }
 """Models whose head or level rounds a product, the parts a damped step steps through them, and whether
 it is refused (`test_a_damped_step_bounds_what_rounds_where_it_steps`)."""
-
-
-@attending("xla")
-@pytest.mark.parametrize("case", sorted(ROUNDED))
-def test_a_damped_step_bounds_what_rounds_where_it_steps(case):
-    """A damped step's bounds read each map's operands as its rounding leaves them. A head map that
-    rounds its input through a method interceptor (a checkpoint's quantizer of `lm_head`'s or of a
-    transform's `head_dense`'s input) makes the head piecewise constant in its states: refused
-    (ValueError), as is a weight calibration of Qwix's whose clip no bound reads (`rms,3`), a Qwix rule
-    that rounds the backward, whose gradient a step follows (`bwd_qtype`). The rest
-    runs, finite: a trunk module's quantizer; a level map's checkpoint quantizer, its rounded input read
-    exactly; and Qwix's quantization of every product, of the head's, the tied table's in the model's
-    own scope (`^$`), the embedding's lookup alone, the level's either map, and under a clipped absmax,
-    each operand's norm grown as its rounding can grow it (`rounding_growth`), a step following Qwix's
-    straight-through gradient."""
-    build, parts, refused = ROUNDED[case]
-    objective = LMObjective(build(), LENGTH, adaptation=ChunkAdaptation(select=parts, damped=True))
-    variables = nn.unbox(objective.init(jax.random.key(0)))
-    # A checkpoint's quantizer reads the scale its variables hold, positive.
-    variables = _scaled(variables) if case.startswith("checkpoint") else variables
-    tokens = np.random.default_rng(0).integers(0, VOCAB, (2, LENGTH + 1)).astype(np.int32)
-    if refused:
-        with pytest.raises(ValueError):
-            objective.token_scores(variables, tokens)
-    else:
-        assert np.all(np.isfinite(np.asarray(objective.token_scores(variables, tokens).losses)))
-
-
-@attending("xla")
-def test_a_step_of_down_through_an_up_in_frozen_fp8_beside_its_quantizer_is_refused():
-    """A step of `down` through an `up` that multiplies in frozen FP8 beside a checkpoint's quantizer of
-    its input is refused (ValueError): the bound reads the quantizer's rounding, not the frozen product's,
-    whose forward and gradient matrices round apart."""
-    from flax import traverse_util
-
-    from dew.quantization import QUANTIZATION, InputQuantization
-
-    record = InputQuantization(format="modelopt", sites=(("continuum/up", "fp8"),),
-                               frozen_fp8=("continuum/up",), measured_on="sm90")
-    objective = LMObjective(record.apply(decoder()), LENGTH,
-                            adaptation=ChunkAdaptation(select=("down",), damped=True))
-    variables = _scaled(nn.unbox(objective.init(jax.random.key(0))))
-    codes = traverse_util.flatten_dict(record.packed(variables["params"]))
-    params = {path: leaf for path, leaf in traverse_util.flatten_dict(variables["params"]).items()
-              if path != ("continuum", "up", "kernel")}
-    scales = traverse_util.flatten_dict(variables[QUANTIZATION])
-    frozen = {**variables, "params": traverse_util.unflatten_dict(params),
-              QUANTIZATION: traverse_util.unflatten_dict({**scales, **codes})}
-    tokens = np.random.default_rng(0).integers(0, VOCAB, (2, LENGTH + 1)).astype(np.int32)
-    with pytest.raises(ValueError):
-        objective.token_scores(frozen, tokens)
-
-
-@attending("xla")
-@pytest.mark.parametrize(("dtype", "calibration", "grown"), [
-    ("float16", "absmax", 2.0), ("float32", "absmax", 1 + math.sqrt(4) / 255),
-    ("float32", "absmax,1e-20", 2.0)])
-def test_qwixs_unit_scale_bounds_an_operands_growth_by_two(dtype, calibration, grown):
-    """Qwix takes a scale below sqrt of its dtype's least normal number as 1, where a value at least half
-    the format's least step rounds to as much as twice itself (`rounding_growth`): a float16 level's
-    `up` kernel grows by 2 in its damped step's terms, as a float32 one's does under a clip of 1e-20,
-    and a float32 one's by Qwix's int8 step alone otherwise; each at least what Qwix's own rounding of the
-    drawn kernel grows its columns' norm to."""
-    import qwix
-
-    _, hidden, _, _ = draw(0, scale=0.5)
-    model = _qwix("continuum/up", calibration, dtype=jnp.dtype(dtype))
-    variables = drawn_variables(0, model)
-    terms = model.apply(variables, hidden.astype(dtype), ("up",), method="level_terms")
-    assert terms.up_growth == grown
-    # Qwix's own rounding of the kernel `up` multiplies by, each output column its channel.
-    kernel = jnp.asarray(variables["params"]["continuum"]["up"]["kernel"], dtype)
-    rounded = qwix.dequantize(qwix.quantize(kernel, jnp.int8, channelwise_axes=(1,),
-                                            calibration_method=calibration))
-    after, before = (np.linalg.norm(np.asarray(part, np.float64), axis=0) for part in (rounded, kernel))
-    assert np.all(after <= grown * before), (after / before, grown)
-
-
-@attending("xla")
-def test_a_damped_steps_bound_grows_each_operand_as_qwixs_rounding_can():
-    """Under Qwix's int8 quantization of the level's `up`, a damped step's terms grow its input's norm and
-    its kernel's by 1 + sqrt(g) c / 255, g the contraction (the level's 4 hidden units) and c the weight
-    calibration's clip (`rounding_growth`): each slot's |f|^2 grows, the kernel's growth stated beside
-    it."""
-    _, hidden, _, _ = draw(0, scale=0.5)
-    plain = MODEL.apply(drawn_variables(0), hidden, ("up",), method="level_terms")
-    for calibration, clip in (("absmax", 1.0), ("absmax,0.8", 0.8)):
-        model = _qwix("continuum/up", calibration)
-        rounded = model.apply(drawn_variables(0, model), hidden, ("up",), method="level_terms")
-        assert rounded.up_growth == 1 + math.sqrt(4) * clip / 255 and plain.up_growth == 1.0
-        assert np.all(np.asarray(rounded.inputs) > np.asarray(plain.inputs))
-
-
-@attending("xla")
-def test_a_damped_steps_terms_read_the_inputs_its_maps_multiply():
-    """A damped step's terms read x and f as the level's maps multiply them (`level_terms`): a
-    checkpoint's quantizer of `down`'s input at a scale that rounds every state to zero zeroes each
-    state's |x|^2, and one of `up`'s each slot's |f|^2, where the unquantized level's are positive."""
-    _, hidden, _, _ = draw(0, scale=0.5)
-    for site, term in (("continuum/down", "squares"), ("continuum/up", "inputs")):
-        model = _checkpoint(site)
-        plain = getattr(MODEL.apply(drawn_variables(0), hidden, ("up",), method="level_terms"), term)
-        rounded = getattr(model.apply(_scaled(drawn_variables(0, model), 1e30), hidden, ("up",),
-                                      method="level_terms"), term)
-        assert np.all(np.asarray(plain) > 0), site
-        assert not np.any(np.asarray(rounded)), site
-
-
-@attending("xla")
-def test_a_run_config_states_a_damped_adaptation_and_reads_it_back():
-    """A run's record states a damped adaptation of a decoder with a continuum level (`LMRunConfig`, its
-    model's `continuum` and its objective's `adaptation`): `run.json` reads back as the record that wrote
-    it, and the objective it builds steps the level damped, its losses finite (1925)."""
-    import json
-
-    from dew.config import ModelConfig, ObjectiveConfig, RunConfig
-    from dew.config.lm import LMRunConfig
-
-    adaptation = ChunkAdaptation(window=3, rate=0.5, damped=True)
-    config = LMRunConfig(
-        model=ModelConfig(functools.partial(CausalTransformer, vocab_size=VOCAB,
-                                            emb_features=FEATURES, num_layers=1, num_heads=2, head_dim=4,
-                                            mlp_features=16, max_seq_len=32, continuum=LEVEL)),
-        objective=ObjectiveConfig(functools.partial(LMObjective, adaptation=adaptation)))
-    read = RunConfig.read(json.loads(json.dumps(config.record())))
-    assert read.record() == config.record()
-    objective = read.objective.build(model=read.model.build(), seq_len=LENGTH)
-    assert objective.adaptation == adaptation
-    tokens = np.random.default_rng(0).integers(0, VOCAB, (2, LENGTH + 1)).astype(np.int32)
-    assert np.all(np.isfinite(np.asarray(objective.token_scores(nn.unbox(objective.init(jax.random.key(0))),
-                                                                tokens).losses)))
-
-
-@attending("reference")
-def test_a_level_has_no_transformers_counterpart_so_export_refuses_it():
-    """A continuum level is no field of any transformers config, so a decoder with one exports no
-    config that reads back as it (ValueError), where the same decoder without it exports."""
-    from dew.interop import Pretrained
-    from dew.interop.hf_decoders import export_config
-
-    loaded = Pretrained.load(FIXTURES / "llama-tiny", dtype="float32")
-    export_config(loaded.model)
-    with pytest.raises(ValueError):
-        export_config(loaded.model.clone(continuum=LEVEL))

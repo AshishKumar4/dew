@@ -16,6 +16,7 @@ import functools
 import math
 
 import jax
+import jax.extend.core
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -119,6 +120,13 @@ def fused_packed(*, axes=None):
 def traced(fn, *args):
     """The equations of `fn`'s traced program, its sub-programs' in turn."""
     return list(equations(jax.make_jaxpr(fn)(*args)))
+
+
+def resharded(graph) -> list:
+    """The equations of `graph` (`traced`'s) that move an array between placements: every reshard but a
+    literal's, which JAX 0.12.1 places on the mesh (an unplaced 0.0) moving nothing."""
+    return [eq for eq in graph if eq.primitive is jax.extend.core.primitives.reshard_p
+            and not isinstance(eq.invars[0], jax.extend.core.Literal)]
 
 
 SEEDS = {(2, 3, 31): 32, (3, 257, 17): 32, (2, 3, 1000): 32, (4099, 256): 8, (24576, 17): 8,
@@ -937,8 +945,7 @@ def test_seam_and_product_run_per_shard_where_an_explicit_mesh_places_their_oper
                 assert norm_swiglu.packed_swiglu_kernel("pallas", sharded_p, axes=MLP_HIDDEN) == "pallas"
             assert any(eq.primitive.name == "shard_map"
                        for eq in traced(packed_run, sharded_p, sharded_d))
-            assert not any(eq.primitive.name == "reshard"
-                           for eq in traced(packed_ref, sharded_p, sharded_d))
+            assert not resharded(traced(packed_ref, sharded_p, sharded_d))
         assert_runs_per_shard(packed_run, draw_packed, [spec_p, out_spec], mesh,
                               f"packed swiglu explicit mesh {tag}", seeds=SEEDS["per shard"],
                               truth_fn=packed_ref)
@@ -950,7 +957,7 @@ def test_seam_and_product_run_per_shard_where_an_explicit_mesh_places_their_oper
                                [PartitionSpec("data", None), PartitionSpec("data")], mesh)
         with generation.assumed("sm90"):
             assert norm_swiglu.packed_swiglu_kernel("pallas", r3_p) == "pallas"
-        assert not any(eq.primitive.name == "reshard" for eq in traced(packed_ref, r3_p, r3_d))
+        assert not resharded(traced(packed_ref, r3_p, r3_d))
     # A pair the mesh splits is refused by the kernel and moved onto the hidden width by the product
     # (`whole_along`, row 12225): its output split there, each device's share on par with one device's, the
     # move the one exchange it makes (a share computed at another width rounds its transcendental apart).
@@ -1117,7 +1124,7 @@ def test_a_packed_mlp_model_trains_on_an_explicit_data_mesh():
             graph = traced(lambda v, b: explicit_obj.scalar_loss(v, b, step)[0], state0.variables, sharded)
     assert {route.kernel for route in routes if route.choice == "swiglu"} == {"pallas"}
     assert any(eq.primitive.name == "shard_map" for eq in graph)
-    assert not any(eq.primitive.name == "reshard" for eq in graph)
+    assert not resharded(graph)
 
 
 def _checked_shard_operands(draw: int = 0):

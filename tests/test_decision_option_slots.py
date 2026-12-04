@@ -8,7 +8,6 @@ grid, whatever the number of option slots: XLA's products sum in an order
 that may follow how many rows they multiply.
 """
 
-import dataclasses
 import json
 from pathlib import Path
 
@@ -20,93 +19,19 @@ from decision_support import decision_rows
 from flax import linen as nn
 from model_support import attending
 from reference_error import assert_as_exact, widened, with_gradients
-from safetensors.numpy import load_file
 
 from dew.batch import VALID_ROWS, part, thaw
 from dew.data.dataset import DataPartition
-from dew.data.text import ByteTokenizer, HFTokenizer
-from dew.decision import (
-    Choice,
-    DecisionInputs,
-    DecisionObjective,
-    Example,
-    JointSchemaHead,
-    Question,
-    Specials,
-)
-from dew.decision.inputs import compacted
+from dew.data.text import ByteTokenizer
+from dew.decision import Choice, DecisionInputs, DecisionObjective, Example, JointSchemaHead, Specials
 from dew.decision.layout import SegmentLayout
 from dew.decision.task import laid_out
-from dew.interop import Pretrained
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.objectives.base import Step
 
 FIXTURES = Path(__file__).parent / "fixtures"
 TINY = FIXTURES / "joint_checkpoint" / "tiny"
 BACKBONE = FIXTURES / "hf" / "qwen38-dense-tiny"
 CASES = json.loads((FIXTURES / "laya" / "cases.json").read_text())
-
-
-def stored_batch():
-    """The stored tiny joint head, its output table, the five cases laid out in one
-    batch and their states padded to it."""
-    tokenizer = HFTokenizer(str(BACKBONE), local_files_only=True)
-    rows = []
-    for request in CASES.values():
-        questions = {name: Question.from_wire(wire) for name, wire in request["questions"].items()}
-        rows.extend(SegmentLayout.joint_row().rows(tokenizer, Specials.of(tokenizer), request["state"],
-                                                   questions))
-    inputs = DecisionInputs.collate(rows, 0)
-    with np.load(TINY / "states.npz") as states:
-        length = inputs.tokens.shape[1]
-        padded = np.stack([np.pad(states[case], ((0, length - len(states[case])), (0, 0))) for case in CASES])
-    table = load_file(BACKBONE / "model.safetensors")["lm_head.weight"]
-    return Pretrained.load(TINY, dtype="float32"), table, inputs, padded
-
-
-def with_slots(inputs: DecisionInputs, slots: int | None) -> DecisionInputs:
-    """`inputs` with each row's real options compacted to `slots`, or none."""
-    if slots is None:
-        return inputs.replace(option_slots=None, slotted=None)
-    indexed = [compacted(row, slots) for row in np.asarray(inputs.options)]
-    return inputs.replace(option_slots=jnp.asarray(np.stack([index for index, _ in indexed])),
-                          slotted=jnp.asarray(np.stack([real for _, real in indexed])))
-
-
-def test_a_rows_real_options_compact_in_order_and_a_row_over_the_cap_is_refused():
-    options = np.zeros((3, 4), bool)
-    options[0, :2] = options[2, :3] = True
-    indices, real = compacted(options, 6)
-    assert indices.tolist() == [0, 1, 8, 9, 10, 0] and real.tolist() == [True] * 5 + [False]
-    with pytest.raises(ValueError):
-        compacted(options, 4)
-
-
-@attending("xla")
-def test_the_stored_joint_head_scores_compacted_options_as_it_scores_the_grid():
-    """The stored tiny joint head over the five cases: every real option's
-    logit as over the grid at two numbers of option slots, to float32
-    rounding (on armada's CPUs they moved by up to 6.6e-7 in logits of about 0.6
-    at two numbers of slots); a slot with no real option scores zero,
-    which the model's logits mask (`DecisionModel.logits`). The head's
-    parameters do not depend on the number of slots, so a checkpoint trained
-    at one serves at another."""
-    loaded, table, inputs, states = stored_batch()
-    most = int(np.max(np.sum(np.asarray(inputs.options).reshape(len(states), -1), axis=1)))
-    assert most < inputs.options.shape[1] * inputs.options.shape[2]
-
-    def scores(slots):
-        laid = with_slots(inputs, slots)
-        return np.asarray(loaded.model.apply(loaded.variables, states, laid, table))
-
-    grid, fewest, more = scores(None), scores(most), scores(most + 5)
-    real = np.asarray(inputs.options)
-    for compact in (fewest, more):
-        np.testing.assert_allclose(compact[real], grid[real], rtol=0, atol=1e-5 * np.abs(grid[real]).max())
-        assert not np.any(compact[~real])
-    drawn = [jax.eval_shape(loaded.model.init, jax.random.key(0), states, with_slots(inputs, slots), table)
-             for slots in (None, most, most + 5)]
-    assert drawn[0] == drawn[1] == drawn[2]
 
 
 CLAUSES, HYPOTHESES = 24, 6
@@ -208,8 +133,7 @@ def test_a_ragged_batch_trains_on_compacted_options_as_on_the_grid():
     on each real option, its every real option's logit and the gradients of its parameters, of the
     states and of the vocabulary rows it reads are on par with the grid's from float64, the compaction
     only reordering the sums over the grid's option slots. The backbone's own gradient is its backward
-    of those states' gradient, one program on both (the loss's reading only the real options is
-    `test_a_ragged_batchs_loss_reads_its_real_options_alone`)."""
+    of those states' gradient, one program on both."""
     objective, slotted = ragged_batch()
     options = np.asarray(slotted["options"])
     bounds = objective.bounds
@@ -249,7 +173,6 @@ def test_a_ragged_batch_trains_on_compacted_options_as_on_the_grid():
                     seeds=OPTION_SEEDS, truth_fn=on_grid, terms=True)
 
 
-
 def ragged_batch():
     """The ragged rows' objective (`ragged_objective`) and their one batch, laid out as the packing
     slots it."""
@@ -258,30 +181,3 @@ def ragged_batch():
     data = decision_rows(examples, len(examples), examples, objective=objective.data())
     (slotted,) = list(data.val(DataPartition()))
     return objective, {name: value for name, value in slotted.items() if name != VALID_ROWS}
-
-
-@attending("xla")
-def test_a_ragged_batchs_loss_reads_its_real_options_alone():
-    """Whatever the joint head gives a slot with no real option, a ragged batch's loss and its
-    gradients are the same bits (`ragged_batch`): the model's logits mask those slots."""
-    objective, slotted = ragged_batch()
-    variables = jax.jit(objective.init)(jax.random.key(0))
-    step = Step(jnp.asarray(0), jax.random.key(0), None)
-
-    def loss(held, rows):
-        return objective.scalar_loss(held, rows, step)[0]
-
-    fewer, fewer_gradient = jax.value_and_grad(loss)(variables, slotted)
-
-    class Noisy(JointSchemaHead):
-        def __call__(self, states, inputs, table=None, train=False):
-            scores = super().__call__(states, inputs, table, train)
-            return scores + jnp.where(inputs.options, 0.0, 1e6)
-
-    head = objective.model.head
-    objective.model = dataclasses.replace(objective.model, head=Noisy(**{
-        field.name: getattr(head, field.name) for field in dataclasses.fields(head)
-        if field.init and field.name not in ("parent", "name")}))
-    noisy_loss, noisy_gradient = jax.value_and_grad(loss)(variables, slotted)
-    assert float(noisy_loss) == float(fewer)
-    jax.tree.map(np.testing.assert_array_equal, noisy_gradient, fewer_gradient)

@@ -1130,10 +1130,14 @@ def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -
             continue
         literal = bound(terms.Term.literal(int_(index)))
         # A finite positive real alone: an infinite scale keeps no order (a zero times it is NaN, where the
-        # maximum taken first is finite), so an extremum takes it out of none (spec alignment, 8992).
+        # maximum taken first is finite), so an extremum takes it out of none (spec alignment, 8992); and a
+        # normal one alone for an extremum (`rules.normal_scale`): a subnormal one a flushing multiply reads
+        # as zero (`[1, -inf]` times it `[0, NaN]`), which a scaled exponential's walk still takes.
         if (np.ndim(value) == 0 and jnp.issubdtype(np.asarray(value).dtype, jnp.inexact) and value > 0
                 and np.isfinite(value)):
             facts.append(rules.positive_scale(literal))
+            if value >= jnp.finfo(np.asarray(value).dtype).tiny:
+                facts.append(rules.normal_scale(literal))
         if np.ndim(value) == 0 and jnp.issubdtype(np.asarray(value).dtype, jnp.inexact) and value == 1:
             facts.append(rules.unit(literal))
     return facts

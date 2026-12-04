@@ -60,6 +60,8 @@ import numpy as np
 import torch
 from diffusers_reference_helpers import (
     fed_noise as fed_noise,
+    kept_apart,
+    reads_draws,
     restore_transformers_names,
     scheduler_module,
     step_noise as step_noise,
@@ -141,8 +143,8 @@ def grid_times(scheduler, case: Case) -> np.ndarray:
 
 def built(module: ModuleType, case: Case, dtype: torch.dtype):
     """The scheduler a walk at `dtype` steps: the unmodified library class at float32, through its public
-    interface alone, and at float64 the class's independent oracle (tools/float64_schedulers.py, held to the
-    library by tests/test_float64_schedulers.py), every table its own in float64 (testing.md, row 13738)."""
+    interface alone, and at float64 the class's independent oracle (tools/float64_schedulers.py), every
+    table its own in float64 (testing.md, row 13738)."""
     if dtype == torch.float64:
         return ORACLES[case.scheduler](torch.float64, **case.config)
     return getattr(module, case.scheduler)(**case.config)
@@ -218,7 +220,18 @@ FORWARD_ONLY = ("cfg.epsilon",)
 """The seeded cases whose seeds hold their walk and not its gradient (SEEDED_CASES)."""
 
 
-def seeds(destination: Path) -> None:
+def drawing_case(name: str) -> bool:
+    """Whether seeded case `name`'s float32 walk from one draw's initial state and cotangent reads its
+    per-step draws (`reads_draws`)."""
+    case, module = CASES[name], scheduler_module(CASES[name].scheduler)
+    case = replace(case, steps=SEEDED_STEPS.get(name, case.steps))
+    generator = torch.Generator().manual_seed(0)
+    initial, cotangent = (torch.randn(SEEDED_SHAPE, generator=generator) for _ in range(2))
+    return reads_draws(lambda noises: trajectory(module, case, initial, cotangent, torch.float32, noises),
+                       step_noise(SEEDED_SHAPE, STEPS, np.float64))
+
+
+def seeds(destination: Path, drawing: bool = False) -> None:
     """Each seeded case's walk over the seeds check 1 draws (`record_case`): a seed's initial state of
     SEEDED_SHAPE at the scheduler's `init_noise_sigma` and its cotangent, the float32 walk from it and the
     float64 one (`trajectory`: its latents and, outside FORWARD_ONLY, its VJP), each kept whole: Dew's
@@ -228,7 +241,9 @@ def seeds(destination: Path) -> None:
     (tests/diffusion_support.py's `source_walked`), over the case's steps or SEEDED_STEPS', which
     `<case>.steps` records. A thresholding case's draw
     clears its clip by `selection_margins.MARGIN` (`threshold_clearance`): a seed takes its first draw that
-    does (`selection_margins.clearing`)."""
+    does (`selection_margins.clearing`). With `drawing`, only the cases whose walk reads those draws
+    (`drawing_case`) are recorded again, every other case kept as `destination`'s recording holds it: what a
+    change of JAX's normal draws moves (JAX 0.12.1's accurate erf_inv)."""
     import diffusers
     import jax
 
@@ -240,7 +255,13 @@ def seeds(destination: Path) -> None:
     torch.set_num_threads(2)
     noises = step_noise(SEEDED_SHAPE, STEPS, np.float64)
     arrays: dict[str, np.ndarray] = {}
-    for name in SEEDED_CASES:
+    names = SEEDED_CASES
+    if drawing:
+        from reference_error import recording
+
+        names = tuple(name for name in SEEDED_CASES if drawing_case(name))
+        arrays = kept_apart(recording(destination), names)
+    for name in names:
         case, module = CASES[name], scheduler_module(CASES[name].scheduler)
         case = replace(case, steps=SEEDED_STEPS.get(name, case.steps))
         scheduler = getattr(module, case.scheduler)(**case.config)
@@ -280,7 +301,8 @@ def seeds(destination: Path) -> None:
         arrays.update(record_case(name, draw, evaluate, dew=jax.jit(walked)))
         arrays[f"{name}.steps"] = np.asarray(case.steps)
     version = diffusers.__version__
-    command = f"python tools/diffusers_source_reference.py seeds {destination}"
+    command = (f"python tools/diffusers_source_reference.py seeds {destination}"
+               + (" --drawing" if drawing else ""))
     save(destination, {**arrays, "provenance": provenance("diffusers", version, "cpu", command,
                                                           torch=torch.__version__)},
          reference=f"huggingface/diffusers {version}", license="Apache-2.0")
@@ -307,7 +329,7 @@ def brownian(module: ModuleType, case: Case, x_T: torch.Tensor) -> Brownian:
     `noise_sampler_seed`, the identity transform) and asked at each step's ends as its `step` asks, in its
     arithmetic: a first stage to the midpoint of its sigmas' logs, a second from the interval's start to its
     end, none onto sigma 0. The library's own walk, untouched, asks its own tree the same: an oracle walking
-    these answers follows its path (tests/test_float64_schedulers.py holds it to that walk)."""
+    these answers follows its path."""
     scheduler = getattr(module, case.scheduler)(**case.config)
     scheduler.set_timesteps(case.steps)
     sigmas = scheduler.sigmas
@@ -328,14 +350,13 @@ def brownian(module: ModuleType, case: Case, x_T: torch.Tensor) -> Brownian:
 
 
 def sde(destination: Path) -> None:
-    """Each DPMSolverSDE case's unmodified float32 walk over the seeds check 1 draws (`record_case`, judged:
-    the arm its oracle's check 1 judges in tests/test_float64_schedulers.py), from a seed's x_T at the
-    scheduler's `init_noise_sigma` (`recorded_inputs.normals`), its latent after each step and the VJP of
-    its last against the seed's cotangent through the whole walk (`scheduler_cases.walked`), the library run
-    untouched under autograd; beside the inputs, the answers its Brownian tree gives that walk, drawn apart
-    from it (`brownian`): the oracle's float32 walk on them the reference, its float64 walk the truth (row
-    13738), the oracle's VJP among them, which Dew's VJP is held to as float64 truth (train 1505's F3: the
-    library's own was never asked)."""
+    """Each DPMSolverSDE case's unmodified float32 walk over the seeds check 1 draws (`record_case`), from a
+    seed's x_T at the scheduler's `init_noise_sigma` (`recorded_inputs.normals`), its latent after each step
+    and the VJP of its last against the seed's cotangent through the whole walk (`scheduler_cases.walked`),
+    the library run untouched under autograd; beside the inputs, the answers its Brownian tree gives that
+    walk, drawn apart from it (`brownian`): the oracle's float32 walk on them the reference, its float64 walk
+    the truth (row 13738), the oracle's VJP among them, which Dew's VJP is held to as float64 truth (train
+    1505's F3: the library's own was never asked)."""
     import diffusers
 
     sys.path.insert(0, str(FIXTURES.parents[1]))
@@ -610,7 +631,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["rounding"]:
         rounding(Path(sys.argv[2]))
     elif sys.argv[1:2] == ["seeds"]:
-        seeds(Path(sys.argv[2]))
+        seeds(Path(sys.argv[2]), drawing="--drawing" in sys.argv[3:])
     elif sys.argv[1:2] == ["sde"]:
         sde(Path(sys.argv[2]))
     elif sys.argv[1:2] == ["cases"]:

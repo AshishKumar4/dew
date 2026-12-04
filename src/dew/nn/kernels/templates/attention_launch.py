@@ -21,8 +21,8 @@ queries by keys, the output tile's and a query prologue's queries by width, a ke
 
 
 def hook_program(name: str, hook, kinds: tuple[Kind, ...], dtypes: tuple[str, ...], *,
-                 differentiated: bool = False, width: int = TRACED_TILE, operand: str = "float32"
-                 ) -> str | None:
+                 differentiated: bool = False, width: int = TRACED_TILE, operand: str = "float32",
+                 widths: tuple[int, ...] = ()) -> str | None:
     """What a score, output or prologue hook computes, as its launch's picks key it (`tuning.program`): a
     score hook traced at a `TRACED_TILE` square fp32 tile, an output hook at `TRACED_TILE` queries of the
     call's padded value `width`, a prologue (`query_mod`, `key_mod`) at `TRACED_TILE` rows of the head
@@ -30,15 +30,19 @@ def hook_program(name: str, hook, kinds: tuple[Kind, ...], dtypes: tuple[str, ..
     (`SITES`, `hooks.laid`), in its dtype in the kernels (`dtypes`); `differentiated`, a score hook's
     pullback too, so a hook whose derivative is its own rule (`jax.custom_vjp`) keys by that rule (a
     prologue's pullback runs past the kernels, `jax.vjp` of `prologued`). None or a traced key as it is. One
-    trace a kernel call by its arguments and the trace's context (`tuning.once_a_call`; K-F1, K-F5)."""
+    trace a kernel call by its arguments and the trace's context (`tuning.once_a_call`; K-F1, K-F5). A
+    prologue's sides each at its own columns where `widths` states them (`AttentionLaunch.query_widths`)."""
     if hook is None or isinstance(hook, str):
         return hook
 
     def traced() -> str | None:
         tile = TRACED_TILE
-        extents = {"queries": tile, "keys": tile, "width": width}
-        params = [jax.ShapeDtypeStruct(laid(SITES[name], tiled(kind), extents), dtype)
-                  for kind, dtype in zip(kinds, dtypes, strict=True)]
+        def extents(columns: int) -> dict[str, int]:
+            return {"queries": tile, "keys": tile, "width": columns}
+
+        stated = widths or (width,) * len(kinds)
+        params = [jax.ShapeDtypeStruct(laid(SITES[name], tiled(kind), extents(columns)), dtype)
+                  for kind, dtype, columns in zip(kinds, dtypes, stated, strict=True)]
         positions = (jax.ShapeDtypeStruct((tile, 1), jnp.int32), jax.ShapeDtypeStruct((1, tile), jnp.int32))
         square = jax.ShapeDtypeStruct((tile, tile), jnp.float32)
         if name == "output_mod":
@@ -82,6 +86,9 @@ class AttentionLaunch(tuning.KernelOp):
     output_width: int = TRACED_TILE
     query_kinds: tuple[Kind, ...] = ()
     query_dtypes: tuple[str, ...] = ()
+    query_widths: tuple[int, ...] = ()
+    """Each query prologue parameter's columns as a launch loads it (`padded_side`): a rotation's angles at
+    their own, a width's at the query's."""
     query_width: int = TRACED_TILE
     query_dtype: str = "float32"
 
@@ -90,7 +97,7 @@ class AttentionLaunch(tuning.KernelOp):
             return hook_program(name, value, self.output_kinds, self.output_dtypes, width=self.output_width)
         if name == "query_mod":
             return hook_program(name, value, self.query_kinds, self.query_dtypes, width=self.query_width,
-                                operand=self.query_dtype)
+                                operand=self.query_dtype, widths=self.query_widths)
         return hook_program(name, value, self.score_kinds, self.score_dtypes,
                             differentiated=self.DIFFERENTIATED)
 

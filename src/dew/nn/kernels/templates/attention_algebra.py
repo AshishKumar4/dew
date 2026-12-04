@@ -1105,22 +1105,15 @@ def places_read(spec: Forward, *, masked: bool, hooked: tuple[bool, bool], dropp
     return queries, keys
 
 
-def peak(spec: Forward, m: jax.Array, s: jax.Array, products: jax.Array | None = None, *, axis: int = -1
-         ) -> tuple[jax.Array, jax.Array]:
+def peak(spec: Forward, m: jax.Array, s: jax.Array, *, axis: int = -1) -> tuple[jax.Array, jax.Array]:
     """The running maximum after a tile's logits `s`, and `alpha`, the factor the state before it
     takes to the new maximum. In the accurate form the exponent `m - new` is compensated (its subtraction's
     rounding, by TwoSum, carried to first order): every weight before the new maximum shares this one
     factor, so its exponent's rounding would not average out over them as the reference's per-key exponents'
-    do, an error some sqrt(keys) times the reference's where the maximum jumps far. Where the logits are
-    `products` times `Forward.factor` (`logits_of`), the tile's maximum is their extreme times it, the
-    same bits (fp32's rounding is monotonic: the largest of `fl(p c)` is `fl(max(p) c)` for a positive `c`,
-    `fl(min(p) c)` for a negative one), taken once a row. The tile's keys are along `axis` (its rows where
-    they are its keys, `Coords.key_axis`)."""
-    if products is None:
-        tile = s.max(axis=axis)
-    else:
-        tile = (products.max(axis=axis) if spec.factor > 0 else products.min(axis=axis)) * spec.factor
-    return peaked(spec, m, jnp.maximum(m, tile))
+    do, an error some sqrt(keys) times the reference's where the maximum jumps far. A scale the logits carry
+    moves across the tile's maximum by the algebra's own rule (`dew.algebra.rules`), never here. The tile's
+    keys are along `axis` (its rows where they are its keys, `Coords.key_axis`)."""
+    return peaked(spec, m, jnp.maximum(m, s.max(axis=axis)))
 
 
 def peaked(spec: Forward, m: jax.Array, new: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -2265,10 +2258,9 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
     """Attention's forward as theme A's declaration (`dew.algebra.derive.Reduction`): `softmax_of` over the
     template's formed tiles, walked along the keys, its exponent the base the template folds (`folds`: 2
     where it folds `log2(e)` into its logits), its tile keys first where the mainloop holds it so; over the
-    tile's raw products times `factor` where the mainloop gives them (`Keys.products`, `logits_of`). The
-    declaration reduces the rounded logits, including any ties they form. The exponent's argument can
-    use one fused multiply-add a logit (`rules._contracted`). Its derived forms (`derived_forms`) compute
-    the walk (`plain_step`, `merge`, `finish`), on par with XLA's against float64 (docs/design/algebra.md).
+    tile's raw products times `factor` where the mainloop gives them (`Keys.products`, `logits_of`), the
+    fast form's maximum raw and scaled once a row (`rules.UNDIFFERENTIATED`, M-NA-95b), each exponent one
+    fused multiply-add. Its forms compute the walk (`plain_step`, `merge`, `finish`), on par with XLA's.
     For the accurate form (`natural`, `Forward.natural`), the derivation evaluates its exponential
     (`natural_exp`) and compensated rescale (`natural_carried`) as written. Over scaled logits it holds
     the largest weight to 1 (`softmax_of`'s `held`); over raw products (`Forward.raw`), it scales each
@@ -2292,7 +2284,7 @@ def declaration(*, base2: bool, keys_first: bool = False, factor: float | None =
         stated = {} if raw is None else {"exponential": fold_exp,
                                          "rescale": lambda m, safe: fold_exp(m - safe, raw)}
     return derive.Reduction(walked, {"logits": tile, "values": ("keys", "width")}, walked="keys",
-                            exponent=2 if base2 else "e", **stated)
+                            exponent=2 if base2 else "e", undifferentiated=True, **stated)
 
 
 @functools.cache

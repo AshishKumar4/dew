@@ -196,6 +196,36 @@ def test_an_nvfp4_products_packed_kernel_is_its_decoded_product(generation_name)
     np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
 
 
+SPANS = ((5, 70), (130, 161))
+"""Output columns read apart (row 15047): spans cutting the formats' 64-column tiles, 96 columns in all, no
+whole tile of them."""
+
+
+@pytest.mark.parametrize("columned", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])
+@pytest.mark.parametrize("kernel", ["packed", "xla"])
+def test_an_nvfp4_matrixs_columns_multiply_as_its_products_columns(kernel, columned):
+    """An NVFP4 matrix's output columns in spans that cut its tiles (`SPANS`, `NvFp4.columns`), its tensor
+    scale one a matrix or one a column, multiplied through `kernel` on an H100 (the packed kernel interpreted,
+    its narrower matrix padded to whole tiles and trimmed) are those columns of its whole product, bit for bit
+    (small integer rows: every sum exact), each product's route the one asked (row 15047)."""
+    matrix, _ = nvfp4(31, 512, 192, scale=0.25)
+    if columned:
+        matrix = dataclasses.replace(matrix, scale=jnp.exp2(jnp.arange(192) % 7 - 3.0).astype(jnp.float32))
+    rows = jnp.asarray(np.random.default_rng(32).integers(-3, 4, size=(40, 512)), jnp.float32)
+
+    def product(matrix):
+        with generation.assumed("sm90"), generation.chosen(nvfp4=kernel), generation.routes() as routes:
+            got = gemm.nvfp4_product(rows, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
+        assert {route.kernel for route in routes if route.choice == "nvfp4"} == {kernel}, routes
+        return np.asarray(got)
+
+    kept = matrix.columns(SPANS)
+    assert kept.shape == (512, 96) and kept.columned == columned
+    whole = product(matrix)
+    sliced = np.concatenate([whole[:, start:end] for start, end in SPANS], -1)
+    np.testing.assert_array_equal(product(kept).view(np.uint32), sliced.view(np.uint32))
+
+
 def test_an_nvfp4_products_packed_kernel_on_a_cpu_uninterpreted_is_its_decoded_product():
     """`gemm.nvfp4_product` with its packed kernel named for an assumed H100 and not interpreted, in a CPU
     process: its launch's branch is CUDA's alone (`gemm._dispatched`), the CPU's the decoded product, exact
@@ -821,7 +851,7 @@ def test_a_bank_carries_its_forms_version_and_a_load_refuses_another(tmp_path):
     with pytest.raises(ValueError):
         other.checked()
     def template(of):
-        where = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+        where = jax.sharding.make_single_device_sharding(jax.devices()[0])
         return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=where), of)
 
     for name, written, refused in (("same", bank, False), ("other", other, True)):
@@ -1295,7 +1325,7 @@ def test_ternary_weights_checkpoint_restore_verifies_form_and_scale(tmp_path):
     shape, which the restore checks as it checks a read one (train 1390's review)."""
     from dew.checkpoints import Checkpoints
 
-    where = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    where = jax.sharding.make_single_device_sharding(jax.devices()[0])
 
     def template(of):
         return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=where), of)
