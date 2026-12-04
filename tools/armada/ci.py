@@ -236,15 +236,13 @@ NEWEST_FILES = (
     "tests/test_run_records.py",
     # The command line, through tyro's reading of those annotations.
     "tests/test_config_cli.py", "tests/test_tpu_cli.py",
-    # Serialization.
-    "tests/test_pickle_sources.py",
     # Data loading: providers without TensorFlow (5cec9cc9d, ee7fa9ee0, 20294b686) and a
     # fetcher pool under 3.14's forkserver start (1b8a67804).
     "tests/test_data.py", "tests/test_hf_data.py", "tests/test_data_mixtures.py",
     "tests/test_online_loader.py",
     # Threads at interpreter exit, which 3.14 ends differently (e8fececd5, 72caf7ed6), and the
     # compilation cache's codec (931d6f2e1).
-    "tests/test_iterator_lifecycle.py", "tests/test_native_rollout_server.py", "tests/test_distribution.py",
+    "tests/test_iterator_lifecycle.py", "tests/test_distribution.py",
     "tests/test_instrumentation.py",
     # Host memory a test bounds or records: a pool's export, once bounded by tracemalloc's peak, which moved
     # on 3.14 past half its model in CI's process alone and never saw XLA's buffers, now by resident pages
