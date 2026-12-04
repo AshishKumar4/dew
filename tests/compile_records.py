@@ -132,5 +132,4 @@ def _write(stated_key: str, body: dict) -> None:
         STORE[1](stated_key, body)
         return
     if (token := compile_evidence._token(writing=True)) is not None:
-        with contextlib.suppress(OSError, ValueError, compile_evidence.records.Unread):
-            compile_evidence.records.written(stated_key, token, json.dumps(body).encode())
+        compile_evidence.WRITES.put(stated_key, token, json.dumps(body).encode())
