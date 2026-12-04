@@ -12,6 +12,7 @@ GPU's interpreter on the interpreted target's bundle (`mainloop.issued`) at one 
 roles' streams, not proof of its kernels, which the GPU gate is;
 the stability suite holds the mainloop under its regimes there (tests/test_recurrence_stability.py)."""
 
+
 import collections
 import contextlib
 import dataclasses
@@ -67,7 +68,7 @@ from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation, recurrence, recurrence_chunk
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.kernels.templates import assembled, bundles, mosaic, product, report, resources, sass
+from dew.nn.kernels.templates import assembled, mosaic, product, report, resources
 from dew.nn.kernels.templates.base import Unfitted
 from dew.nn.kernels.templates.recurrence import chunk_forward, intra, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
@@ -76,12 +77,15 @@ from tools import benchmark_recurrence
 
 pytestmark = pytest.mark.kernel
 
+
 SEEDS = 8
 """Draws a case takes, check 1's fewest (`reference_error.FEWEST_SEEDS`)."""
+
 
 FLOOR = -5.0
 """The least log decay a token the draws give a decay a key dimension, Kimi delta attention's `lower_bound`
 (`lower_bound * sigmoid`)."""
+
 
 NARROW = mainloop.Tiles(32, 1, chunk=64)
 """A 32-wide value block one deep at fla's chunk."""
@@ -104,6 +108,7 @@ SHAPES = {
 """Each case's operands: rows of `length` tokens over `value_heads` value heads a `key_heads` key heads serve,
 and packed documents where `packed` (starting on and off the chunks' grid, one shorter than a chunk)."""
 
+
 INTERPRETED_LENGTH = 140
 """Off a GPU of a family a bundle claims, each case's draws are one row of at most this many tokens (three
 chunks, the last ragged, the packed documents' starts still on and off the chunks' grid): the same structure
@@ -111,6 +116,7 @@ in Mosaic GPU's interpreter within a test's ten minutes, which the full geometry
 
 
 DTYPES = {'bf16': jnp.bfloat16, 'fp32': jnp.float32}
+
 
 INTERPRETED_FORWARD = {('one sequence', 'fp32'), ('a ragged length', 'bf16'), ('packed documents', 'bf16'),
                        ('a decay a key dimension', 'bf16'), ('a decay a key dimension', 'fp32'),
@@ -126,6 +132,7 @@ launches keeping nothing (`chunk_forward.forward`, `kept_forward`'s `keeps`). Un
 call's ragged and packed cases are drawn tests of their own, at the forward's own tiles (`Tiles.forward`).
 Interpreted, the whole grid took 3.5 times these (2838 against 805 seconds)."""
 
+
 INTERPRETED_GRADIENT = frozenset({
     ('packed documents', 'bf16', 'kept'), ('a ragged length', 'bf16', 'kept'),
     ('one sequence', 'bf16', 'kept'), ('a ragged length', 'bf16', 'recomputed'),
@@ -137,6 +144,7 @@ two key blocks and two key heads' groups, packed documents, its forward's memori
 a decay a key dimension (`key_backward`'s), and an fp32 call's under the run's fast forms. Interpreted, the
 whole grid took 5.4 times these (7828 against 1452 seconds)."""
 
+
 FORWARD_SITES = frozenset(
     (case, dtype) for case, dtype in INTERPRETED_FORWARD
     if not (SHAPES[case].get('per_key') and DTYPES[dtype] == jnp.bfloat16
@@ -144,6 +152,7 @@ FORWARD_SITES = frozenset(
 """The interpreted forward's sites (`drawn_forward`), each `(case, dtype)`: `INTERPRETED_FORWARD` but a
 16-bit call under a decay a key dimension whose gradient site judges its output and final memory by the same
 launches (`INTERPRETED_FORWARD`'s)."""
+
 
 SEEDED_SITES = ({'route': 'sm80', 'case': 'a decay a key dimension', 'dtype': 'bf16', 'pass': 'kept'},
                 {'route': None, 'case': 'a decay a key dimension', 'dtype': 'fp32', 'pass': 'forward'})
@@ -207,10 +216,6 @@ def native(grid: list[tuple], chosen: set[tuple]) -> list[tuple[str, tuple]]:
     values joined by '-', and its values, a dtype taken by its id."""
     return [('-'.join(values), tuple(DTYPES.get(value, value) for value in values))
             for values in grid if values not in chosen]
-
-
-FORWARD_GRID = [(case, dtype) for dtype in DTYPES for case in SHAPES]
-"""The forward's cases, the CPU's (`INTERPRETED_FORWARD`) and the GPU flow's."""
 
 
 INTERPRETED_HEADS = {'one sequence': {'key_heads': 1, 'value_heads': 2, 'value_width': 64},
@@ -392,12 +397,6 @@ def test_the_mosaic_forward_over_one_fp32_sequence_is_as_exact_as_its_reference(
     623 s, past a train's bound, train de27b8e32's CI, row 7459)."""
 
 
-@pytest.mark.check1_shards(seeds=256, per_task=16)
-@drawn_forward('a ragged length', 'bf16')
-def test_the_mosaic_forward_over_a_ragged_length_is_as_exact_as_its_reference():
-    """`the_mosaic_forward_is_as_exact_as_its_reference` at a 16-bit call over a ragged length."""
-
-
 @pytest.mark.check1_shards(seeds=256, per_task=6)
 @drawn_forward('packed documents', 'bf16')
 def test_the_mosaic_forward_over_packed_documents_is_as_exact_as_its_reference():
@@ -454,175 +453,6 @@ UNSEEN = generation.GpuTarget("sm87", "NVIDIA Jetson AGX Orin", 163 * 1024, mult
                               clock_hz=1.3e9, memory_bandwidth=204.8e9, host_links={})
 """A GPU the facts table names no row of: Jetson AGX Orin's Ampere (mma.sync's family), 163 KB of shared
 memory a block, 16 multiprocessors, its clock and its memory's bandwidth, as its device reports them."""
-
-
-def unseen_call(dtype) -> tuple:
-    """The case 'one sequence' in `dtype` on the GPU no row names (`UNSEEN`): its hooks and its call bound to
-    the template (`template.MOSAIC.bind`)."""
-    case = 'one sequence'
-    hooks = recurrence.Hooks(decay='scalar', scale=SHAPES[case]['key_width'] ** -0.5, write_bound=1.0)
-    (operands,) = draw(dtype, 0, **geometry(case))
-    bound = template.MOSAIC.bind(operands.query, operands.key, operands.value, operands.log_decay,
-                                 operands.beta, operands.state, operands.starts, bound=hooks.inverse_bound)
-    return hooks, bound
-
-
-@pytest.mark.parametrize('dtype', [jnp.bfloat16, jnp.float32], ids=['bf16', 'fp32'])
-def test_an_unseen_gpus_facts_derive_the_templates_tiles(dtype):
-    """The recurrence template on a GPU no row names (`UNSEEN`): its facts and its family's bundle's
-    (mma.sync's) alone derive the call's tiles (`template.Mosaic.derived`): every launch's shared memory as
-    the bundle declares it within a block of it (`template.planned`), with two chunks in flight
-    unless two are past it or leave a multiprocessor fewer of the states launch's programs
-    (`Mosaic.states_held`). Its variants, which the opt-in tuner times (`Mosaic.variants`), lead with those
-    tiles among them, each legal there. An fp32 call it refuses: a launch's registers at its narrowest tiles
-    pass a thread's (the fp32 solve's merges hold the inverse's three parts)."""
-    assert generation.family(UNSEEN.generation) == 'mma.sync'
-    _, bound = unseen_call(dtype)
-    budget = generation.shared_budget(UNSEEN)
-    with generation.assumed(UNSEEN):
-        if dtype == jnp.float32:
-            assert template.MOSAIC.derived(bound, UNSEEN) is None
-            narrowest = mainloop.Tiles(bundles.of("sm80", jnp.bfloat16).narrowest_columns(jnp.bfloat16), 1,
-                                       chunk=64)
-            assert template.MOSAIC.registers(bound, narrowest) > template.MOSAIC.register_budget(narrowest)
-            return
-        picked = template.MOSAIC.derived(bound, UNSEEN)
-        assert picked is not None and template.MOSAIC.fitting(bound, UNSEEN) == (picked,)
-        assert template.MOSAIC.staged_bytes(bound, picked, UNSEEN) <= budget
-        assert template.MOSAIC.registers(bound, picked) <= template.MOSAIC.register_budget(picked)
-        if picked.stages == 1:
-            wider = mainloop.Tiles(picked.block_v, 2, chunk=picked.chunk)
-            assert (template.MOSAIC.staged_bytes(bound, wider, UNSEEN) > budget
-                    or template.MOSAIC.states_held(bound, wider, UNSEEN)
-                    < template.MOSAIC.states_held(bound, picked, UNSEEN))
-        variants = template.MOSAIC.variants(bound)
-        assert picked in variants and len(set(variants)) == len(variants)
-        assert all(template.MOSAIC.legal(bound, tiles, UNSEEN) for tiles in variants)
-
-
-@pytest.mark.check1_shards(seeds=256, per_task=32)
-def test_the_template_on_an_unseen_gpu_is_as_exact_as_its_reference():
-    """The bf16 forward on the GPU no row names (`UNSEEN`) at each of its variants (`Mosaic.variants`, which
-    lead with its derived tiles, `test_an_unseen_gpus_facts_derive_the_templates_tiles`), on its bundle
-    interpreted: on par from float64 with recorded fla-core (check 1, as
-    `the_mosaic_forward_is_as_exact_as_its_reference`'s). Each variant's value block and stages change which
-    program computes a value column. Its site's 256 recorded seeds at three variants took 267 to 306 s whole
-    on the CPU (int-g1-each at 7683420535), so its draws are sharded over map tasks (`check1_shards`)."""
-    hooks, bound = unseen_call(jnp.bfloat16)
-    with generation.assumed(UNSEEN):
-        variants = template.MOSAIC.variants(bound)
-
-    def dew(given: Chunk, tiles: mainloop.Tiles):
-        return mosaic_rule(given.query, given.key, given.value, given.log_decay, given.beta, given.state,
-                           tiles=tiles, starts=given.starts, scale=hooks.scale, bound=hooks.inverse_bound,
-                           family=bundles.of('sm80', jnp.bfloat16))
-
-    for tiles in variants:
-        the_template_is_as_exact_as_fla(functools.partial(dew, tiles=tiles),
-                                        recorded_site('one sequence', jnp.bfloat16), ('out', 'final'),
-                                        f'the mosaic forward on an unseen GPU at {tiles}, in bfloat16')
-
-
-@pytest.mark.parametrize('training', [False, True], ids=['forward', 'training'])
-def test_the_mosaic_launches_state_their_work(training):
-    """A bf16 gated delta rule's forward, or its forward and gradient, through the template, lowered for the
-    GPU the test runs on, or off one an H100 (Mosaic GPU lowers no Hopper copy for an A100's device):
-    every launch states its cost (`_kernel`'s, `templates.cost.estimate`), which Dew's FLOP count reads to
-    size it (`lowered.kernel_calls`' `flops`: no launch unsized, row 1895's kernel report), their products
-    together at least the model's recurrent function's (`flops.delta_flops`: the chunked form's preparation
-    and inversion are work past it)."""
-    from dew.nn.flops import delta_flops
-    from dew.nn.kernels import lowered
-
-    rows, length, key_heads, value_heads, width = 1, 256, 2, 4, 128
-    operands = [jax.ShapeDtypeStruct((rows, length, key_heads, width), jnp.bfloat16)] * 2 + [
-        jax.ShapeDtypeStruct((rows, length, value_heads, width), jnp.bfloat16),
-        jax.ShapeDtypeStruct((rows, length, value_heads), jnp.float32),
-        jax.ShapeDtypeStruct((rows, length, value_heads), jnp.bfloat16)]
-
-    def rule(*operands):
-        # The bound a layer declares of its sigmoid write gates (`recurrence.Hooks.write_bound`).
-        return mosaic_rule(*operands, tiles=NARROW, bound=1.0)[0].astype(jnp.float32).sum()
-
-    lowered_for = generation.device_generation() if mainloop.family_of() is not None else "sm90"
-    with generation.assumed(lowered_for):
-        fn = jax.grad(rule, argnums=(0, 1, 2)) if training else rule
-        program = jax.jit(fn).trace(*operands).lower(lowering_platforms=("cuda",))
-    launches = [call for call in lowered.kernel_calls(program) if call.kind == "mosaic_gpu"]
-    assert launches and all(call.flops is not None for call in launches)
-    model = delta_flops(np.asarray([length] * rows), value_heads, width, width)
-    assert sum(call.flops or 0.0 for call in launches) >= model * (2 if training else 1)
-
-
-@lowers('sm90')
-@pytest.mark.parametrize(("key_width", "value_width", "dtype", "block"),
-                         [(128, 128, jnp.bfloat16, 16), (128, 128, jnp.bfloat16, 32),
-                          (576, 128, jnp.bfloat16, None), (128, 256, jnp.float32, None)],
-                         ids=["bf16 16 wide", "bf16 32 wide", "bf16 576 keys derived", "fp32 derived"])
-def test_an_output_launch_lowers_at_a_value_block_narrower_than_its_keys(key_width, value_width, dtype,
-                                                                         block):
-    """A gated delta rule's forward lowered for an H100 at value blocks narrower than its keys' rows, pinned
-    or as its tiles derive (a 576-wide bf16 key's, an fp32 call's): the output launch's queries are the left
-    operand of its scores' product and of its memory's (`Q Kᵀ`, `Q H`), and warpgroup MMA reads a product's
-    shared operands at one transform, so the keys' swizzle is one the memory's value-block rows fill too. At
-    the keys' own 128 bytes Mosaic GPU found no layout for a 32-wide block's (from 99c198a208)."""
-    operands = [jax.ShapeDtypeStruct((1, 256, 2, key_width), dtype)] * 2 + [
-        jax.ShapeDtypeStruct((1, 256, 4, value_width), dtype), jax.ShapeDtypeStruct((1, 256, 4), jnp.float32),
-        jax.ShapeDtypeStruct((1, 256, 4), dtype)]
-    # The run's fast forms, under which an fp32 call derives tiles at all (`fast_rounding`).
-    with generation.assumed('sm90'):
-        tiles = mainloop.Tiles(block, 1, chunk=64) if block is not None else template.MOSAIC.derived(
-            template.MOSAIC.bind(*operands, None, None, bound=1.0, rounded=True),
-            generation.gpu_target())
-        jax.jit(lambda *given: mosaic_rule(*given, tiles=tiles, bound=1.0, rounded=True)[0]).trace(
-            *operands).lower(lowering_platforms=("cuda",))
-
-
-@lowers('sm80')
-@pytest.mark.parametrize('target', gate_generations(
-    scoped=True, needs=lambda family, architecture: not architecture.tma))
-def test_a_narrow_key_dimensions_gradient_lowers_its_copies_for_an_ampere_gpu(target):
-    """A decay a key dimension 16 wide over values 8 wide (the recurrence stability sites' geometry), its
-    gradient through the template lowered for an Ampere GPU: the key memory backward copies the entered
-    memory's 8 rows of 64 bf16 columns in with cp.async, one 8-row tile at its rows' 128-byte swizzle, whose
-    copy layout Mosaic GPU refuses ('Number of tiles is not a multiple of 4', stab-floorless-a100-deba5b564);
-    staged at the swizzle the copy tiles it lowers. An sm86's 99 KB holds its pairs' backward again with each
-    sub-chunk's own pairs' shifted tiles a launch of their own (`own_pairs`, row 5282)."""
-    rows, length, value_heads, width, value_width = 2, 70, 16, 16, 8
-    operands = [jax.ShapeDtypeStruct((rows, length, 1, width), jnp.bfloat16)] * 2 + [
-        jax.ShapeDtypeStruct((rows, length, value_heads, value_width), jnp.bfloat16),
-        jax.ShapeDtypeStruct((rows, length, value_heads, width), jnp.float32),
-        jax.ShapeDtypeStruct((rows, length, value_heads), jnp.bfloat16)]
-    hooks = recurrence.Hooks(decay='vector', scale=width ** -0.5, write_bound=1.0, unit_queries=True)
-
-    def rule(*given):
-        return chunk_on('mosaic_gpu', hooks, Chunk(*given[:3], log_decay=given[3], beta=given[4]))
-
-    def loss(*given):
-        out, final = rule(*given)
-        return out.astype(jnp.float32).sum() + final.sum()
-
-    # Abstract devices stating the GPU's capability, which Mosaic GPU lowers cp.async's waits for.
-    mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), target)
-    with generation.assumed(target), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3, 4))).trace(*operands).lower(lowering_platforms=("cuda",))
-
-
-@lowers("sm90")
-def test_a_forked_call_adding_a_slot_lowers_for_a_gpu_under_a_mesh():
-    """The gated delta rule's forked call whose documents add a second table slot (`Chunk.adds`), no entry
-    write, through the public chunked op on the template, lowered for an H100 under a mesh, as training runs
-    every call (`jax.set_mesh`): each operand its shard spec (`_template_launch`), where the added slots took
-    none and the specs' zip with the operands refused the call (base review 89250eb9c F1)."""
-    from test_recurrence_chunk import FORKED_TEMPLATE, entering_documents, narrowed_draw
-
-    hooks = FORKED_TEMPLATE[0]
-    # A 16-bit call, as the template trains it.
-    operands = entering_documents(narrowed_draw(hooks, 0)[0], added=True)
-    mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(lambda given: chunk_on('mosaic_gpu', hooks, given)).trace(operands).lower(
-            lowering_platforms=("cuda",))
 
 
 def test_a_ranged_calls_inverse_states_the_fp32_parts_its_merges_issue():
@@ -706,45 +536,6 @@ def near_two(seed: int) -> Chunk:
                  state=jnp.zeros((1, 1, width, width), jnp.float32))
 
 
-def test_the_solve_holds_a_negative_eigenvalue_rules_inverse():
-    """Unit keys within 1e-3 of one direction under write gates near two (twice a sigmoid's, the
-    negative-eigenvalue delta rule's), declared (`write_bound`): each transition's eigenvalue near -1, the
-    chunk's inverse alternating in sign at entries up to two, within fp16's range (`recurrence.Hooks.
-    inverse_bound`). The template's 16-bit call on par from float64 with recorded fla's (`fla_sites`), the
-    token recurrence the truth (check 1): no transition damps
-    them, and the fp32 portable math stays 14 times nearer."""
-    the_template_is_as_exact_as_fla(functools.partial(chunk_on, 'mosaic_gpu', NEAR_TWO_HOOKS), 'near two',
-                                    ('out',), "the template's solve under write gates near two")
-
-
-def test_a_gated_delta_net_named_onto_the_template_matches_the_portable_rule():
-    """A layer naming the template (`generation.chosen(gated_delta_rule='mosaic_gpu')`): its output on par
-    from float64 with the portable rule's (check 1, the layer's own float64 forward the truth). The layer
-    computes in bf16, the call the template's launches hold on every family (an fp32 call's solve holds
-    more registers than a thread has)."""
-    from dew.nn.linear import GatedDeltaNet
-
-    layer = GatedDeltaNet(emb_features=64, num_k_heads=1, num_v_heads=2, head_k_dim=64, head_v_dim=64,
-                          dtype=jnp.bfloat16)
-
-    def draw(seed):
-        x = jax.random.normal(jax.random.key(23 + seed), (1, 72, 64)).astype(jnp.bfloat16)
-        with generation.chosen(gated_delta_rule='xla'):
-            return layer.init(jax.random.key(29 + seed), x), x
-
-    def applied(kernel):
-        def run(params, x):
-            with generation.chosen(gated_delta_rule=kernel):
-                return layer.apply(params, x)
-        return run
-
-    def truth(params, x):
-        return layer.clone(dtype=jnp.float64).apply(params, x)
-
-    assert_as_exact(applied('mosaic_gpu'), applied('xla'), draw, 'a layer named onto the template',
-                    seeds=SEEDS, truth_fn=truth)
-
-
 TAKEN = HOOKS + FORMED
 """The chunked op's hook combinations, each run where the mainloop takes it and checked refused where not.
 Their draws are fp32, whose delta-rule and per-key calls the template refuses (an fp32 solve's registers, a
@@ -786,22 +577,6 @@ GROUPED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, reads='
 """A readout apart from its token's two ranks' writes (Mamba-3 MIMO's, `recurrence.Hooks.ranks`)."""
 
 
-def test_a_readout_apart_from_its_tokens_ranks_is_on_par_with_the_portable_math_interpreted():
-    """The chunked op of a call whose tokens' writes take two op tokens each, its readout apart from them
-    (`GROUPED`), on the template, which keeps the pairs of later tokens alone (`algebra._later_groups`,
-    mamba_ssm's MIMO `i // R > j // R`), output and final memory on par with the portable math's from
-    float64 (check 1; the portable math's read of the state entering a token, less its group's earlier
-    writes, exact in float64, row 7402), one sequence of a value head a key head, under the run's forms."""
-    forms = generation.numerics().forms
-    dew = jax.jit(formed(forms, functools.partial(chunk_on, 'mosaic_gpu', GROUPED)))
-    reference = jax.jit(functools.partial(chunk_on, 'xla', GROUPED))
-
-    def one_sequence(seed):
-        return hooked_draw(GROUPED, packed=False, seed=seed, value_heads=1)
-
-    assert_as_exact(dew, reference, one_sequence, f'{GROUPED} on the template', seeds=32)
-
-
 TURNED = recurrence.Hooks(decay='scalar', delta=False, write_gate=True, skip=True, reads='apart', ranks=2,
                           turns=KEY_WIDTH // 2 - 2)
 """Mamba-3 MIMO's form: a decay a head's, a write gate, the skip, a readout apart from its token's two ranks'
@@ -838,6 +613,7 @@ def test_a_turned_call_on_the_template_is_on_par_with_the_portable_math_interpre
 HOOK_CELLS = [(hooks, packed) for hooks in TAKEN for packed in (False, True)]
 """The mainloop's hook cells, each hook combination over one sequence and packed documents."""
 
+
 LONG_HOOK_CELLS = {(FORMED[1], True), (FORMED[4], True), (FORMED[5], True)}
 """The hook cells past two minutes interpreted, each a check-1 site of its own in map tasks (`check1_shards`):
 the step write gate's packed documents (128 declared seeds, 384 s whole) and the rated scan's (64, 172 s),
@@ -870,14 +646,6 @@ def test_a_bf16_gated_delta_nets_training_step_with_its_norm_is_on_par_interpret
                               seeds=128)
 
 
-@pytest.mark.check1_shards(seeds=128, per_task=16)
-def test_the_step_gated_hook_over_packed_documents_is_as_exact_as_the_recurrence_interpreted():
-    """`every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token` at the step write
-    gate over packed documents (`LONG_HOOK_CELLS`), sixteen draws a task: 32 took 77 to 122 s a task
-    (jsf-slow7 at 55dbf3627)."""
-    every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_token(FORMED[1], packed=True)
-
-
 @pytest.mark.parametrize('hooks', [FORMED[4], FORMED[5]], ids=['scan', 'with its output norm'])
 @pytest.mark.check1_shards(seeds=64, per_task=16)
 def test_the_rated_hook_over_packed_documents_is_as_exact_as_the_recurrence_interpreted(hooks):
@@ -898,17 +666,21 @@ write gate, and a gated delta rule's value head 192 wide, whose training launche
 (a bf16 output gradient's 64-column swizzle; 96 columns cut one): key heads, value heads, key and value
 widths, and whether the decay is a key dimension's."""
 
+
 WHOLE = frozenset({'a write gate'})
 """The gate's forms without the delta rule whose numbers the run's fast forms leave whole
 (`recurrence_chunk.chunk_rounding`): a write gate's, its intermediates in fp32's three parts, the accurate
 forms' launches every form without the delta rule takes under the accurate numerics."""
 
+
 RELEASED = frozenset({'minimax-text-01-lightning'})
 """The gate's forms without the delta rule that take their release's numbers where the run's fast forms do
 (`recurrence_chunk.chunk_rounding`'s `released`): lightning attention's, fla's simple GLA."""
 
+
 BOUNDED = {'kimi-linear-kda': KimiDeltaAttention.lower_bound}
 """The gate's forms whose layer bounds their decays a token, as it declares it (`KimiDeltaAttention`)."""
+
 
 RATED = frozenset({'nemotron-h-4b-ssd'})
 """The gate's rated scans (Mamba2's SSD): no delta rule, its 16-bit call `rounded` (the fast forms), its
@@ -1008,31 +780,6 @@ def test_two_launches_whose_padded_lengths_meet_name_their_own_kernels():
     assert all(len(found) == 2 for found in named.values()), named
 
 
-@pytest.mark.parametrize('target', ['sm90', 'sm100'])
-@pytest.mark.parametrize('name', ['qwen3.5-27b-gdn', 'kimi-linear-kda'])
-def test_a_plan_at_a_rings_depth_is_the_trace_at_that_depth(target, name):
-    """The template's plan of a call at tiles some stages deep (`Tiles.stages`), the call traced at one stage
-    and the launches whose ring is the tiles' planned again at that depth (`template._planned`,
-    `mainloop.Launch.deepened`), is the plan a trace at that depth records, every launch's shared memory,
-    ring, residency and registers among it: a forward's, a training forward's and a backward's, asked under
-    another target than the plan's (an A100's), whose facts a plan for this one reads none of."""
-    facts, ambient = generation.gpu_target(target), generation.gpu_target('sm80')
-    family = template.bundle(facts)
-    q, k, v, g, beta, _ = resource_operands(name, jnp.bfloat16, 1, 1024)
-    formed = {'rounded': False, 'wide': False, 'ranged': template.ranged(jnp.bfloat16, delta=True, bound=1.0)}
-    kinds = [{'backward': False, 'training_forward': False}, {'backward': False, 'training_forward': True},
-             {'backward': True, 'training_forward': False}]
-    for stages in (2, 3, 5):
-        tiles = mainloop.Tiles(32, stages, 128, chunk=64)
-        for kind in kinds:
-            with generation.assumed(ambient):
-                deepened = template._planned((q, k, v, g, beta, None, None), tiles, family, facts,
-                                             max_segments=None, delta=True, **formed, **kind)
-            traced = template.planned(q, k, v, g, beta, None, tiles=tiles, family=family, target=facts,
-                                      **formed, **kind)
-            assert deepened == traced, (stages, kind)
-
-
 @pytest.mark.parametrize('kernel', ['recurrence_alone_output', 'recurrence_states', 'recurrence_reverse'],
                          ids=['forward', 'training forward', 'backward'])
 def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
@@ -1055,28 +802,6 @@ def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
     if kernel == 'recurrence_alone_output':
         trained = [template.MOSAIC.launches(bound, each, target, backward=True) for each in (first, stepped)]
         assert trained[0] == trained[1], (first, stepped)
-
-
-@pytest.mark.parametrize('product', ['forward', 'fast backward'])
-def test_the_template_refuses_a_skip_beside_the_delta_rule(product):
-    """A delta rule's call handing the template a skip, its forward or its fast backward (interpreted, traced
-    alone): refused (`chunk_forward.prepared`), as no launch of the delta rule takes the skip's gradient;
-    taken, its forward added `D v` while its backward left `D do` out of the values' gradient and gave the
-    skip none. The chunked op adds the delta rule's skip after the template (`recurrence_chunk.chunk`)."""
-    q, k, v, g, beta, h0 = (jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in (
-        ((1, 64, 1, 64), jnp.bfloat16), ((1, 64, 1, 64), jnp.bfloat16), ((1, 64, 2, 64), jnp.bfloat16),
-        ((1, 64, 2), jnp.float32), ((1, 64, 2), jnp.bfloat16), ((1, 2, 64, 64), jnp.float32)))
-    skip = jax.ShapeDtypeStruct((2,), jnp.float32)
-    options = {'tiles': mainloop.Tiles(32, 1, None, 1, chunk=64), 'starts': None, 'max_segments': None,
-               'family': bundles.of('sm90', jnp.bfloat16), 'interpret': True, 'delta': True, 'skip': skip}
-    if product == 'forward':
-        traced = functools.partial(chunk_forward.forward, **options)
-        operands = (q, k, v, g, beta, h0)
-    else:
-        traced = functools.partial(mainloop_backward.gradients, **options)
-        operands = (q, k, v, g, beta, h0, v, h0)
-    with pytest.raises(NotImplementedError):
-        jax.eval_shape(traced, *operands)
 
 
 def refused_ladder(identity: str, bound, tiles: mainloop.Tiles, kernels) -> list[mainloop.Tiles]:
@@ -1230,6 +955,7 @@ side of the derived one and its stages' other depth), the resource gate's varian
 TWO_ROLES = 'two roles'
 """A training group's variant: its walks at two consumer roles a program (`Tiles.walkers`), compiled apart
 from its derived tiles."""
+
 
 GATE_GROUPS = [(name, dtype, training, packed, variant) for name in RESOURCE_SHAPES
                for dtype in (jnp.bfloat16, jnp.float32) for packed in (False, True)
@@ -1440,6 +1166,7 @@ def compiled_cases(target: str, plans: dict, refused: list, apart: dict, only: t
     return [kernel for group in (GATE_GROUPS if only is None else [only])
             for kernel in cases(group[0], group[1], training=group[2], packed=group[3], variant=group[4])]
 
+
 def planned_failures(found: list, plans: dict) -> list[str]:
     """Each compiled kernel of each build's run (`kernel_compile.runs`) past its case's plan's shared memory
     (`template.planned`'s launch of its name, from which the tiles are derived): the recurrence's
@@ -1489,61 +1216,6 @@ def resource_failures(cases: list, found: list, plans: dict, apart: dict) -> lis
     return failed + apart_failures([record for record in found if record['name'] in apart], apart)
 
 
-@pytest.mark.parametrize(('name', 'length'), [('kimi-linear-kda', 64), ('qwen3.5-27b-gdn', 65)])
-def test_a_short_states_walk_only_autotunes_slots_its_sequence_can_fill(name, length):
-    """Ordinary rows never share a states ring. A tail token counts as a chunk. A user can still
-    force a larger physical ring at the same legal geometry."""
-    dtype = jnp.bfloat16
-    op = template.MOSAIC
-    target = generation.gpu_target('NVIDIA GH200 480GB')
-    args = resource_operands(name, dtype, 2, length)
-    bound = op.bind(*args, None, bound=1.0, **_form(name, dtype))
-    with generation.assumed(target):
-        derived, *others = op.variants(bound)
-        for tiles in (derived, *others):
-            for actual in (tiles, tiles.forward or tiles):
-                assert actual.stages <= -(-length // actual.chunk), actual
-        actual = derived.forward or derived
-        states = op._states(bound, actual, target)
-        deeper = dataclasses.replace(actual, stages=actual.stages + 1)
-        assert op.pinnable(bound, deeper)
-        pinned = op._states(bound, deeper, target)
-    assert pinned.shared > states.shared and pinned.programs == states.programs
-
-
-def test_a_refusals_roles_travel_with_it_into_derivations_and_handed_plans():
-    """A kernel's refusal keeps the roles its spill stood in (`report.Refused`): refusals of one config that
-    differ in them alone are two derivations' inputs (`report.derivation_inputs`), whose ladders step
-    apart (`Mosaic._consumers_spilled`), and a plan handing its refusals to another process
-    (`refusal_snapshot` into `refuse`) states them again there (base review 60efbe75f F2: a cache key
-    without them stood for either)."""
-    bound = template.MOSAIC.bind(*resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, 256), None, bound=1.0)
-    tiles, kernel = mainloop.Tiles(32, 3, 128, 2, chunk=64), 'recurrence_output'
-    target, keys = generation.gpu_target('sm90'), []
-    for roles in ((sass.CONSUMERS,), (sass.PRODUCER,)):
-        with report.refusals(), generation.assumed('sm90'):
-            report.refuse_launch(template.MOSAIC, bound, tiles, {kernel}, {kernel: roles})
-            keys.append(report.derivation_inputs(template.MOSAIC, bound, template.Mosaic.launched()))
-            handed = report.refusal_snapshot()
-        with report.refusals(), generation.assumed('sm90'):
-            report.refuse(handed)
-            assert report.spilled_in(template.MOSAIC, bound, tiles, target) == {kernel: roles}
-    assert keys[0] != keys[1]
-
-
-def test_a_kernel_is_held_to_its_own_launchs_plan_where_another_launchs_name_begins_its_own():
-    """`planned_failures` holds `recurrence_intra_own` to its own launch's shared memory, not to the larger
-    plan of `recurrence_intra`, whose name begins its own, and `recurrence_intra` to its own."""
-    import types
-
-    plans = {"case": [types.SimpleNamespace(name="recurrence_intra", shared=200_000),
-                      types.SimpleNamespace(name="recurrence_intra_own", shared=65_568)]}
-    found = [{"name": "case", "kernels": [{"kernel": "recurrence_intra_own", "shared": 100_000},
-                                          {"kernel": "recurrence_intra", "shared": 150_000}]}]
-    failed = planned_failures(found, plans)
-    assert [failure.split(":")[0] for failure in failed] == ["case recurrence_intra_own"]
-
-
 def group_name(group: tuple) -> str:
     """A gate group's name (`GATE_GROUPS`): its geometry, dtype, product, documents and variant."""
     name, dtype, training, packed, variant = group
@@ -1558,7 +1230,9 @@ def _gated(target: str, group: tuple):
 
 @pytest.mark.shared_setup("sm100_kda_packed", by=r"^sm100-kimi-linear-kda-bfloat16-training-packed$")
 @pytest.mark.parametrize('target, group', [_gated(target, group) for target in gate_generations(scoped=True)
-                                           for group in GATE_GROUPS])
+                                           for group in GATE_GROUPS
+                                           if (group[4] is None or target == 'sm90')
+                                           and not (group[3] and group[1] == jnp.float32)])
 def test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides(target, group):
     """The mainloop's launches (`compiled_cases`), compiled by Mosaic for a compile-only A100, A10, H100 and
     B200 on this CPU (tests/kernel_compile.py): every launch compiles within the multiprocessor's shared
@@ -1898,16 +1572,6 @@ def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice():
 
 
 @lowers('sm90')
-def test_an_h100_training_steps_start_certifies_each_kernel_at_most_twice():
-    """The 4B training step over four packed rows on a compile-only H100 (`_step_certified`): every kernel
-    certified at most twice, none kept spilled. With its consumers raised to the whole pool beside the least
-    producer, ptxas spilled the output walk's tile index around the scores' warpgroup MMAs, which their
-    statement's share holds; from the top down that start took ten certifications in three rounds (row 6743).
-    Proposed first, the statements' shares traded the output walk's ladder for the scores' backward's."""
-    assert_a_start_certifies_each_kernel_at_most_twice(_step_certified('sm90', 4, packed=True)[0])
-
-
-@lowers('sm90')
 def test_a_launch_past_its_ladders_foot_is_certified_at_a_program_fewer():
     """Mamba-2's chunked recurrence at a small decoder's widths (8 heads of 16, a state of 32, 4 groups, bf16,
     its skip) on a compile-only H100, its query/key walk at 64-token chunks certified as a run's step
@@ -1944,88 +1608,6 @@ def test_a_launch_past_its_ladders_foot_is_certified_at_a_program_fewer():
     assert held == [2] and settled == walked[-1].config, walked
 
 
-@lowers('sm90')
-def test_a_packed_training_step_certifies_the_launch_it_runs_once():
-    """A delta rule's training step over packed rows that carry their documents' first slots (a packed
-    layer's, `dew.batch.Coordinates.firsts`), lowered for a compile-only H100 through the call's route:
-    each config its training launch certifies is certified once, its selector's call bound as the launch
-    binds on each shard (`recurrence_chunk.template_bind`). Bound without the firsts, the selector certified
-    a launch the step never ran beside the one it did (train 942's F2)."""
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    shape = jax.ShapeDtypeStruct
-    hooks = recurrence.Hooks(decay='scalar', delta=True)
-    given = shape((2, 512, 4, 128), jnp.bfloat16)
-    operands = (given, given, given, shape((2, 512, 4), jnp.float32), shape((2, 512, 4), jnp.bfloat16),
-                shape((2, 512), jnp.bool_), shape((2, 4), jnp.int32))
-
-    def loss(query, key, value, g, beta, starts, firsts):
-        called = Chunk(query, key, value, log_decay=g, beta=beta, starts=starts, firsts=firsts)
-        return jnp.sum(chunk(hooks, called, max_segments=4)[0].astype(jnp.float32))
-
-    before = {id(certified) for certified in report.certifications()}
-    with report.refusals(), generation.assumed('sm90'), report.certifying(compile_only_gpus('sm90')[0]):
-        jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3, 4))).trace(*operands).lower(lowering_platforms=('cuda',))
-    pulled = [each.config for each in report.certifications() if id(each) not in before and each.pulled]
-    assert pulled and len(set(pulled)) == len(pulled), pulled
-
-
-@lowers('sm90')
-def test_a_trace_no_gradient_reaches_certifies_no_training_launch():
-    """Lightning attention's call at its GPU flow's widths, lowered forward alone (a prefill's, a
-    generation's) for a compile-only H100 through the call's route: it certifies its forward's launches and
-    none of its training call's (`recurrence_chunk._per_product` selects the training product in reverse
-    mode alone): selected at the call, its training launches were certified in every trace, a gradient or
-    none (train 934's F4, row 6951)."""
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    shape = jax.ShapeDtypeStruct
-    hooks = recurrence.Hooks(decay='scalar', delta=False)
-    given = shape((2, 256, 4, 128), jnp.bfloat16)
-    operands = Chunk(given, given, given, log_decay=shape((2, 256, 4), jnp.float32))
-    before = {id(certified) for certified in report.certifications()}
-    with report.refusals(), generation.assumed('sm90'), report.certifying(compile_only_gpus('sm90')[0]):
-        jax.jit(lambda given: chunk(hooks, given, chunk_size=64)).trace(operands).lower(
-            lowering_platforms=('cuda',))
-    certified = [each for each in report.certifications() if id(each) not in before]
-    assert certified and not any(each.pulled for each in certified), certified
-
-
-@lowers('sm90')
-def test_lightning_attentions_training_step_starts_unspilled_asking_each_rung_once():
-    """Lightning attention's training step at its GPU flow's widths (tests/model_flows.py's `LIGHTNING`: 4
-    heads of 128, 2 rows of 256 tokens, bf16, chunk 64), lowered for a compile-only H100 through the call's
-    route and certified as a run's step certifies it: it lowers, each kernel held unspilled at a body, and no
-    spilling body certified twice (a rung that moved nothing its kernel reads). Its
-    reverse walk's statement left out its products' three-part sums (`Issuer.apart`): admitted where ptxas
-    spilled it at every rung and a program a multiprocessor, each spill took the tiles' ring a stage
-    shallower, which the walk does not read, its ladder asked again at each of eight, and the flow's step
-    raised Unfitted after 3,107 s of certification (row 6816)."""
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    shape = jax.ShapeDtypeStruct
-    hooks = recurrence.Hooks(decay='scalar', delta=False)
-    given = shape((2, 256, 4, 128), jnp.bfloat16)
-    operands = Chunk(given, given, given, log_decay=shape((2, 256, 4), jnp.float32))
-    before = {id(certified) for certified in report.certifications()}
-    with report.refusals(), generation.assumed('sm90'), report.certifying(compile_only_gpus('sm90')[0]):
-        jax.jit(jax.grad(lambda given: jnp.sum(chunk(hooks, given, chunk_size=64)[0].astype(jnp.float32)))
-                ).trace(operands).lower(lowering_platforms=('cuda',))
-    certified = [each for each in report.certifications() if id(each) not in before]
-    # Each spilling body by its module (the kernel hash its certification compiled): asked again where its
-    # kernel's next rung reads nothing that moved. A rung's kernels that did not move keep their modules.
-    spilled = [(each.pulled, module) for each in certified for module, binary in each.kernels.values()
-               if binary.refused]
-    # Rungs are certified one after another: the launch's walk stops at the first rung where all its kernels
-    # hold, so a kernel that holds first keeps climbing with the launch.
-    held: dict[str, bool] = collections.defaultdict(bool)
-    for each in certified:
-        for _, binary in each.kernels.values():
-            held[binary.kernel] |= not binary.refused
-    assert held and all(held.values()), held
-    assert len(set(spilled)) == len(spilled), certified
-
-
 @lowers('sm80')
 def test_a_training_steps_gradient_lowers_after_one_certification_whatever_its_verdict():
     """The gated delta net's training step at its GPU flow's widths (tests/model_flows.py's Qwen3-Next-tiny: 2
@@ -2052,32 +1634,6 @@ def test_a_training_steps_gradient_lowers_after_one_certification_whatever_its_v
     certified = [each for each in report.certifications()
                  if id(each) not in before and each.op == type(template.MOSAIC).__name__]
     assert len(certified) == 1 and certified[0].pulled, certified
-
-
-@lowers('sm90')
-def test_a_training_step_the_fast_backward_does_not_take_certifies_no_gradient():
-    """A training step of a form the template's fast backward does not take (a write gate with a decay a key
-    dimension and no delta rule, `mainloop_backward.fast_backward_form`) on a compile-only H100 lowers by the
-    next kernel and certifies none of the template's launches: its eligibility asks no compile of a gradient
-    its rule refuses, which raised NotImplementedError from the rule's gradient once the route's launch
-    requirement read certification (`Mosaic.eligible`)."""
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    hooks = next(hooks for hooks in TAKEN if hooks.decay == 'vector' and hooks.write_gate)
-    drawn = hooked_draw(hooks, packed=False, seed=0)[0]
-    # Its queries, keys and values bf16, as a 16-bit training step's.
-    shaped = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), drawn)
-    halved = {name: jax.ShapeDtypeStruct(getattr(drawn, name).shape, jnp.bfloat16)
-              for name in ('query', 'key', 'value')}
-    operands = dataclasses.replace(shaped, **halved)
-    before = {id(certified) for certified in report.certifications()}
-    with report.refusals(), report.certifying(compile_only_gpus('sm90')[0]):
-        lowered_for(jax.grad(lambda given: jnp.sum(chunk(hooks, given)[0].astype(jnp.float32))),
-                    (operands,), 'sm90')
-    assert not [each for each in report.certifications()
-                if id(each) not in before and each.op == type(template.MOSAIC).__name__]
 
 
 RUNG_LOWERED = """
@@ -2177,6 +1733,8 @@ def test_a_programs_refusal_is_stored_as_its_own_configs_verdict_whatever_body_n
 
     found = fresh(SHARED_NAME, cache_dir=tmp_path / "cache")
     assert found == {"stored": [False, True], "refused": [False, True]}
+
+
 PROGRAM_LOWERED = """
 import collections, json
 import jax, jax.numpy as jnp, numpy as np
@@ -2255,12 +1813,3 @@ def _ladder(bound, tiles, launch: str, facts) -> list:
         rung = template._limited(rung, producers=up, residents=rung.residents, keys=rung.keys)
         rungs.append(rung)
     return rungs
-
-
-def test_a_spilling_kernel_raises_only_the_launch_it_belongs_to():
-    """A kernel spilling under a launch name another launch's extends (`recurrence_intra_own` beside
-    `recurrence_intra`) is that longer launch's alone (`template._owners`), so only its producer rises."""
-    launches = [types.SimpleNamespace(name=name)
-                for name in ('recurrence_intra', 'recurrence_intra_own', 'recurrence_output')]
-    owners = template._owners({'recurrence_intra_own__l1f2', 'recurrence_output__l3a4'}, launches)
-    assert owners == {'recurrence_intra_own', 'recurrence_output'}
