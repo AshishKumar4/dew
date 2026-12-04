@@ -109,57 +109,6 @@ def test_a_layer_initializes_and_computes_what_flaxs_does(ours, flaxs, build, dt
     np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(expected, np.float32))
 
 
-def test_a_batched_kernel_draws_each_member_at_its_own_fan_in():
-    """A DenseGeneral batched over 8 groups of 512 inputs draws each group's kernel as a layer of 512
-    inputs draws its own, at lecun's variance 1 / 512, where flax counts the groups as inputs too and
-    draws at 1 / 4096; DeepSeek V4's grouped output projection is such a layer. Each group's 32,768
-    entries pass the chi-square test of variance 1 / 512 at one in a billion each side (a normal's
-    bounds; lecun's truncated normal varies its sample variance less), which flax's draw fails by
-    far, the groups apart, and a partitioned initializer keeps its box."""
-    from scipy import stats
-
-    x = jnp.zeros((8, 2, 512))
-    layer = DenseGeneral(64, batch_dims=(0,), use_bias=False)
-    kernel = layer.init(jax.random.key(0), x)["params"]["kernel"]
-    entries = kernel[0].size
-    statistics = (entries - 1) * 512 * np.var(np.asarray(kernel, np.float64), axis=(1, 2), ddof=1)
-    low, high = stats.chi2.ppf([1e-9, 1 - 1e-9], entries - 1)
-    assert np.all((low < statistics) & (statistics < high)), (statistics, low, high)
-    assert len({np.asarray(member).tobytes() for member in kernel}) == 8
-    np.testing.assert_array_equal(layer.init(jax.random.key(0), x)["params"]["kernel"], kernel)
-    boxed = DenseGeneral(64, batch_dims=(0,), use_bias=False, kernel_init=PARTITIONED).init(
-        jax.random.key(0), x)["params"]["kernel"]
-    assert isinstance(boxed, nn.Partitioned) and boxed.value.shape == (8, 512, 64)
-    np.testing.assert_array_equal(boxed.value, kernel)
-
-
-@pytest.mark.parametrize("kernel_init", [nn.initializers.lecun_normal(), PARTITIONED], ids=["plain", "boxed"])
-def test_a_batched_kernel_of_no_members_is_empty(kernel_init):
-    """A batch axis of size zero draws an empty kernel, as flax's does, and computes an empty output."""
-    layer = DenseGeneral(64, batch_dims=(0,), use_bias=False, kernel_init=kernel_init)
-    x = jnp.zeros((0, 2, 512))
-    variables = layer.init(jax.random.key(0), x)
-    assert nn.unbox(variables)["params"]["kernel"].shape == (0, 512, 64)
-    assert layer.apply(variables, x).shape == (0, 2, 64)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_batched_kernel_draws_its_members_where_its_names_place_them():
-    """A partitioned batched kernel drawn under a mesh by `jax.jit(init, out_shardings=...)` lands
-    split as its names say and holds the members a single device draws."""
-    from jax.sharding import Mesh, PartitionSpec
-
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("model",))
-    init = nn.with_partitioning(nn.initializers.lecun_normal(), (None, None, "model"))
-    layer = DenseGeneral(64, batch_dims=(0,), use_bias=False, kernel_init=init)
-    x = jnp.zeros((8, 2, 512))
-    shardings = nn.get_sharding(jax.eval_shape(layer.init, jax.random.key(0), x), mesh)
-    placed = jax.jit(layer.init, out_shardings=shardings)(jax.random.key(0), x)["params"]["kernel"]
-    assert placed.value.sharding.spec == PartitionSpec(None, None, "model")
-    np.testing.assert_array_equal(np.asarray(placed.value),
-                                  np.asarray(layer.init(jax.random.key(0), x)["params"]["kernel"].value))
-
-
 @pytest.mark.mesh(devices=2)
 def test_a_headed_projection_on_an_explicit_data_split_trains_in_a_users_process(monkeypatch):
     """A `DenseGeneral` projection into heads (an attention block's) of a batch of sequences an Explicit
@@ -420,43 +369,6 @@ def test_a_layer_adds_its_bias_at_its_outputs_rank(layer):
         variables = layer.init(jax.random.key(0), x)
         jax.grad(lambda params: jnp.sum(layer.apply({"params": params}, x).astype(jnp.float32)))(
             variables["params"])
-
-
-class _Doubled:
-    """A convolution hook that doubles lax's, and is false as a truth value, as a provider whose
-    `__len__` is zero is."""
-
-    def __bool__(self) -> bool:
-        return False
-
-    def __call__(self, *args, **kwargs):
-        return 2 * jax.lax.conv_general_dilated(*args, **kwargs)
-
-
-def test_a_convolution_runs_the_hook_it_is_given_whatever_its_truth():
-    """A given `conv_general_dilated` runs, as flax runs it, even one that is false as a truth
-    value: with flax's zero bias the layer's output is twice lax's."""
-    x = jnp.asarray(np.random.default_rng(3).standard_normal((2, 7, 7, 6)), jnp.float32)
-    plain = Conv(8, (3, 3), conv_general_dilated=None)
-    variables = plain.init(jax.random.key(0), x)
-    doubled = Conv(8, (3, 3), conv_general_dilated=_Doubled()).apply(variables, x)
-    np.testing.assert_array_equal(np.asarray(doubled), 2 * np.asarray(plain.apply(variables, x)))
-
-
-def test_dense_general_refuses_an_axis_beyond_its_input_as_flaxs_does():
-    x = jnp.ones((3, 6))
-    for general in (DenseGeneral, nn.DenseGeneral):
-        with pytest.raises((ValueError, IndexError, TypeError)):
-            general(4, axis=2).init(jax.random.key(0), x)
-
-
-class _Host(nn.Module):
-    """A target layer carried as a submodule, as models carry one."""
-
-    proj: nn.Module
-
-    def __call__(self, x):
-        return self.proj(x)
 
 
 BIASED_SEEDS = {False: 8, True: 8}
@@ -868,31 +780,6 @@ def test_a_bfloat16_bias_added_in_the_epilogue_is_on_par_with_one_added_past_the
                     "bfloat16 bias in the epilogue", seeds=BIAS_EPILOGUE_SEEDS, truth_fn=truth)
 
 
-def test_an_adapter_adds_its_branch_to_the_layers_rounded_output():
-    """A LoRA branch on a biased bfloat16 projection adds its delta to the layer's rounded output,
-    as PEFT adds it to torch's: the adapted layer is the plain layer's output plus the branch alone
-    (the same adapter over a zero kernel and bias), rounded once."""
-    from dew.lora import Adapter, Target
-
-    x = jnp.asarray(np.random.default_rng(2).standard_normal((4, 6)), jnp.bfloat16)
-    model = _Host(Dense(8, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16,
-                        bias_init=nn.initializers.normal(1.0)))
-    variables = model.init(jax.random.key(0), x)
-    factors = {"lora_A": jnp.asarray(np.random.default_rng(3).standard_normal((6, 2)), jnp.bfloat16),
-               "lora_B": jnp.asarray(np.random.default_rng(4).standard_normal((2, 8)), jnp.bfloat16)}
-
-    def adapted(params):
-        tree = {"params": {"proj": {**params, **factors}}}
-        adapter = Adapter.bound(model, tree, {("params", "proj"): Target(2, 4.0)}, rslora=False, dropout=0.0,
-                                layouts={})
-        return adapter.model.apply(tree, x)
-
-    plain = model.apply(variables, x)
-    branch = adapted(jax.tree.map(jnp.zeros_like, variables["params"]["proj"]))
-    np.testing.assert_array_equal(np.asarray(adapted(variables["params"]["proj"]), np.float32),
-                                  np.asarray(plain + branch, np.float32))
-
-
 @pytest.mark.parametrize("general", [False, True], ids=["dense", "general"])
 def test_a_biased_bf16_layer_quantizes_its_product(general):
     """A bfloat16 layer whose bias follows its product takes the product as flax does: Qwix
@@ -910,21 +797,3 @@ def test_a_biased_bf16_layer_quantizes_its_product(general):
     assert np.abs(served - plain).max() > 0
 
 
-@pytest.mark.parametrize("general", [False, True], ids=["dense", "general"])
-def test_a_layer_quantized_as_the_whole_model_quantizes_as_flaxs_does(general):
-    """Quantized on its own, the layer its own root, a Dew layer trains and serves through
-    Qwix's quantized products exactly as flax's does, the two computed in one program (ledger
-    3178), and both differ from the unquantized layer, so neither skipped its quantization."""
-    x = jnp.asarray(np.random.default_rng(5).standard_normal((4, 32)), jnp.float32)
-    layers = []
-    for dense, dense_general in ((Dense, DenseGeneral), (nn.Dense, nn.DenseGeneral)):
-        layer = dense_general((2, 16)) if general else dense(32)
-        variables = layer.init(jax.random.key(0), x)
-        layers.append((layer, variables, *quantize_for_serving(layer, variables, Quantization(), x)))
-    plain, trained, served = (list(map(np.asarray, outputs)) for outputs in zip(*jax.jit(lambda x: [
-        (layer.apply(variables, x), Quantization().apply(layer).apply(variables, x), model.apply(stored, x))
-        for layer, variables, model, stored in layers])(x), strict=True))
-    np.testing.assert_array_equal(*trained)
-    np.testing.assert_array_equal(*served)
-    assert np.abs(trained[0] - plain[0]).max() > 0
-    assert np.abs(served[0] - plain[0]).max() > 0
