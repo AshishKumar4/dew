@@ -143,14 +143,17 @@ WITNESSED_ON = {"DecideSettings": {
     "merged": ("layout.unit",),
     "shared": ("layout.shared_state", "layout.siblings")},
     "ImageSettings": {"diffusion": ("process", "solver", "guidance"), "published": ("grid_process",)}}
-"""The settings whose options are witnessed one an armada map task (`shards`), each on the run of `TASK_RUNS`
-that witnesses it, by its builder's name: a run's unset save and one option's alternatives a task, where the
-four DecideSettings runs witnessing in turn took 700 s on one core (row 2788). A decision run's head over a
-backbone that reads no blocks witnesses its layout's reads, order and framing; one over a backbone that reads
-blocks its segments, splits and the blocks it reads; a letter readout its labels; a tokenizer that merges its
-unit; rows over one state their sharing and siblings, which only such a row takes (the runs' turns: each
-option on the first run that witnessed it). ImageSettings' three, witnessed in turn, took 130 s (row 5773: the
-solver's 74, the process's 28, the guidance's 27, each beside the run's own unset save)."""
+"""The settings whose options are witnessed in armada's map tasks (`shards`), each on the run of `TASK_RUNS`
+that witnesses it, by its builder's name: one option's alternatives a unit, every unit one task, beside each
+run's unset save its task makes once (`option_witness.unset`): the 21 units of DecideSettings took 489 CPU-s
+and 439 s so (main 90109fc1ee5), where a task a unit, each saving its run unset again, took 2,995 CPU-s
+(train ab953557881) and the four runs witnessing in turn 700 s on one core (row 2788). A decision run's
+head over a backbone that reads no blocks witnesses its layout's reads, order and framing; one over a
+backbone that reads blocks its segments, splits and the blocks it reads; a letter readout its labels; a
+tokenizer that merges its unit; rows over one state their sharing and siblings, which only such a row takes
+(the runs' turns: each option on the first run that witnessed it). ImageSettings' three, witnessed in turn,
+took 130 s (row 5773: the solver's 74, the process's 28, the guidance's 27, each beside the run's own unset
+save)."""
 
 ALTERNATIVE_UNITS = {"layout.split": 3}
 """The options whose alternatives are witnessed apart, by how many units: each its own unit's but the last's,
@@ -215,8 +218,7 @@ def witnessed_in_shards(settings: type, root: Path, units_declared: int) -> None
         for run, option, part in units[start:stop]:
             builder, objective = runs[run]
             options, failures, exports, holding = witnessed_on(
-                builder, objective, settings, root / f"{run}-{option}-{part.start}",
-                chosen=frozenset({option}), part=part)
+                builder, objective, settings, root / run, chosen=frozenset({option}), part=part)
             found.append((sorted(options), failures, exports, sorted(holding), option))
         return found
 
@@ -235,9 +237,9 @@ def witnessed_in_shards(settings: type, root: Path, units_declared: int) -> None
 
 
 @pytest.mark.mesh(devices=8)
-@pytest.mark.shards(units=21, per_task=1)
+@pytest.mark.shards(units=21, per_task=21)
 def test_each_option_a_decision_task_is_built_with_reaches_it_from_the_command_line(tmp_path):
-    """DecideSettings' options witnessed one a map task (`witnessed_in_shards`)."""
+    """DecideSettings' options witnessed in one map task (`witnessed_in_shards`)."""
     from dew.decision.task import DecideSettings
 
     witnessed_in_shards(DecideSettings, tmp_path, 21)

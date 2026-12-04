@@ -67,16 +67,23 @@ def text(tokens) -> str:
     return TOKENIZER.decode(list(tokens))
 
 
-PACKED_SCHEMA_SEEDS = 128
+PACKED_SCHEMA_SEEDS = 256
 """Check 1's declared seeds for packed rows reading their own schemas against each row alone, sized
-paired (`seeds_for` with the packed windows as `dew_fn`, 2026-10-28 on armada). The check reads 128
-draws of windows of 1,024 tokens beside 2,048 of contexts, 1,004 s on a CI core, so CI's map tasks draw
-them eight a task (`check1_shards`, row 3907)."""
+paired (`seeds_for` with the packed windows as `dew_fn`) on armada at its windows (`PACKED_SCHEMA_WINDOWS`,
+main 90109fc1ee5: about 1.4 CPU-s a draw), CI's map tasks drawing them 128 a task (`check1_shards`)."""
+
+
+PACKED_SCHEMA_WINDOWS = {3: (640, 1536), 1: (256, 768)}
+"""The window, and its contexts' room, of a packed objective of so many rows a window (`read_in_context`):
+the fewest tokens of 128 that hold its longest window of `labelled()[:8]` (three rows: 531 tokens, beside
+1,299 of schemas; one: 183, beside 613), the room no less than a row's context (`read_in_context`'s 768).
+Padded past them to 1,024 and 2,048, a row alone computed five times the tokens it holds, and its windows
+cost the site 3,656 CPU-s a run (train ab953557881)."""
 
 
 # PACKED_SCHEMA_SEEDS, as literal counts, which the plan reads from the source (tools/armada/ci.py `sites`).
 @attending("reference")
-@pytest.mark.check1_shards(seeds=128, per_task=8)
+@pytest.mark.check1_shards(seeds=256, per_task=128)
 def test_packed_rows_decide_each_schema_in_context_as_each_row_alone():
     """Rows whose schemas are their contexts, packed several a window, decide each row's options as the
     row does in a window of its own, through the unmodified objective, its cross-attention open (every
@@ -85,5 +92,6 @@ def test_packed_rows_decide_each_schema_in_context_as_each_row_alone():
     parameters)."""
     from test_decision_context import assert_packed_as_alone
 
-    packed, alone = (read_in_context(segments=most, max_len=1024, context_window=2048) for most in (3, 1))
+    packed, alone = (read_in_context(segments=most, max_len=PACKED_SCHEMA_WINDOWS[most][0],
+                                     context_window=PACKED_SCHEMA_WINDOWS[most][1]) for most in (3, 1))
     assert_packed_as_alone(packed, alone, labelled()[:8], "packed schemas in context", PACKED_SCHEMA_SEEDS)
