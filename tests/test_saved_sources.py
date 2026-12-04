@@ -613,3 +613,43 @@ def test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen(tmp_pat
     assert FROZEN in from_adapted.variables
     factors = sum(leaf.size for leaf in jax.tree.leaves(adapter.variables["params"]))
     assert 0 < sum(leaf.size for leaf in jax.tree.leaves(from_adapted.variables["params"])) == factors
+
+
+def test_a_decision_run_whose_backbone_loops_starts_the_next_from_its_loop_and_refuses_its_export(
+        tmp_path, monkeypatch):
+    """A decision run whose backbone runs a loop no family's layout holds (an implicit loop over its whole
+    stack, its θ a parameter of its own, which Laya's config cannot state) starts a run naming it
+    (`--pretrained <run>`) from its native release as from its task (`PretrainedDecision.of`): the backbone
+    looped as it trained, every parameter the first run's final one, its loop's trained θ among them. Its
+    release bundle is laid out as the decoder the loop repeats, carrying the looped model
+    (`PretrainedDecoder.carrying`), and its export, which would write that decoder without its loop, is
+    refused, the decoder alone being one a family writes. A bundle of a looped backbone was refused as it
+    was built, so no run could start from such a run."""
+    from dew.decision.sources import PretrainedDecision
+    from dew.inference.tasks import saved_model
+    from dew.interop import Pretrained
+    from dew.interop.decoder_parts import ExportRefused
+    from dew.interop.layouts import Unwritable, source_layout
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    loop = Loop(2, implicit=True, step_norm=False)
+    first = dataclasses.replace(decision(tmp_path, drawn=False), loop=loop, calibrate=False)
+    state, _ = trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
+    source = tmp_path / "runs" / "first"
+    looped = saved_model(SavedRun.pinned(str(source)).record, None).build()
+    assert looped.loop == loop and isinstance(source_layout(looped), Unwritable)
+    (theta,) = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(state.variables["params"])
+                if "loop_theta" in jax.tree_util.keystr(path)]
+    assert np.any(np.asarray(theta) != 0)
+    # The run states no loop of its own: its backbone loops as its start does.
+    run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"],
+                                default=dataclasses.replace(first, loop=None))
+    started = run.prepare()
+    assert started.objective.model.backbone.loop == loop
+    leaves_alike(started.objective.init(jax.random.key(0))["params"], state.variables["params"])
+    released = Pretrained.load(str(source))
+    assert isinstance(released, PretrainedDecision) and released.model.loop == loop
+    with pytest.raises(ExportRefused):
+        released.export()
+    assert not isinstance(source_layout(released.model.with_loop(None)), Unwritable)

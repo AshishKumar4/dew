@@ -778,6 +778,19 @@ def unwritten_extension(model: nn.Module, family: DecoderFamily | None = None) -
     return None
 
 
+def unwritten_loop(model: nn.Module) -> Unwritable | None:
+    """Why no family's layout holds `model` where it runs a loop (`Looped`) and its layout is `Unwritable`
+    (`source_layout`): a bundle laid out as the decoder its loop repeats carries such a model
+    (`PretrainedDecoder.carrying`), and its export refuses it. None where it runs no loop or one its layout
+    holds."""
+    from dew.nn.protocols import Looped
+
+    if not isinstance(model, Looped) or model.loop is None:
+        return None
+    layout = source_layout(model)
+    return layout if isinstance(layout, Unwritable) else None
+
+
 def source_layout(model: nn.Module, *,
                   config: Mapping[str, object] | None = None) -> SourceLayout | Unwritable:
     """The layout `model` is written in as its family's release, or what it cannot write (`Unwritable`):
