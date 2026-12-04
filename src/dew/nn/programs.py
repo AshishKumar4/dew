@@ -857,7 +857,7 @@ def _host_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Array
 
 
 def _array_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.ArrayLike],
-                  types: Sequence[jax.core.AbstractValue], params: Mapping[str, object]) -> jax.Array | None:
+                  types: Sequence[ShapedArray], params: Mapping[str, object]) -> jax.Array | None:
     """An integer or boolean array of at most FOLDED_ELEMENTS entries as its bind on this host makes it, no
     program compiled: an `iota`'s counts along its dimension, a selection's cases by a predicate, or an
     elementwise primitive's (`SCALAR_FOLDED`) entries each by the scalars' exact rule (`scalar_folded`)
@@ -870,7 +870,7 @@ def _array_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Arra
     or dtype outside the rules, a weak output, a larger array
     or an operand of another device, which `host_evaluated` binds."""
     host = _host_device()
-    if any(isinstance(value, jax_core.Tracer) or (isinstance(value, jax.Array) and value.devices() != {host})
+    if any(isinstance(value, Tracer) or (isinstance(value, jax.Array) and value.devices() != {host})
            for value in operands):
         return None
     if primitive is jax.lax.iota_p:
@@ -1091,7 +1091,7 @@ def on_host() -> Iterator[None]:
         yield
 
 
-def _host_device() -> jax.Device:
+def _host_device():
     """The device a host's compile-time evaluation runs on (`on_host`): this process's own CPU, or, where it
     runs no CPU backend (`JAX_PLATFORMS=cuda`), its first. Its own: the pool's first device may be another
     process's, which this one cannot read back."""
