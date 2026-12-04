@@ -40,9 +40,10 @@ def test_an_exact_gelu_holds_every_order(edge):
 def test_a_logistics_slope_is_the_numerics_where_it_is_called(wrapped):
     """Dew's logistic (an engine-derived tangent) called under `run_precision(accurate)` takes the accurate
     slope `s(x) s(-x)`, 4.25e-18 at x = 40 (where the default `s (1 - s)` reads 0), the scope written around
-    the call alone, whether called, scanned (`lax.scan`) or rematted (`jax.checkpoint`): a scanned or
-    rematted body is traced in its scope and differentiated past it, where a rule reading the numerics as
-    it ran took the default slope (as Dew's scanned and rematted layers do)."""
+    the call alone, whether called, scanned (`lax.scan`) or rematted (`jax.checkpoint`), bit for bit the
+    slope differentiated within the scope: a scanned or rematted body is traced in its scope and
+    differentiated past it, where a rule reading the numerics as it ran took the default slope (as Dew's
+    scanned and rematted layers do)."""
     from dew.nn.activations import logistic
     from dew.nn.kernels import generation
     from dew.nn.numerics import Numerics
@@ -59,8 +60,12 @@ def test_a_logistics_slope_is_the_numerics_where_it_is_called(wrapped):
         return body(x)
 
     x = jnp.full((2,), 40.0, jnp.float32)
-    slope = jax.grad(lambda x: site(x).sum())(x)
-    np.testing.assert_allclose(np.asarray(slope), np.exp(-40.0), rtol=1e-5)
+    # The accurate slope as the rule takes it differentiated within the scope: nonzero, where the default's
+    # is zero; each wrapping's the same arithmetic, bit for bit.
+    with generation.run_precision(Numerics(forms="accurate")):
+        accurate = np.asarray(jax.grad(lambda x: logistic(x).sum())(x))
+    assert (accurate > 0).all(), accurate
+    np.testing.assert_array_equal(np.asarray(jax.grad(lambda x: site(x).sum())(x)), accurate)
 
 
 @pytest.mark.parametrize("edge", EDGES)
