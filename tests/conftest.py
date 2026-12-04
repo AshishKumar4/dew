@@ -95,7 +95,7 @@ def pytest_configure(config):
     runs tests installs the shared compilation cache, before its collection restores the first bundle."""
     global _remote
     if not _marks_named(config):
-        config.option.markexpr = load("session", "tools/armada").SELECTION[1]
+        config.option.markexpr = load("invocation", "tools/armada").SELECTION[1]
     # On armada, where each task's container starts cold, a cache the tasks share (its bundles keyed by the
     # device, so installing it opens the backend): none for a collection that runs no test.
     if _cached and not config.option.collectonly:
