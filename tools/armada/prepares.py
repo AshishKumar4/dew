@@ -32,20 +32,9 @@ cuts are timed, its first cuts seeded from them)."""
 PREPARE_SECONDS = 600.0
 """A dry prepare's weight where armada timed none of its row: the longest file's, tests/test_gpu_models.py's
 for sm90, 580 s on an armada container (2026-11-22; 80 to 322 s on a GPU node's CPU)."""
-PREPARE_TARGETS = 4
-"""How many of the plan's targets a dry prepare's task may take before its file is prepared in groups
-(`groups_of`), as the tier's run cuts it, each group a task of its own."""
-PREPARE_WALL = 600.0
-"""A dry prepare task's shared budget (`run`), whatever its deadline: its topology, baseline lookups,
-processes and their records' publication draw on it (a baseline unwritten by its end leaving its row stale,
-row 13014); its restorations, local git calls, and a red row's revocation of its green epoch may run past it.
-It sits under a train's wall bound, 626 to 696 s (its 900 s target less its warm-up and plan, its finish and a
-margin). Its groups are cut to its cap (`cap_after`), which holds a group however unevenly its count cut
-(`prepared_cut`) spreads its work (rows 12873, 12429-12439, 12643, 12759: groups cut to 480 s, capped only at
-their task's 1,680 s, ran 665 to 1,650 s and set their trains' walls)."""
 CUT_SHORT = 0.75
-"""The share of a dry prepare's full cap (`cap_after` of `PREPARE_WALL`) past which a timed row ran out of its
-time (`planned`): what it took is no more than a floor of its work, which counts twice. A tuning heuristic,
+"""The share of a dry prepare's full cap (`budget`) from which a timed row up to the cap ran out of its
+time (`groups_of`): what it took is no more than a floor of its work, which counts twice. A tuning heuristic,
 no bound: a process starts late where its task's topology, baseline lookup and earlier rows drew on the shared
 budget, its cap that much earlier (a cold attention cut capped at 217 s, 2026-11-25), and a row that
 completes may take past it too, counting twice all the same."""
@@ -282,12 +271,29 @@ def parsed(row_variant: str) -> tuple[str, bool]:
     return named.removesuffix(USERS), named.endswith(USERS)
 
 
-def groups_of(seconds: float | None, target: float, bound: float) -> int:
-    """How many groups a file whose prepare took `seconds` (None: never timed) is prepared in: one, or as
-    many as hold it within `PREPARE_TARGETS` of the plan's `target` each and a dry prepare's cap (`bound`,
-    `cap_after`)."""
-    budget = min(PREPARE_TARGETS * target, bound)
-    return 1 if seconds is None else max(1, math.ceil(seconds / budget))
+def groups_of(rows: Sequence[float] | None, bound: float) -> int:
+    """How many groups a file is prepared in whose groups' prepares took `rows` seconds (its cut's, in group
+    order; None: never timed): the fewest, cut by count (`prepared_cut`), in which no group's work passes a
+    dry prepare's cap (`bound`, `budget`), each measured group's work read as spread evenly over its tests
+    (the groups of another count are runs of consecutive tests too), as a site's draws are cut to a task's
+    budget (planning.py's `wall_budget`). A row within `CUT_SHORT` of the cap counts twice: one stopped at a
+    cap whatever it had left (train 1640: test_gpu_flows' eighth group of 19, weighed 960 s, stopped at
+    519 s)."""
+    if rows is None:
+        return 1
+    rows = [seconds * (2 if CUT_SHORT * bound <= seconds <= bound else 1) for seconds in rows]
+    measured = len(rows)
+
+    def heaviest(count: int) -> float:
+        # Group `index` of `count` holds the share [index / count, (index + 1) / count) of the file's tests.
+        return max(sum(seconds * measured * max(0.0, min((index + 1) / count, (each + 1) / measured)
+                                                - max(index / count, each / measured))
+                       for each, seconds in enumerate(rows)) for index in range(count))
+
+    count = max(1, math.ceil(sum(rows) / bound))
+    while heaviest(count) > bound:
+        count += 1
+    return count
 
 
 def process(ci, python: str, file: str, group: str, verdict: Path, left: float, *, unit: str, threads: str,
@@ -331,6 +337,14 @@ CAP_MARGIN = 240.0
 running at its cap, its programs' upload to the shared cache, its report."""
 
 
+def budget(ci) -> float:
+    """What a dry prepare's tests may take (`cap_after` of the owner's 15-minute wall, session.py's
+    `WALL_CAP`): its groups are cut to it (`planned`) and its task runs to that wall (`run`), its topology,
+    baseline lookups, processes and their records' publication within it (row 13014's baseline unwritten by
+    its end leaves its row stale)."""
+    return cap_after(ci, ci.session.WALL_CAP)
+
+
 def cap_after(ci, left: float) -> float:
     """The seconds into a dry prepare given `left` past which it starts no further test (`process`'s cap):
     what it has but its end's (its grace, its group's settling, its reader's last ten seconds) and
@@ -364,16 +378,15 @@ def held_caps(ci) -> str:
     return json.dumps(caps) if caps else ""
 
 
-def planned(files: list[tuple[str, bool, int]], took: Callable[[str, str], tuple[float, float] | None],
-            target: float, varied: str, bound: float) -> list[tuple[str, str]]:
+def planned(files: list[tuple[str, bool, int]], took: Callable[[str, str], list[float] | None],
+            varied: str, bound: float) -> list[tuple[str, str]]:
     """The dry prepares' rows (`run`), each a file and its group: each GPU tier file of `files`
     (`tier_files`) for each generation of `PREPARED`, its lane's process and, where it holds a test of a
     user's process, that process's, each a row (`variant`, after `varied`, ci.py's `VARIED`). A file is
-    prepared in groups of its tests (`G/N`, `prepared_cut`), each a row: as many as its prepare's work
-    needs to hold each within `PREPARE_TARGETS` targets and a dry prepare's cap, `bound` (`cap_after`)
-    (`took`, by file and variant: the rows ci.py's `measured_cut` sums, and the longest of them, past
-    `CUT_SHORT` of the cap a floor that counts twice, as a capped row stops at it whatever is left), and
-    before any run of it is timed one a `gpu`-marked test, so no first prepare of a file sets a train's
+    prepared in groups of its tests (`G/N`, `prepared_cut`), each a row: as many as hold each group's work
+    within a dry prepare's cap, `bound` (`budget`), by the rows its last cut took (`took`, by file and
+    variant, in group order: those ci.py's `measured_cut` sums; `groups_of`), and before any run of it is
+    timed one a `gpu`-marked test, so no first prepare of a file sets a train's
     wall (Main, 2026-11-22: tests/test_gpu_flows.py's ten flows, whole, ran past a task's 1,575 s). A
     timed file is cut as its work needs, never by a record's count of its tests, which a parametrization
     since may have outgrown: a group its task finds no prepared test for prepares nothing."""
@@ -381,10 +394,9 @@ def planned(files: list[tuple[str, bool, int]], took: Callable[[str, str], tuple
     for name, users, tests in files:
         for generation in PREPARED:
             processes = (False, True) if users else (False,)
-            timed = [seconds * (2 if longest >= CUT_SHORT * bound else 1) for each in processes
-                     if (measured := took(name, variant(generation, users=each))) is not None
-                     for seconds, longest in [measured]]
-            count = groups_of(max(timed), target, bound) if timed else tests
+            timed = [measured for each in processes
+                     if (measured := took(name, variant(generation, users=each))) is not None]
+            count = max(groups_of(rows, bound) for rows in timed) if timed else tests
             cuts = [f"{index}/{count}" for index in range(1, count + 1)] if count > 1 else [""]
             found += [(name, f"{cut}{varied}{variant(generation, users=each)}")
                       for cut in cuts for each in processes]
@@ -655,15 +667,14 @@ def entries(ci, python: str, timings: dict, target: float, cache: str, stamped: 
     so its task runs it as a prepare (`run`)."""
     grouped = ci.grouped_rows(timings.get("rows", {}))
 
-    def took(name: str, row_variant: str) -> tuple[float, float] | None:
+    def took(name: str, row_variant: str) -> list[float] | None:
         groups = {group.partition(ci.VARIED)[0]: seconds
                   for group, seconds in grouped.get((python, name), {}).items()
                   if group.partition(ci.VARIED)[2] == row_variant}
-        found = ci.cuts.measured_rows(groups)
-        return None if found is None else (sum(found), max(found))
+        return ci.cuts.measured_rows(groups)
     parted = ci.run_keys.parted_record()
     files = tier_files(ci.test_files(), {name: list(tests) for name, tests in parted.items()})
-    rows_ = planned(files, took, target, ci.VARIED, cap_after(ci, PREPARE_WALL))
+    rows_ = planned(files, took, ci.VARIED, budget(ci))
     if not rows_:
         return []
     missed: dict[str, int] = {}
@@ -842,9 +853,10 @@ def run(ci, python: str, tests: list[str], split: str, out: Path, deadline: floa
     that declares it compiles at run is neither. A row left no time is said stale. The fixtures are the task's
     own fetch's (ci.py's `task`)."""
     began = time.monotonic()
-    # The task's shared budget, PREPARE_WALL: its topology, baseline lookups and processes draw on it, so no
-    # dry prepare task's pytest sets a train's wall (its records' publication and restores may run past it).
-    deadline = min(deadline, PREPARE_WALL)
+    # The owner's 15-minute wall (session.py's WALL_CAP), which the plan cuts its groups to (`budget`): its
+    # topology, baseline lookups and processes draw on it (its records' publication and restores may run
+    # past it).
+    deadline = min(deadline, ci.session.WALL_CAP)
     names, kept = ci.kept_of([test.removeprefix(TOKEN) for test in tests])
     units = [(name, split) for name in names] + list(kept)
     wire, rows_ = ci.tier_wire(), []
