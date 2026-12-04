@@ -257,6 +257,36 @@ def test_a_sites_map_tasks_hold_as_many_units_as_two_targets_hold_at_its_measure
     assert [split for split, _, _ in maps(30.0, 4.0)] == ["test_site.draws-0-4", "test_site.draws-4-20"]
 
 
+def test_no_task_of_a_cold_plan_is_weighed_past_the_wall_caps_budget(ci, tmp_path, monkeypatch):
+    """No task runs past 15 minutes of wall (`session.WALL_CAP`, the owner's rule), so no task's estimate
+    passes `WALL_FILL` of it: a cold plan's map task holds no more of its site's draws than the budget less
+    what a cold task adds (`COLD_SECONDS`), where two targets of draws held at a warm plan's cut ran past the
+    cap cold (829caf4ff's cold suite: test_linear_attention's draws 80-120, weighed 828 s, ran 1,003 s); and
+    light files are packed into as many tasks as hold each within the target, where the fewest their seconds
+    fill put one past it (an eleven-file task weighed under 600 s ran 1,320 s)."""
+    site_checkout(tmp_path)
+    light = {f"3.12:tests/test_{name}.py" for name in "abc"}
+    written(tmp_path, {f"test_{name}.py": "def test_it():\n    pass\n" for name in "abc"})
+    first = ci.site_task("3.12", "tests/test_site.py", "test_site", (0, 4))
+    # 4 seeds in 160 s, 40 s a seed: two targets of 400 s hold the later stage's 16 in one 640 s task.
+    timings = {"rows": {first: 160.0}, "files": dict.fromkeys(light, 60.0)}
+
+    def weights(target: float, rows: set[str] | None = None) -> list[float]:
+        """The 3.12 map tasks' weights, or those of the tasks holding one of `rows`."""
+        return [entry["weight"] for entry in ci.plan(target, timings) if entry["python"] == "3.12"
+                and (".draws-" in entry["split"] if rows is None else set(entry.get("rows", ())) & rows)]
+
+    budget = ci.session.WALL_CAP * ci.session.WALL_FILL
+    warm = weights(400.0)
+    # Three files of 60 s beside the site's own light test (1 s) at a 100 s target: two tasks would hold one
+    # of 120 s, so three, none past it.
+    packed = weights(100.0, light)
+    assert len(packed) == 3 and max(packed) <= 100.0
+    monkeypatch.setenv("DEW_TEST_CACHE", "off")
+    cold = weights(400.0)
+    assert max(warm) > budget - ci.COLD_SECONDS and max(cold) <= budget and len(cold) > len(warm)
+
+
 def test_a_sites_map_tasks_are_cut_by_their_setup_and_draws_apart_never_task_seconds_over_units(ci, tmp_path):
     """A map task pays its setup once (its environment, imports and compiles before its first draw) and each
     draw after it, which armada's measures of a site's tasks of two sizes tell apart. A site whose setup

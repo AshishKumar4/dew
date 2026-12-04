@@ -1,0 +1,54 @@
+name: Stage fleet-tested distribution
+run-name: Verified fleet distribution ${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      version_sha: {required: true, type: string}
+      source_host: {required: true, type: string}
+      host_key: {required: true, type: string}
+      manifest_sha: {required: true, type: string}
+      request_id: {required: true, type: string}
+permissions:
+  contents: write
+jobs:
+  stage:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Transfer the exact fleet-tested distribution (no build on this runner)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.FLEET_DIST_SOURCE_KEY }}
+          SHA: ${{ inputs.version_sha }}
+          HOST: ${{ inputs.source_host }}
+          HOST_KEY: ${{ inputs.host_key }}
+          DIGEST: ${{ inputs.manifest_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ && "$DIGEST" =~ ^[0-9a-f]{64}$ && "$HOST" =~ ^[0-9a-z.-]+$ ]]
+          cd "$RUNNER_TEMP"; umask 077; printf '%s\n' "$KEY" > key; unset KEY
+          trap 'rm -f key' EXIT
+          printf '%s %s\n' "$HOST" "$HOST_KEY" > known
+          ssh=(ssh -T -i key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=known "ubuntu@$HOST")
+          "${ssh[@]}" manifest > manifest.json
+          echo "$DIGEST  manifest.json" | sha256sum -c -
+          for name in $(jq -r 'keys[]' manifest.json); do
+            [[ "$name" =~ ^dewml[-_][A-Za-z0-9_.+-]+$ || "$name" = fleet-receipt.json ]]
+            "${ssh[@]}" asset "$name" > "$name"
+            want=$(jq -r --arg n "$name" '.[$n].sha' manifest.json);echo "$want  $name" | sha256sum -c -
+          done
+          jq -e --arg sha "$SHA" '.sha==$sha and .package=="pass" and (.generations|length>0) and (.files|length==2)' fleet-receipt.json >/dev/null
+          tarball=$(jq -r '.files[]|select(.name|endswith(".tar.gz"))|.name' fleet-receipt.json)
+          wheel=$(jq -r '.files[]|select(.name|endswith(".whl"))|.name' fleet-receipt.json)
+          test -f "$tarball" && test -f "$wheel"
+          tag="fleet-dist-$SHA"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" --draft --target "$SHA" --repo "$GITHUB_REPOSITORY" --title "Fleet-tested distribution $SHA" --notes 'Staged verified artifacts; not a public package release.'
+          fi
+          for name in "$tarball" "$wheel" fleet-receipt.json; do
+            want=$(jq -r --arg n "$name" '.[$n].sha' manifest.json)
+            found=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq ".assets[] | select(.name==\"$name\") | .digest")
+            if [ -z "$found" ]; then gh release upload "$tag" "$name" --repo "$GITHUB_REPOSITORY"; else test "$found" = "sha256:$want"; fi
+          done

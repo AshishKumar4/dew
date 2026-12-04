@@ -95,6 +95,14 @@ DEADLINE = 1680.0
 task timeout (.armada.json's), so the verdict is written."""
 GRACE = 60.0
 """Seconds an interrupted task's tests have to end before their process group is killed."""
+WALL_CAP = 900.0
+"""The longest a task may run (the owner's rule, 2026-12-03: no test runs past 15 minutes of wall), which the
+plan holds every task's estimate within (`WALL_FILL`)."""
+WALL_FILL = 0.75
+"""The share of `WALL_CAP` a task's estimate may take (planning.py's `wall_budget`): the cold suite at 829caf4ff ran
+site map tasks at up to 1.21 times what the plan weighed them (test_linear_attention's draws 80-120, weighed
+828 s, ran 1,003 s), and three packed tasks, each weighed under 600 s, ran 961 to 1,743 s where files the
+timings held no cold run of ran long cold."""
 
 
 BOOT = "import lifetime; lifetime.boot()"
