@@ -1038,10 +1038,11 @@ def fit_policies[LossT, EffectsT](objective: Objective[LossT, EffectsT], best, s
     (`Pause.at`), which needs the run `checkpointed` to resume from."""
     if isinstance(checkpoint_every, datetime.timedelta) and checkpoint_every.total_seconds() <= 0:
         raise ValueError("checkpoint_every duration must be positive")
-    if isinstance(stop, Pause) and not checkpointed:
+    pause = stop.at(steps, tokens, accumulation, examples) if isinstance(stop, Pause) else (None, None, None)
+    # A pause before the budget's end ends a run its checkpoint resumes; one at the end pauses nothing.
+    if any(point is not None for point in pause) and not checkpointed:
         raise ValueError("a Pause ends a run its checkpoint resumes, and this trainer has no "
                          "checkpointer; pass Checkpoints(directory)")
-    pause = stop.at(steps, tokens, accumulation, examples) if isinstance(stop, Pause) else (None, None, None)
     plateau = stop if isinstance(stop, Plateau) else None
     raw = (
         ()

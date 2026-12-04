@@ -159,29 +159,31 @@ class Pause:
     it, and with both the first reached. Resume without it, or with a later fraction, to go on;
     with the same one the run is already where it pauses, so nothing trains. A run bounded in examples
     that counts no steps ahead pauses at the first step whose batch brings its consumed examples to the
-    fraction."""
+    fraction. A fraction at the budget's end (1.0, or one that rounds to its last update) is the run's own
+    end, where it completes as it would unpaused."""
     fraction: float
 
     def __post_init__(self):
-        if not 0 < self.fraction < 1:
-            raise ValueError(f"Pause needs a fraction of the budget in (0, 1), got {self.fraction}")
+        if not 0 < self.fraction <= 1:
+            raise ValueError(f"Pause needs a fraction of the budget in (0, 1], got {self.fraction}")
 
     def at(self, steps: int | None, tokens: int | None, accumulation: int, examples: int | None = None
            ) -> tuple[int | None, int | None, int | None]:
         """The step, the real tokens and the consumed examples a run of `steps` microsteps,
         `accumulation` an update, of `tokens` and, where no pass counts its steps ahead, bounded to
-        `examples`, pauses at, each None where that budget is not set. Refuses a pause before the first
-        update or at the budget's end, where the run ends anyway."""
+        `examples`, pauses at, each None where that budget is not set or the fraction reaches its end,
+        where the run ends anyway (all None: it completes unpaused). Refuses a pause before the first
+        update."""
         updates = None if steps is None else steps // accumulation
         step = None if updates is None else round(self.fraction * updates) * accumulation
+        if step == 0:
+            raise ValueError(f"Pause({self.fraction}) of {steps} steps falls before the first update; "
+                             "pause at a fraction that reaches one")
         real = None if tokens is None else math.ceil(self.fraction * tokens)
         consumed = None if examples is None or steps is not None else math.ceil(self.fraction * examples)
-        if step == 0 or (updates is not None and step is not None and step >= updates * accumulation) or (
-                tokens is not None and real is not None and real >= tokens) or (
-                examples is not None and consumed is not None and consumed >= examples):
-            raise ValueError(f"Pause({self.fraction}) of {steps} steps and {tokens} tokens falls before the "
-                             "first update or at the budget's end; pause between them")
-        return step, real, consumed
+        return (None if step is None or step >= updates * accumulation else step,
+                None if real is None or real >= tokens else real,
+                None if consumed is None or consumed >= examples else consumed)
 
 
 __all__ = [

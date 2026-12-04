@@ -411,3 +411,23 @@ def test_a_token_budget_reached_inside_a_split_step_keeps_the_window_its_later_p
     state = trainer.fit(loader, tokens=1, log_every=1)
     assert int(state.step) == 2 and int(state.updates) == 1
     assert state.window is not None and occupied(state.window) == 1 and int(state.microstep) == 3
+
+
+def test_a_pause_at_its_budgets_end_completes_the_run_as_one_unpaused(tmp_path):
+    """An examples run of three updates paused at its budget's end, Pause(1.0) and Pause(0.9), which rounds
+    to its third, trains to its end as the run with no pause does, its losses and weight the same, with a
+    checkpointer or none (row 15389). A fraction outside (0, 1] is refused, and so is one before the first
+    update, Pause(0.1), which rounds to none."""
+    x = np.random.default_rng(15389).normal(size=(RECORDS, FEATURES)).astype(np.float32)
+    unpaused = trainer().fit(chain(x), examples=EXAMPLES, log_every=1)
+    for index, fraction in enumerate((1.0, 0.9)):
+        for directory in (None, tmp_path / str(index)):
+            state = trainer(directory).fit(chain(x), examples=EXAMPLES, log_every=1, stop=Pause(fraction))
+            assert int(state.step) == int(unpaused.step)
+            np.testing.assert_array_equal(np.asarray(state.variables["params"]["w"]),
+                                          np.asarray(unpaused.variables["params"]["w"]))
+    for fraction in (0.0, 1.5):
+        with pytest.raises(ValueError, match=r"\(0, 1\]"):
+            Pause(fraction)
+    with pytest.raises(ValueError, match="before the first update"):
+        trainer(tmp_path / "early").fit(chain(x), examples=EXAMPLES, log_every=1, stop=Pause(0.1))
