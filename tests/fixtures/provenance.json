@@ -4282,8 +4282,7 @@
    "tool": "tools/single_file_reference.py",
    "what": "the weights and inputs its references are computed on",
    "files": [
-    "single_file/sd/sd.safetensors",
-    "single_file/sdxl/sdxl.safetensors"
+    "single_file/sd/sd.safetensors"
    ]
   },
   {

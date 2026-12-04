@@ -1,7 +1,6 @@
 """The published scheduler configs the Diffusers references walk (`CASES`) and the closed-form model each
 walk runs (`oracle`): import-safe, so a test reads them without a reference's environment
-(tools/diffusers_source_reference.py records them; tests/test_float64_schedulers.py holds the oracles to the
-library over them)."""
+(tools/diffusers_source_reference.py records them)."""
 
 from __future__ import annotations
 
@@ -323,7 +322,7 @@ ORACLE_CASES: Mapping[str, Case] = {
     "tcd.eta": Case("TCDScheduler", {}, DISTILLED_STEPS, step_with={"eta": 0.6}),
     "tcd.eta0": Case("TCDScheduler", {}, DISTILLED_STEPS, step_with={"eta": 0.0}),
 }
-"""Walks only the oracles are held to (tests/test_float64_schedulers.py), no reference records."""
+"""Walks only the oracles take, no reference records."""
 
 
 def flow_arguments(config: Mapping[str, Any], steps: int, tokens: int, linspace: bool) -> dict[str, Any]:
