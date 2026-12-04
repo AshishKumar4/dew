@@ -23,7 +23,7 @@ from multiprocessing.process import BaseProcess
 from pathlib import Path
 
 import followed
-from followed import CLOSED, EVIDENCE, PEAK, READ, SHARED, STARTED, UNOPENED, VISIT, WHY
+from followed import ARENA, CLOSED, EVIDENCE, PEAK, READ, SHARED, STARTED, UNOPENED, VISIT, WHY
 from invocation import DURATIONS
 
 LOG = "DEW_EXECUTED_LOG"
@@ -178,7 +178,11 @@ def noted(event: str | None = None, args: tuple = (), starting: bool = False) ->
 
 def peaked() -> None:
     memory = followed.gpu_memory()
-    write(SHARED, f"{UNOPENED}{memory}" if isinstance(memory, str) else f"{PEAK}{memory[1]}")
+    if isinstance(memory, str):
+        write(SHARED, f"{UNOPENED}{memory}")
+    else:
+        write(SHARED, f"{PEAK}{memory[1]}")
+        write(SHARED, f"{ARENA}{memory[0]}")
 
 
 def leading() -> None:
