@@ -29,6 +29,19 @@ def ci(tmp_path, monkeypatch):
     return loaded(tmp_path, monkeypatch)
 
 
+def test_an_unreaped_deadline_keeps_the_stall_without_claiming_a_signal(ci, tmp_path, monkeypatch):
+    name = "tests/test_stalled.py"
+    written(tmp_path, {"test_stalled.py": "def test_stalled(): pass\n"})
+    interpreter(tmp_path, "3.12")
+    monkeypatch.setattr(ci, "ran_pytest", lambda *args: (None, "", True, "blocked read", None, set()))
+    out = tmp_path / "verdict.json"
+    ci.tested("3.12", [name], "", out, 30, "off", 0, "test", {}, recorded=False)
+    row, = json.loads(out.read_text())["rows"]
+    assert row["kind"] == "deadline" and row["exitCode"] and "signal" not in row
+    stall, = row["artifacts"]
+    assert (tmp_path / "artifacts" / stall).read_text().endswith("blocked read")
+
+
 def test_a_collect_task_rows_each_file_red_where_it_would_not_import(ci, tmp_path):
     """The newest Python's collect-only task turns a file's row red where
     the file does not import or skips on a missing import, and keeps one
