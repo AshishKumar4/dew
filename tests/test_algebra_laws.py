@@ -169,7 +169,18 @@ def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...]
     for tile in structures.values():
         laws.skeletons(declaration, shapes(*tile))
     for tile in witnesses:
-        laws.certified(declaration, shapes(*tile))
+        with _greedy():
+            proven = (laws.real_skeletons(declaration, shapes(*tile)), tile)
+        if proven not in _CERTIFIED:
+            laws.certified(declaration, shapes(*tile))
+            _CERTIFIED.add(proven)
+
+
+_CERTIFIED: set = set()
+"""Each witness's forms certified in this process, by their skeleton over the reals and the witness's tile
+(`algebra_laws.real_skeletons`): a declaration's forms at another operand dtype whose skeleton is one already
+certified hold the same proof (its casts the identity, its largest magnitude `LEAST`), so a map task of a
+declaration's three dtypes certifies each structure once."""
 
 
 KERNEL_TILES = tuple(itertools.product(ROWS, KEYS, WIDTHS))
