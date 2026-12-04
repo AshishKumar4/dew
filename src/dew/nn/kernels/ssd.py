@@ -36,7 +36,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.typing import DTypeLike
 
-from dew.nn import derivative_kinds, derivatives, programs
+from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import launches
 from dew.nn.precision import accurate_exp, vanishing
 
@@ -157,12 +157,14 @@ def _segment_sums(a, below, above):
     relative error on every decay. Measured over tests/fixtures/mamba2, the
     difference form sits 3.3e-05 from the XLA path where this sits 1.9e-06.
     """
+    from dew.algebra.error import mosaic_tpu_fp32_precision
+
     # Segment sums multiply `A dt` by a 0/1 matrix: a bf16 or tf32 pass would round the exponent itself,
     # which `exp` then carries into every decay the chunk applies.
     spread = jnp.where(below, a[None, :], 0.0)
     return spread, jax.lax.dot_general(spread, above.astype(spread.dtype),
                                        (((1,), (0,)), ((), ())),
-                                       precision=programs.mosaic_tpu_fp32_precision())
+                                       precision=mosaic_tpu_fp32_precision())
 
 
 def _bottom(size: int):
@@ -180,10 +182,12 @@ def _last_row(matrix):
 
 def _mm(lhs, rhs):
     """`lhs @ rhs`, the chunk's fp32 operands multiplied at least as exactly as IEEE fp32
-    (`programs.mosaic_tpu_fp32_precision`), where a TPU's Pallas matmul at JAX's default takes one bf16
-    pass, since a chunk's products carry the recurrent state, whose rounding every later chunk reads
+    (`dew.algebra.error.mosaic_tpu_fp32_precision`), where a TPU's Pallas matmul at JAX's default takes one
+    bf16 pass, since a chunk's products carry the recurrent state, whose rounding every later chunk reads
     compounded (template numerics review 2026-10-26 follow-up, P1-1: every Mamba-2 layer's scan on a TPU)."""
-    return jnp.matmul(lhs, rhs, precision=programs.mosaic_tpu_fp32_precision())
+    from dew.algebra.error import mosaic_tpu_fp32_precision
+
+    return jnp.matmul(lhs, rhs, precision=mosaic_tpu_fp32_precision())
 
 def _read_mask(size: int, apart: int, below, above):
     """Intra-chunk read mask `[C, C]`: `below` (`i >= j`) when `apart == 0`, `above` (`i > j`) when
@@ -323,6 +327,8 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     `[P, N]` are the gradients of the chunk's output and of the state leaving
     it; returns those of `x`, `b`, `c`, `a` and the unscaled gradient of the
     memory that entered (`load_scale * state`)."""
+    from dew.algebra.error import mosaic_tpu_fp32_precision
+
     (below, above, cut_f, active, decay, entered_live, (ef1, ef2, ef3),
      leaving_live, (lf1, lf2, lf3), alpha_live, (af1, af2, af3)) = _chunk_weights(a, apart=apart)
 
@@ -371,7 +377,7 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     dsegments = (jnp.where(active, outer * gram * decay, 0.0)
                  + jnp.where(_bottom(below.shape[0]), dleaving[None, :], 0.0))
     dspread = jax.lax.dot_general(dsegments, above.astype(dy.dtype), (((1,), (1,)), ((), ())),
-                                  precision=programs.mosaic_tpu_fp32_precision())
+                                  precision=mosaic_tpu_fp32_precision())
     # Every live step of the chunk feeds `acs` and the chunk's total alike, so what reaches those two spreads
     # back over the live steps of `a` rather than a cut.
     entered_da = jnp.broadcast_to(jnp.sum(dc_carry * c_live, axis=1)[:, None], dspread.shape)

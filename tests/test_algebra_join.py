@@ -4,11 +4,11 @@ are (tests/test_algebra_derive.py)."""
 
 import jax
 import jax.numpy as jnp
-import test_algebra_derive as walks
+import test_algebra_derive as derivations
 from reference_error import assert_as_exact
 
 from dew import algebra
-from dew.algebra import derive
+from dew.algebra import walks
 from dew.nn.kernels.templates import report
 
 
@@ -27,12 +27,13 @@ def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_functio
     The numerical gate compares the actual derived walk with the written whole-operand function
     against independent wide arithmetic.
     """
-    derived = derive.derive(walks.declared(row_scaled_attention), accurate=False,
-                            saturation=algebra.SATURATION)
-    q, k, v = walks.draw(0)
+    derived = walks.derive(derivations.declared(row_scaled_attention), accurate=False,
+                           saturation=algebra.SATURATION)
+    q, k, v = derivations.draw(0)
     with report.refusals():
-        jax.make_jaxpr(walks.walked_whole(derived))(q, k, v)
+        jax.make_jaxpr(derivations.walked_whole(derived))(q, k, v)
         fired = [made.fired for made in report.rewrites()]
     assert any(counts.get("linear", 0) > 0 for counts in fired), fired
-    assert_as_exact(jax.jit(walks.walked_whole(derived)), jax.jit(walks.whole(row_scaled_attention)),
-                    walks.draw, "row-scaled contraction rewritten", seeds=8)
+    assert_as_exact(jax.jit(derivations.walked_whole(derived)),
+                    jax.jit(derivations.whole(row_scaled_attention)), derivations.draw,
+                    "row-scaled contraction rewritten", seeds=8)

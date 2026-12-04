@@ -1,20 +1,19 @@
 """What every derivation shares (`derive`, `scan`, `carry`): the forms a declaration derives (`Derived`), its
 refusal (`Refused`), the reading of a declaration's jaxpr (what a value reads, an equation's evaluation, a
-value's array type), a declaration traced with Dew's products as one each (`inlined`), an extracted form's
-value (`evaluated`, `evaluator`), and the one switch the templates take their derived forms behind
-(`derived`)."""
+value's array type), a declaration traced with Dew's products as one each (`inlined`), and the one switch the
+templates take their derived forms behind (`derived`). An extracted form's value is `dew.algebra.walks`'
+(`evaluator`)."""
 
 from __future__ import annotations
 
 import dataclasses
 import inspect
 import weakref
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax.core import ShapedArray
 from jax.extend import core as jcore
 
@@ -22,7 +21,6 @@ from dew.algebra import terms
 from dew.nn import programs
 from dew.nn.derivative_kinds import Protected, marked_call_p, stated_operation
 from dew.nn.kernels.templates.placements import PLACEMENTS
-from dew.nn.precision import float32_dot_general
 
 
 class Accumulated(NamedTuple):
@@ -54,10 +52,10 @@ class Merged(NamedTuple):
 
 
 class Derived(NamedTuple):
-    """A declaration's forms (`derive`): `init(shapes)` the empty state for operands of `shapes` (by name,
-    their walked axis a tile's), `step(state, tiles)` the state after one tile of each walked operand (and the
-    whole of each other), `merge(a, b, operands)` two states of disjoint walks joined (its unwalked operands
-    whole beside them), `finish(state, operands)` the declaration's outputs that the walk reduces,
+    """A declaration's forms (`walks.derive`): `init(shapes)` the empty state for operands of `shapes` (by
+    name, their walked axis a tile's), `step(state, tiles)` the state after one tile of each walked operand
+    (and the whole of each other), `merge(a, b, operands)` two states of disjoint walks joined (its unwalked
+    operands whole beside them), `finish(state, operands)` the declaration's outputs that the walk reduces,
     `mapped(tiles)` its outputs along the walked axis, a tile's own (each reads no walked reduction: a
     backward's dQ, walking queries), each form None in the other's outputs' places; `report` what the
     derivation decoupled and its rounding class; `prepare(tiles)` a tile's values that read no state, which a
@@ -196,8 +194,6 @@ def inlined(
         return outputs[0] if len(outputs) == 1 else tuple(outputs)
 
     return run
-
-
 
 
 def _platform_default(equation: jcore.JaxprEqn,
@@ -343,113 +339,3 @@ def evaluated_inline(jaxpr: jcore.Jaxpr, consts, values, *, given=None) -> list:
     return [read(atom) for atom in jaxpr.outvars]
 
 
-def evaluated(region: terms.Region, form: terms.Term, leaves: Sequence,
-              known: Mapping[Hashable, jax.Array]) -> jax.Array:
-    """A form's value (`evaluator`'s)."""
-    return evaluator(region, leaves, known)(form)
-
-
-PLAIN_PRODUCT = (((1,), (0,)), ((), ()))
-"""A matrix product's dimension numbers, `a @ b`: the left's last axis with the right's first, no batch."""
-
-
-def _oriented(numbers, ranks: tuple[int, int]) -> tuple[bool, bool] | None:
-    """Whether each operand of a contraction of one axis of each of two matrices (`ranks` 2), no batch axis,
-    is taken transposed to make it `[m, k] @ [k, n]` (`PLAIN_PRODUCT`'s): the left's where it contracts its
-    first axis, the right's where it contracts its second; None for any other contraction."""
-    (left, right), batch = numbers
-    if batch != ((), ()) or len(left) != 1 or ranks != (2, 2):
-        return None
-    return left[0] == 0, right[0] == 1
-
-
-class Operand[T](NamedTuple):
-    """A leaf's value given by its type and the call that acquires it (`load`), which an evaluation calls
-    where a form first reads the leaf (`evaluator`): a mainloop's operand whose acquisition waits on its
-    pipeline (a Mosaic step's value slot, its partner's turn) is acquired after what the form computes
-    before it (a step's weights). `T` the value as the mainloop's products take it: an array, a tile in
-    memory, or an fp32 tile's parts."""
-
-    shape: tuple[int, ...]
-    dtype: object
-    load: Callable[[], T]
-
-
-def _scaled(operand: terms.Term, value: Callable[[terms.Term], jax.Array]) -> tuple:
-    """An exponential's operand as a declaration's exponential takes it (`derive.Reduction.exponential`): a
-    product of a value and a literal as the value and the literal's scale, so the exponential carries the
-    scale's product itself (raw logits' `exp((s - m) c)`, its rounding compensated); else the value alone."""
-    if (args := terms.args_of(operand, terms.Term.binary)) is not None and terms.text(args[1]) == "mul":
-        for scaled, literal in ((args[0], args[2]), (args[2], args[0])):
-            if terms.args_of(literal, terms.Term.literal) is not None:
-                return value(scaled), float(np.asarray(value(literal)))
-    return (value(operand),)
-
-
-def evaluator(region: terms.Region[terms.Term], leaves: Sequence, known: Mapping[Hashable, jax.Array], *,
-              product: Callable[..., jax.Array] | None = None,
-              chosen: Mapping[Hashable, terms.Term] | None = None,
-              exponential: tuple[str, Callable[..., jax.Array]] | None = None,
-              named: Callable[[terms.Term, terms.Term], str] | None = None,
-              rescale: Callable[[jax.Array, jax.Array], jax.Array] | None = None
-              ) -> Callable[[terms.Term], jax.Array]:
-    """The values of a region's forms, each term once however many forms read it: its leaves the given values
-    (`leaves`, by index; None for one no form reads) and the outputs of the region's equations outside the
-    language over them, their inputs in the forms `chosen` names for them (by `terms.key`) where given,
-    each term `known` names (by `terms.key`) its value there, each matrix product `product(a, b)` where a
-    caller holds its own (a mainloop's issuer; `product(name, a, b)` where `named` names each product's
-    role from its operands' terms, an issuer staging each role apart) and every other product Dew's
-    (`float32_dot_general`), each exponential a declaration implements by its own (`exponential`: the
-    language's name of its base and its function, `exponential(x, scale=1.0)`,
-    `derive.Reduction.exponential`; a product with a literal its `scale`, `_scaled`) and each rescale of
-    two anchors by the declaration's (`rescale`, `terms.RESCALE`), every other term the engine's
-    (`terms.value_of`)."""
-    values = dict(known)
-    outside = {leaf: opaque for opaque in region.opaque for leaf in opaque.outputs}
-    given = dict(enumerate(leaves))
-
-    def leaf(index: int):
-        if given.get(index) is None:
-            opaque = outside[index]
-            picked = chosen or {}
-            inputs = [literal if term is None else value(picked.get(terms.key(term), term))
-                      for term, literal in zip(opaque.inputs, opaque.literals, strict=True)]
-            given.update(zip(opaque.outputs, bound(opaque.equation, inputs), strict=True))
-        if isinstance(given[index], Operand):
-            given[index] = given[index].load()
-        return given[index]
-
-    def value(term: terms.Term) -> jax.Array:
-        key = terms.key(term)
-        if key in values:
-            return values[key]
-        if (args := terms.args_of(term, terms.Term.leaf)) is not None:
-            made = leaf(terms.integer(args[0]))
-        elif (args := terms.args_of(term, terms.Term.dot)) is not None:
-            left, right, index = args
-            _, params = region.params[terms.integer(index)]
-            numbers = jax.tree.map(int, params["dimension_numbers"])
-            a, b = value(left), value(right)
-            if product is not None and (oriented := _oriented(numbers, (a.ndim, b.ndim))) is not None:
-                # Any one-axis contraction of two matrices is the mainloop's product of them oriented as it
-                # takes them, `[m, k] @ [k, n]`: a transposed operand's product its own, never Dew's.
-                a, b = (operand.T if flip else operand
-                        for operand, flip in zip((a, b), oriented, strict=True))
-                made = product(a, b) if named is None else product(named(left, right), a, b)
-            else:
-                made = float32_dot_general(a, b, params["dimension_numbers"],
-                                           precision=params.get("precision"),
-                                           preferred_element_type=params.get("preferred_element_type"))
-        elif (exponential is not None and (args := terms.args_of(term, terms.Term.unary)) is not None
-              and terms.text(args[1]) == exponential[0]):
-            made = exponential[1](*_scaled(args[0], value))
-        elif (rescale is not None and (args := terms.args_of(term, terms.Term.binary)) is not None
-              and terms.text(args[1]) == terms.RESCALE):
-            made = rescale(value(args[0]), value(args[2]))
-        else:
-            # Every leaf is read above.
-            made = terms.value_of(term, value, region, ())
-        values[key] = made
-        return made
-
-    return value

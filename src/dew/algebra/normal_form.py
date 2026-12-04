@@ -171,7 +171,7 @@ def _computed(equation: jcore.JaxprEqn, operands: list) -> list | None:
     float32 where narrower and its result converted back (one convert, the logistic, one convert, as the span
     computes and rounds it; at float32 or wider the logistic alone), so a program's own sigmoid and Dew's
     reach one normal form; None for any other equation, a span stating nothing kept as written. The form
-    holds the node; turned back into code it is Dew's arithmetic again (`terms.value_of`)."""
+    holds the node; turned back into code it is Dew's arithmetic again (`walks.value_of`)."""
     from dew.nn.precision import at_least_fp32
 
     if stated_primitive(equation) is not jax.lax.logistic_p or len(operands) != 1:
