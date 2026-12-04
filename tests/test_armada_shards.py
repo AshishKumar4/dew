@@ -405,6 +405,23 @@ def test_a_sites_map_tasks_are_cut_by_what_their_records_say_they_paid_whatever_
         ("test_site.draws-0-4", 300.0), ("test_site.draws-4-20", 360.0)]
 
 
+def test_a_site_whose_last_run_drew_warm_is_cut_by_the_slower_of_its_runs_rates(ci):
+    """A site's units are priced at the slower of their span's rate, one run's, and the site's unit rate,
+    armada's slow side of its retained runs (`Cost.unit_at`): suite 175108Z cut test_algebra_laws'
+    backward units 27 to 67 into one task of 674 s by the last run's warm spans (16.6 and 15.3 s a unit),
+    which drew them cold at 22.9 s a unit, 949 s, past the 15-minute rule. Cut by its runs' slower rate,
+    drawn at those cold rates, no task passes the rule."""
+    from costs import Cost, Mark
+
+    planned = Cost(17.27, 19.77, ((0, 28, 23.61), (28, 56, 16.58), (56, 82, 15.33), (82, 106, 24.62),
+                                  (106, 120, 19.77)))
+    cold = Cost(19.09, 19.77, ((0, 27, 16.59), (27, 67, 22.89), (67, 99, 17.17), (99, 120, 18.49)))
+    mark = Mark(units=120, per_task=6, line=1, timed=120)
+    spans = ci.costs.cut_draws(mark, {False: planned, True: None}, 480.0, 1.0, 675.0)
+    assert all(planned.seconds(start, stop) <= 675.0 for start, stop in spans)
+    assert max(cold.seconds(start, stop) for start, stop in spans) <= ci.session.WALL_CAP
+
+
 def test_a_sites_heavy_units_are_a_task_alone_and_its_light_ones_merge_by_each_spans_own_cost(ci):
     """A site whose units cost unlike is cut by each measured span's own seconds a unit (`costs.timed`'s
     `unit-<start>-<stop>`, `Cost.cut`), its declared per_task a ceiling: a rung walk whose first three places
@@ -568,8 +585,16 @@ def test_a_sites_cost_counts_what_its_draws_paid_once_with_its_setup(ci):
         drawn((5, 6), 60.0, 310.0, first=310.0, compiled=300.0, weighing=0.0),
         # A weighed task of four units: 30 s of weighing, a first draw of 40 s and three later of 10 s.
         drawn((20, 24), 50.0, 100.0, first=40.0, compiled=25.0, weighing=30.0)], units=20)
-    assert found == {"task.setup": 350.0, "task.unit": 10.0, "task.weighed_unit": 10.0, "task.unit-0-5": 10.0,
-                     "task.unit-5-6": 10.0, "task.weighed_unit-20-24": 10.0}
+    # Its weighed check's setup its own: 50 s before its draws and what they paid once, 30 s more than a
+    # later draw's 10 s and its 30 s of weighing.
+    assert found == {"task.setup": 355.0, "task.weighed_setup": 110.0, "task.unit": 10.0,
+                     "task.weighed_unit": 10.0, "task.unit-0-5": 10.0, "task.unit-5-6": 10.0,
+                     "task.weighed_unit-20-24": 10.0}
+    weighed = ci.costs.recorded("task", found, weighed=True)
+    assert (weighed.setup, ci.costs.recorded("task", found, weighed=False).setup) == (110.0, 355.0)
+    # Timed before a weighed check's setup was its own, it costs the site's.
+    earlier = {"task.setup": 355.0, "task.weighed_unit": 10.0}
+    assert ci.costs.recorded("task", earlier, weighed=True).setup == 355.0
     alone = ci.costs.timed("task", [drawn((0, 1), 60.0, 310.0, first=310.0, compiled=310.0, weighing=0.0)],
                            units=20)
     assert alone == {"task.setup": 60.0, "task.unit": 310.0, "task.unit-0-1": 310.0}
