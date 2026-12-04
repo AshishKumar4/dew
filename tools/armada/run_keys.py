@@ -501,13 +501,15 @@ def sites(name: str) -> "dict[str, Mark]":
 @functools.cache
 def marked_sites(name: str, text: str) -> "dict[str, Mark]":
     """`sites` of test file `name`, whose source is `text`, read once a text: each site's mark as its source
-    declares it (`session.declared_marks`), its units staged as check 1 draws them (`PARITY_STAGES`)."""
-    staged = loaded(PARITY_STAGES).staged_units
-    return {site: costs.Mark(staged(declared) if kind == "check1_shards" else declared, counts["per_task"],
-                       line, declared, staged(counts.get("conditioning", 0)),
-                       counts.get("conditioning_per_task", 0), kind == "check1_shards")
+    declares it (`session.declared_marks`), its units staged and its looks as check 1 draws and judges them
+    (`PARITY_STAGES`)."""
+    stages = loaded(PARITY_STAGES)
+    return {site: costs.Mark(stages.staged_units(declared) if check1 else declared, counts["per_task"],
+                       line, declared, stages.staged_units(counts.get("conditioning", 0)),
+                       counts.get("conditioning_per_task", 0), check1,
+                       stages.looks(declared) if check1 else ())
             for site, (kind, counts, line) in session.declared_marks(name, text).items()
-            for declared in [counts[invocation.SHARDS[kind]]]}
+            for declared, check1 in [(counts[invocation.SHARDS[kind]], kind == "check1_shards")]}
 
 
 def site_task(python: str, name: str, test: str, span: tuple[int, int] | None = None) -> str:
@@ -564,8 +566,8 @@ def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[s
     executed and read (`depends`, None where that is not known): a map task's own, kept among its artifacts
     for its judge, which reads every one of its map tasks' among its inputs and keys on them with its own
     (`cache_key`), so the site's key covers what its draws ran, which the judge runs none of (an arm run as
-    given, a branch of a later seed): its first stage's map tasks', and its later ones' where they ran; None
-    where one of those is not known or not found. Any other row's, as it is."""
+    given, a branch of a later seed): its first wave's map tasks', and its later waves' where they ran
+    (`costs.waves_of`); None where one of those is not known or not found. Any other row's, as it is."""
     _, name, group = parsed_row(row_name)
     site = invocation.SITE.fullmatch(group)
     if site is None:
@@ -584,16 +586,15 @@ def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[s
              json.loads(path.read_text())
              for path in armada_dir("ARMADA_INPUTS", INPUTS).rglob(f"{prefix}*{suffix}")}
     mark = sites(name).get(test)
-    # A judge's later map tasks ran only where its first stage asked for them (`site_entries`), all of them:
-    # one that judged without them judged over its first stage's alone. Each stage it judged over is its
-    # units whole, so a map task missing from it is not known.
-    first = sorted(span for span in found if mark and span[0] < mark.timed)
-    later = sorted(span for span in found if mark and span[0] >= mark.timed)
-    if (depends is None or mark is None or not drawn_whole(first, 0, mark.timed)
-            or (later and not drawn_whole(later, mark.timed, mark.units + mark.weighed))
-            or any(found[span] is None for span in (*first, *later))):
+    # A judge's waves past its first ran only where it asked for them (`site_entries`), each whole: one that
+    # judged without some judged over the waves before alone, its units drawn end to end from 0 to a look,
+    # or to its last unit, its weighed check's among them. A map task missing from those is not known.
+    spans = sorted(found)
+    ends = {*(look for look in mark.looks if look < mark.units), mark.units + mark.weighed} if mark else set()
+    if (depends is None or not spans or not drawn_whole(spans, 0, spans[-1][1]) or spans[-1][1] not in ends
+            or any(found[span] is None for span in spans)):
         return None
-    return sorted({*depends, *(path for span in (*first, *later) for path in found[span])})
+    return sorted({*depends, *(path for span in spans for path in found[span])})
 
 
 def drawn_whole(spans: Sequence[tuple[int, ...]], start: int, stop: int) -> bool:

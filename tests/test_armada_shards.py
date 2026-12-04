@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from armada_support import cached, interpreter, loaded, written
 
-from dew.parity_stages import staged_units
+from dew.parity_stages import looks, staged_units
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -192,8 +192,9 @@ def test_judges_sharing_a_later_map_are_one_site_taken_whole_or_refused_and_anot
 def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_waits_on_them(
         ci, tmp_path, monkeypatch, site):
     """A test marked check1_shards(seeds=4, per_task=8) plans map tasks of at most 8 of the 20 seeds check
-    1's two stages draw (seeds 0 to (1 + REDRAW) times 4), its first stage's 4 apart and its second's
-    later, run only where its judge's first judgement asks for them (armada's `later`), and one marked
+    1's looks draw (seeds 0 to (1 + REDRAW) times 4), each wave's apart (`costs.waves_of`: its first look's
+    4, then its looks of 8 and 12 each a wave, the rest one), each past the first later by its wave, run only
+    where its judge asks for it past the waves before (armada's `later`), and one marked
     shards(units=20, per_task=8) of at most 8 of its 20 units, none later, each its test's own group,
     `<test>.draws-<start>-<stop>`, and one judge waiting on them by their names, whose row is the site's,
     `<file>#<test>`; the file's own row sets the site aside, cut without its seconds and, unmeasured,
@@ -204,16 +205,17 @@ def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_wai
     site_checkout(tmp_path, site)
     entries = [entry for entry in ci.plan(30.0, {}) if entry["python"] == "3.12"]
     check1 = site is SITE
-    spans = [(0, 4), (4, 12), (12, 20)] if check1 else [(0, 8), (8, 16), (16, 20)]
+    spans = [(0, 4), (4, 8), (8, 12), (12, 20)] if check1 else [(0, 8), (8, 16), (16, 20)]
+    waves = [None, 1, 2, 3] if check1 else [None] * 3
     names = [ci.site_task("3.12", "tests/test_site.py", "test_site", span) for span in spans]
     assert [(entry["name"], entry["tests"], entry["split"], entry.get("rows"), entry.get("after"),
-             entry["weight"], entry.get("later", False)) for entry in entries] == [
-        ("3.12-1", "tests/test_site.py", "", ["3.12:tests/test_site.py"], None, 1.0, False),
+             entry["weight"], entry.get("later")) for entry in entries] == [
+        ("3.12-1", "tests/test_site.py", "", ["3.12:tests/test_site.py"], None, 1.0, None),
         *((name, "tests/test_site.py", f"test_site.draws-{start}-{stop}",
-           [f"3.12:tests/test_site.py#test_site.draws-{start}-{stop}"], None, 30.0, check1 and start >= 4)
-          for name, (start, stop) in zip(names, spans, strict=True)),
+           [f"3.12:tests/test_site.py#test_site.draws-{start}-{stop}"], None, 30.0, wave)
+          for name, (start, stop), wave in zip(names, spans, waves, strict=True)),
         (ci.site_task("3.12", "tests/test_site.py", "test_site"), "tests/test_site.py", "test_site", None,
-         names, 30.0, False)]
+         names, 30.0, None)]
     assert all(re.fullmatch(r"[A-Za-z0-9._-]{1,80}", entry["name"]) for entry in entries)
     # Weighed by what armada measured: a map task under its task's name, the judge under its row's, and an
     # unmeasured map task at the measured ones' rate, 7 s a unit, at which two targets hold the declared 8.
@@ -234,16 +236,16 @@ def test_a_sites_unmeasured_map_tasks_weigh_its_measured_ones_rate_not_a_record_
     """Once a site runs as map tasks, the durations record holds no whole run of it: its test's seconds are
     what one of its tasks took, its judge's pooling among them. A map task armada has not measured (a later
     one its judge has not asked for since) weighs its units at the rate of the site's map tasks armada
-    measured, which its first stage, run every time, always is; so a later wave's 8-seed tasks of a site
-    whose first 4 seeds took 100 s weigh 200 s each, and armada gives the wave containers for what they
-    take, never the 2 s judge's seconds over the site's seeds."""
+    measured, which its first wave, run every time, always is; so a site whose first 4 seeds took 100 s
+    weighs its later waves' tasks at 25 s a seed, 200 s for its last's 8, and armada gives the waves
+    containers for what they take, never the 2 s judge's seconds over the site's seeds."""
     site_checkout(tmp_path)
     (tmp_path / "tests/test_durations.json").write_text(json.dumps(
         {"tests/test_site.py::test_light": 1.0, "tests/test_site.py::test_site": 2.0}))
-    spans = [(0, 4), (4, 12), (12, 20)]
+    spans = [(0, 4), (4, 8), (8, 12), (12, 20)]
     names = [ci.site_task("3.12", "tests/test_site.py", "test_site", span) for span in spans]
     weighed = {entry["name"]: entry["weight"] for entry in ci.plan(100.0, {"rows": {names[0]: 100.0}})}
-    assert [weighed[name] for name in names] == [100.0, 200.0, 200.0]
+    assert [weighed[name] for name in names] == [100.0, 100.0, 100.0, 200.0]
 
 
 def test_a_sites_map_tasks_hold_as_many_units_as_two_targets_hold_at_its_measured_rate(ci, tmp_path):
@@ -253,28 +255,31 @@ def test_a_sites_map_tasks_hold_as_many_units_as_two_targets_hold_at_its_measure
     draws, and a third of the suite's check-1 seconds were their setups (2026-11-12: 56 of 167 task-hours),
     and held to their declared count, train 1598's held a fraction of what fit; and its chain, its longest
     map task then its judge, holds within a train's wall bound (2026-11-14). One whose declared task passes
-    two targets is cut finer, each weighed at its rate, its later stage later still (row 4376: a 64-seed
+    two targets is cut finer, each weighed at its rate, each wave apart, its later waves later still (row
+    4376: a 64-seed
     shard of test_recurrence_template_stability ran 966 s, the train's critical path, where every other
     group took 256 s or less)."""
     site_checkout(tmp_path)
     first = ci.site_task("3.12", "tests/test_site.py", "test_site", (0, 4))
 
-    def maps(target: float, seconds: float) -> list[tuple[str, float, bool]]:
-        return [(entry["split"], entry["weight"], entry.get("later", False))
+    def maps(target: float, seconds: float) -> list[tuple[str, float, int | None]]:
+        return [(entry["split"], entry["weight"], entry.get("later"))
                 for entry in ci.plan(target, {"rows": {first: seconds}})
                 if entry["python"] == "3.12" and ".draws-" in entry["split"]]
 
-    declared = ["test_site.draws-0-4", "test_site.draws-4-12", "test_site.draws-12-20"]
+    waves = ["test_site.draws-0-4", "test_site.draws-4-8", "test_site.draws-8-12", "test_site.draws-12-20"]
     # 4 seeds in 28 s: 7 s a seed, so a task of the declared 8 takes 56 s: past the 30 s target, within two.
-    assert [split for split, _, _ in maps(30.0, 28.0)] == declared
-    # 4 seeds in 80 s: 20 s a seed, the declared 8 at 160 s past two targets: 3 a task within their 60 s, the
-    # first stage's 4 too.
+    assert [split for split, _, _ in maps(30.0, 28.0)] == waves
+    # 4 seeds in 80 s: 20 s a seed, the declared 8 at 160 s past two targets: 3 a task within their 60 s,
+    # each wave's apart.
     assert maps(30.0, 80.0) == [
-        ("test_site.draws-0-3", 60.0, False), ("test_site.draws-3-4", 20.0, False),
-        *((f"test_site.draws-{start}-{min(start + 3, 20)}", 20.0 * (min(start + 3, 20) - start), True)
-          for start in range(4, 20, 3))]
-    # 4 seeds in 4 s: the later stage's 16 fit one task within two targets, twice the declared 8.
-    assert [split for split, _, _ in maps(30.0, 4.0)] == ["test_site.draws-0-4", "test_site.draws-4-20"]
+        ("test_site.draws-0-3", 60.0, None), ("test_site.draws-3-4", 20.0, None),
+        ("test_site.draws-4-7", 60.0, 1), ("test_site.draws-7-8", 20.0, 1),
+        ("test_site.draws-8-11", 60.0, 2), ("test_site.draws-11-12", 20.0, 2),
+        ("test_site.draws-12-15", 60.0, 3), ("test_site.draws-15-18", 60.0, 3),
+        ("test_site.draws-18-20", 40.0, 3)]
+    # 4 seeds in 4 s: each wave one task, however many of its seeds two targets would hold.
+    assert [split for split, _, _ in maps(30.0, 4.0)] == waves
 
 
 def test_no_task_of_a_plan_is_weighed_past_the_wall_caps_budget(ci, tmp_path):
@@ -376,14 +381,16 @@ def test_a_sites_map_tasks_are_cut_by_their_setup_and_draws_apart_never_task_sec
         return [(entry["split"], entry["weight"]) for entry in ci.plan(256.0, {"rows": measured})
                 if entry["python"] == "3.12" and ".draws-" in entry["split"]]
 
-    # 480 s of setup and 2 s a draw: 488 s for 4 draws, 496 s for 8; the later stage's 16 in 512 s, within
-    # two targets.
+    # 480 s of setup and 2 s a draw (told by tasks of 4 and 8 draws, whatever their cut): 488 s for each
+    # wave of 4, 496 s for the last's 8.
     assert maps({task((0, 4)): 488.0, task((4, 12)): 496.0}) == [
-        ("test_site.draws-0-4", 488.0), ("test_site.draws-4-20", 512.0)]
+        ("test_site.draws-0-4", 488.0), ("test_site.draws-4-8", 488.0), ("test_site.draws-8-12", 488.0),
+        ("test_site.draws-12-20", 496.0)]
     # 600 s of setup, past two targets alone, and 60 s a draw: a finer cut would pay its setup again for
-    # nothing, so the declared one stands.
+    # nothing, so each wave's declared cut stands.
     assert maps({task((0, 4)): 840.0, task((4, 12)): 1080.0}) == [
-        ("test_site.draws-0-4", 840.0), ("test_site.draws-4-12", 1080.0), ("test_site.draws-12-20", 1080.0)]
+        ("test_site.draws-0-4", 840.0), ("test_site.draws-4-8", 840.0), ("test_site.draws-8-12", 840.0),
+        ("test_site.draws-12-20", 1080.0)]
 
 
 def test_a_sites_map_tasks_are_cut_by_what_their_records_say_they_paid_whatever_their_sizes(ci, tmp_path):
@@ -396,13 +403,14 @@ def test_a_sites_map_tasks_are_cut_by_what_their_records_say_they_paid_whatever_
     site_checkout(tmp_path)
     task = ci.site_task("3.12", "tests/test_site.py", "test_site")
     first = ci.site_task("3.12", "tests/test_site.py", "test_site", (0, 4))
-    # Each task of 4 seeds took 300 s, 280 s of it before its first draw and 5 s a draw: the later stage's
-    # 16 seeds fit one task within two targets, weighed at its setup and draws.
+    # Each task of 4 seeds took 300 s, 280 s of it before its first draw and 5 s a draw: each later wave one
+    # task within two targets, weighed at its setup and draws.
     recorded = {"rows": {first: 300.0},
                 "files": {ci.costs.costed(task, "setup"): 280.0, ci.costs.costed(task, "unit"): 5.0}}
     assert [(entry["split"], entry["weight"]) for entry in ci.plan(256.0, recorded)
             if entry["python"] == "3.12" and ".draws-" in entry["split"]] == [
-        ("test_site.draws-0-4", 300.0), ("test_site.draws-4-20", 360.0)]
+        ("test_site.draws-0-4", 300.0), ("test_site.draws-4-8", 300.0), ("test_site.draws-8-12", 300.0),
+        ("test_site.draws-12-20", 320.0)]
 
 
 def test_a_sites_heavy_units_are_a_task_alone_and_its_light_ones_merge_by_each_spans_own_cost(ci):
@@ -678,7 +686,7 @@ def test_a_generated_cell_is_a_site_its_files_check1_shards_literal_declares(ci,
     written(tmp_path, {"test_site.py": GENERATED})
     assert ci.sites("tests/test_site.py") == {
         "test_form[heavy-one]": ci.costs.Mark(units=staged_units(128), per_task=16, line=2, timed=128,
-                                              check1=True)}
+                                              check1=True, looks=looks(128))}
     judges = [entry for entry in ci.plan(30.0, {}) if entry["python"] == "3.12" and "after" in entry]
     assert [entry["split"] for entry in judges] == ["test_form[heavy-one]"]
     for entry in ('"test_form[heavy one]": {"seeds": 128, "per_task": 16}',
@@ -785,14 +793,34 @@ def test_site():
     assert row["first_failure"].partition(":")[0].rpartition(".")[2] == "PoolRefused"
 
 
+def judged_by_waves(judged, maps: list[dict], asked_at: Path) -> tuple[dict, list[tuple[int, int]]]:
+    """A site's judge (`judged` of the map tasks it reads) over its first wave's map tasks, then over each
+    wave more it asks for (LATER, its ask read at `asked_at`), as armada runs a site's waves (`later`), until
+    it asks for none: its last row, and each ask's range, each from its pool's end into its next wave."""
+    drawn = sum(1 for entry in maps if not entry.get("later"))
+    row, asks = judged(maps[:drawn]), []
+    while row.get("more"):
+        assert row["first_failure"].partition(":")[0].rpartition(".")[2] == "LaterUnits"
+        asked = json.loads(asked_at.read_text().splitlines()[-1])
+        asks.append((asked["from"], asked["to"]))
+        wave = maps[drawn]["later"]
+        drawn = sum(1 for entry in maps if (entry.get("later") or 0) <= wave)
+        held = int(maps[drawn - 1]["split"].rpartition("-")[2])
+        assert asks[-1][0] == int(maps[drawn - sum(1 for entry in maps if entry.get("later") == wave)]
+                                  ["split"].rpartition(".draws-")[2].split("-")[0]) and asks[-1][1] <= held
+        row = judged(maps[:drawn])
+    return row, asks
+
+
 def test_a_judge_asks_for_its_later_draws_only_where_its_first_stage_finds_something(ci, tmp_path,
                                                                                      monkeypatch):
-    """Check 1 as armada runs a site with later map tasks: the first stage's map task draws the declared
-    seeds, and the judge over them alone passes where the first stage passes, its row green and asking
-    nothing, and where it finds something writes its ask (LATER, `ask_later`) and its row is red and asks
-    for more (armada's `more`); once the later map tasks have drawn, the judge over them all judges as one
-    that drew every seed (Main, 2026-11-02: the second stage drawn every run, read only where the first
-    found something)."""
+    """Check 1 as armada runs a site with later map tasks: the first wave's map task draws to its first look
+    (16 of the declared 16 seeds' looks 16, 32, 48, 64 and 80, `parity_stages.looks`), and the judge over it
+    alone passes where that look passes, its row green and asking nothing; where it finds something it writes
+    its ask (LATER, `ask_later`) to its next look and its row is red and asks for more (armada's `more`), and
+    each wave more it is given, it judges again, asking on to the next look past its pool until a look
+    decides, here a halved product over (Main, 2026-11-02, and the owner's sequential check 1, 2026-12-04:
+    a site's later draws read only where its looks so far left it undecided)."""
     out = site_checkout(tmp_path, GATED)
     entries = planned(ci)
 
@@ -809,18 +837,15 @@ def test_a_judge_asks_for_its_later_draws_only_where_its_first_stage_finds_somet
     for test in ("test_on_par", "test_halved"):
         judge = entries[ci.site_task("3.12", "tests/test_site.py", test)]
         maps = [entries[name] for name in judge["after"]]
-        assert [entry.get("later", False) for entry in maps] == [False, True, True]
-        first = judged(test, maps[:1])
+        assert [entry.get("later") for entry in maps] == [None, 1, 2, 3]
+        row, asks = judged_by_waves(lambda drawn, test=test: judged(test, drawn), maps,
+                                    tmp_path / f".verdict/judge-{test}/check1-later.json")
         if test == "test_on_par":
-            assert (first["exitCode"], first.get("more")) == (0, None)
+            assert (row["exitCode"], row.get("more"), asks) == (0, None, [])
             continue
-        assert (first["exitCode"], first.get("more")) == (1, True)
-        assert first["first_failure"].partition(":")[0].rpartition(".")[2] == "LaterUnits"
-        asked = json.loads((tmp_path / ".verdict/judge-test_halved/check1-later.json").read_text())
-        assert (asked["from"], asked["to"]) == (16, 80)
-        whole = judged(test, maps)
-        assert (whole["exitCode"], whole.get("more")) == (1, None)
-        assert whole["first_failure"].partition(":")[0].rpartition(".")[2] == "GateFailure"
+        assert asks[0] == (16, 32)
+        assert (row["exitCode"], row.get("more")) == (1, None)
+        assert row["first_failure"].partition(":")[0].rpartition(".")[2] == "GateFailure"
 
 
 GATED = f"""import sys
@@ -1016,13 +1041,13 @@ def test_a_check1_site_run_inline_judges_as_its_map_tasks_and_judge_do(ci, tmp_p
     assert failed == {"test_on_par": "", "test_halved": "GateFailure", "test_undecided": "Inconclusive"}[test]
 
 
-def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_first_wave(
+def test_a_site_whose_last_judgement_stopped_past_its_first_look_draws_to_its_stop_in_the_first_wave(
         ci, tmp_path, monkeypatch, cache_worker):
     """Check 1 as armada runs a site with the test cache on, each task recording its row on its class: a
-    judge that needed its later map tasks (it asked for them, then judged them all) says so in its row, and
-    the next plan of its file, its inputs changed, draws them in the first wave beside its first stage's, the
-    judge then asking for nothing; a site its first stage decided keeps them later. The halved site's judge is
-    red, its record keyed by nothing, and the plan reads it all the same."""
+    judge's row names the look its judgement stopped at (`check1_stop`, its stages log's), and the next plan
+    of its file, its inputs changed, draws its first wave to that look (`stopped_sites`), the judge over it
+    asking for nothing; a site its first look decided draws to its first look again. The halved site's judge
+    is red, its record keyed by nothing, and the plan reads it all the same."""
     out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker, GATED)
 
     def judged(test: str, drawn: list[dict], entries: dict[str, dict], run: str) -> dict:
@@ -1038,27 +1063,29 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
     def maps(entries: dict[str, dict], test: str) -> list[dict]:
         return [entries[name] for name in entries[ci.site_task("3.12", "tests/test_site.py", test)]["after"]]
 
-    def waves(entries: dict[str, dict], test: str) -> list[bool]:
-        return [entry.get("later", False) for entry in maps(entries, test)]
+    def first_wave(entries: dict[str, dict], test: str) -> int:
+        """Where the site's first wave ends: its last map task that is no later one's stop."""
+        return max(int(entry["split"].rpartition("-")[2]) for entry in maps(entries, test)
+                   if not entry.get("later"))
 
     entries = planned(ci)
-    assert waves(entries, "test_on_par") == waves(entries, "test_halved") == [False, True, True]
-    first = judged("test_on_par", maps(entries, "test_on_par")[:1], entries, "first")
-    assert (first["exitCode"], first.get("check1_later")) == (0, False)
-    halved = maps(entries, "test_halved")
-    asked = judged("test_halved", halved[:1], entries, "first")
-    assert (asked["exitCode"], asked.get("more"), asked.get("check1_later")) == (1, True, True)
-    whole = judged("test_halved", halved, entries, "first")
-    assert (whole["exitCode"], whole.get("more"), whole.get("check1_later")) == (1, None, True)
-    # The file changed, so both sites run again: the halved site's later draws are in the first wave.
+    assert first_wave(entries, "test_on_par") == first_wave(entries, "test_halved") == 16
+    on_par = judged("test_on_par", maps(entries, "test_on_par")[:1], entries, "first")
+    assert (on_par["exitCode"], on_par.get(ci.STOPPED)) == (0, 16)
+    whole, asks = judged_by_waves(lambda drawn: judged("test_halved", drawn, entries, "first"),
+                                  maps(entries, "test_halved"),
+                                  tmp_path / ".verdict/judge-first-test_halved/check1-later.json")
+    stop = whole[ci.STOPPED]
+    assert (whole["exitCode"], whole.get("more"), asks[0][0]) == (1, None, 16) and stop > 16
+    # The file changed, so both sites run again: the halved site's first wave draws to its stop.
     source = tmp_path / "tests/test_site.py"
     source.write_text(source.read_text() + "\nCHANGED = 1\n")
     again = planned(ci)
-    assert (waves(again, "test_on_par"), waves(again, "test_halved")) == ([False, True, True],
-                                                                          [False, False, False])
-    # Its judge over them all asks for nothing, and judges as the one that asked did.
-    eager = judged("test_halved", maps(again, "test_halved"), again, "again")
-    assert (eager["exitCode"], eager.get("more"), eager.get("check1_later")) == (1, None, True)
+    assert (first_wave(again, "test_on_par"), first_wave(again, "test_halved")) == (16, stop)
+    # Its judge over its first wave asks for nothing, and judges as the one that asked did.
+    eager = judged("test_halved", [entry for entry in maps(again, "test_halved") if not entry.get("later")],
+                   again, "again")
+    assert (eager["exitCode"], eager.get("more"), eager.get(ci.STOPPED)) == (1, None, stop)
     assert eager["first_failure"].partition(":")[0] == whole["first_failure"].partition(":")[0]
 
 

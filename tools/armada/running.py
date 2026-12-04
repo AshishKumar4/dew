@@ -175,7 +175,7 @@ def site_environment(site: re.Match | None) -> dict[str, str]:
         # read, no ask for more.
         return {}
     if site["start"] is None:
-        # A judge's ask for its later map tasks (`ask_later`), and its stages (`later_judged`), are its own
+        # A judge's ask for its later map tasks (`ask_later`), and its stages (`stopped`), are its own
         # run's alone.
         ci.later_file().unlink(missing_ok=True)
         ci.stages_file().unlink(missing_ok=True)
@@ -221,19 +221,16 @@ def later_file() -> Path:
     return ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS) / "check1-later.json"
 
 
-def later_judged(site: re.Match | None) -> dict[str, bool]:
-    """A check-1 site judge's row's `LATER_JUDGED`: true where its judgement needed its later map tasks, as
-    it asked for them (`asked`) or as a judgement it completed reached check 1's second stage (its stages log,
-    STAGES; a weighed check runs only past an undecided second stage), false where every judgement it
-    completed decided at its first, absent where it completed none and asked nothing; nothing for any other
-    row. The row's record (`record`) keeps it, which the next plan reads (`eager_sites`)."""
-    if not site or site["start"] is not None or site["inline"]:
+def stopped(site: re.Match | None) -> dict[str, int]:
+    """A check-1 site judge's row's `STOPPED`: the look its judgements stopped at, the latest of those it
+    completed (its stages log, STAGES, each judgement's `look`), which the row's record keeps (`record`) and
+    the next plan's first wave draws to (`stopped_sites`); nothing where it completed none (it asked, LATER)
+    or for any other row."""
+    if not site or site["start"] is not None or site["inline"] or not ci.stages_file().is_file():
         return {}
-    logged = [json.loads(line) for line in ci.stages_file().read_text().splitlines() if line.strip()] \
-        if ci.stages_file().is_file() else []
-    if ci.later_file().is_file() or any(entry.get("stage") == 2 for entry in logged):
-        return {ci.LATER_JUDGED: True}
-    return {ci.LATER_JUDGED: False} if logged else {}
+    looks = [entry["look"] for line in ci.stages_file().read_text().splitlines() if line.strip()
+             for entry in [json.loads(line)] if isinstance(entry.get("look"), int)]
+    return {ci.STOPPED: max(looks)} if looks else {}
 
 
 def stages_file() -> Path:
@@ -643,7 +640,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                     **({"peak": peak} if peak is not None else {}),
                     **judging(python, name, site, ci.row(python, name, group if site or variant.startswith(
                         ci.prepares.PREPARE) else ""), seconds), **cause, **ci.asked(site),
-                    **ci.later_judged(site)})
+                    **ci.stopped(site)})
     ran = judged(ran) if judged else ran
     out.write_text(json.dumps({"rows": rows + ran}))
     if resumes:  # Sealed once graded: a recall sets a whole file's passes aside where it graded green alone.
