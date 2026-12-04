@@ -133,22 +133,23 @@ def test_a_decision_run_started_from_a_native_release_trains_records_it_and_answ
     assert answer.probabilities.shape == (3,) and np.all(answer.probabilities > 0)
 
 
-def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_whose_caches_lack_its_releases(
+def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_releases_and_its_source(
         tmp_path, monkeypatch):
     """A decision run started from a saved decision run (`--pretrained <run>`) reads its tokenizer within its
-    source's release, a key under its training host's Dew cache, which each step's record names beside the
-    saved run that release holds (`RELEASE_SOURCES`, the release's own `HELD_FILE`). Resumed on another host,
-    whose cache lacks it, the run trains on, reading its own release of the source, and every step serves on
-    a third host lacking both, by each reader of a run (`Decide.from_run`, `dew.pipeline`), as it served
-    where it trained: the pin they share writes this host's release of the same saved run
-    (`SavedRun.pinned`, `releases_here`), where the record's paths raised Hugging Face's repo-id error. On a
-    host that lacks the saved run too, a reader of the weights alone (`dew.checkpoints.averaged`) reads them,
-    and a reader that opens the record's paths is refused, naming the saved run. An export of it to a store
-    is refused before its pin writes any release (train 1478's review, P-F3)."""
+    source's release, a key under its training host's Dew cache, and holds that tokenizer's copy itself
+    (`tokenizer_files`, `hold_tokenizer`), so its steps list no release (`RELEASE_SOURCES`): resumed on
+    another host, whose cache lacks it, the run trains on, and every step serves on a third host lacking it,
+    by each reader of a run (`Decide.from_run`, `dew.pipeline`), as it served where it trained. On a host
+    that lacks the saved run too, each step serves still, its tokenizer read from the run (row 15377: the
+    release was rebuilt from the whole saved run first, 30 GB on a fresh host), and a step an earlier save
+    wrote listing the release (`releases_here`) resolves there without the saved run alike; a reader of the
+    weights alone (`dew.checkpoints.averaged`) reads them. An export of it to a store is refused before its
+    pin writes any release (train 1478's review, P-F3)."""
     from dew.checkpoints import averaged
+    from dew.data.text import tokenizer_for
     from dew.decision import Choice, Decide
     from dew.inference.loading import pipeline
-    from dew.interop.saved_sources import HELD_FILE, RELEASE_SOURCES, RELEASES
+    from dew.interop.saved_sources import HELD_FILE, RELEASE_SOURCES, RELEASES, releases_here
 
     def cache(name: str) -> Path:
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / name))
@@ -162,9 +163,13 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_whose_caches
     trained(run, tmp_path, "second", trainer={"checkpoint_final": True})
     second = str(tmp_path / "runs" / "second")
     held = {"run": str(source), "step": SavedRun.pinned(str(source)).step, "ema": None}
-    (release,) = SavedRun.at(second, 1).record[RELEASE_SOURCES]
-    assert Path(release).parent == trained_on
-    assert json.loads((Path(release) / HELD_FILE).read_text()) == held
+    record = SavedRun.at(second, 1).record
+    # Its tokenizer within the source's release, which the run holds a copy of, so it lists no release.
+    (release,) = [path for path in Path(str(record["tokenizer"])).parents if path.parent == trained_on]
+    assert json.loads((release / HELD_FILE).read_text()) == held
+    assert RELEASE_SOURCES not in record
+    # A step as a save before the run held its tokenizer's release apart listed it.
+    listed = {**record, RELEASE_SOURCES: {str(release): held}}
     team = Choice("Which team?", {"billing": "payments", "technical": "outages", "sales": "pricing"})
 
     def answered(task) -> np.ndarray:
@@ -175,8 +180,7 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_whose_caches
     shutil.move(trained_on.parent.parent, tmp_path / "kept")
     resumed_on = cache("resuming_host")
     trained(run, tmp_path, "second", trainer={"steps": 2, "checkpoint_final": True})
-    (later,) = SavedRun.at(second, 2).record[RELEASE_SOURCES]
-    assert Path(later).parent == resumed_on
+    assert RELEASE_SOURCES not in SavedRun.at(second, 2).record
     stepped = answered(Decide.from_run(second, step=2))
     # A third host, lacking both releases: each step serves as it did, by each reader.
     cache("serving_host")
@@ -192,17 +196,21 @@ def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_whose_caches
     with pytest.raises(ValueError):
         main(["export", second, "memory://refused-export"])
     assert not exporting.exists() or not any(exporting.iterdir())
-    # A host lacking the saved run too: a reader of the weights alone reads them, and one that opens the
-    # record's paths is refused, naming the saved run.
+    # A host lacking the saved run too: each step serves from the tokenizer the run holds, a step listing
+    # the release resolves without the saved run, and a reader of the weights alone reads them.
     shutil.move(source, tmp_path / "moved")
-    cache("bare_host")
+    bare = cache("bare_host")
+    np.testing.assert_array_equal(answered(Decide.from_run(second, step=1)), served)
+    np.testing.assert_array_equal(answered(pipeline(second, step=2)), stepped)
+    resolved = releases_here(listed, run=second)
+    assert resolved["tokenizer"] == record["tokenizer"]
+    assert tokenizer_for(str(resolved["tokenizer"]), files=resolved["tokenizer_files"],
+                         held=second).pinned.files == record["tokenizer_files"]
+    assert not bare.exists() or not any(bare.iterdir())
     # The run averaged with itself: its weights in fp32.
     soup = averaged([second, second], step=1)
     leaves_alike(soup.variables["params"], jax.tree.map(lambda leaf: np.asarray(leaf, np.float32),
                                                         SavedRun.at(second, 1).variables(ema=None)["params"]))
-    with pytest.raises(FileNotFoundError) as refused:
-        Decide.from_run(second, step=1)
-    assert str(source) in str(refused.value)
 
 
 @attending("xla")
