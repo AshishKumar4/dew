@@ -189,7 +189,8 @@ def ready_process() -> None:
     that joined a pool of processes itself as a joining process), Dew's
     log handler (`dew._logging.configure`), the persistent compilation cache under the user's cache directory
     (`dew._cache.persist_compilations`), which a run's own directory, a pool whose processes do not
-    share it, or JAX_ENABLE_COMPILATION_CACHE=false leaves alone, and the refusal of a machine with
+    share it or cannot write it (said once, the run going on uncached), or JAX_ENABLE_COMPILATION_CACHE=false
+    leaves alone, and the refusal of a machine with
     an NVIDIA GPU whose JAX opened with none (`dew._devices.refuse_cpu_only_jax`) and of a GPU holding
     tensor memory under a cuBLAS that frees it twice (`dew._devices.refuse_unsafe_cublas`), which open the
     backend, so the cache's flags come first; first of all, its fatal signals Python's fault handler's
