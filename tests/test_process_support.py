@@ -1,5 +1,6 @@
 """Worker reports and cleanup survive failed starts, failed exits and timeouts."""
 
+import errno
 import os
 import select
 import subprocess
@@ -72,11 +73,16 @@ def children() -> set[int]:
 
 def gone_within(pid: int, seconds: float) -> bool:
     """Whether process `pid` has ended (gone, or a zombie no one reaps yet) within `seconds`: its pidfd is
-    readable once it ends."""
+    readable once it ends. A number that names a thread of another process by now (`pidfd_open`'s EINVAL)
+    held a process that ended, its number taken again (a busy fleet node, row 15341's run)."""
     try:
         ended = os.pidfd_open(pid)
     except ProcessLookupError:
         return True
+    except OSError as error:
+        if error.errno == errno.EINVAL:
+            return True
+        raise
     try:
         return bool(select.select([ended], [], [], seconds)[0])
     finally:
