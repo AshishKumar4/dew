@@ -24,14 +24,16 @@ declaration greedy prices dearer is extracted exactly (`derive.Reduction.exact`)
 from __future__ import annotations
 
 import dataclasses
+import functools
+import importlib
 import math
-import warnings
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Protocol, Self
 
 import numpy as np
 from egglog import BaseExpr, DagCostModel, EGraph, get_callable_fn
 
+from dew._cache import ALGEBRA
 from dew.algebra import terms
 
 
@@ -242,25 +244,33 @@ FEASIBLE = 1e-6
 """The relative slack a solved level's bound keeps for the next (`_Program.level`): above HiGHS's primal
 feasibility tolerance (1e-7), below any price difference a level resolves (a millionth of its unit)."""
 
-ORACLE = {"mip_rel_gap": 0.0, "presolve": False, "parallel": False, "random_seed": 0}
-"""HiGHS's options for each solve (`_Program._least`): the exact optimum (no relative gap), no presolve
-(whose tightened rows refused a feasible program: a level held within its slack over pieces a millionth of
-its unit, a decode merge's priced by issue, FS-4132-ILP1), serial simplex and a fixed seed, so a solve is
-the same for the same program wherever it runs, and no time limit (HiGHS's default, none; its node and
-iteration limits, 2^31 - 1, end a solve short only as a status `_least` refuses). HiGHS's threads are its
-process's scheduler's, which a solve cannot set (one asking for a count other than the scheduler's is not
-run); its MIP's own parallel work (its clique table's) is deterministic."""
+HIGHS_DEFAULTS = ("random_seed", "parallel", "threads", "time_limit", "mip_max_nodes",
+                  "simplex_iteration_limit", "ipm_iteration_limit")
+"""HiGHS's options a solve runs under that the oracle's (`Passes.oracle`) do not set: its seed (0), its
+parallelism ("choose", serial simplex), its threads (its process's scheduler's, which a solve cannot set: one
+asking a count other than the scheduler's is not run) and its limits (no time limit; node and iteration
+limits of 2^31 - 1, which end a solve short only as a status `_Program._least` refuses)."""
 
 
 def oracle() -> tuple:
-    """What a verdict of the oracle (`cheapest`'s `checked`) is a function of beside its program: SciPy's
-    and HiGHS's versions, the solve's options (`ORACLE`) and the slack a level keeps (`FEASIBLE`); a stored
-    derivation the oracle held is keyed by it (`dew.algebra.derive._held`)."""
-    import scipy
-    from scipy.optimize._highspy import _core
+    """What a verdict of the oracle (`cheapest`'s `checked`) is a function of beside its program and Dew's
+    code: SciPy's and HiGHS's versions, the options the solves set (`Passes.oracle`) and HiGHS's own for the
+    rest (`HIGHS_DEFAULTS`), and the slack a level keeps (`FEASIBLE`); a stored derivation the oracle held is
+    keyed by it (`dew.algebra.derive._held`). HiGHS's MIP is deterministic under them: its seed fixed, its
+    simplex serial, its MIP's parallel work (its clique table's) deterministic by design."""
+    return _oracle(ALGEBRA.value.oracle)
 
-    highs = (_core.HIGHS_VERSION_MAJOR, _core.HIGHS_VERSION_MINOR, _core.HIGHS_VERSION_PATCH)
-    return scipy.__version__, highs, tuple(sorted(ORACLE.items())), FEASIBLE
+
+@functools.cache
+def _oracle(options: tuple[tuple[str, float | bool], ...]) -> tuple:
+    import scipy
+
+    core = importlib.import_module("scipy.optimize._highspy._core")
+    solver = core._Highs()
+    defaults = tuple((name, solver.getOptionValue(name)[1]) for name in HIGHS_DEFAULTS
+                     if name not in dict(options))
+    version = (core.HIGHS_VERSION_MAJOR, core.HIGHS_VERSION_MINOR, core.HIGHS_VERSION_PATCH)
+    return scipy.__version__, version, options, defaults, FEASIBLE
 
 
 class _Program:
@@ -353,11 +363,8 @@ class _Program:
         lower = np.asarray([low for _, low, _ in self.rows])
         upper = np.asarray([high for _, _, high in self.rows])
 
-        with warnings.catch_warnings():
-            # SciPy passes HiGHS's own options (`ORACLE`'s seed and parallelism) through, warning it does.
-            warnings.filterwarnings("ignore", "Unrecognized options detected", RuntimeWarning)
-            optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality,
-                           bounds=(np.zeros(self.width), self.upper), options=dict(ORACLE))
+        optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality,
+                       bounds=(np.zeros(self.width), self.upper), options=dict(ALGEBRA.value.oracle))
         if optimum.status == 2:
             raise ValueError(f"no DAG of the e-graph's nodes holds its root: {optimum.message}")
         if not optimum.success or optimum.x is None:

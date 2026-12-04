@@ -349,12 +349,11 @@ def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(t
 def test_the_oracle_reads_only_entries_a_derivation_it_held_wrote(tmp_path, monkeypatch):
     """Under the extractor's oracle (`Passes.checked`) a declaration's forms are stored by the derivation the
     oracle held and read by another process's oracle, not derived again, to the same values; an entry an
-    unchecked derivation wrote never serves the oracle, and a changed oracle option (`extract.ORACLE`, here
-    its seed) derives again (`derive._held`)."""
+    unchecked derivation wrote never serves the oracle, and a changed option of its solves (`Passes.oracle`,
+    here a time limit) derives again (`derive._held`)."""
     import dataclasses
 
     from dew._cache import ALGEBRA
-    from dew.algebra import extract
     from dew.nn.kernels.templates import report
 
     def summed(values):
@@ -364,10 +363,10 @@ def test_the_oracle_reads_only_entries_a_derivation_it_held_wrote(tmp_path, monk
     shapes = {"values": ((4, 3), jnp.float32)}
     tile = {"values": jnp.asarray(np.random.default_rng(6).standard_normal((4, 3)), jnp.float32)}
 
-    def walked(shared: str, cache: str, *, checked: bool):
+    def walked(shared: str, cache: str, *, checked: bool, oracle=ALGEBRA.value.oracle):
         monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path / shared))
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / cache))
-        with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=checked)):
+        with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=checked, oracle=oracle)):
             forms = derive.derive(declaration, accurate=False, saturation=SATURATION)
             before = dict(report.stored())
             state = forms.step(forms.init(shapes), tile)
@@ -385,7 +384,6 @@ def test_the_oracle_reads_only_entries_a_derivation_it_held_wrote(tmp_path, monk
     assert unchecked.get("miss", 0) >= 1, unchecked
     assert after_unchecked.get("miss", 0) >= 1 and not after_unchecked.get("hit", 0), after_unchecked
 
-    monkeypatch.setattr(extract, "ORACLE", {**extract.ORACLE, "random_seed": 1})
-    _, reseeded = walked("held", "fifth", checked=True)
-    assert reseeded.get("miss", 0) >= 1 and not reseeded.get("hit", 0), reseeded
+    _, limited = walked("held", "fifth", checked=True, oracle=(*ALGEBRA.value.oracle, ("time_limit", 1e6)))
+    assert limited.get("miss", 0) >= 1 and not limited.get("hit", 0), limited
 
