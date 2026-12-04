@@ -1,5 +1,6 @@
-"""Check 1's power over a suite's own draws: sequential stopping (`parity.staged_site`, its looks from
-min(32, declared) seeds, BIBLE §7) passes no more faulted sites than check 1's two stages did.
+"""Check 1's power over a suite's own draws: sequential stopping (`parity.staged_site`, its looks
+`parity_stages.looks`, BIBLE §7) passes no more faulted sites than check 1's two stages did, on each fault
+and over them all.
 
 The fixture (tools/check1_power_draws.py) holds every third check-1 site of a cold suite, its first
 reference's errors from float64 over the seeds its map tasks drew; a site's further seeds, to (1 + REDRAW)
@@ -51,16 +52,27 @@ def _sequential(draws: parity._Draws, declared: int, power: int) -> bool:
     return not any(found)
 
 
+PLACEMENTS = 3
+"""The draws each fault is planted on, each a fixed generator's (a site's index and the placement), so the
+counts are the same every run."""
+
+
 def test_sequential_check_1_passes_no_more_faulted_sites_than_its_two_stages():
-    """Of the gate's faults past PARITY, each planted on a share of every site's draws: sequential check 1
-    passes no more of the suite's faulted sites than its two stages did."""
+    """Of the gate's faults past PARITY, each planted on a share of every site's draws at PLACEMENTS
+    placements: sequential check 1 passes no more of the suite's faulted sites than its two stages did, on
+    each fault and over them all."""
     sites = _sites()
+    passed = {}
     for factor, share in ((10.0, 0.1), (3.0, 0.2)):
         assert np.sqrt(1 - share + share * factor ** 2) > parity.PARITY
-        passed = {"two stages": 0, "sequential": 0}
+        counts = passed[factor, share] = {"two stages": 0, "sequential": 0}
         for at, (mine, theirs, declared, power) in enumerate(sites):
-            hit = np.random.default_rng(1000 + at).random(len(mine)) < share
-            faulted = _draws(np.where(hit[:, None], mine + 2 * np.log(factor), mine), theirs)
-            passed["two stages"] += _two_stages(faulted, declared, power)
-            passed["sequential"] += _sequential(faulted, declared, power)
-        assert passed["sequential"] <= passed["two stages"], (factor, share, passed)
+            for placement in range(PLACEMENTS):
+                hit = np.random.default_rng([at, placement]).random(len(mine)) < share
+                faulted = _draws(np.where(hit[:, None], mine + 2 * np.log(factor), mine), theirs)
+                counts["two stages"] += _two_stages(faulted, declared, power)
+                counts["sequential"] += _sequential(faulted, declared, power)
+    for counts in passed.values():
+        assert counts["sequential"] <= counts["two stages"], passed
+    assert sum(counts["sequential"] for counts in passed.values()) <= sum(
+        counts["two stages"] for counts in passed.values()), passed

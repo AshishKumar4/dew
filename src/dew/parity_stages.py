@@ -5,11 +5,14 @@
 REDRAW = 4
 """A site's draws reach (1 + REDRAW) times its declared seeds at most (`staged_units`), its last look."""
 
-FLOOR = 32
-"""The fewest seeds check 1 stops at, where a site declares as many: min(FLOOR, declared) (BIBLE §7). Stopping
-at fewer missed sparse large faults (Dew ten times off on a tenth of the draws) that the first stage at the
-declared seeds caught; from FLOOR on, a replay of a suite's recorded draws passed no more faulted sites than
-the declared seeds did (`looks`)."""
+FLOOR = 64
+"""The fewest seeds check 1 stops at before a site's declared ones, where it declares more (BIBLE §7): a site
+of more than FLOOR declared seeds is first judged at FLOOR, and one of FLOOR or fewer at its declared seeds
+and then at all its seeds, check 1's two stages, so no site sees fewer draws before a pass than check 1's
+two stages showed it. Stopping at 32 missed sparse large faults (Dew ten times off on a tenth of the draws)
+the declared seeds caught, on sites declaring 128 and 512, and a look between a small site's declared seeds
+and its last passed one a site of 8 never shows (a replay of a suite's 110 recorded sites, 2026-12-04);
+from 64, with small sites' two looks, no fault passed more often than under the two stages."""
 
 SIZING_FROM = 1 << 20
 """The first seed a sizing draws (`seeds_for`, paired or of the reference against itself): past every site's
@@ -19,11 +22,14 @@ the count a site declares is fixed by draws its verdict never sees; a recording'
 
 
 def looks(seeds: int) -> tuple[int, ...]:
-    """The counts check 1 judges a site of `seeds` declared seeds at, in order (`dew.parity._staged`): from
-    min(FLOOR, seeds), doubling, beside each multiple of `seeds` to its last look, `staged_units(seeds)`.
-    Fixed before any draw, so a site spends its error budget over them equally; a plan cuts its later map
-    tasks at them (tools/armada)."""
-    most, count = staged_units(seeds), min(FLOOR, seeds)
+    """The counts check 1 judges a site of `seeds` declared seeds at, in order (`dew.parity._staged`): a site
+    of FLOOR seeds or fewer at `seeds` and at its last look, `staged_units(seeds)`, check 1's two stages; a
+    larger one from FLOOR, doubling, beside each multiple of `seeds` to its last look. Fixed before any
+    draw, so a site spends its error budget over them equally; a plan cuts its later map tasks at them
+    (tools/armada)."""
+    most, count = staged_units(seeds), FLOOR
+    if seeds <= FLOOR:
+        return (seeds, most)
     found = {seeds * multiple for multiple in range(1, 2 + REDRAW)}
     while count < most:
         found.add(count)

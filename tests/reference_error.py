@@ -1366,8 +1366,9 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
 
     A leaf passes when its pooled ratio (`_pooled`) is at most PARITY and its seeds resolve it: the
     ratio's bootstrap interval over them (widened to hold the ratio) lying wholly at or under PARITY, or
-    no wider than PARITY. Check 1 judges a site at pre-declared looks (`parity.looks`: from min(32,
-    `seeds`) to (1 + REDRAW) times `seeds`), each spending an equal share of its budgets
+    no wider than PARITY. Check 1 judges a site at pre-declared looks (`parity_stages.looks`: `seeds` and
+    (1 + REDRAW) times as many where `seeds` is 64 or fewer, else from 64 to that), each spending an equal
+    share of its budgets
     (`parity.staged_site`): the site stops where every leaf passes, its ratio over the look's seeds and its
     rows and values over every seed it evaluated, and fails where a leaf's ratio is over PARITY or a value
     is not finite; at its last look a leaf over PARITY fails, a finding in the code or the reference arm,
