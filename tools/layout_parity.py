@@ -72,6 +72,7 @@ import functools
 import hashlib
 import json
 import math
+import os
 import shutil
 import sys
 import time
@@ -81,6 +82,22 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import tyro
+
+MARKS = "DEW_PHASE_MARKS"
+"""Where a process of a pool appends each phase mark of its layouts (`mark`), a file of its own its gang's
+harness prints only where a phase fails (tests/test_multihost.py's `gang_run`): which process lagged, and at
+which program, where one process's collective timed out waiting for another's."""
+
+
+def mark(what: str) -> None:
+    """Append `what`, this process's index and the time to the file `MARKS` names, where one is named; no
+    sync, so the marks read the run's own timing."""
+    if (path := os.environ.get(MARKS)) is None:
+        return
+    import jax
+
+    with open(path, "a") as marks:
+        marks.write(f"{time.time():.3f} p{jax.process_index()} {what}\n")
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -759,12 +776,16 @@ class Arm:
         import jax.numpy as jnp
 
         self.case = case
+        mark("building its trainer")
         self.trainer = _trainer(case, fields, one_device=one_device, devices=devices, record=True)
+        mark("placing its state")
         self.initial, _, _ = self.trainer.place()
+        mark("placed (dispatched)")
         # One program copies the placed state on its devices, where placing it again from the host
         # each draw recomputed its shardings and moved every leaf (most of a small model's draw).
         self.fresh = jax.jit(lambda state: jax.tree.map(jnp.copy, state))
         self.step = self.trainer.compile(self.initial, self.placed(0))
+        mark("compiled its step")
         self.compiled = {"flops_per_device": self.trainer.step_flops and self.trainer.step_flops.hardware,
                          "mesh": {axis: int(size) for axis, size in self.trainer.device_mesh.shape.items()},
                          "replicated": replicated_share(case, self.trainer.objective,
@@ -1493,8 +1514,10 @@ def run(models: Sequence[str], layouts: Sequence[str], *, dtype: str, seeds: int
                                    "objective": case.objective, "layout": name, "seeds": count,
                                    "processes": jax.process_count()}
             started = time.perf_counter()
+            mark(f"{model} on {name}")
             try:
                 arm = agreed(f"{model} on {name}", lambda: Arm(case, LAYOUTS[name], devices=devices))
+                mark(f"{model} on {name}: drawing")
                 row.update(arm.compiled, **agreed(f"{model} on {name}, its draws", lambda: (
                     ran(model, name, arm, judge, first) if count == 0
                     else judged(model, name, arm, judge, count, window))))
