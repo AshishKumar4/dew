@@ -14,14 +14,14 @@ from recording import bits
 
 from dew import registry
 from dew.config import ObjectiveConfig, RunConfig, TrainerConfig
-from dew.config.env import EnvConfig, EnvRunConfig, EpisodesConfig, RolloutConfig
+from dew.config.env import EnvConfig, EnvRunConfig, EpisodesConfig, RolloutConfig, TeacherConfig
 from dew.nn.kernels import generation
 from dew.objectives.rl.control import ActorCritic, ControlPPOObjective, ControlRollout
 from dew.objectives.rl.dreamer import DreamerRollout, DreamerV3Objective, WorldModel
 from dew.objectives.rl.tssm import TSSM
 from dew.optim import Adam, OptimConfig
 from dew.registry import ModelConfig
-from dew.rl.aggregation import LABEL
+from dew.rl.aggregation import LABEL, Teacher
 from dew.rl.env import Batched
 from dew.rl.flight import TEACHER, FlightEnv, GateRace, Racing
 from dew.training import Trainer, TrainerAdvanced
@@ -201,3 +201,43 @@ REFUSED = {
     "a model beside the run it starts from": {"pretrained": True},
 }
 """Each setup an environment run refuses, as the one change to a run that prepares."""
+
+
+@pytest.fixture(scope="module")
+def trained_teacher(tmp_path_factory):
+    """A teacher trained as an environment run once for the module's tests, its saved run and its state."""
+    root = tmp_path_factory.mktemp("teacher")
+    return root / "teacher", teacher_run(root).prepare().train("teacher")
+
+def test_a_pretraining_stage_from_its_record_learns_from_its_saved_teacher_as_composed_in_python(
+        tmp_path, trained_teacher):
+    """A teacher trained as an environment run (PPO over the race's privileged view), then a student's
+    pretraining stage built from its record, whose prefill the teacher demonstrates with its policy's draws
+    and which trains on that prefill alone (`train_ratio` inf): it trains, every leaf of its state and of its
+    replay bit for bit, as the stage composed in Python does with the teacher's own policy and weights, and
+    names the teacher step it read; a DAgger stage from it starts from its last weights."""
+    saved, teacher = trained_teacher
+    # A step of the stage: one update reads, writes and records all a run of more does.
+    scales = {"policy": 0.0, "value": 0.0, "replay_value": 0.0}
+    pretrains = {"batch": 8, "length": 4, "train_ratio": float("inf"), "prefill": 8, "capacity": 32}
+    pretraining = student(tmp_path, 1, teacher=TeacherConfig(str(saved), demonstrates=True),
+                          objective=ObjectiveConfig(
+                              functools.partial(registry.objectives[DREAMER_V3], imitation=1.0,
+                                                scales=scales)),
+                          rollout=RolloutConfig(functools.partial(DreamerRollout, **pretrains)))
+    prepared = pretraining.prepare()
+    assert prepared.run.teacher is not None and prepared.run.teacher.step == 1
+    pretrained = prepared.train("pretrain")
+    objective = DreamerV3Objective(world_model(), imitation=1.0, scales=scales)
+    race = Batched(FlightEnv(racing(), VIEWS), 4)
+    rollout = DreamerRollout(objective, race, capacity=32, batch=8, length=4, train_ratio=float("inf"),
+                             prefill=8, demonstrator=Teacher(teacher_policy().act, teacher.variables))
+    assert_bitwise(pretrained, fitted(pretraining, objective, rollout, 1))
+    assert_bitwise(prepared.rollout.held_replay, rollout.held_replay)
+    dagger = student(tmp_path, 1, teacher=TeacherConfig(str(saved)),
+                     pretrained=str(tmp_path / "pretrain"), model=EnvRunConfig().model,
+                     objective=ObjectiveConfig(
+                         functools.partial(registry.objectives[DREAMER_V3], imitation=1.0, imitates=LABEL)))
+    prepared = dagger.prepare()
+    assert prepared.run.source.step == 1
+    assert_bitwise(prepared.objective.variables, pretrained.variables)
