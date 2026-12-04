@@ -469,10 +469,11 @@ def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ..
     is the derivations'), each closure a record of its own, named by its contents too (each module's and
     each lookup the walk made), so trees whose closures differ (two commits run side by side) keep theirs
     apart and trees whose closures agree share one; none is removed there (a node may be reading it: the
-    shared mount's trim removes them), nor replaced (`keep`'s `once`). A start reads the most recent of its
-    roots' records first, the first its tree holds (`_sound`) serving it, walking nothing, and kept most
-    recent. Where none holds, or nothing is kept (a bucket's cache, a read-only home: `dew._cache.keep`),
-    the walk's closure serves the process."""
+    shared mount's trim removes them), nor replaced (`keep`'s `once`), nor touched by a read. A start reads
+    its roots' records the most recently published first (their modification time, which publication sets
+    and nothing changes after), the first its tree holds (`_sound`) serving it, walking nothing. Where none
+    holds, or nothing is kept (a bucket's cache, a read-only home: `dew._cache.keep`), the walk's closure
+    serves the process."""
     directory = kept_beside("dew-code", variable="DEW_CODE_DIR")
     if directory is None:
         return closure(*roots)
@@ -484,9 +485,6 @@ def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ..
         if isinstance(found, dict) and _sound(found, roots):
             held, at = found["modules"], found["sites"]
             assert isinstance(held, list) and isinstance(at, list)
-            if shared:
-                with contextlib.suppress(OSError):
-                    os.utime(kept)
             return frozenset(map(str, held)), tuple(map(str, at))
     modules, sites = closure(*roots)
     record: dict[str, JSON] = {"roots": [*roots], "modules": [*sorted(modules)], "sites": [*sites],
@@ -500,7 +498,7 @@ def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ..
 
 
 def _kept(directory: Path, named: str) -> list[Path]:
-    """The records of the roots `named` kept in `directory`, the most recent first."""
+    """The records of the roots `named` kept in `directory`, the most recently published first."""
     def recency(path: Path) -> float:
         try:
             return path.stat().st_mtime
