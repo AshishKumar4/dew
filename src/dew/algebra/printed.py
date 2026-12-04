@@ -462,7 +462,7 @@ def _ended(printer: _Printer, equation: jcore.JaxprEqn, key: str, value) -> Layo
     ended = [limit == extent for limit, extent in zip(value, _shaped(operand).shape, strict=True)]
     if not isinstance(operand, jcore.Var) or not any(ended):
         return None
-    ref = printer.operand(operand)
+    ref = Ref(printer.atom(operand))
     return Layout(tuple(Extent(ref, axis) if end else limit
                         for axis, (limit, end) in enumerate(zip(value, ended, strict=True))))
 
