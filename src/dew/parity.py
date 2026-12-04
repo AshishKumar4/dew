@@ -553,15 +553,19 @@ def _resolves(low: float, high: float) -> bool:
     return high <= PARITY * max(low, 1e-300)
 
 
-def _status(ratio: float, low: float, high: float, *, contained: bool = True, limit: float = PARITY) -> str:
+def _status(ratio: float, low: float, high: float, *, contained: bool = True, limit: float = PARITY,
+            settled: bool = True) -> str:
     """A leaf's verdict by its pooled ratio and interval against `limit` (PARITY, or its power against a
     reference as written, WRITTEN): "pass", "over" or "inconclusive". The interval is taken to hold the
     ratio (low and high widened to it, which no endpoint's coverage loses by), so a pass certifies the
     ratio's high end at most PARITY times `limit`, whether the interval lies wholly at or under `limit` or
     is resolved (no wider than PARITY) with the ratio under it, and an over its low end above one.
     Straddling `limit` and wider than PARITY, the leaf is inconclusive, as is a ratio or end that is not a
-    number. Not `contained`, the earlier rule: the interval as it is, a leaf over `limit` by its ratio
-    wherever the interval does not straddle it unresolved."""
+    number. Not `settled` (a look before a site's last, `staged_site`), a resolved interval straddling
+    `limit` with the ratio above it is inconclusive too, the site drawing on: an over before the last look is
+    its interval wholly above `limit`, which its tail bounds, as the second stage alone decided overs. Not
+    `contained`, the earlier rule: the interval as it is, a leaf over `limit` by its ratio wherever the
+    interval does not straddle it unresolved."""
     if not contained:
         if low <= limit < high and not _resolves(low, high):
             return "inconclusive"
@@ -574,7 +578,7 @@ def _status(ratio: float, low: float, high: float, *, contained: bool = True, li
     if low > limit:
         return "over"
     if _resolves(low, high):
-        return "pass" if ratio <= limit else "over"
+        return "pass" if ratio <= limit else "over" if settled else "inconclusive"
     return "inconclusive"
 
 
@@ -1545,7 +1549,7 @@ def _judged(draws: _Draws, index: int, tails: tuple[float, float] = (LOWER_TAIL,
 
 
 def _at_parity(draws: _Draws, index: int, leaf: str, tails: tuple[float, float], *, contained: bool,
-               typical: bool, limit: float = PARITY,
+               typical: bool, limit: float = PARITY, settled: bool = True,
                judged: tuple[float, float, float] | None = None) -> Finding | None:
     """Check 1's rule for a leaf's pooled ratio (`_judgement`'s): its finding where the leaf is over
     `limit` (`_status`: PARITY, or its power against a reference as written) or its draws leave it
@@ -1557,7 +1561,7 @@ def _at_parity(draws: _Draws, index: int, leaf: str, tails: tuple[float, float],
     if _exact(b):
         return None
     ratio, low, high = judged or _judged(draws, index, tails)
-    status = _status(ratio, low, high, contained=contained, limit=limit)
+    status = _status(ratio, low, high, contained=contained, limit=limit, settled=settled)
     # The ratio's log from its sums' logs, finite where a sum or the ratio itself would overflow.
     measure = (_log_sum(a) - _log_sum(b)) / 2
     found = None
@@ -1612,7 +1616,7 @@ def _below_one(draws: _Draws, index: int, leaf: str, tails: tuple[float, float],
 def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TAIL, UPPER_TAIL), *,
                contained: bool = True, typical: bool = False, ratio_rule=None,
                power: int = 1, deferring: bool = False, rated: int | None = None,
-               looked: bool = False) -> tuple[list[Finding], list[Finding]]:
+               looked: bool = False, settled: bool = True) -> tuple[list[Finding], list[Finding]]:
     """Check 1's findings over `draws` (`assert_as_exact`): each leaf its pooled ratio fails (`ratio_rule`:
     by default over PARITY, `_at_parity`; under the FP8 products' contract not below a named arm,
     `_below_one`), a row or a value it fails, and each leaf its draws leave inconclusive; with `typical` (a
@@ -1627,8 +1631,9 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
     both-ruled factor does not apply (row 10145: equally exact arms decided red in 3 of 8 runs). Each
     leaf's ratio is judged over its first `rated` seeds where given (a look's, `_staged`), and every other
     rule over all of `draws`, every seed the site evaluated; `looked`, every leaf's interval read at once
-    (`_look_intervals`)."""
-    rule = ratio_rule or functools.partial(_at_parity, limit=PARITY ** power)
+    (`_look_intervals`); `settled`, the site's last look, where a resolved interval decides an over
+    (`_status`)."""
+    rule = ratio_rule or functools.partial(_at_parity, limit=PARITY ** power, settled=settled)
     ratioed = draws if rated is None or rated >= len(draws.mine) else draws.between(0, rated)
     bounds = _look_intervals(ratioed, tails) if looked else None
     over, unresolved = [], []
@@ -1724,9 +1729,10 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
     (`looks(seeds)`, from min(FLOOR, seeds) to (1 + REDRAW) times `seeds`), each spending an equal share of
     the over side's budget and the pass side's (LOWER_TAIL, PASS_BUDGET): the site stops at the first look
     where every leaf of every reference passes, its ratio over the look's seeds (`_judgement`'s `rated`) and
-    every other rule over every seed it evaluated, or where a leaf is decided failed (DECIDING: its ratio
-    over, a value not finite); at the last look its verdicts are final, a leaf its pooled ratio leaves
-    inconclusive asked of its typical draw. The site evaluates its draws to each look as it reaches it, and
+    every other rule over every seed it evaluated, or where a leaf is decided failed (DECIDING: its ratio's
+    interval wholly over its bound, a value not finite); at the last look its verdicts are final, a resolved
+    interval over its bound failing (`_status`'s `settled`) and a leaf its pooled ratio leaves inconclusive
+    asked of its typical draw. The site evaluates its draws to each look as it reaches it, and
     to `evaluated` where its draws hold that many already (a judge's pool, whose map tasks drew them), every
     rule but the ratio's then read over all of them. Each reference's findings, as `_judgement` gives them,
     the look the site stopped at and each reference's draws it evaluated. `deferring`, a site that declares
@@ -1745,7 +1751,7 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
             held = reach
         last = at == len(planned) - 1
         found = [_judgement(part, label, tails, typical=last, ratio_rule=ratio_rule, power=power,
-                            deferring=deferring, rated=look, looked=True)
+                            deferring=deferring, rated=look, looked=True, settled=last)
                  for part, label, power in zip(draws, labels, powers, strict=True)]
         failed = any(finding.rule in DECIDING for over, _ in found for finding in over)
         if last or failed or not any(over or unresolved for over, unresolved in found):
