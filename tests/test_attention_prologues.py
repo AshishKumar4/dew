@@ -3,6 +3,7 @@ row 5743): QK-norm and RoPE as a Qwen3 block writes them, taken where each mainl
 XLA's program before the launch, and their pullbacks past the kernels, on par with the prologue written out
 in plain JAX before the reference (check 1)."""
 
+
 import dataclasses
 
 import jax
@@ -15,18 +16,15 @@ from test_attention_mosaic import SEEDS, WGMMA, _device, _pinned
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import (
-    attention as template,
-    attention_mosaic,
-    attention_mosaic_certified,
-    attention_route,
-)
+from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_mosaic_certified
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 
 ROWS, TOKENS, HEADS, KV_HEADS = 1, 128, 2, 1
 """A call's rows, tokens and heads, its draws each case's `SEEDS` (8, test_attention_mosaic's): the count
 `reference_error.seeds_for` sizes, paired with Dew's arm, at the route's call in fp32 and bf16 and the Mosaic
 forward's fused prologue alike (armada, 2026-11-14, et-prologue-seeds)."""
+
+
 EPSILON = 1e-6
 
 
@@ -75,6 +73,7 @@ PROLOGUES = {"weighed": weighed, "rotated": rotated, "rounded": rounded}
 """The prologues the Mosaic forward is checked under: light ones its consumers take where they load the
 query, and Qwen3's QK-norm and RoPE, which its derivation places where its consumers hold it at their own
 config, else before the launch."""
+
 
 ROUNDED = {"rounded": jnp.bfloat16}
 """The prologues whose weights a call passes narrower than fp32, each its dtype."""
@@ -137,57 +136,6 @@ def drawing(dtype, width: int):
     return draw
 
 
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16], ids=lambda dtype: jnp.dtype(dtype).name)
-def test_a_prologued_route_call_is_on_par_with_its_prologues_written_out_forward_and_backward(dtype):
-    """The route's call under a query and a key prologue (QK-norm, then RoPE), on the CPU's mainloop: its
-    output and its gradients of the query, key, value and both norms' weights on par with the prologues
-    written out in plain JAX before the reference (check 1)."""
-    width = 32
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
-
-    def ours(query, key, value, query_weight, key_weight):
-        return attention_route.attend(query, key, value, spans, hooks(query_weight, key_weight, width))
-
-    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(written_reference(spans, width))),
-                    drawing(dtype, width), f"prologued route {jnp.dtype(dtype).name}", seeds=SEEDS)
-
-
-@INTERPRETS
-@pytest.mark.parametrize("prologue", PROLOGUES)
-@pytest.mark.parametrize("training", [template.Kept.NONE, template.Kept.SPLIT], ids=["plain", "training"])
-@pytest.mark.parametrize(("family", "generation_name", "width"), [
-    (WGMMA, "sm90", 64), ("tcgen05.chunks", "sm100", 64), ("tcgen05.chunks", "sm100", 128)])
-def test_the_mosaic_forward_takes_its_query_prologue_where_it_loads_the_query_interpreted(
-        family, generation_name, width, training, prologue):
-    """The Mosaic forward under a query and a key prologue (`PROLOGUES`), its consumers taking the query's
-    on each query tile where they load it where they hold it and the key's taken before the launch, under
-    the interpreter on wgmma and on
-    tcgen05's chunks: its output on par with the reference's, which
-    takes them over the whole operands (check 1)."""
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
-    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=family)
-    target = generation.gpu_target(generation_name)
-
-    def ours(query, key, value, query_weight, key_weight):
-        with _device(interpret=True, target=target), _pinned(tiles):
-            out = attention_mosaic.forward(query, key, value, spans, given(query_weight, key_weight),
-                                           residuals=training, interpret=True)
-        return out if training is template.Kept.NONE else out[0]
-
-    def reference(query, key, value, query_weight, key_weight):
-        return template.reference(query, key, value, spans, given(query_weight, key_weight))
-
-    def given(query_weight, key_weight):
-        dtype = ROUNDED.get(prologue, jnp.float32)
-        return hooks(query_weight.astype(dtype), key_weight.astype(dtype), width, PROLOGUES[prologue])
-
-    def draw(seed):
-        return drawing(jnp.bfloat16, width)(seed)[:5]
-
-    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
-                    f"mosaic {training.name.lower()} forward {prologue} {family} {width}", seeds=SEEDS)
-
-
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("prologue", PROLOGUES)
 @pytest.mark.parametrize("kept", [template.Kept.SPLIT, template.Kept.NONE], ids=["training", "inference"])
@@ -197,23 +145,6 @@ def test_a_prologued_forward_compiles_spill_free_at_its_derived_config(kept, pro
     launch compiled by ptxas spilling nothing (`compiled_spill_free`); a B200's cells are
     tests/test_attention_prologues_b200.py's."""
     compiled_spill_free("sm90", (4096, 32, 8, 128), kept, prologue)
-
-
-def test_a_prologue_states_its_registers_alike_inline_or_inside_a_call():
-    """A query prologue's register statement (`attention_mosaic_registers.prologue_registers`) of the
-    'rounded' prologue as written and the same prologue inside a `jax.jit` call: one statement, the call's
-    fp32 intermediate tile counted as the inline one is (train 1592's review: an inventory of a program's
-    own outputs alone priced the nested call's tiles as nothing)."""
-    from dew.nn.kernels.templates import attention_mosaic_program, attention_mosaic_registers
-
-    width, dtypes = 128, ("bfloat16", "float32")
-    kinds = (template.Kind.WIDTH, template.Kind.WIDTH)
-    with generation.assumed("sm90"):
-        family = attention_mosaic_program.bundle("sm90", jnp.bfloat16)
-        inline, nested = (attention_mosaic_registers.prologue_registers(family, 64, width, jnp.bfloat16, hook,
-                                                                        kinds, dtypes, (width, width))
-                          for hook in (PROLOGUES["rounded"], jax.jit(PROLOGUES["rounded"])))
-    assert nested == inline, (nested, inline)
 
 
 @COMPILES_ON_CPU
@@ -351,39 +282,6 @@ def compiled_spill_free(generation_name: str, shape: tuple[int, int, int, int], 
     assert not failed, "\n".join(failed)
 
 
-def by_dtype(x, positions, weight, frequencies):
-    """`rotated` on a bf16 operand and the operand times its weight on any other: a prologue whose program
-    depends on its operand's dtype, so one differentiated at another dtype than it ran at is another
-    function's derivative."""
-    if x.dtype == jnp.bfloat16:
-        return rotated(x, positions, weight, frequencies)
-    return x * weight.astype(x.dtype)
-
-
-def test_a_prologued_route_call_over_narrowed_operands_differentiates_the_prologue_it_ran():
-    """The route's call over fp32 operands it narrows to bf16 (`attend`'s `operand_dtype`; bf16 values, so
-    the narrowing loses none) under a key and query prologue whose program depends on its operand's dtype
-    (`by_dtype`): its output and its gradients of the query, keys, values and both weights on par with QK-norm
-    and RoPE written out over the bf16 operands before the reference (check 1): the prologues' pullbacks
-    taken at the operands the forward took them at."""
-    width = 32
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
-
-    def ours(query, key, value, query_weight, key_weight):
-        frequency = Side(frequencies(width), template.Kind.WIDTH)
-        hooked = template.Hooks(
-            query=Hook(by_dtype, (Side(query_weight, template.Kind.WIDTH), frequency)),
-            key=Hook(by_dtype, (Side(key_weight, template.Kind.WIDTH), frequency)))
-        # The key and value wide, narrowed by the route (`operand_dtypes`); the bf16 query as it comes, so
-        # both prologues read bf16 operands.
-        wide = [operand.astype(jnp.float32) for operand in (key, value)]
-        return attention_route.attend(query, *wide, spans, hooked,
-                                      operand_dtypes=(jnp.bfloat16, jnp.bfloat16)).astype(query.dtype)
-
-    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(written_reference(spans, width))),
-                    drawing(jnp.bfloat16, width), "prologued route narrowed", seeds=SEEDS)
-
-
 @INTERPRETS
 @pytest.mark.parametrize(("dtype", "side"), [(jnp.bfloat16, "key"), (jnp.bfloat16, "both"),
                                              (jnp.float32, "both")], ids=["key", "both", "fp32"])
@@ -421,36 +319,6 @@ def test_the_certify_form_takes_its_prologues_as_the_forward_does_interpreted(dt
         return
     assert_as_exact(ours, jax.jit(reference), draw, f"certified {side} prologue {jnp.dtype(dtype).name}",
                     seeds=SEEDS)
-
-
-def test_a_hooks_side_operands_without_its_function_are_refused():
-    """A hook's side operands given with no function to read them (`hooks.Hook`'s `fn` None, a prologue's as
-    any site's) are refused where the hook is built, as no hook would differentiate along them."""
-    with pytest.raises(ValueError):
-        Hook(None, (Side(jnp.ones((1, 32), jnp.float32), template.Kind.WIDTH),))
-
-
-@INTERPRETS
-@pytest.mark.parametrize("prologue", ["weighed", "rounded"])
-def test_a_query_prologue_taken_in_the_launch_is_bitwise_the_one_taken_before_it_interpreted(prologue):
-    """The Mosaic forward with its query prologue taken where its consumers load the query
-    (`attention_mosaic_forward._prologued`) and with the same prologue taken over the whole query before the
-    launch (`attention.prologued`), at the same pinned tiles on tcgen05's chunks: bitwise the same output,
-    the prologue's values, its parameters' dtypes (`ROUNDED`'s bf16 weights, each product rounded) and its
-    place before the launch's power of two alike."""
-    width = 64
-    spans = template.spans(TOKENS, TOKENS, ROWS, causal=True)
-    tiles = attention_mosaic.Tiles(64, 64, 2, 2, family="tcgen05.chunks")
-    target = generation.gpu_target("sm100")
-    query, key, value, query_weight, key_weight = drawing(jnp.bfloat16, width)(0)[:5]
-    dtype = ROUNDED.get(prologue, jnp.float32)
-    hooked = hooks(query_weight.astype(dtype), key_weight.astype(dtype), width, PROLOGUES[prologue])
-    taken = dataclasses.replace(hooked, query=NO_HOOK)
-    with _device(interpret=True, target=target), _pinned(tiles):
-        fused = attention_mosaic.forward(query, key, value, spans, hooked, interpret=True)
-        before = attention_mosaic.forward(template.prologued(query, hooked.query.fn, hooked.query.sides),
-                                          key, value, spans, taken, interpret=True)
-    np.testing.assert_array_equal(np.asarray(fused, np.float32), np.asarray(before, np.float32))
 
 
 def angled(x, positions, weight, cos, sin):

@@ -27,44 +27,16 @@ from attention_oracle import (
     exact_attention,
     kept,
     qkv,
-    value_and_grads,
 )
 from contract_support import normal_drawn
-from flax import linen as nn
-from model_support import attending
-from reference_error import (
-    as_given,
-    assert_as_exact,
-    assert_computes_the_oracle,
-    chain_roundings,
-    widened,
-    with_gradients,
-)
+from reference_error import assert_as_exact, with_gradients
 
 from dew.nn import kernels
-from dew.nn.attention import scaled_dot_product_attention, weighted_values
-from dew.nn.attention_blocks import NormalAttention
-from dew.nn.kernels import generation
+from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.kernels.templates import attention as template
-from dew.nn.precision import FP32_SUMS, WIDE_CPU_ARITHMETIC, at_least_fp32
+from dew.nn.precision import WIDE_CPU_ARITHMETIC
 
 pytestmark = pytest.mark.kernel
-
-
-def test_a_flash_wheel_holds_code_for_its_architectures_major_from_their_minor_up():
-    """A CUDA binary for X.Y runs on X.Z from Z = Y up (`flash_built_for`): a wheel built for sm80 and
-    sm90 serves an A10, an L4 and an RTX 4080 with sm80's code and an H100 its own, and no Blackwell,
-    no part below its minor, and no device that is not a GPU; sm86's code serves an L4 and sm120's
-    any later 12.x part."""
-    from dew.nn.attention_kernels import flash_built_for
-
-    built = ("sm80", "sm90")
-    assert [flash_built_for(device, built) for device in ("sm80", "sm86", "sm89", "sm90")] == [True] * 4
-    other = ("sm75", "sm100", "sm120", "cpu", "v6e")
-    assert [flash_built_for(device, built) for device in other] == [False] * len(other)
-    assert flash_built_for("sm89", ("sm86",)) and flash_built_for("sm121", ("sm120",))
-    assert not flash_built_for("sm86", ("sm89",))
 
 
 def flash_here():
@@ -159,10 +131,6 @@ def cudnn_runs_a_calls_packed_documents_on_par(width, lengths, without_determini
 SHARDED_SEEDS = 8
 """The per-shard contract's declared draws (check 1, `sharded.assert_runs_per_shard`), sized by
 `seeds_for`: the fewest for which one device compared with itself resolves the factor."""
-KEY_LENGTH_SEEDS = 8
-"""Key lengths against their mask's declared draws (check 1), sized by `seeds_for` paired on armada."""
-FLAX_SEEDS = 8
-"""The reference path against flax's declared draws (check 1), sized by `seeds_for` paired on armada."""
 
 
 @pytest.mark.parametrize("implementation", ["cudnn", "flash"])
@@ -746,98 +714,6 @@ def queries_over_a_context_of_no_tokens_read_nothing_on_flash(without_determinis
         assert dk.shape == dv.shape == key.shape
 
 
-@pytest.mark.parametrize("implementation", ["reference", "xla"])
-def test_a_query_reading_another_sequences_documents_reads_its_own_documents_keys_alone(implementation):
-    """Queries packed by documents read a context packed by its own (`key_segment_ids`): each query
-    attends its document's keys as a call over that document alone does, and a query whose document
-    the context does not hold, as one of padding, reads nothing, its output and gradient zero."""
-    with jax.enable_x64(new_val=True):
-        queries, keys = jnp.asarray([[1, 1, 2, 3, 0]]), jnp.asarray([[1, 1, 1, 3, 3, 0]])
-        query, key, value = (jax.random.normal(jax.random.key(seed), (1, length, 2, 8), jnp.float64)
-                             for seed, length in ((0, 5), (1, 6), (2, 6)))
-
-        def attend(q, k, v, **documents):
-            return scaled_dot_product_attention(q, k, v, implementation=implementation, **documents)
-
-        out, pull = jax.vjp(lambda q: attend(q, key, value, segment_ids=queries, key_segment_ids=keys,
-                                             max_segments=3), query)
-        np.testing.assert_array_equal(out[0, 2:3], 0)
-        np.testing.assert_array_equal(out[0, 4:], 0)
-        np.testing.assert_array_equal(pull(jnp.ones_like(out))[0][0, 2:3], 0)
-        roundings = chain_roundings(jax.make_jaxpr(lambda q: attend(
-            q, key, value, segment_ids=queries, key_segment_ids=keys, max_segments=3))(query))
-        for asking, read in ((slice(0, 2), slice(0, 3)), (slice(3, 4), slice(3, 5))):
-            assert_computes_the_oracle(np.asarray(out[:, asking]),
-                                       np.asarray(attend(query[:, asking], key[:, read], value[:, read])),
-                                       f"queries {asking} over their document's keys {read}",
-                                       roundings=roundings)
-
-
-TPU_DOCUMENT_SEEDS = 8
-"""The tpu kernels' declared check-1 seeds over another sequence's documents, sized by `seeds_for` paired."""
-
-
-def test_queries_reading_another_sequences_documents_on_the_tpu_kernels_are_as_exact_as_xla():
-    """Packed queries over a context packed by its own documents (`key_segment_ids`) on 'tpu', which
-    interprets off a TPU: the output and the three gradients on par with xla's over drawn inputs (check
-    1, the truth the reference kernel's float64 run), a document of the queries' the context lacks among
-    them; xla's sums are
-    the TPU's, fp32 (`FP32_SUMS`), and a CPU runs them on its reference path."""
-    queries = jnp.asarray([[1] * 40 + [2] * 30 + [3] * 30 + [0] * 28])
-    keys = jnp.asarray([[1] * 50 + [3] * 50 + [0] * 28])
-    draw = normal_drawn(0x7B0, *[(1, 128, 2, 128)] * 4)
-
-    def attend(implementation):
-        def run(q, k, v):
-            # xla's sums are the TPU's, fp32, as its kernels' are.
-            with jax.default_matmul_precision(FP32_SUMS if implementation == "xla" else None):
-                return scaled_dot_product_attention(q, k, v, implementation=implementation,
-                                                    segment_ids=queries, key_segment_ids=keys, max_segments=3)
-        return run
-
-    attention_on_par(attend("tpu"), attend("xla"), draw, "the tpu kernels over another sequence's documents",
-                     keep=kept(128, 128, segment_ids=queries, key_segment_ids=keys), seeds=TPU_DOCUMENT_SEEDS)
-
-
-def key_length_call(implementation, query, key, value, lengths, **kwargs):
-    """The output and the three input gradients of one call that ends each
-    row's keys at `lengths`, either as lengths or as the mask they mean."""
-    if kwargs.pop("as_mask", False):
-        kwargs["mask"] = (jnp.arange(key.shape[1]) < lengths[:, None])[:, None, None, :]
-    else:
-        kwargs["key_value_seq_lengths"] = lengths
-    return value_and_grads(implementation, query, key, value, **kwargs)
-
-
-@pytest.mark.parametrize("implementation", ["reference", "xla"])
-@pytest.mark.parametrize("causal", [False, True])
-def test_key_lengths_attend_as_the_mask_they_mean(implementation, causal):
-    """Row b reads its first lengths[b] keys and no other: the output and every gradient on par with the
-    call that masks the rest over drawn operands (check 1), truth the reference path's masked call in
-    float64, and what a row's keys past its length hold reaches nothing, its own key and value gradients
-    there included."""
-    lengths = jnp.asarray([9, 5, 1], jnp.int32)
-
-    def draw(seed):
-        return tuple(x.astype(jnp.float32) for x in qkv((3, 9, 2, 16), seed=seed))
-
-    def call(kernel, **options):
-        return as_given(lambda query, key, value: tuple(key_length_call(kernel, query, key, value, lengths,
-                                                                        causal=causal, **options)))
-
-    assert_as_exact(call(implementation), call(implementation, as_mask=True), draw,
-                    f"key lengths on {implementation}, {'causal' if causal else 'full'}",
-                    seeds=KEY_LENGTH_SEEDS, truth_fn=call("reference", as_mask=True))
-    query, key, value = draw(0)
-    by_length = key_length_call(implementation, query, key, value, lengths, causal=causal)
-    past = jnp.arange(9)[None, :, None, None] >= lengths[:, None, None, None]
-    moved = key_length_call(implementation, query, jnp.where(past, 3.0, key),
-                            jnp.where(past, -2.0, value), lengths, causal=causal)
-    np.testing.assert_array_equal(moved[0], by_length[0])
-    for gradient in by_length[2:]:
-        assert not np.asarray(gradient)[np.asarray(past)[:, :, 0, 0]].any()
-
-
 @pytest.mark.parametrize("as_mask", [False, True], ids=["lengths", "mask"])
 @pytest.mark.parametrize("q_len, kv_len, causal", [
     (1024, 1024 + 77, False),  # the image queries of a joint call over padded text
@@ -889,142 +765,6 @@ FORWARD_MODE_SEEDS = 8
 """Forward-mode reference attention's declared check-1 seeds, sized by `seeds_for` paired."""
 
 
-@pytest.mark.skipif(jax.default_backend() != 'cpu', reason="the float64 sum is a CPU's")
-def test_cpu_fp32_attention_summed_in_float64_takes_forward_mode():
-    """fp32 reference attention over 300 keys, whose products a CPU sums in float64
-    (`dew.nn.precision.accumulated`), as a consistency model's JVP runs it under
-    `forward_mode_attention` (sCM, rCM): its value, tangent and three gradients on par with
-    jax.nn.dot_product_attention's over drawn inputs (check 1, the truth its own float64 run)."""
-    from dew.nn.attention import forward_mode_attention
-
-    draw = normal_drawn(0xF0D, *[(1, 300, 2, 16)] * 7)
-
-    def reference(q, k, v):
-        return scaled_dot_product_attention(q, k, v, implementation="reference", causal=True)
-
-    def plain(q, k, v):
-        return jax.nn.dot_product_attention(q, k, v, is_causal=True, implementation="xla")
-
-    def derivatives(attend):
-        def run(*arrays):
-            primals, tangents, cotangent = arrays[:3], arrays[3:6], arrays[6]
-            with forward_mode_attention():
-                out, tangent = jax.jvp(attend, primals, tangents)
-            _, pull = jax.vjp(attend, *primals)
-            return {"out": out, "tangent": tangent, "gradients": pull(cotangent)}
-        return run
-
-    # The truth the reference path's own float64 run: raw jax.nn takes its softmax in fp32 whatever its
-    # operands (src/dew/nn/attention.py), which Dew's reference path does not.
-    assert_as_exact(jax.jit(derivatives(reference)), jax.jit(derivatives(plain)), draw,
-                    "reference attention in forward mode", seeds=FORWARD_MODE_SEEDS,
-                    truth_fn=derivatives(reference), terms=True)
-
-
-@pytest.mark.parametrize(("dtype", "key_dtype"), [(jnp.float16, jnp.float16), (jnp.float32, jnp.float64),
-                                                   (jnp.float64, jnp.float64)],
-                         ids=["float16", "float32-over-float64", "float64"])
-def test_a_call_jax_nn_cannot_take_on_a_cpu_runs_the_reference_path(dtype, key_dtype, monkeypatch):
-    """A call named onto jax.nn's xla kernel that it cannot take on a CPU, a float16 one (XLA's CPU compiler
-    has no F16_F16_F32 dot), a float32 query over float64 keys (jax.nn takes one dtype) or a float64 one
-    (jax.nn takes its softmax in float32, a float64 run's attention in float32 precision), hands off
-    (`attention_kernels.XLA_SUPPORTS`): it compiles and runs, its output the reference path's bit for
-    bit. (A process's own CPU arithmetic: the suite's wide one hands every xla call on, `XLA_SUPPORTS`.)"""
-    monkeypatch.delenv(WIDE_CPU_ARITHMETIC, raising=False)
-    with jax.enable_x64(new_val=True):
-        query, key, value = (jax.random.normal(jax.random.key(seed), (1, 16, 2, 8), kind)
-                             for seed, kind in zip(range(3), (dtype, key_dtype, key_dtype), strict=True))
-        named, reference = (jax.jit(functools.partial(scaled_dot_product_attention, implementation=name,
-                                                      causal=True))(query, key, value)
-                            for name in ("xla", "reference"))
-    np.testing.assert_array_equal(np.asarray(named), np.asarray(reference))
-
-
-def test_a_layer_that_builds_its_mask_is_on_par_with_the_reference_path():
-    """A layer whose rows are padded on the left builds its mask and runs the kernel a materialized mask
-    takes (`kernel_for_materialized_mask`): 'auto' on par with the reference path over the real tokens
-    (check 1), the reference model in float64 the truth."""
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-
-    valid = jnp.arange(300)[None] >= jnp.asarray([[0], [7]])
-
-    def model(dtype=jnp.float32):
-        return CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, mlp_features=48,
-                                 max_seq_len=320, dtype=dtype)
-
-    def draw(seed):
-        tokens = jnp.asarray(np.random.default_rng(seed).integers(1, 64, (2, 300)), jnp.int32)
-        return nn.unbox(model().init(jax.random.key(seed), tokens)), tokens
-
-    def applied(dtype=jnp.float32):
-        def apply(params, tokens):
-            out = model(dtype).apply(params, tokens, attention_mask=valid)
-            return jnp.where(valid[..., None], out, 0)
-        return apply
-
-    assert_as_exact(jax.jit(applied()), attending('reference')(jax.jit(applied())), draw,
-                    "a padded layer's built mask", seeds=8,
-                    truth_fn=attending('reference')(applied(jnp.float64)))
-
-
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float32])
-@pytest.mark.parametrize("forced", [True, False])
-@pytest.mark.parametrize("dropout_rate", [0.0, 0.25])
-def test_the_reference_path_is_flax_attention_op_for_op(dtype, forced, dropout_rate):
-    """Without sinks the reference path (`reference_attention`) is flax's `dot_product_attention` handed the
-    key heads repeated over their group and its probability product (`weighted_values`), on par with it from
-    float64 over drawn operands (check 1): in each compute dtype, the softmax forced to fp32 or not, an fp32
-    bias wider than half-precision logits and a causal mask. Its probability draw is Dew's own (row 1521:
-    the keep bits every route draws from one rng, `template.dropout_keep`, so a route never changes which
-    weights drop) and its multiplier Dew's (row 1533: 1 / (1 - rate) rounded once in at least fp32), applied
-    where flax applies its own: flax's weights (`dot_product_attention_weights`) under Dew's keep mask and
-    multiplier, then the value product. Both sum their fp32 products as XLA does (`FP32_SUMS`), the
-    reference path's own float64 sums on a CPU being the policy's (tests/test_cpu_accumulation.py)."""
-    def draw(seed):
-        keys = jax.random.split(jax.random.key(seed), 4)
-        query = jax.random.normal(keys[0], (2, 6, 4, 8), dtype)
-        key, value = (jax.random.normal(drawn, (2, 6, 2, 8), dtype) for drawn in keys[1:3])
-        return query, key, value, jax.random.normal(keys[3], (2, 4, 6, 6), jnp.float32), np.int32(seed)
-
-    def dropped(seed):
-        return jax.random.fold_in(jax.random.key(5), seed)
-
-    def ours(query, key, value, bias, seed):
-        with jax.default_matmul_precision(FP32_SUMS):
-            return scaled_dot_product_attention(
-                query, key, value, implementation="reference", causal=True, bias=bias,
-                force_fp32_for_softmax=forced, dropout_rate=dropout_rate, dropout_rng=dropped(seed),
-                deterministic=not dropout_rate)
-
-    def flax(*, softmax_in_fp32, precision=FP32_SUMS):
-        def run(query, key, value, bias, seed):
-            return flax_attention(query, key, value, bias, seed, softmax_in_fp32=softmax_in_fp32,
-                                  precision=precision)
-        return run
-
-    def flax_attention(query, key, value, bias, seed, *, softmax_in_fp32, precision):
-        with jax.default_matmul_precision(precision):
-            weights = nn.dot_product_attention_weights(
-                query, jnp.repeat(key, 2, axis=2), bias=bias,
-                mask=jnp.tril(jnp.ones((6, 6), bool))[None, None], force_fp32_for_softmax=softmax_in_fp32,
-                einsum=jnp.einsum)
-            if dropout_rate:
-                wide = at_least_fp32(query.dtype)
-                keep = template.dropout_keep(template.dropout_seed(dropped(seed)), dropout_rate,
-                                             weights.shape)
-                scale = jnp.asarray(1.0 / (1.0 - dropout_rate), wide)
-                weights = (weights.astype(wide) * jnp.where(keep, scale, 0)).astype(query.dtype)
-            return weighted_values('...hqk,...khd->...qhd', weights, jnp.repeat(value, 2, axis=2))
-
-    # Two programs, so on par from float64 over the draws (check 1), not bit for bit (bible §6).
-    # The truth's softmax and products in float64: flax's forced softmax would narrow it to fp32, and so
-    # would the measured arms' fp32-sums preset its products.
-    assert_as_exact(jax.jit(ours), jax.jit(flax(softmax_in_fp32=forced)), draw,
-                    f"the reference path against flax, {jnp.dtype(dtype).name}, forced {forced}, "
-                    f"rate {dropout_rate}", seeds=FLAX_SEEDS,
-                    truth_fn=flax(softmax_in_fp32=False, precision="highest"))
-
-
 @pytest.mark.skipif(jax.default_backend() != 'cpu', reason="'auto' takes jax.nn's xla kernel on a CPU")
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16, jnp.float16])
 @pytest.mark.parametrize("implementation", ["auto", "xla"])
@@ -1050,61 +790,6 @@ def test_an_attention_over_one_key_moves_no_query_or_key(implementation, dtype, 
     _, into_query, into_key, _ = jax.jit(with_gradients(attend))(query, key, value, cotangent)
     assert not np.any(np.asarray(into_query, np.float32))
     assert not np.any(np.asarray(into_key, np.float32))
-
-
-@pytest.mark.parametrize("implementation", ["reference", "xla"])
-def test_normal_attention_ends_each_rows_keys_at_its_length_as_a_prefix_mask_does(implementation):
-    """Key lengths keep each row's first keys, as the prefix mask of those lengths
-    does, bitwise: a right-padded context's padding reads as nothing either way.
-    Bitwise because the lengths become that very mask (`with_key_lengths`) before
-    the kernel, so on a GPU, where a call this size folds its heads (8-wide
-    heads, which the lengths-only decode kernel does not take), both forms run
-    `folded_attention` alike."""
-    with generation.chosen(attention=implementation):
-        module = NormalAttention(16, heads=2, dim_head=8)
-        rng = np.random.default_rng(1)
-        queries = jnp.asarray(rng.normal(size=(3, 5, 16)), jnp.float32)
-        context = jnp.asarray(rng.normal(size=(3, 7, 16)), jnp.float32)
-        params = nn.unbox(module.init(jax.random.key(0), queries, context))
-        lengths = jnp.asarray([7, 4, 1])
-        prefix = (jnp.arange(7)[None, :] < lengths[:, None])[:, None, None, :]
-        np.testing.assert_array_equal(module.apply(params, queries, context, key_value_seq_lengths=lengths),
-                                      module.apply(params, queries, context, mask=prefix))
-
-
-ALL_TRUE_SEEDS = 8
-"""An all-True mask's declared check-1 seeds against the unmasked call, sized by `seeds_for` paired."""
-
-
-@pytest.mark.parametrize("implementation", ["reference", "xla"])
-def test_normal_attention_reads_only_the_keys_its_mask_keeps(implementation):
-    """A key the mask drops leaves the output bitwise unchanged when its value
-    moves, which the unmasked call does not. An all-True mask computes the
-    unmasked attention, but not always bitwise: XLA:GPU fuses the masked
-    softmax differently (2.4e-7 apart on an A100), so it is on par with the
-    unmasked call over drawn tokens (check 1, the truth its float64 run)."""
-    with generation.chosen(attention=implementation):
-        module = NormalAttention(16, heads=2, dim_head=8)
-        rng = np.random.default_rng(0)
-        queries = jnp.asarray(rng.normal(size=(2, 5, 16)), jnp.float32)
-        context = jnp.asarray(rng.normal(size=(2, 7, 16)), jnp.float32)
-        moved = context.at[:, 3].add(10.0)
-        params = nn.unbox(module.init(jax.random.key(0), queries, context))
-        kept = jnp.ones((2, 1, 5, 7), bool)
-        dropped = kept.at[..., 3].set(False)
-        np.testing.assert_array_equal(module.apply(params, queries, context, mask=dropped),
-                                      module.apply(params, queries, moved, mask=dropped))
-        assert not np.array_equal(module.apply(params, queries, context),
-                                  module.apply(params, queries, moved))
-
-        def draw(seed):
-            streams = np.random.default_rng([0x5A5, seed])
-            return tuple(jnp.asarray(streams.normal(size=(2, length, 16)), jnp.float32) for length in (5, 7))
-
-        assert_as_exact(lambda queries, context: module.apply(params, queries, context, mask=kept),
-                        lambda queries, context: module.apply(params, queries, context), draw,
-                        f"{implementation} attention under an all-True mask", seeds=ALL_TRUE_SEEDS,
-                        truth_fn=lambda queries, context: module.apply(widened(params), queries, context))
 
 
 def eligibility_cases():

@@ -736,14 +736,16 @@ def rotated(x, cos, sin, *, axis: int = -1):
     """`x` with each adjacent pair `(2j, 2j + 1)` of its first `2 A` entries along `axis`, the complex number
     `x_2j + i x_2j+1`, multiplied by `cos_j + i sin_j` (`cos`, `sin` `[..., A]`, broadcast against `x`'s pairs
     with `axis` moved last), the rest as given: a turned state's rotation (`Hooks.turns`), RoPE's adjacent
-    pairs' arithmetic (`dew.nn.rope.rotate`), on every pair's row at once."""
+    pairs' arithmetic (`dew.nn.rope.rotate`) as a kernel's body runs it (`kernel`), on every pair's row at
+    once."""
     from dew.nn import rope
 
     moved = jnp.moveaxis(x, axis, -1)
     pairs = cos.shape[-1]
     rows = moved.reshape(-1, moved.shape[-1])
     cos, sin = (jnp.broadcast_to(part, (*moved.shape[:-1], pairs)).reshape(-1, pairs) for part in (cos, sin))
-    return jnp.moveaxis(rope.rotate(rows, cos, sin, pairs="adjacent").reshape(moved.shape), -1, axis)
+    return jnp.moveaxis(rope.rotate(rows, cos, sin, pairs="adjacent", kernel=True).reshape(moved.shape), -1,
+                        axis)
 
 
 def turned(x, turn, *, axis: int = -1):
