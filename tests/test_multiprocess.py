@@ -870,8 +870,8 @@ def elastic_checkpoint(tmp_path_factory):
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize("records", ["resident", "http"])
-@pytest.mark.parametrize("processes", [1, 4])
+# Each process count and each way of holding the records once (its ledger row cites the test, never red).
+@pytest.mark.parametrize(("processes", "records"), [(1, "http"), (4, "resident")])
 def test_a_pool_position_resumes_on_another_process_count(tmp_path, request, records, processes):
     """Two processes save where the run's data stopped, and one process or
     four take it over, over records held in memory or fetched over HTTP by

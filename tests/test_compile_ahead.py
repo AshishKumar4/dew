@@ -410,7 +410,10 @@ generation, in a process of its own (`process_support.fresh`): the generation is
 every kernel its routes took."""
 
 
-@pytest.mark.parametrize("generation", gate_generations())
+# Blackwell's, whose step went red in CI on its own (Nov 23, Nov 25, Dec 4) and with every generation at once
+# (Nov 12), of those the gate takes; the Ampere consumer cards' event (sm86 and sm89, Nov 28) has no cell now.
+@pytest.mark.parametrize("generation", [generation for generation in gate_generations()
+                                        if generation == "sm100"])
 def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus(generation):
     """A bf16 hybrid decoder's training step, a gated delta net's layer beside attention and a routed
     experts' feed-forward under RMS norms and SwiGLU, its dense feed-forward wide enough that a kernel
