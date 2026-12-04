@@ -269,7 +269,7 @@ print(json.dumps({"digest": dew._code.code_digest("dew.communicators"),
 def test_closures_of_two_trees_kept_in_one_directory_each_serve_their_own(tmp_path):
     """Two trees whose closures differ (a module of the closure edited, as two commits run side by side)
     keep their closures in one shared directory side by side, and a start of the first after the second's
-    reads its own, walking nothing."""
+    reads its own, walking nothing and touching none (each record's modification time its publication's)."""
     tree = tmp_path / "src"
     for name in ("dew", "_dew_torch"):
         shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
@@ -284,9 +284,11 @@ def test_closures_of_two_trees_kept_in_one_directory_each_serve_their_own(tmp_pa
     communicators.write_text(written + "\n# another commit's edit\n")
     other = run("walk")
     communicators.write_text(written)
+    published = {path.name: path.stat().st_mtime_ns for path in (tmp_path / "shared").iterdir()}
     again = run("read")
-    assert len(list((tmp_path / "shared").iterdir())) == 2 and other["digest"] != first["digest"]
+    assert len(published) == 2 and other["digest"] != first["digest"]
     assert again["digest"] == first["digest"]
+    assert {path.name: path.stat().st_mtime_ns for path in (tmp_path / "shared").iterdir()} == published
 
 
 def test_a_closure_kept_in_the_shared_directory_serves_a_process_of_another_cache(tmp_path):
