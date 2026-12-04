@@ -58,7 +58,6 @@ from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue
 from .templates.product import Product, eight
 
 
-
 @dataclasses.dataclass(frozen=True)
 class GroupedCase:
     """A grouped product as the grouped selector reads it (`GROUPED`): whether the kernels run on its target
