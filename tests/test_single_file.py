@@ -36,12 +36,15 @@ def _assert_converted(converted: Path, expected: dict[str, dict[str, str]]) -> N
         # transformers 5.6 dropped CLIPTextModel's `text_model.` level, so a name compares without it. CLIP's
         # position_ids is a buffer rebuilt from the config, not a weight: a released file may store it and
         # diffusers' state dict lists it whether or not it does.
-        ours = {name.removeprefix("text_model."):
-                hashlib.sha256(np.ascontiguousarray(value).tobytes()).hexdigest() + f":torch.{value.dtype.name}"
+        ours = {name.removeprefix("text_model."): _digest(value)
                 for name, value in tensors.items() if not name.endswith("position_ids")}
         theirs = {name.removeprefix("text_model."): digest for name, digest in digests.items()
                   if not name.endswith("position_ids")}
         assert ours == theirs, component
+
+
+def _digest(value: np.ndarray) -> str:
+    return hashlib.sha256(np.ascontiguousarray(value).tobytes()).hexdigest() + f":torch.{value.dtype.name}"
 
 
 def _bfl_names(width: int, config: dict[str, object]) -> dict[str, tuple[int, ...]]:
@@ -49,11 +52,14 @@ def _bfl_names(width: int, config: dict[str, object]) -> dict[str, tuple[int, ..
     mlp, head = 4 * width, int(config["attention_head_dim"])
     linear = {
         "time_in.in_layer": (width, 256), "time_in.out_layer": (width, width),
-        "vector_in.in_layer": (width, int(config["pooled_projection_dim"])), "vector_in.out_layer": (width, width),
+        "vector_in.in_layer": (width, int(config["pooled_projection_dim"])),
+        "vector_in.out_layer": (width, width),
         "guidance_in.in_layer": (width, 256), "guidance_in.out_layer": (width, width),
         "txt_in": (width, int(config["joint_attention_dim"])), "img_in": (width, int(config["in_channels"])),
-        "single_blocks.0.modulation.lin": (3 * width, width), "single_blocks.0.linear1": (3 * width + mlp, width),
-        "single_blocks.0.linear2": (width, width + mlp), "final_layer.linear": (int(config["in_channels"]), width),
+        "single_blocks.0.modulation.lin": (3 * width, width),
+        "single_blocks.0.linear1": (3 * width + mlp, width),
+        "single_blocks.0.linear2": (width, width + mlp),
+        "final_layer.linear": (int(config["in_channels"]), width),
         "final_layer.adaLN_modulation.1": (2 * width, width),
     }
     norms = ["single_blocks.0.norm.query_norm.scale", "single_blocks.0.norm.key_norm.scale"]
@@ -88,8 +94,8 @@ def _flux(tmp_path: Path) -> tuple[Path, dict[str, dict[str, str]]]:
     expected = FluxTransformer2DModel.from_single_file(
         repo / "flux1.safetensors", config=str(repo), subfolder="transformer", torch_dtype=torch.bfloat16)
     return repo, {"transformer": {
-        name: hashlib.sha256(value.reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest() + f":{value.dtype}"
-        for name, value in expected.state_dict().items()}}
+        name: hashlib.sha256(value.reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest()
+        + f":{value.dtype}" for name, value in expected.state_dict().items()}}
 
 
 @pytest.mark.parametrize("kind", ["sd", "sdxl", "flux", pytest.param("released", marks=pytest.mark.network)])
