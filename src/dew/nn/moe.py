@@ -214,7 +214,7 @@ def expert_softmax(logits: jax.Array) -> jax.Array:
     """The softmax over the experts, the last axis: each exponential over their sum, the sum rounded once
     (`compensated_sum`) and divided by IEEE division (`divided`). A float32 sum of the exponentials in one
     running order left a softmax router's weights 1.74 times as far from float64 as torch's softmax, whose
-    vectorized sum rounds less, over vLLM's grouped_topk (tests/test_router_source.py's `softmax`); summed
+    vectorized sum rounds less, over vLLM's grouped_topk; summed
     so, 0.66 times. Differentiated as a softmax is (`categorical.tangent_at_logits`), as PyTorch's softmax
     backward takes it, never through its division, whose derivatives were most of a sparse decoder's
     programs (row 12805: 258k of the 376k operations its test's programs held)."""

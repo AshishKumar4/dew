@@ -344,8 +344,7 @@ def test_multihost_flow_rollout_reassembles_owned_groups(tmp_path):
                                       expected_advantages.astype(np.float32))
         np.testing.assert_array_equal(report["global_rewards"], raw_callback.astype(np.float32))
         # The reassembled batch rescores as the one process's does, and keeps its recorded densities;
-        # the one process's rescoring and recording of this model and process are check 1's, against
-        # the authors' Gaussian (test_flow_rollout_groups_rewards_selects_steps_and_preserves_likelihoods).
+        # each process's own, compared exactly.
         for name in ("global_scores", "global_old_log_probs"):
             np.testing.assert_array_equal(report[name], baseline[name])
         assert report["updates"] == 1 and report["parameter_change"] > 0
