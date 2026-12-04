@@ -573,6 +573,9 @@ class _Chosen:
     written: jcore.Jaxpr | None = dataclasses.field(default=None, hash=False, compare=False)
     shaped: bool = dataclasses.field(default=True, hash=False, compare=False)
     """Whether its table keys it by shapes and dtypes, else by dtypes alone (`_generated.Forms.shaped`)."""
+    ranked: bool = dataclasses.field(default=True, hash=False, compare=False)
+    """Whether a dtypes key holds its operands' ranks, else the form runs at every rank
+    (`_generated.Forms.ranked`)."""
 
 
 def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
@@ -589,7 +592,26 @@ def _tangent_chosen(qualified: str, form: TangentForm) -> list[_Chosen]:
     for case, primals in enumerate(form.cases.operands):
         with jax.enable_x64(new_val=any(np.dtype(primal.dtype) == np.float64 for primal in primals)):
             found += _tangent_case(qualified, form, case, primals, signatures, made)
-    return found
+    return _rank_free(qualified, found) if form.layout == "rows" else found
+
+
+def _rank_free(qualified: str, found: Sequence[_Chosen]) -> list[_Chosen]:
+    """A rows tangent's forms, one a policy, target and dtypes whatever its rank (`_generated.Forms.ranked`):
+    its cases' forms, each printed over its operands' rank (`printed.formed`'s `rows`: a parameter printed so
+    is its rank's own value there), one text at every declared rank, which then runs at any. Forms that differ
+    by rank are refused: a table of ranks would refuse the next one a call reaches."""
+    kept: dict[tuple, _Chosen] = {}
+    for chosen in found:
+        group = chosen.policy, chosen.target, _generated.dtypes_of(chosen.operands, ranked=False)
+        first = kept.setdefault(group, dataclasses.replace(chosen, ranked=False))
+        if _rendered_body(first.body) != _rendered_body(chosen.body):
+            raise ValueError(f"{qualified}: its rows forms at {chosen.policy}, {chosen.target} differ by "
+                             f"rank (cases {first.case} and {chosen.case}); one form runs every rank")
+    return list(kept.values())
+
+
+def _rendered_body(body: str | printed.Body) -> str:
+    return body.render("form") if isinstance(body, printed.Body) else body
 
 
 def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatures: set,
@@ -606,8 +628,9 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
             made[held.key(policy)] = tangents_sliced(candidate.function, held.count)
             # A body of bindings (`printed.formed`), a compensated one's sums kept as pairs, whose spans the
             # module's other forms share factor into helpers (`_component_sharing`).
+            rows = form.layout == "rows"
             text, _ = printed.formed(closed, compensated=candidate.compensated, borrow_shapes=True,
-                                     borrow_placement=True)
+                                     borrow_placement=True, rows=rows)
             printed.held(printed.loaded(text.render("form"), "form"), closed)
             found.append(_Chosen(held.name, policy, target, case, held.operands, text,
                                  len(closed.jaxpr.outvars) == 1, shaped=False))
@@ -1063,8 +1086,8 @@ def _written(module: str, chosen: Sequence[_Chosen], names: Sequence[str], emitt
         single = own[0].single
         policy, target = own[0].policy, own[0].target
         table = _generated.table_name(name)
-        shaped = own[0].shaped
-        keyed = case_of if shaped else _generated.dtypes_of
+        shaped, ranked = own[0].shaped, own[0].ranked
+        keyed = case_of if shaped else functools.partial(_generated.dtypes_of, ranked=ranked)
         body += ["", "", f"{table} = _generated.Forms(single={single}, cases={{"]
         for found in own:
             operands = _runs(repr(operand) for operand in keyed(found.operands))
@@ -1079,7 +1102,8 @@ def _written(module: str, chosen: Sequence[_Chosen], names: Sequence[str], emitt
                 args = [str(binding.callee), *(f"{key}={printed.expression(value)}"
                                                for key, value in binding.keywords)]
                 body += printed.wrapped("        functools.partial(", args, "),")
-        body += ["}" + ("" if shaped else ", shaped=False") + ")", "", "",
+        keys = ("" if shaped else ", shaped=False") + ("" if ranked else ", ranked=False")
+        body += ["}" + keys + ")", "", "",
                  f"def {name}(*operands, policy: str = {policy!r}, target: str = {target!r}):",
                  f'    """{name}\'s generated form for `policy` and `target` at its operands\' case."""',
                  f"    return _generated.call({table}, operands, policy, target)"]
