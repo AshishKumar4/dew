@@ -1175,4 +1175,29 @@ def test_a_call_inside_a_map_holding_an_axis_manual_selects_its_kernel():
 """RWKV6's recorded sites (`fla_sites.RWKV6`): its recurrence in bf16 and fp32, one sequence and packed."""
 
 
+def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
+    """A token's read through the portable scan's scalar replay (`scan._replay_step`) where the reader times
+    its decay is past fp32's subnormals (a query of 2^-100 against a decay of e^-80) and the state rescues it
+    (2^100): the output and the log decay's cotangent are normal, exactly sixteen and 128 times fp32's e^-80
+    (every product a power of two times it), as a read of the decayed state forms them (a decay moved onto
+    the reader underflowed both to 0)."""
+    from types import SimpleNamespace
 
+    from dew.algebra import scan
+
+    q = jnp.full((16,), 2. ** -100, jnp.float32)
+    state = jnp.full((16, 8), 2. ** 100, jnp.float32)
+    d_out = jnp.ones((8,), jnp.float32)
+    zero_k, zero_v = jnp.zeros_like(q), jnp.zeros_like(d_out)
+    affine = SimpleNamespace(before=False, per_key=False, values_read=False, reader_scale=1., correction=None)
+
+    def read(g):
+        factor = jnp.broadcast_to(jnp.exp(g), q.shape)
+        _, out = scan._replay_step(state, zero_k, zero_v, jnp.asarray(0., state.dtype), zero_k, None, None,
+                                   factor, factor[:, None], affine, split_read=False, readout=(q, zero_v))
+        return out
+
+    out, pull = jax.vjp(read, jnp.asarray(-80., jnp.float32))
+    unit = np.asarray(jnp.exp(jnp.float32(-80.)))  # the replay's own exp
+    np.testing.assert_array_equal(np.asarray(out), np.full((8,), 16 * unit, np.float32))
+    np.testing.assert_array_equal(np.asarray(pull(d_out)[0]), np.float32(128 * unit))
