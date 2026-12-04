@@ -714,6 +714,10 @@ class GpuTarget:
     """The L2 cache's bytes, which a launch whose operands are re-read across its programs (a split
     contraction's) holds its re-read footprint against: the datasheet's, where NVIDIA's tuning guide states
     it, else unknown; a real device's own (`runtime_facts`)."""
+    l2_partitions: int | None = None
+    """The partitions its L2 (`l2_bytes`) is split into, each caching for the multiprocessors attached to it
+    (a GA100's two, the Ampere architecture whitepaper's "L2 cache partitions"), so the L2 a partition's
+    programs keep is its share, whatever the part's own L2 (`runtime_facts`); None where unmeasured."""
     measured: Mapping[str, Measured] = dataclasses.field(default_factory=dict, hash=False)
     clocked: Mapping[str, Clocked] = dataclasses.field(default_factory=dict, hash=False)
     int8_triton_gemm: bool = False
@@ -1002,6 +1006,7 @@ TARGETS = {target.generation: target for target in (
               memory_bandwidth=1555e9, memory=40 * 10 ** 9, triton_gemm_fusions=False,
               # The Ampere Tuning Guide's "Increased L2 Capacity": A100's 40 MB.
               l2_bytes=40 * 2 ** 20,
+              l2_partitions=2,
               # An A100-SXM4-40GB's steps, its 80 GB part's alike (one GA100 at one 1410 MHz boost): on
               # XLA's path a loop iteration, 5.96 us (FS-STEP-SECONDS1-a100, its one-element loop's slope over
               # 64 to 1024 iterations, 0.4% from the line); in-kernel a dependent lane reduction's 225.3 ns
@@ -1794,8 +1799,8 @@ def _held_still(forward: Callable, portable: Callable, kind: TangentKind) -> Cal
     attached = contracted("test_an_embedding_lookup_holds_every_order")(
         declared_tangent(kind, holding, tangent))
 
-    def run(*operands):
-        output, saved = forward(*jax.lax.stop_gradient(operands))
+    def run(*operands, **options):
+        output, saved = forward(*jax.lax.stop_gradient(operands), **options)
         return attached(output, *operands), saved
 
     return run
@@ -1836,7 +1841,8 @@ def _perturbed_tangent(portable: Callable, operands, live: Sequence[bool], movin
 def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *, kind: TangentKind,
                    live_cotangents: bool = False, zero_cotangents: bool = False,
                    primal: Callable | None = None, nested: bool = True,
-                   unread: tuple[int, ...] = (), traced: bool = False) -> Callable:
+                   unread: tuple[int, ...] = (), traced: bool = False, live_forward: bool = False
+                   ) -> Callable:
     """A fused kernel as one function of its operands, differentiated at every order through
     `portable`, the same arithmetic in XLA, while every level of it runs the kernels.
     `forward(*operands)` gives the kernel's output and what its backward reads (`saved`, a tree of
@@ -1853,21 +1859,22 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     the caller's `kind` (`dew.nn.derivatives.declared_tangent`), which the algebra pass reads: a kernel's
     glue (`KernelGlue`), a rule its numerics need as written (`Protected`) or algebra's own (`Algebra`).
 
-    With `live_cotangents`, `backward(saved, operands, cotangent, live)` gives the cotangents of the
-    operands at the indices `live` alone, those a reverse pass differentiates, so a frozen operand's
-    cotangent is never formed. With `zero_cotangents`, an output no reverse pass reaches (its cotangent a
-    symbolic zero) reaches `backward` as None, so a kernel forms nothing for it (an output another product
-    reads in place of its derivative, `gemm`'s `applied`); a higher order's pullback reads zeros there. The
-    operands at `unread` positions, which no derivative reads (`portable` and `backward` alike: a value only
-    the forward multiplies, `gemm`'s `applied`), are no residual of the derivative: it holds each as an empty
-    array of its dtype, so a remat policy that saves the other operands recomputes nothing to form it.
-    `primal(*operands)` gives the output where no derivative is taken (a kernel that saves nothing),
-    `forward`'s where None. Without `nested`, a derivative's level runs `forward` on its operands held
-    still (`_held_still`), not as a custom JVP of its own: a value it names (`checkpoint_name`) is a
-    residual a remat policy can keep, and no order differentiates the kernels' forward, whose custom VJP
-    takes none (what it saves reaches `pulled` alone, whose tangent reads the operands': a jvp of a
-    gradient through a named kernel reached Mosaic GPU's call, row 2655). With `traced`, orders past the
-    first differentiate `forward` and `backward` as written (row 8656: the turned rule's crossing form)."""
+    With `live_cotangents`, `backward(saved, operands, cotangent, live)` gives the cotangents of the operands
+    at the indices `live` alone, those a reverse pass differentiates, so a frozen operand's cotangent is never
+    formed; with `live_forward` (not `nested`) `forward(*operands, live=live)` is told that tuple, `saved` may
+    depend on it and `backward` reads it with it. With `zero_cotangents`, an output no reverse pass reaches
+    (its cotangent a symbolic zero) reaches `backward` as None, so a kernel forms nothing for it (an output
+    another product reads in place of its derivative, `gemm`'s `applied`); a higher order's pullback reads
+    zeros there. The operands at `unread` positions, which no derivative reads (`portable` and `backward`
+    alike: a value only the forward multiplies, `gemm`'s `applied`), are no residual of the derivative: it
+    holds each as an empty array of its dtype, so a remat policy that saves the other operands recomputes
+    nothing to form it. `primal(*operands)` gives the output where no derivative is taken (a kernel that saves
+    nothing), `forward`'s where None. Without `nested`, a derivative's level runs `forward` on its operands
+    held still (`_held_still`), not as a custom JVP of its own: a value it names (`checkpoint_name`) is a
+    residual a remat policy can keep, and no order differentiates the kernels' forward, whose custom VJP takes
+    none (what it saves reaches `pulled` alone, whose tangent reads the operands': a jvp of a gradient through
+    a named kernel reached Mosaic GPU's call, row 2655). With `traced`, orders past the first differentiate
+    `forward` and `backward` as written (row 8656: the turned rule's crossing form)."""
     import jax
     import jax.numpy as jnp
     from jax.custom_derivatives import SymbolicZero, zero_from_primal
@@ -1908,11 +1915,11 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     level = forward if traced else produced if nested else _held_still(forward, portable, kind)
 
     def bounded_jvp(primals, tangents):
-        output, saved = level(*primals)
         # Only the perturbed operands are the linear map's: its transpose takes no known zero.
         directions = jax.tree.leaves(tangents, is_leaf=lambda leaf: isinstance(leaf, SymbolicZero))
         live = [index for index, direction in enumerate(directions)
                 if not isinstance(direction, SymbolicZero)]
+        output, saved = (functools.partial(level, live=tuple(live)) if live_forward else level)(*primals)
         if not live:
             return output, zero_from_primal(output)
 

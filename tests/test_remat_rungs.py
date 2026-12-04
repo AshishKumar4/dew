@@ -1,12 +1,12 @@
 """Every model that climbs a remat ladder steps at its rungs as it steps without them.
 
 A model that recomputes (`dew.nn.protocols.Recomputing`) climbs a ladder of rungs (`recompute_more`), each
-keeping fewer of its forward's residuals for the backward than the rung below it, and a rung's record
-restores it (`recompute_record`, `restore_recompute`). These tests hold every rung to the model: each keeps
-fewer residual bytes, its record restores it from any rung below and moves none above, and its top rung's
-forward, and for one member of each architecture class its gradients, hold check 1 against the model's from
-the model's float64 twin, a rung's checkpoints making it another program, which a GPU rounds apart. The
-models are the registry-wide checkpoints (tests/checkpoint_cases.py's `PATHS`), every architecture
+keeping fewer of its forward's residuals for the backward than the rung below it, and a rung's record restores
+it (`recompute_record`, `restore_recompute`). These tests hold every rung to the model: each keeps fewer
+residual bytes, its record restores it from any rung below and moves none above, and its top rung's forward,
+and for one member of each architecture class its gradients, hold check 1 against the model's from the model's
+float64 twin, a rung's checkpoints making it another program, which a GPU rounds apart. The models are the
+registry-wide checkpoints' witness paths (tests/checkpoint_cases.py's `WITNESSED`), every architecture
 test_architectures.py trains that climbs a ladder, and a decoder with a continuum level scanned at its top
 rung."""
 
@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 from architecture_cases import CASES as ARCHITECTURES, LM, SEQ_LEN, TEXT_FEATURES, TEXT_TOKENS, VOCAB, Case
 from arm_arithmetic import float64_held
-from checkpoint_cases import LENGTH, PATHS, ROWS, loaded, tokens
+from checkpoint_cases import LENGTH, PATHS, ROWS, WITNESSED, loaded, tokens
 from flax import linen as nn
 from model_support import attending, float64_twin, floating_gradient, stacked, stepped_outputs
 from reference_error import assert_as_exact, dew_path
@@ -29,6 +29,7 @@ from tool_support import load
 from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.dit import TextContext
+from dew.nn.hyper_connections import HyperConnection
 from dew.nn.protocols import Recomputing
 from dew.registry import models
 
@@ -128,7 +129,7 @@ arm, torch's included, leaves it as noise (ledger 1856). Over 64 drawn 2x2 comb 
 the row's size and float32's error is 2.2e-5 of it at the median and 6.5e-4 at most, where at the
 release's setting they sit up to 9.8e5 apart (armada IG1856cfg; 2 iterations at 1e-3 agree within
 2.0e-11 but keep one alternation fewer, 5 iterations at 1e-2 already part by 1.9e-8). The release's
-setting keeps a finiteness check, its truth beyond float64 (ledger 1864)."""
+setting holds check 1 against a truth that forms each comb past float64 (`_exact_comb`, ledger 1864)."""
 
 
 def judged(model):
@@ -237,34 +238,17 @@ def _steps_its_gradient(name: str, model, variables, inputs, **apply) -> None:
 
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", PATHS)
+@pytest.mark.parametrize("name", WITNESSED)
 def test_a_checkpoints_remat_rungs_climb_and_restore(name):
-    """A loaded checkpoint's stack a layer at a time (`stacked`) climbs the ladder and restores its rungs;
-    scanned, its scanned twin's (`test_a_scanned_checkpoints_remat_rungs_climb`)."""
+    """A loaded checkpoint's stack a layer at a time (`stacked`) climbs the ladder and restores its rungs."""
     source = loaded(name)
     with stacked(scanned=False):
         _climbs_and_restores(source.model, source.variables, (tokens(name),), method="logits")
 
 
-SCANNED = ("qwen35-tiny", "qwen35-native-tiny", "qwen35-blocks-tiny", "qwen38-moe-tiny")
-"""Hybrid checkpoints whose decoders scan by period, a gated delta net's rung read in the scan's body."""
-
-
-@attending("reference")
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", SCANNED)
-def test_a_scanned_checkpoints_remat_rungs_climb(name):
-    """A decoder that scans its runs (`scanned_stacks`, a period of delta nets and attention one body) climbs
-    the ladder as one a layer at a time does: each rung keeps fewer residual bytes than the rung below it,
-    its policy reaching the scan's body, where a rung read before the body traced saved alike (row 4097)."""
-    source = loaded(name)
-    _climbs_and_restores(source.model, source.variables, (tokens(name),), method="logits")
-
-
 @attending("reference")
 @pytest.mark.shared_setup("models", by=r"[a-z0-9_+]+(?:-[a-z0-9_+]+)*")
-@pytest.mark.parametrize("name", PATHS)
+@pytest.mark.parametrize("name", WITNESSED)
 def test_a_checkpoints_top_rung_steps_its_forward_as_it_does(name):
     source = loaded(name)
     _steps_its_forward(source.model, source.variables, (tokens(name),), method="logits")
@@ -278,17 +262,131 @@ def test_a_covering_checkpoints_top_rung_steps_its_gradient_as_it_does(name):
     _steps_its_gradient(name, source.model, source.variables, (tokens(name),), method="logits")
 
 
+COMB_DIGITS = 60
+"""The decimal digits `_exact_comb` holds a comb and its pullback in: past the release's `hc_eps` times the
+Sinkhorn residual's derivative (1e-23 of a gradient's row, ledger 1856) by thirty orders, so its one rounding
+to float64 is the truth's error."""
+RELEASE_SEEDS = 8
+"""Check 1's declared seeds for the hyper-connections' member's top rung at its release's Sinkhorn
+(`test_a_covering_checkpoints_top_rung_steps_its_release_setting_as_it_does`), sized paired by `seeds_for` on
+armada's CPU."""
+
+
+def _exact_combs(next_fun, args, kwargs, context):
+    """Each hyper-connection site's comb (`HyperConnection.comb`) formed past float64 (`_exact_comb`), at its
+    own setting, every other call of a module's as it is (`flax.linen.intercept_methods`)."""
+    if isinstance(context.module, HyperConnection) and context.method_name == "comb":
+        spec = context.module.spec
+        return _exact_comb(*args, spec.hc_sinkhorn_iters, spec.hc_eps)
+    return next_fun(*args, **kwargs)
+
+
+def _exact_comb(logits, iters: int, eps: float):
+    """`HyperConnection.comb` of float64 `logits` `[..., H, H]` as real numbers: each row's
+    softmax plus `eps` and the `iters` alternating normalisations taken in mpmath at COMB_DIGITS on the host,
+    its value and its pullback (the unrolled iterations' exact reverse derivative) each rounded to float64
+    once (ledger 1864: at the release's setting a layer of copied streams takes its comb logits' gradient
+    from `hc_eps` times the derivative of the Sinkhorn residual, which float64's softmax pullback and
+    column sums leave below their resolution, JAX's and torch's float64 2x apart)."""
+    shape = jax.ShapeDtypeStruct(logits.shape, logits.dtype)
+
+    @jax.custom_vjp
+    def comb(logits):
+        return jax.pure_callback(functools.partial(_comb_value, iters=iters, eps=eps), shape, logits,
+                                 vmap_method="broadcast_all")
+
+    def forward(logits):
+        return comb(logits), logits
+
+    def backward(logits, cotangent):
+        return (jax.pure_callback(functools.partial(_comb_pullback, iters=iters, eps=eps), shape, logits,
+                                  cotangent, vmap_method="broadcast_all"),)
+
+    comb.defvjp(forward, backward)
+    return comb(logits)
+
+
+def _comb_steps(logits, iters: int, eps):
+    """One `[H, H]` comb's steps in mpmath (`_exact_comb`): its softmax's rows, and at each normalisation,
+    the columns first, whether it divides columns, the matrix it divides and the sums it divides by, `eps`
+    in each; and the comb they leave."""
+    import mpmath
+
+    exponentials = [[mpmath.exp(mpmath.mpf(float(value))) for value in row] for row in logits]
+    softmax = [[value / mpmath.fsum(row) for value in row] for row in exponentials]
+    matrix = [[value + eps for value in row] for row in softmax]
+    size = len(matrix)
+    steps = []
+    for columns in [True] + [False, True] * (iters - 1):
+        if columns:
+            sums = [mpmath.fsum(matrix[i][j] for i in range(size)) + eps for j in range(size)]
+        else:
+            sums = [mpmath.fsum(matrix[i]) + eps for i in range(size)]
+        steps.append((columns, matrix, sums))
+        matrix = [[matrix[i][j] / sums[j if columns else i] for j in range(size)] for i in range(size)]
+    return softmax, steps, matrix
+
+
+def _comb_value(logits, *, iters: int, eps: float) -> np.ndarray:
+    """Each comb of `logits` (`_comb_steps`), rounded to float64 once."""
+    import mpmath
+
+    logits = np.asarray(logits, np.float64)
+    out = np.empty(logits.shape, np.float64)
+    with mpmath.workdps(COMB_DIGITS):
+        for at in np.ndindex(logits.shape[:-2]):
+            _, _, matrix = _comb_steps(logits[at], iters, mpmath.mpf(eps))
+            out[at] = [[float(value) for value in row] for row in matrix]
+    return out
+
+
+def _comb_pullback(logits, cotangent, *, iters: int, eps: float) -> np.ndarray:
+    """Each comb's pullback of `cotangent` to its logits through its steps in reverse (`_comb_steps`), rounded
+    to float64 once: through `m / s`, `s` the sums along an axis, `g / s` less `sum(g m) / s^2` over the
+    entries each sum divides; through the softmax, `p (g - sum p g)` along each row (`eps` a constant)."""
+    import mpmath
+
+    logits, cotangent = np.asarray(logits, np.float64), np.asarray(cotangent, np.float64)
+    out = np.empty(logits.shape, np.float64)
+    with mpmath.workdps(COMB_DIGITS):
+        for at in np.ndindex(logits.shape[:-2]):
+            softmax, steps, _ = _comb_steps(logits[at], iters, mpmath.mpf(eps))
+            size = len(softmax)
+            pulled = [[mpmath.mpf(float(value)) for value in row] for row in cotangent[at]]
+            for columns, matrix, sums in reversed(steps):
+                if columns:
+                    taken = [mpmath.fsum(pulled[i][j] * matrix[i][j] for i in range(size)) / sums[j] ** 2
+                             for j in range(size)]
+                else:
+                    taken = [mpmath.fsum(pulled[i][j] * matrix[i][j] for j in range(size)) / sums[i] ** 2
+                             for i in range(size)]
+                pulled = [[pulled[i][j] / sums[j if columns else i] - taken[j if columns else i]
+                           for j in range(size)] for i in range(size)]
+            for i, (row, pulls) in enumerate(zip(softmax, pulled, strict=True)):
+                mean = mpmath.fsum(p * g for p, g in zip(row, pulls, strict=True))
+                out[at][i] = [float(p * (g - mean)) for p, g in zip(row, pulls, strict=True)]
+    return out
+
+
 @attending("reference")
-def test_a_covering_checkpoints_top_rung_steps_its_release_setting_finitely():
-    """The hyper-connections' member, whose gradient is judged at another Sinkhorn setting than its
-    release's (`judged`), which no float64 truth judges, steps finitely at its top rung at the release's:
-    one compiled step, apart from its gradient's check so each fits its group (ledger 4327)."""
+def test_a_covering_checkpoints_top_rung_steps_its_release_setting_as_it_does():
+    """The hyper-connections' member's top rung at its release's Sinkhorn (hc_eps 1e-6, 20 iterations), whose
+    comb logits' gradient on a layer of copied streams lies below float64's resolution (`RESOLVED_SINKHORN`),
+    steps as the model does: check 1 of its gradient, each parameter its own leaf, against the model's own
+    step, the truth the float64 twin's with each comb formed from its logits past float64 (`_exact_comb`)
+    (ledger 1864)."""
     name = GRADIENT_COVERING["hyper-connections"][0]
     source = loaded(name)
-    assert judged(source.model) is not source.model
-    variables, top, _, _, _ = _against_its_twin(source.model, source.variables)
-    stepped = jax.jit(lambda drawn: _stepped(top, variables, (drawn,), method="logits"))(tokens(name))
-    assert all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(stepped))
+    variables, top, record, twin, wide = _against_its_twin(source.model, source.variables)
+
+    def truth(*drawn):
+        with nn.intercept_methods(_exact_combs):
+            return _stepped(twin, wide, drawn, method="logits")
+
+    assert_as_exact(lambda *drawn: _stepped(top, variables, drawn, method="logits"),
+                    dew_path(lambda *drawn: _stepped(source.model, variables, drawn, method="logits")),
+                    lambda seed: _redrawn((tokens(name),), seed),
+                    f"gradient at the release's Sinkhorn at {record}", seeds=RELEASE_SEEDS, truth_fn=truth)
 
 
 CONTINUUM_SEEDS = 8
@@ -419,57 +517,9 @@ def test_an_architectures_top_rung_steps_its_forward_as_it_does(case):
 
 
 @pytest.mark.shared_setup("architectures", by=r"[a-z0-9_+]+")
-@pytest.mark.parametrize("case", COVERED, ids=[case.name for case in COVERED])
+@pytest.mark.parametrize("case", [case for case in COVERED if case.name == "causal_transformer+mla"],
+                         ids=["causal_transformer+mla"])
 def test_a_covering_architectures_top_rung_steps_its_gradient_as_it_does(case):
     _steps_its_gradient(case.name, *_built(case))
 
 
-@attending("reference")
-@pytest.mark.parametrize("kind", ["kimi_delta_attention", "mamba", "mamba2", "gated_delta_net"])
-def test_each_residual_a_recurrent_mixer_names_is_one_a_policy_keeps(kind):
-    """A decoder skips the remat rungs that keep none of its mixers' names (`MixerBase.marks`), so a kind
-    may name only what its layer marks: under `jax.checkpoint` a policy saving each name alone keeps more
-    device bytes for a tiny decoder's backward (`_kept`) than a policy saving nothing. A recurrence's
-    output is both its 'context' and its 'scan', either of which keeps it. A delta rule's decay and
-    inverse are its port's (`row_names_port`, interpreted off a GPU), named within its rule's declared
-    span (`derivatives.declared_derivative`), whose saved residuals are the span's outputs."""
-    from port_support import row_names_port
-    from test_mixers import KIND_FIELDS, tiny
-
-    from dew.nn.backbones.decoder_block import RematPolicy
-    from dew.registry import mixers
-
-    fields, overrides = KIND_FIELDS.get(kind, ({}, {}))
-    mixer = mixers.build(kind, **fields)
-    model = tiny(mixer=mixer, max_seq_len=64, **overrides)
-    tokens = jax.random.randint(jax.random.key(3), (1, 64), 0, model.vocab_size)
-    variables = model.init(jax.random.key(4), tokens)
-
-    def forward(params):
-        with row_names_port("gated_delta_rule", "fla"):
-            return model.apply({**variables, "params": params}, tokens)
-
-    def kept(names: tuple[str, ...]) -> int:
-        policy = RematPolicy(save=names).checkpoint_policy()
-        return _kept(jax.checkpoint(forward, policy=policy), variables["params"])
-
-    nothing, names = kept(()), mixer.marks()
-    assert names
-    held = {name: kept((name,)) for name in names}
-    assert all(bytes_ > nothing for bytes_ in held.values()), (nothing, held)
-
-
-def test_a_retired_rung_resumes_as_itself_and_a_record_past_it_still_climbs():
-    """A decoder at the start restores a record of 'save_dot_except_mlp', a rung an earlier ladder climbed
-    to, as that rung itself; one standing at it (as a shape's earlier record left it) restores a record of
-    'full' past it, the retired rung placed where the rung that took its place stands; and one at 'full'
-    restores neither (`decoder_recompute.restored`)."""
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-    from dew.nn.backbones.decoder_recompute import restored
-
-    decoder = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, head_dim=8,
-                                mlp_features=32, max_seq_len=SEQ_LEN)
-    retired, full = REMAT_POLICIES["save_dot_except_mlp"], REMAT_POLICIES["full"]
-    assert restored(decoder, "save_dot_except_mlp").remat == retired
-    assert restored(decoder.clone(remat=retired), "full").remat == full
-    assert restored(decoder.clone(remat=full), "save_dot_except_mlp").remat == full

@@ -34,8 +34,8 @@ from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _facts, _stated, algebra, communicators
-from dew._devices import deviceless, xla_flag
-from dew._facts import Facts, stated, traced_fact
+from dew._devices import deviceless, run_flag
+from dew._facts import Facts, stated
 from dew._stated import Unestablished
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.nested import staged
@@ -76,13 +76,32 @@ def compiler_options() -> dict[str, Option]:
     """The XLA options a program Dew compiles takes beyond its target's (`report.targeted`, where a GEMM's
     backend is chosen from the program's own dots and the device it compiles for), for its
     `jax.jit(..., compiler_options=)`: those `compiled_with` holds open, each but those the run's
-    XLA_FLAGS sets itself. JAX takes compiler options on a program's outermost jit alone, so a module's
-    own jitted method runs under the options of the program that calls it. It reads no device: a process
-    may form a program's options before it joins its peers (`jax.distributed.initialize`)."""
-    options: dict[str, Option] = {}
-    for opened in _COMPILED_WITH.get():
-        options.update({name: value for name, value in opened.items() if xla_flag(name) is None})
-    return options
+    XLA_FLAGS sets itself (`run_flag`: Dew's own policy setting there none of them). JAX takes compiler
+    options on a program's outermost jit alone, so a module's own jitted method runs under the options of
+    the program that calls it. It reads no device: a process may form a program's options before it joins
+    its peers (`jax.distributed.initialize`)."""
+    return merged(*({name: value for name, value in opened.items() if run_flag(name) is None}
+                     for opened in _COMPILED_WITH.get()))
+
+
+DISABLED_PASSES = "xla_disable_hlo_passes"
+"""XLA's option naming the passes a program compiles without, a comma-separated list (`merged`)."""
+
+
+def merged(*options: Mapping[str, Option] | None) -> dict[str, Option]:
+    """`options` in order, a later one's value of an option over an earlier one's, but for the passes a
+    program compiles without (`DISABLED_PASSES`), to which each adds its own: a step's
+    (`dew.training.memory.COLLECTIVES`' rematerialization) beside the compile seam's (`compiled_with`: the
+    accuracy gate's fusion), neither dropping the other. The union never re-enables a pass: a later option
+    adds passes to those disabled and removes none."""
+    found: dict[str, Option] = {}
+    for given in options:
+        for name, value in (given or {}).items():
+            if name == DISABLED_PASSES and name in found:
+                passes = (*str(found[name]).split(","), *str(value).split(","))
+                value = ",".join(dict.fromkeys(each for each in passes if each))
+            found[name] = value
+    return found
 
 
 type Placements = (Sharding | Format | None | tuple[Placements, ...] | Mapping[str, Placements]
@@ -562,18 +581,6 @@ _TOGETHER: contextvars.ContextVar[dict[tuple[int, Hashable], _Lowering] | None] 
     contextvars.ContextVar("dew_programs_compiled_together", default=None))
 
 
-@traced_fact
-def rule_sets() -> dict[str, tuple]:
-    """The algebra's registered rule sets, each by what it states plainly: its rounding class, the
-    measurement it ships with, whether it is a dev-time set or an aid, and its rewrites' names. They are
-    the sets the pass a program's trace runs chooses among (`dew.algebra.rules.admitted`), which a module
-    registers as it is imported, so two processes that imported other modules hold other sets; a set's
-    rules are the code that registered it, which the process's record states."""
-    return {name: (rules.rounding, rules.receipt, rules.dev, rules.aid,
-                   tuple(family.name for family in rules.families))
-            for name, rules in algebra.rules.RULES.items()}
-
-
 @contextlib.contextmanager
 def compiled_together() -> Iterator[None]:
     """Within the block, a call of a program through Dew's compile point (`OuterProgram`) answers with its
@@ -841,8 +848,9 @@ class OuterProgram:
         settle before it is lowered, the program traced afresh past a refused config by a jit of its own,
         past JAX's trace cache (`_jitted`; `report.settled_trace`), so it lowers once; a program traced
         within another's (a launch's own, as its capture traces it) settles nothing mid-trace. Beside its
-        trace, the jit that made it and the launches refused as it traced (`held`'s, or a settle's own
-        retrace's), and the program its jit traced, before the pass reads it (the one JAX's trace cache
+        trace, the jit that made it and the launches refused as it traced (`held`'s, a settle's own retrace's,
+        or, where its settle refused only configs their derivations offer again, the refusals after it), and
+        the program its jit traced, before the pass reads it (the one JAX's trace cache
         answers that jit with again, `_stable_trace`). Each trace reads those refusals alone and its own
         (`report.reading`), never another thread's recorded as it traces, so the program a jit's trace cache
         keeps is the one they make; `held`'s, where it is a held jit (`frozen`), none of its own, its cache
@@ -866,6 +874,10 @@ class OuterProgram:
         try:
             trace = functools.partial(traced_by, held, frozen=frozen)
             traced = report.settled_trace(trace, retraced) if outermost else trace()
+            if made is held and (after := report.kept_since(held[1])) is not None:
+                # Its settle refused only configs their derivations offer again (`report.keep_refusal`): the
+                # trace is the one a trace under those refusals makes, its jit made under them.
+                made = (held[0], after)
             rewritten = algebra.rewritten_program(traced.jaxpr)
             if rewritten is traced.jaxpr:
                 return traced, made, traced.jaxpr
@@ -1716,7 +1728,7 @@ def program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option] | No
     `dew.inference.serving_kernel.decode_programs`, their own options as `step`) or a simulator's, but those
     whose owner keeps them: an objective's (`Objective.program`, for what runs its modules, a rollout over an
     environment included), and a closure's or a bound method's a run makes (`owned_program`)."""
-    options = {**compiler_options(), **(step or {})}
+    options = merged(compiler_options(), step)
     return _program(
         function, tuple(sorted(options.items())),
         static_argnums=arguments.get("static_argnums"),
@@ -1780,8 +1792,7 @@ def owned_program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option
     Dew's: its caller holds it, and it goes with its caller's last reference. A closure or a bound method
     a run makes (its placement's, its host phases') takes this one, as `program`'s process-wide cache
     would keep it and the run it closes over (a trainer, its objective and their arrays) for good."""
-    return OuterProgram(function, compiler_options={**compiler_options(), **(step or {})},
-                        **arguments)
+    return OuterProgram(function, compiler_options=merged(compiler_options(), step), **arguments)
 
 
 def jit[**P, R](function: Callable[P, R], **arguments: Unpack[JitArguments]) -> OuterProgram:

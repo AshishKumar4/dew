@@ -58,6 +58,7 @@ import dataclasses
 import functools
 import importlib
 import inspect
+import itertools
 import math
 import re
 import sys
@@ -76,7 +77,14 @@ from jax.custom_derivatives import SymbolicZero
 
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE
 from dew.batch import Coordinates, merge, unboxed
-from dew.nn.dense import QUANTIZATION, _contractions, _linear_site, packed_matrix, packed_ternary
+from dew.nn.dense import (
+    QUANTIZATION,
+    STORED_COLUMNS,
+    _contractions,
+    _linear_site,
+    packed_matrix,
+    packed_ternary,
+)
 from dew.nn.derivatives import contracted, straight_through, surrogate, with_tangents_formed
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, fp4_codes, fp8_block_cast, fp8_blocks_on_host, fp8_codes
 from dew.nn.kernels.generation import linear_map
@@ -656,7 +664,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
     name: its window decodes each
     column's depths through one permutation across its groups (`Bf16Window.decoded`), which no device
     holding a part of them can take where it lives. `sharding`, the kernel's, names a mesh (`_window`)."""
-    from jax.sharding import NamedSharding, PartitionSpec, SingleDeviceSharding
+    from jax.sharding import NamedSharding, PartitionSpec, make_single_device_sharding
 
     from dew._coordination import agreed
     from dew.nn.kernels.formats import Bf16Window, window_planes
@@ -681,7 +689,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
             key = shard.index[1].indices(width)[:2]
             if key not in held:
                 held[key] = window_planes(np.asarray(shard.data), site=site)
-            placed = SingleDeviceSharding(shard.device, memory_kind=sharding.memory_kind)
+            placed = make_single_device_sharding(shard.device, memory_kind=sharding.memory_kind)
             words.append(jax.device_put(held[key][0], placed))
             meta.append(jax.device_put(held[key][1], placed))
         return words, meta
@@ -1815,17 +1823,20 @@ def _complex_in_float() -> type:
             return rule is not None and rule.weight_qtype is not None
 
         def dot_general(self, lhs, rhs, dimension_numbers, precision=None,
-                        preferred_element_type=None, *, out_sharding=None):
+                        preferred_element_type=None, *, out_sharding=None, **options):
+            # `options`: what JAX's dot_general takes beyond these (JAX 0.12.1's reduction_order, which
+            # jnp.matmul passes), JAX's own where the product is not quantized, Qwix's to refuse where it
+            # quantizes (Qwix 0.1.8.post5).
             if not _real(lhs.dtype, rhs.dtype):
                 return jax.lax.dot_general(lhs, rhs, dimension_numbers, precision=precision,
                                            preferred_element_type=preferred_element_type,
-                                           out_sharding=out_sharding)
+                                           out_sharding=out_sharding, **options)
             if not self._matched("dot_general"):
                 return super().dot_general(lhs, rhs, dimension_numbers, precision,
-                                           preferred_element_type, out_sharding=out_sharding)
+                                           preferred_element_type, out_sharding=out_sharding, **options)
             kept = out_sharding if self.keeps_out_sharding else None
             out = super().dot_general(*_widened((lhs, rhs), preferred_element_type), dimension_numbers,
-                                      out_sharding=kept)
+                                      out_sharding=kept, **options)
             return _honoured(out, preferred_element_type, None if kept is not None else out_sharding)
 
         def einsum(self, einsum_str, *operands, **kwargs):
@@ -1888,13 +1899,16 @@ def _serving_provider() -> type:
             return True
 
         def dot_general(self, lhs, rhs, dimension_numbers, precision=None,
-                        preferred_element_type=None, *, out_sharding=None):
+                        preferred_element_type=None, *, out_sharding=None, **options):
             if (moving := self._moved("dot_general", rhs)) is not None:
                 return moving.dot_general(lhs, rhs, dimension_numbers, precision, preferred_element_type,
-                                          out_sharding=out_sharding)
+                                          out_sharding=out_sharding, **options)
             if not self._recorded("dot_general", rhs):
                 return super().dot_general(lhs, rhs, dimension_numbers, precision, preferred_element_type,
-                                           out_sharding=out_sharding)
+                                           out_sharding=out_sharding, **options)
+            # A recorded weight's product quantizes: an order of its sum is no Qwix product's to keep.
+            if options.get("reduction_order") is not None:
+                raise NotImplementedError("a quantized dot_general takes no reduction_order")
             out = self._dot_general_fn(*_widened((lhs, rhs.array), preferred_element_type),
                                        dimension_numbers, out_sharding=out_sharding)
             return _honoured(out, preferred_element_type, None)
@@ -2034,6 +2048,27 @@ def split_columns(leaf, widths: Sequence[int], *, axis: int = -1) -> list:
         return [dataclasses.replace(leaf, array=part)
                 for part in split_columns(leaf.array, widths, axis=axis)]
     raise TypeError(f"a {type(leaf).__name__} is not a packed kernel this splits")
+
+
+def kernel_columns(leaf, spans: Sequence[tuple[int, int]], *, axis: int = -1) -> list | None:
+    """`leaf`'s columns along `axis` in each of `spans` (`[start, end)` each, disjoint), a leaf a span: a
+    served projection's stored quantized kernel read at its members' columns (`Dense.owned_columns`, row
+    15047), as `split_columns` splits one (a Qwix QArray, its scales and zero points with it, a shared one
+    whole; the serving tree's annotated one, its recipe kept), each column's values and scales its own. None
+    where a span's edge cuts a scale's tile: no product of its columns is then the whole kernel's."""
+    qarray = leaf.array if isinstance(leaf, Annotated) else leaf
+    size = (qarray.qvalue if isinstance(qarray, _qwix().QArray) else jnp.asarray(qarray)).shape[axis]
+    edges = sorted({0, size, *(edge for span in spans for edge in span)})
+    if isinstance(qarray, _qwix().QArray):
+        tiles = [size // held.shape[axis] for held in (qarray.scale, qarray.zero_point)
+                 if held is not None and held.shape[axis] != 1]
+        if any(edge % tile for tile in tiles for edge in edges):
+            return None
+    parts = split_columns(leaf, [end - start for start, end in itertools.pairwise(edges)], axis=axis)
+    return [parts[edges.index(start)] for start, _ in spans]
+
+
+STORED_COLUMNS.append(kernel_columns)
 
 
 def _rules(spec: Quantization, training: bool) -> list:

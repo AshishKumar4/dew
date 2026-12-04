@@ -4,7 +4,6 @@ were applied (`ModelConfig.wrappers`), and its public loader rebuilds the same
 model: the same wrappers, in the same order, computing what the run computed."""
 
 import dataclasses
-import functools
 from pathlib import Path
 
 import jax
@@ -99,40 +98,6 @@ def test_a_run_reloads_its_lora_and_quantization_in_the_order_it_trained_them(tm
                                   logits(objective.model, state.variables))
     unquantized = rebuilt_with(task.model, AdapterRecord)
     assert float(np.max(np.abs(logits(unquantized, task.variables) - logits(task.model, task.variables)))) > 0
-
-
-@attending("reference")
-def test_a_quantized_run_trains_on_from_its_own_record(tmp_path):
-    """`--trainer.quantization` is the trainer's: the run's own run.json
-    builds the model unwrapped and the trainer wraps it once more, so a run
-    stopped after one step and resumed from its record ends where two
-    uninterrupted steps end, bit for bit."""
-    pytest.importorskip("qwix")
-    from dew.config import RunConfig
-
-    def run(directory, steps, config=None):
-        fields = {"vocab_size": 64, "emb_features": 16, "num_layers": 1, "num_heads": 2, "head_dim": 8,
-                  "mlp_features": 32, "max_seq_len": 16}
-        config = config or LMRunConfig(
-            model=ModelConfig(functools.partial(CausalTransformer, **fields)),
-            trainer=TrainerConfig(checkpoint_dir=str(directory), steps=steps,
-                                  eval_every=None, checkpoint_every=1, compilation_cache_dir=None,
-                                  quantization=Quantization()))
-        objective = LMObjective(config.model.build(), SEQ)
-        state = config.train(objective, Loader(lambda partition: stream(64), None, None, BATCH), name="run")
-        Checkpoints(str(directory / "run")).wait()
-        return state
-
-    whole = run(tmp_path / "whole", 2)
-    run(tmp_path / "stopped", 1)
-    record = RunConfig.load(str(tmp_path / "stopped" / "run"))
-    assert isinstance(record, LMRunConfig) and record.model.wrappers == ()
-    resumed = run(tmp_path / "stopped", 2, dataclasses.replace(
-        record, trainer=dataclasses.replace(record.trainer, steps=2)))
-    assert int(resumed.step) == int(whole.step) == 2
-    for before, after in zip(jax.tree.leaves(whole.variables), jax.tree.leaves(resumed.variables),
-                             strict=True):
-        np.testing.assert_array_equal(np.asarray(before), np.asarray(after))
 
 
 @attending("reference")

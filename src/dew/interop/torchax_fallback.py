@@ -1256,9 +1256,20 @@ def _unseeded() -> jax.Array:
     """The key an unseeded trace runs under (`TorchGraph.traced`), made where no trace stages it: the
     environment's own is made on its first read in each thread, under whatever trace that read ran in, and
     a later trace reading it reads that trace's value. An unseeded trace that draws is refused
-    (`_run`), so no draw reads this key's values."""
-    with jax.ensure_compile_time_eval():
+    (`_run`), so no draw reads this key's values; it is made on the host (`_on_host`)."""
+    with jax.ensure_compile_time_eval(), _on_host():
         return jax.random.key(0)
+
+
+def _on_host() -> contextlib.AbstractContextManager:
+    """The host's CPU as JAX's default device, where this process has a CPU backend (else its own default,
+    a GPU-alone process's): where the environment's keys are made, which no draw reads, so a trace's setup
+    computes nothing on a device that computes nothing (a GPU tier part's prepare, its compile-only GPU)."""
+    try:
+        host = jax.local_devices(backend="cpu")[0]
+    except RuntimeError:
+        return contextlib.nullcontext()
+    return jax.default_device(host)
 
 
 @functools.cache
@@ -1270,7 +1281,9 @@ def _environment():
     from torchax.ops import ops_registry
     from torchax.tensor import Environment
 
-    env = Environment()
+    # Its runtime's key made on the host (`_on_host`): every trace runs under a key of its own.
+    with _on_host():
+        env = Environment()
     for name in _OPMATH:
         packet = getattr(torch.ops.aten, name)
         keeps_fp32 = _keeps_fp32(packet.default)

@@ -51,6 +51,7 @@ from jax.custom_batching import custom_vmap
 
 from dew import _cache
 from dew.algebra import derive, linear_scan, program, scaled, terms
+from dew.algebra.contraction import subnormal_reader_scale
 from dew.algebra.forms import Derived, Refused, scalar_case_batch
 from dew.algebra.scan import (
     _carry_type,
@@ -60,7 +61,6 @@ from dew.algebra.scan import (
     _token_types,
     _traces,
     _walked_tokens,
-    subnormal_reader_scale,
     token_terms,
 )
 from dew.nn.float_bits import exact_power2
@@ -443,16 +443,13 @@ def _prepared(first, second, lam, b, u, c, q, r, cut, *, base2: bool,
         kept=_sliced(kept, -1), entering_momentum=_sliced(ends, 0), momentum_kept=_sliced(last, 0))
 
 
-def _sum(*terms) -> scaled.Scaled:
+def _sum(first, *rest) -> scaled.Scaled:
     """The terms' sum in scaled arithmetic, each a float or a scaled value: a term past the format's range
     where the sum is not cancels before it is rounded (2^127 entering both states under decays and write
     gates of one: `b_2 M_0` is -2^128 where the memory leaving is -2^127, ReviewMomentum1454)."""
-    total = None
-    for term in terms:
-        term = term if isinstance(term, scaled.Scaled) else scaled.scaled(term)
-        total = term if total is None else scaled.add(total, term)
-    if total is None:
-        raise ValueError("a sum of no terms")
+    total = first if isinstance(first, scaled.Scaled) else scaled.scaled(first)
+    for term in rest:
+        total = scaled.add(total, term if isinstance(term, scaled.Scaled) else scaled.scaled(term))
     return total
 
 

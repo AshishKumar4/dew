@@ -49,7 +49,7 @@ This page is generated from the maintainers' findings ledger as each change land
 - Mosaic GPU async_copy's 1D bulk shortcut (jax fork, launch_context.py is_simple_contiguous_copy) clips a contiguous slice at the whole buffer's end, linearly. [12692]
 - The Mosaic GPU decode merge's device bytes (merged._launch_for_block's geometry) charge each block's columns of every slice three times, once a pass, where its…. [12699]
 - A Mosaic GPU kernel's reduction along a tile's rows issues its butterfly's shuffles (SHFL) and cross-lane combines, which emission does not count. [12889]
-- Exact on every path, every edge and every derivative order. [2656, 15205, 15301]
+- Exact on every path, every edge and every derivative order. [2656, 15205, 15301, 15315]
 - MoE transport, role-aware low precision and observability. [4515]
 - The attention forward's derivation ranking does not predict its time on most cells measured. [6216]
 - A 4B decision start's cold fit spends 152.8 s (template) and 162.2 s (vendor) in 12 traces of templates/report.py's certification program pulled_back…. [6593]
@@ -61,6 +61,7 @@ This page is generated from the maintainers' findings ledger as each change land
 
 - Every recurrence transition and state family. [1300, 1448, 1450, 1451, 1452, 1454, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 14449, 14506, 15123, 15148, 15162, 15234, 15245, 15248, 15251, 15253, 15254, 15258, 15260, 15262, 15266, 15267, 15279]
+- Accuracy: Gemma 3n's MobileNet tower backward in float32 is about 1.5x the reference's (torch) error from float64 on every CPU class. [15310]
 - Dew's per-destination publication lock (dew._files._publishing, theme 63c) is keyed by the destination's name as given. [13744]
 - The remaining releases' media towers. [851, 879]
 - Formats read and written. [871, 2548]
@@ -124,4 +125,3 @@ This page is generated from the maintainers' findings ledger as each change land
 - Tests/test_gpu_mesh.py and tests/test_gpu_systems.py each span three lanes' code. [6421]
 - Tools that import their siblings by putting tools/ on sys.path at import time. [11756]
 - Jaxlib/XLA fork (abort a GPU's NCCL cliques when an execution fails on one rank, so its peers end instead of hanging in a running collective). [12352]
-- Dew sets --xla_backend_extra_options=xla_cpu_max_fusion_operands=0. [14456]

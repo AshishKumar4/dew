@@ -8,10 +8,11 @@ them). The families and walks that compose them are `mosaic`'s."""
 import dataclasses
 import functools
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
-from jax import lax, numpy as jnp
+import jax.numpy as jnp
+from jax import lax
 from jax._src import core as jax_core
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax._src.state import types as state_types
@@ -230,36 +231,64 @@ def loads(rings: dict, counter, scheduled, done, *, once: dict | None = None) ->
     """A producer's loads of one persistent tile (`persistent.tiled`'s visit of its `Scheduled`): its once
     streams' blocks first (`Scheduled.once`), each into its one-deep ring at the tile's turn (`done`, the
     active tiles before it), then each of its steps' blocks into its stream's ring at the step the rings are
-    at (`counter`), none where it streams nothing; a ring whose views read memory to address a step
-    (`reads_ahead`) given the next step's view (`Ahead`), so it reads that step's addresses under this one's
-    copies (an emulated B200's gathered kernel gradient waited 805 cycles of its load warps' 1,700-1,900 a
-    step for its table entries, its slot's release 72: em7x-3). A tile's once blocks load before its steps':
-    its consumers wait for them before their first step, and a once slot is free once every consumer has
-    walked the tile before."""
-    active, steps, views = scheduled.active, scheduled.steps, scheduled.views
+    at (`counter`, `step_loaded`), none where it streams nothing. A tile's once blocks load before its
+    steps': its consumers wait for them before their first step, and a once slot is free once every
+    consumer has walked the tile before."""
+    active, steps = scheduled.active, scheduled.steps
     if once:
         pl.when(active)(lambda: loaded_once(once, scheduled.once, done))
     walked = jnp.where(active, steps, 0)
+    pl.loop(0, walked)(lambda step: step_loaded(rings, scheduled.views, counter, step, walked))
+
+
+def step_loaded(rings: dict, views: Mapping, counter, step, walked) -> None:
+    """A tile's step `step` of `walked` loaded into `rings` at the step the rings are at (`counter`, the
+    tile's first), each from its view; a ring whose views read memory to address a step (`reads_ahead`) given
+    the next step's view (`Ahead`), so it reads that step's addresses under this one's copies (an emulated
+    B200's gathered kernel gradient waited 805 cycles of its load warps' 1,700-1,900 a step for its table
+    entries, its slot's release 72: em7x-3)."""
+    # Each view its rings load, its index map evaluated once at the step (base review ae8a242ed F5), its
+    # view fixed there; a view whose ring another warp loads is not evaluated here (row 8700).
+    fixed = {name: view if not isinstance(view := views[name], tuple) else
+             (view[0], functools.partial(lambda indices, _: indices, view[1](step)))
+             for name in rings}
+
+    def ahead(name, ring):
+        view = fixed[name]
+        if not (isinstance(view, tuple) and reads_ahead(indices := view[1](step))):
+            return None
+        # A tile's rows read at its first step and held for its others (base review ae8a242ed F6).
+        live, parity = ((False, 0) if indices.tiled
+                        else (step + 1 < walked, jnp.asarray(counter + step, jnp.int32) % 2))
+        return Ahead(functools.partial(ring.viewed, views[name], step + 1), live, step > 0, parity)
+
+    stepped_in(rings, lambda name, ring: ring.turn(counter + step),
+               lambda name, ring: ring.viewed(fixed[name], step), ahead)
+
+
+def loads_rewritten(rings: dict, masked: dict, prepared: Callable, counter, scheduled, done) -> None:
+    """A producer's loads of one persistent tile (`loads`, no once streams) with each step's slots rewritten
+    behind them by the same warpgroup (a register family's `persist`'s `prepared`, `step_rewritten`): step
+    `j`'s once step `j + lag` is issued, `lag` the rings' least slots less two, so its wait finds its loads
+    landed under the loads after it and a slot is published a step before its consumers reach it (a
+    slot's refill waits for its release, which its publish precedes: `lag` under the slots); the tile's last
+    `lag` steps' after its loads. A warpgroup more beside the consumers would hold its registers at the
+    program's launch share, which ptxas assembles every thread within: 128 at four warpgroups, where a
+    consumer's warpgroup MMA took 154 (C7602)."""
+    del done
+    active, steps, views = scheduled.active, scheduled.steps, scheduled.views
+    lag = max(0, min(ring.stages for ring in rings.values()) - 2)
+    walked = jnp.where(active, steps, 0)
+
+    def rewrite(index):
+        step_rewritten(rings, masked, prepared, scheduled.tile, counter, index)
 
     @pl.loop(0, walked)
     def _(step):
-        # Each view its rings load, its index map evaluated once at the step (base review ae8a242ed F5), its
-        # view fixed there; a view whose ring another warp loads is not evaluated here (row 8700).
-        fixed = {name: view if not isinstance(view := views[name], tuple) else
-                 (view[0], functools.partial(lambda indices, _: indices, view[1](step)))
-                 for name in rings}
+        step_loaded(rings, views, counter, step, walked)
+        pl.when(step >= lag)(lambda: rewrite(step - lag))
 
-        def ahead(name, ring):
-            view = fixed[name]
-            if not (isinstance(view, tuple) and reads_ahead(indices := view[1](step))):
-                return None
-            # A tile's rows read at its first step and held for its others (base review ae8a242ed F6).
-            live, parity = ((False, 0) if indices.tiled
-                            else (step + 1 < walked, jnp.asarray(counter + step, jnp.int32) % 2))
-            return Ahead(functools.partial(ring.viewed, views[name], step + 1), live, step > 0, parity)
-
-        stepped_in(rings, lambda name, ring: ring.turn(counter + step),
-                   lambda name, ring: ring.viewed(fixed[name], step), ahead)
+    pl.loop(jnp.maximum(walked - lag, 0), walked)(rewrite)
 
 
 def loaded_once(rings: dict, views: Mapping, counter=0) -> None:
@@ -314,7 +343,7 @@ class Turn:
     load: its slot, `counter % stages`, and its rotation, `counter // stages`, the phase of the slot's
     barriers its waits take. Every slot's barriers complete one phase a rotation, so the one rotation serves
     them all (`plgpu.barrier_wait`'s `phase`), with no phase tracked a barrier. A slot a Python int
-    where a walk knows it (a rotation unrolled: `rotated`), traced otherwise; the parities integer arithmetic
+    where a walk knows it (a rotation unrolled: `stepping`), traced otherwise; the parities integer arithmetic
     (a warp's Mosaic lowering takes no boolean not)."""
     counter: jax.Array | int
     slot: jax.Array | int
@@ -513,6 +542,35 @@ class Ring:
         plgpu.barrier_arrive(self.consumed.at[opaque(turn.slot)])
 
 
+def publish_barriers(rewrites: tuple[int, ...]) -> tuple:
+    """Each rewritten ring's slots' publish barriers (a family's `persist`'s `prepared`), by its slot count:
+    the one statement `persist` scopes and its planner prices (`persist_scratch`)."""
+    return tuple(plgpu.Barrier(num_barriers=stages) for stages in rewrites)
+
+
+def rewritten(opened: dict, masked: dict, prepared: Callable, counter, scheduled, done) -> None:
+    """A rewriting role's visit of a persistent tile (tcgen05's `persist`'s `prepared`): each of its steps'
+    slots rewritten once loaded (`step_rewritten`); none where the tile streams nothing."""
+    del done
+    active, steps, tile = scheduled.active, scheduled.steps, scheduled.tile
+    pl.when(active)(lambda: pl.loop(0, steps)(
+        lambda index: step_rewritten(opened, masked, prepared, tile, counter, index)))
+
+
+def step_rewritten(opened: dict, masked: dict, prepared: Callable, tile, counter, index) -> None:
+    """A tile's step `index` (its rings at `counter` at its first) rewritten by a rewriting role: its slots,
+    once loaded, rewritten (`prepared(tile, index, slots)`), the writes published to the async proxy
+    (`plgpu.commit_smem`) and each ring's `masked` barrier of the step arrived at, which the products wait
+    for in the loads' place (a ring of three parties: the loads, the rewrite, the products). The role
+    releases no slot: the products do, once they have read it."""
+    turn = Turn.of(counter + index, min(ring.stages for ring in opened.values()))
+    slots = {name: ring.acquire(turn) for name, ring in opened.items()}
+    prepared(tile, index, slots)
+    plgpu.commit_smem()
+    for barriers in masked.values():
+        plgpu.barrier_arrive(barriers.at[opaque(turn.slot)])
+
+
 def _physical(smem) -> state_types.TransformedRef | None:
     """`smem`'s rows as they lie (`Ring.parts`): unswizzled through the staging the ref states itself (JAX
     0.12.0's), over its base, the physical buffer, its tiles not undone; None for a ref that states none (JAX
@@ -676,7 +734,7 @@ class Beside:
 
     def __init__(self, slots: "Slots", once: dict):
         self._slots, self._once = slots, once
-        self.more, self.first = slots.more, slots.first
+        self.more, self.first, self.preceded = slots.more, slots.first, slots.preceded
 
     def __getitem__(self, name: str):
         return self._once[name] if name in self._once else self._slots[name]
@@ -687,6 +745,9 @@ class Beside:
 
     def opened(self, name: str):
         return self._slots.opened(name)
+
+    def previous(self, name: str):
+        return self._slots.previous(name)
 
     def following(self, name: str):
         return self._slots.following(name)
@@ -721,8 +782,12 @@ class Slots:
     row 13106). A read after it acquires again, and a wait again for the same turn returns at once."""
 
     def __init__(self, rings: dict[str, Ring], turn: Turn, ahead: tuple[str, ...] = (), *, more=False,
-                 first=True):
+                 first=True, deferred: tuple[str, ...] = (), preceded=False):
         self._rings, self._turn = rings, turn
+        # The streams whose product a step issues at the next one's start (`previous`): their slot of the
+        # step before, read here and given back here where a step of the walk precedes this one
+        # (`preceded`), the step's own given back by the next.
+        self._deferred, self.preceded = deferred, preceded
         self._held: dict[str, Ref] = {}
         self._released: set[str] = set()
         # Each stream's barrier pair's streams (`held_together`): one wait and one release a step for them.
@@ -743,10 +808,36 @@ class Slots:
             self._held[name] = slot
         return slot
 
+    def previous(self, name: str):
+        """Stream `name`'s slot of the step before this one, where the walk defers that step's product of it
+        to this one's start (`Family.walk`'s `deferred`, FlashAttention 3's PV under the next step's
+        softmax): still held, its load awaited by that step; given back by this step's `done`. At the walk's
+        first step (not `preceded`), the step's own slot, its load awaited here: a product of it from the
+        caller's initial weights (zeros) adds nothing, and issues under no guard, which ptxas would serialize
+        every wgmma of the kernel for (C7514)."""
+        if name not in self._deferred:
+            raise ValueError(f"{name} is not a stream the walk defers its products of")
+        stages = min(ring.stages for ring in self._rings.values())
+        if self.preceded is True:
+            # A drain's: its own turn past the walk's last step, which no load fills.
+            return self._rings[name].slot(self._turn.back(1, stages))
+        own = self[name]
+        if self.preceded is False:
+            return own
+        before = self._turn.back(1, stages).slot
+        return self._rings[name].smem.at[opaque(jnp.where(self.preceded, before, self._turn.slot))]
+
     def opened(self, name: str):
         """Stream `name`'s own slot where the walk reads it ahead and no step before this one did: the range's
         first step's (`first`), within its branch."""
         return self._rings[name].acquire(self._turn)
+
+    def own(self, name: str):
+        """Stream `name`'s own slot where the walk reads it ahead, past its range's first step: the step
+        before waited for it (`following`), so it is read with no wait of its own."""
+        if name not in self._ahead:
+            raise ValueError(f"{name}'s own slot is read as `slots[{name!r}]`: the walk reads it at its step")
+        return self._rings[name].slot(self._turn)
 
     def following(self, name: str):
         """Stream `name`'s slot at the next step, which this one reads ahead of it where `more` steps follow:
@@ -767,16 +858,34 @@ class Slots:
     def done(self) -> None:
         """Every slot the step has not given back given back, each acquired: each consumer waits on every load
         (a wait takes its barrier's next phase), so a slot it never read is still acquired before it is
-        released."""
+        released. A deferred stream's slot of the step before is given back instead of its own, which the
+        step's product issued at the next step reads (`previous`): the walk's first step gives none back,
+        and its last's is given back after the walk (`RingFamily._walked`)."""
+        # A walk of no rings (every operand a once stream) defers none.
+        stages = min((ring.stages for ring in self._rings.values()), default=1)
         for name in self._rings:
-            if name not in self._released:
+            if name in self._deferred:
+                self[name]
+                before = self._turn.back(1, stages)
+                pl.when(self.preceded)(lambda name=name, before=before: self._rings[name].release(before))
+                self._released.add(name)
+            elif name not in self._released:
                 self.release(name)
 
     def held(self) -> None:
-        """Every slot the step has not read acquired, none given back: a step whose products stay running
-        past it (`Family.walk`'s `in_flight`) gives its slots back a step later (`released`)."""
-        if self._released or self._ahead:
-            raise ValueError("a step whose products run past it gives back no slot early nor reads one ahead")
+        """Every slot the step has not read acquired, none given back but those of the streams it reads ahead:
+        a step whose products stay running past it (`Family.walk`'s `in_flight`) gives its slots back a step
+        later (`released`), but an ahead stream's own slot, whose product the step has read (`Issuer.taken`),
+        now, its next one the next step's."""
+        if self._released - set(self._ahead):
+            raise ValueError("a step whose products run past it gives back early no slot but one it reads "
+                             "ahead")
+        for name in self._ahead:
+            if any(other not in self._ahead for other in self._together[name]):
+                raise ValueError(f"{name}, read ahead, shares its barriers with a stream whose products run "
+                                 "past the step")
+            if name not in self._released:
+                self.release(name)
         self.acquire_all()
 
     def acquire_all(self) -> None:
@@ -788,8 +897,96 @@ class Slots:
                 self[name]
 
 
-def released(rings: dict[str, Ring], turn: Turn) -> None:
+def released(rings: dict[str, Ring], turn: Turn, given: tuple[str, ...] = ()) -> None:
     """Every ring's slot of `turn` given back, once a barrier pair (`held_together`): a step's slots its walk
-    held past it (`Slots.held`)."""
+    held past it (`Slots.held`), but the streams' `given` back by the step itself (those it read ahead)."""
     for group in held_together(rings):
-        _lead(group).release(turn)
+        if not any(name in given for name in group):
+            _lead(group).release(turn)
+
+
+class Loop(NamedTuple):
+    """A loop a walk runs in turn (`Family.accumulated`): `step(index, carry, accumulators)` from `lo` to
+    `hi`, then, where given, `finish(carry, accumulators) -> (carry, accumulators)` (a deferred walk's
+    drain) and `then()` inside the walk's scope (a segment's products done and slots given back,
+    `ring_family.RingFamily._walked`)."""
+
+    step: Callable
+    lo: Any
+    hi: Any
+    then: Callable[[], None] | None = None
+    finish: Callable | None = None
+
+
+def looped[C](segments, start: C, accumulators: tuple) -> C:
+    """A walk's `segments` (`Loop`s) in turn over `accumulators` its issuer holds out of the loops' carries
+    (wgmma's scoped refs, tcgen05's tensor memory), each loop carrying `start` alone, then its `then()`
+    (`Issuer.accumulated`). Returns the carry."""
+    carry = start
+    for loop in segments:
+        def stepped(index, carry, step=loop.step):
+            return step(index, carry, accumulators)[0]
+
+        carry = lax.fori_loop(loop.lo, loop.hi, stepped, carry)
+        if loop.finish is not None:
+            carry = loop.finish(carry, accumulators)[0]  # its accumulators refs, issued into in place
+        if loop.then is not None:
+            loop.then()
+    return carry
+
+
+def stepping(turned: Callable, lo, hi, first, stages: int, *, unrolled: bool) -> tuple[Loop, ...]:
+    """Steps `lo` to `hi` of a ring of `stages` slots (its counters from `first`) as the loops a walk runs in
+    turn (`Loop`); `turned(index, turn, *state, before=0) -> state` takes each step at
+    its `Turn`, `before` the steps of its trip's, in its range, known to precede it. A loop of a step a trip,
+    its slot traced (`Turn.of`); or, `unrolled`, of a rotation of the ring a trip, its `stages` steps each at
+    its slot, a constant, and the trip's one parity, so no step of it forms a slot's address by arithmetic
+    or tests a barrier's phase (an H100's 128 x 256 GEMM mainloop took 15.5 instructions an HGMMA with a slot
+    formed each step, against CUTLASS's 13.5 and this form's 10.4, K40's SASS), the fewer than `stages`
+    steps before the range's whole rotations and after them one a trip. No step of a rotation is skipped by a
+    guard (`taken`): a cond between a warpgroup's products is one ptxas serializes them for (note C7514: a
+    wait after each HGMMA, 16 for 16, where the unguarded walk waits once a step, a dense 128 x 256 GEMM's
+    mainloop, whose 10.7 instructions an HGMMA were so a serialized loop's).
+
+    Unrolled only where a step is small beside its waits (a GEMM's: its products), as the copies multiply a
+    step's code: an attention or recurrence step's `stages` of them spilled 20 to 210 bytes with every slot
+    opaque (`opaque`), and 60 to 540 without, where a step a trip spilled none (K40-RING2)."""
+    def single(index, *state):
+        return turned(index, Turn.of(index - first, stages), *state)
+
+    if not unrolled:
+        return (Loop(single, lo, hi),)
+
+    def whole(rotation, *state):
+        for slot in range(stages):
+            counter = rotation * stages + slot
+            state = turned(counter + first, Turn(counter, slot, rotation), *state, before=slot)
+        return state
+
+    # The first rotation's start at or after `lo` and the last's end at or before `hi`, the first not past
+    # `hi` and the last not before the first (a range inside one rotation takes its steps one at a time).
+    begin = jnp.minimum(lo + (first - lo) % stages, hi)
+    end = jnp.maximum(hi - (hi - first) % stages, begin)
+    return (Loop(single, lo, begin), Loop(whole, (begin - first) // stages, (end - first) // stages),
+            Loop(single, end, hi))
+
+
+def taken(active, step: Callable, *state):
+    """`step(*state)` where `active`, `state` as it is otherwise (`lax.cond`): its arrays carried through the
+    branch, its refs (a warpgroup accumulator's) read where they are; `step` returns `state`'s structure,
+    its refs the same."""
+    leaves, tree = jax.tree.flatten(state)
+    refs = [isinstance(leaf, state_types.TransformedRef)
+            or isinstance(jax.typeof(leaf), state_types.AbstractRef) for leaf in leaves]
+
+    def rebuilt(values):
+        values = iter(values)
+        return jax.tree.unflatten(tree, [leaf if ref else next(values)
+                                         for leaf, ref in zip(leaves, refs, strict=True)])
+
+    def stepped(*values):
+        stepped = jax.tree.leaves(step(*rebuilt(values)))
+        return [leaf for leaf, ref in zip(stepped, refs, strict=True) if not ref]
+
+    carried = [leaf for leaf, ref in zip(leaves, refs, strict=True) if not ref]
+    return rebuilt(lax.cond(active, stepped, lambda *values: list(values), *carried))

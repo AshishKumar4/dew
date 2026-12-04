@@ -27,13 +27,13 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     _parts,
     _solved,
     _solves_apart,
-    _states,
     _weighted,
     family_of,
     padded_widths,
     per_key_refusal,
 )
 from dew.nn.kernels.templates.recurrence.output import Normed, output_launch
+from dew.nn.kernels.templates.recurrence.states import _states
 from dew.nn.kernels.templates.recurrence.table import Table, turning_rows
 
 _OBSERVED: contextvars.ContextVar[list[Call] | None] = contextvars.ContextVar(
@@ -104,7 +104,8 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
                                                          mode="drop")
 
     def laid(x):
-        flat = x.reshape(tokens, *x.shape[2:])
+        # A host array taken as JAX's (a cotangent given as one), whose rows the traced index gathers.
+        flat = jnp.asarray(x).reshape(tokens, *x.shape[2:])
         kept = real.reshape((-1,) + (1,) * (flat.ndim - 1))
         return jnp.where(kept, flat[jnp.minimum(index, tokens - 1)], jnp.zeros((), x.dtype))
 
@@ -163,8 +164,7 @@ def forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None
             scale: float | None = None, delta: bool = True, wide: bool = False,
             family: mosaic.Family | None = None, interpret: bool = False,
             rounded: bool = False, apart: int = 0, values_gated: bool = False, unit_pairs: bool = False,
-            decay_bound: float | None = None,
-                ranged: bool = False, skip=None,
+            decay_bound: float | None = None, unit_write: bool = False, ranged: bool = False, skip=None,
             forked: ForkedTable | None = None, reads=None, normed: norms.OutputNorm | None = None,
             gate=None, weight=None):
     """The chunked rule's forward on this mainloop: `(o [B, T, HV, Dv], final [B, HV, Dk, Dv])` for `q`, `k`
@@ -197,12 +197,14 @@ def forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts=None
     memory's writes and the scores the keys' (`_solved`; under a decay a key dimension `_paired` and
     `_key_weighted`). Where `normed` (`norms.OutputNorm`) is given, the output leaves through the gated
     RMS norm in the output launch's epilogue (`output.Normed`), its gate `gate` `[B, T, HV, Dv]` and `weight`
-    `[Dv]`, in the operands' dtype."""
+    `[Dv]`, in the operands' dtype; a norm over several heads (`norms.OutputNorm.heads`) the launch's
+    statistics alone, each head's totals emitted beside the output and the group's norm finished from them
+    (`norms.grouped_finished`)."""
     out, final, _ = kept_forward(q, k, v, g, beta, h0, starts=starts, firsts=firsts,
                                  max_segments=max_segments, scale=scale, delta=delta, tiles=tiles, wide=wide,
                                  family=family, interpret=interpret, keeps=False,
                                  rounded=rounded, apart=apart, values_gated=values_gated,
-                                 unit_pairs=unit_pairs,
+                                 unit_pairs=unit_pairs, unit_write=unit_write,
                                  decay_bound=decay_bound, ranged=ranged, skip=skip, forked=forked,
                                  reads=reads, normed=normed, gate=gate, weight=weight)
     return out, final
@@ -214,8 +216,7 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
                  family: mosaic.Family | None = None, interpret: bool = False,
                  keeps: bool = True,
                  rounded: bool = False, apart: int = 0, values_gated: bool = False, unit_pairs: bool = False,
-                 decay_bound: float | None = None,
-                     ranged: bool = False,
+                 decay_bound: float | None = None, unit_write: bool = False, ranged: bool = False,
                  skip=None, forked: ForkedTable | None = None,
                  reads=None, normed: norms.OutputNorm | None = None, gate=None,
                  weight=None) -> tuple:
@@ -233,40 +234,67 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     run = prepared(q, k, v, g, beta, h0, starts=starts, max_segments=max_segments, scale=scale, delta=delta,
                    tiles=tiles, family=family, interpret=interpret, keeps=keeps, firsts=firsts,
                    rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
-                   decay_bound=decay_bound,
-                       ranged=ranged, forked=forked,
+                   decay_bound=decay_bound, unit_write=unit_write, ranged=ranged, forked=forked,
                    out_dtype=jnp.float32 if wide else None, skipped=skip is not None, reads=reads)
     call, tiles, out_dtype = run.call, run.tiles, run.landed
     # The skip in the launch that holds the values as given (`Call.gated_keys`); where they hold them gated,
     # added to the output after it, landed fp32 (the output rounded once).
     fused = skip if call.gated_keys else None
     epilogue, sides = None, ()
-    if normed is not None:
+    # The epilogue in the launch where it follows the skip there and normalizes the rows the launch stores: a
+    # row whole across its value blocks, but where a chunk walks a block of rows at a time (`Call.pair`), or
+    # a group spanning several heads, whose launch emits its rows' sums a block at a time (`heads`). Else the
+    # layers' norm follows the launch, the skip added first.
+    in_launch = (normed is not None and (skip is None or fused is not None)
+                 and (call.pair_blocks == 1 or normed.heads > 1))
+    after = normed if normed is not None and not in_launch else None
+    if in_launch:
         # The norm a row hook over the head's real values (`norms.norm_row_hook`): its gate laid as the
-        # output's rows and heads are, its weight every head's, each padded to the launch's value width.
+        # output's rows and heads are, its weight every head's, each padded to the launch's value width; a
+        # group's over several heads reads no weight (its norm finished from the launch's sums).
         columns = call.value_width
-        assert gate is not None and weight is not None, "an epilogue reads its gate and weight"
+        assert normed is not None and gate is not None and weight is not None, "an epilogue reads its sides"
+        padded = None if normed.heads > 1 else zero_padded(weight, 0, columns).astype(jnp.float32)
         hook = norms.norm_row_hook(normed, run.value_width, out_dtype,
-                                        run.laid(zero_padded(gate, 3, columns)).reshape(call.rows, call.heads,
-                                                                                         columns),
-                                        zero_padded(weight, 0, columns).astype(jnp.float32))
+                                   run.laid(zero_padded(gate, 3, columns)).reshape(call.rows, call.heads,
+                                                                                    columns), padded)
         epilogue = Normed.of(hook, jnp.dtype(normed.read_in or jnp.float32).name)
         sides = tuple(side.value for side in hook.sides)
+    turn_loads = run.table.loads if run.table is not None and run.table.turning is not None else None
+    # Read back by the norm after the launch, its rows land in the norm's read dtype, as the epilogue reads
+    # the launch's fp32 sums; fp32 where the skip is added after it (the output rounded once).
+    later = fused is None and skip is not None
+    landed = (jnp.dtype(jnp.float32 if later else after.read_in or jnp.float32) if after is not None
+              else out_dtype)
     o = output_launch(run.q, run.k, run.h, run.corrected, run.prefix, run.taken, run.beta, call, tiles,
-                      scale=run.scale, out_dtype=out_dtype, scores=run.scores, skip=fused, normed=epilogue,
-                      sides=sides)
+                      scale=run.scale, out_dtype=landed, scores=run.scores, skip=fused, normed=epilogue,
+                      sides=sides, turn_loads=turn_loads)
     final = run.final
 
     def unlaid(o):
         return run.unlaid(o.reshape(call.rows, call.heads, call.value_width))[..., :run.value_width]
 
     if epilogue is not None:
-        assert fused is not None or skip is None, "the epilogue follows the skip"
-        return unlaid(o), final, (run.a, (run.w, run.h, run.corrected, run.stored,
-                                          run.prefix if call.per_key else None))
+        if epilogue.emits and normed is not None:
+            # Each head's totals `[HV, R]` laid as its rows are: the group's norm finished from them in one
+            # pass over the output (`norms.grouped_finished`).
+            o, totals = o
+            o = norms.grouped_finished(normed, unlaid(o), run.unlaid(totals.T), gate, weight, out_dtype,
+                                       jnp.float32)
+        else:
+            o = unlaid(o)
+        return o, final, (run.a, (run.w, run.h, run.corrected, run.stored,
+                                  run.prefix if call.per_key else None))
+    # The output as a launch with no norm returns it, in its returned dtype (the raw landing apart): the
+    # skip added after the launch where it is not fused, then read by a norm that follows it in that dtype.
+    returned = jnp.dtype(jnp.float32 if wide else run.dtype)
     o = unlaid(o)
-    if fused is None and skip is not None:
-        o = recurrence.skip_added(o, skip, v, jnp.float32).astype(jnp.float32 if wide else run.dtype)
+    if later:
+        o = recurrence.skip_added(o, skip, v, jnp.float32).astype(returned)
+    if after is not None:
+        read = o.astype(after.read_in or jnp.float32)
+        return norms.output_normed(after, read, gate, weight, returned, jnp.float32), final, (
+            run.a, (run.w, run.h, run.corrected, run.stored, None))
     assert final is not None, "a forward runs its states launch"
     prefix = run.prefix if call.per_key else None
     return o, final, (run.a, (run.w, run.h, run.corrected, run.stored, prefix))
@@ -315,7 +343,7 @@ class _Run:
     """The dtype the output launches land the output in (`prepared`'s)."""
     stored: jax.Array | None = None
     """A forked call's stored slots, the finals its storing documents left `[B * held * HV * Dk, Dv]` fp32
-    (`mainloop._states`'), where its table holds any."""
+    (`states._states`'), where its table holds any."""
     reads: jax.Array | None = None
     """The reads the delta rule's keys erase along, laid as the keys are (`forward`'s `reads`), where the
     call takes them."""
@@ -339,6 +367,16 @@ def _paired(q, k, decays, beta, taken, call, *, scale: float, solves: bool, pref
     return (*_intra(q, k, prefix, beta, taken, own, call, scale=scale, solves=solves, reads=reads), prefix)
 
 
+def _scalar_prefix(g, decays, taken, chunks, chunk, heads):
+    """Lay both compensated scalar prefix words out for each head's walkers."""
+    if g.ndim == 1:
+        count = jnp.minimum(jnp.arange(1, chunk + 1), taken[:, None]).astype(g.dtype)
+        halves = algebra.constant_prefix(g, count)
+    else:
+        halves = algebra.prefix(decays.reshape(chunks, chunk, -1))
+    return tuple(x.reshape(chunks * chunk, heads).T for x in halves)
+
+
 def _taken(dtype, family: mosaic.Family | None, *, per_key: bool, rounded: bool, delta: bool,
            skipped: bool) -> mosaic.Family:
     """The bundle a call of these forms issues by (`family`, the device's where None, `family_of`), refusing
@@ -355,7 +393,7 @@ def _taken(dtype, family: mosaic.Family | None, *, per_key: bool, rounded: bool,
         raise NotImplementedError(refused)
     if skipped and delta:
         raise NotImplementedError("the template takes the skip of a call without the delta rule alone, its "
-                                  "reverse walk the skip's gradient (`mainloop_backward._reverse`); the "
+                                  "local backward the skip's gradient (`mainloop_backward._local_back`); the "
                                   "delta rule's is added after it (`recurrence_chunk.chunk`)")
     return family
 
@@ -383,7 +421,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
              firsts=None, inverse=None, kept=None, keeps: bool = True, rounded: bool = False, apart: int = 0,
              values_gated: bool = False, unit_pairs: bool = False,
              decay_bound: float | None = None, ranged: bool = False, forked=None,
-             out_dtype=None, skipped: bool = False, reads=None) -> _Run:
+             out_dtype=None, skipped: bool = False, reads=None, unit_write: bool = False) -> _Run:
     """`forward`'s operands checked, padded and laid, and its launches before the output run: under a decay a
     head the solve's but where its `inverse` is given, and the weighted and states launches' but where their
     `kept` values, `(w, h, corrected, stored, prefix)`, are (`kept_forward`'s; its final memory then None;
@@ -439,7 +477,9 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     call = Call(heads, heads // k.shape[2], width, columns, rows, given, held, per_key, delta, family,
                 interpret, target, tiles.chunk, ranged=ranged, apart=apart, values_gated=values_gated,
                 unit_pairs=unit_pairs, decay_bound=decay_bound, producers=tiles.producers,
-                residents=tiles.residents, keys=tiles.keys, alone=not keeps)
+                residents=tiles.residents, keys=tiles.keys, rate_boundary=tiles.rate_boundary,
+                local_scores=tiles.local_scores, head_slope=g.ndim == 1, unit_write=unit_write,
+                alone=not keeps)
     _record_observed(call)
     table = None if forked is None else tabled(forked, width, columns)
     # A skip reads the values a launch holds as given (`Call.gated_keys`); else it is added after them.
@@ -449,7 +489,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     # The system's rows and the weights the reads' where the call takes them, else the keys'.
     reads, rows_of = (reads[0], reads[0]) if reads else (None, k)
     a, w, u, keys, scores, system = None, None, v, k, None, []
-    decays = laid(g).reshape(rows, -1)
+    decays = None if g.ndim == 1 else laid(g).reshape(rows, -1)
     if per_key:
         # A decay a key dimension's prefix's limbs `[R, HV * Dk]` and its scores, and its system's inverse
         # where the call solves it (no inverse given), merged after the walk's pairs (`_paired`).
@@ -457,9 +497,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
         scores, *system, prefix = _paired(q, k, decays, beta, taken, call, scale=scale, solves=solves,
                                           prefix=None if kept is None else kept[4], reads=reads)
     else:
-        # A decay a head's halves, a head's row of vectors `[HV, R]` each.
-        halves = algebra.prefix(decays.reshape(chunks, call.chunk, -1))
-        prefix = tuple(x.reshape(rows, heads).T for x in halves)
+        prefix = _scalar_prefix(g, decays, taken, chunks, call.chunk, heads)
     if per_key and delta and kept is not None:
         # The forward's inverse, weights, memories and corrected values given (`kept`): its scores and gated
         # keys alone formed again, the weighted launch without the delta rule's system.

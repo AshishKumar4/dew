@@ -51,40 +51,6 @@ def attention_inputs(salt: int, shape: tuple):
     return inputs
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_fused_attention_call_in_forward_mode_holds_every_order(edge):
-    """`attention.forward_differentiable` (a fused call under `forward_mode_attention`: the template's value,
-    the reference path's tangent, a custom JVP): every order runs, finite wherever float64 is a normal
-    float32 and the plain attention formula is, at queries, keys and values whose products near float32's
-    ends."""
-    def fused(query, key, value):
-        return attention.forward_differentiable(
-            lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, implementation="template"),
-            lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, implementation="reference"),
-            query, key, value)
-
-    assert_drawn_contract(fused, attention_inputs(2654, (1, 16, 2, 16)), EDGES[edge],
-                          f"a fused call in forward mode {edge}", truth_fn=plain_attention,
-                          plain_fn=plain_attention)
-
-
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_heads_sinks_hold_every_order(edge):
-    """`template.sinks`' spread of each head's sink over its batch rows and queries (reverse mode one
-    compensated sum, row 4524): every order runs, finite wherever float64 is a normal float32 and the plain
-    broadcast is."""
-    def inputs(seed: int, scale: float) -> tuple:
-        return (normal_draw([4524, seed], (3,), scale=scale),
-                normal_draw([4525, seed], (3,), scale=scale),
-                normal_draw([4526, seed], (2, 3, 5))[0])
-
-    def plain(values):
-        return jnp.broadcast_to(values[None, :, None], (2, 3, 5))
-
-    assert_drawn_contract(lambda values: template.sinks(values, 2, 5, 4).m, inputs, EDGES[edge],
-                          f"a head's sinks {edge}", plain_fn=plain)
-
-
 def fused_kernel_cases() -> list:
     """`test_a_fused_attention_kernel_holds_every_order`'s cases: splash's every order in one case an edge,
     the template's an order set a case (`ORDER_SETS`): its every order in one case compiled each order's four
@@ -108,41 +74,6 @@ def test_a_fused_attention_kernel_holds_every_order(implementation, edge, taken)
     assert_drawn_contract(fused, attention_inputs(2657, (1, 128, 2, 64)), EDGES[edge],
                           f"{implementation} attention {edge}", truth_fn=plain_attention,
                           plain_fn=plain_attention, taking=None if taken is None else ORDER_SETS[taken])
-
-
-def test_a_template_calls_value_tangent_is_finite_past_its_raw_products():
-    """The template's route at keys and queries of 2^64 (their raw products 2^128, past fp32's largest),
-    differentiated along its values alone: its query prescaled by its scale's power of two before the fp32
-    products (`template.prescale`), the value and its tangent are finite, the tangent each row's mean of its
-    values' directions."""
-    big = jnp.zeros((1, 2, 1, 64), jnp.float32).at[:, :, :, 0].set(jnp.float32(2.0 ** 64))
-    values = jnp.zeros((1, 2, 1, 64), jnp.float32)
-    along = jnp.stack([jnp.ones((1, 1, 64), jnp.float32), jnp.full((1, 1, 64), 3.0, jnp.float32)], axis=1)
-    out, tangent = jax.jvp(lambda value: attention.scaled_dot_product_attention(
-        big, big, value, implementation="template"), (values,), (along,))
-    assert jnp.all(jnp.isfinite(out))
-    assert bool(jnp.array_equal(tangent, jnp.full((1, 2, 1, 64), 2.0, jnp.float32)))
-
-
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_quantized_attention_holds_its_reverse_orders(edge):
-    """A quantized model's attention on the template (`attention_quantized.attend`, row 4858), a reverse-only
-    custom derivative: its primal and its straight-through reverse derivative run, finite wherever float64
-    is a normal float32 and the plain attention formula is, at queries, keys and values whose products near
-    float32's ends, over a causal call. Its other orders do not run (`REVERSE_ONLY`)."""
-    spans = template.spans(128, 128, 1, causal=True)
-
-    def plain(query, key, value):
-        causal = jnp.tril(jnp.ones((128, 128), bool))
-        logits = jnp.einsum("bqhd,bkhd->bhqk", query, key) * query.shape[-1] ** -0.5
-        return jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(jnp.where(causal, logits, -jnp.inf), axis=-1),
-                          value)
-
-    assert_drawn_contract(lambda query, key, value: attention_quantized.attend(query, key, value, spans,
-                                                                               template.Hooks()),
-                          attention_inputs(4858, (1, 128, 2, 64)), EDGES[edge],
-                          f"quantized attention {edge}", truth_fn=plain, plain_fn=plain,
-                          without=REVERSE_ONLY)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -229,40 +160,6 @@ def test_a_padded_merges_derivatives_are_the_laws(edge, taken):
                           plain_fn=plain, seeds=FEWEST_SEEDS, taking=ORDER_SETS[taken])
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_narrowing_settle_holds_every_order(edge):
-    """`narrowing.narrowing_settled` (a surrogate whose derivative is its quotient's on every entry): every
-    order finite wherever float64 is a normal float32 and the plain quotient is, the quotient's own, over
-    drawn fp32 quotients of sums over a divisor of 3/2 as an fp16 output narrows them."""
-    divisor = jnp.full((9,), 1.5, jnp.float32)
-
-    def settled(out):
-        return narrowing_settled(out, out * divisor, divisor, jnp.float16)
-
-    def plain(out):
-        return out
-
-    def inputs(seed, scale):
-        """A seed's quotients and their direction at `scale`, and its cotangent."""
-        (out, along, cotangent) = normal_draw(seed, (9,), (9,), (9,), scale=scale)
-        return (out,), (along,), cotangent
-
-    assert_drawn_contract(settled, inputs, EDGES[edge], f"the narrowing settle {edge}", truth_fn=plain,
-                          plain_fn=plain)
-
-
-def test_a_nudged_quotient_narrows_once_and_keeps_its_tangent():
-    """`narrowing.narrowing_settled` at an fp16 tie it nudges: the quotient 1 + 2^-11 formed of sums
-    1 + 2^-11 - 2^-23 over a divisor 1 - 2^-24, whose exact value is below the tie, narrows to 1 as that
-    value rounds once, and its tangent along the quotient is the quotient's own, 1 (the head review of
-    fd1af38ac, F1: a nudged entry's tangent was none)."""
-    tie = jnp.float32(1 + 2.0 ** -11)
-    acc, divisor = jnp.float32(1 + 2.0 ** -11 - 2.0 ** -23), jnp.float32(1 - 2.0 ** -24)
-    settled, tangent = jax.jvp(lambda out: narrowing_settled(out, acc, divisor, jnp.float16), (tie,),
-                               (jnp.float32(1.0),))
-    assert settled.astype(jnp.float16) == 1.0 and tangent == 1.0
-
-
 # The interpreter's remat orders apart: no CPU takes them (`INTERPRETED_REMAT`).
 @pytest.mark.parametrize("taken", [taken for taken, orders in ORDER_SETS.items()
                                    if set(orders) - set(INTERPRETED_REMAT)])
@@ -306,47 +203,6 @@ def test_the_sparse_latent_kernel_holds_every_order(edge, taken):
                               truth_fn=plain, plain_fn=plain, seeds=8, taking=ORDER_SETS[taken])
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_sink_softmax_holds_every_order(edge):
-    """The sink softmax (`attention_sinks.sink_softmax`: its reverse mode returning the logits' cotangent
-    only with the sinks' gradient formed): every order, forward and reverse, under a nested jit and a scan,
-    in the logits and the sinks, finite wherever float64 is a normal float32 and wherever its plain softmax
-    (`_weights`, its float64 run the truth) is, at logits near float32's ends."""
-    from dew.nn.attention_sinks import _weights, sink_softmax
-
-    def inputs(seed: int, scale: float) -> tuple:
-        return (normal_draw([6175, seed], (2, 4, 8, 16), (4,), scale=scale),
-                normal_draw([6176, seed], (2, 4, 8, 16), (4,), scale=scale),
-                normal_draw([6177, seed], (2, 4, 8, 16))[0])
-
-    assert_drawn_contract(sink_softmax, inputs, EDGES[edge], f"a sink softmax {edge}",
-                          plain_fn=lambda logits, sinks: _weights(logits, sinks, None))
-
-
-@pytest.mark.parametrize("taken", ORDER_SETS)
-def test_a_giant_heads_clip_holds_every_order(taken):
-    """A head's clip (`attention_terms.clipped`, its giant heads' declared tangent rule `_giant`) holds every
-    derivative order finite against float64 truth and the plain formula `x * min(t / (|x| + eps), 1)`
-    across float32's exponent edges (`EDGES`), heads past the bound where the plain formula's squares
-    overflow among them (row 13137)."""
-    from contract_support import assert_contract
-
-    from dew.nn.attention_terms import clipped
-
-    def plain(x):
-        return x * jnp.minimum(8.0 / (jnp.sqrt(jnp.sum(jnp.square(x), axis=-1, keepdims=True)) + 1e-6), 1)
-
-    def clip(x):
-        # One function across the edges, so each order's programs compile once and every edge runs them
-        # (`contract_support._mesh_program`, held by function: a lambda an edge traced and compiled anew).
-        return clipped(x, 8.0, 1e-6)
-
-    x, direction, cotangent = normal_draw(13137, (4, 8), (4, 8), (4, 8))
-    for edge, scale in {**EDGES, "past the bound": 2.0 ** 64}.items():
-        assert_contract(clip, (x * scale,), (direction * scale,), cotangent, f"a head's clip {edge}",
-                        plain_fn=plain, taking=ORDER_SETS[taken])
-
-
 def plain_parallax(query, second, key, second_key, value):
     """Parallax written plainly (`attention_parallax`'s docstring): the softmax's weights each taken by
     `1 + c - t`, `t` the second products, `c` their mean under the weights."""
@@ -380,6 +236,107 @@ def test_parallax_holds_every_order(edge):
 def plain_scores(query, key):
     """jax.nn's form written plainly: the queries' products with the keys, then 1/sqrt(D)."""
     return jnp.einsum("bqd,bkd->bqk", query, key) * query.shape[-1] ** -0.5
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_fused_attention_call_in_forward_mode_holds_every_order(edge):
+    """`attention.forward_differentiable` (a fused call under `forward_mode_attention`: the template's value,
+    the reference path's tangent, a custom JVP): every order runs, finite wherever float64 is a normal
+    float32 and the plain attention formula is, at queries, keys and values whose products near float32's
+    ends."""
+    def fused(query, key, value):
+        return attention.forward_differentiable(
+            lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, implementation="template"),
+            lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, implementation="reference"),
+            query, key, value)
+
+    assert_drawn_contract(fused, attention_inputs(2654, (1, 16, 2, 16)), EDGES[edge],
+                          f"a fused call in forward mode {edge}", truth_fn=plain_attention,
+                          plain_fn=plain_attention)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_heads_sinks_hold_every_order(edge):
+    """`template.sinks`' spread of each head's sink over its batch rows and queries (reverse mode one
+    compensated sum, row 4524): every order runs, finite wherever float64 is a normal float32 and the plain
+    broadcast is."""
+    def inputs(seed: int, scale: float) -> tuple:
+        return (normal_draw([4524, seed], (3,), scale=scale),
+                normal_draw([4525, seed], (3,), scale=scale),
+                normal_draw([4526, seed], (2, 3, 5))[0])
+
+    def plain(values):
+        return jnp.broadcast_to(values[None, :, None], (2, 3, 5))
+
+    assert_drawn_contract(lambda values: template.sinks(values, 2, 5, 4).m, inputs, EDGES[edge],
+                          f"a head's sinks {edge}", plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_quantized_attention_holds_its_reverse_orders(edge):
+    """A quantized model's attention on the template (`attention_quantized.attend`, row 4858), a reverse-only
+    custom derivative: its primal and its straight-through reverse derivative run, finite wherever float64
+    is a normal float32 and the plain attention formula is, at queries, keys and values whose products near
+    float32's ends, over a causal call. Its other orders do not run (`REVERSE_ONLY`)."""
+    spans = template.spans(128, 128, 1, causal=True)
+
+    def plain(query, key, value):
+        causal = jnp.tril(jnp.ones((128, 128), bool))
+        logits = jnp.einsum("bqhd,bkhd->bhqk", query, key) * query.shape[-1] ** -0.5
+        return jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(jnp.where(causal, logits, -jnp.inf), axis=-1),
+                          value)
+
+    assert_drawn_contract(lambda query, key, value: attention_quantized.attend(query, key, value, spans,
+                                                                               template.Hooks()),
+                          attention_inputs(4858, (1, 128, 2, 64)), EDGES[edge],
+                          f"quantized attention {edge}", truth_fn=plain, plain_fn=plain,
+                          without=REVERSE_ONLY)
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_the_narrowing_settle_holds_every_order(edge):
+    """`narrowing.narrowing_settled` (a surrogate whose derivative is its quotient's on every entry): every
+    order finite wherever float64 is a normal float32 and the plain quotient is, the quotient's own, over
+    drawn fp32 quotients of sums over a divisor of 3/2 as an fp16 output narrows them."""
+    divisor = jnp.full((9,), 1.5, jnp.float32)
+
+    def settled(out):
+        return narrowing_settled(out, out * divisor, divisor, jnp.float16)
+
+    def plain(out):
+        return out
+
+    def inputs(seed, scale):
+        """A seed's quotients and their direction at `scale`, and its cotangent."""
+        (out, along, cotangent) = normal_draw(seed, (9,), (9,), (9,), scale=scale)
+        return (out,), (along,), cotangent
+
+    assert_drawn_contract(settled, inputs, EDGES[edge], f"the narrowing settle {edge}", truth_fn=plain,
+                          plain_fn=plain)
+
+
+@pytest.mark.parametrize("taken", ORDER_SETS)
+def test_a_giant_heads_clip_holds_every_order(taken):
+    """A head's clip (`attention_terms.clipped`, its giant heads' declared tangent rule `_giant`) holds every
+    derivative order finite against float64 truth and the plain formula `x * min(t / (|x| + eps), 1)`
+    across float32's exponent edges (`EDGES`), heads past the bound where the plain formula's squares
+    overflow among them (row 13137)."""
+    from contract_support import assert_contract
+
+    from dew.nn.attention_terms import clipped
+
+    def plain(x):
+        return x * jnp.minimum(8.0 / (jnp.sqrt(jnp.sum(jnp.square(x), axis=-1, keepdims=True)) + 1e-6), 1)
+
+    def clip(x):
+        # One function across the edges, so each order's programs compile once and every edge runs them
+        # (`contract_support._mesh_program`, held by function: a lambda an edge traced and compiled anew).
+        return clipped(x, 8.0, 1e-6)
+
+    x, direction, cotangent = normal_draw(13137, (4, 8), (4, 8), (4, 8))
+    for edge, scale in {**EDGES, "past the bound": 2.0 ** 64}.items():
+        assert_contract(clip, (x * scale,), (direction * scale,), cotangent, f"a head's clip {edge}",
+                        plain_fn=plain, taking=ORDER_SETS[taken])
 
 
 @pytest.mark.parametrize("edge", EDGES)

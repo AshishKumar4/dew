@@ -19,6 +19,7 @@ from dew.algebra.printed import (
     Primitive,
     Ref,
     StaticTuple,
+    Switch,
 )
 
 _MIN_SHARED = 6
@@ -88,6 +89,11 @@ class _Fragment:
             return self.static(value)
         if isinstance(value, Primitive) and value.value in _SHIFTS:
             return self.static(value)
+        if isinstance(value, Call) and isinstance(value.callee, str):
+            # A nested call (a placement read off an input, `_generated.placed_like`): its operands bound
+            # as any others.
+            return Call(value.callee, tuple(self.operand(part) for part in value.operands),
+                        tuple((name, self.operand(part)) for name, part in value.keywords))
         return value
 
     def dimension(self, value: Extent) -> Extent:
@@ -267,6 +273,10 @@ def _reads(value: Operand) -> Iterator[str]:
         for operand in value.operands:
             yield from _reads(operand)
         for _, operand in value.keywords:
+            yield from _reads(operand)
+    elif isinstance(value, Switch):
+        yield from _reads(value.index)
+        for operand in value.operands:
             yield from _reads(operand)
 
 

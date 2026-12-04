@@ -30,7 +30,7 @@ import functools
 import math
 import operator
 from collections.abc import Callable, Sequence
-from typing import Literal, NamedTuple, overload
+from typing import Literal, NamedTuple, Protocol, overload, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -1163,7 +1163,8 @@ class Hooks:
     indices, and `key`, `fn(k, k_pos, *sides)` on a key head's `[k, D]` alike, each a row's own (a row's
     reduction over its width is its own), returning the tile in its dtype, which the products take; their
     side operands a HEAD's, a QUERY's (a query prologue's) or a KEY's (a key prologue's), each `[rows, 1]`
-    there, and a WIDTH's `[1, D]` (`prologue_kinds`): a Mosaic consumer gives the last two as the tile's
+    there, a WIDTH's `[1, D]` and an OUTPUT's `[rows, D]` (`prologue_kinds`, the operand's layout, a
+    rotation's angles): a Mosaic consumer gives a row's and a width's as the tile's
     entries, `[rows, D]`, which a prologue reads alike where it broadcasts them. Its rows' indices are
     their places in the call's sequence; a position of another count (a document's own, under packed
     documents) is a QUERY's or KEY's side operand."""
@@ -1186,25 +1187,53 @@ class Hooks:
 
 def prologue_kinds(side: str) -> tuple[Kind, ...]:
     """The kinds a `side` ('query' or 'key') prologue's parameters take: a head's scalar, its rows' own (a
-    query prologue's QUERY, a key prologue's KEY) and a WIDTH's."""
-    return (Kind.HEAD, Kind.QUERY if side == "query" else Kind.KEY, Kind.WIDTH)
+    query prologue's QUERY, a key prologue's KEY), a WIDTH's, and an OUTPUT's, laid as the operand
+    `[B, T, H, D]` is, a row's width entries (a rotation's angles), its batch and head extents 1 where
+    every row or head shares them."""
+    return (Kind.HEAD, Kind.QUERY if side == "query" else Kind.KEY, Kind.WIDTH, Kind.OUTPUT)
+
+
+@runtime_checkable
+class WholePrologue(Protocol):
+    """A query or key prologue (`Hooks.query`, `key`) stating its arithmetic twice: on a row tile `[rows, D]`
+    with its rows' positions and its parameters' tiles, as a kernel's consumers take it where they load the
+    operand (`__call__`), and over the whole operand `[B, T, H, D]` with its parameters as given, as its
+    model's eager program computes it (`whole`), which a call taking its prologues before it runs
+    (`prologued`)."""
+
+    def __call__(self, tile: jax.Array, positions: jax.Array, *params: jax.Array) -> jax.Array: ...
+
+    def whole(self, operand: jax.Array, *params: jax.Array) -> jax.Array: ...
 
 
 def prologued(operand: jax.Array, mod: Callable | None, params: tuple[Side, ...]) -> jax.Array:
     """`operand` `[B, T, H, D]` under its prologue `mod` (`Hooks.query`'s or `key`'s): each batch row's
     and head's tile `[T, D]` at its rows' indices, each reading its own parameters (`_prologue_param`);
-    `operand` itself where `mod` is None."""
+    `operand` itself where `mod` is None. A prologue that states its arithmetic over the whole operand
+    (`WholePrologue`, a model's eager program: its norm module's call, `rope.rotation_prologue`) runs that, so
+    a call taking its prologues before it runs its model's own program."""
     if mod is None:
         return operand
+    if isinstance(mod, WholePrologue):
+        return mod.whole(operand, *(param.value for param in params)).astype(operand.dtype)
     batch, tokens, heads, _ = operand.shape
     positions = jnp.arange(tokens)[:, None]
 
-    def one(row, head):
-        values = (_prologue_param(param, row, head) for param in params)
-        return mod(operand[row, :, head], positions, *values).astype(operand.dtype)
+    def applied(operand, *values):
+        sides = tuple(map(Side, values, (param.axes for param in params)))
 
-    rows = jax.vmap(jax.vmap(one, in_axes=(None, 0)), in_axes=(0, None))(jnp.arange(batch), jnp.arange(heads))
-    return rows.transpose(0, 2, 1, 3)
+        def one(tile, row, head):
+            taken = (_prologue_param(side, row, head) for side in sides)
+            return mod(tile, positions, *taken).astype(tile.dtype)
+
+        # Mapped over the operand's own axes, its layout kept: no gather of its tiles nor transpose after.
+        heads_of = jax.vmap(one, in_axes=(1, None, 0), out_axes=1)
+        return jax.vmap(heads_of, in_axes=(0, 0, None))(operand, jnp.arange(batch), jnp.arange(heads))
+
+    # Its intermediates recomputed by a differentiating caller, none kept, as a model's own norm keeps none
+    # (`norms.normalized_in_fp32`): kept, a Qwen3-8B training step's peak passed its eager one's (M-NA-102).
+    return jax.checkpoint(applied, policy=jax.checkpoint_policies.nothing_saveable)(
+        operand, *(param.value for param in params))
 
 
 def key_prologue_taken(key: jax.Array, hooks: Hooks) -> tuple[jax.Array, Hooks]:
@@ -1241,13 +1270,16 @@ def prologues_taken(query: jax.Array, key: jax.Array, hooks: Hooks | None
 
 def _prologue_param(param: Side, row: jax.Array, head: jax.Array) -> jax.Array:
     """A prologue's `param` as a batch row's and head's tile reads it (`prologued`): a head's scalar, its
-    rows' `[T, 1]`, a width's `[1, D]`, each from the row and head it shares (`shared_place`)."""
+    rows' `[T, 1]`, a width's `[1, D]`, a row's width entries `[T, D]` (`Kind.OUTPUT`, a rotation's angles),
+    each from the row and head it shares (`shared_place`)."""
     value = param.value
     match kind_of(param):
         case Kind.HEAD:
             return value[head]
         case Kind.WIDTH:
             return value[head if value.shape[0] > 1 else 0][None, :]
+        case Kind.OUTPUT:
+            return value[row if value.shape[0] > 1 else 0, :, head if value.shape[2] > 1 else 0]
         case _:
             row, head = shared_place(value.shape, row, head)
             return value[row, head][:, None]
@@ -1398,19 +1430,20 @@ def score_modded(products: jax.Array, hooks: Hooks) -> jax.Array:
 
 @overload
 def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
-              *, scale: float | None = None, residuals: Literal[False] = False, rounded_to=None) -> jax.Array:
+              *, scale: float | None = None, residuals: Literal[False] = False, rounded_to=None,
+              out_dtype=None) -> jax.Array:
     ...
 
 
 @overload
 def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
-              *, scale: float | None = None, residuals: Literal[True], rounded_to=None
+              *, scale: float | None = None, residuals: Literal[True], rounded_to=None, out_dtype=None
               ) -> tuple[jax.Array, jax.Array, jax.Array]:
     ...
 
 
 def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
-              *, scale: float | None = None, residuals: bool = False, rounded_to=None):
+              *, scale: float | None = None, residuals: bool = False, rounded_to=None, out_dtype=None):
     """The template's arithmetic in XLA ops: `query` `[B, Q, H, D]` over `key` and `value` `[B, K, Hk, D]` and
     `[B, K, Hk, Dv]`, a query head reading the key head it shares with `H // Hk` others, the keys `spans`
     leaves it. As the kernels compute it: products of the inputs accumulated in fp32 (fp64 for fp64
@@ -1426,7 +1459,9 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     dtype, a query that sees no key and starts from no state holding 0 for both; a softmax resumed from them
     (`Initial`) starts such a query from `m = -inf`. No hooks where `hooks` is None. `rounded_to`, where
     given, is the dtype the probabilities round to in the values' stead: values a caller widened (its copies'
-    gradients summed wide) weighed as their own dtype's (`attention_products._widely`)."""
+    gradients summed wide) weighed as their own dtype's (`attention_products._widely`). `out_dtype`, where
+    given, is the dtype the output rounds to in the query's stead (a hook past the call takes the normalized
+    output, `attention_route.attend`)."""
     hooks = Hooks() if hooks is None else hooks
     rounded_to = value.dtype if rounded_to is None else jnp.dtype(rounded_to)
     walked_initial(hooks.initial)
@@ -1497,9 +1532,10 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
         if hooks.initial is None or hooks.initial.valueless:
             normalized = held_mean(acc, total, rounded_to, functools.partial(
                 _scaled_mean, logits, value, m0, total0, acc0, rounded_to))
-        if hooks.output.fn is None and jnp.dtype(query.dtype).itemsize == 2:
+        stored = query.dtype if out_dtype is None else out_dtype
+        if hooks.output.fn is None and jnp.dtype(stored).itemsize == 2:
             # Rounded to odd for its narrowing, as the kernels' quotients outside a register epilogue are.
-            normalized = narrowing_settled(normalized, acc, total, query.dtype)
+            normalized = narrowing_settled(normalized, acc, total, stored)
         normalized = nan_massless(normalized, acc)
     else:
         # Normalized before the draw's multiplier narrows them, as the kernels take them: a kept weight's z
@@ -1522,7 +1558,7 @@ def reference(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     if massless is not None:
         total = jnp.where(massless, jnp.nan, total)
     out = output_hooked(normalized, hooks.output.fn, hooks.output.sides)
-    out = jnp.swapaxes(out.astype(query.dtype), 1, 2)
+    out = jnp.swapaxes(out.astype(query.dtype if out_dtype is None else out_dtype), 1, 2)
     return (out, safe, total) if residuals else out
 
 
@@ -1616,6 +1652,14 @@ def output_hooked(out: jax.Array, output_mod: Callable | None, output_params: tu
 
     batch, heads = out.shape[:2]
     return jax.vmap(jax.vmap(one, in_axes=(None, 0)), in_axes=(0, None))(jnp.arange(batch), jnp.arange(heads))
+
+
+def output_hooked_rows(out: jax.Array, output_mod: Callable | None, output_params: tuple[Side, ...]
+                       ) -> jax.Array:
+    """`output_hooked` of an output laid `[B, Q, H, Dv]`, as a call returns it."""
+    if output_mod is None:
+        return out
+    return jnp.swapaxes(output_hooked(jnp.swapaxes(out, 1, 2), output_mod, output_params), 1, 2)
 
 
 LOG2E = 1.4426950408889634
@@ -1817,13 +1861,12 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
                 block: int, table: jax.Array | None = None, *, query_block: int | None = None,
                 by_position: bool = False, widths: Callable[[int], int] = power_of_two,
                 pad_score: Callable = padded_side) -> PaddedCall:
-    """A call's one padding for every mainloop of the template (`PaddedCall`): its queries and keys at
-    whole `block`s (a backend's largest tile), its queries at whole `query_block`s instead where a launch
-    walks no key block of its own over them (an inference forward's), its head widths at powers of two
-    (`widths`; a TMA family's `head_width`), its spans an interval a query unless the caller's programs
-    read them `by_position` (`KeySpans.per_span`). A paged call's (`table`, its page table) `key` and
-    `value` are its pools `[KV, P, page, D]`, flattened, padded in their widths alone: its keys are its
-    table's slots, whole blocks where its page is."""
+    """The operands shared by a mainloop's launches. Keys and values fill whole `block`s; queries fill
+    `query_block`s where given and the same blocks as the keys otherwise; score sides by `pad_score` (a
+    backend's layout). Head widths round up under `widths` (a TMA family's `head_width`), the spans an
+    interval a query unless the caller's programs read them `by_position` (`KeySpans.per_span`). A paged
+    call's (`table`, its page table) `key` and `value` are its pools `[KV, P, page, D]`, flattened, padded
+    in their widths alone: its keys are its table's slots, whole blocks where its page is."""
     queries, width = query.shape[1], query.shape[3]
     page = None if table is None else key.shape[2]
     keys, value_width = (key.shape[1] if table is None else table.shape[1] * key.shape[2]), value.shape[-1]
@@ -1865,8 +1908,15 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
                    tuple(padded_side(param, padded_q, padded_k, padded_dv, widened=False)
                          for param in hooks.output.sides),
                    queries, keys, table, page, spans.per_span,
-                   tuple(padded_side(param, padded_q, padded_k, padded_d, widened=False)
-                         for param in hooks.query.sides))
+                   tuple(padded_side(param, padded_q, padded_k, _prologue_columns(param, padded_d, widths),
+                                     widened=False) for param in hooks.query.sides))
+
+
+def _prologue_columns(param: Side, width: int, widths: Callable[[int], int]) -> int:
+    """The columns a launch loads a query prologue's parameter at (`padded_side`): a row's entries
+    (`Kind.OUTPUT`, a rotation's angles) at their own, padded as a head is (`widths`), so a consumer holds
+    no zeros past them; every other at the query's padded `width`."""
+    return widths(param.value.shape[-1]) if kind_of(param) is Kind.OUTPUT else width
 
 
 def kept_dtype(dtype) -> str:
@@ -2303,9 +2353,9 @@ def gradients(launch: Callable, query: jax.Array, key: jax.Array, value: jax.Arr
     summed in XLA); the Mosaic one-launch schedule adds dQ's tiles and a key head's query heads' dK and dV
     atomically, in their arrival order. A resumed decode state (`Initial.normalized`) is refused
     (`walked_initial`), as every walk refuses it: its `acc` the output, which the state's gradient would
-    divide by its total again. Under `certify` (a certify form's, `attention_mosaic.backward_certified`) the
-    launch returns last the D `split_delta` took, and the gradients come with the rows of D the launches
-    took (`BackwardRows`)."""
+    divide by its total again. Under `certify` (a certify form's,
+    `attention_mosaic_certified.backward_certified`) the launch returns last the D `split_delta` took, and the
+    gradients come with the rows of D the launches took (`BackwardRows`)."""
     hooks = Hooks() if hooks is None else hooks
     outputs, shift, hooks, call, kinds, starts, cotangent = _launched_gradients(
         launch, query, key, value, spans, hooks, dout, residuals, block=block, scale=scale, prepare=prepare)

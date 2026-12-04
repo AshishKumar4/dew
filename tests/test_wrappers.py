@@ -1,7 +1,7 @@
 """Multimodal wrappers: config translation and weight maps with parity.
 
 translate_wrapper_config turns a gemma3, llama4, gemma4 or qwen3_5 wrapper
-into its decoder, tower and projector records; translate_wrapper_weights
+into its decoder, tower and projector records; read_wrapper
 routes the released model.* nesting into the three trees, whose prefixes the
 translation tests write down per family. Tower and projector parity rides the
 tiny wrapper fixtures, whose vision halves come from the shared systems in
@@ -32,7 +32,7 @@ from interop_support import respelled
 from model_support import attending
 from safetensors.numpy import load_file
 
-from dew.interop.hf_decoders import translate_wrapper_config, translate_wrapper_weights
+from dew.interop.hf_decoders import read_wrapper, translate_wrapper_config
 from dew.registry import projectors, towers
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "hf"
@@ -171,8 +171,7 @@ def load_wrapper(name):
     directory = FIXTURES / name
     record = translate_wrapper_config(
         json.loads((directory / "config.json").read_text()))
-    variables = translate_wrapper_weights(
-        load_file(str(directory / "model.safetensors")), record)
+    variables, _, _ = read_wrapper(load_file(str(directory / "model.safetensors")), record)
     return directory, record, variables
 
 
