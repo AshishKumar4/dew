@@ -63,6 +63,7 @@ from dew.nn.kernels.templates.cost import (
     most,
     repeated,
     stored,
+    stored_bytes,
 )
 from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Role, mean, merged_walk
 from dew.nn.kernels.templates.operation_work import (
@@ -553,7 +554,7 @@ def _copied(equation) -> int:
     side = "dst" if equation.primitive is gpu.copy_gmem_to_smem_p else "src"
     shaped = _transformed(avals[0 if side == "src" else 1], params[f"{side}_transforms_treedef"],
                           leaves[side])
-    return resources.stored_bytes(shaped.shape, shaped.dtype)
+    return stored_bytes(shaped.shape, shaped.dtype)
 
 
 def _smem_to_tmem_bytes(equation) -> int:
@@ -562,7 +563,7 @@ def _smem_to_tmem_bytes(equation) -> int:
     params, avals = equation.params, [variable.aval for variable in equation.invars]
     smem_tree = params["smem_tree"]
     shaped = _transformed(avals[0], smem_tree, avals[2:2 + smem_tree.num_leaves])
-    return resources.stored_bytes(shaped.shape, shaped.dtype)
+    return stored_bytes(shaped.shape, shaped.dtype)
 
 
 @dataclasses.dataclass
