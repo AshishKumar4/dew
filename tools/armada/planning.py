@@ -377,7 +377,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     for exactly these inputs (`reusable`) share tasks of the target's lookups each, which look each up again
     in their containers, so the verdict names every file and containers scale with the change. Every weight
     is what the fleet measured the file's rows take (`weights`), cold where its runs ran cold, with no flat
-    charge per task. A site marked one of `session.SHARDS` runs as armada's
+    charge per task. A site marked one of `invocation.SHARDS` runs as armada's
     map and judge, apart from its file's tasks (`site_entries`). The `census` (check 1's CENSUS) is the whole
     suite with the cache off, whatever this environment says, each entry carrying it to its task."""
     cache = "off" if census else os.environ.get("DEW_TEST_CACHE") or "on"
@@ -609,10 +609,10 @@ def stale_cost(name: str, group: str, reading: "Reading") -> float:
 
 
 def sited(group: str) -> bool:
-    """Whether a row's `group` is a check-1 site's judge's (`session.SITE`, its test's own, not a map task's
-    draws span): never a file's whole (""), a cut file's part (`k/n`) or a dry prepare's variant
+    """Whether a row's `group` is a check-1 site's judge's (`invocation.SITE`, its test's own, not a map
+    task's draws span): never a file's whole (""), a cut file's part (`k/n`) or a dry prepare's variant
     (`k/n@prepare-...`)."""
-    site = ci.session.SITE.fullmatch(group)
+    site = ci.invocation.SITE.fullmatch(group)
     return site is not None and site["start"] is None
 
 

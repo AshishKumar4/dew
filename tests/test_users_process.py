@@ -22,8 +22,8 @@ from lane_environment import users_process
 from process_support import relayed
 from tool_support import load
 
-session = load("session", "tools/armada")
-"""CI's pytest session: what a task's pytest never inherits (`UNKEYED`), and its deadline."""
+invocation = load("invocation", "tools/armada")
+"""What CI's test process is started with: what a task's pytest never inherits (`UNKEYED`)."""
 
 FLOWS = (
     # A T5 tower's attention over 256 keys summed in fp32, the reference route's in blocks of keys and the
@@ -60,7 +60,7 @@ def test_a_flow_holds_in_a_process_that_computes_as_a_users_does(flow, case, tmp
     report = tmp_path / "flow.xml"
     # The flow whole: what a supervisor's environment would have pytest select or load is no part of it.
     environment = {name: value for name, value in users_process(os.environ).items()
-                   if name not in session.UNKEYED}
+                   if name not in invocation.UNKEYED}
     target = f"{tests.name}/{flow.__module__}.py::{NAMES[TARGETS.index((flow, case))]}"
     ran = relayed([sys.executable, "-m", "pytest", target, "-q", "--no-header", "-p", "no:cacheprovider",
                    f"--junitxml={report}"], environment, timeout=FLOW_SECONDS)

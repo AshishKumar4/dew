@@ -41,6 +41,7 @@ def loaded(path: Path):
 session, records, followed, digests, grading, costs, cuts, rows = (
     loaded(HERE / f"{name}.py")
     for name in ("session", "records", "followed", "digests", "grading", "costs", "cuts", "rows"))
+invocation = session.invocation
 (store, record_key, green_key, main_key, baseline_key, Unread, UNREAD, epoch, begun, recorded, written) = (
     records.store, records.record_key, records.green_key, records.main_key, records.baseline_key,
     records.Unread, records.UNREAD, records.epoch, records.begun, records.recorded, records.written)
@@ -149,7 +150,7 @@ def key_parts(name: str, split: str, depends: list[str],
         # A whole file's run is its own process's (ci.py's `task`): a green run beside others, which may
         # have passed on what they left in it, is none of its (row 3924's review).
         parts.append(("apart", APART))
-    if session.SITE.fullmatch(split):
+    if invocation.SITE.fullmatch(split):
         parts.append(("site", split.encode()))
     elif split and split != COLLECT:
         # A process variant's (`varied`) by its name beside its cut's tests; a whole file's variant, its name.
@@ -317,7 +318,7 @@ def limit_candidates(rows_: Sequence[tuple[str, str]], changes: Mapping[tuple[st
     limits = set(followed.LIMITS.values())
     return {each: f"{held}:{LIMIT_ONLY}" for each in rows_
             if changes.get(each) and changes[each][0] and set(changes[each][0]) <= limits
-            and not session.SITE.fullmatch(each[1])}
+            and not invocation.SITE.fullmatch(each[1])}
 
 
 SHARED_PARTS: dict[str, dict[str, str]] = {}
@@ -435,7 +436,7 @@ def named_at_commit(python: str, place: str, held: str, key: str, token: str,
                 until=until)
 
 
-def parted_record(path: Path = session.DURATIONS) -> dict[str, dict[str, float]]:
+def parted_record(path: Path = invocation.DURATIONS) -> dict[str, dict[str, float]]:
     """The durations record by test file, each file's tests in node-id order; `path`, the record a task's
     groups are cut by where it is another's (`session.cut_record`: a GPU tier's own seconds)."""
     parted: dict[str, dict[str, float]] = {}
@@ -451,8 +452,8 @@ def own_tests(name: str, tests: dict[str, float]) -> dict[str, float]:
     return session.own(session.standing(name, tests), sites(name))
 
 
-def durations_record(path: Path = session.DURATIONS) -> dict[str, float]:
-    """The durations record (`session.DURATIONS`, or the one at `path`): each test's node id and its cost
+def durations_record(path: Path = invocation.DURATIONS) -> dict[str, float]:
+    """The durations record (`invocation.DURATIONS`, or the one at `path`): each test's node id and its cost
     (`session.cost`)."""
     return session.costs(path)
 
@@ -461,12 +462,12 @@ def members(name: str, split: str, reading: Reading | None = None, *, evenly: bo
     """The node ids split.py cuts into group `split` ("G/N") of test file `name`'s recorded tests but its
     sites' (`own_tests`), once a reading (`Reading.cut`): as the task's groups are cut, by their record's
     seconds (`session.cut_record`: a GPU tier's, its GPUs'), a dry prepare's by their count where `evenly`
-    (`session.SPLIT_EVENLY`), so a row stands for no other cut's group."""
+    (`invocation.SPLIT_EVENLY`), so a row stands for no other cut's group."""
     index, count = (int(part) for part in split.split("/"))
     return (Reading() if reading is None else reading).cut(name, count, evenly=evenly)[index - 1]
 
 
-SITE_MARK = re.compile(r"\bmark\.(?:" + "|".join(session.SHARDS) + r")\b")
+SITE_MARK = re.compile(r"\bmark\.(?:" + "|".join(invocation.SHARDS) + r")\b")
 """A site's mark as a test file's source spells it (`sites`), which a file that holds none never parses."""
 
 
@@ -482,7 +483,7 @@ def armada_dir(variable: str, default: str) -> Path:
 
 
 def sites(name: str) -> "dict[str, Mark]":
-    """Test file `name`'s tests marked one of `session.SHARDS`, each by its name in the file (a class's
+    """Test file `name`'s tests marked one of `invocation.SHARDS`, each by its name in the file (a class's
     method's `Class.test_name`) with its mark (`Mark`). Read from the source, as `gangs` reads its models: the
     plan runs under a Python with no pytest (`pinned`) and imports no test, so it reads the mark on the test's
     own decorator, `@pytest.mark.check1_shards(seeds=S, per_task=P)` or `@pytest.mark.shards(units=N,
@@ -506,7 +507,7 @@ def marked_sites(name: str, text: str) -> "dict[str, Mark]":
                        line, declared, staged(counts.get("conditioning", 0)),
                        counts.get("conditioning_per_task", 0))
             for site, (kind, counts, line) in session.declared_marks(name, text).items()
-            for declared in [counts[session.SHARDS[kind]]]}
+            for declared in [counts[invocation.SHARDS[kind]]]}
 
 
 def site_task(python: str, name: str, test: str, span: tuple[int, int] | None = None) -> str:
@@ -559,14 +560,14 @@ def looked_entry(path: str, looked: str) -> bool:
 
 
 def site_inputs(python: str, row_name: str, depends: list[str] | None) -> list[str] | None:
-    """What row `row_name` of a check-1 site's task ran on (`session.SITE`), given what its own run executed
-    and read (`depends`, None where that is not known): a map task's own, kept among its artifacts for its
-    judge, which reads every one of its map tasks' among its inputs and keys on them with its own
+    """What row `row_name` of a check-1 site's task ran on (`invocation.SITE`), given what its own run
+    executed and read (`depends`, None where that is not known): a map task's own, kept among its artifacts
+    for its judge, which reads every one of its map tasks' among its inputs and keys on them with its own
     (`cache_key`), so the site's key covers what its draws ran, which the judge runs none of (an arm run as
     given, a branch of a later seed): its first stage's map tasks', and its later ones' where they ran; None
     where one of those is not known or not found. Any other row's, as it is."""
     _, name, group = parsed_row(row_name)
-    site = session.SITE.fullmatch(group)
+    site = invocation.SITE.fullmatch(group)
     if site is None:
         return depends
     test = site["test"]
@@ -696,7 +697,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         file = grading.owning(name)
         ran = executed.get(file, {"depends": None, "reads": [], "peak": None, "shares": 0, "pools": 0})
         why: list[str] = [*(ran.get("why") or ())]  # Each reason the row keeps no key, as its record says.
-        site = session.SITE.fullmatch(parsed_row(row_["name"])[2])  # a check-1 judge reads not as its site
+        site = invocation.SITE.fullmatch(parsed_row(row_["name"])[2])  # a check-1 judge reads not as its site
         read = (None if ran["depends"] is None or (site is not None and site["start"] is None) else
                 sorted({*ran["depends"], *(opened or ())}))
         if ran["depends"] is not None:
