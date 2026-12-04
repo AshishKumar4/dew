@@ -16,7 +16,7 @@ import jax.numpy as jnp
 from jax.custom_batching import custom_vmap
 from jax.custom_derivatives import SymbolicZero
 
-from dew.algebra import derive, engine, ratios, windows
+from dew.algebra import derive, engine, ratios, walks, windows
 from dew.algebra.forms import Derived, WalkLaw
 from dew.nn.derivatives import Protected, contracted, declared_tangent, marked, straight_through
 from dew.nn.float_bits import raw_fields, stored_zero, widened_exactly
@@ -176,13 +176,13 @@ def declaration(kind: Literal["weighted", "masked", "covariance"], rank: int = 2
 def derived(kind: Literal["weighted", "masked", "covariance"], rank: int = 2, *,
             accurate: bool = False) -> Derived:
     """Derived `(init, step, merge, finish)` forms for `declaration(kind, rank)`."""
-    return derive.derive(declaration(kind, rank), accurate=accurate, saturation=SATURATION)
+    return walks.derive(declaration(kind, rank), accurate=accurate, saturation=SATURATION)
 
 
 @functools.cache
 def _derived_with_total(kind: Literal["weighted", "covariance"], rank: int = 2) -> Derived:
     """Derived forms exposing total weight `n` as the final declared output (no extra reduction slot)."""
-    return derive.derive(_reduction(kind, rank, with_total=True), accurate=False, saturation=SATURATION)
+    return walks.derive(_reduction(kind, rank, with_total=True), accurate=False, saturation=SATURATION)
 
 
 def _tiled(operands: dict[str, jax.Array], tile: int) -> dict[str, jax.Array]:

@@ -32,12 +32,12 @@ from pathlib import Path
 from derived_weight import LIMIT_MIB, weight, within
 
 from dew import _files
-from dew.nn.kernels import generation
+from dew.nn.kernels import targets
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 OUT = ROOT / "src" / "dew" / "algebra" / "derived"
-GENERATIONS = tuple(name for name, target in generation.TARGETS.items() if not generation.tpu(target))
+GENERATIONS = tuple(name for name, target in targets.TARGETS.items() if not targets.tpu(target))
 """The CUDA generations a package's entries are derived for by default: every one Dew's table states."""
 def lowered(step: str, generation: str) -> dict:
     """`step` lowered for a GPU of `generation` in this process, its derivations written to the store Dew's

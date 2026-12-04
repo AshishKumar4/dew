@@ -15,7 +15,7 @@ from typing import Any
 import jax
 
 from dew.nn.derivatives import marked_call_p
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.programs import equations
 
 TRACED_TILE = 16
@@ -115,7 +115,7 @@ def lowering_rules(target) -> dict:
     """The rules a hook's operations need on `target`'s Mosaic launches: a TPU core's TensorCore rules; a
     GPU's at warpgroup semantics. Their lowering modules imported here, where a launch reads them: a model
     importing attention loads neither (about 0.3 s an interpreter)."""
-    if generation.tpu(target):
+    if targets.tpu(target):
         from jax._src.pallas.mosaic import core as tpu_core, lowering as mosaic_tpu_lowering
 
         return mosaic_tpu_lowering.lowering_rules[tpu_core.CoreType.TC]

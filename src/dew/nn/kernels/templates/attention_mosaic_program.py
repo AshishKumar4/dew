@@ -24,7 +24,7 @@ from jax.core import ShapedArray, Tracer
 from jax.experimental import pallas as pl
 
 from dew import _cache
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
     after_walk,
@@ -225,7 +225,7 @@ def query_rows(family: mosaic.Family, dtype, rows: int) -> int:
 
 
 def bundle_of(tiles: "Tiles | BackwardTiles", dtype, *,
-              target: generation.GpuTarget | None = None) -> mosaic.Family:
+              target: targets.GpuTarget | None = None) -> mosaic.Family:
     """The bundle `tiles` run on: `target`'s (or the current device's `generation.gpu_target`) layout their
     family names, which their legality matched (`MosaicForward.legal`). A config names its physical layout;
     which configs a call derives is the qualification's (`layouts`), so a config pinned on a family not yet
@@ -256,7 +256,7 @@ def backward_family(family: mosaic.Family, tiles: "BackwardTiles") -> mosaic.Fam
     read from registers)."""
     side = min(tiles.block_q, tiles.block_k)
     return family.specialized(side, side) if side < family.role_rows else family
-"""The instruction families this mainloop runs on (`generation.family`), each by its bundle: wgmma's. A
+"""The instruction families this mainloop runs on (`targets.family`), each by its bundle: wgmma's. A
 family without one (mma.sync's, until its thin mainloop) takes another mainloop (`MosaicForward.eligible`,
 `MosaicBackward.eligible`)."""
 

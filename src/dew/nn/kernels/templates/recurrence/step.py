@@ -24,7 +24,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew import _cache
 from dew.nn import norms, sharding
-from dew.nn.kernels import generation, recurrence, recurrence_algebra, short_conv, tuning
+from dew.nn.kernels import generation, recurrence, recurrence_algebra, short_conv, targets, tuning
 from dew.nn.kernels.templates import cost, mosaic, resources, scan
 from dew.nn.kernels.templates.recurrence.conv import read_taps
 from dew.nn.precision import (
@@ -83,7 +83,7 @@ def step_registers() -> int:
     return UNROLLED * (1 + 3) + STEP_SCALARS
 
 
-def _resident(halves: int, target: generation.GpuTarget) -> int:
+def _resident(halves: int, target: targets.GpuTarget) -> int:
     """The programs of `halves` warpgroups a multiprocessor of `target` holds at once at the step's
     registers (`step_registers`, the shared planner's `resources.RegisterModel`), which its compile caps a
     thread's registers at (`mosaic.compiler_params`' `resident`)."""
@@ -94,7 +94,7 @@ def _resident(halves: int, target: generation.GpuTarget) -> int:
     return model.resident(registers)
 
 
-def _plan(key_width: int, programs: int, target: generation.GpuTarget) -> tuple[int, int]:
+def _plan(key_width: int, programs: int, target: targets.GpuTarget) -> tuple[int, int]:
     """The warpgroups a program's keys split between and the programs a multiprocessor holds of it, for a
     grid of `programs` on `target`. Two halves where the keys are a power of two of whole turns
     (`UNROLLED`) each and the grid of two-warpgroup programs is one wave of the device (`_resident` at two

@@ -21,8 +21,6 @@ if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
     from dew.nn.kernels.diagonal import diagonal_scan
     from dew.nn.kernels.generation import (
         PALLAS_CHOICES,
-        TARGETS,
-        GpuTarget,
         assumed,
         backend,
         bf16_dot_runs,
@@ -35,6 +33,7 @@ if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
     )
     from dew.nn.kernels.rwkv4 import wkv4
     from dew.nn.kernels.ssd import ssd_kernel_platform, ssd_kernel_runs
+    from dew.nn.kernels.targets import TARGETS, GpuTarget
 
 _EXPORTS = {
     "PALLAS_CHOICES": "dew.nn.kernels.generation",

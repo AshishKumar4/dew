@@ -25,7 +25,7 @@ from jax.experimental import pallas as pl
 from dew.batch import document_firsts
 from dew.mesh import logical_spec, mesh_axes
 from dew.nn.aligned import aligned_sum
-from dew.nn.kernels import generation, launches, tuning
+from dew.nn.kernels import generation, launches, targets, tuning
 from dew.nn.kernels.tables import Column, column, packed, unpacked
 from dew.nn.precision import compensated_add
 from dew.nn.sharding import rows_like
@@ -118,7 +118,7 @@ def _wide() -> bool:
     the targets do not list takes the 99 KB picks, which every Triton GPU's block holds, as a CPU does that
     states no GPU it emulates."""
     target = generation.gpu_target()
-    return (target.shared_limit or 0) >= (generation.TARGETS["sm80"].shared_limit or 0)
+    return (target.shared_limit or 0) >= (targets.TARGETS["sm80"].shared_limit or 0)
 
 
 def zero_padded(x, axis: int, size: int):

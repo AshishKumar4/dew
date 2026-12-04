@@ -18,7 +18,7 @@ from reference_error import FEWEST_SEEDS, as_given, assert_as_exact
 
 from dew.algebra import windows
 from dew.nn import programs
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
     attention as template,
     attention_algebra as algebra,
@@ -459,12 +459,12 @@ def _traced_merge_bytes(spec, padded: jax.ShapeDtypeStruct, stacked: jax.ShapeDt
 
 
 def _mosaic_kernel_body(spec, padded: jax.ShapeDtypeStruct, stacked: jax.ShapeDtypeStruct,
-                        queries: int, width: int, block: int, *, target: generation.GpuTarget,
+                        queries: int, width: int, block: int, *, target: targets.GpuTarget,
                         out_dtype=None, out_heads: int | None = None, output_mod=None,
                         output_kinds: tuple[template.Kind, ...] = (),
                         output_specs: tuple[jax.ShapeDtypeStruct, ...] = ()):
     """Trace `merged_mosaic.launch` and return its kernel equation and body jaxpr."""
-    family = generation.family(target.generation) or "mma.sync"
+    family = targets.family(target.generation) or "mma.sync"
     launch = functools.partial(
         merged_mosaic.launch, units=algebra.units_of(spec), queries=queries, width=width, block=block,
         out_dtype=out_dtype, out_heads=out_heads, output_mod=output_mod, output_kinds=output_kinds,
@@ -477,7 +477,7 @@ def _mosaic_kernel_body(spec, padded: jax.ShapeDtypeStruct, stacked: jax.ShapeDt
 
 
 def _mosaic_emitted_roles(spec, padded: jax.ShapeDtypeStruct, stacked: jax.ShapeDtypeStruct,
-                          queries: int, width: int, block: int, *, target: generation.GpuTarget,
+                          queries: int, width: int, block: int, *, target: targets.GpuTarget,
                           out_dtype=None, out_heads: int | None = None, output_mod=None,
                           output_kinds: tuple[template.Kind, ...] = (),
                           output_specs: tuple[jax.ShapeDtypeStruct, ...] = ()) -> tuple[emitted.Role, ...]:

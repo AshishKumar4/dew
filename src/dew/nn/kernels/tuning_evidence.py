@@ -16,7 +16,7 @@ from jax.extend import core as jax_core
 from dew import _cache, _facts
 from dew.algebra.terms import equation_configs, opaque, parameter_key
 from dew.nn import programs
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import report
 
 
@@ -106,7 +106,7 @@ class Admission(NamedTuple):
 
 
 class _Recipes(NamedTuple):
-    target: generation.GpuTarget
+    target: targets.GpuTarget
     graphs: dict[str, jax_core.Jaxpr]
     epoch: object
 
@@ -130,7 +130,7 @@ def observing():
 
 
 @contextlib.contextmanager
-def measuring(target: generation.GpuTarget | None):
+def measuring(target: targets.GpuTarget | None):
     token = _RECIPES.set(None if target is None else _Recipes(target, {}, object()))
     try:
         yield

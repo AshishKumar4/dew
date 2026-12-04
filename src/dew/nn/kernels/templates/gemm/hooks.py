@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates.hooks import lowers
 
 
@@ -221,7 +221,7 @@ def _hook_bundle(dtype, target):
     (`bundles.of`); None on a TPU core."""
     from dew.nn.kernels.templates import bundles
 
-    return None if generation.tpu(target) else bundles.of(target.generation, dtype, stated=True)
+    return None if targets.tpu(target) else bundles.of(target.generation, dtype, stated=True)
 
 
 def _lowers(hook, tiles: tuple, sides, target, dtype, *, epilogue: bool) -> bool:
