@@ -61,6 +61,7 @@ from dew.nn.derivatives import Protected, contracted, declared_tangent
 from dew.nn.kernels.generation import symbolic_tangent
 from dew.nn.nested import nested
 from dew.nn.precision import (
+    EXACT_FLOAT32,
     accurate_exp,
     at_least_fp32,
     compensated_add,
@@ -636,10 +637,10 @@ def _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, s
         # The scalar decay as a product of no contraction: the same multiply forward, its decay's cotangent
         # one contraction over the state where a reduction of rounded products took a turned call's
         # forked log decay gradient to 1.59 times the token walk's (a read of the decayed reader instead
-        # underflows a reader the state's magnitude rescues).
+        # underflows a reader the state's magnitude rescues); exact float32, as the multiply it stands for.
         transitioned = (_scaled(transition, factors) if split_read else
                         lax.dot_general(transition, decay[0].astype(transition.dtype), (((), ()), ((), ())),
-                                        precision=lax.Precision.HIGHEST))
+                                        precision=EXACT_FLOAT32))
         h = transitioned + b[:, None] * u[None, :]
         if readout is None:
             return h, None
