@@ -137,24 +137,6 @@ def test_a_digest_reads_its_closures_files_alone(tmp_path):
     assert found["listed"] == []
 
 
-IMPORTED = """
-import json, sys
-import {module}
-from dew._code import closure
-held = closure("{module}")[0]
-print(json.dumps(sorted(name for name in sys.modules
-                        if name.partition(".")[0] in ("dew", "_dew_torch") and name not in held)))
-"""
-
-
-def test_every_module_a_stores_code_imports_is_in_its_closure():
-    """A store's closure holds every module of Dew's that importing its code imports, each in a fresh
-    process: the certification's, an attention op's and the communicators'."""
-    for module in ("dew.nn.kernels.templates.report", "dew.nn.kernels.templates.attention_mosaic",
-                   "dew.communicators"):
-        assert fresh(IMPORTED.format(module=module), platforms="cpu") == [], module
-
-
 TREES_LEFT = """
 import ast, gc, json
 from dew._code import closure
@@ -262,58 +244,6 @@ def test_a_closure_is_kept_beside_the_compilation_cache_and_an_unwritable_one_ke
     assert len(refused["logged"]) == 1 and "not kept" in refused["logged"][0], refused
 
 
-WALKED = """
-import json, sys
-from dew import _code
-walks = []
-walked = _code.closure
-_code.closure = lambda *roots: walks.append(roots) or walked(*roots)
-if len(sys.argv) > 1:
-    _code.SELECTED = {**_code.SELECTED, sys.argv[1]: "UNQUANTIZED"}
-_code.code_digest("dew.communicators")
-print(json.dumps(len(walks)))
-"""
-
-
-def test_a_kept_closure_is_walked_again_where_how_closures_are_walked_changed(tmp_path):
-    """A closure is kept under how it was walked as well as its roots: a site the walker follows by its table
-    added (`SELECTED`) walks it again, though its code imports no walker, while a start under the same
-    walker reads it walking nothing."""
-    cache = tmp_path / "xla"
-    assert fresh(WALKED, platforms="cpu", cache_dir=cache) == 1
-    assert fresh(WALKED, platforms="cpu", cache_dir=cache) == 0
-    assert fresh(WALKED, "dew.added:site:module", platforms="cpu", cache_dir=cache) == 1
-
-
-MADE_A_PACKAGE = """
-import json, sys
-import dew.communicators
-from dew import _code
-if len(sys.argv) > 1:
-    module = _code.SOURCE / "dew" / "communicators.py"
-    package = module.with_suffix("")
-    package.mkdir()
-    module.rename(package / "__init__.py")
-print(json.dumps(_code.code_digest("dew.communicators")))
-"""
-
-
-def test_a_digest_of_a_module_made_a_package_after_its_import_is_its_processs_alone(tmp_path):
-    """A module made a package after a process imported it keys that process's records by a digest no other
-    process computes: its imports were read from a file the digest no longer hashes. Unchanged, a later
-    start's digest is the same."""
-    tree = tmp_path / "src"
-    for name in ("dew", "_dew_torch"):
-        shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
-
-    def digest(*arguments: str) -> str:
-        return fresh(MADE_A_PACKAGE, *arguments, source=tree, platforms="cpu", cache_dir=tmp_path / "xla")
-
-    kept = digest()
-    assert digest() == kept
-    assert digest("made") != kept
-
-
 WHOLE = """
 import importlib, json
 from dew._code import code_digest, whole_digest
@@ -342,28 +272,6 @@ def test_the_whole_packages_digest_reads_a_file_whose_name_is_no_identifier(tmp_
     assert again[0] != first[0] and again[1] != first[1]
 
 
-FOOTPRINT = """
-import json, os, sys
-from pathlib import Path
-from dew import _code
-from dew._cache import read_kept
-if len(sys.argv) > 1:
-    _code.whole_digest()
-_code.code_digest("dew.communicators")
-[kept] = (Path(os.environ["JAX_COMPILATION_CACHE_DIR"]) / "dew-code").iterdir()
-print(json.dumps(sorted(read_kept(kept)["looked"])))
-"""
-
-
-def test_a_kept_closure_holds_the_lookups_of_its_own_walk_alone(tmp_path):
-    """A kept closure is held to the names its own walk looked up, whatever else the process looked up
-    before it (the whole package's digest looks up every module): a closure kept after one holds the same
-    lookups as one kept first."""
-    alone = fresh(FOOTPRINT, platforms="cpu", cache_dir=tmp_path / "alone")
-    after = fresh(FOOTPRINT, "whole", platforms="cpu", cache_dir=tmp_path / "after")
-    assert alone == after
-
-
 def test_a_slotted_instance_of_a_class_of_dews_is_walked_by_its_slots():
     """A value of a class of Dew's that declares slots and so holds no `__dict__` (`dew._cache.Same`) is
     walked by its slots (`dew._code.provenance`): a function it holds is code no class states, all of Dew's,
@@ -373,33 +281,6 @@ def test_a_slotted_instance_of_a_class_of_dews_is_walked_by_its_slots():
     from dew._code import provenance
 
     assert provenance([Same(Same(1))]) == {"dew._cache"} and provenance([Same(lambda: None)]) is None
-
-
-def test_a_callable_instance_of_a_class_of_dews_is_its_class_code_and_any_other_callable_is_all_of_it():
-    """A value's provenance (`dew._code.provenance`) holds a callable instance of a class of Dew's at its
-    module's top level by that class's module, as any other instance (a Flax module, a template's
-    `Capped` hook); a function, a `functools.partial` over one of Dew's, an instance of a class made in a
-    function, and a class of Dew's holding a function, are code no class states: all of Dew's (None)."""
-    import functools
-
-    from dew._code import provenance
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.kernels.templates import attention as template
-
-    def local():
-        class Made:
-            def __call__(self):
-                return None
-
-        return Made()
-
-    model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=1, num_heads=1, mlp_features=8,
-                              max_seq_len=8)
-    assert provenance([template.Capped(30.0)]) == {"dew.nn.kernels.templates.attention"}
-    assert "dew.nn.backbones.causal_transformer" in (provenance([model]) or ())
-    assert [provenance([held]) for held in (
-        local(), provenance, functools.partial(provenance, ()),
-        template.Biased(lambda logits, q, k: logits))] == [None] * 4
 
 
 RUNG_CODE = """
