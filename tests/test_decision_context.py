@@ -25,14 +25,14 @@ from dew.decision import Choice, Decide, Example
 from dew.decision.config import CrossContext
 from dew.decision.images import Images
 from dew.decision.inputs import DecisionInputs
-from dew.decision.layout import Specials
+from dew.decision.layout import SegmentLayout, Specials
 from dew.decision.model import DecisionModel
 from dew.decision.objective import DecisionObjective
 from dew.decision.questions import ChoiceAnswer
 from dew.inputs import CharTable
 from dew.interop import Pretrained
 from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.cross_attention import ContextEncoder, CrossAttention
+from dew.nn.cross_attention import CrossAttention
 from dew.nn.multimodal import MultimodalTransformer
 from dew.training import Trainer, TrainerAdvanced
 
@@ -58,15 +58,16 @@ QUESTION = {"pick": Choice("Which one?", ["a", "b", "c"])}
 WORDS = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "note", "first"]
 
 
-def conditioned(length: int = 32, layers: tuple[int, ...] = (0, 1),
-                encoder: ContextEncoder = "table", segments: int | None = None) -> DecisionObjective:
-    """A decision over the tiny Llama with fresh cross-attention before `layers`, its context up to
-    `length` tokens and encoded as `encoder` says, its rows laid out by bytes, at most `segments` rows
-    a window where given."""
+def conditioned(segments: int, max_len: int) -> DecisionObjective:
+    """A decision over the tiny Llama with fresh cross-attention before its two layers, its context up to 32
+    tokens read through the backbone's own pass, its rows laid out by bytes, at most `segments` rows a
+    window of `max_len` tokens (a causal backbone's default layout, `state_first_row`), whose contexts' room
+    is as many tokens."""
     source = Pretrained.load(LLAMA, dtype="float32")
-    return DecisionObjective(source.with_cross_attention(CrossAttention(layers, length), key=0),
-                             tokenizer=ByteTokenizer(), specials=SPECIALS, context_encoder=encoder,
-                             segments=segments)
+    return DecisionObjective(source.with_cross_attention(CrossAttention((0, 1), 32), key=0),
+                             tokenizer=ByteTokenizer(), specials=SPECIALS, context_encoder="backbone",
+                             segments=segments,
+                             layout=SegmentLayout.state_first_row(option_text="described", max_len=max_len))
 
 
 def examples() -> list[Example]:
@@ -132,12 +133,17 @@ def windows_of(objective: DecisionObjective, rows, count: int = 6) -> list[dict]
     return list(itertools.islice(reader.val(DataPartition()), count))
 
 
-PACKED_CONTEXT_SEEDS = {"table": 128, "backbone": 256}
-"""Check 1's declared seeds for packed rows reading their own contexts against each row alone, by encoder,
-sized paired (`seeds_for` with the packed windows as `dew_fn`) on armada: the table's under fp32 sums
-(ledger 1698, rows/1698-fp32-sums at 9f68891e0d, size-ctx), 8 before them; the backbone's at base
-7853cfdf6 (job 20261109062353-1a4d7ce5), whose 8 left the verdict's 40 Inconclusive (a pooled ratio's
-interval [0.755, 2.255])."""
+PACKED_CONTEXT_SEEDS = 128
+"""Check 1's declared seeds for packed rows reading their own contexts through the backbone against each row
+alone, sized paired (`seeds_for` with the packed windows as `dew_fn`) on armada at its windows
+(`PACKED_CONTEXT_WINDOWS`, main 90109fc1ee5, 78 CPU-s the sizing)."""
+
+
+PACKED_CONTEXT_WINDOWS = {3: 192, 1: 64}
+"""The window a packed objective of so many rows a window lays them in (`conditioned`), the fewest tokens
+of 64 that hold its longest window of `examples()[:12]` (three rows: 159 tokens, beside 58 of contexts; one:
+59, beside 30): a window and its contexts' room padded past them to 512 computed 512 tokens and 512 of
+contexts a pass for at most 159 and 58 (1,027 CPU-s a run, train ab953557881)."""
 
 
 def packed_arms(packed: DecisionObjective, alone: DecisionObjective, rows):
@@ -204,23 +210,16 @@ def assert_packed_as_alone(packed: DecisionObjective, alone: DecisionObjective, 
     assert_as_exact(dew, reference, draw, what, seeds=seeds, truth_fn=truth)
 
 
-def packed_contexts_read_as_alone(encoder: str):
+@attending("reference")
+def test_packed_rows_each_read_their_own_context_through_the_backbone_as_each_does_alone():
     """Rows that carry a context, three packed a window, decide each row's options as the row does in a
     window of its own beside its context alone, through the unmodified objective, its cross-attention
-    open (every gate 1): each row's tokens read its own context and no other row's, the real options'
-    logits on par from float64 (check 1, over drawn parameters)."""
-    packed, alone = conditioned(encoder=encoder, segments=3), conditioned(encoder=encoder, segments=1)
-    assert_packed_as_alone(packed, alone, examples()[:12], f"packed contexts by {encoder}",
-                           PACKED_CONTEXT_SEEDS[encoder])
-
-
-@attending("reference")
-@pytest.mark.check1_shards(seeds=256, per_task=32)
-def test_packed_rows_each_read_their_own_context_through_the_backbone_as_each_does_alone():
-    """Packed rows read their own contexts through the backbone's own pass over each context as its own
-    document as each row alone does (`packed_contexts_read_as_alone`), its 256 seeds drawn by CI's map
-    tasks (`check1_shards`)."""
-    packed_contexts_read_as_alone("backbone")
+    open (every gate 1): each row's tokens read its own context through the backbone's own pass over each
+    context as its own document and no other row's, the real options' logits on par from float64 (check 1,
+    over drawn parameters)."""
+    packed, alone = (conditioned(segments, PACKED_CONTEXT_WINDOWS[segments]) for segments in (3, 1))
+    assert_packed_as_alone(packed, alone, examples()[:12], "packed contexts by backbone",
+                           PACKED_CONTEXT_SEEDS)
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
