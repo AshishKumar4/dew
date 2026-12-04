@@ -12,13 +12,14 @@ or one that cannot reach it, assembles.
 """
 
 import base64
-import contextlib
 import functools
 import hashlib
 import json
 import os
 import re
 import subprocess
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
@@ -35,6 +36,33 @@ BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 """A kept cubin's form, strict base64 (its length a multiple of four besides), which decodes without fail."""
 WRITE_TOKEN, READ_TOKEN = "DEW_XLA_CACHE_TOKEN", "DEW_XLA_CACHE_READ_TOKEN"
 """The test cache's tokens: a run that may write keeps what it makes; one that may only read reads."""
+
+
+# Optional compile artifacts are performance hints. A down store must not apply the authoritative
+# result writer's per-key backoff to hundreds of kernels. Bound waits across the entire pytest process.
+class WriteBudget:
+    def __init__(self, seconds: float):
+        self.remaining = seconds
+        self.lock = threading.Lock()
+
+    def put(self, key: str, token: str, body: bytes) -> None:
+        # Do not wait for an optional publication by another compiler thread.
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self.remaining <= 0:
+                return
+            start = time.monotonic()
+            try:
+                kept = records.written(key, token, body, tries=1, until=start + min(1.0, self.remaining))
+            except (OSError, ValueError, records.Unread):
+                kept = False
+            self.remaining = max(0.0, self.remaining - (time.monotonic() - start)) if kept else 0.0
+        finally:
+            self.lock.release()
+
+
+WRITES = WriteBudget(5.0)
 
 
 class Evidence(NamedTuple):
@@ -104,6 +132,5 @@ def evidence(stated_key: str, made: Callable[[], Evidence]) -> Evidence:
     if (token := _token(writing=True)) is not None:
         body = {"schema": SCHEMA, "text": fresh.text, "listing": fresh.listing,
                 "cubin": None if fresh.cubin is None else base64.b64encode(fresh.cubin).decode()}
-        with contextlib.suppress(*unreachable):
-            records.written(stated_key, token, json.dumps(body).encode())
+        WRITES.put(stated_key, token, json.dumps(body).encode())
     return fresh

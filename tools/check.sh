@@ -93,6 +93,7 @@ case "${1:-}" in
       gate slop run slop
     fi
     wanted pyright && gate pyright changed_pyright
+    wanted test-types && gate test-types run test-types
     wanted ratchet && gate ratchet run ratchet
     wanted duplicate-structure && gate duplicate-structure run duplicate-structure
     [ -z "$failed" ] || { echo "check --changed: FAILED$failed"; exit 1; }
