@@ -389,9 +389,10 @@ def test_a_covering_checkpoints_top_rung_steps_its_release_setting_as_it_does():
                     f"gradient at the release's Sinkhorn at {record}", seeds=RELEASE_SEEDS, truth_fn=truth)
 
 
-CONTINUUM_SEEDS = 8
+CONTINUUM_SEEDS = {"scanned": 256, "decode": 8}
 """Check 1's declared seeds for a continuum decoder scanned at its top remat rung, and decoding, against
-its plain forward (`seeds_for`)."""
+its plain forward (`seeds_for`): the scanned site's sized paired at 0.12.2.post9, where its recomputed
+q_norm scale's gradient rounds apart from the plain forward's (it sized 8 when the two rounded alike)."""
 
 
 @attending("xla")
@@ -431,7 +432,7 @@ def test_a_continuum_level_composes_with_the_scan_the_ladder_and_the_cache():
         return run
 
     assert_as_exact(jax.jit(stepped(scanned)), dew_path(unscanned(jax.jit(stepped(plain)))), draw,
-                    "a scanned, rematerialized continuum decoder", seeds=CONTINUUM_SEEDS,
+                    "a scanned, rematerialized continuum decoder", seeds=CONTINUUM_SEEDS["scanned"],
                     truth_fn=unscanned(stepped(float64_twin(plain))))
 
     def decoded(model):
@@ -458,7 +459,7 @@ def test_a_continuum_level_composes_with_the_scan_the_ladder_and_the_cache():
         return stepped_outputs(lambda length: forward(variables, drawn[:, :length]), LENGTH, 1)
 
     assert_as_exact(jax.jit(decoded(plain)), passes, draw,
-                    "a continuum decoder's cached decode", seeds=CONTINUUM_SEEDS,
+                    "a continuum decoder's cached decode", seeds=CONTINUUM_SEEDS["decode"],
                     truth_fn=whole(float64_twin(plain)))
 
 
