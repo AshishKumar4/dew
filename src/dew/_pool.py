@@ -7,12 +7,17 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import json
 import logging
 import os
 import signal
+import socket
 import subprocess
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 
+from dew import _cgroups as cgroups
 from dew.clusters import COORDINATOR, ClusterEnvironment, Scheduler
 
 _log = logging.getLogger(__name__)
@@ -237,3 +242,53 @@ STACKS_SIGNAL = signal.SIGUSR2
 ANSWERS = "dew: stacks on request, pid"
 """What a rank of `dew launch` says once it answers for its stacks (`dew.training.faults.answers_stacks`), its
 pid and its reader's after it, which its launcher asks for them (`dew._cli.launch.StackWatch`)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class HostShare:
+    """How many of its pool's processes share this process's CPUs and its memory, itself among them, as they
+    stood when it joined (`share_host`): those on its host (its kernel's boot) allowed the same CPUs under the
+    same quotas, and those under the same memory limits, so a host's resources are sized for this process's
+    share of them (`dew.data.dataset.Host.current`): eight processes of a node each sized its loading workers
+    for the whole node, about 1,670 workers, and the node ran 1.7 TB out of memory (2026-12-02)."""
+
+    cpus: int = 1
+    memory: int = 1
+
+
+SHARE = HostShare()
+"""This process's share of its host (`HostShare`): its own whole where it joined no pool, recorded as it joins
+one (`share_host`)."""
+
+
+def sharing_keys(root: Path = cgroups.ROOT, membership: Path = cgroups.MEMBERSHIP) -> tuple[str, str]:
+    """What a process's CPUs and its memory are bound by, each the same for two processes that share them: its
+    host (its kernel's boot id, else its host name), and for its CPUs, the CPUs it is allowed and every CPU
+    quota of its cgroup's levels; for its memory, every cgroup level whose limit binds it."""
+    boot = Path("/proc/sys/kernel/random/boot_id")
+    host = boot.read_text().strip() if boot.is_file() else socket.gethostname()
+    allowed = sorted(os.sched_getaffinity(0)) if sys.platform.startswith("linux") else None
+    group = cgroups.own(root, membership)
+    quotas = [str(level) for level in cgroups.levels(group, root) if cgroups.cpus(level) is not None]
+    limits = [str(level) for level, _ in cgroups.memory_limits(root, membership)]
+    return json.dumps([host, allowed, quotas]), json.dumps([host, limits])
+
+
+def shared_by(mine: Sequence[str], every: Sequence[Sequence[str]]) -> HostShare:
+    """This process's share of its host, its `sharing_keys` `mine`, among its pool's every process's,
+    itself among them (`every`): how many share its CPUs' key, and how many its memory's."""
+    return HostShare(sum(1 for keys in every if keys[0] == mine[0]),
+                     sum(1 for keys in every if keys[1] == mine[1]))
+
+
+def share_host(gathered: Callable[[list[str]], list[list[str]]]) -> HostShare:
+    """Record this process's share of its host (`SHARE`, `shared_by`), from every process's `sharing_keys`,
+    which `gathered` takes from every process of the pool in one round
+    (`dew._coordination.from_every_process`), called by every process as it joins the pool."""
+    global SHARE
+    mine = list(sharing_keys())
+    SHARE = shared_by(mine, gathered(mine))
+    if HostShare() != SHARE:
+        _log.info("this process shares its host's CPUs with %d of its pool's processes and its memory with "
+                  "%d, itself among them, and sizes for its share", SHARE.cpus, SHARE.memory)
+    return SHARE
