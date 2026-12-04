@@ -37,7 +37,8 @@ A derivation a key cannot state (a value held by identity, an outer trace's or a
 codec cannot state is derived afresh and not stored, as is one whose entry cannot be written; an entry that
 fails to open, read or decode is derived afresh past. Under the extractor's oracle (`Passes.checked`) an
 entry is one a derivation the oracle held wrote, its key holding the oracle's own inputs
-(`dew.algebra.extract.oracle`). Each outcome is counted in the kernel report (`report.record_stored`)."""
+(`dew.algebra.extract.oracle`). Each outcome is recorded (`records.record_stored`), which the kernel report
+reads."""
 
 from __future__ import annotations
 
@@ -62,9 +63,8 @@ from jax.extend.core import Jaxpr, JaxprEqn, Primitive, primitives
 
 from dew import _code, _files
 from dew._builds import dew_cache_dir
-from dew.algebra import rules, terms
+from dew.algebra import records, rules, terms
 from dew.algebra.terms import Term
-from dew.nn.kernels.templates import report as kernel_report
 
 if TYPE_CHECKING:
     from dew.algebra.derive import _Forms
@@ -170,7 +170,7 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
     except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError,
             ConvertError) as failed:
         raise ValueError(f"the stored derivation {path} fails to read: {failed}") from failed
-    kernel_report.record_stored("hit")
+    records.record_stored("hit")
     return made, record
 
 
@@ -281,9 +281,9 @@ def stored(name: str, region: terms.Region, params_from: int, literals_from: int
         written(name, record)
     except (Unstated, OSError) as unstated:
         _log.info("a derivation not stored: %s", unstated)
-        kernel_report.record_stored("unstorable")
+        records.record_stored("unstorable")
         return record
-    kernel_report.record_stored("miss")
+    records.record_stored("miss")
     return record
 
 

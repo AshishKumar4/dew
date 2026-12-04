@@ -40,12 +40,11 @@ from egglog import (
 )
 
 from dew._cache import ALGEBRA
-from dew.algebra import cost, forms, program, rules, terms
+from dew.algebra import cost, engine, forms, records, rules, terms
 from dew.algebra.cost import Work
 from dew.algebra.extract import Level
 from dew.algebra.forms import Refused
 from dew.algebra.terms import Term
-from dew.nn.kernels.templates import report as kernel_report
 
 
 @function(merge=lambda old, new: old)
@@ -188,7 +187,7 @@ class Split(NamedTuple):
 
 
 def split(function: Callable, state, operands: Sequence, carried: Sequence[int], *,
-          saturation: program.Saturation, ranges: Mapping[int, float] | None = None,
+          saturation: engine.Saturation, ranges: Mapping[int, float] | None = None,
           state_range: float | None = None) -> Split:
     """`function(state, *operands)`, a tuple of outputs, at `state`'s and `operands`' shapes and dtypes, split
     by extraction (the module's account): its outputs at `carried` the carry's, its others emitted, the
@@ -215,9 +214,9 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     schedule = cost.fused(cost.target())
     # The extractor oracle where it is on (`Passes.checked`), as every derivation's (`derive._derived`).
     checked = ALGEBRA.value.checked
-    # Its saturation's rule sets declared once a thread (`program.fresh_graph`).
-    with program.fresh_graph(rules.FACTS, CARRYING, CARRIED.ruleset) as graph:
-        bound = program.stated(graph, region)
+    # Its saturation's rule sets declared once a thread (`engine.fresh_graph`).
+    with engine.fresh_graph(rules.FACTS, CARRYING, CARRIED.ruleset) as graph:
+        bound = engine.stated(graph, region)
         _products(graph, region)
         state_leaf = Term.leaf(i64(first))
         sequential = Term.bundle(Vec[Term](*(bound.get(terms.key(roots[index]), roots[index])
@@ -226,15 +225,15 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
                                          for index in emitted)) if emitted else Vec[Term].empty())
         graph.register(set_(reads(bound.get(terms.key(state_leaf), state_leaf))).to(i64(1)),
                        sequential, others)
-        began, sized = time.perf_counter(), program.node_count(graph)
-        saturated = program.saturate(graph, region, admitted, saturation, facts)
-        carry_forms, carried_price = program.extracted(graph, sequential, _carry_priced(region, schedule),
+        began, sized = time.perf_counter(), engine.node_count(graph)
+        saturated = engine.saturate(graph, region, admitted, saturation, facts)
+        carry_forms, carried_price = engine.extracted(graph, sequential, _carry_priced(region, schedule),
                                                        checked=checked)
-        emit_forms, _ = program.extracted(graph, others, cost.model(region, schedule), checked=checked)
+        emit_forms, _ = engine.extracted(graph, others, cost.model(region, schedule), checked=checked)
         # Recorded with its carry's price, its extraction's (each value it shares once): the work that reads
         # the state in sequence and the rest, a chunk's; the emitted outputs, extracted apart, are none of it.
         after = carried_price.sequential.value + carried_price.parallel.value
-        kernel_report.record_rewrite(program.reported(graph, sized, saturated, began, after))
+        records.record_rewrite(engine.reported(graph, sized, saturated, began, after))
     prepared = list({terms.key(term): term for form in (*carry_forms, *emit_forms)
                      for term in _free(form, reading)}.values())
     # Each prepared value's products named by the forms that read it: an emitted output's a local readout's,
@@ -291,7 +290,7 @@ def _products(graph: EGraph, region: terms.Region) -> None:
     """For each `x^T @ y` of the region's (both operands' first axes contracted, in their dtype,
     `rules.plain`), the plain product and the transpose its rewrite takes (`plain_of`, `swap_of`), their
     parameters added to the region's table where it holds none; the plain products' facts are the program's
-    (`program.stated`)."""
+    (`engine.stated`)."""
     plain = (((1,), (0,)), ((), ()))
     transposed = (((0,), (0,)), ((), ()))
     for term, _ in region.shapes:
