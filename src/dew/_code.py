@@ -469,10 +469,10 @@ def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ..
     is the derivations'), each closure a record of its own, named by its contents too (each module's and
     each lookup the walk made), so trees whose closures differ (two commits run side by side) keep theirs
     apart and trees whose closures agree share one; none is removed there (a node may be reading it: the
-    shared mount's trim removes them). A start reads the most recent of its roots' records first, the first
-    its tree holds (`_sound`) serving it, walking nothing, and kept most recent. Where none holds, or
-    nothing is kept (a bucket's cache, a read-only home: `dew._cache.keep`), the walk's closure serves the
-    process."""
+    shared mount's trim removes them), nor replaced (`keep`'s `once`). A start reads the most recent of its
+    roots' records first, the first its tree holds (`_sound`) serving it, walking nothing, and kept most
+    recent. Where none holds, or nothing is kept (a bucket's cache, a read-only home: `dew._cache.keep`),
+    the walk's closure serves the process."""
     directory = kept_beside("dew-code", variable="DEW_CODE_DIR")
     if directory is None:
         return closure(*roots)
@@ -495,7 +495,7 @@ def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ..
                                           for name in sorted(_walk().footprint(modules))}}
     own = hashlib.sha256(json.dumps([record["digests"], record["looked"]], sort_keys=True).encode())
     keep(directory / (f"{named}-{own.hexdigest()[:16]}" if shared else named), record,
-         f"the closure of {', '.join(roots)}")
+         f"the closure of {', '.join(roots)}", once=shared)
     return modules, sites
 
 
