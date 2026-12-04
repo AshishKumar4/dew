@@ -246,7 +246,7 @@ def task_files(out: Path) -> tuple[Path, Path, Path, Path, Path]:
 
 
 def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: float, grace: float,
-               pid: Path, spy: Path) -> tuple[int, str, bool, str, set[str] | None, set[str]]:
+               pid: Path, spy: Path) -> tuple[int | None, str, bool, str, set[str] | None, set[str]]:
     """A task's pytest `command` run to its `deadline`: its exit code, output, whether it passed the deadline,
     its threads' stacks then (`stalls.dumped`), the data files it opened (`watched`), none where its group
     outlived the kill, and the checkout's files it wrote (`watched.changed`). pytest leads its own process
@@ -300,7 +300,7 @@ def evidence_name(python: str, tests: list[str], group: str) -> str:
 
 def watched_pytest(command: list[str], environment: dict[str, str], deadline: float, grace: float, pid: Path,
                    python: str, name: str, began: float
-                   ) -> tuple[int, str, bool, str, set[str] | None, set[str], dict]:
+                   ) -> tuple[int | None, str, bool, str, set[str] | None, set[str], dict]:
     """pytest run as a task runs it (`ran_pytest`), with the task environment's py-spy reading a stalled run's
     stacks (`stalls.dumped`) and a collector outside it reading those of any process of it a signal ends
     (`natives.Capture`): its exit, output, whether it expired, a stall's stacks, the files it opened and
@@ -317,7 +317,8 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
     root, evidence = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS), capture.evidence()
     if expired:
         kept = ci.stalls.kept(root, name, dump, time.time() - (time.monotonic() - began))
-    elif returncode != 0 and (returncode < 0 or capture.signalled or capture.recorded):
+    elif returncode not in (None, 0) and (returncode is not None and returncode < 0
+                                          or capture.signalled or capture.recorded):
         kept = ci.stalls.kept(root, f"signalled-{name}", f"{output}\n== native stacks\n{stacks}",
                               time.time() - (time.monotonic() - began))
     else:
@@ -375,7 +376,7 @@ def epochs_first(python: str, tests: list[str], group: str, common: str, network
 class Processes:
     """A task's pytest runs (`ran_in_processes`): its last's `watched_pytest` result, each earlier one's
     reported cases and output, how many ran, and what its first selected (recycle.py's `SELECTED`)."""
-    last: tuple[int, str, bool, str, set[str] | None, set[str], dict]
+    last: tuple[int | None, str, bool, str, set[str] | None, set[str], dict]
     earlier: list[ET.Element]
     outputs: list[str]
     segments: int
@@ -425,7 +426,7 @@ def ran_in_processes(base: list[str], resumes: bool,
                        ci.recycle.RECYCLED: str(recycled), ci.recycle.SELECTED: str(selected)}
     earlier: list[ET.Element] = []
     outputs: list[str] = []
-    last: tuple[int, str, bool, str, set[str] | None, set[str], dict] | None = None
+    last: tuple[int | None, str, bool, str, set[str] | None, set[str], dict] | None = None
     first_selected: list[str] = []
     recycles = 0
     before = ci.untracked() if recycle_at is not None else set()
@@ -443,7 +444,7 @@ def ran_in_processes(base: list[str], resumes: bool,
             last = (returncode, output, True, dump, opened, wrote, evidence)
             outputs.pop()
             break
-        ran: tuple[int, str, bool, str, set[str] | None, set[str], dict] = ci.watched_pytest(
+        ran: tuple[int | None, str, bool, str, set[str] | None, set[str], dict] = ci.watched_pytest(
             command, environment, left, grace, pid, python, ci.evidence_name(python, tests, group), began)
         last = ran
         returncode, output, expired = last[0], last[1], last[2]
@@ -596,7 +597,8 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                     # Where the task ran out of time, a file that never started: no seconds to time it by.
                               **({"unobserved": True} if unobserved else {}),
                     # A pytest a signal ended, its file's red whole: the signal, for whoever it routes to.
-                              **({"signal": -returncode} if red and returncode < 0 and not expired else {}),
+                              **({"signal": -returncode} if red and not expired and returncode is not None
+                                 and returncode < 0 else {}),
                               **ci.row_tests(name, own, done_before),
                     # The tests that compiled a program the shared cache lacked (`grading.compiled_cold`),
                     # an earlier attempt's among them (`progress.resumed`): their seconds are a cold run's,
