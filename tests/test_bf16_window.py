@@ -464,7 +464,7 @@ def test_a_windowed_dense_the_recipe_takes_runs_the_recipes_product():
     unit weight alone reads, rounds that coordinate to zero in E4M3 where the window's exact product keeps
     it (row 13699)."""
     from dew.nn.kernels import generation
-    from dew.nn.precision import FP8, projection_role
+    from dew.nn.numerics import FP8, projection_role
 
     kernel = np.zeros((128, 128), jnp.bfloat16)
     kernel[1, 0] = 1.0
@@ -515,7 +515,7 @@ def test_a_window_of_another_shape_than_its_dense_is_refused_on_every_route():
     """A `[128, 256]` window in a `Dense(128)` is refused by its shape whichever route would read it, the
     run's FP8 recipe's decode among them, which would otherwise emit 256 features (train 1360's review)."""
     from dew.nn.kernels import generation
-    from dew.nn.precision import FP8, projection_role
+    from dew.nn.numerics import FP8, projection_role
 
     kernel = jnp.zeros((128, 256), jnp.bfloat16)
     windowed = quantization.bf16_windows({"params": {"kernel": kernel}}, sites=[""])
@@ -534,7 +534,7 @@ def test_a_windowed_dense_under_delayed_nvfp4_records_its_rows_largest_magnitude
     layer's (row 13699; train 1360's review)."""
     from dew.nn.dense import NVFP4_AMAX, NVFP4_HISTORY
     from dew.nn.kernels import generation
-    from dew.nn.precision import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
 
     delayed = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="nvfp4",
                                                                               tensor_scaling="delayed"))

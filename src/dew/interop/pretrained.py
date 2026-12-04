@@ -99,7 +99,7 @@ from dew.nn.backbones.layer_names import group_layers
 from dew.nn.diffusion_gemma import DiffusionGemma
 from dew.nn.kernels.formats import NvFp4
 from dew.nn.multimodal import MultimodalTransformer
-from dew.nn.precision import Numerics, numerics_of
+from dew.nn.numerics import Numerics, numerics_of
 from dew.nn.protocols import MediaWrapper
 from dew.nn.sharding import boxed, current_boxes
 from dew.objectives.base import SavedTask
@@ -509,7 +509,7 @@ class Pretrained:
         dtype of floating parameters: BF16 over FP32 master weights unless stated, or an exported
         run's own (`load_settings`); 'auto' keeps each tensor's stored dtype; a quantized source's
         packed weights decode to the dtype it declares (`declared_dtype`).
-        `precision`, a run's numerics or their name (`dew.nn.precision.numerics_of`), sets both
+        `precision`, a run's numerics or their name (`dew.nn.numerics.numerics_of`), sets both
         from its dtypes, and the bundle's tasks trace under its precision and forms (`formed`).
         Each is a dtype (`jnp.bfloat16`) or its name, and the model's record keeps
         the name. Frozen components (text encoders and the VAE) follow `param_dtype`

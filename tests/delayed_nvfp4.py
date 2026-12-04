@@ -10,7 +10,7 @@ from dew.data import Memory
 from dew.data.pipeline import Pipeline
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.dense import NVFP4_HISTORY
-from dew.nn.precision import DTYPE_PRESETS, LowPrecision, Numerics
+from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
 from dew.objectives.lm import LMObjective
 from dew.training import Trainer
 

@@ -116,15 +116,15 @@ def test_a_prefetching_common_walk_lowers_for_an_a100():
         jax.jit(walked).trace(x).lower(lowering_platforms=("cuda",))
 
 
-def _walk_of_two(rows: int, columns: int, depth: int, steps: int, interpret: bool):
-    """An A100 walk of two consumers over a ring of three slots and `steps` known trips (a rotation of its
-    ring a trip, `_Walk.rotates`, its last steps' fewer waits unrolled after it), each step adding its slots'
-    `[rows, depth] @ [depth, columns]` product into a carried sum, which consumer 0 stores."""
+def _walk_of(consumers: int, rows: int, columns: int, depth: int, steps: int, interpret: bool):
+    """An A100 walk of `consumers` over a ring of three slots and `steps` known trips (at two, a rotation
+    of its ring a trip, `_Walk.rotates`, its last steps' fewer waits unrolled after it), each step adding its
+    slots' `[rows, depth] @ [depth, columns]` product into a carried sum, which consumer 0 stores."""
     family = bundles.of("sm80", jnp.bfloat16)
 
     def body(x_gmem, w_gmem, out_gmem):
         tiles = {"x": ((rows, depth), jnp.bfloat16), "w": ((depth, columns), jnp.bfloat16)}
-        allocated = family.streams(tiles, 3, 2)
+        allocated = family.streams(tiles, 3, consumers)
 
         def scope(*, streams):
             views = {"x": (x_gmem, lambda j: (0, j)), "w": (w_gmem, lambda j: (j, 0))}
@@ -142,12 +142,12 @@ def _walk_of_two(rows: int, columns: int, depth: int, steps: int, interpret: boo
                 def _():
                     out_gmem[...] = summed
 
-            family.scheduled(2, walked, lambda: family.stream(rings, views, 0, steps))
+            family.scheduled(consumers, walked, lambda: family.stream(rings, views, 0, steps))
 
         family.scoped(scope, streams=allocated)
 
     return family.kernel(body, out_type=jax.ShapeDtypeStruct((rows, columns), jnp.float32), grid=(1,),
-                         grid_names=("programs",), consumers=2, interpret=interpret, name="walk_of_two")
+                         grid_names=("programs",), consumers=consumers, interpret=interpret, name="walk_of")
 
 
 def test_an_amperes_walk_of_two_consumers_over_three_slots_takes_every_step():
@@ -159,7 +159,7 @@ def test_an_amperes_walk_of_two_consumers_over_three_slots_takes_every_step():
     x = jnp.asarray(draw.integers(-3, 4, (rows, depth * steps)), jnp.bfloat16)
     w = jnp.asarray(draw.integers(-3, 4, (depth * steps, columns)), jnp.bfloat16)
     with generation.assumed("sm80"):
-        summed = jax.jit(_walk_of_two(rows, columns, depth, steps, interpret=True))(x, w)
+        summed = jax.jit(_walk_of(2, rows, columns, depth, steps, interpret=True))(x, w)
     np.testing.assert_array_equal(np.asarray(summed), np.asarray(x, np.float32) @ np.asarray(w, np.float32))
 
 
@@ -167,11 +167,12 @@ def test_an_amperes_walk_of_two_consumers_lowers_its_narrow_copies():
     """The same walk lowered for an A100 on any host, its 16-deep rows' blocks staged at a 32-byte swizzle,
     so each consumer's 32-row share of a slot is 8 bytes a thread: copied through L1 (`.ca`), the only form
     cp.async takes for fewer than 16 bytes (`gathered._Tiled.copied`; an 8-byte `.cg` copy is not a valid
-    cp.async)."""
-    rows, columns, depth, steps = 64, 64, 16, 10
+    cp.async); its 256 columns' 16-row blocks shared by columns, two 128-byte tiles each
+    (`swizzling.copy_tiles`)."""
+    rows, columns, depth, steps = 64, 256, 16, 10
     x = jax.ShapeDtypeStruct((rows, depth * steps), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((depth * steps, columns), jnp.bfloat16)
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm80")
     with generation.assumed("sm80"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(_walk_of_two(rows, columns, depth, steps, interpret=False)).trace(x, w).lower(
+        jax.jit(_walk_of(2, rows, columns, depth, steps, interpret=False)).trace(x, w).lower(
             lowering_platforms=("cuda",))

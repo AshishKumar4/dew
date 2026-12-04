@@ -27,7 +27,7 @@ from dew.config import RunConfig
 from dew.config.lm import LMRunConfig
 from dew.data import Loading, presets
 from dew.data.sources.tokens import TokenFiles
-from dew.nn.precision import DTYPE_PRESETS, Numerics
+from dew.nn.numerics import DTYPE_PRESETS, Numerics
 from dew.registry import ModelConfig
 from dew.training._lowering import Lowered
 from dew.training.targets import LowerFor
@@ -161,7 +161,7 @@ def test_a_runs_numerics_are_named_on_the_command_line_in_its_record_and_at_a_lo
     `dew.pipeline` refuses them for a run directory, whose record names its own."""
     import dew
     from dew.interop import Pretrained
-    from dew.nn.precision import ACCURATE
+    from dew.nn.numerics import ACCURATE
 
     run = lm(tmp_path, drawn=False)
     record = saved_record(run, tmp_path, "named")

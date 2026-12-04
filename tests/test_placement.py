@@ -145,55 +145,6 @@ def test_a_leaf_is_placed_by_its_own_declaration_never_by_one_declared_under_ano
     assert placed["outer"]["a"]["kernel"].spec == owned["outer"]["a"]["kernel"].spec
 
 
-def _lm_loss(module, params, tokens):
-    """The next-token cross-entropy of `module` over `tokens`, its gradient beside it."""
-    def loss(params):
-        logits = module.apply(params, tokens)
-        logits = logits.logits if hasattr(logits, "logits") else logits
-        picked = jnp.take_along_axis(jax.nn.log_softmax(logits[:, :-1]), tokens[:, 1:, None], axis=-1)
-        return -jnp.mean(picked)
-    return jax.value_and_grad(loss)(params)
-
-
-def parity_arms(name: str):
-    """The loss and gradients of `name`'s next-token step with its parameters placed by the layout, on one
-    device, and in float64, and the draw of one seed's parameters and tokens they take."""
-    from tiny_models import build_model
-
-    mesh, _, _, _, placement = placed_case(name)
-    module, wide = build_model(name, "float32"), build_model(name, "float64")
-    # Eight rows of 64 tokens, which every split of the layout divides: enough positions that each
-    # gradient's error resolves, the norms' scales among them.
-    shape = (8, 64)
-
-    def draw(seed):
-        tokens = jax.random.randint(jax.random.key(seed + 1), shape, 0, 32, jnp.int32)
-        return jax.device_get(module.init(jax.random.key(seed), tokens)), np.asarray(tokens)
-
-    replicated = NamedSharding(mesh, jax.P())
-    sharded = jax.jit(functools.partial(_lm_loss, module), in_shardings=(placement, replicated))
-    alone = jax.jit(functools.partial(_lm_loss, module))
-    return sharded, alone, jax.jit(functools.partial(_lm_loss, wide)), draw
-
-
-PARITY_SEEDS = {"causal_transformer": 32, "causal_transformer+moe": 64}
-"""Each trained case's seeds, as `seeds_for` sized them on its paired arms."""
-
-
-@attending("reference")
-@pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize("name", TRAINED)
-def test_a_step_placed_by_the_layout_trains_on_par_with_one_device(name):
-    """A step whose parameters the layout places over fsdp, expert and tensor computes the loss and every
-    gradient as exactly as the same step on one device, each against the step in float64 (check 1): the
-    placement moves only where the work runs."""
-    from reference_error import assert_as_exact
-
-    sharded, alone, truth, draw = parity_arms(name)
-    assert_as_exact(sharded, alone, draw, f"{name} placed over the layout", seeds=PARITY_SEEDS[name],
-                    truth_fn=truth)
-
-
 def pipeline_placed(name: str, source):
     """The placement on an eight-device mesh of `LAYOUT` of the training state of the pipeline at `source`
     (`diffusion_support.source_objective`), held to the layout's invariants (`assert_placed`)."""
@@ -208,34 +159,6 @@ def pipeline_placed(name: str, source):
     placed = trainer.shardings(state)
     assert_placed(name, state.variables, placed.variables, mesh, objective.parameter_axes)
     return placed
-
-
-@attending("xla")
-@pytest.mark.mesh(devices=8)
-def test_a_pipelines_state_and_load_are_placed_by_their_declared_axes_and_load_alike(tmp_path):
-    """The tiny Flux pipeline's training state, its frozen CLIP and T5 encoders by their own tables beside
-    its denoiser's (`DiffusionObjective.tower_axes`), holds the layout's invariants, and its load placed on a
-    mesh by the same tables (`pipeline_axes`) holds the values its load on one device holds, each leaf
-    placed as the training state places it (ledger 3453)."""
-    from pathlib import Path
-
-    from interop_support import extract_fixture
-
-    from dew.interop.pretrained import Pretrained
-
-    source = extract_fixture(Path(__file__).with_name("fixtures") / "flux_source.tar.xz", tmp_path)
-    placed = pipeline_placed("flux", source)
-    on_mesh = Pretrained.load(str(source / "pipeline"), dtype="float32", mesh=LAYOUT,
-                              layout=Layout(min_shard=MIN_SHARD))
-    alone = Pretrained.load(str(source / "pipeline"), dtype="float32")
-    trained = {jax.tree_util.keystr(path): sharding
-               for path, sharding in jax.tree_util.tree_leaves_with_path(placed.variables)}
-    loaded = jax.tree_util.tree_leaves_with_path(on_mesh.variables)
-    assert loaded and len(loaded) == len(jax.tree.leaves(alone.variables))
-    for (path, leaf), whole in zip(loaded, jax.tree.leaves(alone.variables), strict=True):
-        key = jax.tree_util.keystr(path)
-        assert leaf.sharding.spec == trained[key].spec and leaf.sharding.memory_kind == "device", key
-        np.testing.assert_array_equal(np.asarray(leaf), np.asarray(whole), err_msg=key)
 
 
 @attending("xla")

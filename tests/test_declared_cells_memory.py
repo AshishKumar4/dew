@@ -239,10 +239,3 @@ def a_dense_bf16_products_tangent_sums_its_terms_before_rounding(product: str) -
 
     found = jax.jit(tangent)(*(jnp.asarray(each, bf16) for each in (*operands, *tangents)))
     np.testing.assert_array_equal(np.asarray(found, np.float32), np.full((4, 4), -127 / 32768, np.float32))
-
-
-@pytest.mark.parametrize("product", ["gemm", "gemm_t"])
-def test_a_dense_bf16_products_tangent_sums_its_terms_before_rounding(product):
-    """`a_dense_bf16_products_tangent_sums_its_terms_before_rounding` on this process's device (a GPU's
-    native cell runs it on CUDA's fallback, tests/test_gpu_gemm.py)."""
-    a_dense_bf16_products_tangent_sums_its_terms_before_rounding(product)

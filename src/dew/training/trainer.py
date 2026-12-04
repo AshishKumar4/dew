@@ -74,7 +74,7 @@ from dew.nn.flops import MissingFlopsCount
 from dew.nn.kernels.generation import GpuTarget
 from dew.nn.kernels.options import Compiling, attempting, shapes_of
 from dew.nn.kernels.templates import report
-from dew.nn.precision import Numerics
+from dew.nn.numerics import Numerics
 from dew.nn.sharding import Link, Schedule, boxed, tracing
 from dew.objectives.base import (
     Aux,
@@ -302,7 +302,7 @@ class TrainerAdvanced(Generic[Loss, Effects]):
     sampled_passes: SampledPasses | None = None
     """A looped model's pass count drawn per microbatch (`dew.training.phase_passes`)."""
     numerics: Numerics | None = None
-    """The run's numerics (`dew.nn.precision.Numerics`), a run config's `trainer.precision`: every program
+    """The run's numerics (`dew.nn.numerics.Numerics`), a run config's `trainer.precision`: every program
     the trainer traces runs under its products, forms, low-precision recipe and outputs
     (`generation.run_precision`), its entry points' and a step compiled ahead's (`under_numerics`), the
     parameters it draws fresh are stored in its `dtypes.params` and its `loss_scaling` scales the loss

@@ -78,12 +78,12 @@ def builds_sentence(project: dict) -> list[str]:
         f"jax-cuda{cuda}-{part}" for cuda in (12, 13) for part in ("plugin", "pjrt"))).rpartition(".")[2]
     compiling = agreed(optional["kernel-compile"],
                        ("jax-cuda12-plugin", "jax-cuda12-pjrt")).rpartition(".")[2]
-    dews = agreed(dependencies, ("jaxlib",))
+    hosts = ", ".join(f"`{r}`" for r in dependencies if r.startswith("jaxlib=="))
     libtpu = agreed(optional["tpu"], ("libtpu",)).removesuffix(".*")
     return [f"Dew's CUDA and PJRT plugins are {plugins}'s on x86_64 and aarch64 (a GH200's Grace) alike, "
             f"and the `kernel-compile` extra's (x86_64 only) are {compiling}'s. jaxlib is Dew's build too, "
-            f"`jaxlib=={dews}`, on Linux x86_64 and aarch64, macOS arm64 and Windows x86_64, as no JAX release "
-            f"has its version: its client of a plugin reads that metadata, and libtpu {libtpu} loads into it as "
+            f"{hosts}. These pins cover Linux x86_64 and aarch64, macOS arm64 and Windows x86_64. No JAX release "
+            f"has that version: the plugin client reads its native metadata, and libtpu {libtpu} loads into it as "
             f"into the stock one."]
 
 

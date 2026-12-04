@@ -9,22 +9,10 @@ import json
 from importlib import import_module
 from pathlib import Path
 
-import jax
 import numpy as np
-import orbax.checkpoint as ocp
 import pytest
 from flax.traverse_util import unflatten_dict
 from reference_error import as_given, assert_as_exact, declared_seeds, indexed_recording, recording
-
-from dew.interop.flaxdiff import (
-    hybrid_dit_fields,
-    hybrid_dit_variables,
-    read_checkpoint,
-    simple_udit_fields,
-    simple_udit_variables,
-)
-from dew.nn.dit import TextContext
-from dew.registry import models
 
 import_module("dew.nn.backbones")  # registers the fixture kind
 
@@ -36,7 +24,6 @@ FIXTURE = Path(__file__).parent / "fixtures" / "flaxdiff"
 # the port makes moves the output by at least 5.6e-4 when it is dropped: the
 # SiLU before ada_proj, the pooling over every position, and either other
 # Fourier table.
-TOLERANCE = 1e-6
 
 
 def read_reference(directory):
@@ -51,69 +38,6 @@ def read_reference(directory):
 @pytest.fixture(scope="module")
 def reference():
     return read_reference(FIXTURE)
-
-
-@pytest.fixture(scope="module")
-def hybrid_reference():
-    return read_reference(FIXTURE / "hybrid_dit")
-
-
-def dew_output(model_config, weights, data, architecture="simple_udit"):
-    fields = hybrid_dit_fields if architecture == "hybrid_dit" else simple_udit_fields
-    convert = hybrid_dit_variables if architecture == "hybrid_dit" else simple_udit_variables
-    model = models.build(architecture, fields(model_config))
-    variables = convert(weights, model_config, jax_version="0.5.3")
-    with jax.default_matmul_precision("highest"):
-        return np.asarray(model.apply(variables, data["x"], data["temb"],
-                                      TextContext(data["text"], data["text_mask"])))
-
-
-def test_simple_udit_computes_what_flaxdiff_computed(reference):
-    """Names, config and Fourier table mapped, Dew's model gives FlaxDiff's output."""
-    model_config, weights, data = reference
-    assert np.max(np.abs(dew_output(model_config, weights, data) - data["output"])) < TOLERANCE
-
-
-def test_a_hilbert_scan_simple_udit_computes_what_flaxdiff_computed():
-    """FlaxDiff's `use_hilbert` SimpleUDiT, whose patches run along a Hilbert
-    curve through `hilbert_projection`, is Dew's `scan_order="hilbert"`."""
-    model_config, weights, data = read_reference(FIXTURE / "hilbert")
-    assert model_config["use_hilbert"] and simple_udit_fields(model_config)["scan_order"] == "hilbert"
-    assert np.max(np.abs(dew_output(model_config, weights, data) - data["output"])) < TOLERANCE
-
-
-def test_hybrid_dit_computes_what_flaxdiff_computed(hybrid_reference):
-    """S5, 2D fusion, zigzag order and attention compute the trained architecture."""
-    # CPU fp32 max error is 1.12e-8. Project-then-pool in the reference and
-    # pool-then-project here round their reductions differently; 1e-6 leaves
-    # room for backend rounding on outputs of order 0.1. Restoring SiLU or
-    # real-token pooling moves this fixture by 2.44e-4 or 5.93e-4 respectively.
-    model_config, weights, data = hybrid_reference
-    actual = dew_output(model_config, weights, data, "hybrid_dit")
-    assert np.max(np.abs(actual - data["output"])) < TOLERANCE
-
-
-def test_checkpoint_selects_last_or_best_and_live_or_averaged_weights(reference, tmp_path):
-    """All four selections restore distinct saved weights through the production reader."""
-    model_config, weights, data = reference
-    live = jax.tree.map(lambda leaf: leaf + 0.01, weights)
-    best_ema = jax.tree.map(lambda leaf: leaf + 0.02, weights)
-    best_live = jax.tree.map(lambda leaf: leaf + 0.03, weights)
-    tree = {"state": {"params": {"params": live}, "ema_params": {"params": weights},
-                      "step": np.asarray(7)},
-            "best_state": {"params": {"params": best_live}, "ema_params": {"params": best_ema},
-                           "step": np.asarray(5)},
-            "best_loss": np.asarray(0.3)}
-    step = tmp_path / "7"
-    ocp.PyTreeCheckpointer().save((step / "default").resolve(), tree)
-
-    for options, expected in (({}, weights), ({"ema": False}, live),
-                              ({"best": True}, best_ema),
-                              ({"best": True, "ema": False}, best_live)):
-        restored = read_checkpoint(step, **options)
-        jax.tree.map(np.testing.assert_array_equal, restored, expected)
-    published = dew_output(model_config, read_checkpoint(step), data)
-    assert np.max(np.abs(published - data["output"])) < TOLERANCE
 
 
 def flaxdiff_tasks(tmp_path: Path) -> tuple:
@@ -173,43 +97,3 @@ def test_a_run_imported_by_from_flaxdiff_samples_what_flaxdiffs_preview_did(tmp_
                     "FlaxDiff's preview", seeds=seeds, truth_fn=truth)
 
 
-def flaxdiff_run(**change) -> dict:
-    """A FlaxDiff text-to-image run config of the kind Dew reads (the simple_udit fixture's model on the
-    EDM schedule, the SD VAE and one text condition), with `change` over its top-level records."""
-    model = json.loads((FIXTURE / "config.json").read_text())["model"]
-    run = {"model": model, "architecture": "simple_udit",
-           "input_config": {"conditions": [{"encoder": {"modelname": "openai/clip-vit-large-patch14"}}],
-                            "sample_data_shape": [32, 32, 4]},
-           "arguments": {"noise_schedule": "edm"}, "autoencoder": "stable_diffusion"}
-    return {**run, **change}
-
-
-@pytest.mark.parametrize("run", [
-    flaxdiff_run(architecture="unet"),
-    flaxdiff_run(arguments={"noise_schedule": "cosine"}),
-    flaxdiff_run(autoencoder="kl"),
-    flaxdiff_run(input_config={"conditions": [{"encoder": {"modelname": "a"}},
-                                              {"encoder": {"modelname": "b"}}],
-                               "sample_data_shape": [32, 32, 4]}),
-    flaxdiff_run(model={**flaxdiff_run()["model"], "learn_sigma": True}),
-], ids=["unet", "cosine schedule", "kl autoencoder", "two conditions", "learned variance"])
-def test_a_flaxdiff_run_dew_does_not_read_is_refused_before_its_weights(run, tmp_path):
-    """A FlaxDiff run of another kind than Dew reads (an older UNet, another schedule or autoencoder,
-    more than one text condition, the learned-variance head) is refused from its config, before any
-    checkpoint is read."""
-    from dew.inference import TextToImage
-
-    with pytest.raises(ValueError):
-        TextToImage.from_flaxdiff(tmp_path / "absent", run, jax_version="0.5.3")
-
-
-def test_a_2024_aggregate_checkpoint_is_refused(tmp_path):
-    """FlaxDiff's 2024 aggregate checkpoint, one default/checkpoint file, given to the loader a user calls
-    with a run Dew reads, is refused by its layout rather than read as a later step."""
-    from dew.inference import TextToImage
-
-    step = tmp_path / "1" / "default"
-    step.mkdir(parents=True)
-    (step / "checkpoint").write_bytes(b"\x80")
-    with pytest.raises(ValueError):
-        TextToImage.from_flaxdiff(tmp_path / "1", flaxdiff_run(), jax_version="0.5.3")

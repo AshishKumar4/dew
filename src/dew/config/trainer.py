@@ -31,7 +31,7 @@ from dew.interop.source_options import (
     SourcePlacement as SourcePlacement,
 )
 from dew.kernels import Kernels
-from dew.nn.precision import DTYPE_PRESETS, NUMERICS_PRESETS, Numerics, numerics_of
+from dew.nn.numerics import DTYPE_PRESETS, NUMERICS_PRESETS, Numerics, numerics_of
 from dew.nn.sharding import Link
 from dew.quantization import Quantization
 from dew.registry import record_argument
@@ -241,7 +241,7 @@ class TrainerConfig:
     once per stage.
     """
     precision: NumericsChoices = dataclasses.field(default_factory=Numerics)
-    """The run's numerics, set once and recorded with it (`dew.nn.precision.Numerics`; `ACCURATE` for
+    """The run's numerics, set once and recorded with it (`dew.nn.numerics.Numerics`; `ACCURATE` for
     scientific runs), on the command line a named preset each of whose fields its flags move:
     `trainer.precision:bf16-true`, `trainer.precision:accurate --trainer.precision.forms fast`: its dtypes
     by Lightning's names, its products' precision by JAX's levels and its ops' forms, over every program it

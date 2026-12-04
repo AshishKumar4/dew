@@ -78,7 +78,7 @@ from dew.interop.weights import AUTO
 from dew.lora import LoRA
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.kernels import generation
-from dew.nn.precision import Numerics
+from dew.nn.numerics import Numerics
 from dew.objectives.base import Effects, Loss, Metric, Objective
 from dew.optim import OptimConfig, ParamGroup
 from dew.registry import (

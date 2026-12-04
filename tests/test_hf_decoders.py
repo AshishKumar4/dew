@@ -203,7 +203,7 @@ def a_float32_decoder_under_the_accurate_policy_is_as_exact_as_transformers_on_a
 
     from _dew_torch.precision import float64, float64_twin
     from dew.nn.kernels import generation
-    from dew.nn.precision import ACCURATE
+    from dew.nn.numerics import ACCURATE
 
     directory = FIXTURES / fixture
     ids = np.load(directory / "input_ids.npy")
