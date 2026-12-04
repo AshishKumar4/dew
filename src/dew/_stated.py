@@ -109,6 +109,17 @@ def _quantized_class(value, at: str, again: Callable[..., JSON]) -> JSON | None:
             again(vars(value)["_dew_quantized_trace"], at=f"{at} (its trace)")]
 
 
+def _made_class(value, at: str, again: Callable[..., JSON]) -> JSON | None:
+    """A class a function makes of its arguments, carrying that function and those arguments (`_dew_made`:
+    `dew.lora`'s adapted model's, a subclass of its model's class made for its adapter, of the model and the
+    adapter's settings), as that call: the function by its module's name for it, the arguments by value, of
+    which the function makes one class alike (row 15376: refused as a class its module holds under no name
+    of its own, every value closing over an adapted model held no statement); None for any other value."""
+    if not isinstance(value, type) or "_dew_made" not in vars(value):
+        return None
+    return ["made class", again(vars(value)["_dew_made"], at=f"{at} (the call that made it)")]
+
+
 def _named(value, at: str) -> list | None:
     """`value` as the name its module holds it under (a class, a module's function, a library's jitted one,
     a singleton), where it has one: its definition is its module's code, the process record's. None for a
@@ -129,7 +140,8 @@ def _named(value, at: str) -> list | None:
         # A class a Python module holds under no name of its own was made by a function under that name,
         # one of however many it made (Qwix's quantized class of a model carries its model's: two of them
         # stated alike handed one served decoder's compiled arm to another's quantization,
-        # test_memory_composition's red; Dew's own are stated by their trace above). `NoneType` and an
+        # test_memory_composition's red; Dew's own are stated by their trace or the call that made them
+        # above). `NoneType` and an
         # extension's classes stay their module's by name.
         raise Unestablished(f"{at}: the class {module}.{name}, which its module holds under no name of its "
                             "own (made by a function)")
@@ -307,7 +319,8 @@ def _stated(value, at: str, known: Mapping[int, JSON], walking: tuple[int, ...])
         return ["logger", value.name]
     if isinstance(value, (types.FunctionType, type)) and _walked(value.__module__):
         return _own(value, at, known, walking)
-    if (wrapping := _wrapping(value, at, again) or _quantized_class(value, at, again)) is not None:
+    if (wrapping := (_wrapping(value, at, again) or _quantized_class(value, at, again)
+                     or _made_class(value, at, again))) is not None:
         return wrapping
     if (named := _named(value, at)) is not None:
         return named
