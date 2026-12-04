@@ -45,7 +45,7 @@ from dew.state import TrainState, apart
 from dew.telemetry.compiles import Compiles, Ledger
 from dew.training import Trainer, TrainerAdvanced
 from dew.training.compiler import UNPLACED_REFUSED
-from dew.training.memory import recompute_more
+from dew.training.memory import FirstRunFailed, first_run, local_devices, memory_record, recompute_more
 from dew.training.planning import SEARCHED, PlanRefused, Trials
 
 ROWS, SEQ = 32, 16
@@ -734,6 +734,40 @@ that that rung saves: at four microbatches of 32 rows the rung needs 3.4 to 3.7 
 recomputation on an A100 and an H100, where the one-layer, sixteen-token decoder's needs 512 bytes more
 (row 3341's GPU cell)."""
 HALVED_BATCH = {"text": jnp.asarray((np.arange(ROWS * 257).reshape(ROWS, 257) * 7) % 64, jnp.int32)}
+
+
+def a_step_that_fails_on_its_first_run_states_the_room_outside_xla_s_pool():
+    """A newly compiled step whose first run fails on its devices is raised as the step's, from the
+    devices' own error, which its message states, so a reader of the message alone tells an out-of-memory
+    from any other failure, with the record of the check that said it fits and what each device holds now,
+    each GPU's bytes free outside XLA's pool among it: a collective's communicators (NCCL) take their
+    buffers there, beside cuBLAS's workspaces and the kernels loaded (row 2901). A first run that
+    succeeds tells each GPU's free bytes there at the check and after it. Run on a GPU by its tier
+    (tests/test_gpu_training.py), where the room outside XLA's pool is a GPU's own."""
+    class Refused:
+        """A step's loss whose run the devices refused, as a GPU reports it once it is awaited."""
+
+        def block_until_ready(self):
+            raise jax.errors.JaxRuntimeError("RESOURCE_EXHAUSTED: the devices refused the step")
+
+    mesh = MeshSpec().build(jax.devices()[:1])
+    devices = local_devices(mesh)
+    gpus = [device.id for device in devices if device.platform == "gpu"]
+    compiled = jax.jit(lambda value: value * 2).lower(jnp.float32(0)).compile()
+    record = memory_record(compiled, devices, 0, fits=True)
+    assert [device["id"] for device in record["devices"] if device["outside"] is not None] == gpus
+    loss = compiled(jnp.float32(1))
+    observed = first_run(loss, 0, record, mesh)
+    assert observed["checked"] == {device["id"]: device["outside"] for device in record["devices"]
+                                   if device["outside"] is not None}
+    assert list(observed["now"]) == gpus and all(free >= 0 for free in observed["now"].values())
+    with pytest.raises(FirstRunFailed) as raised:
+        first_run(Refused(), 0, record, mesh)
+    assert isinstance(raised.value.__cause__, jax.errors.JaxRuntimeError)
+    assert str(raised.value.__cause__) in str(raised.value)
+    assert raised.value.fitted == record
+    assert [(device["id"], device["outside"] is not None) for device in raised.value.now] == [
+        (device.id, device.id in gpus) for device in devices]
 
 
 def a_step_under_its_room_without_recomputation_plans_a_step_that_fits_there(monkeypatch):
