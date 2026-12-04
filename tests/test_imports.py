@@ -88,8 +88,7 @@ FOREIGN |= {"dew.quantization": ("dew.training",),
 # choice or report, so its code digest is the facts' and not the kernels' dispatch's (the derivation
 # store's, `dew._code`).
 FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation", "dew.nn.kernels.templates",
-                                       "dew.nn.kernels.tuning", "dew.nn.projections", "dew.nn.precision",
-                                       "jax._src.pallas")}
+                                       "dew.nn.kernels.tuning", "dew.nn.projections", "dew.nn.precision")}
 
 # An activation's every user (a schedule's flow among them) loads no kernel until it asks a fused product
 # (`dew.nn.activations.gated_product`), so a toolkit edit re-keys none of its tests (row 6740's cache warmth).
