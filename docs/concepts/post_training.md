@@ -477,7 +477,7 @@ Calls that recorded `routed_experts` add a `routed_experts` column, `[rows, widt
 
 `GRPOObjective` trains a packed batch directly. `packed_log_probs(params, batch)` scores each ID against its own chain's prefix. A scheduler that rescores the proximal policy stores the result as `old_log_probs`; otherwise the behavior likelihoods are used in its place.
 
-Without `old_log_probs`, the corrections follow verl's bypass mode. The band and the sequence masks compare the detached current policy with behavior. The band only masks, because the ratio is already current over behavior (verl's `token_k1` rejection with threshold `1/high_1/low`, which `tools/parity_agentic.py` checks). Out-of-band tokens also leave the token-mean denominator, and a TIS cap is refused because it would count that correction twice. The table lists the objective's options; `tests/test_agentic_losses.py` checks each one against verl `12ebe0c`, with a fixture from `tools/parity_agentic.py`:
+Without `old_log_probs`, the corrections follow verl's bypass mode. The band and the sequence masks compare the detached current policy with behavior. The band only masks, because the ratio is already current over behavior (verl's `token_k1` rejection with threshold `1/high_1/low`). Out-of-band tokens also leave the token-mean denominator, and a TIS cap is refused because it would count that correction twice. The table lists the objective's options, each read against verl `12ebe0c`:
 
 | Option | Effect | Reference |
 |---|---|---|

@@ -21,8 +21,7 @@ against verl's `verl/trainer/ppo/core_algos.py`
 (`compute_grpo_outcome_advantage`, `compute_rloo_outcome_advantage`,
 `compute_gae_advantage_return`, commit 896a9bb) and verl's
 `verl/utils/torch_functional.py` masked reductions. Both projects are
-Apache-2.0, and this file carries their notice. tools/parity_rl.py
-runs both references on fixed tensors.
+Apache-2.0, and this file carries their notice.
 
 The constants are the references' own, and an argument wherever the references
 disagree. Both use ddof 1 on the group deviation, 1e-6 under it, 1e-8 in every

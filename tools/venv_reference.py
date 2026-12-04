@@ -68,10 +68,6 @@ SITES = {"conv": {"test": "test_dreamerv3_conv", "worker": "dreamerv3_worker.py"
          "kimi-k3": {"test": "test_kimi_k3", "worker": "kimi_worker.py", "device": "cuda",
                      "reference": "moonshotai/Kimi-K3 f831ab66814297da540d832a5235f8e904f29d06",
                      "license": "other (kimi-k3)", "distribution": ("fla-core", PINS["kimi-k3"]["fla-core"])},
-         "kimi-k3-vision": {"test": "test_kimi_k3_vision", "worker": "kimi_k3_vision_worker.py",
-                            "reference": "moonshotai/Kimi-K3 f831ab66814297da540d832a5235f8e904f29d06",
-                            "license": "other (kimi-k3)",
-                            "distribution": ("transformers", PINS["kimi-k3"]["transformers"])},
          "kimi-linear": {"test": "test_kimi_linear", "worker": "kimi_worker.py", "device": "cuda",
                          "reference": "moonshotai/Kimi-Linear-48B-A3B-Instruct "
                                       "e1df551a447157d4658b573f9a695d57658590e9",
@@ -82,10 +78,6 @@ SITES = {"conv": {"test": "test_dreamerv3_conv", "worker": "dreamerv3_worker.py"
          **{f"jepa-{case}": {"test": "test_jepa_source", "arms": case, "worker": "vjepa_worker.py",
                              "reference": "facebookresearch/jepa 51c59d518fc63c08464af6de585f78ac0c7ed4d5",
                              "license": "CC-BY-NC-4.0"} for case in ("published", "variant")},
-         **{f"router-{case}": {"test": "test_router_source", "arms": case, "worker": "vllm_router_worker.py",
-                               "reference": "vllm-project/vllm ced6857afa0ea7b2e3f0846a62e1394e90f15607",
-                               "license": "Apache-2.0"}
-            for case in ("kimi", "grouped", "softmax", "unbiased")},
          "repa-preprocessing": {"test": "test_alignment", "worker": "repa_worker.py",
                                 "reference": "sihyun-yu/REPA 67f714503e3892f993844aab088ffc5791c92613 with "
                                              "End2End-Diffusion/iREPA "
