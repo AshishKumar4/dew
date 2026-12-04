@@ -192,24 +192,26 @@ def _rounds(tail: Tail, rows: np.ndarray, columns: np.ndarray, traffic: Traffic)
     """The seconds a balanced tail's rounds take: in each, every program walks the next step of its range
     (tile `iteration // steps`, step `iteration % steps`), reading its tile's row and column blocks at that
     step; a block missed where no program read it within the rounds the L2 holds (a round asks at most
-    every program's two blocks), each round its MMA step or its missed bytes, whichever longer."""
+    every program's two blocks), each round its MMA step or its missed bytes, whichever longer. A block is a
+    line's (a tile row's or column's) at a step, so its reads are those of the line's tiles at that step:
+    each line's tiles' turns, a column a step, sorted down the tiles, are every block's reads in order (a
+    lexsort of every iteration by block and turn took an A100's 8192 x 25600 -> 5120 input gradient's
+    derivation 8.2 of its 9.7 seconds, row 15136)."""
     bounds = tail.bounds()
     program = np.repeat(np.arange(tail.partitions), np.diff(bounds))
-    iteration = np.arange(tail.iterations)
-    turn = iteration - bounds[program]
-    tile, step = np.divmod(iteration, tail.steps)
+    turn = np.arange(tail.iterations) - bounds[program]
+    turns = turn.reshape(-1, tail.steps)  # tile by step: the iterations are the tail's tiles' steps in turn
     asked = tail.partitions * (traffic.row_bytes + traffic.column_bytes)
     window = 0 if traffic.l2_bytes is None else traffic.l2_bytes // asked
     rounds = int(turn.max()) + 1
     missed = np.zeros(rounds)
-    for line, size in ((rows[tile], traffic.row_bytes), (columns[tile], traffic.column_bytes)):
-        block = line * tail.steps + step
-        order = np.lexsort((turn, block))
-        block, read = block[order], turn[order]
-        # A block's first read misses, and one after a gap longer than the L2 holds.
-        first = np.ones(len(block), dtype=bool)
-        first[1:] = (block[1:] != block[:-1]) | (read[1:] - read[:-1] > window)
-        missed += np.bincount(read[first], minlength=rounds) * size
+    for lines, size in ((rows, traffic.row_bytes), (columns, traffic.column_bytes)):
+        for line in np.unique(lines):
+            read = np.sort(turns[lines == line], axis=0)
+            # A block's first read misses, and one after a gap longer than the L2 holds.
+            first = np.ones(read.shape, dtype=bool)
+            first[1:] = read[1:] - read[:-1] > window
+            missed += np.bincount(read[first], minlength=rounds) * size
     active = np.bincount(turn, minlength=rounds)
     issued = traffic.step_seconds * cost.spread(active, traffic.multiprocessors)
     return float(np.maximum(issued, missed / traffic.bandwidth).sum())

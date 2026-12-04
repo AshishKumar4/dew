@@ -159,6 +159,20 @@ def test_a_segmented_causal_walk_states_the_share_of_its_steps_it_sees_whole(que
     assert stated(spec, 2, 4, tile_walk=walk).segments is None
 
 
+@pytest.mark.parametrize(("form", "longest"), [("causal", 8 + 6 + 2), ("full", 3 * 8)])
+def test_a_persistent_walk_states_each_tile_it_visits_and_its_longest_programs_visits(form, longest):
+    """A persistent forward's launch (`attention_mosaic_launch._persisted`) of three programs over a row's two
+    heads of 512 queries in four pairs of 64-row blocks, 64-key tiles: its programs visit the eight tiles in
+    turn, a tile each head, a causal call's longest first (each pair streaming 8, 6, 4 and 2 key tiles, a
+    full call's 8), so the first program's visits stream 8, 6 and 2 (a full call's three 8s), its span; each
+    tile's own work counted at its visit (`Stated.tiles`), and its steps those of a program a tile."""
+    spec = attention_algebra.Forward(form, 512, ids=False, scale=0.125)
+    walk = TileWalk((512, 512), (64, 64), 2)
+    plain, persisted = stated(spec, 1, 2, tile_walk=walk), stated(spec, 1, 2, tile_walk=walk, programs=3)
+    assert (persisted.steps, persisted.longest, persisted.tiles) == (plain.steps, longest, 8)
+    assert (plain.longest, plain.tiles) == (8, None)
+
+
 def test_an_fp32_forwards_launch_states_its_logical_calls_walk_and_model():
     """An fp32 forward's launch (at the default precision, which alone takes its parts) walks its operands'
     bf16 parts stacked along the batch (`MosaicForward.parts`), its grid the logical batch's and each step

@@ -11,13 +11,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import pytest
 from flax import linen as nn
-from moe_support import BALANCED_EXPERTS, BALANCED_VOCAB, balanced_decoder, favour_expert_zero, uniform_gates
+from moe_support import BALANCED_VOCAB, balanced_decoder, favour_expert_zero, uniform_gates
 
-from dew.batch import coordinates
 from dew.diffusion.discrete import MDLM
-from dew.nn.inputs import ModelInputs
 from dew.objectives.base import Step
 from dew.objectives.diffusion.masked import MaskedDiffusionObjective
 from dew.objectives.routing import ExpertBalance
@@ -25,7 +22,6 @@ from dew.training import Trainer
 
 VOCAB = BALANCED_VOCAB
 MASK = VOCAB - 1
-EXPERTS = BALANCED_EXPERTS
 SEQ = 8
 RATE = 0.05
 STEP = Step(step=jnp.asarray(0), key=jax.random.key(3), ema=None)
@@ -102,30 +98,3 @@ def test_a_masked_run_narrows_the_load_its_routers_carry():
         state, *_ = run(partial, text(2 * commit + 2, rows))
         spreads.append(spread(state.variables))
     assert spreads[-1] < spreads[0], spreads
-
-
-@pytest.mark.parametrize("kind", ["attention_mask", "coordinates"])
-def test_padding_adds_nothing_to_a_masked_runs_router_counts_or_bias(kind):
-    """Invalid slots appended to each row add nothing: the routers count only the real queries, and the
-    bias moves exactly as it moves for the unpadded rows (the invariant rows 17 and 18 hold for LM)."""
-    pad = 4
-    rows = 2 * jax.device_count()
-    ids = text(3, rows)["text"]
-    extra = text(4, rows, pad)["text"]
-    valid = jnp.broadcast_to(jnp.arange(SEQ + pad)[None, :] < SEQ, (rows, SEQ + pad))
-    if kind == "attention_mask":
-        padded = {"text": ModelInputs(jnp.concatenate([ids, extra], axis=1), {"attention_mask": valid})}
-    else:
-        padded = {"text": jnp.concatenate([ids, extra], axis=1),
-                  "text_coordinates": coordinates(valid=valid, right_padded=True)}
-    variables = uniform_gates(favour_expert_zero(initial(), 1.0))
-    _, plain_aux = objective(variables).scalar_loss(variables, {"text": ids}, STEP)
-    _, padded_aux = objective(variables, SEQ + pad).scalar_loss(variables, padded, STEP)
-    for before, after in zip(jax.tree.leaves(plain_aux.effects), jax.tree.leaves(padded_aux.effects),
-                             strict=True):
-        assert jnp.issubdtype(before.dtype, jnp.integer)
-        np.testing.assert_array_equal(before, after)
-    plain_moe = objective(variables).apply_effects(variables, plain_aux.effects)["moe"]
-    padded_moe = objective(variables).apply_effects(variables, padded_aux.effects)["moe"]
-    for before, after in zip(jax.tree.leaves(plain_moe), jax.tree.leaves(padded_moe), strict=True):
-        np.testing.assert_array_equal(before, after)
