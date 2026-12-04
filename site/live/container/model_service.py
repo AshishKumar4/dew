@@ -256,6 +256,8 @@ class ModelService(socketserver.ThreadingUnixStreamServer):
 
     def __init__(self, path, models, uids=GUEST_UIDS):
         self.path, self.models, self.uids = Path(path), models, frozenset(uids)
+        # The thread serving connections, once the socket is bound; none while the constructor binds.
+        self.listener = None
         self.pending = {}
         self.lock = threading.Lock()
         self.path.unlink(missing_ok=True)
@@ -315,7 +317,11 @@ class ModelService(socketserver.ThreadingUnixStreamServer):
                 del self.pending[uid]
 
     def server_close(self):
-        self.shutdown()
+        # The serving loop ends first where a thread runs it: socketserver's constructor closes a server
+        # whose bind failed before any loop ran, and shutdown would wait for one forever (a CI node's
+        # socket path past AF_UNIX's 108 bytes hung test_shared_models whole).
+        if self.listener is not None:
+            self.shutdown()
         super().server_close()
         self.path.unlink(missing_ok=True)
 
