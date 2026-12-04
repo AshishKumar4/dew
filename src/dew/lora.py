@@ -1296,6 +1296,9 @@ def _adapted(model: nn.Module, bound: _Bound) -> nn.Module:
         _dew_lora_interceptor: ClassVar[Interceptor] = staticmethod(branch)
         _dew_lora_bound: ClassVar[_Bound] = bound
         _dew_wrapped: ClassVar[type[nn.Module]] = base
+        # Its identity, which its name and module do not state: what made it (`dew._stated`'s "made class"),
+        # of the model each method reads and the adapter's settings.
+        _dew_made: ClassVar[tuple[Callable, tuple]] = (_adapted, (model, bound))
 
         @staticmethod
         def _dew_wrapper() -> AdapterRecord:
