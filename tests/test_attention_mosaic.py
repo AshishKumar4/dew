@@ -65,12 +65,13 @@ ALL_HOOKS_SEEDS = 32
 BACKWARD_HOOKS = list(SCORE_HOOKS)
 """The backward's score hooks: every one the backward differentiates (`test_attention_triton.SCORE_HOOKS`),
 the hook indexed off the query's coordinates' column, which forms a unit axis, among them (ledger 1428)."""
-FORWARD_HOOKS = {**{name: (SCORE_HOOKS[name], False) for name in BACKWARD_HOOKS},
+FORWARD_HOOKS = {**{name: (SCORE_HOOKS[name], False) for name in BACKWARD_HOOKS if name != "custom-vjp"},
                  "gate": ((), True),
                  "all": (("softcap", "custom", "sinks", "alibi", "temperature", "key", "tile"), True)}
 """The forward's hooks: each score hook the backward differentiates (`test_attention_triton.SCORE_HOOKS`:
-every kind of parameter, the initial state as sinks or a resumed partial, a hook through a custom VJP), an
-output gate, and all at once; each `(score hooks, gate)`."""
+every kind of parameter, the initial state as sinks or a resumed partial), an output gate, and all at once;
+each `(score hooks, gate)`. A softcap through a custom VJP lowers the softcap's own forward program, so its
+forward is the softcap's cell, its backward its own (`BACKWARD_HOOKS`), and `all` takes it."""
 HOOK_FORMS = {"bfloat16": (jnp.bfloat16, False), "float16": (jnp.float16, False),
               "bfloat16-natural": (jnp.bfloat16, True), "float16-natural": (jnp.float16, True)}
 """The hooked forward's dtypes and forms: the fold and natural logits over both 16-bit dtypes."""
@@ -599,10 +600,12 @@ def test_a_tpu_cores_forward_and_backward_are_on_par_under_a_score_hooks_paramet
 
 @ON_EACH_FAMILY
 @INTERPRETS
-@pytest.mark.parametrize("call", CALLS)
+@pytest.mark.parametrize("call", [call for call in CALLS if call != "causal"])
 def test_a_dropping_backward_is_on_par_over_every_call_interpreted(call):
     """The default backward of each call that drops, the dropout multipliers an operand of its derived tile
-    cotangents: on par with the reference (check 1)."""
+    cotangents: on par with the reference (check 1). A causal call's is
+    `test_the_backward_is_on_par_dropping_interpreted`'s default form, the same program over the same
+    draws."""
     _check_backward(call, SHAPES["interpreted"], form="default", interpret=True, drop=True)
 
 
@@ -998,13 +1001,16 @@ def test_a_block_mask_prefill_over_fp8_keys_and_values_is_on_par_interpreted():
 
 
 @INTERPRETS
-@on_each_family_for(("case", "form"), _walked(RUN_CASES, ["forward", *BACKWARD_FORMS]), ids=str,
-                    mechanisms_elsewhere="case")
+@on_each_family_for(("case", "form"), [(case, form) for case, form in
+                                       _walked(RUN_CASES, ["forward", *BACKWARD_FORMS])
+                                       if form == "forward" or case not in WALKED_CASES],
+                    ids=str, mechanisms_elsewhere="case")
 def test_a_call_over_runs_is_on_par_interpreted(case, form):
     """A decision row's runs (`test_attention_template.RUN_CASES`), several key intervals a query, under the
     interpreter: each block walks its runs' envelope (`attention.block_map`), each tile masked by the union
-    of its queries' runs (`algebra.seen`), the forward and the backward in each form, a one-launch walk over
-    the runs of `WALKED_CASES`."""
+    of its queries' runs (`algebra.seen`), the forward and the backward in each form. The backward over the
+    runs among `WALKED_CASES` is `test_the_backward_is_on_par_over_every_call_form_interpreted`'s, the same
+    program over the same draws."""
     backward = form != "forward"
     _check_call_form(case, interpret=True, backward=backward, form=form if backward else "default")
 
