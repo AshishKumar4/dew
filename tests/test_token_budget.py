@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 
+from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loading
 from dew.data.pipeline import Pipeline
 from dew.data.sources.memory import Memory
