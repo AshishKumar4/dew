@@ -196,8 +196,9 @@ def test_an_aligned_sum_in_a_tpu_kernel_lowers_for_a_tpu(x64):
     from jax.sharding import AbstractDevice, AbstractMesh, AxisType
 
     from dew.nn.kernels import launches
-    from dew.nn.kernels.generation import TARGETS, assumed
+    from dew.nn.kernels.generation import assumed
     from dew.nn.kernels.lowered import custom_calls
+    from dew.nn.kernels.targets import TARGETS
 
     def body(x_ref, y_ref, out_ref):
         out_ref[...] = aligned_sum([(x_ref[...], y_ref[...])], axis=0)

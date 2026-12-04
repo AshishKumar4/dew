@@ -13,7 +13,14 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn import norms
-from dew.nn.kernels import chunked_launch, generation, recurrence, recurrence_algebra as algebra, tables
+from dew.nn.kernels import (
+    chunked_launch,
+    generation,
+    recurrence,
+    recurrence_algebra as algebra,
+    tables,
+    targets,
+)
 from dew.nn.kernels.chunked_launch import zero_padded
 from dew.nn.kernels.templates import mosaic, product
 from dew.nn.kernels.templates.recurrence import own_pairs
@@ -387,7 +394,7 @@ def _taken(dtype, family: mosaic.Family | None, *, per_key: bool, rounded: bool,
     family = family_of(dtype) if family is None else family
     if family is None:
         raise NotImplementedError(f"the mainloop has no bundle for the "
-                                  f"{generation.family(generation.device_generation())!r} family")
+                                  f"{targets.family(generation.device_generation())!r} family")
     if dtype not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32)):
         raise NotImplementedError(f"the mainloop takes 16-bit and fp32 operands, not {dtype}")
     if per_key and (refused := per_key_refusal(dtype, rounded=rounded)):

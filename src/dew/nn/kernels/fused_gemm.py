@@ -57,7 +57,7 @@ from dew import _cache, algebra
 from dew.algebra import cost as algebra_cost, program as algebra_program
 from dew.nn import programs
 from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
-from dew.nn.kernels import gemm, generation, grouped_matmul, launches, tuning, xla_products
+from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
 from dew.nn.kernels.templates import base, cost, emission
@@ -276,7 +276,7 @@ _PRICED: contextvars.ContextVar[list | None] = contextvars.ContextVar('fused_gem
 """The regions `_product` traces while `analysis` collects them."""
 
 
-def priced(region: Region, target: generation.GpuTarget) -> tuple[float | None, float | None, bool]:
+def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, float | None, bool]:
     """`region`'s seconds on `target`, fused and unfused, from one model (`templates.cost`): the launch's
     seconds as a step's launch is priced (`cost.seconds`: its units overlapped at the whole device's rates,
     its products in their tensor mode, its operands, captured arrays and outputs in device memory, or its

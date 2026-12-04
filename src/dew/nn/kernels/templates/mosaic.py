@@ -881,7 +881,7 @@ class Issuer[Accumulator](abc.ABC):
 
     def tensor_columns(self, columns: int, accumulators: int, summed: bool = False) -> int:
         """The tensor memory columns a program's `accumulators` fp32 accumulators of `columns` columns each
-        take (`generation.GpuTarget.tmem_columns` bounds them), exactly summed (`summed`, its windows'
+        take (`targets.GpuTarget.tmem_columns` bounds them), exactly summed (`summed`, its windows'
         partials beside the running sums) or not: none where its consumers hold them in registers."""
         del columns, accumulators, summed
         return 0

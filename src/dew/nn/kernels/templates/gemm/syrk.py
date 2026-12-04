@@ -26,7 +26,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir as mgpu_ir
 from jax.extend.mlir.dialects import arith as mgpu_arith, vector as mgpu_vector
 
-from dew.nn.kernels import generation, grouped_launch, tuning
+from dew.nn.kernels import generation, grouped_launch, targets, tuning
 from dew.nn.kernels.templates import bundles, cost as unit_cost, mosaic, resources, rings, stores, swizzling
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation
@@ -524,7 +524,7 @@ def syrk_registers(tiles: Tiles, dtype, out_dtype, *, transpose: bool, polynomia
     """Consumer thread register count for `syrk` at `tiles` on `target` (`resources.tile_registers` +
     shared `pricing.epilogue_registers`, row 11982)."""
     family = family_of(tiles, dtype, target)
-    if not family.budgets_registers or generation.tpu(target):
+    if not family.budgets_registers or targets.tpu(target):
         return None
     columns = tile_columns(tiles, family)
     plain = resources.tile_registers(family, tiles.sharing, (tiles.block_m, columns, tiles.block_k), dtype,
@@ -549,7 +549,7 @@ def syrk_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, out_dtype, 
         return syrk_allocations(staged, family, dtype=dtype, out_dtype=out_dtype, transpose=transpose,
                                 polynomial=polynomial, interpret=interpret).scope(family, staged, steps)
 
-    shared = resources.program_shared(generation.shared_budget(target), tiles.programs)
+    shared = resources.program_shared(targets.shared_budget(target), tiles.programs)
     most = min(shared // ((tiles.block_m + tiles.block_n) * tiles.block_k), max(2, steps))
     most = family.ring_slots or most
     regs = syrk_registers(tiles, dtype, out_dtype, transpose=transpose, polynomial=polynomial, target=target)
@@ -564,7 +564,7 @@ def derive_syrk(shape: tuple[int, int, int], dtype, out_dtype, target, *, transp
     if not supports_out_dtype(out_dtype):
         return None
     g, m, k = shape
-    groups = bundles.groups(target.generation, dtype, stated=True, tpu=generation.tpu(target))
+    groups = bundles.groups(target.generation, dtype, stated=True, tpu=targets.tpu(target))
     if not groups:
         return None
     if ba is None:
@@ -675,13 +675,13 @@ a GH200, the polynomial 1.17-1.21x and 1.86-1.96x, across every stacked square a
 (the ragged 4 x 150 cells, no whole tile, 1.39-2.53x slower)."""
 
 
-def measured(target: generation.GpuTarget, shape: tuple[int, int, int], dtype, *, transpose: bool,
+def measured(target: targets.GpuTarget, shape: tuple[int, int, int], dtype, *, transpose: bool,
              out_dtype=None, polynomial: bool = False) -> bool:
     """Whether a symmetric product `(target, shape, transpose, dtype, out_dtype)`, a Gram or its polynomial
     (`polynomial`: `shape` the square `[g, m, m]`), is admitted by the derived whole-tile bf16 shape-class
     rule on measured generations (`MEASURED_GENERATIONS`, rows 11941, 12163, 5972): whole square super-tile
     `m` and step `k`, filling at least one SM wave of upper-triangle CTAs."""
-    if generation.tpu(target) or target.generation not in MEASURED_GENERATIONS:
+    if targets.tpu(target) or target.generation not in MEASURED_GENERATIONS:
         return False
     in_dtype = jnp.dtype(dtype)
     resolved_out = in_dtype if out_dtype is None else jnp.dtype(out_dtype)

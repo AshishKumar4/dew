@@ -62,7 +62,7 @@ from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels import generation, recurrence_algebra as algebra, tables, tuning
+from dew.nn.kernels import generation, recurrence_algebra as algebra, tables, targets, tuning
 from dew.nn.kernels.templates import axes, bundles, cost, mosaic, product, resources, rings, swizzling
 from dew.nn.kernels.templates.cost import Stated, stored
 from dew.nn.kernels.templates.operands import Issuer, Parts
@@ -426,7 +426,7 @@ class Call:
     delta: bool
     family: mosaic.Family
     interpret: bool
-    target: generation.GpuTarget
+    target: targets.GpuTarget
     chunk: int
     """The tokens a chunk (`Tiles.chunk`): every launch's tiles' rows, its square's sides."""
     ranged: bool = False
@@ -1010,7 +1010,7 @@ class Launch:
     `_query_key` where products read registers), which `template.Mosaic._narrowed` halves past its residency
     ladder; None where the launch narrows no block of its own."""
 
-    def deepened(self, stages: int, target: generation.GpuTarget) -> "Launch":
+    def deepened(self, stages: int, target: targets.GpuTarget) -> "Launch":
         """This launch as a trace at tiles `stages` deep on `target` records it: its plan at that depth
         (`resources.plan` under `target`, whose facts it reads, its ring `stages` deep, its residency the most
         that depth holds, none where none holds it); itself where its ring is not its tiles' (`ring`)."""
@@ -1737,12 +1737,12 @@ def launch_fits(call: Call, held: Held, staged: tuple, blocks: dict, *,
     """Whether a launch fits its GPU one stage deep: its consumer thread's registers (`held`, beside its
     addresses into its staging and landing tiles, `staged`) within a thread's (`Family.registers`), and its
     streams' `blocks` one deep (at their `swizzles` where given) beside that staging and landing within a
-    block's shared memory (`generation.shared_budget`), its bytes the launch's own (`shared_allocation`, as
+    block's shared memory (`targets.shared_budget`), its bytes the launch's own (`shared_allocation`, as
     `launch_kernel` lays it)."""
     staging, landing = staged
     _, scope, _, _ = shared_allocation(call, blocks, staging, landing, swizzles=swizzles)
     registers = held.registers(call.family, addressed(staging, landing))
-    return (resources.shared_bytes(call.family, scope(1)) <= generation.shared_budget(call.target)
+    return (resources.shared_bytes(call.family, scope(1)) <= targets.shared_budget(call.target)
             and registers <= call.family.registers(1))
 
 
@@ -1769,7 +1769,7 @@ def _resident(call: Call, held: Callable[[int], Held], staged: Callable[[int], t
     _, scope, _, _ = shared_allocation(call, streamed(block), staging, landing, reducing=reducing,
                                        after_walks=after_walks)
     found = _planned_launch(call, resources.Launch(scope, 1, registers, floor=1, most=1))
-    return found.programs if found and found.shared <= generation.shared_budget(call.target) else 0
+    return found.programs if found and found.shared <= targets.shared_budget(call.target) else 0
 
 
 def _doubling_held(call: Call) -> list:

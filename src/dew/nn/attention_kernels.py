@@ -19,8 +19,9 @@ from dew import _cache, _facts
 from dew._devices import deterministic_ops_requested
 
 from .kernels import decode_attention, generation
-from .kernels.generation import INHERENT, Choice, capability, device_generation, gpu_placed
+from .kernels.generation import INHERENT, Choice, device_generation, gpu_placed
 from .kernels.selection import Kernel, Op, Requirement
+from .kernels.targets import capability
 from .precision import asks_default_precision, wide_cpu_arithmetic
 
 SIXTEEN_BIT = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
@@ -495,7 +496,7 @@ sinks, softcap, documents or key lengths or starts."""
 NATIVE_FLOAT16 = _Need('float16', lambda case: (case.dtype != np.dtype(np.float16)
                                                  or generation.gpu_target().float16),
                        "the TPU computes in no float16, so its Mosaic lowers no float16 load the kernel "
-                       "issues (`generation.Architecture.float16`: a v5e, rows 6993, 7227)", row=INHERENT)
+                       "issues (`targets.Architecture.float16`: a v5e, rows 6993, 7227)", row=INHERENT)
 """Splash's and the template's capability on a TPU: float16 only where the TPU computes in it. A capability,
 so a call that names its kernel is refused too (`selection.KernelRefused`) rather than failing its compile."""
 

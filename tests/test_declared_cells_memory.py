@@ -16,13 +16,13 @@ from dew.distributed.placement import Layout
 from dew.mesh import DEFAULT_RULES, MESH_AXES
 from dew.nn import activations
 from dew.nn.dense import Dense
-from dew.nn.kernels import gemm, generation
+from dew.nn.kernels import gemm, generation, targets
 from dew.nn.sharding import placing
 
 LAYERS, ROWS, WIDTH = 4, 4096, 2048
-FAMILIES = {family: name for name in reversed(generation.TARGETS)
-            if (family := generation.family(name)) is not None and family != "tpu"}
-"""Each instruction family a GPU target claims (`generation.TARGETS`, `generation.family`), at its first
+FAMILIES = {family: name for name in reversed(targets.TARGETS)
+            if (family := targets.family(name)) is not None and family != "tpu"}
+"""Each instruction family a GPU target claims (`targets.TARGETS`, `targets.family`), at its first
 generation in the table: a family added there is a family the contract's tests run on."""
 
 

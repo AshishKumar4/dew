@@ -21,7 +21,7 @@ import tokamax
 from jax.experimental import pallas as pl
 from jax.typing import DTypeLike
 
-from dew.nn.kernels import generation, launches, tuning
+from dew.nn.kernels import generation, launches, targets, tuning
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
@@ -120,7 +120,7 @@ class _Staged:
     fp32: bool
 
     @classmethod
-    def of(cls, target: generation.GpuTarget, dtype, rows: int) -> "_Staged":
+    def of(cls, target: targets.GpuTarget, dtype, rows: int) -> "_Staged":
         issuer = (target.architecture.issuers or ("",))[0]
         fp32 = jnp.dtype(dtype).itemsize == 4
         warpgroup = not fp32 and rows >= WARPGROUP_ROWS and issuer in ("wgmma", "tcgen05")
@@ -145,11 +145,11 @@ class Staging:
     whole: bool = False
 
 
-def _eligible(ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
+def _eligible(ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
     """Whether a launch runs on `target`: a CUDA GPU, one dtype of `DTYPES` on the queries, keys and
     values, and bf16 only from `generation.BF16_GPU` on, where Triton compiles its products."""
     query, key, value = (ba.arguments[name] for name in ("query", "key", "value"))
-    capability = generation.capability(target.generation)
+    capability = targets.capability(target.generation)
     return (capability is not None and query.dtype == key.dtype == value.dtype and query.dtype in DTYPES
             and (query.dtype != jnp.bfloat16 or 10 * capability[0] + capability[1] >= generation.BF16_GPU))
 
@@ -506,14 +506,14 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
             return None
         return lambda args, kwargs: self._walk_only(args, kwargs, config)
 
-    def derived(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> Tiles | None:
+    def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Tiles | None:
         """Its tile from the facts (`_derived`): its queries held, its keys walked."""
         return _derived(self, ba, target, lambda rows, walk, warps: Tiles(rows, walk, warps, STAGES),
                         held=ba.arguments["query"].shape[1], walked=ba.arguments["key"].shape[1])
-    def staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> int:
+    def staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> int:
         return self.staging(ba, config, target).bytes
 
-    def staging(self, ba: tokamax.BoundArguments, config: Tiles, target: generation.GpuTarget) -> Staging:
+    def staging(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> Staging:
         """The shared memory Triton gives a program, as its compiles allocate it (`_Staged`): the key and
         value tiles a stream buffers (an fp32 call's keys every stage, its tf32 products reading them where
         they land), the query tile, and the weights' tile where it reaches the second product through shared
@@ -580,7 +580,7 @@ class TritonForward(AttentionLaunch, Template[Tiles]):
         resources price."""
         return self.scaled and algebra.headroom(ba.arguments["value"].dtype)
 
-    def eligible(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
+    def eligible(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         return _eligible(ba, target)
 
 
@@ -626,7 +626,7 @@ def _split(ba: tokamax.BoundArguments) -> bool:
 
 
 def _derived[T: (Tiles, BackwardTiles)](launch: Template[T], ba: tokamax.BoundArguments,
-                                       target: generation.GpuTarget, tiles: Callable[[int, int, int], T], *,
+                                       target: targets.GpuTarget, tiles: Callable[[int, int, int], T], *,
                                        held: int, walked: int) -> T | None:
     """A launch's tile from the facts (design §7, as the Mosaic mainloop's
     `attention_mosaic_derivation._derived`), no space ranked: the tile a program holds whole (a forward's
@@ -669,7 +669,7 @@ def _warps(config: "Tiles | BackwardTiles") -> int:
 
 
 def _resident[T: (Tiles, BackwardTiles)](launch: Template[T], ba: tokamax.BoundArguments, config: T,
-                                        target: generation.GpuTarget) -> int:
+                                        target: targets.GpuTarget) -> int:
     """The programs of a launch at `config` a multiprocessor holds at once: its threads' registers
     (`registers`, at the allocator's step), its warps' (`_warps`), within its register file, as many as it
     holds blocks, and its shared memory (`staged_bytes`) within the multiprocessor's, each program's
@@ -679,7 +679,7 @@ def _resident[T: (Tiles, BackwardTiles)](launch: Template[T], ba: tokamax.BoundA
     allocated = axes.whole(launch.registers(ba, config) or step, step) * _warps(config) * held.warp_threads
     most = min(held.registers // allocated, held.resident_blocks)
     return resources.shared_programs(most, launch.staged_bytes(ba, config, target),
-                                     generation.shared_budget(target))
+                                     targets.shared_budget(target))
 
 
 def _param_spec(kind: Kind, param: jax.Array, block_q: int, keys: int) -> pl.BlockSpec:
@@ -1077,7 +1077,7 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
         return (*dq_out, *dkv_out), None
 
 
-    def derived(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> BackwardTiles | None:
+    def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> BackwardTiles | None:
         """Its tiles from the facts (`_derived`): the dK/dV launch's keys held, the queries both launches
         walk, a program of either launch holding them."""
         return _derived(self, ba, target,
@@ -1085,7 +1085,7 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
                         held=ba.arguments["key"].shape[1], walked=ba.arguments["query"].shape[1])
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
-                     target: generation.GpuTarget) -> int:
+                     target: targets.GpuTarget) -> int:
         """The shared memory Triton gives a program of either launch, the larger, as its compiles allocate
         it (`_dq_staging`, `_dkv_staging`)."""
         return max(_dq_staging(ba, config, target, self.score_kinds).bytes,
@@ -1095,11 +1095,11 @@ class TritonBackward(AttentionLaunch, Template[BackwardTiles]):
         """The larger of its two launches' registers a thread (`_backward_registers`)."""
         return max(_backward_registers(ba, config, dq=True), _backward_registers(ba, config, dq=False))
 
-    def eligible(self, ba: tokamax.BoundArguments, target: generation.GpuTarget) -> bool:
+    def eligible(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         return _eligible(ba, target)
 
 
-def _dq_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target: generation.GpuTarget,
+def _dq_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget,
                 score_kinds: tuple[Kind, ...]) -> Staging:
     """The shared memory Triton gives a dQ program (`_Staged`, `Staging`): the key and value tiles a stream
     buffers, the query and output-gradient tiles, and the score cotangents' tile where it reaches dQ's
@@ -1134,7 +1134,7 @@ def _dq_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target: gener
     return Staging(elements * size + extra, whole)
 
 
-def _dkv_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target: generation.GpuTarget,
+def _dkv_staging(ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget,
                  score_kinds: tuple[Kind, ...]) -> Staging:
     """The shared memory Triton gives a dK/dV program (`_Staged`, its products' rows its keys): the query and
     output-gradient tiles a stream buffers, the key and value tiles, the weights' tile on its way to dV's

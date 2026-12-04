@@ -28,7 +28,7 @@ from dew.data.dataset import rows_of
 from dew.distributed.batches import batch_layout, batch_shardings, batch_signature
 from dew.distributed.placement import Validation, allocated_bytes, placed_bytes, placed_shapes
 from dew.mesh import SEQUENCE_AXIS, TENSOR_AXIS
-from dew.nn.kernels.generation import GpuTarget, assumed, gpu_mesh, gpu_target
+from dew.nn.kernels.generation import assumed, gpu_mesh, gpu_target
 from dew.nn.kernels.options import (
     OuterProgram,
     abstract_signature,
@@ -38,6 +38,7 @@ from dew.nn.kernels.options import (
     shapes_of,
     trace_context,
 )
+from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import report
 from dew.nn.sharding import Link, Schedule
 from dew.objectives.base import Objective, head_tile_of

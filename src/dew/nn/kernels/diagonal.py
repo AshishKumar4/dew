@@ -13,7 +13,7 @@ from jax.sharding import PartitionSpec as P
 from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import grouped_heads, manual_map, varying
 
-from . import generation, recurrence
+from . import generation, recurrence, targets
 from .generation import INHERENT, Choice
 from .recurrence import CHUNK_SIZE
 from .recurrence_chunk import _VARYING, Chunk, _per_product, chunk
@@ -72,7 +72,7 @@ def diagonal_kernel(x, *operands) -> str:
     bundled = on_gpu and bundles.of(generation.device_generation(), x.dtype) is not None
     case = DiagonalCase(varying=bool(varying(x, *operands)), dtype=jnp.dtype(x.dtype),
                         channels=x.shape[-1],
-                        family=generation.family(generation.device_generation()) if bundled else None)
+                        family=targets.family(generation.device_generation()) if bundled else None)
     return select(DIAGONAL_SCAN, case).kernel
 
 
