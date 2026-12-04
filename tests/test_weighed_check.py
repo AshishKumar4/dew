@@ -193,12 +193,13 @@ def test_a_reference_is_classed_alike_run_or_recorded():
     np.testing.assert_array_equal(measured, [[[False, True, True, True]]])
 
 
-def test_a_program_holding_a_checkpoint_weighs_as_its_body_does():
-    """The rounding scale reads JAX's high-level calls (a checkpoint's recomputed body and a residual's name,
-    `call_hi_primitive`) as the program lowering expands them to (`float64_terms.lowered`), each rounding
-    inside weighed as the body run bare weighs it: a product's one rounding, u times its magnitude. It
-    refused the call by name, which left test_decoder_remat's weighed sites unsized."""
-    from jax.ad_checkpoint import checkpoint_name
+def test_a_program_holding_a_high_level_call_weighs_as_its_expansion_does():
+    """The rounding scale reads JAX's high-level calls (`call_hi_primitive`: one of Dew's linear maps,
+    `generation.linear_map`, which a model's kernels bind) as the program lowering expands them to
+    (`float64_terms.lowered`), each rounding inside weighed as the expansion run bare weighs it: a product's
+    one rounding, u times its magnitude. It refused the call by name, which left test_decoder_remat's
+    weighed sites unsized."""
+    from dew.nn.kernels import generation
 
     rng = np.random.default_rng(0)
     x, y = (rng.normal(size=8).astype(np.float32) for _ in range(2))
@@ -206,9 +207,11 @@ def test_a_program_holding_a_checkpoint_weighs_as_its_body_does():
     def bare(x, y):
         return x * y
 
-    checkpointed = jax.checkpoint(lambda x, y: checkpoint_name(bare(x, y), "product"))
-    assert jax.make_jaxpr(checkpointed)(x, y).jaxpr.is_high
-    values, scales = rounding_scale(checkpointed, x, y)
+    def mapped(x, y):
+        return generation.linear_map(bare, bare, x, y)
+
+    assert jax.make_jaxpr(mapped)(x, y).jaxpr.is_high
+    values, scales = rounding_scale(mapped, x, y)
     bare_values, bare_scales = rounding_scale(bare, x, y)
     np.testing.assert_array_equal(values, bare_values)
     np.testing.assert_array_equal(scales, bare_scales)
