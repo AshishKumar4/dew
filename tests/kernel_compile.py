@@ -416,8 +416,8 @@ def _certified_since(count: int) -> list[dict]:
 
 
 def _compiled(case, generation: str, record: dict, directory: str | None = None, *,
-              earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None
-              ) -> tuple[list[tuple[str, int]], dict[str, int]] | None:
+              earlier: Mapping[str, dict] | None = None, judge: report.Judge | None = None,
+              decoded: bool = True) -> tuple[list[tuple[str, int]], dict[str, int]] | None:
     """`case` lowered as on the CUDA `generation` (`lowered_for`) and compiled by XLA for a compile-only
     device of it: the custom kernels its executable launches (`assembled.launched_kernels`) and the lowered
     program's Triton calls by name (`triton_kernels`), or None, `record` holding why: the error, or the shared
@@ -428,7 +428,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     kernels' evidence too (`_dumped`): `record['estimates']` each one's resource estimate Pallas prints as it
     lowers, `record['binaries']` each one's binary (`_executable_binaries`: decoded, or supplied directly by a
     `_Rebuilt` `judge` when it rebuilds every kernel in the executable so discarded host disassembly is
-    skipped), and in `directory` the PTX Mosaic dumps as it compiles (`_dumped`), a `<kernel>.ptx` each.
+    skipped; without `decoded`, as its ELF states it, for a check that reads none of its machine code), and
+    in `directory` the PTX Mosaic dumps as it compiles (`_dumped`), a `<kernel>.ptx` each.
     `record['lowered']` is its lowering's digest; where an `earlier` run lowered the same program (by that
     digest), nothing is compiled: that run's compile is this one's (`record['same']`, its name)."""
     fn, args = case.call()
@@ -509,7 +510,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
             _read_printed(compiling.glob("*.ptx"), modules)
     thunks = assembled.executable_thunks(executable)
     if directory is not None:
-        record["binaries"] = _executable_binaries(thunks, modules, judge)
+        record["binaries"] = _executable_binaries(thunks, modules, judge, decoded=decoded)
     if expected is not None:
         record["route"] = _route(lowered, executable, _device(generation, expected.axes))
     record["thunks"] = [name for name, _ in thunks]
@@ -521,13 +522,17 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
 
 
 def _executable_binaries(thunks: list[tuple[str, bytes]], modules: Mapping[str, str],
-                         judge: report.Judge | None) -> list[dict]:
+                         judge: report.Judge | None, *, decoded: bool = True) -> list[dict]:
     """`thunks`' kernel binaries (`assembled.carried_entries` of one serialized executable) as JSON dicts
     (`_compiled`): when `judge` is `_Rebuilt` and rebuilds every kernel from dumped PTX (`_assembly`),
     return those rebuilt binaries directly without running `nvdisasm` on the host compiler's cubins; whenever
     any kernel is non-Mosaic, lacks dumped PTX (`unjudged`), or is rejected by `judge.build`'s ptxas
     (`rejected`), decode the same extracted cubins via `assembled.decoded_entry` so native disassembly is
-    preserved without re-serializing or re-parsing thunks."""
+    preserved without re-serializing or re-parsing thunks. Without `decoded`, a binary no `_Rebuilt` judge
+    supplies is taken as its ELF states it (its registers, frame, shared bytes and launch), nothing
+    disassembled: a check of those alone reads no SASS, whose listing took more than half a Triton
+    shared-memory cell's time. A judge's rebuilt binaries are its build's own, so they are supplied whatever
+    `decoded` says."""
     entries = assembled.carried_entries(thunks)
     if isinstance(judge, _Rebuilt):
         supplied: list[assembled.Binary] = []
@@ -544,6 +549,8 @@ def _executable_binaries(thunks: list[tuple[str, bytes]], modules: Mapping[str, 
                 shared=item.shared, index=item.index))
         if len(supplied) == len(entries):
             return [dataclasses.asdict(item) for item in supplied]
+    if not decoded:
+        return [dataclasses.asdict(item) for item, _ in entries]
     return [dataclasses.asdict(assembled.decoded_entry(item, elf)) for item, elf in entries]
 
 def _estimates(calls: list, printed: str) -> dict[str, str]:
