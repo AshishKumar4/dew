@@ -169,6 +169,31 @@ def test_a_dry_prepares_groups_are_its_tests_by_count_in_its_task_and_its_key(
     assert (found, row["seconds"], set(row["timings"].values())) == ([], 0.0, {0.0})
 
 
+def test_a_dry_prepare_is_cut_so_no_group_passes_its_cap_by_the_walls_its_groups_took(ci):
+    """A dry prepare's groups hold their measured work within its cap, the owner's 15-minute wall less the
+    process's end (prepares.py's `budget`): a file's groups cut by count read each measured group's work as
+    spread over its tests, so a heavy group is cut as finely as it needs (train 1640: test_gpu_flows' eighth
+    group of 19, weighed 960 s, ran into a prepare clamped to 600 s and stopped at 519 s). A row near the
+    cap counts twice, as one stopped at it."""
+    cap = ci.prepares.budget(ci)
+    files = [("tests/test_gpu_flows_x.py", False, 19)]
+    walls = [300.0] * 7 + [960.0] + [300.0] * 11
+
+    def planned(rows: list[float]) -> int:
+        found = ci.prepares.planned(files, lambda name, variant: rows, ci.VARIED, cap)
+        return len({group.partition(ci.VARIED)[0] for _, group in found})
+
+    count = planned(walls)
+    # Each group of `count` holds its share of each measured group's tests, its work spread over them.
+    shares = [sum(seconds * 19 * max(0.0, min((index + 1) / count, (each + 1) / 19)
+                                     - max(index / count, each / 19))
+                  for each, seconds in enumerate(walls)) for index in range(count)]
+    assert max(shares) <= cap
+    # Stopped past the cap's three quarters, the eighth group counts twice: cut finer still.
+    near, short = ([300.0] * 7 + [share * cap] + [300.0] * 11 for share in (0.8, 0.7))
+    assert planned(near) > planned(short)
+
+
 def test_a_file_that_does_not_collect_is_its_own_red_row_and_the_lanes_other_files_run(
         ci, tmp_path, monkeypatch, cache_worker):
     """A lane reads which of its files hold tests for another process by collecting them: a file that does
