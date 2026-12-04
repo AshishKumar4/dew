@@ -227,3 +227,13 @@ def refuse_idle_gpus(tasks: int, gpus: int | None, where: str) -> None:
             f"gives each Slurm task only the GPU at its SLURM_LOCALID, so {gpus - tasks} would sit "
             f"idle; allocate with --ntasks-per-node={gpus}, or start it with "
             f"dew launch --processes-per-host {gpus}")
+
+
+STACKS_SIGNAL = signal.SIGUSR2
+"""The signal on which a rank `dew launch` started writes every thread's Python stack to its standard error
+(`dew.training.faults.answers_stacks`), as its launcher asks when the pool may be stuck
+(`dew._cli.launch.StackWatch`)."""
+
+ANSWERS = "dew: stacks on request, pid"
+"""What a rank of `dew launch` says once it answers for its stacks (`dew.training.faults.answers_stacks`), its
+pid and its reader's after it, which its launcher asks for them (`dew._cli.launch.StackWatch`)."""
