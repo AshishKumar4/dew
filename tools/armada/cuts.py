@@ -7,7 +7,9 @@ tests a task cuts a file by are session.py's (`session.groups`), which ci.py han
 
 import math
 import re
+import statistics
 from collections.abc import Mapping
+from typing import NamedTuple
 
 CUT = re.compile(r"(\d+)/(\d+)")
 """A row's group that is one of a file's cut: `G/N`; a collection's, a site's judge's or a GPU lane's process
@@ -70,22 +72,64 @@ def measured_rows(groups: Mapping[str, float]) -> list[float] | None:
 def measured_cut(groups: Mapping[str, float]) -> tuple[float, int] | None:
     """What a file took at the cut its rows name, and that cut's count, from its rows' seconds by their
     `groups` (ci.py's `measured_cut` reads them from armada's timings): its `measured_rows` summed. A row's
-    median is measured at the cut its name holds, unlike the file's median, which mixes the cuts of the runs
-    it remembers."""
+    estimate is measured at the cut its name holds, unlike the file's, which mixes the cuts of the runs it
+    remembers."""
     rows = measured_rows(groups)
     return None if rows is None else (sum(rows), len(rows))
+
+
+class Imputed(NamedTuple):
+    """A file's estimated seconds where no run measured every group of one cut of it (`imputed_cut`, ci.py's
+    `estimated`): the cut its estimate is of (None where it is its tests' record alone), and how many of that
+    cut's groups no run measured, each imputed."""
+
+    seconds: float
+    cut: int | None
+    imputed: int
+
+
+def imputed_cut(session, groups: Mapping[str, float], tests: list[float]) -> Imputed | None:
+    """A file some groups of a cut of which armada measured, but no cut whole (`measured_rows` reads none), by
+    its rows' seconds by their `groups`: the cut most of whose groups have rows (the finer of two alike), each
+    group of it no row measured weighing its recorded `tests`' seconds there (cut as the plan cuts them,
+    `session.groups`) at the pace the measured groups ran their own recorded tests, or the measured groups'
+    median where the record gives it none to scale. A red, killed or unrun group records no seconds, so a
+    file whose groups go red loses its measure a group at a time; read as never timed, it ran whole, past the
+    owner's 15-minute cap (train b98ce365249: four whole files from cuts measured 11 of 16, 63 of 80 and 22 of
+    26 groups, each past 1,600 s). None where no group of any cut has a row."""
+    counts: dict[int, dict[int, float]] = {}
+    for group, seconds in groups.items():
+        if found := CUT.fullmatch(group):
+            counts.setdefault(int(found[2]), {})[int(found[1])] = seconds
+    if not counts:
+        return None
+    count = max(counts, key=lambda each: (len(counts[each]), each))
+    held = counts[count]
+    recorded = [sum(tests[run.start:run.stop]) for run in session.groups(tests, count)] if tests else []
+    their = sum(recorded[index - 1] for index in held) if recorded else 0.0
+    pace = sum(held.values()) / their if their > 0 else None
+    middle = statistics.median(held.values())
+    missing = [index for index in range(1, count + 1) if index not in held]
+    imputed = [recorded[index - 1] * pace if pace is not None else middle for index in missing]
+    return Imputed(sum(held.values()) + sum(imputed), count, len(missing))
 
 
 def weighed(session, tests: list[float], seconds: float, target: float,
             measured: tuple[float, int] | None) -> list[float]:
     """The weights of the groups the plan runs a file as, from its recorded `tests`: cut from the seconds and
-    the cut its rows were `measured` at (`measured_cut`, `split`). Where no run measured it at a cut, from the
-    `seconds` it is estimated at (ci.py's `weights`), spread over its tests as one group that paid nothing
-    besides: an estimate's excess over the record is no one group's setup, and taken for one, every group the
-    file was then cut into paid it again (2026-11-12: tests/test_model_protocols.py's 10,537 s of tests were
-    planned as 195 groups of 6,500 s, 354 task-hours, and train 772's CI ran out its deadline)."""
-    if measured is not None:
+    the cut its rows were `measured` at (`measured_cut`, `split`). Where no run measured it at a cut of two
+    groups or more, from the `seconds` it is estimated or measured whole at (ci.py's `weights`), spread over
+    its tests as one group that paid nothing besides: an estimate's excess over the record is no one group's
+    setup, and taken for one, every group the file was then cut into paid it again (2026-11-12:
+    tests/test_model_protocols.py's 10,537 s of tests were planned as 195 groups of 6,500 s, 354 task-hours,
+    and train 772's CI ran out its deadline). A whole run's excess over its tests' record is its pace as much
+    as its setup, which one group alone cannot tell apart: the record times each test's setup, its module's
+    fixtures among them, and read as setup a group pays again, a file that ran whole at twice its record was
+    cut into groups each weighed past the cap (test_recurrence_forked_gate: one whole run of 1,690 s over a
+    record of 809 s, nine groups of 932 to 996 s)."""
+    if measured is not None and measured[1] > 1:
         return split(session, tests, measured[0], target, measured[1])
+    seconds = seconds if measured is None else measured[0]
     total = sum(tests)
     return split(session, [each * seconds / total for each in tests] if total > 0 else tests, seconds, target)
 

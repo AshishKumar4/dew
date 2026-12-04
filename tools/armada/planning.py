@@ -370,8 +370,10 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
 
 
 def plan(target: float, timings: dict, census: bool = False, reach: dict | None = None) -> list[dict]:
-    """The matrix's entries: about `target` seconds of files each, for each Python. A file nothing has timed
-    runs alone, so however long it takes it holds up no other file, and its time is known from then on. Files
+    """The matrix's entries: about `target` seconds of files each, for each Python. A file no run timed whole
+    or at a whole cut is weighed by an estimate (`estimated`: the groups of a cut its runs did time, the rest
+    imputed, else its tests' record), never run whole for want of one; a file of neither runs alone, so
+    however long it takes it holds up no other file, and its time is known from then on. Files
     marked `torchax` (`APART`) share tasks only with one another. Each entry carries the test cache's policy,
     DEW_TEST_CACHE here (`policy`), to its task. Under the policy "on", the files whose rows the cache holds
     for exactly these inputs (`reusable`) share tasks of the target's lookups each, which look each up again
@@ -403,10 +405,10 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         files = every if python == ci.PYTHONS[0] or census else [
             name for name in every if name in ci.NEWEST_FILES]
         timings = ci.borrowed(timings, python)
-        timed = ci.weights(files, timings, python)
+        timed, guessed = file_weights(files, timings, python, recorded)
         # Each file's rows: a file heavier than the target runs as the groups it is cut into, each a row of
         # its own; a file one group holds runs whole, alone, under its own row.
-        groups = file_groups(timed, min(target, budget), recorded, timings, python)
+        groups = file_groups(timed, min(target, budget), recorded, timings, python, guessed)
         # Each check-1 site its file's marks shard is a row of its own, its judge's.
         marked = {name: shards[name] for name in files if name in shards}
         rows_of = [(name, "") for name in timed if name not in groups] + [
@@ -480,16 +482,36 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     return ci.keyed([ci.session.sized(entry, heavy) for entry in planned])
 
 
+def file_weights(files: list[str], timings: dict, python: str, recorded: Mapping[str, list[float]]
+                 ) -> tuple[dict[str, float | None], dict[str, "ci.cuts.Imputed"]]:
+    """Each of `files`' seconds under `python`, as the fleet measured it (`weights`), else as estimated
+    (`estimated`), None where neither; and those estimated, each named on stderr as an estimate with its cut
+    and how many of its groups were imputed, never taken for a measure."""
+    timed = ci.weights(files, timings, python)
+    guessed = ci.estimated([name for name, seconds in timed.items() if seconds is None], timings, python,
+                           recorded)
+    if guessed:
+        print(f"plan: {python}: {len(guessed)} files weighed by estimate, no measure of theirs whole: "
+              + json.dumps({name: [round(each.seconds), each.cut, each.imputed]
+                            for name, each in sorted(guessed.items())}), file=sys.stderr)
+    return {**timed, **{name: each.seconds for name, each in guessed.items()}}, guessed
+
+
 def file_groups(timed: Mapping[str, float | None], held: float, recorded: Mapping[str, list[float]],
-                timings: dict, python: str) -> dict[str, list[tuple[str, float]]]:
+                timings: dict, python: str,
+                guessed: Mapping[str, "ci.cuts.Imputed"]) -> dict[str, list[tuple[str, float]]]:
     """Each file of `timed` heavier than `held` seconds by the groups it is cut into (`cuts.weighed`), each
-    a row of its own: its group's name (`G/N`, none where one group holds it) and weight. A file one group
-    holds runs whole, alone, under its own row, and is not here."""
+    a row of its own: its group's name (`G/N`, none where one group holds it) and weight, from the cut its
+    rows measured, else the cut its estimate imputed the rest of (`guessed`, `estimated`), which it keeps
+    where its groups still fit, so the groups that ran keep their rows. A file one group holds runs whole,
+    alone, under its own row, and is not here."""
     groups = {}
     for name, seconds in timed.items():
         if seconds is not None and seconds > held:
-            cut = ci.cuts.weighed(ci.session, recorded.get(name, []), seconds, held,
-                                  ci.measured_cut(timings, python, name))
+            measured = ci.measured_cut(timings, python, name)
+            if measured is None and (guess := guessed.get(name)) is not None and guess.cut is not None:
+                measured = (guess.seconds, guess.cut)
+            cut = ci.cuts.weighed(ci.session, recorded.get(name, []), seconds, held, measured)
             groups[name] = [(f"{group}/{len(cut)}" if len(cut) > 1 else "", weight)
                             for group, weight in enumerate(cut, start=1)]
     return groups
@@ -533,18 +555,28 @@ def light_tasks(timed: Mapping[str, float | None], groups: Mapping[str, object],
     return tasks
 
 
+USED_ALIKE = {"cold": "on"}
+"""The cache policies whose tasks run alike what they run (`keyed`): a cold plan's rows are looked up as
+under 'on' and none is kept, so each task runs the rows 'on' would run had it kept none."""
+
+
 def keyed(entries: list[dict]) -> list[dict]:
     """`entries`, each with the `key` armada keeps its recorded use under (its `keyOf`): the rows it runs (a
     site's judge by its name), whether it was kept (it looks its rows up and runs none) and how it runs them
     (the cache's policy and the census's compiles, each its own use), never an entry's
     name or weight, which each plan cuts anew. A task that recurs then packs on what it used, not on its
     class's estimate (2026-11-07: no record of a task ever matched the next plan's, and each container's
-    CPU was about a quarter used). Hashed: a kept task's entry, which travels whole as one environment
-    string, holds up to `KEPT_BYTES` of row names already."""
+    CPU was about a quarter used). The 'cold' policy runs a row the cache does not keep as 'on' does, only
+    finding none kept, so its tasks' use is keyed as 'on''s (`USED_ALIKE`): keyed apart, none of a cold
+    plan's 3,133 tasks matched one of the 1,816 the store had measured, and each was packed on the fleet's
+    default (main 90109fc1ee5; under 'on' 1,250 matched). The entry's own policy, which its task runs and
+    its rows record under, is unchanged. Hashed: a kept task's entry, which travels whole as one
+    environment string, holds up to `KEPT_BYTES` of row names already."""
     def key(entry: dict) -> str:
         identity = {"rows": entry.get("rows") or [entry["name"]],
                     "kept": ci.session.KEPT_AT in entry["tests"],
-                    **{field: entry.get(field) for field in ("cache", "census")}}
+                    "cache": USED_ALIKE.get(entry.get("cache"), entry.get("cache")),
+                    "census": entry.get("census")}
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return [{**entry, "key": key(entry)} for entry in entries]
 
