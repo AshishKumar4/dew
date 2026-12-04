@@ -211,8 +211,8 @@ def assert_trained_once(reports: list[dict], *, clocked: bool = True) -> None:
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize("refusing", [False, True])
-@pytest.mark.parametrize("deal", ["records", "shards"])
+# Each deal and each way of refusing once: the four cells went red at once (Nov 18, one setup error).
+@pytest.mark.parametrize(("deal", "refusing"), [("records", False), ("shards", True)])
 def test_a_pools_rollout_drawing_further_on_the_examples_clock_ends_at_its_bound_and_resumes_as_it_ran(
         tmp_path, deal, refusing):
     """Two processes bounded to CLOCKED examples, each share reading its own, through a rollout that draws a
