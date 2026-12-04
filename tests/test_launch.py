@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from lane_environment import outside_any_cluster
-from process_support import drained, owned
+from process_support import drained, output, owned
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 # The launches below stand in for Slurm, Open MPI or a plain host with
@@ -145,3 +145,31 @@ def launched(*arguments: str, env: dict) -> subprocess.CompletedProcess:
                           cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120)
 
 
+
+
+def test_a_gpu_pool_of_more_processes_than_gpus_is_refused_before_any_rank_starts(tmp_path):
+    """Nine processes on a host whose CUDA_VISIBLE_DEVICES lists eight GPUs are refused before any rank
+    starts, whether `dew launch` splits the host itself or a Slurm step of nine tasks on the node runs it in
+    place: each rank would open every GPU, or one past them have none (row 15384). The same pool kept off
+    GPUs (JAX_PLATFORMS=cpu), a rehearsal, starts all nine."""
+    gpus = ",".join(str(index) for index in range(8))
+    env = {name: value for name, value in ENV.items()
+           if name not in ("JAX_PLATFORMS", "CUDA_VISIBLE_DEVICES")}
+    marker = tmp_path / "ran"
+    program = ("--", sys.executable, "-c", f"open({str(marker)!r}, 'a').write('x')")
+    refused = launcher("--processes-per-host", "9", "--env", f"CUDA_VISIBLE_DEVICES={gpus}", *program,
+                       env=env)
+    said = output(refused, timeout=120)
+    assert refused.returncode != 0 and "needs 9 GPUs" in said, said
+    slurm = {**env, "CUDA_VISIBLE_DEVICES": gpus, "SLURM_JOB_ID": "1", "SLURM_STEP_NODELIST": "node0",
+             "SLURM_NTASKS": "9", "SLURM_PROCID": "0", "SLURM_LOCALID": "0", "SLURM_NODEID": "0",
+             "SLURM_STEP_TASKS_PER_NODE": "9"}
+    placed = launcher(*program, env=slurm)
+    said = output(placed, timeout=120)
+    assert placed.returncode != 0 and "would have none" in said, said
+    assert not marker.exists()
+    rehearsal = launcher("--processes-per-host", "9", "--env", "JAX_PLATFORMS=cpu",
+                         "--env", f"CUDA_VISIBLE_DEVICES={gpus}", *program, env=env)
+    said = output(rehearsal, timeout=300)
+    assert rehearsal.returncode == 0, said
+    assert marker.read_text() == "x" * 9

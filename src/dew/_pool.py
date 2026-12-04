@@ -222,15 +222,18 @@ def slurm_tasks_here() -> int | None:
 
 def refuse_idle_gpus(tasks: int, gpus: int | None, where: str) -> None:
     """Refuse a Slurm placement of `tasks` tasks on a node of `gpus` GPUs
-    that leaves some idle: jax gives each Slurm task the one GPU at its
+    other than one a task: jax gives each Slurm task the one GPU at its
     SLURM_LOCALID, so a node running fewer tasks than it has GPUs trains on
-    that many, and nothing reports the rest. A node whose GPUs could not be
+    that many, and nothing reports the rest, and a task past the node's
+    GPUs has none to open (row 15384). A node whose GPUs could not be
     counted (None) is not refused."""
-    if gpus is not None and 0 < tasks < gpus:
+    if gpus is not None and 0 < tasks != gpus:
+        fewer = tasks < gpus
         raise ValueError(
             f"{where} runs {tasks} task{'s' if tasks > 1 else ''} on a node of {gpus} GPUs, and jax "
-            f"gives each Slurm task only the GPU at its SLURM_LOCALID, so {gpus - tasks} would sit "
-            f"idle; allocate with --ntasks-per-node={gpus}, or start it with "
+            f"gives each Slurm task only the GPU at its SLURM_LOCALID, so "
+            + (f"{gpus - tasks} would sit idle" if fewer else f"{tasks - gpus} would have none")
+            + f"; allocate with --ntasks-per-node={gpus}, or start it with "
             f"dew launch --processes-per-host {gpus}")
 
 

@@ -302,7 +302,10 @@ class Launch:
         than the host shows is refused before any rank starts. GPUs are named
         only where several processes split a host's: one process holds every
         GPU and names none, and prepare_process keeps a cluster's detection
-        from narrowing a pool the launcher placed."""
+        from narrowing a pool the launcher placed. A pool on GPUs takes at least one a process, whether
+        or not it names how many: several processes on fewer GPUs than they are would each open every
+        one (row 15384); a rehearsal of programs that use none keeps the pool off them
+        (JAX_PLATFORMS=cpu)."""
         processes, devices = self.processes_per_host, self.devices_per_process
         if processes == 1 and devices is None:
             return processes, devices
@@ -312,24 +315,24 @@ class Launch:
         gpus = gpu_count(first_host, env.get("CUDA_VISIBLE_DEVICES")) if on_gpu else 0
         if processes is None:
             processes = max(1, (gpus or 0) // (devices or 1))
-        # More processes than GPUs, as in a rehearsal of programs that do
-        # not use them, leaves every process every GPU.
         if devices is None and gpus is not None and 1 < processes <= gpus:
             if gpus % processes:
                 raise ValueError(f"{processes} processes do not split {first_host}'s {gpus} "
                                  "GPUs evenly; set --devices-per-process")
             devices = gpus // processes
-        if not on_gpu or devices is None:
+        if not on_gpu:
             return processes, devices
+        each = 1 if devices is None else devices
         if gpus is None:
-            sys.stderr.write(
-                f"could not count {first_host}'s GPUs (nvidia-smi is missing there or failed); "
-                f"starting {processes} process{'es' if processes > 1 else ''} with {devices} "
-                f"GPU{'s' if devices > 1 else ''} each without checking that they exist\n")
-        elif processes * devices > gpus:
+            if devices is not None:
+                sys.stderr.write(
+                    f"could not count {first_host}'s GPUs (nvidia-smi is missing there or failed); "
+                    f"starting {processes} process{'es' if processes > 1 else ''} with {devices} "
+                    f"GPU{'s' if devices > 1 else ''} each without checking that they exist\n")
+        elif processes * each > gpus:
             raise ValueError(
-                f"a pool of {processes} process{'es' if processes > 1 else ''} with {devices} "
-                f"GPU{'s' if devices > 1 else ''} each needs {processes * devices} GPUs on "
+                f"a pool of {processes} process{'es' if processes > 1 else ''} with {each} "
+                f"GPU{'s' if each > 1 else ''} each needs {processes * each} GPUs on "
                 f"{first_host}, which shows {gpus}; ask for fewer with --processes-per-host "
                 f"or --devices-per-process, or keep the pool off GPUs with "
                 f"--env JAX_PLATFORMS=cpu")
