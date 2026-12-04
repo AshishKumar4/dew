@@ -306,3 +306,42 @@ def gradients(q, k, v):
     out = jnp.exp(s - lse[:, None]) @ v
     do = jnp.cos(out)
     return q, k, v, do, lse, jnp.sum(do * out, axis=-1)
+
+
+def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(tmp_path, monkeypatch):
+    """A declaration's forms derived under one Dew cache with the shared store set (`DEW_DERIVED_DIR`) are
+    written there, and read there, not derived again, under another Dew cache: the same forms, walking its
+    tiles to the same values (`dew.algebra.stored`)."""
+    import dataclasses
+
+    from dew._cache import ALGEBRA
+    from dew.nn.kernels.templates import report
+
+    def summed(values):
+        return jnp.sum(jnp.exp(values), axis=0)
+
+    declaration = derive.Reduction(summed, {"values": ("keys", "width")}, walked="keys", exponent="e")
+    shapes = {"values": ((4, 3), jnp.float32)}
+    tile = {"values": jnp.asarray(np.random.default_rng(5).standard_normal((4, 3)), jnp.float32)}
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(shared))
+
+    def walked_in(cache: str):
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / cache))
+        # The store holds the greedy extraction's forms alone; the oracle derives afresh past it.
+        with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=False)):
+            forms = derive.derive(declaration, accurate=False, saturation=SATURATION)
+            before = dict(report.stored())
+            state = forms.step(forms.init(shapes), tile)
+            after = report.stored()
+        return state, {outcome: after.get(outcome, 0) - before.get(outcome, 0) for outcome in after}
+
+    first, wrote = walked_in("first")
+    entries = sorted(shared.glob("*.json"))
+    second, read = walked_in("second")
+    assert wrote.get("miss", 0) >= 1 and entries, (wrote, entries)
+    assert read.get("hit", 0) >= 1 and not read.get("miss", 0), read
+    assert not (tmp_path / "second" / "dew" / "algebra" / "derived").exists()
+    for one, other in zip(jax.tree.leaves(first), jax.tree.leaves(second), strict=True):
+        np.testing.assert_array_equal(np.asarray(one), np.asarray(other))
+

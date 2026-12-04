@@ -55,6 +55,7 @@ from dew.nn.programs import holes
 from dew.nn.residuals import recomputed_memory, recurrence_output
 from dew.nn.sharding import (
     HEADS,
+    explicit_spec,
     grouped_heads,
     manual_map,
     placed_like,
@@ -1215,6 +1216,25 @@ def _walk_once(facts: tuple, *, width: int, recomputed: bool, held: int, context
     return run
 
 
+def _mapped_alike(trees: tuple) -> tuple:
+    """`trees`' arrays with the two axes the walk maps (`walk`'s `each`: rows, then heads) placed as the
+    first array an Explicit axis splits places them, the rest whole, where one does; else as they are. A
+    map takes its mapped axes only where every operand places them alike: a Mamba-2 layer's rows split over
+    "data" beside a seed or resets made whole failed its training step in the map (row 15340)."""
+    arrays = [x for x in jax.tree.leaves(trees) if jnp.ndim(x) >= 2]
+    placed = next(filter(None, map(explicit_spec, arrays)), None)
+    if placed is None:
+        return trees
+
+    def alike(x):
+        if jnp.ndim(x) < 2:
+            return x
+        spec = P(*placed.spec[:2], *(None,) * (x.ndim - 2))
+        return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, spec))
+
+    return jax.tree.map(alike, trees)
+
+
 def _rows_local(walk, like):
     """`walk` (`_walk_once`'s, its operands and memories each a row's first) on each device's own rows where
     an Explicit axis splits the call's (`like`'s, `dew.nn.sharding.rows_spec`), else `walk` itself: a forked
@@ -1254,55 +1274,6 @@ def _headed_entry(entry, heads: int, work, *varying) -> tuple:
     key = jnp.repeat(key.astype(work), heads // key.shape[3], axis=3)
     return tuple(varying_like(x, *varying) for x in (jnp.moveaxis(key, 3, 1), jnp.moveaxis(value, 3, 1),
                                                      jnp.moveaxis(weight, 2, 1)))
-
-
-def chunk_gated_oja_rule(query, key, value, gv, beta, state=None, starts=None, *, scale: float | None = None,
-                         chunk_size: int = recurrence.CHUNK_SIZE, dtype=None):
-    """Oja's rule with a gate a value dimension (fla's `chunk_gated_oja_rule`, fla/ops/gated_oja_rule, its
-    `beta` a head's): each value head's memory `h` `[Dk, Dv]` decayed along its values, its values erased
-    from it and written, `h = h D (I - beta v v^T) + beta k v^T` with `D = diag(exp(gv))`, each token read
-    `scale q^T h` (`scale` `Dk^-1/2` where None). `query` and `key` `[B, S, Hk, Dk]`, `value` and `gv` `[B, S,
-    Hv, Dv]`, `beta` `[B, S, Hv]`; `state` `[B, Hv, Dk, Dv]` the memory entering (zero where None), `starts`
-    `[B, S]` each packed document's first token, which enters a zero memory. Returns `(output [B, S, Hv, Dv]
-    in dtype (the operands' where None), final memory [B, Hv, Dk, Dv] in at least fp32)`.
-
-    The chunked op's own (`chunk` under `recurrence.Hooks.erase` 'values', row 9028): on the transposed
-    memory `h^T` the delta rule of keys `v`, values `beta k` and a decay a key dimension `gv`, read along its
-    values, the chunk forms the delta rule's token update derives (`_delta_forms`' `values_read`), walked as
-    its portable math walks them, their derivative the token update replayed a chunk at a time."""
-    width = key.shape[-1]
-    hooks = recurrence.Hooks(decay='vector', erase='values', scale=width ** -0.5 if scale is None else scale)
-    return chunk(hooks, Chunk(query, key, value, log_decay=gv, beta=beta, state=state, starts=starts),
-                 chunk_size=chunk_size, dtype=dtype)
-
-
-def recurrent_gated_oja_rule(query, key, value, gv, beta, state=None, *, starts=None,
-                             scale: float | None = None):
-    """`chunk_gated_oja_rule`'s rule a token at a time as fla's reference states it
-    (tests/ops/test_oja.py `recurrent_oja_ref`): the memory decayed along its values, `k' = k - h v` erased
-    from it, `h += k' (beta v)^T`, read `scale q^T h`, in at least fp32 (float64 where the operands are);
-    operands and results as `chunk_gated_oja_rule`'s."""
-    dtype = jnp.result_type(query, key, value)
-    work = at_least_fp32(dtype)
-    group = value.shape[2] // key.shape[2]
-    query, key, value, gv, beta = (x.astype(work) for x in (query, key, value, gv, beta))
-    query, key = (jnp.repeat(x, group, axis=2) for x in (query, key))
-    query = query * (key.shape[-1] ** -0.5 if scale is None else scale)
-
-    def one_token(h, step):
-        h = jnp.where(step['start'][:, None, None, None], 0.0, h) * accurate_exp(step['g'])[:, :, None, :]
-        erased = step['k'] - jnp.einsum('bhkv,bhv->bhk', h, step['v'])
-        h = h + erased[..., :, None] * (step['beta'][..., None] * step['v'])[..., None, :]
-        return h, jnp.einsum('bhk,bhkv->bhv', step['q'], h)
-
-    if state is None:
-        state = jnp.zeros((*value.shape[:1], value.shape[2], key.shape[-1], value.shape[-1]), work)
-    starts = jnp.zeros(query.shape[:2], bool) if starts is None else jnp.asarray(starts, bool)
-    state, out = jax.lax.scan(
-        one_token, state.astype(work),
-        {name: jnp.moveaxis(x, 1, 0) for name, x in
-         (('q', query), ('k', key), ('v', value), ('g', gv), ('beta', beta), ('start', starts))})
-    return jnp.moveaxis(out, 0, 1).astype(dtype), state
 
 
 def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0, added: bool = False,
@@ -1382,20 +1353,26 @@ def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0
     def walking(operands, h):
         # Every row's most segments outside the rows' map, the walk's skip a conditional, not a select.
         segments = most_segments(h, added, turned)
-        return each(functools.partial(walking_one, segments=segments))(operands, h)
+        return each(functools.partial(walking_one, segments=segments))(*_mapped_alike((operands, h)))
 
     def adjoint(entering, primals, cotangent, live):
         operands, h = primals
         segments = most_segments(h, added, turned)
-        d_operands, d_h = each(functools.partial(adjoint_one, segments=segments))(operands, h, entering,
-                                                                                    *cotangent)
+        d_operands, d_h = each(functools.partial(adjoint_one, segments=segments))(
+            *_mapped_alike((operands, h, entering, *cotangent)))
+        # Each cotangent placed as its primal is (the map placed them alike, `_mapped_alike`).
+        d_operands = {name: placed_like(d, operands[name]) for name, d in d_operands.items()}
+        d_h = jax.tree.map(lambda d, primal: d if d is None else placed_like(d, primal), d_h, h,
+                           is_leaf=lambda d: d is None)
         # A reset's booleans take no cotangent (never `live`), held in their place.
         whole = jax.tree.leaves(({**operands, **d_operands}, d_h))
         return tuple(whole[index] for index in live)
 
+    def replayed(operands, h):
+        return each(replayed_one)(*_mapped_alike((operands, h)))
+
     return contracted("test_the_chunked_delta_rule_holds_every_order")(
-        generation.linear_tangent(walking, adjoint, each(replayed_one), kind=Protected(),
-                                  live_cotangents=True))
+        generation.linear_tangent(walking, adjoint, replayed, kind=Protected(), live_cotangents=True))
 
 
 def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,

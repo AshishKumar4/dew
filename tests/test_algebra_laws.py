@@ -8,6 +8,8 @@ form that confuses two axes of one extent shows it in its values (the keys-first
 square tiles alone). The proofs are reduced-tile proofs, shared by the kernel tiles of their structure
 (`algebra_laws`)."""
 
+import contextlib
+import dataclasses
 import functools
 import itertools
 
@@ -142,18 +144,50 @@ def witness(declaration, shapes, kernel_tile: tuple[int, int, int], found: tuple
     raise AssertionError(f"no small tile takes the structure and the equal extents of {kernel_tile}")
 
 
+@contextlib.contextmanager
+def _greedy():
+    """Derivations extracted greedily alone, the extractor's oracle off (`dew._cache.Passes.checked`): the
+    forms are the greedy extraction's whether or not the oracle holds it to the exact optimum, which a
+    structure's first kernel tile has it do (`_certify_every_structure`). The oracle's exact optimum, a
+    HiGHS solve each derivation, took most of a forward case's scan of its kernel tiles."""
+    from dew._cache import ALGEBRA
+
+    with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=False)):
+        yield
+
+
 def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...] = WALKED) -> None:
     """Each distinct structure `declaration`'s forms take over the kernel `tiles`, with each pattern of equal
-    extents it takes it at, certified at its witness of each of `walked` keys a tile."""
+    extents it takes it at, certified at its witness of each of `walked` keys a tile, and its extraction
+    held to the exact optimum at the first kernel tile that takes it (the oracle, `exact_oracle`), whose
+    forms are the greedy extraction's it holds: the witnesses, no kernel's tiles, derived greedily alone."""
     structures: dict = {}
-    for tile in tiles:
-        structures.setdefault((laws.skeletons(declaration, shapes(*tile)), _pattern(tile)), tile)
-    for (found, _), tile in structures.items():
-        for keys in walked:
-            laws.certified(declaration, shapes(*witness(declaration, shapes, tile, found, keys)))
+    with _greedy():
+        for tile in tiles:
+            structures.setdefault((laws.skeletons(declaration, shapes(*tile)), _pattern(tile)), tile)
+        witnesses = [witness(declaration, shapes, tile, found, keys)
+                     for (found, _), tile in structures.items() for keys in walked]
+    for tile in structures.values():
+        laws.skeletons(declaration, shapes(*tile))
+    with _greedy():
+        for tile in witnesses:
+            laws.certified(declaration, shapes(*tile))
 
 
-KERNEL_TILES = tuple(itertools.product(ROWS, KEYS, WIDTHS))
+@functools.cache
+def emitted(dtype) -> tuple[tuple[int, int, int], ...]:
+    """The forward's tiles a mainloop emits at `dtype`: the Pallas-Triton mainloop's (its extents along its
+    queries and keys, each head width's power of two) and on every family of each GPU the Mosaic mainloop's
+    (its rows, its walked extents, each head width's staging), each within the kernel extents
+    (`test_every_mainloop_s_tiles_lie_in_the_kernel_extents`)."""
+    widths = {template.power_of_two(width) for width in range(1, 257)}
+    found = set(itertools.product(attention_triton.EXTENTS, attention_triton.EXTENTS, widths))
+    for name in GPUS:
+        for family in bundles.layouts(name, dtype):
+            extents = attention_mosaic_program.extents(family, dtype, max(KEYS))
+            staged = {attention_mosaic_program._width(width, family, dtype) for width in range(1, 257)}
+            found |= set(itertools.product((extents[-1],), extents, staged))
+    return tuple(sorted(found))
 
 
 FORWARD_CASES = tuple(itertools.product((False, True), (False, True), FACTORS, DTYPES))
@@ -189,7 +223,7 @@ def test_every_structure_of_the_forward_is_certified():
     unit: its structures over the kernel tiles found once, each certified at every walked extent (`WALKED`),
     a declaration's three dtypes a map task, which proves their shared laws once."""
     def certify(base2, keys_first, factor, dtype):
-        _certify_every_structure(*_forward(base2, keys_first, dtype, factor), KERNEL_TILES)
+        _certify_every_structure(*_forward(base2, keys_first, dtype, factor), emitted(dtype))
 
     _certified_in_shards("the forward's structures", FORWARD_CASES, 60, certify)
 
