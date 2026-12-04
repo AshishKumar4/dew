@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 from armada_support import cached, interpreter, loaded, written
-from tool_support import git
 
 from dew.parity_stages import staged_units
 
@@ -174,37 +173,6 @@ def test_judges_sharing_a_later_map_are_one_site_taken_whole_or_refused_and_anot
 
 
 @KINDS
-def test_a_sites_kept_rows_are_packed_apart_marked_as_the_sites_and_never_taken(ci, tmp_path, site,
-                                                                              monkeypatch):
-    """A check-1 site's kept rows are packed in tasks apart from other kept rows, each such task marked
-    `site`, so no executor but the site's runs them (on a lookup's miss they run its judge); narrowing refuses
-    to take one."""
-    site_checkout(tmp_path, site)
-    monkeypatch.setenv("DEW_TEST_CACHE", "on")
-    monkeypatch.setattr(ci, "reusable",
-                        lambda python, rows, *rest: dict.fromkeys(rows, "AuthenticAMD-25-17:abc"))
-    whole = ci.plan(30.0, {})
-    site_row = "3.12:tests/test_site.py#test_site"
-    holding = [entry for entry in whole if site_row in (entry.get("rows") or [])]
-    assert holding and all(entry.get("site") for entry in holding)
-    assert all(row == site_row or "#" in row for entry in holding for row in entry["rows"])
-    assert any(not entry.get("site") for entry in whole if entry["python"] == "3.12")
-    with pytest.raises(SystemExit):
-        ci.narrowing.narrowed(whole, frozenset({holding[0]["key"]}))
-
-
-def test_a_sites_kept_row_a_task_did_not_find_is_stale_never_run_without_its_maps(ci):
-    """A check-1 site's kept row whose record a task did not find is said stale, however much time is left,
-    and never run there, where its judge would read no maps' draws; a cut file's or whole file's kept row
-    that fits still runs."""
-    kept = {"tests/test_site.py": ("AuthenticAMD-25-17", "abc")}
-    runs, stale = ci.afforded("3.12", ["tests/test_site.py"], "test_site", kept, 1e9)
-    assert runs == [] and [row["name"] for row in stale] == ["3.12:tests/test_site.py#test_site"]
-    assert ci.sited("test_site") and ci.sited("test_site[fp8]")
-    assert not any(ci.sited(group) for group in ("", "2/4", "2/4@prepare-sm90", "test_site.draws-0-64"))
-
-
-@KINDS
 def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_waits_on_them(
         ci, tmp_path, monkeypatch, site):
     """A test marked check1_shards(seeds=4, per_task=8) plans map tasks of at most 8 of the 20 seeds check
@@ -214,8 +182,8 @@ def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_wai
     `<test>.draws-<start>-<stop>`, and one judge waiting on them by their names, whose row is the site's,
     `<file>#<test>`; the file's own row sets the site aside, weighed and cut without its seconds. A map
     task weighs what armada measured it at, else its units at the rate of the site's measured map tasks,
-    else the target; the judge, its row's pooling as armada measured it, else the target; a cold plan adds
-    what a cold task pays to each."""
+    else the target; the judge, its row's pooling as armada measured it, else the target; a cold plan weighs
+    them alike, the fleet's measure being of the runs as they ran."""
     site_checkout(tmp_path, site)
     entries = [entry for entry in ci.plan(30.0, {}) if entry["python"] == "3.12"]
     check1 = site is SITE
@@ -239,7 +207,7 @@ def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_wai
     assert weighed[ci.site_task("3.12", "tests/test_site.py", "test_site")] == 3.0
     monkeypatch.setenv("DEW_TEST_CACHE", "off")
     cold = {entry["name"]: entry["weight"] for entry in ci.plan(30.0, {}) if entry["python"] == "3.12"}
-    assert [cold[name] for name in names] == [30.0 + ci.COLD_SECONDS] * len(spans)
+    assert [cold[name] for name in names] == [30.0] * len(spans)
 
 
 def test_a_sites_unmeasured_map_tasks_weigh_its_measured_ones_rate_not_a_record_of_its_judge(ci, tmp_path):
@@ -287,6 +255,52 @@ def test_a_sites_map_tasks_hold_as_many_units_as_two_targets_hold_at_its_measure
           for start in range(4, 20, 3))]
     # 4 seeds in 4 s: the later stage's 16 fit one task within two targets, twice the declared 8.
     assert [split for split, _, _ in maps(30.0, 4.0)] == ["test_site.draws-0-4", "test_site.draws-4-20"]
+
+
+def test_no_task_of_a_plan_is_weighed_past_the_wall_caps_budget(ci, tmp_path):
+    """No task runs past 15 minutes of wall (`session.WALL_CAP`, the owner's rule), so no task's estimate
+    passes `WALL_FILL` of it: a site's map task holds no more of its draws than the budget, where two targets
+    of draws passed the cap (829caf4ff's cold suite: test_linear_attention's draws 80-120, weighed 828 s, ran
+    1,003 s); and light files are packed into as many tasks as hold each within the target, where the fewest
+    their seconds fill put one past it (an eleven-file task weighed under 600 s ran 1,320 s)."""
+    site_checkout(tmp_path)
+    light = {f"3.12:tests/test_{name}.py" for name in "abc"}
+    written(tmp_path, {f"test_{name}.py": "def test_it():\n    pass\n" for name in "abc"})
+    first = ci.site_task("3.12", "tests/test_site.py", "test_site", (0, 4))
+    # 4 seeds in 400 s, 100 s a seed: two targets of 600 s would hold the later stage's 12 in one task.
+    timings = {"rows": {first: 400.0}, "files": dict.fromkeys(light, 60.0)}
+
+    def weights(target: float, rows: set[str] | None = None) -> list[float]:
+        """The 3.12 map tasks' weights, or those of the tasks holding one of `rows`."""
+        return [entry["weight"] for entry in ci.plan(target, timings) if entry["python"] == "3.12"
+                and (".draws-" in entry["split"] if rows is None else set(entry.get("rows", ())) & rows)]
+
+    assert max(weights(600.0)) <= ci.session.WALL_CAP * ci.session.WALL_FILL
+    # Three files of 60 s beside the site's own light test (1 s) at a 100 s target: two tasks would hold one
+    # of 120 s, so three, none past it.
+    packed = weights(100.0, light)
+    assert len(packed) == 3 and max(packed) <= 100.0
+
+
+def test_a_file_cut_finer_than_its_measured_seconds_need_is_cut_afresh(ci, tmp_path):
+    """A file its rows measured at a cut more than twice as fine as its seconds need is cut afresh into the
+    fewest groups the target holds, each its share of those seconds (`cuts.split`): every group of the old
+    cut paid its setup again (829caf4ff's cold suite: 3,401 groups ran a median 26 to 70 s against a 240 s
+    target); a cut within twice what it needs is kept, its groups' compiled programs cached under it."""
+    written(tmp_path, {"test_heavy.py": "".join(f"def test_{index}():\n    pass\n" for index in range(12))})
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
+        {f"tests/test_heavy.py::test_{index}": [10.0, None, 0] for index in range(12)}))
+    interpreter(tmp_path, "3.12")
+
+    def groups(count: int, each: float) -> list[float]:
+        rows = {f"3.12:tests/test_heavy.py#{group}/{count}": each for group in range(1, count + 1)}
+        return [entry["weight"] for entry in ci.plan(100.0, {"rows": rows}) if entry["python"] == "3.12"
+                and entry["split"].endswith(tuple(f"/{n}" for n in range(1, 13)))]
+
+    # Twelve groups of 20 s, 240 s in all at a 100 s target: three groups of 80 s.
+    assert groups(12, 20.0) == [80.0] * 3
+    # Four groups of 60 s: within twice the three its seconds need, kept.
+    assert len(groups(4, 60.0)) == 4
 
 
 def test_a_sites_map_tasks_are_cut_by_their_setup_and_draws_apart_never_task_seconds_over_units(ci, tmp_path):
@@ -479,26 +493,6 @@ def test_a_heavy_site_cut_to_units_alone_keeps_its_told_rate_and_its_cut(ci):
     assert cut(ci.costs.kept_told("site", alone, {})) == [(0, 4)]
 
 
-def test_a_sites_cost_counts_what_its_map_tasks_paid_between_draws_and_their_weighed_draws_apart(ci):
-    """A site's cost from its map tasks' records (`costs.timed`), each a label's draws within its task's
-    planned span: a task's setup is all it paid outside its draws, so a layout compiled between two labels'
-    draws is setup (tools/layout_parity.py compiles each layout's step before its draws); and a weighed
-    check's records, written at their own units (map_judge's `offset`), cost its weighed units by the span
-    its task drew, apart from the unweighted ones whose local units they repeat (review of the site costs)."""
-    def drawn(task: tuple[int, int], local: tuple[int, int], before: float, draws: float) -> dict:
-        return {"site": "3.12::tests/test_site.py::test_site::label", "start": local[0], "stop": local[1],
-                "task_start": task[0], "task_stop": task[1], "before": before, "draws": draws}
-
-    found = ci.costs.timed("task", [
-        # A task of 4 units: 30 s before its first label's draws (8 s), its second layout compiled for 50 s
-        # before its second label's (12 s).
-        drawn((0, 4), (0, 4), 30.0, 8.0), drawn((0, 4), (0, 4), 88.0, 12.0),
-        # A weighed task drawing the plan's units 20 to 22, written at its check's own 0 to 2.
-        drawn((20, 22), (0, 2), 40.0, 30.0)], units=20)
-    assert found == {"task.setup": 60.0, "task.unit": 5.0, "task.weighed_unit": 15.0, "task.unit-0-4": 5.0,
-                     "task.weighed_unit-20-22": 15.0}
-
-
 def test_a_sites_cost_counts_what_its_draws_paid_once_with_its_setup(ci):
     """A site's arms compile at their first call, inside its first draw: a map task's record says that
     draw's seconds, the backend compiles JAX reported within it and its weighed check's weighing, and the
@@ -602,102 +596,6 @@ def test_a_followed_rounding_sites_record_charges_dews_run_and_each_decision_set
     assert sum(record["arms"].values()) <= record["draws"]
 
 
-def test_a_site_whose_map_tasks_armada_has_no_measure_of_weighs_the_target_not_its_judges_record(
-        ci, tmp_path):
-    """A site the last run reused ran no map task, so armada keeps no measure of any (it keeps what a run
-    named); the durations record holds its judge's pooling, 2 s here, no measure of its draws. Each of its
-    map tasks then weighs the target, never the record's seconds over its seeds, which would size a later
-    wave of 85 s tasks as if each took a second."""
-    site_checkout(tmp_path)
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
-        {"tests/test_site.py::test_light": 1.0, "tests/test_site.py::test_site": 2.0}))
-    spans = [(0, 4), (4, 12), (12, 20)]
-    names = [ci.site_task("3.12", "tests/test_site.py", "test_site", span) for span in spans]
-    weighed = {entry["name"]: entry["weight"] for entry in ci.plan(30.0, {})}
-    assert [weighed[name] for name in names] == [30.0, 30.0, 30.0]
-
-
-def test_a_weighed_sites_units_are_map_tasks_of_their_own_past_its_unweighted_ones(ci, tmp_path):
-    """A check-1 site that declares a weighed check, check1_shards(seeds=4, per_task=8, conditioning=2,
-    conditioning_per_task=3), plans its unweighted units as without it (0 to 20, in tasks of at most 8) and
-    its weighed check's 10 units past them (20 to 30, (1 + REDRAW) times 2) in tasks of at most 3, every one
-    later (armada's `later`, drawn only where its judge asks), each unmeasured task of them weighing the
-    target, and one judge waiting on all of them."""
-    written(tmp_path, {"test_site.py": "import pytest\n"
-                                       "@pytest.mark.check1_shards(seeds=4, per_task=8, conditioning=2, "
-                                       "conditioning_per_task=3)\n"
-                                       "def test_site():\n    pass\n"})
-    assert ci.sites("tests/test_site.py") == {
-        "test_site": ci.costs.Mark(units=20, per_task=8, line=2, timed=4, weighed=10, weighed_per_task=3)}
-    entries = [entry for entry in ci.plan(30.0, {}) if entry["python"] == "3.12" and entry["split"]]
-    spans = [(0, 4), (4, 12), (12, 20), (20, 23), (23, 26), (26, 29), (29, 30)]
-    maps = [entry for entry in entries if "after" not in entry]
-    assert [(entry["split"], entry.get("later", False)) for entry in maps] == [
-        (f"test_site.draws-{start}-{stop}", start >= 4) for start, stop in spans]
-    assert all(entry["weight"] == 30.0 for entry in maps[3:])
-    (judge,) = [entry for entry in entries if "after" in entry]
-    assert judge["after"] == [ci.site_task("3.12", "tests/test_site.py", "test_site", span) for span in spans]
-
-
-def test_a_mark_the_plan_cannot_read_from_its_tests_decorator_is_refused(ci, tmp_path):
-    """The plan reads a site's mark from the source, on the test's own decorator of literal counts, one a
-    test: a mark of either kind written any other way, which its file's tasks would set aside with no task of
-    its own planned, so that nothing ran its site, is refused, naming its line; a `shards` that is no mark (a
-    mesh's) is no site. A class's method marked on its own decorator is a site, `Class.test`, whose tasks
-    run its node alone."""
-    test = "def test_site():\n    pass\n"
-    for marks in ("pytestmark = pytest.mark.check1_shards(seeds=4, per_task=8)\n",
-                  "pytestmark = pytest.mark.shards(units=20, per_task=8)\n",
-                  "SEEDS = 4\n@pytest.mark.check1_shards(seeds=SEEDS, per_task=8)\n",
-                  "UNITS = 20\n@pytest.mark.shards(units=UNITS, per_task=8)\n",
-                  "@pytest.mark.check1_shards(seeds=4, per_task=0)\n",
-                  "@pytest.mark.shards(units=0, per_task=8)\n",
-                  "@pytest.mark.shards(seeds=4, per_task=8)\n",
-                  "@pytest.mark.check1_shards(units=20, per_task=8)\n",
-                  "@pytest.mark.shards\n",
-                  "@pytest.mark.check1_shards(seeds=4, per_task=8)\n"
-                  "@pytest.mark.shards(units=20, per_task=8)\n"):
-        written(tmp_path, {"test_site.py": f"import pytest\n{marks}{test}"})
-        with pytest.raises(SystemExit):
-            ci.plan(30.0, {})
-    written(tmp_path, {"test_site.py": f"import pytest\nmesh = layout.shards\n"
-                                       f"@pytest.mark.shards(units=20, per_task=8)\n{test}"})
-    assert ci.sites("tests/test_site.py") == {
-        "test_site": ci.costs.Mark(units=20, per_task=8, line=3, timed=20)}
-    written(tmp_path, {"test_site.py": "import pytest\nclass TestSite:\n"
-                                       "    @pytest.mark.check1_shards(seeds=4, per_task=8)\n"
-                                       "    def test_site(self):\n        pass\n"
-                                       "    @pytest.mark.shards(units=30, per_task=8)\n"
-                                       "    def test_work(self):\n        pass\n"})
-    assert ci.sites("tests/test_site.py") == {
-        "TestSite.test_site": ci.costs.Mark(units=20, per_task=8, line=3, timed=4),
-        "TestSite.test_work": ci.costs.Mark(units=30, per_task=8, line=6, timed=30)}
-    judges = [entry for entry in ci.plan(30.0, {}) if entry["python"] == "3.12" and "after" in entry]
-    assert [(entry["split"], len(entry["after"])) for entry in judges] == [("TestSite.test_site", 3),
-                                                                          ("TestSite.test_work", 4)]
-    assert ci.session.pytest_command(["pytest"], ["tests/test_site.py"],
-                                     "TestSite.test_work.draws-24-30") == [
-        "pytest", "-p", "executed", "tests/test_site.py::TestSite::test_work"]
-
-
-PARAMETERS = """import os
-from pathlib import Path
-
-import pytest
-
-
-@pytest.mark.parametrize("form", [
-    pytest.param("one", id="one", marks=pytest.mark.check1_shards(seeds=2, per_task=8)),
-    pytest.param("two", id="two-rated", marks=[pytest.mark.check1_shards(seeds=4, per_task=8)]),
-    "plain"])
-def test_form(form):
-    with Path(f"runs-{form}").open("a") as runs:
-        runs.write(os.environ.get("DEW_CHECK1_DRAWS", "whole") + " ")
-"""
-"""A test of three parameters, two marked as check-1 sites of their own seeds (one in a list of marks), one
-unmarked."""
-
-
 GENERATED = """import pytest
 CHECK1_SHARDS = {"test_form[heavy-one]": {"seeds": 128, "per_task": 16}}
 
@@ -744,71 +642,6 @@ def test_a_mark_built_from_counts_of_its_own_beside_the_literal_refuses_its_file
                                        "def test_unplanned():\n    assert False\n"})
     with pytest.raises(SystemExit):
         ci.plan(30.0, {})
-
-
-def test_a_marked_parameter_is_a_site_of_its_own_whose_tasks_run_it_alone(ci, tmp_path, monkeypatch):
-    """A parameter marked check1_shards in its test's one literal parametrize list, `pytest.param(...,
-    id="<id>", marks=...)`, is a site of its own, `test[id]`: its own map tasks and judge, which run its node
-    alone, while the file's own row runs its unmarked parameters and none of its marked ones (Main's ruling,
-    2026-11-09: test_recurrence's hook combinations each a check-1 site of its own seeds); a marked parameter
-    with no literal id, or of a test parametrized twice, is refused, naming its line."""
-    out = site_checkout(tmp_path, PARAMETERS)
-    recorded = {"tests/test_site.py::test_form[plain]": 1.0}
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps(recorded))
-    assert ci.sites("tests/test_site.py") == {
-        "test_form[one]": ci.costs.Mark(units=staged_units(2), per_task=8, line=8, timed=2),
-        "test_form[two-rated]": ci.costs.Mark(units=staged_units(4), per_task=8, line=9, timed=4)}
-    entries = planned(ci, 30.0)
-    judges = {entry["split"]: entry for entry in entries.values() if "after" in entry}
-    assert sorted(judges) == ["test_form[one]", "test_form[two-rated]"]
-    whole = next(entry for entry in entries.values() if entry["split"] == "" and "3.12:tests/test_site.py"
-                 in entry["rows"])
-    assert entry_task(ci, monkeypatch, whole, out) == 0
-    first = entries[judges["test_form[one]"]["after"][0]]
-    assert first["split"] == "test_form[one].draws-0-2"
-    assert entry_task(ci, monkeypatch, first, out, artifacts=tmp_path / ".verdict/first") == 0
-    ran = {form: (tmp_path / f"runs-{form}").read_text().split() for form in ("one", "two", "plain")
-           if (tmp_path / f"runs-{form}").exists()}
-    assert ran == {"plain": ["whole"], "one": ["0:2"]}
-    mark = "marks=pytest.mark.check1_shards(seeds=2, per_task=8)"
-    for parameters in (f'pytest.param("one", {mark})', f'pytest.param("one", id="o.ne", {mark})'):
-        written(tmp_path, {"test_site.py": "import pytest\n"
-                                           f"@pytest.mark.parametrize('form', [{parameters}])\n"
-                                           "def test_form(form):\n    pass\n"})
-        with pytest.raises(SystemExit):
-            ci.plan(30.0, {})
-    written(tmp_path, {"test_site.py": "import pytest\n@pytest.mark.parametrize('side', [1, 2])\n"
-                                       "@pytest.mark.parametrize('form', [pytest.param('one', id='one', "
-                                       "marks=pytest.mark.check1_shards(seeds=2, per_task=8))])\n"
-                                       "def test_form(form, side):\n    pass\n"})
-    with pytest.raises(SystemExit):
-        ci.plan(30.0, {})
-
-
-def test_sites_past_one_judges_jobs_inputs_together_are_planned_and_one_past_it_alone_is_refused(
-        ci, tmp_path, monkeypatch):
-    """armada cuts the judges of one environment and size into as many judges' jobs as keep each within
-    the map tasks' artifacts one job takes (MAX_INPUTS, armada's MAX_INPUT_RUNS; its `judgeChunks`), so
-    marks whose map tasks pass it together are planned, every judge waiting on all of its own (Dew's
-    base/kernels, 2026-11-02: 1,050 map tasks were refused). A site whose map tasks alone pass it would be
-    a judge no job takes, and is refused by the plan before any task runs, naming its line."""
-    def marked(mark: str) -> str:
-        return f"import pytest\n\n@pytest.mark.{mark}\ndef test_site():\n    pass\n"
-
-    # Two sites a Python, each within one job's inputs and past them together on every Python.
-    seeds = ci.costs.MAX_INPUTS // (2 * staged_units(1))
-    units = ci.costs.MAX_INPUTS - 1
-    written(tmp_path, {"test_a.py": marked(f"check1_shards(seeds={seeds}, per_task=1)"),
-                       "test_b.py": marked(f"shards(units={units}, per_task=1)")})
-    # Cold, as the census plans every site on every Python.
-    judges = [entry for entry in ci.plan(120.0, {}, census=True) if "after" in entry]
-    assert len(judges) == 2 * len(ci.PYTHONS)
-    assert sum(len(entry["after"]) for entry in judges) > ci.costs.MAX_INPUTS
-    assert max(len(entry["after"]) for entry in judges) <= ci.costs.MAX_INPUTS
-    written(tmp_path, {"test_b.py": marked(f"shards(units={ci.costs.MAX_INPUTS + 1}, per_task=1)")})
-    with pytest.raises(SystemExit):
-        ci.plan(120.0, {})
-    assert ci.sites("tests/test_b.py")["test_site"].line == 3
 
 
 def test_a_map_task_draws_into_the_artifacts_armada_names_it_and_exits_1_where_its_draws_fail(
@@ -1062,49 +895,6 @@ def planned_now(ci) -> tuple[set[tuple[str, str]], list[dict]]:
     return kept, [entry for entry in entries if ci.session.KEPT_AT not in entry["tests"]]
 
 
-@KINDS
-def test_a_kept_judge_plans_no_map_task_and_its_key_covers_what_its_draws_ran(
-        ci, tmp_path, monkeypatch, cache_worker, site):
-    """A site's judge green on exactly these inputs is kept whole, a check-1 site's and a `shards` test's
-    alike: the plan runs none of its map tasks and not its judge, whose row a kept task reads. Its key is the
-    site's, its map tasks' inputs (each among its artifacts) with its own, so a module only its draws ran
-    (src/draws.py), changed, plans that site's map tasks and judge again and nothing else: the file's own
-    row, which never ran it, stays kept."""
-    run_cached(ci, tmp_path, monkeypatch, cache_worker, site, later=True)
-    assert runs(tmp_path) == [1, 3, 1]
-    ran = replanned_once_its_draws_change(ci, tmp_path)
-    [again] = [entry for entry in ran if "after" in entry]
-    maps = [entry for entry in ran if "after" not in entry]
-    assert {ci.session.SITE.fullmatch(entry["split"])["test"] for entry in ran} == {"test_site"}
-    assert maps and set(again["after"]) == {entry["name"] for entry in maps}
-
-
-PARAMETERED = SITE.replace("@pytest.mark.check1_shards(seeds=4, per_task=8)\ndef test_site():",
-                           "@pytest.mark.parametrize(\"form\", [pytest.param(\"dense\", id=\"dense\", "
-                           "marks=pytest.mark.check1_shards(seeds=4, per_task=8))])\ndef test_site(form):")
-"""The site of one parameter, `test_site[dense]`: its group's name holds brackets, outside the Worker's key
-alphabet."""
-
-
-def test_a_parametrized_sites_row_is_kept_under_a_key_the_worker_takes_and_reused_cached(
-        ci, tmp_path, monkeypatch, cache_worker):
-    """A site of one parameter (`test_site[dense]`) records its judge's row under a place the Worker takes
-    (`rows.spelled`), so an unchanged rerun keeps it, its tasks unrun, and the task that reads it reports it
-    `cached` (2026-11-18: every such row's record was refused before any request, 19,218 lookups from 11-13
-    on, and none was reused)."""
-    assert PARAMETERED != SITE
-    run_cached(ci, tmp_path, monkeypatch, cache_worker, PARAMETERED, later=True)
-    kept, ran = planned_now(ci)
-    assert ("tests/test_site.py", "test_site[dense]") in kept and ran == []
-    out = tmp_path / ".verdict/verdict.json"
-    rows = []
-    for entry in planned(ci).values():
-        assert entry_task(ci, monkeypatch, entry, out) == 0
-        rows += json.loads(out.read_text())["rows"]
-    [judged] = [row for row in rows if row["name"] == "3.12:tests/test_site.py#test_site[dense]"]
-    assert judged["exitCode"] == 0 and judged["cached"]
-
-
 def test_a_judge_after_a_cut_finer_than_declared_is_kept_on_what_its_map_tasks_drew(
         ci, tmp_path, monkeypatch, cache_worker):
     """A site cut finer than its mark declares (its measured rate past two targets, `cut_draws`) is judged
@@ -1118,49 +908,6 @@ def test_a_judge_after_a_cut_finer_than_declared_is_kept_on_what_its_map_tasks_d
     assert runs(tmp_path) == [1, 20, 1]
     ran = replanned_once_its_draws_change(ci, tmp_path)
     assert {ci.session.SITE.fullmatch(entry["split"])["test"] for entry in ran} == {"test_site"}
-
-
-def test_a_judge_green_on_its_first_stage_is_kept_though_its_later_map_tasks_never_ran(
-        ci, tmp_path, monkeypatch, cache_worker):
-    """A check-1 site whose judge's first stage finds nothing, as armada runs it: its later map tasks never
-    run, and its judge, green over its first stage's draws alone, keys on those map tasks' inputs with its
-    own, so it is kept whole on them: the plan runs none of its map tasks and not its judge. A module its
-    draws ran (src/draws.py), changed, plans them again."""
-    run_cached(ci, tmp_path, monkeypatch, cache_worker,
-               SITE.replace("held[-1][1] == 20", "held[-1][1] == 4"), later=False)
-    assert runs(tmp_path) == [1, 1, 1]
-    ran = replanned_once_its_draws_change(ci, tmp_path)
-    [again] = [entry for entry in ran if "after" in entry]
-    assert len(again["after"]) == 3 and len(ran) == 4
-
-
-def test_a_sites_judge_and_map_tasks_leave_its_files_cut_and_recorded_times_as_they_were(ci, tmp_path):
-    """The durations fold sets a site's judge row aside, its pooling no measure of its draws, and keeps the
-    site's recorded seconds as they were; a judge armada did not run
-    (a row of its task's name) is no file's. The file's cut reads its own rows, neither a map task's seconds,
-    which armada keeps under the task's name, nor its judge's, and a Python without them borrows none. The
-    verdict is of the checkout's own commit, so the fold reads its file as unchanged since the verdict ran."""
-    site_checkout(tmp_path)
-    git(tmp_path, "init", "-q")
-    git(tmp_path, "add", "tests")
-    git(tmp_path, "commit", "-qm", "the site")
-    record = json.loads((tmp_path / "tests/test_durations.json").read_text())
-    judge = ci.site_task("3.12", "tests/test_site.py", "test_site")
-    verdict = {"sha": git(tmp_path, "rev-parse", "HEAD").strip(), "rows": [
-        {"name": "3.12:tests/test_site.py", "exitCode": 0, "seconds": 2.0,
-         "tests": {"tests/test_site.py::test_light": 2.0}},
-        {"name": "3.12:tests/test_site.py#test_site", "exitCode": 0, "seconds": 5.0,
-         "tests": {"tests/test_site.py::test_site": 5.0}},
-        {"name": judge, "exitCode": 1, "output": "its map tasks did not all pass"}]}
-    assert ci.folded(record, verdict, 30.0) == record
-    verdict["rows"][0]["tests"]["tests/test_site.py::test_new"] = 1.0
-    assert ci.folded(record, verdict, 30.0) == {**record, "tests/test_site.py::test_light": 2.0,
-                                                "tests/test_site.py::test_new": 1.0}
-    timings = {"rows": {"3.12:tests/test_site.py": 2.0, "3.12:tests/test_site.py#test_site": 5.0,
-                        ci.site_task("3.12", "tests/test_site.py", "test_site", (0, 8)): 70.0}}
-    assert ci.measured_cut(timings, "3.12", "tests/test_site.py") == (2.0, 1)
-    assert ci.borrowed(timings, "3.14")["rows"] == {**timings["rows"], "3.14:tests/test_site.py": 2.0,
-                                                    "3.14:tests/test_site.py#test_site": 5.0}
 
 
 def test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorded(ci):

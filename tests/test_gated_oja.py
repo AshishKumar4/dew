@@ -1,6 +1,7 @@
-"""Oja's rule with a gate a value dimension (`recurrence_chunk.chunk_gated_oja_rule`, fla's gated_oja_rule)
+"""Oja's rule with a gate a value dimension (`gated_oja.chunk_gated_oja_rule`, fla's gated_oja_rule)
 on the derived chunk forms of its transposed memory, read along its values: its output, final memory and
 gradients on par with the rule a token at a time from float64 (check 1)."""
+
 
 import functools
 
@@ -8,16 +9,24 @@ import jax
 import numpy as np
 from test_recurrence_chunk import DOCUMENTS as FORKED_DOCUMENTS, GIVEN, hosted, sigmoid, unit
 
-from dew.nn.kernels.recurrence_chunk import Chunk, chunk_gated_oja_rule
+from dew.nn.kernels.gated_oja import chunk_gated_oja_rule
+from dew.nn.kernels.recurrence_chunk import Chunk
 
 ROWS, LENGTH, KEY_HEADS, VALUE_HEADS, KEY_WIDTH, VALUE_WIDTH = 2, 70, 1, 2, 16, 8
 """The values narrower than the keys: the transposed memory's read along its values is the keys' width."""
+
+
 CHUNK = 16
+
+
 DOCUMENTS = ((0, 23, 40), (9, 48))
 """Each row's packed documents' first tokens: the first row's memory zeroed at token 0, the second's entering
 its first document, 48 a chunk's first token."""
+
+
 SEEDS = {False: 16, True: 32}
 """Each site's declared seeds (one sequence, packed), sized by `seeds_for` on armada."""
+
 
 CHUNKED = functools.partial(chunk_gated_oja_rule, chunk_size=CHUNK)
 """The chunked rule at the test's chunk."""
@@ -51,5 +60,3 @@ def forked_draw(seed: int):
                      entry_weight=hosted(np.random.default_rng([seed, 3]).uniform(0, 1, (ROWS, documents,
                                                                                          VALUE_HEADS))))
     return operands, cotangent
-
-

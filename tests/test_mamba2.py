@@ -417,3 +417,39 @@ def test_documents_that_continue_another_read_its_state_and_history_as_their_own
                              layout, "Mamba-2", gradient_seeds=FORKED_GRADIENT_SEEDS[layout])
 
 
+
+
+@pytest.mark.mesh
+def test_a_layer_trains_with_its_rows_split_over_an_explicit_axis():
+    """A Mamba-2 mixer of four 64-wide heads in two groups, its rows split over an Explicit data axis of two
+    in the step: its output and the gradients of its weights and hidden states on par (check 1) with the
+    same mixer unsplit, the float64 mixer the truth (row 15340: the walk's map met a seed and resets made
+    whole beside the rows split over "data" and refused the step)."""
+    from dew.nn.mixers.mamba2 import Mamba2
+
+    rows = jax.sharding.PartitionSpec("data")
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,),
+                         devices=jax.devices()[:2])
+
+    def layer(dtype):
+        return Mamba2(emb_features=32, num_heads=4, head_dim=64, state_size=16, n_groups=2, conv_kernel=4,
+                      dtype=dtype)
+
+    def draw(seed):
+        rng = np.random.default_rng(np.random.SeedSequence([seed, 15340]))
+        hidden, cotangent = (jnp.asarray(rng.standard_normal((2, 32, 32)), jnp.float32) for _ in range(2))
+        return layer(jnp.float32).init(jax.random.key(seed), hidden), hidden, cotangent
+
+    def run(dtype):
+        return with_gradients(lambda variables, hidden: layer(dtype).apply(
+            variables, hidden.astype(dtype)).astype(hidden.dtype))
+
+    def split(variables, hidden, cotangent):
+        # The rows split over the axis in the step, as a sharded run's batch arrives.
+        reshard = jax.sharding.reshard
+        return run(jnp.float32)(variables, reshard(hidden, rows), reshard(cotangent, rows))
+
+    with jax.set_mesh(mesh):
+        assert_as_exact(jax.jit(split), jax.jit(run(jnp.float32)), draw,
+                        "a Mamba-2 mixer, its rows split over an Explicit axis", seeds=16,
+                        truth_fn=jax.jit(run(jnp.float64)))
