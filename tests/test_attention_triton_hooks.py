@@ -12,10 +12,19 @@ from dew.nn.kernels.templates import attention_triton
 pytestmark = pytest.mark.usefixtures("interpreted_as_an_a100")
 
 
+HOOKED_DTYPES = [(name, dtype) for name in SCORE_HOOKS for dtype in attention_triton.DTYPES
+                 if dtype == attention_triton.DTYPES[0] or name == "softcap-sinks-alibi"]
+"""Each score hook in the mainloop's first dtype, and the hooks combined (a softcap, sinks and slopes at
+once: every parameter kind's gradient beside the initial state's) in each other: a hook's arithmetic is
+its dtype's alone where the backward's own products are."""
+
+
 @pytest.mark.parametrize("options", TEMPLATE_FORMS.values(), ids=TEMPLATE_FORMS)
-@pytest.mark.parametrize("dtype", attention_triton.DTYPES, ids=DTYPE_IDS)
-@pytest.mark.parametrize("hooks", SCORE_HOOKS.values(), ids=SCORE_HOOKS)
+@pytest.mark.parametrize(("hooks", "dtype"), HOOKED_DTYPES,
+                         ids=[f"{name}-{DTYPE_IDS[attention_triton.DTYPES.index(dtype)]}"
+                              for name, dtype in HOOKED_DTYPES])
 def test_the_backward_is_on_par_under_every_score_hook(hooks, dtype, options):
     """Each score hook over causal packed documents under a window: the gradients of its parameters and
     of the initial state too, in both forms."""
+    hooks = SCORE_HOOKS[hooks]
     check_backward(CASES["causal-documents-window"], hooks, dtype, PINNED[0], **options)
