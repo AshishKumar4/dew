@@ -3,7 +3,7 @@
 (`handoffs.Schedule.run`'s conditionals and switch on `lax.axis_index`), an equation its lowering drops (a
 pure one nothing reads, `_emitted_equations`) none. A loop of trips its jaxpr states (`scan`) counts each
 trip as it runs, where it stands. The outermost loop whose trips its data decides (`while`) and that runs its
-walk's steps (`derivatives.WalkStep` marks, `mosaic.stepped`) counts one step of its walk
+walk's steps (`derivative_kinds.WalkStep` marks, `mosaic.stepped`) counts one step of its walk
 (`Emitted.stepped`), a trip's work over the steps the trip runs, which the launch's statement of its walk's
 steps multiplies; any other such loop its body once. A tensor-core product counts its logical operands'
 shapes (its refs' transforms applied), by its operands' precision; an exponential, a conversion and each
@@ -40,7 +40,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
 from jax.experimental.xla_metadata import set_xla_metadata
 
-from dew.nn import derivatives, division, programs
+from dew.nn import derivative_kinds, division, programs
 from dew.nn.kernels import generation, launches, multiprocessor, targets
 from dew.nn.kernels.templates import (
     inline_work,
@@ -101,7 +101,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     `forms_of`), else one MUFU an element each (`operation_work`). A wait on a barrier no landing of its own
     answers waits for what another warpgroup or an earlier trip of a loop lands on it (a producer's copies, a
     pipelined walk's next step's, `_Arrivals`), its roles counted again where a first count found any (row
-    4123). The work a consumer's share issues only where it meets its group's rows (`derivatives.Issued`)
+    4123). The work a consumer's share issues only where it meets its group's rows (`derivative_kinds.Issued`)
     counts at `issued`, the share of its steps whose share does (`Stated.issued`'s, `_Counting.cond`). A
     program of a `cluster` (its CTAs along each of its axes, a core map's) counts each CTA's warpgroups at
     its place in the cluster, its roles the cluster's (`Emitted.ctas`): what one CTA alone issues (a pair's
@@ -241,7 +241,7 @@ class _Shared:
 
 
 _ISSUED = object()
-"""Whether a consumer's share issues its products, as a count holds the predicate (`derivatives.Issued`'s
+"""Whether a consumer's share issues its products, as a count holds the predicate (`derivative_kinds.Issued`'s
 mark, `mosaic.Issuer.issued_unless`) and the branch index a conditional on it converts it to: the
 conditional's arms each taken at their share of the walk's steps (`_Counting.cond`)."""
 
@@ -709,7 +709,7 @@ def _smem_to_tmem_bytes(equation) -> int:
 @dataclasses.dataclass
 class _Loop:
     """A loop being counted (`_Counting.loop`): its body's work a trip, and the walk steps a trip runs (its
-    marks, `derivatives.WalkStep`, along the branches its warpgroup takes)."""
+    marks, `derivative_kinds.WalkStep`, along the branches its warpgroup takes)."""
 
     work: Work = dataclasses.field(default_factory=Work)
     marks: float = 0
@@ -1116,7 +1116,7 @@ class _Counting:
             return self.cond(params["branches"], values, given)
         elif (region := _REGIONS.get(primitive)) is not None:
             return region(self, equation, values, given) or unknown
-        elif primitive is derivatives.marked_call_p and isinstance(params["kind"], _MARKS):
+        elif primitive is derivative_kinds.marked_call_p and isinstance(params["kind"], _MARKS):
             return self.marked(params, values, given)
         elif (expanded := self.expanded(equation)) is not None:
             return self.expansion(*expanded, values, given)
@@ -1256,12 +1256,13 @@ class _Counting:
 
     def marked(self, params, values: list, given: list[bool]) -> list:
         """A marked span a count reads by its kind: a rare span's verdict as its common value, False
-        (`derivatives.Rare`), a walk's step counted by its loop and run (`derivatives.WalkStep`), a tile's
-        visit likewise (`derivatives.TileVisit`), and whether a consumer's share issues its products as that
-        predicate (`derivatives.Issued`, `_ISSUED`), its own arithmetic counted where it runs."""
-        if isinstance(params["kind"], derivatives.Rare):
+        (`derivative_kinds.Rare`), a walk's step counted by its loop and run (`derivative_kinds.WalkStep`), a
+        tile's visit likewise (`derivative_kinds.TileVisit`), and whether a consumer's share issues its
+        products as that predicate (`derivative_kinds.Issued`, `_ISSUED`), its own arithmetic counted where
+        it runs."""
+        if isinstance(params["kind"], derivative_kinds.Rare):
             return [np.False_]
-        if isinstance(params["kind"], derivatives.Issued):
+        if isinstance(params["kind"], derivative_kinds.Issued):
             # Its value where the count holds it (a share its warpgroup's index decides), or the arm it lies
             # in states it; else the predicate its launch states the share of.
             (known,) = self.run(params["call_jaxpr"], values, static=given)
@@ -1269,10 +1270,10 @@ class _Counting:
                 return [known]
             self.returned = None
             return [_ISSUED if self.issuing is None else np.bool_(self.issuing)]
-        if isinstance(params["kind"], derivatives.TileVisit):
+        if isinstance(params["kind"], derivative_kinds.TileVisit):
             if self.loops:
                 self.loops[-1].tiles += 1
-        elif isinstance(params["kind"], derivatives.Streamed):
+        elif isinstance(params["kind"], derivative_kinds.Streamed):
             if self.loops:
                 self.loops[-1].streams += 1
         elif self.loops:
@@ -1300,11 +1301,11 @@ class _Counting:
 
     def loop(self, equation, values: list, given: list[bool]) -> None:
         """A loop whose trips its data decides (a while's): the outermost such loop that runs walk steps
-        (`derivatives.WalkStep` marks along the branches its warpgroup takes) a walk, its steady trip's work
-        over its marks one step of it (`walks`), which the launch's statement of its steps multiplies; any
-        other its trip counted once where it stands, its marks its enclosing loop's. A walk over a range (a
-        `fori_loop`'s, `_ranged`) whose steps guard on their place (`ranges.Place`) is counted at its steady
-        trip, its first and last trips' difference from it once where it stands."""
+        (`derivative_kinds.WalkStep` marks along the branches its warpgroup takes) a walk, its steady trip's
+        work over its marks one step of it (`walks`), which the launch's statement of its steps multiplies;
+        any other its trip counted once where it stands, its marks its enclosing loop's. A walk over a range
+        (a `fori_loop`'s, `_ranged`) whose steps guard on their place (`ranges.Place`) is counted at its
+        steady trip, its first and last trips' difference from it once where it stands."""
         params = equation.params
         held = [value if value is not None else ranges.Same(atom)
                 for atom, value in zip(equation.invars, values, strict=True)]
@@ -1763,8 +1764,9 @@ def _placed(primitive, values: list):
     return place.compared(primitive, other) if place is values[0] else None
 
 
-_MARKS = (derivatives.Rare, derivatives.WalkStep, derivatives.Streamed, derivatives.TileVisit,
-          derivatives.Issued)
+_MARKS = (derivative_kinds.Rare, derivative_kinds.WalkStep, derivative_kinds.Streamed,
+derivative_kinds.TileVisit,
+          derivative_kinds.Issued)
 """The marked spans a count reads by their kind (`_Counting.marked`)."""
 
 _REGIONS = {pallas.run_scoped_p: _Counting.scoped, lax.while_p: _Counting.loop, lax.scan_p: _Counting.scanned,

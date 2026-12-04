@@ -30,7 +30,7 @@ from dew import _cache
 from dew._cache import ALGEBRA
 from dew._facts import Held
 from dew.algebra import cost, engine, extract, fusion, records, rules, terms
-from dew.nn.derivatives import Activation, Algebra, KernelGlue, Surrogate, marked_call_p
+from dew.nn.derivative_kinds import Activation, Algebra, KernelGlue, Surrogate, marked_call_p
 from dew.nn.kernels import generation, targets
 from dew.nn.programs import (
     called,

@@ -89,6 +89,11 @@ FOREIGN |= {"dew.quantization": ("dew.training",),
 # store's, `dew._code`).
 FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation", "dew.nn.kernels.templates",
                                        "dew.nn.kernels.tuning", "dew.nn.projections", "dew.nn.precision")}
+# A marked span's kinds and its primitive (`dew.nn.derivative_kinds`) and the placements a walk reads as the
+# identity (`templates.placements`) are leaves of their own, read without the declarations or layout rules.
+FOREIGN |= {"dew.nn.derivative_kinds": ("dew.nn.derivatives", "dew.nn.programs", "dew.nn.kernels"),
+            "dew.nn.kernels.templates.placements": ("dew.nn.kernels.templates.layout", "dew.nn.derivatives",
+                                                    "dew.nn.programs", "dew.nn.kernels.generation")}
 
 # An activation's every user (a schedule's flow among them) loads no kernel until it asks a fused product
 # (`dew.nn.activations.gated_product`), so a toolkit edit re-keys none of its tests (row 6740's cache warmth).

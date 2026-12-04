@@ -379,7 +379,7 @@ def test_an_error_free_transform_is_one_protected_span_its_derivative_keeps(name
     is its own span, not only the spans of the transforms it calls."""
     from reference_error import equations
 
-    from dew.nn.derivatives import Protected, marked_call_p
+    from dew.nn.derivative_kinds import Protected, marked_call_p
 
     transform = ERROR_FREE[name]
     a, b = (jnp.asarray(np.random.default_rng(seed).uniform(0.5, 2.0, 8), jnp.float32) for seed in (1, 2))
@@ -414,7 +414,7 @@ def test_a_constant_factor_splits_on_the_host_outside_its_protected_span():
     """A factor known when the product traces (a kernel's static one) splits where it is known: the
     protected span takes the traced operand alone, the constant's halves bound into it, and the product
     and residual are the float64 product's, as an unmarked split's are."""
-    from dew.nn.derivatives import marked_call_p
+    from dew.nn.derivative_kinds import marked_call_p
 
     left = jnp.asarray(np.random.default_rng(3).uniform(-4.0, 4.0, 8), jnp.float32)
     factor = np.float32(1.4426950408889634)

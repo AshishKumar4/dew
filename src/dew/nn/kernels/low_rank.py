@@ -8,7 +8,8 @@ import jax.numpy as jnp
 from flax.typing import PrecisionLike
 from jax.custom_derivatives import zero_from_primal
 
-from dew.nn.derivatives import KernelGlue, contracted, declared_derivative, with_gradients_formed
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, declared_derivative, with_gradients_formed
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.gemm import gemm_t, joined_depths
 from dew.nn.numerics import refuse_recipe
@@ -192,8 +193,8 @@ def _kept(precision: PrecisionLike) -> PrecisionLike:
     return EXACT_FLOAT32 if narrow else precision
 
 
-# The launches' derivative glue (`derivatives.KernelGlue`): an operand no reverse pass reaches is a symbolic
-# zero, whose gradient is never formed.
+# The launches' derivative glue (`derivative_kinds.KernelGlue`): an operand no reverse pass reaches is a
+# symbolic zero, whose gradient is never formed.
 _low_rank = contracted("test_an_adapted_product_holds_every_reverse_order")(
     declared_derivative(KernelGlue(), _value, _forward, _backward, nondiff_argnums=(6, 7, 8),
                         symbolic_zeros=True))

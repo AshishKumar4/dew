@@ -26,7 +26,8 @@ from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
 from dew import _cache
-from dew.nn.derivatives import KernelGlue, Protected, contracted, declared_tangent, with_tangents_formed_at
+from dew.nn.derivative_kinds import KernelGlue, Protected
+from dew.nn.derivatives import contracted, declared_tangent, with_tangents_formed_at
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import holes, own_preset
 from dew.nn.residuals import Residual

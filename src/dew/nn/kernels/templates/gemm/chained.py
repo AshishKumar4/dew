@@ -301,7 +301,8 @@ def joined_in_place(pairs: list[tuple[jax.Array, jax.Array]], *, group_sizes=Non
     concatenating base operands, padding only small unaligned trailing adapters to `step` (row 1304)."""
     from jax.custom_derivatives import zero_from_primal
 
-    from dew.nn.derivatives import KernelGlue, contracted
+    from dew.nn.derivative_kinds import KernelGlue
+    from dew.nn.derivatives import contracted
     from dew.nn.kernels import generation, xla_products
     from dew.nn.kernels.templates.gemm import launched_whole
     from dew.nn.precision import at_least_fp32

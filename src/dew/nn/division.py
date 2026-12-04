@@ -16,7 +16,8 @@ from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 
 from dew.nn.binades import over_denominator, stood_in
-from dew.nn.derivatives import Protected, bound_span, contracted
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import bound_span, contracted
 from dew.nn.float_bits import (
     _widened_bits,
     exact_power2,
@@ -199,8 +200,8 @@ def _significand_quotient(numerator: jax.Array, denominator: jax.Array) -> tuple
 
 
 _rounded_significand = bound_span(Protected(), _significand_quotient)
-"""`_significand_quotient` as one span the algebra pass keeps as it is (`dew.nn.derivatives.Protected`), as
-reassociation would cancel the residuals its error-free steps keep."""
+"""`_significand_quotient` as one span the algebra pass keeps as it is (`dew.nn.derivative_kinds.Protected`),
+as reassociation would cancel the residuals its error-free steps keep."""
 
 
 correctly_rounded_divide_p = core.Primitive("correctly_rounded_divide")

@@ -18,7 +18,8 @@ from jax.custom_derivatives import SymbolicZero
 
 from dew.algebra import derive, engine, ratios, windows
 from dew.algebra.forms import Derived, WalkLaw
-from dew.nn.derivatives import Protected, contracted, declared_tangent, marked, straight_through
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent, marked, straight_through
 from dew.nn.float_bits import raw_fields, stored_zero, widened_exactly
 from dew.nn.kernels import generation
 from dew.nn.programs import holes

@@ -46,8 +46,8 @@ from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew import _facts
 from dew.algebra import tangents
+from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import (
-    Protected,
     bound_span,
     contracted,
     declared_derivative,
@@ -1353,7 +1353,7 @@ def rounded_to(x: jax.Array, dtype: Dtype) -> jax.Array:
 
 
 def _protected(transform: Callable) -> Callable:
-    """`transform` as one span the algebra pass keeps as it is (`dew.nn.derivatives.Protected`), as
+    """`transform` as one span the algebra pass keeps as it is (`dew.nn.derivative_kinds.Protected`), as
     reassociation would cancel the residual an error-free transform keeps (`bound_span`: its arrays the span's
     operands, its constants bound in, so a constant still splits where it is known, `two_product`)."""
     return bound_span(Protected(), transform)

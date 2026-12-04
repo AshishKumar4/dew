@@ -20,8 +20,8 @@ from jax.extend import core as jcore
 
 from dew.algebra import terms
 from dew.nn import programs
-from dew.nn.derivatives import Protected, marked_call_p, stated_operation
-from dew.nn.kernels.templates.layout import PLACEMENTS
+from dew.nn.derivative_kinds import Protected, marked_call_p, stated_operation
+from dew.nn.kernels.templates.placements import PLACEMENTS
 from dew.nn.precision import float32_dot_general
 
 

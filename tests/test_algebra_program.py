@@ -778,7 +778,8 @@ def test_a_mapped_bodys_sums_take_their_cheaper_form_varying_as_the_values_they_
 def _span_of_a_constant_beside_joined_sums(x, y, a):
     """An Algebra span closing over an array (`cumsum(sin(x * held))`, nothing the rules lower) beside two
     sums the pass joins (`two_sums`): the constant-span witnesses' body."""
-    from dew.nn.derivatives import Algebra, marked
+    from dew.nn.derivative_kinds import Algebra
+    from dew.nn.derivatives import marked
 
     held = np.linspace(0.5, 1.5, x.shape[-1], dtype=np.float32)
     kept = marked(Algebra(), lambda x: jnp.cumsum(jnp.sin(x * held), axis=-1))(x)
