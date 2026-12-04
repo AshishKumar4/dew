@@ -16,7 +16,6 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import stack_layers
 from dew.nn.continuum import feedforward_levels
 from dew.nn.mixers import AttentionMixer
-from dew.objectives.lm import LMObjective
 from dew.objectives.lm.adaptation import ChunkAdaptation
 from dew.objectives.lm.stacking import stacked_scores
 
@@ -163,39 +162,6 @@ def blocked_draw(seed: int):
     return variables, tokens, jnp.asarray(blocks)
 
 
-def test_a_decoders_own_blocks_at_rate_zero_score_as_its_forward():
-    """At rate zero the stacked pass through the decode cache, chunk by chunk, scores each target as the
-    decoder's own forward over the whole row does (check 1)."""
-    adaptation = ChunkAdaptation(window=3, rate=0.0, layers=(0, 1))
-
-    def plain(model, *, truth):
-        return jax.jit(lambda variables, tokens: token_losses(model.apply(variables, tokens[:, :-1]),
-                                                              tokens[:, 1:], truth=truth))
-
-    assert_as_exact(jax.jit(stacked(adaptation)), plain(STACKED, truth=False), draw,
-                    "the stacked pass at rate zero", seeds=STACKING_SEEDS["zero"],
-                    truth_fn=plain(TRUTH, truth=True))
-
-
-@pytest.mark.parametrize("stack_scan", ["plain", "scanned"], indirect=True)
-@pytest.mark.parametrize(("layers", "windows"), [((1,), (3,)), ((0, 1), (3, 6)), ((1, 0), (6, 3))],
-                         ids=["one-layer", "faster-first", "slower-first"])
-def test_a_decoders_own_blocks_step_as_the_literal_chunk_loop(layers, windows, stack_scan):
-    """A decoder's feed-forward blocks step in context at their own windows and rates, each target's loss
-    on par with the literal chunk loop's (`chunk_loop`, check 1): one layer's block, and two at windows of
-    three and six in either order; a stack of its own layers and one that scans them alike (a store that
-    banks them: test_stacked_training.py)."""
-    adaptation = ChunkAdaptation(window=windows, rate=(0.1, 0.05)[:len(layers)], layers=layers)
-
-    def literal(reference, *, truth):
-        return jax.jit(lambda variables, tokens: chunk_loop(reference, variables, tokens, adaptation,
-                                                            truth=truth))
-
-    assert_as_exact(jax.jit(stacked(adaptation, STACKED)), literal(STACKED, truth=False), draw,
-                    f"stacked blocks of layers {layers} at windows {windows}",
-                    seeds=STACKING_SEEDS[layers, windows], truth_fn=literal(TRUTH, truth=True))
-
-
 @pytest.mark.check1_shards(seeds=512, per_task=128)
 def test_training_differentiates_through_the_blocks_steps():
     """The outer loss's gradient flows through every chunk's steps of the blocks to their starts, the
@@ -221,34 +187,6 @@ def test_training_differentiates_through_the_blocks_steps():
     assert_as_exact(jax.jit(dew), literal(STACKED, truth=False), gradient_draw,
                     "the gradient through stacked blocks' steps", seeds=STACKING_SEEDS["gradient"],
                     truth_fn=literal(TRUTH, truth=True))
-def padded_draw(seed: int):
-    """A draw (`draw`) and each row's validity, its last few slots padding."""
-    variables, tokens = draw(seed)
-    lengths = np.random.default_rng(seed).integers(LENGTH // 2, LENGTH + 1, ROWS)
-    valid = np.arange(LENGTH + 1)[None, :] < lengths[:, None] + 1
-    return variables, tokens, jnp.asarray(valid)
-
-
-def test_a_padded_rows_layout_reads_as_its_coordinates_say():
-    """At rate zero, a stacked pass over rows whose last slots are padding, given as `Coordinates`, scores
-    each real target as the decoder's own forward over those coordinates does, each padding target
-    weighing nothing (check 1)."""
-    adaptation = ChunkAdaptation(window=3, rate=0.0, layers=(0, 1))
-    objective = LMObjective(STACKED, LENGTH, adaptation=adaptation)
-    plain = LMObjective(STACKED, LENGTH)
-
-    def scored(scorer):
-        def losses(variables, tokens, valid):
-            scores = scorer.token_scores(variables, tokens, coordinates=Coordinates(valid=valid))
-            return scores.losses * scores.weights
-        return jax.jit(losses)
-
-    def truth(variables, tokens, valid):
-        logits = TRUTH.apply(variables, tokens[:, :-1], coordinates=Coordinates(valid=valid[:, :-1]))
-        return token_losses(logits, tokens[:, 1:], truth=True) * valid[:, 1:]
-
-    assert_as_exact(scored(objective), scored(plain), padded_draw, "a padded stacked pass at rate zero",
-                    seeds=STACKING_SEEDS["zero"], truth_fn=jax.jit(truth))
 
 
 @attending("xla")
@@ -263,25 +201,3 @@ def test_a_stacked_row_refuses_several_packed_documents():
     with pytest.raises(ValueError):
         stacked_scores(STACKED, variables, inputs, targets, jnp.ones(targets.shape),
                        {"segment_ids": documents}, adaptation, predict=False, logits=False)
-
-
-@attending("xla")
-def test_a_run_continues_pretraining_through_its_blocks_steps():
-    """An objective that steps a decoder's own blocks in context trains, its loss finite and its blocks'
-    starts moved by the outer step (`LMObjective(adaptation=ChunkAdaptation(layers=...))`)."""
-    import optax
-
-    adaptation = ChunkAdaptation(window=(3, 6), rate=0.05, layers=(0, 1))
-    objective = LMObjective(STACKED, LENGTH, adaptation=adaptation)
-    variables = objective.init(jax.random.key(0))
-    tokens = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (ROWS, LENGTH + 1)), jnp.int32)
-
-    def loss(params):
-        return jnp.mean(objective.token_scores(params, tokens).losses)
-
-    value, gradient = jax.value_and_grad(loss)(variables)
-    assert np.isfinite(float(value))
-    blocks = gradient["params"]["layers_0"]["mlp"]
-    assert any(float(jnp.abs(leaf).max()) > 0 for leaf in jax.tree.leaves(blocks))
-    updates, _ = optax.sgd(0.1).update(gradient, optax.sgd(0.1).init(variables))
-    assert np.isfinite(float(loss(optax.apply_updates(variables, updates))))

@@ -2,9 +2,11 @@
 
 import generation_support
 import jax.numpy as jnp
+import kernel_matrix
 import pytest
 from arm_arithmetic import ahead_on_the_host, drawn_on_the_host
 from contract_support import normal_draw, normal_drawn
+from gpu_flow import cells_of, in_parts, parted, run_cells
 from reference_error import assert_as_exact, with_gradients
 from test_algebra_fusion import gated_projection
 
@@ -14,10 +16,21 @@ from dew.nn.mlp import GatedMLP
 from tools.timing_cases import DENSE, TOKENS
 
 SEEDS = 8
+MATRIX_PARTS = 2
+
+
+@pytest.mark.gpu(reason="the gated MLP matrix must execute both fused forms on their native GPUs")
+@pytest.mark.generations("sm90", "sm100")
+@in_parts(MATRIX_PARTS)
+def test_the_gated_mlp_matrix_holds_on_this_gpu(part):
+    run_cells(parted(cells_of(kernel_matrix.check("gated_mlp")), part, MATRIX_PARTS))
+
+
 @pytest.mark.gpu(reason="the model-width wide and paired products must hold on their native launches")
 @pytest.mark.generations("sm80", "sm90", "sm100")
 @pytest.mark.parametrize(("target", "form", "keep"), [
-    ("sm80", "wide", False), ("sm80", "wide", True), ("sm90", "wide", False), ("sm100", "wide", False),
+    ("sm80", "wide", False), ("sm80", "wide", None), ("sm80", "wide", True),
+    ("sm90", "wide", False), ("sm100", "wide", False), ("sm90", "fused", None),
     *((target, "fused", keep) for target in ("sm90", "sm100") for keep in (False, True)),
 ])
 def test_a_model_width_gated_mlp_holds_native_check_1(target, form, keep):
@@ -43,7 +56,7 @@ def test_a_model_width_gated_mlp_holds_native_check_1(target, form, keep):
         def arm(*args):
             choices = {"grouped_matmul": "mosaic"} if route == "fused" else {}
             with (generation.chosen(gated_mlp=route, **choices), generation.routes() as routes,
-                  recomputing(() if keep else (Residual.GATED_PRODUCT,),
+                  recomputing((Residual.GATED_PRODUCT,) if keep is False else (),
                               retained=(Residual.GATED_PRODUCT,) if keep else ())):
                 result = call(*args)
             assert {entry.kernel for entry in routes if entry.choice == "gated_mlp"} == {route}

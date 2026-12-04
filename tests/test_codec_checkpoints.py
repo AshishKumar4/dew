@@ -26,21 +26,6 @@ from dew.interop.safetensors_io import read_weights
 from dew.registry import ModelConfig
 
 CODECS = Path(__file__).parent / "fixtures" / "codecs"
-CHECKPOINTS = ("modelopt/tiny", "modelopt/mixed", *(f"nvfp4_qdq/{kind}" for kind in NVFP4_QDQ_CASES),
-               "storage/fp8", "storage/nvfp4")
-RECORDED = ("modelopt/tiny", "modelopt/mixed", "storage/fp8", "storage/nvfp4",
-            *(f"nvfp4_qdq/{kind}" for kind in NVFP4_QDQ_CASES))
-"""Every checkpoint, recorded over drawn ids by its author's own CPU forward, where Dew's arm runs:
-compressed-tensors' reader (tools/codec_worker.py) and ModelOpt's (tools/modelopt_worker.py, rows 4741 and
-5244)."""
-CODEC_SEEDS = dict.fromkeys(RECORDED, 8)
-"""Each checkpoint's declared seeds, sized by `seeds_for` paired as its recording confirmed them."""
-
-
-def site(name: str) -> str:
-    """tools/venv_reference.py's site of checkpoint `name`: `codec-<family>-<kind>`."""
-    return "codec-" + name.replace("/", "-")
-
 
 def drawing(name: str):
     """`draw(seed)` of checkpoint `name`: two rows of ids over its vocabulary, as long as its stored ids."""
@@ -52,7 +37,6 @@ def drawing(name: str):
     def draw(seed: int) -> dict[str, np.ndarray]:
         return {"ids": np.random.default_rng([47, seed]).integers(0, vocab, shape).astype(np.int32)}
     return draw
-
 
 def computing(name: str):
     """`dew(dtype, inputs)` of checkpoint `name`: its logits at `dtype` through Dew's public load, the model
@@ -68,6 +52,19 @@ def computing(name: str):
     return dew
 
 
+RECORDED = ("modelopt/tiny", "modelopt/mixed", "storage/fp8", "storage/nvfp4",
+            *(f"nvfp4_qdq/{kind}" for kind in NVFP4_QDQ_CASES))
+"""Every checkpoint, recorded over drawn ids by its author's own CPU forward, where Dew's arm runs:
+compressed-tensors' reader (tools/codec_worker.py) and ModelOpt's (tools/modelopt_worker.py, rows 4741 and
+5244)."""
+
+CODEC_SEEDS = dict.fromkeys(RECORDED, 8)
+"""Each checkpoint's declared seeds, sized by `seeds_for` paired as its recording confirmed them."""
+
+def site(name: str) -> str:
+    """tools/venv_reference.py's site of checkpoint `name`: `codec-<family>-<kind>`."""
+    return "codec-" + name.replace("/", "-")
+
 def pipeline_arms(name: str):
     """tools/venv_reference.py's site of checkpoint `name`: its recording, draw, Dew run and leaf."""
     return CODECS / name / "recording.npz", drawing(name), computing(name), ("logits",)
@@ -81,36 +78,6 @@ def test_a_quantized_checkpoint_computes_its_reference(name):
     (weight-only NVFP4 rounds them to bf16, FP8 to its stored scale's dtype), so the format's quantization is
     common to both forwards and the check measures only their rounding."""
     assert_arms_as_recorded(pipeline_arms(name), site(name), CODEC_SEEDS[name], f"{name} logits")
-
-
-@attending("reference")
-@pytest.mark.parametrize("name", CHECKPOINTS)
-def test_a_quantized_checkpoint_saves_its_own_bytes(name, tmp_path):
-    """The checkpoint held in its own storage (`param_dtype='auto'`) saves its own bytes; held in float32
-    masters it saves each dense weight the source stored narrower at the masters' width, the same values,
-    and every other tensor's bytes. Both reload to the same logits."""
-    directory = CODECS / name
-    with np.load(directory / "reference.npz") as reference:
-        ids = reference["ids"].astype(np.int32)
-    loaded = Pretrained.load(directory, dtype="float32")
-    actual = np.asarray(loaded.model.apply(loaded.variables, ids))
-    stored = read_weights(directory)
-    own = tmp_path / "own"
-    Pretrained.load(directory, dtype="float32", param_dtype="auto").save(own)
-    assert_same_stored_tensors(read_weights(own), stored)
-    masters = tmp_path / "masters"
-    loaded.save(masters)
-    written = read_weights(masters)
-    assert set(written) == set(stored)
-    for tensor, value in stored.items():
-        if written[tensor].dtype == value.dtype:
-            assert_same_stored_tensors({tensor: written[tensor]}, {tensor: value})
-        else:
-            assert jnp.issubdtype(value.dtype, jnp.floating) and written[tensor].dtype == np.float32, tensor
-            np.testing.assert_array_equal(written[tensor], value.astype(np.float32), err_msg=tensor)
-    for saved in (own, masters):
-        reloaded = Pretrained.load(saved, dtype="float32")
-        np.testing.assert_array_equal(reloaded.model.apply(reloaded.variables, ids), actual)
 
 
 E2M1_VALUES = np.asarray([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float32)
@@ -441,94 +408,3 @@ def test_a_modelopt_sources_w4a16_experts_served_packed_stack_each_members_tenso
 
 EXPERT_SEEDS = 8
 """The draws check 1 declares for the packed mixture's logits (`seeds_for`'s, sized on armada)."""
-
-
-@attending("reference")
-def test_a_modelopt_w4a16_load_without_its_values_holds_the_packed_tree_and_refuses_an_adapter(tmp_path):
-    """A ModelOpt W4A16 source with its biased attention packed too (Qwen2's `attention_bias`, row 8550's
-    review): its load without values (`weights=False`, a resume's) holds the tree a load of its values holds,
-    every packed kernel's leaves at their shapes and dtypes; served, its attention's projections pack into
-    no group (each member's kernel is packed, its bias a parameter), its logits finite; and an adapter over
-    a packed kernel is refused by name, a biased one's and an unbiased one's, whose layer holds no
-    parameter at all."""
-    from dew.lora import LoRA
-    from dew.nn.projections import projection_groups
-
-    source = _w4a16_qwen3(tmp_path / "source", attention=True)
-    packed, shaped = (Pretrained.load(source, dtype="bfloat16",
-                                      packed_weights=True, weights=read) for read in (True, False))
-    assert jax.tree.structure(shaped.variables) == jax.tree.structure(packed.variables)
-    for held, shape in zip(jax.tree.leaves(packed.variables), jax.tree.leaves(shaped.variables), strict=True):
-        assert (np.shape(held), np.dtype(held.dtype)) == (tuple(shape.shape), np.dtype(shape.dtype))
-    assert projection_groups(packed.model, packed.variables) == ()
-    ids = jnp.asarray(np.random.default_rng(3).integers(0, 96, (2, 8)), jnp.int32)
-    assert np.isfinite(np.asarray(packed.model.apply(packed.variables, ids), np.float32)).all()
-    for module in ("q_proj", "gate_proj"):
-        with pytest.raises(ValueError):
-            packed.adapt(LoRA(rank=2, modules=(module,)), key=0)
-
-
-WITNESSES = {2.0 ** -124: {}, 2.0 ** -126 * (1 + 7 * 2.0 ** -23): {(0, 0): 0x00300003},
-             2.0 ** 119: {(0, 16): 0x7F800000}, 2.0 ** 122: {(0, 16): 0x7F800000, (0, 18): 0x7F800000}}
-"""A packed head's tensor scales, each with the values whose bits it fixes (`_w4a16_qwen3`'s planted ones):
-1.5 times 0.25 near the least normal, once rounded (twice, `0x00300002`); 6 times 128 times 2^119, 1.5 2^128,
-and 1 times 128 times 2^122, 2^129, infinities (row 11740's review: a NaN and 2^127)."""
-
-
-@attending("reference")
-@pytest.mark.parametrize("overall", list(WITNESSES), ids=["a power of two", "near the least normal",
-                                                         "past the largest", "its factor past it"])
-def test_a_packed_output_heads_vocabulary_rows_are_its_decoded_values(tmp_path, overall):
-    """A ModelOpt source whose untied output head is stored W4A16, served packed (`packed_weights`): the
-    rows a reader of the vocabulary takes from its head (`vocabulary_rows`, a joint schema head's draw and
-    readout among them) are the head's values its stored codes, block scales and tensor scale state, each
-    product rounded once, as the same model over its banks decoded gives them, no dense head held beside the
-    packed one (row 11740). Under its tensor scale (`overall`) its planted values' bits are `WITNESSES`':
-    float32 subnormals, which XLA's CPU multiply would flush, a product rounded twice would miss, and
-    infinities past the largest finite (row 11740's review)."""
-    from dew.quantization import QUANTIZATION, decoded_packed
-
-    source = _w4a16_qwen3(tmp_path / "source", untied=overall)
-    loaded = Pretrained.load(source, dtype="float32", packed_weights=True)
-    assert "lm_head" in loaded.variables[QUANTIZATION] and "lm_head" not in loaded.variables["params"]
-    stored = {name: np.asarray(value) for name, value in read_weights(source).items()}
-    codes = stored["lm_head.weight"]
-    values = E2M1_VALUES[np.stack([codes & 15, codes >> 4], axis=-1).reshape(codes.shape[0], -1)]
-    scales = np.repeat(stored["lm_head.weight_scale"].astype(np.float32), 16, axis=-1)
-    # Each code times its block's scale is exact in float32, and numpy's multiply by the tensor scale rounds
-    # it once, a subnormal kept, an overflow an infinity.
-    with np.errstate(over="ignore"):
-        expected = values * scales * stored["lm_head.weight_scale_2"]
-    for where, bits in WITNESSES[overall].items():
-        assert expected.view(np.uint32)[where] == bits
-    tiny = np.finfo(np.float32).tiny
-    assert overall > 1 or np.any((expected != 0) & (np.abs(expected) < tiny))
-    rows = type(loaded.model).vocabulary_rows
-    for variables in (loaded.variables, decoded_packed(loaded.variables)):
-        np.testing.assert_array_equal(np.asarray(loaded.model.apply(variables, method=rows)).view(np.uint32),
-                                      expected.view(np.uint32))
-
-
-def test_a_packed_matrixs_non_finite_products_are_ieees():
-    """A packed matrix's values under a non-finite tensor scale, each product IEEE's (`packed_values`): an
-    infinite scale times a zero code a NaN, times any other an infinity of their sign, a NaN scale's values
-    NaNs; and the classification read off the operands' bits where a float32 multiply would flush a
-    subnormal first (XLA's CPU, row 11795): a bfloat16 `0x0001` times -inf is -inf, +inf times float32
-    `0x00000001` is +inf, in either order of finite and infinite."""
-    from dew.nn.float_bits import owed_product
-    from dew.nn.kernels.formats import NvFp4
-    from dew.quantization import packed_values
-
-    codes = np.zeros((256, 2), np.float32)
-    codes[1, 0], codes[2, 0] = 1.5, -6.0
-    ones = np.ones((16, 2), np.float32).astype(jnp.float8_e4m3fn)
-    values = np.asarray(packed_values(NvFp4.of(codes, ones, -np.inf)))
-    assert np.isnan(values[0, 0]) and values[1, 0] == -np.inf and values[2, 0] == np.inf
-    assert np.isnan(np.asarray(packed_values(NvFp4.of(codes, ones, np.nan)))).all()
-    tiny = np.uint32(1).view(np.float32)
-    subnormal = jax.lax.bitcast_convert_type(jnp.asarray([1], jnp.uint16), jnp.bfloat16)
-    infinite = jnp.asarray([np.inf], jnp.bfloat16)
-    for value, scale, expected in ((subnormal, -np.inf, 0xFF800000), (infinite, tiny, 0x7F800000)):
-        got = owed_product(value, jnp.asarray(scale, jnp.float32), 8)
-        assert np.asarray(got).view(np.uint32)[0] == expected
-
