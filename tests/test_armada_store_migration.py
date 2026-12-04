@@ -1,0 +1,41 @@
+import io
+import sqlite3
+import urllib.error
+
+import pytest
+
+from tools.armada import migrate_results as migration
+
+
+def test_mirror_survives_interrupted_page_and_refuses_unrelated_writes(tmp_path,monkeypatch):
+    from tools.armada.r2 import FileStore
+    objects={'a':('first',b'alpha'),'b':('first',b'bravo')};store=FileStore(tmp_path/'destination');seen=[]
+    def pages(source,token,prefix,cursor):
+        for i,key in enumerate(objects):
+            if i<int(cursor or 0):continue
+            tag,body=objects[key];yield [{'key':key,'size':len(body),'etag':tag}],str(i+1) if i+1<len(objects) else None
+    broken={'b'}
+    def get(url,token,etag):
+        key=url.split('/')[-1];seen.append(key)
+        if key in broken:raise OSError('interrupted transfer')
+        tag,body=objects[key];assert etag==tag;return io.BytesIO(body)
+    monkeypatch.setattr(migration,'pages',pages);monkeypatch.setattr(migration,'request',get)
+    with sqlite3.connect(tmp_path/'receipt') as db:
+        with pytest.raises(OSError):migration.migrate(db,'http://source','read',store)
+        broken.clear();assert migration.migrate(db,'http://source','read',store)==(2,10,0)
+        assert seen.count('a')==1 and store.get('b')==b'bravo'
+        assert migration.migrate(db,'http://source','read',store)==(2,10,0) and seen.count('a')==1
+        objects['b']=('second',b'changed');store.put('b',b'independent')
+        with pytest.raises(OSError,match='refusing to overwrite'):migration.migrate(db,'http://source','read',store)
+        assert store.get('b')==b'independent'
+
+
+def test_moving_source_is_not_a_verified_migration(tmp_path,monkeypatch):
+    from tools.armada.r2 import FileStore
+    store=FileStore(tmp_path/'destination')
+    monkeypatch.setattr(migration,'pages',lambda *args:iter([([{'key':'k','size':3,'etag':'old'}],None)]))
+    def changed(*args):raise urllib.error.HTTPError('http://source/k',412,'changed',{},None)
+    monkeypatch.setattr(migration,'request',changed)
+    with sqlite3.connect(tmp_path/'receipt') as db:
+        assert migration.migrate(db,'http://source','read',store)==(0,0,1)
+        assert store.get('k') is None
