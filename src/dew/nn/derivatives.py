@@ -24,6 +24,7 @@ Each lane moves its sites onto them (rows 4026 to 4030); then the slop check ref
 from __future__ import annotations
 
 import collections
+import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -300,6 +301,40 @@ def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tan
     ruled = rule_kind if rule_kind is not None else Protected() if isinstance(kind, Protected) else kind
     rule.defjvp(bound_span(ruled, tangent, static=range(len(fixed))), symbolic_zeros=symbolic_zeros)
     return rule
+
+
+def scheduled(function: Callable | None = None, /, *,
+              held: Callable[[], contextlib.AbstractContextManager] | None = None,
+              tangents: Callable[..., tuple] | None = None, nondiff_argnums: Sequence[int] = ()) -> Callable:
+    """`function` (where None, the identity of its operands past `nondiff_argnums`: the one, or a tuple of
+    several) with its own derivative, JAX's, scheduled: no derivative is declared, every order is
+    `jax.jvp`'s of `function` through `declared_tangent`, the one binder. The value and the derivative's
+    trace run within `held()` where given (a matmul precision a deferred backward keeps: the traced
+    products' own); the operands' tangents pass first through `tangents(*nondiff, tangents)`, which
+    schedules them and changes no value (`with_tangents_formed`, whose dual reverse mode takes; a report
+    that the call is differentiated). An identity's tangents are its operands' as they came, an unreached
+    one's symbolic zero among them; another function's are instantiated for its `jax.jvp`."""
+    fixed = tuple(nondiff_argnums)
+    around = held or contextlib.nullcontext
+
+    def value(*operands):
+        moving = operands[len(fixed):]
+        if function is None:
+            return moving[0] if len(moving) == 1 else moving
+        with around():
+            return function(*operands)
+
+    def rule(*operands):
+        statics, (primals, moving) = operands[:len(fixed)], operands[len(fixed):]
+        moving = tuple(moving) if tangents is None else tuple(tangents(*statics, tuple(moving)))
+        if function is None:
+            return (primals[0], moving[0]) if len(primals) == 1 else (tuple(primals), moving)
+        dense = tuple(each.instantiate() if isinstance(each, SymbolicZero) else each for each in moving)
+        with around():
+            return jax.jvp(functools.partial(function, *statics), tuple(primals), dense)
+
+    return contracted("test_a_scheduled_call_holds_every_order_of_its_own_derivative")(
+        declared_tangent(Protected(), value, rule, nondiff_argnums=fixed, symbolic_zeros=True))
 
 
 def custom_rule(value) -> tuple[str, dict] | None:
@@ -700,20 +735,8 @@ def _forwarded(closed: jax_core.Jaxpr) -> tuple[jax_core.Jaxpr, dict[int, int]] 
     return closed.replace(outvars=[var for index, var in enumerate(closed.outvars) if index not in forwarded],
                           debug_info=debug), forwarded
 
-def _together_value[Input, Parameters](value: Input, parameters: Parameters) -> tuple[Input, Parameters]:
-    """`formed_together`'s value: its operands as they are."""
-    return value, parameters
-
-
-def _together_tangent(primals, tangents):
-    """`formed_together`'s tangent: its operands' tangents through the rule's dual (`with_tangents_formed`),
-    an operand no derivative reaches its symbolic zero as it came (`marked` returns it beside the span's
-    outputs; a non-floating leaf's zero is JAX's `float0`, which no instantiated zero of its dtype is)."""
-    return primals, with_tangents_formed(*tangents)
-
-
 formed_together = contracted("test_a_module_reading_its_parameters_formed_together_holds_every_order")(
-    declared_tangent(KernelGlue(), _together_value, _together_tangent, symbolic_zeros=True))
+    scheduled(tangents=lambda moving: with_tangents_formed(*moving)))
 """`value` and `parameters` as they are, whose reverse mode returns `value`'s cotangent only with the
 `parameters`' cotangents formed (`with_tangents_formed`): identity forward, its reverse mode retaining no
 primal. What reads them computes in any way of its own; the layer below, reading `value`'s cotangent, waits
