@@ -153,8 +153,8 @@ def test_a_relocated_tool_overlay_rebuilds_its_real_import_paths(gate, tmp_path,
         if name == "old-install":
             (tree / gate.ENVIRONMENTS).unlink()
             continue
-        result = gate.subprocess.check_output([str(python), "-c", "import cohort_probe;print(cohort_probe.value)"],
-                                             text=True).strip()
+        probe = [str(python), "-c", "import cohort_probe;print(cohort_probe.value)"]
+        result = gate.subprocess.check_output(probe, text=True).strip()
         assert result == "from the installed base"
 
 
