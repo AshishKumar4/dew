@@ -340,8 +340,10 @@ def test_gathered_prologued_paired_stacked_layer_runs_fused(gpu: str, request):
         return out, *pull(cotangent.astype(out.dtype))
 
     t0, tbl0, r0, w0, gw0, uw0, _ = draw(0)
+    # Its route read from a trace (`generation.routes`), no program compiled beside the checked ones.
     with generation.assumed(gpu), generation.chosen(grouped_matmul="mosaic"), generation.routes() as seen:
-        _gathered_layer(t0, sizes, tbl0, r0, w0, gw0, uw0, interpret_on_cpu=True)
+        jax.make_jaxpr(functools.partial(_gathered_layer, interpret_on_cpu=True))(t0, sizes, tbl0, r0, w0,
+                                                                                  gw0, uw0)
     assert any(r.kernel == "mosaic" for r in seen), seen
     assert_as_exact(jax.jit(run_dew), jax.jit(run_plain), draw, "gathered+prologue+paired+layer",
                     seeds=marked_seeds(request), truth_fn=functools.partial(run_plain, wide=jnp.float64))

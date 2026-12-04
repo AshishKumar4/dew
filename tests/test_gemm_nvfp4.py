@@ -70,8 +70,8 @@ def test_an_nvfp4_product_through_the_template_is_exact(generation_name):
     with generation.assumed(generation_name):
         with generation.chosen(grouped_matmul="mosaic"), generation.routes() as routes:
             got = jax.jit(product)(rows)
-        _, pull = jax.vjp(product, rows)
-        (gradient,) = pull(cotangent)
+        # One compiled program, not the reverse pass's operations each compiled and run apart.
+        (gradient,) = jax.jit(lambda x: jax.vjp(product, x)[1](cotangent))(rows)
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
     np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
     # The rows' gradient is exact in fp32 (small integers times powers of two) and rounds once to bfloat16.
