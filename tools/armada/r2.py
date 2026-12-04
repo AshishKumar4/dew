@@ -510,7 +510,6 @@ VERSIONS = ".v"
 """The suffix of an object's directory of versions."""
 WIDTH = 12
 """The digits a version's name holds, so a directory's names sort as their versions do."""
-KEPT = 2
 """The newest versions an object keeps; older ones its writer removes."""
 TRIES = 32
 """The reads an unconditional write or a read retries past versions another writer took or emptied."""
@@ -566,23 +565,25 @@ class FileStore:
         for _ in range(TRIES):
             version=self.newest(key)
             path=self.versions(key)/f'{version:0{WIDTH}d}'
-            size=path.stat().st_size if version else 0
+            try:size=path.stat().st_size if version else 0
+            except FileNotFoundError:continue
             if size or self.newest(key)==version:return version,path,size
         raise Unavailable(f'{key}: its version changed during every read')
 
-    def read(self,key: str,limit: int=MAX_BYTES) -> tuple[int,bytes | None]:
+    def read(self,key:str,limit:int=MAX_BYTES) -> tuple[int,bytes|None]:
         for _ in range(TRIES):
             version,path,size=self.current(key)
             if not size:return version,None
             if size>limit:raise ValueError(f'GET {key}: {size} bytes, past the {limit} read')
-            data=path.read_bytes()
-            if data:return version,data
-            # A newer writer replaced this past version with a tombstone between stat and open.
-        raise Unavailable(f'{key}: its versions changed under every read')
+            try:data=path.read_bytes()
+            except FileNotFoundError:continue
+            if len(data)!=size:raise Unavailable(f'{key}: immutable generation changed while reading')
+            return version,data
+        raise Unavailable(f'{key}: its generations retired during every read')
 
     def linked(self, key: str, version: int, body: bytes) -> bool:
         """`body` made version `version` of `key` where that version is free (`os.link`, which fails where
-        another took it); its older versions past `KEPT` emptied. Whether it was."""
+        another took it). Published generations remain immutable until the idle trim."""
         directory = self.versions(key)
         directory.mkdir(parents=True, exist_ok=True)
         temporary = directory / f".{uuid.uuid4().hex}"
@@ -596,14 +597,18 @@ class FileStore:
             return False
         finally:
             temporary.unlink()
-        for name in os.listdir(directory):
-            if name.isdigit() and int(name) <= version - KEPT:
-                with contextlib.suppress(FileNotFoundError):
-                    old = directory / name
-                    if old.stat(follow_symlinks=False).st_size:
-                        empty = directory / f".{uuid.uuid4().hex}"
-                        empty.touch()
-                        os.replace(empty, old)
+        if version>1:
+            # Written AFTER publication: this timestamp never predates supersession.
+            marker=directory/f'{version-1:0{WIDTH}d}.superseded'
+            staged=directory/f'.{uuid.uuid4().hex}'
+            with staged.open('x') as out:
+                out.write(str(time.time_ns()));out.flush();os.fsync(out.fileno())
+            try:
+                os.link(staged,marker)
+            except FileExistsError:
+                # A trimmer may already have recorded the later moment it first saw supersession.
+                if not marker.is_file():raise
+            finally:staged.unlink()
         return True
 
     def written(self, key: str, body: bytes, headers: Mapping[str, str]) -> None:
