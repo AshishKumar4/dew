@@ -26,10 +26,8 @@ def split(session, tests: list[float], seconds: float, target: float, cut: int =
     Counting the setup once a group, rather than scaling every test by the file's total, keeps a
     file from being cut finer each run for the setup its last cut added. A file keeps the cut it
     ran as while that cut's heaviest group, setup included, stays within `KEPT` of `target` and it
-    is no finer than twice what its seconds need: a group's compiled programs are cached under its
-    cut (tests/remote_cache.py), so a new cut compiles every group from nothing, and the setup that
-    measures moves the next cut again (armada dew-20261020144644-dceff433: a new cut fetched no
-    programs, and 14 of its 20 split files would have been cut again). A file with no recorded time
+    is no finer than twice what its seconds need. This avoids unstable boundaries when per-process
+    setup varies. A file with no recorded time
     runs as equal counts of its tests."""
     if sum(tests) <= 0:
         count = math.ceil(seconds / target)

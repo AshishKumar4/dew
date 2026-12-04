@@ -18,7 +18,9 @@ from pathlib import Path
 
 import psutil
 from check1_wire import DRAWS, LATER, POOL, RECORDS
-from remote_cache import HOST
+from tool_support import load
+
+HOST = load("host", "tools/armada")
 
 
 class PoolRefused(AssertionError):

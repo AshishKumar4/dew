@@ -23,7 +23,6 @@ os.environ.update(lane_environment.configured(os.environ))
 import hypothesis
 import jax
 import pytest
-import remote_cache
 from tool_support import load
 
 from dew._cache import default_compilation_cache_dir, enable_compilation_cache
@@ -38,42 +37,25 @@ hypothesis.settings.register_profile("dew", derandomize=True, database=None, dea
                                      max_examples=50, print_blob=True)
 hypothesis.settings.load_profile("dew")
 
-# The suite compiles the same kernels every run, on both lanes, in every xdist
-# worker. XLA's persistent cache is keyed by the executable, so a second run
-# reuses the first one's compilations. DEW_TEST_NO_CACHE=1 measures the cold
-# cost; the numbers in docs/performance.md were taken with it set.
-_remote = None
-_cached = False
-if os.environ.get("DEW_TEST_NO_CACHE"):
-    # JAX's own switch, which a run's setup reads too (`dew._cache.persist_compilations`), for this
-    # process and the processes its tests start.
-    os.environ["JAX_ENABLE_COMPILATION_CACHE"] = "false"
-    jax.config.update("jax_enable_compilation_cache", val=False)
+# Ordinary suites share JAX's per-key cache. A cold yardstick starts each interpreter with a fresh
+# directory but can hit what the same process just compiled. Do not export its private directory.
+_accounting = None
+_cold = tempfile.TemporaryDirectory(prefix="dew-cold-jax-") if os.environ.get("DEW_TEST_NO_CACHE") else None
+if _cold is not None:
+    os.environ.pop("JAX_COMPILATION_CACHE_DIR", None)
+    os.environ["DEW_TEST_COLD_ROOT"] = _cold.name
+    os.environ["JAX_ENABLE_COMPILATION_CACHE"] = "true"
+    jax.config.update("jax_enable_compilation_cache", val=True)
+    _cache = _cold.name
 else:
     _cache = default_compilation_cache_dir()
-    if _cache:
-        # A worker that keeps bundles of the shared cache below writes a directory of its own, so the
-        # programs a bundle gains are that worker's whole writes, not another's half-written one; with no
-        # shared cache the workers share one, each reading what another compiled (2026-11-02: a URL with no
-        # token gave 16 workers 16 caches, 33 s a case against 4).
-        if os.environ.get("PYTEST_XDIST_WORKER") and remote_cache.requested():
-            _cache = os.path.join(_cache, os.environ["PYTEST_XDIST_WORKER"])
-        enable_compilation_cache(_cache)
-        # The processes its tests start (a checker run as a script, a CLI) compile into the same cache under
-        # the same settings, so their programs reach the shared bundles below and their next run is warm
-        # (2026-10-29, row 2323: tools/check_native_diffusion.py compiled cold each run, 139.6 s
-        # against 43.3 s warm), as JAX's own switch reaches them under DEW_TEST_NO_CACHE.
-        for _name in ("jax_compilation_cache_dir", "jax_persistent_cache_min_compile_time_secs",
-                      "jax_persistent_cache_min_entry_size_bytes", "jax_persistent_cache_enable_xla_caches"):
-            os.environ[_name.upper()] = str(getattr(jax.config, _name))
-        _cached = True
-
-
-
-def bundle(node) -> str:
-    """The shared cache's bundle of `node`'s test file in this execution partition (`remote_cache.bundle`)."""
-    return remote_cache.bundle(node.nodeid, node.config.getoption("ci_group", None),
-                               os.environ.get("PYTEST_XDIST_WORKER"))
+if _cache:
+    enable_compilation_cache(_cache)
+    for _name in ("jax_persistent_cache_min_compile_time_secs",
+                  "jax_persistent_cache_min_entry_size_bytes", "jax_persistent_cache_enable_xla_caches"):
+        os.environ[_name.upper()] = str(getattr(jax.config, _name))
+    if _cold is None:
+        os.environ["JAX_COMPILATION_CACHE_DIR"] = _cache
 
 
 def _marks_named(config) -> bool:
@@ -91,19 +73,15 @@ def pytest_configure(config):
     network-marked tests, which reach the Hub and a GPU node's memory and run on the network lane (`ci.py
     gpu-lane --network`), set aside, counted as deselected. So a plain `pytest tests/test_x.py`, or an armada
     map of it, grades what CI grades, never a real checkpoint's download on a container's disk (gpt-oss-20b's
-    filled one, 2026-10-31). A run that names its marks, an empty expression included, chooses. And a run that
-    runs tests installs the shared compilation cache, before its collection restores the first bundle."""
-    global _remote
+    filled one, 2026-10-31). A run that names its marks, an empty expression included, chooses."""
+    global _accounting
     if (artifacts := os.environ.get("ARMADA_ARTIFACTS")) and not config.option.collectonly:
         from compile_accounting import CompileAccounting
 
-        config.add_cleanup(CompileAccounting(Path(artifacts) / "pytest-compiles").finish)
+        _accounting = CompileAccounting(Path(artifacts) / "pytest-compiles")
+        config.add_cleanup(_accounting.finish)
     if not _marks_named(config):
         config.option.markexpr = load("invocation", "tools/armada").SELECTION[1]
-    # On armada, where each task's container starts cold, a cache the tasks share (its bundles keyed by the
-    # device, so installing it opens the backend): none for a collection that runs no test.
-    if _cached and not config.option.collectonly:
-        _remote = remote_cache.install_from_environment()
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -130,43 +108,17 @@ def pytest_runtest_logreport(report):
     apart_records.reported(report)
 
 
-def pytest_collectstart(collector):
-    """A module's bundle of the shared cache, restored as it is collected, before its tests run; none for a
-    collection that runs no test (`--collect-only`, ci.py's `collect`), which installs no shared cache
-    (`pytest_configure`) and compiles nothing a bundle holds (train 459: 6 GB of programs for 140 files none
-    of whose tests ran, 735 s of a 54 s collection)."""
-    if _remote is not None and isinstance(collector, pytest.Module):
-        _remote.opened(bundle(collector))
-
-
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_protocol(item, nextitem):
-    """Each file's programs join its bundle of the shared cache, written back after each run of its tests,
-    every program they used so far; where a shared cache is installed, each test's programs compiled from
-    its setup on (`remote_cache.RemoteCache.mark`) are counted at its teardown
-    (`pytest_runtest_teardown`)."""
-    if _remote is not None:
-        _remote.opened(bundle(item))
-        item.stash[_COMPILE_MARK] = _remote.mark()
-    yield
-    if _remote is not None and (nextitem is None or bundle(nextitem) != bundle(item)):
-        _remote.closed(bundle(item))
-
-
-_COMPILE_MARK = pytest.StashKey[tuple]()
+_COMPILE_MARK = pytest.StashKey[int]()
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_teardown(item, nextitem):
-    """A test's programs compiled that the shared cache did not hold, from its setup through its teardown, as
-    its JUnit property `compiled` (where known): a test that compiled ran cold, its seconds a cold run's,
-    which CI's durations record keeps apart (tools/armada/grading.py `compiled_cold`, row 7939). None is
-    recorded where no shared cache is installed, so a local run's JUnit is as it was."""
+    """Mark this case cold only for cache misses observed in this pytest process."""
     yield
-    if _remote is not None and (mark := item.stash.get(_COMPILE_MARK, None)) is not None:
-        compiled = _remote.compiled_since(mark)
-        if compiled:
-            item.user_properties.append(("compiled", compiled))
+    if _accounting is not None and (mark := item.stash.get(_COMPILE_MARK, None)) is not None:
+        missed = _accounting.misses() - mark
+        if missed > 0:
+            item.user_properties.append(("compiled", missed))
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -273,10 +225,6 @@ def pytest_runtest_makereport(item, call):
         item.user_properties.append(computed)
 
 
-def pytest_sessionfinish(session, exitstatus):
-    if _remote is not None:
-        _remote.drain()
-
 
 UNPREPARED_RUN = pytest.StashKey[list]()
 """This run's tests run unprepared (`compiled_ahead`, `truths_ahead.UNPREPARED`): their records, in the
@@ -289,8 +237,6 @@ AT_RUN_SITES = pytest.StashKey[list]()
 
 
 def pytest_terminal_summary(terminalreporter):
-    if _remote is not None:
-        terminalreporter.write_line(_remote.summary())
     # Each test run unprepared, with every reason it gave, where and why (`truths_ahead.reasoned`).
     for record in terminalreporter.config.stash.get(UNPREPARED_RUN, []):
         terminalreporter.write_line(f"unprepared, its sites compiled on its GPU: {record['test']}")
@@ -303,6 +249,8 @@ def pytest_terminal_summary(terminalreporter):
 
 
 def pytest_runtest_setup(item):
+    if _accounting is not None:
+        item.stash[_COMPILE_MARK] = _accounting.misses()
     marker = item.get_closest_marker("mesh")
     needed = marker.kwargs.get("devices", lane_environment.MESH_DEVICES) if marker else 0
     if jax.device_count() < needed:
