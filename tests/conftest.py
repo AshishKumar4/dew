@@ -45,7 +45,7 @@ if _cold is not None:
     os.environ.pop("JAX_COMPILATION_CACHE_DIR", None)
     os.environ["DEW_TEST_COLD_ROOT"] = _cold.name
     os.environ["JAX_ENABLE_COMPILATION_CACHE"] = "true"
-    jax.config.update("jax_enable_compilation_cache", True)
+    jax.config.update("jax_enable_compilation_cache", val=True)
     _cache = _cold.name
 else:
     _cache = default_compilation_cache_dir()

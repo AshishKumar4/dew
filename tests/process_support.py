@@ -92,7 +92,8 @@ class Primed:
                  "_sys.argv[1:] = _json.loads(_os.environ[_handed])\n")
         self._owned = contextlib.ExitStack()
         if options.get("cache_dir") is None and os.environ.get("DEW_TEST_NO_CACHE"):
-            options["cache_dir"] = self._owned.enter_context(tempfile.TemporaryDirectory(prefix="dew-cold-child-"))
+            cold = tempfile.TemporaryDirectory(prefix="dew-cold-child-")
+            options["cache_dir"] = self._owned.enter_context(cold)
         self._process = self._owned.enter_context(owned_group(
             [sys.executable, "-c", f"{prelude}\n{waits}{body}"], env=fresh_environment(**options),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))

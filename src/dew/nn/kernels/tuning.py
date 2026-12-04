@@ -1787,7 +1787,8 @@ def _store_entries(cache: dict[str, dict[str, _records.JSON]], key_field: str, v
             key = entry.get(key_field) if isinstance(entry, dict) else None
             if not isinstance(key, str) or key not in accepted:
                 kept.append(entry)
-            elif key_field == "certified" and _refuses(entry.get(value_field)) and not _refuses(accepted[key]):
+            elif (key_field == "certified" and _refuses(entry.get(value_field))
+                  and not _refuses(accepted[key])):
                 # Keep a concurrent enclosing executable's refusal over an earlier standalone success.
                 del accepted[key]
                 kept.append(entry)
@@ -1826,7 +1827,8 @@ def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled
     """`verdict` stored for the launch `key` names, its kernels assembled for `target` (`_verdicts_path`), as
     the picks are (`encoded`), one writer at a time, the file replaced whole."""
     payload = encoded(verdict)
-    selected = _store_entries(_VERDICTS, "certified", "verdict", target, _verdicts_path(target), {key: payload})[key]
+    held = _store_entries(_VERDICTS, "certified", "verdict", target, _verdicts_path(target), {key: payload})
+    selected = held[key]
     if selected is payload:
         return verdict
     retained = decoded(selected)
