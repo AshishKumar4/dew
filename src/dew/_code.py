@@ -463,12 +463,15 @@ def _snapshot() -> _Tree:
 
 
 def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ...]]:
-    """`closure(*roots)`, kept beside the compilation cache the verdicts it keys live in (`kept_beside`)
-    under the tree's digest (`whole_digest`), the Python that parsed it and the roots, so a later start of the
-    same tree reads it, walking nothing; one that does not name its roots, or names a module the tree has
-    not, is walked again. Where nothing is kept (a bucket's cache, a read-only home: `dew._cache.keep`), the
+    """`closure(*roots)`, kept beside the compilation cache the verdicts it keys live in (`kept_beside`),
+    or where `DEW_CODE_DIR` names (a directory many processes and machines share, as `DEW_DERIVED_DIR` is
+    the derivations'), under the walk's policy (`_policy`), the Python that parsed it and the roots, so a
+    later start of the same tree reads it, walking nothing: each read is held to the tree it finds, each
+    module's contents and each lookup the walk made (`_sound`), so any checkout's process reads any other's
+    record of the same files alike. One that does not name its roots, or names a module the tree has not,
+    is walked again. Where nothing is kept (a bucket's cache, a read-only home: `dew._cache.keep`), the
     walk's closure serves the process."""
-    directory = kept_beside("dew-code")
+    directory = kept_beside("dew-code", variable="DEW_CODE_DIR")
     if directory is None:
         return closure(*roots)
     named = hashlib.sha256(json.dumps([roots, _policy()]).encode()).hexdigest()[:16]
