@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import warnings
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Protocol, Self
 
@@ -241,6 +242,26 @@ FEASIBLE = 1e-6
 """The relative slack a solved level's bound keeps for the next (`_Program.level`): above HiGHS's primal
 feasibility tolerance (1e-7), below any price difference a level resolves (a millionth of its unit)."""
 
+ORACLE = {"mip_rel_gap": 0.0, "presolve": False, "parallel": False, "random_seed": 0}
+"""HiGHS's options for each solve (`_Program._least`): the exact optimum (no relative gap), no presolve
+(whose tightened rows refused a feasible program: a level held within its slack over pieces a millionth of
+its unit, a decode merge's priced by issue, FS-4132-ILP1), serial simplex and a fixed seed, so a solve is
+the same for the same program wherever it runs, and no time limit (HiGHS's default, none; its node and
+iteration limits, 2^31 - 1, end a solve short only as a status `_least` refuses). HiGHS's threads are its
+process's scheduler's, which a solve cannot set (one asking for a count other than the scheduler's is not
+run); its MIP's own parallel work (its clique table's) is deterministic."""
+
+
+def oracle() -> tuple:
+    """What a verdict of the oracle (`cheapest`'s `checked`) is a function of beside its program: SciPy's
+    and HiGHS's versions, the solve's options (`ORACLE`) and the slack a level keeps (`FEASIBLE`); a stored
+    derivation the oracle held is keyed by it (`dew.algebra.derive._held`)."""
+    import scipy
+    from scipy.optimize._highspy import _core
+
+    highs = (_core.HIGHS_VERSION_MAJOR, _core.HIGHS_VERSION_MINOR, _core.HIGHS_VERSION_PATCH)
+    return scipy.__version__, highs, tuple(sorted(ORACLE.items())), FEASIBLE
+
 
 class _Program:
     """The integer program over `nodes` (`solved`): its variables each node's choice, then each cyclic
@@ -332,12 +353,11 @@ class _Program:
         lower = np.asarray([low for _, low, _ in self.rows])
         upper = np.asarray([high for _, _, high in self.rows])
 
-        # HiGHS solves it without its presolve, whose tightened rows refused a feasible program: a level held
-        # within its slack over pieces a millionth of its unit (a decode merge's, priced by issue,
-        # FS-4132-ILP1).
-        optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality,
-                       bounds=(np.zeros(self.width), self.upper),
-                       options={"mip_rel_gap": 0.0, "presolve": False})
+        with warnings.catch_warnings():
+            # SciPy passes HiGHS's own options (`ORACLE`'s seed and parallelism) through, warning it does.
+            warnings.filterwarnings("ignore", "Unrecognized options detected", RuntimeWarning)
+            optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality,
+                           bounds=(np.zeros(self.width), self.upper), options=dict(ORACLE))
         if optimum.status == 2:
             raise ValueError(f"no DAG of the e-graph's nodes holds its root: {optimum.message}")
         if not optimum.success or optimum.x is None:
