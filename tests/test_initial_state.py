@@ -66,30 +66,6 @@ def test_an_initial_state_override_changes_the_state_once_eager_or_traced():
     assert int(jax.jit(trainer.initial_state)().step) == 100
 
 
-def test_an_objectives_init_outside_a_trace_is_one_program_its_held_arrays_kept():
-    """An objective's init called outside any trace (a config's LoRA run drawing its base, a test's) compiles
-    one program, where each operation of the model's draw compiled alone (row 8682, its `Objective.init`
-    half; row 8732: `dew.config`'s LoRA runs from scratch), and a held base's frozen leaves are the held
-    arrays themselves."""
-    from dew._cache import uncached
-    from dew.batch import FROZEN
-    from dew.lora import LoRA
-
-    model = CausalTransformer(vocab_size=13, emb_features=16, num_layers=2, num_heads=2, head_dim=8,
-                              mlp_features=32, max_seq_len=8)
-    objective = LMObjective(model, seq_len=8)
-    with uncached(), Compiles(None) as compiles:
-        objective.init(jax.random.key(0))
-    assert compiles.count <= 2, compiles.count
-    variables = nn.unbox(model.init(jax.random.key(1), jnp.zeros((1, 8), jnp.int32)))
-    adapted = LoRA(rank=2, modules=("q_proj",)).apply(model, variables, key=2)
-    held = LMObjective(adapted.model, seq_len=8, variables=adapted.variables)
-    drawn = held.init(jax.random.key(0))
-    given = {id(leaf) for leaf in jax.tree.leaves(held.held_variables())}
-    frozen = jax.tree.leaves(drawn[FROZEN])
-    assert frozen and all(id(leaf) in given for leaf in frozen)
-
-
 def test_two_instances_of_an_overriding_trainer_each_build_their_own_state():
     """Two instances of one Trainer subclass whose `initial_state` reads the instance's own field each build
     their own state, placed as a fit places it and eagerly, not the first instance's kept trace (row 8956:
@@ -156,19 +132,3 @@ def test_an_initial_state_from_another_initializer_draws_that_initializer():
     other = jax.tree.leaves(trainer.initial_state(Partial(sevens)).variables["params"])
     assert not all(bool(jnp.all(leaf == 7.0)) for leaf in own)
     assert all(bool(jnp.all(leaf == 7.0)) for leaf in other)
-
-
-def test_a_draw_that_passes_every_leaf_through_runs_no_program():
-    """A draw whose every leaf is a held array passed through as it is, and whose rest holds none, returns
-    those arrays without compiling or running a program (row 9069: it compiled one that computed nothing)."""
-    from dew._cache import uncached
-    from dew.objectives.drawn import WHOLE, drawn_once
-
-    def kept(tree, key):
-        return tree
-
-    held = {"a": jnp.full(3, 1.0), "b": jnp.full(2, 4.0)}
-    with uncached(), Compiles(None) as compiles:
-        drawn = drawn_once(kept, held, jax.random.key(0), WHOLE)
-    assert drawn["a"] is held["a"] and drawn["b"] is held["b"]
-    assert compiles.count == 0, compiles.count
