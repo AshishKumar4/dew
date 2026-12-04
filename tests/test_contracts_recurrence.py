@@ -317,51 +317,6 @@ CHECK1_SHARDS = {
         {"seeds": 8, "per_task": 4},
     "test_the_selective_scan_holds_its_orders_over_normal_draws[jvp-of-grad-scanned]":
         {"seeds": 8, "per_task": 4},
-    "test_the_template_rule_holds_its_orders_over_normal_draws[primal-and-jvp]": {"seeds": 8, "per_task": 4},
-    "test_the_template_rule_holds_its_orders_over_normal_draws[vjp]": {"seeds": 8, "per_task": 4},
-    "test_the_template_rule_holds_its_orders_over_normal_draws[jvp-of-grad]": {"seeds": 8, "per_task": 4},
-    "test_the_template_rule_holds_its_orders_over_normal_draws[second-jvp]": {"seeds": 8, "per_task": 4},
-    "test_the_template_rule_holds_its_orders_over_normal_draws[grad-of-grad]": {"seeds": 8, "per_task": 4},
-    "test_the_template_rule_holds_its_orders_over_normal_draws[jvp-of-grad-remat]":
-        {"seeds": 8, "per_task": 4},
-    "test_the_template_rule_holds_its_orders_over_normal_draws[second-jvp-remat]":
-        {"seeds": 8, "per_task": 4},
-    "test_the_template_rule_holds_its_orders_over_normal_draws[jvp-of-grad-nested-jit]":
-        {"seeds": 8, "per_task": 4},
-    "test_the_template_rule_holds_its_orders_over_normal_draws[jvp-of-grad-scanned]":
-        {"seeds": 8, "per_task": 4},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[gated_delta-first-orders]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[gated_delta-jvp-of-grad]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[gated_delta-second-jvp]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[gated_delta-grad-of-grad]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[gated_delta-jvp-of-grad-remat]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[gated_delta-second-jvp-remat]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[gated_delta-jvp-of-grad-nested-jit]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[gated_delta-jvp-of-grad-scanned]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[kimi_delta-first-orders]":
-        {"seeds": 8, "per_task": 8},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[kimi_delta-jvp-of-grad]":
-        {"seeds": 8, "per_task": 2},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[kimi_delta-second-jvp]":
-        {"seeds": 8, "per_task": 2},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[kimi_delta-grad-of-grad]":
-        {"seeds": 8, "per_task": 2},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[kimi_delta-jvp-of-grad-remat]":
-        {"seeds": 8, "per_task": 2},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[kimi_delta-second-jvp-remat]":
-        {"seeds": 8, "per_task": 2},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[kimi_delta-jvp-of-grad-nested-jit]":
-        {"seeds": 8, "per_task": 2},
-    "test_the_derived_delta_rule_chunks_hold_their_orders_over_normal_draws[kimi_delta-jvp-of-grad-scanned]":
-        {"seeds": 8, "per_task": 2},
 }
 """The selective scan's normal-draw sites, an order set each (`ORDER_SETS`), by node id, a literal the CI plan
 reads as it reads a mark's (tools/armada/ci.py): a map task compiles a set's programs once for its draws (an
