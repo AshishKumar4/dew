@@ -670,7 +670,7 @@ def the_attention_forms_a_run_names_reach_its_step(tmp_path):
     the rate times the gradient's sign, and the whole gradient's norm agreed to float32's last bit on an
     H100 while a third of the parameters' summaries parted (ledger 3153, TR-3153-forms-probe2). A CPU
     multiplies fp32 one way in both, so only a GPU tells them apart."""
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
     from dew.training import Inspection, LocalTracker
 
     run = lm(tmp_path, drawn=False)

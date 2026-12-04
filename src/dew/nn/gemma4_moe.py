@@ -31,7 +31,8 @@ from dew.nn.moe import (
     weighs_one,
 )
 from dew.nn.norms import RMSNorm
-from dew.nn.precision import at_least_fp32, float32_dot_general, projection_role
+from dew.nn.numerics import projection_role
+from dew.nn.precision import at_least_fp32, float32_dot_general
 from dew.nn.protocols import Routes
 from dew.nn.sharding import declared
 

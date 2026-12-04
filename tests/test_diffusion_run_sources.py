@@ -30,7 +30,7 @@ from dew.inference import TextToImage
 from dew.inputs import TextCondition
 from dew.nn.backbones.dit import SimpleDiT
 from dew.nn.backbones.flux import FluxTransformer
-from dew.nn.precision import Dtypes, Numerics
+from dew.nn.numerics import Dtypes, Numerics
 from dew.objectives import Step
 from dew.objectives.diffusion import Alignment, DiffusionObjective
 from dew.objectives.diffusion.end_to_end import AUTOENCODER, LATENT_STATS, TUNED_WEIGHTS, EndToEnd

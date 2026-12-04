@@ -259,7 +259,7 @@ def test_a_phased_runs_later_phase_is_compiled_off_its_loop(monkeypatch, tmp_pat
 
     from dew.checkpoints import Checkpoints
     from dew.nn.kernels import generation
-    from dew.nn.precision import Numerics
+    from dew.nn.numerics import Numerics
 
     free(monkeypatch, LIMIT)
     tokens, _ = phased_draw(0)
