@@ -516,6 +516,30 @@ class FileBody:
         return self.read()
 
 
+def _path_of_key(key: str) -> Path:
+    """Map the Worker's allowed keys injectively to bounded POSIX components.
+    '%' and '+' are not in r2.json's alphabet. '/' is a key separator; a literal
+    '.' component and a directory named '*.v' must not alias internal storage."""
+    parts=[]
+    for part in key.split('/'):
+        if not part or part=='..':raise ValueError(f'invalid object key: {key!r}')
+        part='%dot' if part=='.' else part[:-2]+'%v' if part.endswith(VERSIONS) else part
+        while len(part)>200:
+            parts.append('+'+part[:200]);part=part[200:]
+        parts.append(part)
+    return Path(*parts)
+
+
+def _key_of_path(path: Path) -> str:
+    parts=[];leading=''
+    for part in path.parts:
+        if part.startswith('+'):
+            leading+=part[1:];continue
+        part=leading+part;leading=''
+        parts.append('.' if part=='%dot' else part[:-2]+VERSIONS if part.endswith('%v') else part)
+    return '/'.join(parts)
+
+
 @dataclass(frozen=True)
 class FileStore:
     """The store rooted at `root`, a directory every node shares. Immutable, so threads share one."""
@@ -523,7 +547,8 @@ class FileStore:
     root: Path
 
     def versions(self, key: str) -> Path:
-        return self.root / f"{key}{VERSIONS}"
+        path=self.root/_path_of_key(key)
+        return path.with_name(path.name+VERSIONS)
 
     def newest(self, key: str) -> int:
         """The newest version of `key`, 0 where it has none. A key with no directory yet is given one, empty
@@ -537,16 +562,20 @@ class FileStore:
             names = os.listdir(self.versions(key))
         return max((int(name) for name in names if name.isdigit()), default=0)
 
-    def read(self, key: str) -> tuple[int, bytes | None]:
+    def current(self,key: str) -> tuple[int, Path, int]:
+        version=self.newest(key)
+        path=self.versions(key)/f'{version:0{WIDTH}d}'
+        return version,path,path.stat().st_size if version else 0
+
+    def read(self,key: str,limit: int=MAX_BYTES) -> tuple[int,bytes | None]:
         for _ in range(TRIES):
-            version = self.newest(key)
-            if not version:
-                return 0, None
-            path = self.versions(key) / f"{version:0{WIDTH}d}"
-            data = path.read_bytes()
-            if data or self.newest(key) == version:
-                return version, data or None
-        raise Unavailable(f"{key}: its versions changed under every read")
+            version,path,size=self.current(key)
+            if not size:return version,None
+            if size>limit:raise ValueError(f'GET {key}: {size} bytes, past the {limit} read')
+            data=path.read_bytes()
+            if data:return version,data
+            # A newer writer replaced this past version with a tombstone between stat and open.
+        raise Unavailable(f'{key}: its versions changed under every read')
 
     def linked(self, key: str, version: int, body: bytes) -> bool:
         """`body` made version `version` of `key` where that version is free (`os.link`, which fails where
@@ -580,29 +609,33 @@ class FileStore:
         given = {name.lower(): value for name, value in headers.items()}
         if "if-match" in given:
             after = int(given["if-match"].strip('"'))
-            version, current = self.read(key)
-            if current is None or version != after or not self.linked(key, after + 1, body):
+            version,_,size=self.current(key)
+            if not size or version != after or not self.linked(key,after+1,body):
                 raise Conflict(f"{key}: not at version {after}")
             return
         if given.get("if-none-match") == "*":
-            version, current = self.read(key)
-            if current is not None or not self.linked(key, version + 1, body):
+            version,_,size=self.current(key)
+            if size or not self.linked(key,version+1,body):
                 raise Conflict(f"{key}: written already")
             return
         for _ in range(TRIES):
-            if self.linked(key, self.newest(key) + 1, body):
+            version,_,size=self.current(key)
+            if not body and not size:return
+            if self.linked(key,version+1,body):
                 return
         raise Unavailable(f"{key}: every version it reached was taken")
 
     def listed(self, prefix: str) -> list[str]:
         """Every key under `prefix` (a string's prefix, as the Worker's listing takes it), without it,
         sorted."""
-        base = self.root / prefix.rpartition("/")[0] if "/" in prefix else self.root
+        directory,_,_=prefix.rpartition('/')
+        base=self.root/_path_of_key(directory) if directory else self.root
         found = []
         for directory, names, _ in os.walk(base):
             for name in list(names):
                 if name.endswith(VERSIONS):
-                    key = os.path.relpath(Path(directory) / name, self.root)[:-len(VERSIONS)]
+                    relative=Path(directory).relative_to(self.root)/name[:-len(VERSIONS)]
+                    key=_key_of_path(relative)
                     # A directory a reader made (`newest`) holds no version: no key.
                     versions = Path(directory) / name
                     latest = max((n for n in os.listdir(versions) if n.isdigit()), default=None)
@@ -629,15 +662,17 @@ class FileStore:
         try:
             if method == "GET" and not key and query and "list" in query:
                 page = json.dumps({"keys": self.listed(query["list"]), "cursor": None}).encode()
-                yield Reply(200, {}, FileBody(page, len(page), "a listing"))
-            elif method in ("GET", "HEAD"):
-                version, data = self.read(key)
+                yield Reply(200, {}, FileBody(page, limit, "a listing"))
+            elif method=='HEAD':
+                version,_,size=self.current(key)
+                yield Reply(200,{'ETag':f'"{version}"','Content-Length':str(size)},None) if size else Reply(404,{},None)
+            elif method=='GET':
+                version, data = self.read(key,limit)
                 if data is None:
                     yield Reply(404, {}, None)
                 else:
                     tag = {"ETag": f'"{version}"', "Content-Length": str(len(data))}
-                    read = None if method == "HEAD" else FileBody(data, limit, f"GET {key}")
-                    yield Reply(200, tag, read)
+                    yield Reply(200,tag,FileBody(data,limit,f'GET {key}'))
             elif method == "PUT":
                 self.written(key, body or b"", headers or {})
                 yield Reply(200, {}, None)

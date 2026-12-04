@@ -1,4 +1,4 @@
-"""The CI store on a shared filesystem (tools/armada/file_store.py): the R2 Worker's contract over files, and
+"""The CI store on a shared filesystem (tools/armada/r2.py): the Worker's contract over files, and
 the compare-and-swap records.py's epochs rest on, under writers racing in separate processes."""
 
 import json
@@ -92,6 +92,15 @@ def test_racing_writers_in_separate_processes_lose_no_swap_and_take_no_version_t
     kept = os.listdir(directory)
     assert len([name for name in kept if name.isdigit() and (directory / name).stat().st_size]) <= 2
     assert not [name for name in kept if name.startswith(".")]
+
+
+def test_long_keys_and_literal_path_components_round_trip_without_aliasing(tmp_path):
+    store=FileStore(tmp_path)
+    keys=['a/b','a/./b','a.v/b','a/'+'x'*300]
+    for k in keys:store.put(k,k.encode())
+    assert sorted(store.keys(''))==sorted(keys)
+    assert sorted(store.keys('a/'))==sorted(k[2:] for k in keys if k.startswith('a/'))
+    for k in keys:assert store.get(k)==k.encode()
 
 
 def test_an_old_etag_never_matches_after_delete_and_recreate(tmp_path):
