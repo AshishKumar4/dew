@@ -55,11 +55,11 @@ jobs:
           set -euo pipefail
           while true; do
             # GitHub returns newest first. Never accept an older success over a newer red.
-            receipt=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100" \
-              --jq '[.[] | select(.context == "land-queue" and .creator.login == "AshishKumar4")][0] // {}')
-            case $(jq -r '.state // "pending"' <<< "$receipt") in
-              success) jq '{id, state, created_at, description}' <<< "$receipt"; exit 0 ;;
-              failure|error) jq '{id, state, created_at, description}' <<< "$receipt"; exit 1 ;;
+            state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100" |
+              python3 -c 'import json,sys; print(next((s["state"] for s in json.load(sys.stdin) if s["context"]=="land-queue" and s["creator"]["login"]=="AshishKumar4"), "pending"))')
+            case "$state" in
+              success) printf '%s: %s\n' "$GITHUB_SHA" "$state"; exit 0 ;;
+              failure|error) printf '%s: %s\n' "$GITHUB_SHA" "$state"; exit 1 ;;
             esac
             sleep 30
           done
