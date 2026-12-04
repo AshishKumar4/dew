@@ -337,8 +337,8 @@ def draws_of(mark: Mark, per_task: int | None = None, weighed_per_task: int | No
     return spans + [(start, min(start + weighed, end)) for start in range(mark.units, end, weighed)]
 
 
-def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace: float = 1.0
-              ) -> list[tuple[int, int]]:
+def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace: float = 1.0,
+              ceiling: float | None = None) -> list[tuple[int, int]]:
     """The spans of a site's map tasks (`draws_of`'s stages): its declared per_task each until its measured
     cost (`site_rate`, the unweighted check's and the weighed check's apart, `rates` by whether weighed) is
     told, then as many units as fit `SITE_TARGETS` of `target` past its setup by each unit's own measured
@@ -349,8 +349,9 @@ def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace
     rest 54 to 83 s, and a cut at their median rate was capped by hand), and none is cut down to one target,
     each task paying the site's setup again. Its tasks' spans are among what the cost measures, so a cut
     converges on the one that fills them. A cut that would pass what its judges' job takes (`MAX_INPUTS`, the
-    two kinds' tasks together) keeps the finest within it, its tasks at least so many units each."""
-    most = target * SITE_TARGETS
+    two kinds' tasks together) keeps the finest within it, its tasks at least so many units each. No task
+    fills more than `ceiling` seconds, where given (the wall cap's budget, planning.py's `wall_budget`)."""
+    most = target * SITE_TARGETS if ceiling is None else min(target * SITE_TARGETS, ceiling)
     stages = [(start, stop, False) for start, stop in stages_of(mark)]
     stages += [(mark.units, mark.units + mark.weighed, True)] if mark.weighed else []
 

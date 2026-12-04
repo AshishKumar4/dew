@@ -317,7 +317,7 @@ def site_classes(python: str, name: str, test: str) -> list[str]:
 
 def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                  kept: Mapping[tuple[str, str], str], timings: dict, target: float,
-                 eager: Container[tuple[str, str]] = ()) -> list[dict]:
+                 eager: Container[tuple[str, str]] = (), ceiling: float | None = None) -> list[dict]:
     """The plan's entries for each site of `marked` (`sites`, by its file) under `python`: a map task each
     `per_task` of its units, or as many as two of `target` hold once their rate is told (`cut_draws`,
     `costs.slowest`), which runs its test over them alone, records their draws among its artifacts and judges
@@ -335,7 +335,8 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     only where its judge asks for them, but a site of `eager` (its judge's last run needed them,
     `eager_sites`), whose later tasks, its second stage's and its weighed check's alike, run in the first wave
     beside its first stage's: its judge reads each stage's seeds alone (`_staged` slices them), so its verdict
-    is the one it reaches asking, and it asks for nothing its pool holds."""
+    is the one it reaches asking, and it asks for nothing its pool holds. No map task holds more work than
+    `ceiling` seconds (`wall_budget`), where given."""
     measured = timings.get("rows", {})
     pace = ci.costs.slowest(timings.get("files", {}))
     print(f"plan: {python}: the slowest serving CPU class at {pace:.2f}x (`costs.slowest`)", file=sys.stderr)
@@ -347,7 +348,7 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
             mark = held[test]
             rates = {weighed: ci.site_rate(python, name, test, mark, timings, weighed=weighed)
                      for weighed in (False, True)}
-            spans = ci.costs.cut_draws(mark, rates, target, pace)
+            spans = ci.costs.cut_draws(mark, rates, target, pace, ceiling)
             maps = []
             for start, stop in spans:
                 group = f"{test}.draws-{start}-{stop}"
@@ -383,6 +384,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     # What every entry carries to its task (.armada.json's command): the cache's policy, the census, and
     # main's commit, which a task's checkout cannot find (`mainline`).
     stamped = {"cache": cache, "census": "1" if census else "0", "main": ci.mainline() or ""}
+    budget = wall_budget(cache)
     every = ci.test_files()
     # Every file's check-1 sites its marks shard, refused where one site's map tasks outnumber what its
     # judges' job takes (`refused_sites`).
@@ -406,9 +408,10 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         # Each file's rows: a file heavier than the target runs as the groups it is cut into, each a row of
         # its own; a file one group holds runs whole, alone, under its own row.
         groups: dict[str, list[tuple[str, float]]] = {}
+        held = min(target, budget)
         for name, seconds in timed.items():
-            if seconds is not None and seconds > target:
-                cut = ci.cuts.weighed(ci.session, recorded.get(name, []), seconds, target,
+            if seconds is not None and seconds > held:
+                cut = ci.cuts.weighed(ci.session, recorded.get(name, []), seconds, held,
                                       ci.measured_cut(timings, python, name), stored.get(name, ()))
                 groups[name] = [(f"{group}/{len(cut)}" if len(cut) > 1 else "", weight)
                                 for group, weight in enumerate(cut, start=1)]
@@ -452,7 +455,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                   if seconds is None and (name, "") not in found]
         tasks += [([(name, group)], weight) for name, cut in groups.items() for group, weight in cut
                   if (name, group) not in found]
-        tasks += light_tasks(timed, groups, found, target)
+        tasks += light_tasks(timed, groups, found, min(target, budget))
         for index, (held_rows, weight) in enumerate(tasks, start=1):
             # A kept row says where its green run is kept, and its group where it has one (`kept_of`); a task
             # of one file's group runs that group (`split`).
@@ -472,7 +475,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                                         if (name, test) not in found])
         entries += [{**entry, "weight": entry["weight"] + (ci.COLD_SECONDS if cache != "on" else 0.0),
                      **stamped}
-                    for entry in ci.site_entries(python, marked, found, timings, target, eager)]
+                    for entry in ci.site_entries(python, marked, found, timings, target, eager, budget)]
         # The GPU tier's files prepared dry on the floor Python's CPU (`prepare_entries`), beside its rows,
         # apart from what reach and the census read, each task on a `PREPARE_SIZE` container.
         if python == ci.PYTHONS[0] and not census:
@@ -482,24 +485,43 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     # What the newest Python runs no test of, it imports (`COLLECT`): on a pushed run, every file but its own.
     rest = [] if census else [name for name in every if name not in ci.NEWEST_FILES]
     collecting = ci.collect_entries(rest, timings, target)
-    return ci.keyed([ci.session.sized(entry, heavy)
-                     for entry in entries + [{**entry, **stamped} for entry in collecting]])
+    planned = entries + [{**entry, **stamped} for entry in collecting]
+    # What the plan cannot hold within the cap: a file timed past it alone and not cut, a site's unit, a
+    # dry prepare's group; named, so its owner cuts it.
+    over = sorted((round(entry["weight"]), entry["name"]) for entry in planned
+                  if entry["weight"] > ci.session.WALL_CAP * ci.session.WALL_FILL)
+    if over:
+        cap = ci.session.WALL_CAP
+        print(f"plan: {len(over)} tasks weighed past {ci.session.WALL_FILL:.0%} of the {cap:.0f} s cap: "
+              + json.dumps(over[-25:]), file=sys.stderr)
+    return ci.keyed([ci.session.sized(entry, heavy) for entry in planned])
+
+
+def wall_budget(cache: str) -> float:
+    """The seconds of work one task of a plan under the test cache's policy `cache` holds: `WALL_FILL` of the
+    wall cap (`session.WALL_CAP`), less what a cold task adds to its estimate (`COLD_SECONDS`) where the
+    policy is off or cold."""
+    return ci.session.WALL_CAP * ci.session.WALL_FILL - (ci.COLD_SECONDS if cache != "on" else 0.0)
 
 
 def light_tasks(timed: Mapping[str, float | None], groups: Mapping[str, object],
                 found: Mapping[tuple[str, str], object],
                 target: float) -> list[tuple[list[tuple[str, str]], float]]:
     """The plan's tasks of the files lighter than `target` it runs whole and keeps no row of (`plan`): packed
-    into as few tasks as their seconds fill at `target` each (`packed`), the files `APART` marks in tasks of
-    their own, each task's rows and weight."""
+    into the fewest tasks of at most `target` seconds each (`packed`, more tasks where the fewest their
+    seconds fill would put one past it: train 1632's cold suite packed eleven files into a task weighed under
+    600 s that ran 1,320 s), the files `APART` marks in tasks of their own, each task's rows and weight."""
     light = {name: seconds for name, seconds in timed.items()
              if seconds is not None and name not in groups and (name, "") not in found}
     apart = {name for name in light if ci.APART.search(Path(name).read_text())}
     tasks = []
     for family in (sorted(set(light) - apart), sorted(apart)):
-        count = max(math.ceil(sum(light[name] for name in family) / target), 1)
+        weights = {name: light[name] for name in family}
+        count = max(math.ceil(sum(weights.values()) / target), 1)
+        while count < len(family) and max(held for held, _ in ci.packed(weights, count)) > target:
+            count += 1
         tasks += [([(name, "") for name in names], held)
-                  for held, names in ci.packed({name: light[name] for name in family}, count) if names]
+                  for held, names in ci.packed(weights, count) if names]
     return tasks
 
 
