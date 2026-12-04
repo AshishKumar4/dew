@@ -436,23 +436,23 @@ packing = _sibling("packing")
     packing.packed, packing.PLACED, packing.PLACED_FILES, packing.policy, packing.same_code,
     packing.at_commit, packing.borrowed)
 planning = _sibling("planning")
-(CLASSES, pinned_classes, reusable, eager_sites, green_record, reused_classes, reused, fresh, LATER_JUDGED,
+(CLASSES, pinned_classes, reusable, stopped_sites, green_record, reused_classes, reused, fresh, STOPPED,
  rate, site_rate, site_costs, site_classes, site_entries, plan, keyed, collect_entries, KEPT_UNFOUND,
  stale_row, unbaselined, stale_cost, sited, afforded, collect) = (
-    planning.CLASSES, planning.pinned_classes, planning.reusable, planning.eager_sites,
+    planning.CLASSES, planning.pinned_classes, planning.reusable, planning.stopped_sites,
     planning.green_record, planning.reused_classes, planning.reused, planning.fresh,
-    planning.LATER_JUDGED, planning.rate, planning.site_rate, planning.site_costs, planning.site_classes,
+    planning.STOPPED, planning.rate, planning.site_rate, planning.site_costs, planning.site_classes,
     planning.site_entries, planning.plan, planning.keyed, planning.collect_entries, planning.KEPT_UNFOUND,
     planning.stale_row,
     planning.unbaselined, planning.stale_cost, planning.sited, planning.afforded, planning.collect)
 running = _sibling("running")
-(targeted, task, told, TOLD_LINES, split_site, site_child, site_environment, asked, later_file, later_judged,
+(targeted, task, told, TOLD_LINES, split_site, site_child, site_environment, asked, later_file, stopped,
  stages_file, reused_rows, SIDECARS, task_files, ran_pytest, evidence_name, watched_pytest, unrun, unstarted,
  epochs_first, Processes, RECORDS, PLAIN_RECYCLE_AT, ran_in_processes, graded_across, row_tests, tested,
  kept_records, INTERRUPTED, task_environment, reported_cases, read_json, read_text, untracked, restored) = (
     running.targeted, running.task, running.told, running.TOLD_LINES, running.split_site, running.site_child,
     running.site_environment,
-    running.asked, running.later_file, running.later_judged, running.stages_file, running.reused_rows,
+    running.asked, running.later_file, running.stopped, running.stages_file, running.reused_rows,
     running.SIDECARS, running.task_files, running.ran_pytest, running.evidence_name,
     running.watched_pytest, running.unrun, running.unstarted, running.epochs_first, running.Processes,
     running.RECORDS, running.PLAIN_RECYCLE_AT, running.ran_in_processes, running.graded_across,
