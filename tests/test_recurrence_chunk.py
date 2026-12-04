@@ -1027,6 +1027,29 @@ def test_a_rated_decay_is_its_log_decay():
                     truth_fn=functools.partial(decayed, WHOLE, launch=recurrence.step_reference))
 
 
+def test_xla_ssd_does_not_spread_an_overflowing_memory_cotangent():
+    hooks = recurrence.Hooks(decay='scalar', rated=True, delta=False)
+    zeros = jnp.zeros((1, 64, 1, 16), jnp.float32)
+    query = zeros.at[0, (0, 8), 0, 8].set(1.0)
+    state = jnp.zeros((1, 1, 16, 16), jnp.float32)
+    operands = Chunk(query, zeros, zeros, beta=jnp.zeros((1, 64, 1), jnp.float32),
+                     rate=-jnp.ones((1,), jnp.float32), state=state)
+    big = np.float32(2.0 ** 127)
+    d_out = zeros.at[0, 0, 0, 0].set(-big).at[0, 8, 0, 0].set(big)
+    d_final = state.at[0, 0, 8, 0].set(big)
+
+    def loss(memory):
+        out, final = chunk_on('xla', hooks, dataclasses.replace(operands, state=memory), chunk_size=64)
+        return jnp.sum(out * d_out) + jnp.sum(final * d_final)
+
+    gradient = np.asarray(jax.jit(jax.grad(loss))(state))[0, 0]
+    expected = np.zeros_like(gradient)
+    expected[8, 0] = gradient[8, 0]
+    np.testing.assert_array_equal(gradient, expected)
+    # The reverse scan may overflow before the opposite read cotangent cancels the extra contribution.
+    assert gradient[8, 0] in (big, np.inf)
+
+
 def test_a_value_read_by_the_write_and_the_skip_rounds_its_gradient_once():
     """A 16-bit value both the recurrence writes and the skip adds (`D v`), their value gradients nearly
     cancelling (`D` near -1 against a write gate near 1): its gradient sums both in the working precision and
