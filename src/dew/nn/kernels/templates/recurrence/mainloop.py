@@ -637,10 +637,10 @@ def stacks_parts(family) -> bool:
     attention call's keys); not an A100's cp.async pipeline (a step's block in one copy) nor a tcgen05 pair's
     (each CTA its half of a block). An fp32 call's accurate output held about 40 barriers a part each, whose
     addresses spilled its producer's drain on an H100 (row 15347)."""
-    from dew.nn.kernels.templates import ring_family
+    from dew.nn.kernels.templates import mosaic_sm100, ring_family
 
-    topology = getattr(family, "topology", None)
-    return isinstance(family, ring_family.RingFamily) and not getattr(topology, "paired", False)
+    paired = isinstance(family, mosaic_sm100.Tcgen05Rings) and family.topology.paired
+    return isinstance(family, ring_family.RingFamily) and not paired
 
 
 def stream_names(name: str, operand: "Operand") -> tuple[str, ...]:
@@ -716,7 +716,7 @@ def stream_views(index_map=None, /, **parted) -> dict:
     index = _down if index_map is None else index_map
     found = {}
     for name, views in parted.items():
-        if getattr(views, "stacked", False):
+        if isinstance(views, PartViews) and views.stacked:
             # A stacked operand's parts one stream, a copy a part (`rings.Pieces`, `stream_blocks`).
             found[part_names(name, 1)[0]] = (rings.Pieces(views), index)
         else:
@@ -1106,7 +1106,8 @@ def shared_allocation(call: Call, blocks: dict, staging: tuple, landing: dict, *
 
     def copies(streams: dict) -> dict:
         # A stacked operand's stream takes a copy a part (`Block`), each its own on the stage's full barrier.
-        return {name: block.copies for name, block in streams.items() if getattr(block, "copies", 1) > 1}
+        return {name: block.copies for name, block in streams.items()
+                if isinstance(block, Block) and block.copies > 1}
 
     def allocations(depth: int) -> dict:
         opened = {"walked": family.streams(blocks, depth, consumers, swizzles=swizzles,
@@ -1257,7 +1258,8 @@ def _product_widths(blocks: dict, staging: tuple, chunk: int) -> tuple[int, ...]
     product's right operand, as it is or transposed), the chunk's or a sub-chunk's (`algebra.SUB`, the
     factored pairs' sub-chunk blocks), one a tensor instruction issues (16 to 256 columns, whole 16s)."""
     # A stacked operand's block a part's tile its copies' each (`Block`), the tile a product takes.
-    shapes = [(block[0][0] // getattr(block, "copies", 1), *block[0][1:]) for block in blocks.values()]
+    shapes = [(block[0][0] // (block.copies if isinstance(block, Block) else 1), *block[0][1:])
+              for block in blocks.values()]
     shapes += [leaf.shape for leaf in jax.tree.leaves(staging) if hasattr(leaf, "shape")]
     found = {chunk, algebra.SUB, *(extent for shape in shapes if len(shape) >= 2 for extent in shape[-2:])}
     return tuple(sorted(width for width in found if 16 <= width <= 256 and width % 16 == 0))
