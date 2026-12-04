@@ -25,6 +25,12 @@ def skewed(x):
     return softplus_sum(x)
 
 
+@skewed.defjvp
+def _skewed_jvp(primals, tangents):
+    (x,), (t,) = primals, tangents
+    return skewed(x), jnp.sum(jax.nn.sigmoid(x) * t, axis=-1) * 1.01
+
+
 def draw(seed):
     rng = np.random.default_rng([4514, seed])
     x, t = (jnp.asarray(rng.standard_normal((6, 32)), jnp.float32) for _ in range(2))
