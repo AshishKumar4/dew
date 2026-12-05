@@ -647,9 +647,11 @@ class MosaicForward(_Mainloop[Tiles]):
         neither and the step's weights carried across it fit the consumers' registers: an H100's derived 64 x
         128 at width 128 defers, faster than taking turns alone (M-NA-91: 1.26 and 1.20 FA3's time against
         1.35 and 1.33, causal and full); its 64 x 256 at width 64 holds two weights tiles and its logits
-        beside its sums, past 240 (ptxas spilled 192 bytes), and does not."""
+        beside its sums, past 240 (ptxas spilled 192 bytes), and does not. A call its spans bound
+        (`KeySpans.form` "spans") does not either: a query tile of it may walk no key tile (a block of its
+        padding rows), which a deferring walk cannot (`_defers_beyond_its_walks`)."""
         if (config.ahead is not None or config.natural_form or scopes_products(family)
-                or ba.arguments.get("drop") is not None):
+                or ba.arguments.get("drop") is not None or self.form == "spans"):
             return config
         if ring_stages(family, config, self.keys) < 3:
             # Its values' slot is held a step longer: two slots left the ring refilling behind the walk (a
@@ -697,6 +699,8 @@ class MosaicForward(_Mainloop[Tiles]):
         # already read the step before (`rings.Slots`' `following`): its program raises as it traces (a B200's
         # in-key forward priced tcgen05.chunks at 64 x 64 on two consumers as a rewalk's candidate and raised,
         # where its derivation offered it none to price before row 6216).
+        if self._defers_beyond_its_walks(family, config):
+            return False
         if self.reads_key_slot(family) and self._ahead(ba, config, target):
             return False
         if not super().legal(ba, config, target):
@@ -1297,6 +1301,15 @@ class MosaicForward(_Mainloop[Tiles]):
     def tmem_columns(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> int:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         return family.product_columns(self._products(ba, config, target))
+
+    def _defers_beyond_its_walks(self, family: mosaic.Family, config: Tiles) -> bool:
+        """Whether `config` defers its register family's weighted values (`Tiles.ahead`,
+        `attention_mosaic_deferred`) on a call its spans bound (`KeySpans.form` "spans"), where a query tile
+        may walk no key tile: a deferring walk issues its last step's product from the drain, unguarded,
+        which on a walk of no step reads a values slot no step loaded (`RingFamily._walked`: a deferring
+        walk takes a step). Row 13687: row 3171's packed call on an H100, its last query tile all padding,
+        read NaN there on every seed (40 of 40), the reference zero."""
+        return config.ahead is True and not scopes_products(family) and self.form == "spans"
 
     def _ahead(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
         """Whether the launch at `config` issues its logits a step ahead of their read (`logits_ahead`)."""
