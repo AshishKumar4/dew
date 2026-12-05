@@ -594,6 +594,42 @@ def test_a_heavy_site_cut_to_units_alone_keeps_its_told_rate_and_its_cut(ci):
     assert cut(ci.costs.kept_told("site", alone, {})) == [(0, 4)]
 
 
+def test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_count_only_by_its_cold_rate(ci):
+    """A site whose draws read the algebra's stored derivations (map_judge's `stored_hits` and
+    `stored_misses`) draws past its mark's declared count only by what a unit cost cold (`Cost.cold`): train
+    1633 cut test_algebra_laws' forward units 0 to 50 into one task by its last run's warm 13 s a unit, 671 s,
+    and drew them cold at 28 to 32 s under a change that keyed the store afresh, 1,594 CPU-s. Told cold once,
+    the rate is kept through the warm runs after it (`costs.kept_cold`); a site whose draws read no stored
+    derivation is cut by its rate as before."""
+    def drawn(task: tuple[int, int], draws: float, hits: int, misses: int) -> dict:
+        return {"task_start": task[0], "task_stop": task[1], "before": 7.4, "draws": draws,
+                "stored_hits": hits, "stored_misses": misses}
+
+    def timed(draws: float, hits: int, misses: int) -> dict[str, float]:
+        return ci.costs.timed("site", [drawn((start, start + 3), draws, hits, misses)
+                                       for start in range(0, 60, 3)], units=60)
+
+    mark = ci.costs.Mark(units=60, per_task=3, line=1, timed=60)
+
+    def cut(timings: dict[str, float]) -> list[tuple[int, int]]:
+        cost = ci.costs.recorded("site", timings, weighed=False)
+        return ci.costs.cut_draws(mark, {False: cost, True: None}, 480.0, 1.0, 675.0)
+
+    # Its tasks of three drawn warm, every lookup read from the store: 13.3 s a unit.
+    warm = timed(40.0, 120, 0)
+    assert cut(warm) == ci.costs.evenly(0, 60, 3)
+    # The same rate where the draws read no stored derivation: train 1633's cut, as before.
+    assert cut(timed(40.0, 0, 0)) == [(0, 50), (50, 60)]
+    # Drawn cold, most lookups derived afresh (a task beside it on the node wrote some it read): cut by that
+    # rate, past the declared count, each task within the budget at it.
+    cold = timed(84.0, 10, 110)
+    spans = cut(cold)
+    assert max(stop - start for start, stop in spans) > 3
+    assert all(7.4 + 28.0 * (stop - start) <= 675.0 for start, stop in spans)
+    # A warm run after it keeps the cold rate its plan's timings held, and is cut as the cold run was.
+    assert cut(ci.costs.kept_cold("site", warm, cold)) == spans
+
+
 def test_a_sites_cost_counts_what_its_draws_paid_once_with_its_setup(ci):
     """A site's arms compile at their first call, inside its first draw: a map task's record says that
     draw's seconds, the backend compiles JAX reported within it and its weighed check's weighing, and the

@@ -13,14 +13,17 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
-SITE_COSTS = ("setup", "weighed_setup", "unit", "weighed_unit")
+SITE_COSTS = ("setup", "weighed_setup", "unit", "weighed_unit", "lookups", "weighed_lookups", "cold_unit",
+              "weighed_cold_unit")
 """What a site's judge times of its map tasks' records (ci.py's `site_costs`), each under the site's task
 name and its word (`costed`): the seconds a task pays once whatever it draws (map_judge's `before`:
 environment, imports, collection and compiles; and what its draws pay once, `timed`), and a unit's seconds
 of their draws, of its unweighted check's and of its weighed check's apart, each the median of its tasks: a
 weighed check compiles programs of its own, which its tasks alone pay (train dafff87f1:
 test_chunk_adaptation's weighed task paid some 400 s its unweighted ones did not, planned by their 26 s setup
-and run at 421 to 929 s).
+and run at 421 to 929 s); and the algebra's stored derivations a unit looked up, the most of its tasks', and
+a unit's seconds where its draws derived them afresh, the slowest of those tasks' (`Cost.lookups`,
+`Cost.cold`).
 armada keeps them among the run's file timings, which the next plan reads (ci.py's `rate`)."""
 
 
@@ -76,6 +79,23 @@ class Cost:
     """Whether a task of two units or more measured its unit's seconds (`recorded`, `fitted`): a task of one
     has no later draw, so what its first draw paid once (traces, lowerings, kernels' certification) reads
     as its unit's, and a cut by it is its mark's declared cut, neither finer nor coarser (`cut`)."""
+    lookups: float = 0.0
+    """The algebra's stored derivations a unit of its draws looked up, the most of its tasks' (map_judge's
+    `stored_hits` and `stored_misses`): none for a site whose draws derive nothing the store holds. A change
+    to the algebra's code keys every entry afresh (dew.algebra.stored's `key`), as does a node whose store
+    holds none yet, so such a site's draws may run cold whatever its last run drew (`cold_untold`)."""
+    cold: float | None = None
+    """A unit's seconds where its draws derived the stored derivations afresh, most of their lookups missing
+    the store (`timed`), the slowest of those tasks', kept from the run that told it (`kept_cold`); None where
+    no run told it: every unit is priced at it at least (`unit_at`)."""
+
+    @property
+    def cold_untold(self) -> bool:
+        """Whether its draws read the algebra's store and no run told what they cost cold (`lookups`,
+        `cold`): its rate is a warm run's, which no cut past its mark's declared count may take (train 1633:
+        test_algebra_laws' forward units cut 50 a task by a warm 13 s a unit, 671 s, drew cold at 28 to 32 s
+        under a change that keyed the store afresh, 1,594 CPU-s)."""
+        return bool(self.lookups) and self.cold is None
 
     def unit_at(self, index: int) -> float:
         """Unit `index`'s seconds: the slower of its measured span's and the site's unit (`unit`), so a span
@@ -83,9 +103,9 @@ class Cost:
         unit (`unit`, armada's slow side of its retained runs): a span's rate is one run's, its cut that
         run's (suite 175108Z: test_algebra_laws' backward units 27 to 67 cut by the last run's warm 15.3 to
         16.6 s a unit into one task of 674 s, which drew them cold at 22.9 s, 949 s, past the 15-minute
-        rule)."""
+        rule); and never below what a unit cost cold (`cold`), its runs since warm ones (train 1633)."""
         own = next((rate for start, stop, rate in self.spans if start <= index < stop), self.unit)
-        return max(own, self.unit)
+        return max(own, self.unit, self.cold or 0.0)
 
     def seconds(self, start: int, stop: int) -> float:
         """A task's seconds drawing units `start` to `stop`."""
@@ -111,16 +131,20 @@ class Cost:
         neighbour's task could swing back and forth past `most` run after run; alone, each is measured by
         itself next. A span whose two units fit `most` beside the setup holds no unit that heavy: past it
         only for its count, it is cut by its rate, never to units alone, which measure no later draw and
-        would be cut at the declared again, swinging between the two."""
+        would be cut at the declared again, swinging between the two. A site whose draws read the algebra's
+        store and no run told what they cost cold (`cold_untold`) takes its declared count at most a task,
+        finer where its warm rate says so: a warm rate does not hold where its store's entries are keyed
+        afresh."""
         if self.setup >= most or not self.told:
             return evenly(first, stop, declared)
+        bound = declared if self.cold_untold else stop - first
         # A span past `most` whose two units do not fit beside the setup either (`min` of its count and two).
         alone = {index for start, stop_, rate in self.spans
                  if self.setup + rate * min(stop_ - start, 2) > most for index in range(start, stop_)}
         spans, start = [], first
         while start < stop:
             end = start + 1
-            while end < stop and (end - start < least or (
+            while end < stop and end - start < bound and (end - start < least or (
                     self.seconds(start, end + 1) <= (most if end - start < declared else most / pace)
                     and not {start, end} & alone)):
                 end += 1
@@ -147,7 +171,9 @@ def recorded(task: str, costs: Mapping[str, float], *, weighed: bool) -> Cost | 
     spans = tuple(sorted((int(start), int(stop), rate) for key, rate in costs.items()
                          if key.startswith(prefix) for start, _, stop in [key[len(prefix):].partition("-")]))
     told = not spans or any(stop - start >= 2 for start, stop, _ in spans)
-    return None if setup is None or unit is None else Cost(setup, unit, spans, told)
+    lookups = costs.get(costed(task, "weighed_lookups" if weighed else "lookups"), 0.0)
+    cold = costs.get(costed(task, "weighed_cold_unit" if weighed else "cold_unit"))
+    return None if setup is None or unit is None else Cost(setup, unit, spans, told, lookups, cold)
 
 
 def fitted(timed: Sequence[tuple[int, float]]) -> Cost | None:
@@ -173,7 +199,8 @@ class Drawn(TypedDict):
     (`task_start` to `task_stop`), the seconds from its process's start to its draws (`before`) and its draws'
     (`draws`); and, where its record says them, what its draws paid once: its first draw's seconds (`first`),
     the backend compiles JAX reported within that draw (`compiled`), and its weighed check's weighing
-    (`weighing`); and the CPU class its task ran on (`host`, tools/armada/host.py's `cpu_class`). A record
+    (`weighing`); the CPU class its task ran on (`host`, tools/armada/host.py's `cpu_class`); and the
+    algebra's stored derivations its draws read and derived afresh (`stored_hits`, `stored_misses`). A record
     written before these were kept holds none, and is read as its draws alone."""
 
     task_start: int
@@ -184,6 +211,8 @@ class Drawn(TypedDict):
     compiled: NotRequired[float]
     weighing: NotRequired[float]
     host: NotRequired[str]
+    stored_hits: NotRequired[int]
+    stored_misses: NotRequired[int]
 
 
 def _once(records: Sequence[Drawn], units: int) -> float:
@@ -218,29 +247,47 @@ def timed(task: str, records: Sequence[Drawn], units: int) -> dict[str, float]:
     each span's
     own seconds a unit (`span_word`), which the plan cuts by unit (`Cost.cut`); and the seconds its tasks of
     each count of units took on each CPU class their records name (`took_word`), which the plan reads each
-    class's pace by (`slowest`). Nothing where no record is given."""
+    class's pace by (`slowest`); the stored derivations a unit looked up, the most of its tasks', and a
+    unit's seconds where its draws derived them afresh, most lookups missing, the slowest of those tasks'
+    (`Cost.lookups`, `Cost.cold`). Nothing where no record is given."""
     spans: dict[tuple[int, int], list[Drawn]] = {}
     for record in records:
         spans.setdefault((record["task_start"], record["task_stop"]), []).append(record)
     if not spans:
         return {}
     setups, rates, own, took = {False: [], True: []}, {False: [], True: []}, {}, {}
+    lookups, cold = {False: [], True: []}, {False: [], True: []}
     for (start, stop), held in spans.items():
         end, draws = max(record["before"] + record["draws"] for record in held), sum(
             record["draws"] for record in held)
         once = _once(held, stop - start)
+        rate = (draws - once) / (stop - start)
         setups[start >= units].append(end - draws + once)
-        rates[start >= units].append((draws - once) / (stop - start))
-        own[costed(task, span_word(start, stop, weighed=start >= units))] = (draws - once) / (stop - start)
+        rates[start >= units].append(rate)
+        own[costed(task, span_word(start, stop, weighed=start >= units))] = rate
+        # A task whose draws missed the store more often than they read it drew cold: entries keyed afresh,
+        # some of them written by a task beside it on the node (a shared store) and read here.
+        if all("stored_misses" in record for record in held):
+            hits = sum(record.get("stored_hits", 0) for record in held)
+            misses = sum(record.get("stored_misses", 0) for record in held)
+            lookups[start >= units].append((hits + misses) / (stop - start))
+            if misses > hits:
+                cold[start >= units].append(rate)
         # A task's labels ran in its one process, on its one host.
         if (host := held[0].get("host")) is not None:
             word = costed(task, took_word(stop - start, host, weighed=start >= units))
             took.setdefault(word, []).append(end)
     found = {**own, **{word: statistics.median(ends) for word, ends in took.items()}}
-    for (setup, unit), weighed in ((("setup", "unit"), False), (("weighed_setup", "weighed_unit"), True)):
+    for (setup, unit, looked, fresh), weighed in ((("setup", "unit", "lookups", "cold_unit"), False),
+                                                  (("weighed_setup", "weighed_unit", "weighed_lookups",
+                                                    "weighed_cold_unit"), True)):
         if rates[weighed]:
             found[costed(task, setup)] = statistics.median(setups[weighed])
             found[costed(task, unit)] = statistics.median(rates[weighed])
+        if any(lookups[weighed]):
+            found[costed(task, looked)] = max(lookups[weighed])
+        if cold[weighed]:
+            found[costed(task, fresh)] = max(cold[weighed])
     return found
 
 
@@ -287,6 +334,21 @@ def kept_told(task: str, found: Mapping[str, float], before: Mapping[str, float]
         drawn = [key for key in found if key.startswith(prefix)]
         if drawn and not wide(found):
             kept.update(wide(before))
+    return kept
+
+
+def kept_cold(task: str, found: Mapping[str, float], before: Mapping[str, float]) -> dict[str, float]:
+    """`found`, site task `task`'s timings of its judge's records (`timed`), with the cold rate an earlier run
+    told kept where these records read the algebra's store and tell none (`Cost.cold`), its unweighted
+    check's and its weighed check's apart, from the timings `before` (the plan's), reported again as armada
+    keeps only the timings a run reports: a warm run after a cold one keeps what the next change to the
+    algebra's code costs its draws (train 1633's plan held a warm rate alone, the cold run before it no
+    longer). A site whose records read the store no more drops it."""
+    kept = dict(found)
+    for looked, fresh in (("lookups", "cold_unit"), ("weighed_lookups", "weighed_cold_unit")):
+        word = costed(task, fresh)
+        if costed(task, looked) in found and word not in found and word in before:
+            kept[word] = before[word]
     return kept
 
 
@@ -396,10 +458,11 @@ def inline_seconds(mark: Mark, rates: Mapping[bool, Cost | None], judged: float 
     weighed check, each at its measured seconds (`rates` by whether weighed, `Cost.unit_at`), on the slowest
     class serving the sites' tasks, `pace` times slower (`slowest`); and its judgement, as its judge measured
     it (`judged`). None where any of that is unknown: a rate a needed check has not told (`Cost.told`), its
-    judgement unmeasured, or a mark that is no check-1 site's (`Mark.check1`)."""
+    judgement unmeasured, a check whose draws read the algebra's store and no run told what they cost cold
+    (`Cost.cold_untold`), or a mark that is no check-1 site's (`Mark.check1`)."""
     needed = [False, True] if mark.weighed else [False]
     if not mark.check1 or judged is None or any(
-            (cost := rates[weighed]) is None or not cost.told for weighed in needed):
+            (cost := rates[weighed]) is None or not cost.told or cost.cold_untold for weighed in needed):
         return None
     plain = rates[False]
     assert plain is not None
