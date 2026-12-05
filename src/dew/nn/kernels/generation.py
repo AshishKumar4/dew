@@ -1046,7 +1046,7 @@ def _linear_primitive() -> type:
     """`linear_map`'s primitive, defined at its first call: this module imports no JAX of its own."""
     import jax
     import jax.numpy as jnp
-    from jax._src import core as jax_core
+    from jax._src.core import unmapped_aval
     from jax.experimental import hijax
 
     from dew.nn import programs
@@ -1154,13 +1154,9 @@ def _linear_primitive() -> type:
             types = [jax.typeof(leaf) for leaf in jax.tree.leaves(args[1])]
             pulled = lanes.batched_pullback(self.pullback, types, residual_axes, moving_axes, mapped,
                                             summed_first=self.summed_first)
-            # Its output's type the map's own, each leaf batched at its front as `applied` maps it: `apply`
-            # (a forward derivative, the call's tangent) traced only where forward mode runs it, as the map
-            # it batches is. Traced here for its type, a reverse pass under `jax.vmap` ran forward mode
-            # through a hook that defines reverse mode alone (row 15230: a custom_vjp epilogue refused).
-            batched = jax.tree.map(lambda aval: jax_core.unmapped_aval(axis_data.size, 0, aval,
-                                                                        axis_data.explicit_mesh_axis),
-                                   self.out_aval)
+            # Its type the map's batched at its front, `apply` untraced till forward mode runs it (row 15230).
+            size, mesh_axis = axis_data.size, axis_data.explicit_mesh_axis
+            batched = jax.tree.map(lambda aval: unmapped_aval(size, 0, aval, mesh_axis), self.out_aval)
             return (linear_map(applied, pulled, *args, out_aval=batched, zero_cotangents=self.zero_cotangents,
                                traced_tangent=self.traced_tangent, summed_first=self.summed_first),
                     jax.tree.map(lambda _: 0, self.out_aval))
