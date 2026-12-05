@@ -1942,12 +1942,14 @@ def modelled_heavy_masks(draws) -> list:
     classing of a live site's weighing (tests/reference_error.py) and a recorded reference's
     (tools/recorded_references.py), the same in every process on every host: read off the reference's
     measured errors, it was its host's arithmetic (train 1597: an EPYC 7713's map task classed apart from
-    9684Xs'), and a recording classed what its live site would not (row 15168). Each scale is squared as it
-    is, no array made for a leaf it does not class."""
+    9684Xs'), and a recording classed what its live site would not (row 15168). Each scale is squared at its
+    leaf's shape, laid out as a measured error is (C order, so its rows sum alike), none where it is stated
+    none, and nothing is made for a leaf the rule does not class."""
     def squared():
         for truth, scales in draws:
-            yield [np.square(np.asarray(scale, np.float32).astype(np.float64))
-                   if scale is not None and _classed(leaf) else None
+            yield [np.square(np.broadcast_to(0.0 if scale is None else np.asarray(scale, np.float32)
+                                             .astype(np.float64), np.shape(leaf)), order="C")
+                   if _classed(leaf) else None
                    for leaf, scale in zip(jax.tree.leaves(truth), scales, strict=True)]
     return _heavy(squared())
 
