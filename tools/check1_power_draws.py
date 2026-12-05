@@ -32,10 +32,11 @@ EVERY = 3
 judge each under every fault in minutes."""
 
 
-def recorded(records: Path, tasks: list) -> tuple[object, object] | tuple[None, None]:
-    """The first site its tasks' manifests name (`manifested`: its test, then its label), its verdict and its
-    first reference's draws joined from seed 0 over that site's own records (`record_units`: its test and
-    label its record's site); None where its tasks kept none."""
+def recorded(records: Path, tasks: list) -> tuple[int, int, np.ndarray, np.ndarray] | None:
+    """The first site its tasks' manifests name (`manifested`: its test, then its label): its verdict's
+    declared seeds and its first reference's power, and that reference's Dew and reference log squared errors
+    (`_Draws.mine`, `.theirs`, seed by leaf) joined from seed 0 over that site's own records (`record_units`:
+    its test and label its record's site); None where its tasks kept none."""
     verdicts, parts = {}, {}
     for _, _, index in sorted(tasks):
         for path in sorted(glob.glob(str(records / str(index) / "*.pkl"))):
@@ -49,20 +50,19 @@ def recorded(records: Path, tasks: list) -> tuple[object, object] | tuple[None, 
                     (record["start"], record["stop"], record["payload"]["draws"][0]))
     site = min((name for name in verdicts if name in parts), default=None)
     if site is None:
-        return None, None
+        return None
     verdict = verdicts[site]
-    parts = parts[site]
     joined, reach = None, 0
-    for start, stop, draws in sorted(parts, key=lambda part: part[0]):
+    for start, stop, draws in sorted(parts[site], key=lambda part: part[0]):
         if start != reach:
             break
         joined = draws if joined is None else joined.joined(draws)
         reach = stop
-    return verdict, joined
+    return int(verdict.seeds), int(verdict.powers[0]), np.asarray(joined.mine), np.asarray(joined.theirs)
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("records", type=Path)
     parser.add_argument("plan", type=Path)
     parser.add_argument("--every", type=int, default=EVERY)
@@ -77,15 +77,15 @@ def main(argv: list[str]) -> int:
     sites = json.loads(args.plan.read_text())
     arrays, kept = {}, []
     for name in sorted(sites)[::args.every]:
-        verdict, draws = recorded(args.records, sites[name])
-        if draws is None:
+        if (found := recorded(args.records, sites[name])) is None:
             continue
-        upto = min(len(draws.mine), staged_units(verdict.seeds))
+        seeds, power, mine, theirs = found
+        upto = min(len(mine), staged_units(seeds))
         at = len(kept)
-        arrays[f"{at}.mine"] = np.asarray(draws.mine[:upto], np.float64)
-        arrays[f"{at}.theirs"] = np.asarray(draws.theirs[:upto], np.float64)
-        arrays[f"{at}.declared"] = np.asarray(verdict.seeds)
-        arrays[f"{at}.power"] = np.asarray(verdict.powers[0])
+        arrays[f"{at}.mine"] = np.asarray(mine[:upto], np.float64)
+        arrays[f"{at}.theirs"] = np.asarray(theirs[:upto], np.float64)
+        arrays[f"{at}.declared"] = np.asarray(seeds)
+        arrays[f"{at}.power"] = np.asarray(power)
         kept.append(name)
     arrays["sites"] = np.asarray(kept)
     arrays["provenance"] = provenance(
