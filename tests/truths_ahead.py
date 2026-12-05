@@ -187,11 +187,14 @@ class CompiledTruths:
         """Whether `error`, raised in this store's prepare, checked what the prepare gave in place of the
         sites and arms it tried since `before` (its `tried` then; the test's whole where none is given): one
         at least tried, every one finished (`preparing`), and the error any but a missing program
-        (`MissingTruth`). Such a check reads an `ahead_arm`'s zeros, which judges nothing, its run judging it
-        (rows 8555, 10169): the one rule a flow's cell (`gpu_flow._deferred`), a test (tests/conftest.py's
-        `judged_on_zeros`) and a test's child process (`of_the_parent`'s callers) pass their prepare by."""
+        (`MissingTruth`) or a second site of a label the store compiled (`SiteCollision`), whose run would
+        read the first site's programs as its own. Such a check reads an `ahead_arm`'s zeros, which judges
+        nothing, its run judging it (rows 8555, 10169): the one rule a flow's cell (`gpu_flow._deferred`), a
+        test (tests/conftest.py's `judged_on_zeros`) and a test's child process (`of_the_parent`'s callers)
+        pass their prepare by."""
         new = self.tried - before
-        return self.prepare and bool(new) and new <= self.done and not isinstance(error, MissingTruth)
+        return (self.prepare and bool(new) and new <= self.done
+                and not isinstance(error, MissingTruth | SiteCollision))
 
     def arm_again(self, label: str, name: str):
         """A prepare's call of an arm with no site (`reference_error.ahead_arm`) whose label it compiled
