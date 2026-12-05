@@ -201,12 +201,28 @@ def _flash_inference_forward_is_on_par_on_an_a100():
     matrix's cell (attention_kernels_matrix)."""
     import tier_wire
     from attention_matrix import SEEDS
-    from attention_oracle import kept, traced_attention_terms
+    from attention_oracle import exact_attention, kept, traced_attention_terms
     from reference_error import equations
-
 
     rows, length, heads, kv_heads, width = 2, 4096, 32, 8, 128
     keep = kept(length, length, causal=True)
+    # The float64 truth and terms a block of queries at a time: each query's output and terms its own keys'
+    # alone, so a block's are the call's rows, where the whole call's float64 logits and weights, 8 GiB
+    # each, took 16 GiB at once and ran a GH200 out of memory (row 12508).
+    block = 512
+
+    def by_query_blocks(per_block):
+        def whole(query, key, value):
+            starts = jnp.arange(0, length, block)
+
+            def one(start):
+                taken = jax.lax.dynamic_slice_in_dim(query, start, block, axis=1)
+                return per_block(taken, key, value, jax.lax.dynamic_slice_in_dim(keep, start, block, axis=2))
+
+            blocks = jax.lax.map(one, starts)
+            return jnp.moveaxis(blocks, 0, 1).reshape(rows, length, *blocks.shape[3:])
+        return whole
+
 
     def attended(implementation):
         return lambda query, key, value: scaled_dot_product_attention(query, key, value, causal=True,
@@ -220,7 +236,8 @@ def _flash_inference_forward_is_on_par_on_an_a100():
 
     def terms(query, key, value):
         # A program (`traced_attention_terms`), which a GPU tier's prepare compiles ahead.
-        return traced_attention_terms(query, key, value, jnp.zeros_like(query), keep)[0]
+        return by_query_blocks(lambda query, key, value, kept_keys: traced_attention_terms(
+            query, key, value, jnp.zeros_like(query), kept_keys)[0])(query, key, value)
 
     if not tier_wire.preparing():
         # The call's launch, traced at the draw's shapes alone, in the GPU's run: a prepare's compile-only
@@ -231,7 +248,9 @@ def _flash_inference_forward_is_on_par_on_an_a100():
             if equation.primitive.name == "ffi_call"}
         assert any("flash" in name for name in launched), launched
     assert_as_exact(jax.jit(attended("flash_inference")), jax.jit(attended("reference")), draw,
-                    "flash_inference's forward on an A100 at 2 x 4096", seeds=SEEDS, terms=terms)
+                    "flash_inference's forward on an A100 at 2 x 4096", seeds=SEEDS, terms=terms,
+                    truth_fn=by_query_blocks(lambda query, key, value, kept_keys: exact_attention(
+                        query, key, value, keep=kept_keys)))
 
 
 KERNEL_CELLS = (kernels.flash_through_dews_attention_refuses_rows_it_would_misread,

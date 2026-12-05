@@ -1,12 +1,17 @@
 """A dataset's facts (`Dataset.facts`), read without opening a reader: what its stores state, then what
 each step makes of them, in order. They say what the first batch the chain makes holds."""
 
+import dataclasses
 import itertools
 import json
+import threading
+import time
 
-from dew.data import Files, Loading, mix
+from dew.data import Files, Loading, Memory, mix
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
+from dew.data.pipeline import Configured, Pipeline
+from dew.data.sources.concatenate import Concatenate
 
 SCHEMAS_READ: list[str] = []
 """Each store whose files' schema a `SchemaCounted` read, by its URL."""
@@ -19,6 +24,54 @@ class SchemaCounted(Files):
     def arrow(self):
         SCHEMAS_READ.append(str(self.url))
         return Files.arrow.func(self)
+
+
+@dataclasses.dataclass(frozen=True)
+class Met(Memory):
+    """Records whose first memory read waits at `met` for another store's first memory read."""
+
+    met: threading.Barrier | None = dataclasses.field(default=None, compare=False)
+    waited: list = dataclasses.field(default_factory=list, compare=False)
+
+    def records(self, read):
+        if read == "memory" and not self.waited:
+            self.waited.append(read)
+            self.met.wait()
+        return super().records(read)
+
+
+class Widest:
+    """The widest `x` a store holds, measured over each store a memory read reads."""
+
+    fact = "widest"
+
+    def __call__(self, records):
+        return max(records[index]["x"] for index in range(len(records)))
+
+
+@dataclasses.dataclass(frozen=True)
+class Shifted:
+    by: int
+
+    def __call__(self, row):
+        return {**row, "x": row["x"] + self.by}
+
+
+def shifted(facts):
+    return Shifted(facts["widest"])
+
+
+def test_two_stores_measured_whole_under_their_holdouts_are_read_at_once(tmp_path):
+    """A memory read compiling a mix of two stores' held-out parts measures each store whole, reading
+    the two at once, where one lock had each read wait on the other's (row 15391): each first read
+    waits for the other's, which a lock held across them never lets come."""
+    met = threading.Barrier(2, timeout=10)
+    parts = [Pipeline(Met([{"x": first + index} for index in range(6)], identity=name, met=met)
+                      ).holdout(records=2)[0] for first, name in ((0, "a"), (10, "b"))]
+    pipeline = mix(parts, seed=0).map(Configured(shifted, needs=("widest",), measures=Widest())).batch(2)
+    loader = compile(pipeline, read="memory", loading=Loading(workers=0))
+    # Each row shifted by the wider store's widest `x`, the bound a mixture's step takes.
+    assert min(next(loader.train(DataPartition()))["x"]) >= 15
 
 
 def test_a_seeded_streamed_mix_of_raw_parquet_stores_reads_no_schema_to_compile(tmp_path):
@@ -102,3 +155,34 @@ def test_a_position_saved_under_plan_16_of_a_store_stating_lengths_resumes_under
         assert read(resumed, 2) == [4, 5, 6, 7]
     finally:
         resumed.close()
+
+
+@dataclasses.dataclass(frozen=True)
+class Counted(Memory):
+    """Records whose memory reads count how many run at once (`reading`), the most in `most`."""
+
+    reading: list = dataclasses.field(default_factory=lambda: [0], compare=False)
+    most: list = dataclasses.field(default_factory=lambda: [0], compare=False)
+
+    def records(self, read):
+        if read != "memory":
+            return super().records(read)
+        self.reading[0] += 1
+        self.most[0] = max(self.most[0], self.reading[0])
+        try:
+            time.sleep(0.5)
+            return super().records(read)
+        finally:
+            self.reading[0] -= 1
+
+
+def test_two_concatenations_sharing_a_store_measured_whole_read_it_one_at_a_time():
+    """A memory read compiling a mix of the held-out parts of two concatenations sharing a store (A + B and
+    A + C) measures each whole, reading the shared store one read at a time, where reads of other stores run
+    beside each other (the review of row 15391: grouped by each concatenation, the two read A at once)."""
+    shared = Counted([{"x": index} for index in range(6)], identity="a")
+    parts = [Pipeline(Concatenate((shared, Memory([{"x": 10 + index} for index in range(6)], identity=name))))
+             .holdout(records=2)[0] for name in ("b", "c")]
+    pipeline = mix(parts, seed=0).map(Configured(shifted, needs=("widest",), measures=Widest())).batch(2)
+    compile(pipeline, read="memory", loading=Loading(workers=0))
+    assert shared.most[0] == 1

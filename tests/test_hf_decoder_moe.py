@@ -493,7 +493,8 @@ def test_kimi_k25_reads_raw_images_through_its_releases_own_processor(tmp_path):
     with run_from("remote_code_reference", "tools") as reference:
         files = reference.PROCESSORS["kimi-k25-tiny"][2]
         for file in files:
-            shutil.copy(reference.release_file("kimi-k25-tiny", file), source / file)
+            # Its contents alone: a pinned release's files are sealed read-only, and this one is rewritten.
+            shutil.copyfile(reference.release_file("kimi-k25-tiny", file), source / file)
     released = json.loads((source / "preprocessor_config.json").read_text())
     side = tiny["size"]["max_height"] // tiny["patch_size"]
     released["media_proc_cfg"].update(patch_size=tiny["patch_size"], merge_kernel_size=tiny["merge_size"],

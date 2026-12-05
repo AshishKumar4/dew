@@ -7,7 +7,8 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn.activations import logistic
-from dew.nn.derivatives import Protected, contracted, declared_tangent
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 
 from .common import ContinuousNoiseScheduler, times
 

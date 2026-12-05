@@ -13,7 +13,7 @@ import operator
 import os
 import re
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
 import tyro
 
@@ -130,11 +130,31 @@ class Diagnostics:
 
 
 @dataclasses.dataclass(frozen=True)
+class Located:
+    """Where `dew train` found the run `name` under `checkpoint_dir` as its record names them: `directory`,
+    which its record was read from (`RunConfig.found`). A trainer renamed or rooted elsewhere since, a fork,
+    is not there (`TrainerConfig.directory`)."""
+
+    name: str
+    checkpoint_dir: str
+    directory: str
+
+
+@dataclasses.dataclass(frozen=True)
 class TrainerConfig:
     """Holds the run length, checkpointing, sharding and run tracking."""
 
+    LAUNCHED: ClassVar[tuple[str, ...]] = ("ahead", "location")
+    """The fields its launch alone states, which no saved record of its run carries (`RunConfig.save`): the
+    step it hands the run compiled ahead (row 15386) and where it found the run (row 15382)."""
+
     name: str | None = None
     checkpoint_dir: str = "./checkpoints"
+    location: Annotated[Located | None, tyro.conf.Suppress] = None
+    """Where the run lives, its checkpoints and record, in place of `name` under `checkpoint_dir` (`Located`):
+    `dew train`'s the directory its record was read from where that holds a step of the run
+    (`RunConfig.found`), so a run moved or copied whole resumes there (row 15382). Where its launch found
+    it, never its saved record's (`LAUNCHED`)."""
     keep: Keep = dataclasses.field(default_factory=Keep)
     """Which checkpoints the run keeps besides its best (`Keep`): its latest, `--trainer.keep.latest 2`, every
     so many steps, `--trainer.keep.every 1000`, or at a wall-time spacing, `--trainer.keep.interval 1h`."""
@@ -300,7 +320,9 @@ class TrainerConfig:
     program, on a host of the topology it was compiled for; another program, from another config,
     data shape, Dew or a plan recorded for another rung, is refused before the run trains. A file
     compiled without its GPU kind's tuned choices (one compiled for a generation's canonical GPUs) is
-    not run: the run compiles its own step, said once (`AheadTarget`).
+    not run: the run compiles its own step, said once (`AheadTarget`). The launch's own, never its saved
+    record's (`RunConfig.save`): a run resumed from its record compiles its step unless its launch hands
+    one (`dew train run.json --ahead`).
     """
     inspection: Annotated[Inspection, tyro.conf.subcommand("inspect")] | None = None
     """What the run watches at its sampled steps (`dew.training.inspection.Inspection`): parameter paths by
@@ -378,8 +400,13 @@ class TrainerConfig:
             return checkpoints.latest is not None
 
     def directory(self, name: str) -> str:
-        """The directory of the run `name`'s checkpoints and record, in `checkpoint_dir`."""
+        """The directory of the run `name`'s checkpoints and record: where this run lives (`location`) for its
+        own name, else in `checkpoint_dir`."""
+        found = self.location
+        if found is not None and (name, self.checkpoint_dir) == (found.name, found.checkpoint_dir):
+            return found.directory
         return os.path.join(self.checkpoint_dir, name)
+
 
     def window(self, directory: str, name: str) -> ProfileWindow | None:
         """The profile window the run `name` under `directory` traces: `profile` as it names it, or else its

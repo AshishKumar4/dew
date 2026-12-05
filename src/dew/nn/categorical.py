@@ -28,7 +28,8 @@ import jax.numpy as jnp
 import optax
 from jax.custom_derivatives import SymbolicZero
 
-from dew.nn.derivatives import Protected, contracted, declared_tangent, surrogate
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent, surrogate
 from dew.nn.float_bits import exact_power2
 from dew.nn.precision import at_least_fp32
 

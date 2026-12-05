@@ -837,6 +837,29 @@ def test_a_build_holding_the_first_builds_verdicts_selects_its_program_untraced(
     assert refused and not planted["same"] and planted["lowered"] != planted["first"], planted
 
 
+def test_a_failed_optional_store_never_retries_or_holds_other_kernel_checks(monkeypatch):
+    import compile_evidence
+
+    work = []
+    calls = []
+    def refused(key, token, body, *, tries, until):
+        calls.append((key, tries, until))
+        return False
+
+    monkeypatch.setenv("DEW_XLA_CACHE_URL", "http://unreached.invalid")
+    monkeypatch.setenv("DEW_XLA_CACHE_TOKEN", "test")
+    monkeypatch.setattr(compile_evidence, "WRITES", compile_evidence.WriteBudget(5.0))
+    monkeypatch.setattr(compile_evidence.records, "recorded", lambda *_: None)
+    monkeypatch.setattr(compile_evidence.records, "written", refused)
+    def compiled():
+        work.append(1)
+        return compile_evidence.Evidence("assembler output", None, None)
+
+    for key in ("one", "two", "three"):
+        assert compile_evidence.evidence(key, compiled).text == "assembler output"
+    assert len(work) == 3 and len(calls) == 1 and calls[0][1] == 1
+
+
 KEPT_COMPILES = """
 import json, os, sys
 import compile_evidence, compile_records

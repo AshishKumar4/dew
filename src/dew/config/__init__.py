@@ -44,7 +44,7 @@ from dew._coordination import agree_process_phase, agreed, agreed_same
 from dew._files import write_atomically
 from dew._flags import implied_subcommand
 from dew._records import JSON
-from dew.checkpoints import RUN_FILE, Checkpoints
+from dew.checkpoints import RUN_FILE, Checkpoints, location
 from dew.checkpoints._step_records import saved_under
 from dew.config.earlier import (
     ADDITIVE_UNSETTABLE,
@@ -62,6 +62,7 @@ from dew.config.sweep import RandomSearch, Search, Space, read_ledger, write_led
 from dew.config.trainer import (
     PASSES,
     Diagnostics as Diagnostics,
+    Located,
     SourceOptions as SourceOptions,
     SourceOptionsKeywords,
     TrainerConfig as TrainerConfig,
@@ -383,6 +384,22 @@ def _chain_label(chain: Dataset | None) -> str:
     return str(calls[-1]).rpartition(":")[2].rpartition(".")[2] if calls else "data"
 
 
+
+
+def _launched_apart(record: dict[str, JSON]) -> dict[str, JSON]:
+    """A run's class record (`RunConfig.record`) as it is saved: its trainer's fields but those its launch
+    alone states (`TrainerConfig.LAUNCHED`), so a resume of it compiles its own step and finds the run where
+    it lies (rows 15382, 15386)."""
+    fields = record["fields"]
+    assert isinstance(fields, dict)
+    trainer = fields["trainer"]
+    assert isinstance(trainer, dict)
+    named = _records.class_record(trainer) is not None
+    inner = trainer.get("fields", {}) if named else trainer
+    assert isinstance(inner, dict)
+    held: dict[str, JSON] = {key: value for key, value in inner.items() if key not in TrainerConfig.LAUNCHED}
+    saved: dict[str, JSON] = {**trainer, "fields": held} if named else held
+    return {**record, "fields": {**fields, "trainer": saved}}
 
 
 def _chain_record(value: Dataset | Mapping[str, Dataset] | None) -> JSON:
@@ -864,7 +881,8 @@ class RunConfig:
         """Write this config as `run.json` in `directory` and return the path.
 
         The file is the run's class record, its class's import path and its
-        fields (`to_dict`), so `load` rebuilds the run as the class it is. The
+        fields (`to_dict`), so `load` rebuilds the run as the class it is, but
+        for what its launch alone states (`TrainerConfig.LAUNCHED`). The
         path goes through `epath`, the same filesystem layer Orbax writes the
         checkpoints with, so a `gs://` run directory gets the record too.
         """
@@ -872,7 +890,7 @@ class RunConfig:
         path.mkdir(parents=True, exist_ok=True)
         target = path / RUN_FILE
         # Whole or not at all: `load` reads it while a run is resumed.
-        write_atomically(target, json.dumps(self.record(), indent=2, sort_keys=True))
+        write_atomically(target, json.dumps(_launched_apart(self.record()), indent=2, sort_keys=True))
         # The record written is the run's whole account from here on: an intermediate Dew's mark beside
         # it, read where this run was loaded (`load`), is decided and read no more.
         (path / MASKED_DECAY_MARK).unlink(missing_ok=True)
@@ -1075,6 +1093,23 @@ class RunConfig:
         # A saved run: a field a class it holds lost since is read without (`_from_saved`).
         run_class, fields = cls._named(earlier_run(record), trust)
         return run_class._from_saved(fields)
+
+    def found(self, directory: str) -> Self:
+        """This run as `dew train` finds its record in `directory`: where that holds a step the run saved and
+        is not its trainer's own directory (`TrainerConfig.directory`), a run moved or copied there whole,
+        which resumes and writes there (`TrainerConfig.location`, row 15382: it resumed from the directory
+        its record named, or started afresh where that was gone); else as it is, a record saved apart from
+        its run (a recipe's) writing where it names. A run loaded in Python writes where its trainer names,
+        a fork's own destination among them. Its steps are its committed ones (`Checkpoints.committed`), read
+        without opening a checkpoint: a run is read before its pool of processes is joined."""
+        trainer = self.trainer
+        if trainer.name is None or not epath.Path(directory).is_dir():
+            return self
+        here = str(location(directory))
+        if here == str(location(trainer.directory(trainer.name))) or not Checkpoints(here).committed():
+            return self
+        return dataclasses.replace(self, trainer=dataclasses.replace(
+            trainer, location=Located(trainer.name, trainer.checkpoint_dir, here)))
 
     @classmethod
     def read(cls, record: Mapping[str, object], *, trust: Sequence[str] = ()) -> Self:
@@ -1368,7 +1403,7 @@ class RunConfig:
             self.trainer, name=name, resume="never", steps=warmup + steps, stop=None,
             best=None, restore_best=False, cooldowns=None, log_every=steps, eval_every=None,
             checkpoint_every=None, checkpoint_final=False, local_directory=None, local_every=None, wandb=None,
-            ahead=None)
+            ahead=None, location=None)
         prepare_process(None, trainer.multi_host, self.diagnostics.xla_flags, trainer.compilation_cache_dir)
         # The report names its paths whole, wherever it is read from.
         directory = os.path.abspath(directory or os.path.join("profiles", name, run_timestamp()))

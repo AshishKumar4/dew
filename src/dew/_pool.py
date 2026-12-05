@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
-import json
 import logging
 import os
 import signal
@@ -220,18 +219,30 @@ def slurm_tasks_here() -> int | None:
     return nodes[int(os.environ.get("SLURM_NODEID", "0"))]
 
 
-def refuse_idle_gpus(tasks: int, gpus: int | None, where: str) -> None:
-    """Refuse a Slurm placement of `tasks` tasks on a node of `gpus` GPUs
-    that leaves some idle: jax gives each Slurm task the one GPU at its
-    SLURM_LOCALID, so a node running fewer tasks than it has GPUs trains on
-    that many, and nothing reports the rest. A node whose GPUs could not be
-    counted (None) is not refused."""
-    if gpus is not None and 0 < tasks < gpus:
+def refuse_idle_gpus(tasks: int, gpus: int | None, where: str, *, node: int | None = None) -> None:
+    """Refuse a Slurm placement of `tasks` tasks a node that leaves a GPU idle or a task with none: jax
+    gives each Slurm task the one GPU at its SLURM_LOCALID, so a node running fewer tasks than the `gpus`
+    GPUs its task sees trains on that many, and nothing reports the rest; and a task past the node's GPUs
+    (`node`, its allocation's, `slurm_node_gpus`, or those a launch on the node counts) has none to open
+    (row 15384). A count unknown (None) or of none (a launch kept off GPUs) refuses nothing: a task bound
+    to its own GPU sees one of its node's, which no task count is held to."""
+    if gpus and 0 < tasks < gpus:
         raise ValueError(
             f"{where} runs {tasks} task{'s' if tasks > 1 else ''} on a node of {gpus} GPUs, and jax "
-            f"gives each Slurm task only the GPU at its SLURM_LOCALID, so {gpus - tasks} would sit "
-            f"idle; allocate with --ntasks-per-node={gpus}, or start it with "
-            f"dew launch --processes-per-host {gpus}")
+            f"gives each Slurm task only the GPU at its SLURM_LOCALID, so {gpus - tasks} would sit idle; "
+            f"allocate with --ntasks-per-node={gpus}, or start it with dew launch --processes-per-host "
+            f"{gpus}")
+    if node and tasks > node:
+        raise ValueError(
+            f"{where} runs {tasks} tasks on a node of {node} GPUs, and jax gives each Slurm task only the "
+            f"GPU at its SLURM_LOCALID, so {tasks - node} would have none; allocate with "
+            f"--ntasks-per-node={node}, or start it with dew launch --processes-per-host {node}")
+
+
+def slurm_node_gpus() -> int | None:
+    """The GPUs Slurm allocated this node (SLURM_GPUS_ON_NODE), None where it states none."""
+    stated = os.environ.get("SLURM_GPUS_ON_NODE")
+    return int(stated) if stated else None
 
 
 STACKS_SIGNAL = signal.SIGUSR2
@@ -246,14 +257,20 @@ pid and its reader's after it, which its launcher asks for them (`dew._cli.launc
 
 @dataclasses.dataclass(frozen=True)
 class HostShare:
-    """How many of its pool's processes share this process's CPUs and its memory, itself among them, as they
-    stood when it joined (`share_host`): those on its host (its kernel's boot) allowed the same CPUs under the
-    same quotas, and those under the same memory limits, so a host's resources are sized for this process's
-    share of them (`dew.data.dataset.Host.current`): eight processes of a node each sized its loading workers
-    for the whole node, about 1,670 workers, and the node ran 1.7 TB out of memory (2026-12-02)."""
+    """This process's share of its host among its pool's processes there (its kernel's boot), as they stood
+    when it joined (`share_host`): `cpus`, its share of the CPUs it is allowed, each over the processes on its
+    host allowed that CPU (None where it joined no pool, or its OS keeps no affinity: the CPUs it is allowed
+    over `processes`); `processes`, its pool's processes on its host, among which the host's memory is shared;
+    and `bound`, each cgroup level that bounds it (a CPU quota's or a memory limit's, by its `level_identity`)
+    and how many of those processes it bounds, among which its quota or its limit is shared. A host is sized
+    for this share (`dew.data.dataset.Host.current`): eight processes of a node each sized its loading workers
+    for the whole node, about 1,670 workers, and the node ran 1.7 TB out of memory (2026-12-02); processes
+    pinned to overlapping CPUs, or under one limited parent through cgroups of their own, each sized for the
+    whole of what they share (row 15385)."""
 
-    cpus: int = 1
-    memory: int = 1
+    cpus: float | None = None
+    processes: int = 1
+    bound: Mapping[str, int] = dataclasses.field(default_factory=dict)
 
 
 SHARE = HostShare()
@@ -261,34 +278,49 @@ SHARE = HostShare()
 one (`share_host`)."""
 
 
-def sharing_keys(root: Path = cgroups.ROOT, membership: Path = cgroups.MEMBERSHIP) -> tuple[str, str]:
-    """What a process's CPUs and its memory are bound by, each the same for two processes that share them: its
-    host (its kernel's boot id, else its host name), and for its CPUs, the CPUs it is allowed and every CPU
-    quota of its cgroup's levels; for its memory, every cgroup level whose limit binds it."""
+def sharing_key(root: Path = cgroups.ROOT, membership: Path = cgroups.MEMBERSHIP) -> dict:
+    """What bounds a process's CPUs and its memory, as its pool's processes compare it (`shared_by`): its host
+    (its kernel's boot id, else its host name), the CPUs it is allowed (None where its OS keeps no
+    affinity), and each cgroup level of its own and its ancestors' with a CPU quota or a memory limit."""
     boot = Path("/proc/sys/kernel/random/boot_id")
     host = boot.read_text().strip() if boot.is_file() else socket.gethostname()
     allowed = sorted(os.sched_getaffinity(0)) if sys.platform.startswith("linux") else None
     group = cgroups.own(root, membership)
-    quotas = [str(level) for level in cgroups.levels(group, root) if cgroups.cpus(level) is not None]
-    limits = [str(level) for level, _ in cgroups.memory_limits(root, membership)]
-    return json.dumps([host, allowed, quotas]), json.dumps([host, limits])
+    quotas = [level_identity(level) for level in cgroups.levels(group, root)
+              if cgroups.cpus(level) is not None]
+    limits = [level_identity(level) for level, _ in cgroups.memory_limits(root, membership)]
+    return {"host": host, "allowed": allowed, "levels": sorted({*quotas, *limits})}
 
 
-def shared_by(mine: Sequence[str], every: Sequence[Sequence[str]]) -> HostShare:
-    """This process's share of its host, its `sharing_keys` `mine`, among its pool's every process's,
-    itself among them (`every`): how many share its CPUs' key, and how many its memory's."""
-    return HostShare(sum(1 for keys in every if keys[0] == mine[0]),
-                     sum(1 for keys in every if keys[1] == mine[1]))
+def level_identity(level: Path) -> str:
+    """A cgroup level as every process on its host names it: its directory's device and inode, which a
+    process in a cgroup namespace of its own, seeing its level at another path (/sys/fs/cgroup), shares with
+    the others (the review of row 15385: two namespaces' own quotas at one path were counted as one)."""
+    held = os.stat(level)
+    return f"{held.st_dev}:{held.st_ino}"
 
 
-def share_host(gathered: Callable[[list[str]], list[list[str]]]) -> HostShare:
-    """Record this process's share of its host (`SHARE`, `shared_by`), from every process's `sharing_keys`,
+def shared_by(mine: Mapping, every: Sequence[Mapping]) -> HostShare:
+    """This process's share of its host, its `sharing_key` `mine`, among its pool's every process's, itself
+    among them (`every`): each CPU it is allowed over the processes on its host allowed it, and each cgroup
+    level bounding it over the processes on its host it bounds."""
+    peers = [key for key in every if key["host"] == mine["host"]]
+    allowed = mine["allowed"]
+    cpus = None if allowed is None else sum(
+        1 / sum(1 for key in peers if key["allowed"] is not None and cpu in key["allowed"])
+        for cpu in allowed)
+    return HostShare(cpus, len(peers),
+                     {level: sum(1 for key in peers if level in key["levels"]) for level in mine["levels"]})
+
+
+def share_host(gathered: Callable[[dict], list[dict]]) -> HostShare:
+    """Record this process's share of its host (`SHARE`, `shared_by`), from every process's `sharing_key`,
     which `gathered` takes from every process of the pool in one round
     (`dew._coordination.from_every_process`), called by every process as it joins the pool."""
     global SHARE
-    mine = list(sharing_keys())
+    mine = sharing_key()
     SHARE = shared_by(mine, gathered(mine))
     if HostShare() != SHARE:
-        _log.info("this process shares its host's CPUs with %d of its pool's processes and its memory with "
-                  "%d, itself among them, and sizes for its share", SHARE.cpus, SHARE.memory)
+        _log.info("this process shares its host with %d of its pool's processes, itself among them, and "
+                  "sizes for its share of its CPUs and of each limit bounding it", SHARE.processes)
     return SHARE

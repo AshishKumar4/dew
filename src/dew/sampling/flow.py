@@ -22,7 +22,8 @@ from jax.typing import ArrayLike
 
 from dew.diffusion.process import Denoiser, Process
 from dew.diffusion.schedules import RectifiedFlow, expand
-from dew.nn.derivatives import Protected, contracted, declared_tangent
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.float_bits import raw_fields
 from dew.nn.kernels.generation import linear_map
 from dew.nn.precision import at_least_fp32, divided, power2

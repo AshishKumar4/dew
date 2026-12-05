@@ -37,12 +37,15 @@ def estimate(flops: float, *arrays, transcendentals: float = 0) -> pl.CostEstima
                            bytes_accessed=stored(*arrays))
 
 
-def stored(*arrays) -> int:
-    """The bytes `arrays` take in memory, each once (`resources.stored_bytes`: a packed dtype's two elements a
-    byte); a semaphore's or a barrier's none, an extended dtype of no data (a GEMM's tail flags)."""
-    from dew.nn.kernels.templates import resources
+def stored_bytes(shape: tuple, dtype) -> int:
+    """The bytes an array of `shape` and `dtype` takes in memory, a packed dtype's two elements a byte."""
+    return math.prod(shape) * jax.dtypes.itemsize_bits(dtype) // 8
 
-    return int(sum(resources.stored_bytes(array.shape, array.dtype) for array in arrays
+
+def stored(*arrays) -> int:
+    """The bytes `arrays` take in memory, each once (`stored_bytes`: a packed dtype's two elements a byte); a
+    semaphore's or a barrier's none, an extended dtype of no data (a GEMM's tail flags)."""
+    return int(sum(stored_bytes(array.shape, array.dtype) for array in arrays
                    if not jnp.issubdtype(array.dtype, jax.dtypes.extended)))
 
 
@@ -235,9 +238,9 @@ class Work:
     `dew.algebra.bits.BitForm.work`), issued on the FMA pipe beside the fp32 lanes' FFMA at their own rate
     (`Architecture.integer_multiply_adds_per_clock`), their seconds the fp32 lanes' unit's (`units`)."""
     unpriced_operations: float = 0.0
-    """Elementwise operations no rule prices (`emission.operation_work`: an atan2's, an erf_inv's, which no
-    kernel's body holds and no probe has measured), one an output element, at no rate (`units`): a form
-    taking more of them is never cheaper (`dew.algebra.cost.cheaper`), its price never a guess."""
+    """Elementwise operations no rule prices (`operation_work.operation_work`: an atan2's, an erf_inv's,
+    which no kernel's body holds and no probe has measured), one an output element, at no rate (`units`): a
+    form taking more of them is never cheaper (`dew.algebra.cost.cheaper`), its price never a guess."""
     fused_multiply_adds: float = 0.0
     """The adds the assembler fuses into the multiply each alone reads (FFMA, ptxas's --fmad, its default),
     an element each, their multiplies among `operations`: a body's multiply whose one use is an add of its
@@ -515,9 +518,9 @@ def latency_bound(work: Work, at: Rates, target: targets.GpuTarget, *, held: flo
 
 
 def multiplied(field: str, flops: float) -> Work:
-    """A product's `flops` in the unit its mode takes (`product.product_mode`'s field): on the CUDA cores
-    (`operations`, `Precision.HIGHEST`'s fp32), each multiply an operation and its add fused into it, an FFMA
-    a pair (`Work.fused_multiply_adds`)."""
+    """A product's `flops` in the unit its mode takes (`product_modes.product_mode`'s field): on the CUDA
+    cores (`operations`, `Precision.HIGHEST`'s fp32), each multiply an operation and its add fused into it,
+    an FFMA a pair (`Work.fused_multiply_adds`)."""
     if field != "operations":
         return dataclasses.replace(Work(), **{field: flops})
     return Work(operations=flops / 2, fused_multiply_adds=flops / 2)

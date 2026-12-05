@@ -43,7 +43,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
-from dew.nn import derivatives
+from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import launches, recurrence_algebra as algebra, tuning
 from dew.nn.kernels.chunked_launch import read_rows, write_rows
 from dew.nn.kernels.fla_gdn import _dot
@@ -1335,7 +1335,7 @@ def _scan_bwd(chunk: int, interpret: bool, residual, cotangent):
 
 
 ssd_scan = derivatives.contracted("test_the_ssd_port_holds_its_orders")(
-    derivatives.declared_derivative(derivatives.KernelGlue(), _scan, _scan_fwd, _scan_bwd,
+    derivatives.declared_derivative(derivative_kinds.KernelGlue(), _scan, _scan_fwd, _scan_bwd,
                                     nondiff_argnums=(8, 9)))
 """mamba_ssm's chunked SSD scan on the ported kernels: `(y, final)` for `x` `[B, T, H, P]`, the step
 `dt` `[B, T, H]` through its bias, softplus and limit, `A` `[H]`, `B` and `C` `[B, T, G, N]` in `x`'s

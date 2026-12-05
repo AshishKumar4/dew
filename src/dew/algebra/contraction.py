@@ -12,7 +12,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.algebra import ratios, windows
-from dew.nn.derivatives import Protected, contracted, declared_tangent
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.kernels.templates.axes import laid
 
 

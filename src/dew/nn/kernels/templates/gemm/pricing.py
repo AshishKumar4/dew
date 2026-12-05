@@ -127,13 +127,14 @@ class Walk:
                itemsizes: tuple[float, float], multiprocessors: int, step_seconds: float | None,
                bandwidth: float | None, launch_seconds: float | None,
                target: targets.GpuTarget | None = None,
-               partial_bytes: float | None = None) -> "SplitWalk | None":
+               partial_bytes: float | None = None, serial: float = 0.0) -> "SplitWalk | None":
         """Its routed walk as the planner prices it (`SplitWalk`), None where the device states no rate or it
         walks no tile: its CTAs' routed tiles over a wave of every program its multiprocessors run at once,
         each `routed_steps` at a multiprocessor's whole rate (`step_seconds`), its operands' `operand_bytes`
         streamed once at `bandwidth`, its `held` output rows by `width` stored at `stored` bytes an element
         and, split, their fp32 partials' passes (`partial_bytes` a slice's, `held` rows' by `width` where
-        None) and their sum's launch (`launch_seconds`). `uniform_depth` means every store follows a full
+        None) and their sum's launch (`launch_seconds`); `serial`, the seconds each step waits past its
+        products on its program's chain (`summed_seconds`). `uniform_depth` means every store follows a full
         depth walk, not a typical group's estimated share of it."""
         output = self.tiles.cluster * self.routed
         if step_seconds is None or bandwidth is None or output == 0:
@@ -144,7 +145,7 @@ class Walk:
                          0.0 if launch_seconds is None else launch_seconds / step_seconds,
                          held * width * stored / bandwidth / step_seconds,
                          held * width * 4.0 if partial_bytes is None else partial_bytes, target, self.turns,
-                         itemsizes, self.routed_steps if uniform_depth else 0)
+                         itemsizes, self.routed_steps if uniform_depth else 0, serial / step_seconds)
 
 
 def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
@@ -214,8 +215,8 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
     (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
     FLOPs at the multiprocessor's tensor rate for the dtype its MMA issues (`issued`, its caller's: an FP8
-    operand's `Rates.eight` (`product.eight`), fp32's TF32, every other the 16-bit rate, which packed operands
-    decoded before their products take) and its operands' bytes through its shared memory at
+    operand's `Rates.eight` (`product_modes.eight`), fp32's TF32, every other the 16-bit rate, which packed
+    operands decoded before their products take) and its operands' bytes through its shared memory at
     that memory's rate (`templates.cost.rates`, each the architecture's a clock at the part's clock; their
     units overlapped, `cost.units`), a step's `step_shared_bytes` of operands of `itemsizes` (the left's
     and the right's) in their `decoded` forms, and those forms' decodes on their busiest unit
@@ -242,6 +243,21 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     return max(products, decode_seconds(tiles, decoded, rates), *staged)
 
 
+def summed_seconds(tiles: "Tiles", target) -> float:
+    """The seconds an exactly summed step of `tiles` waits past its products, on its program's chain, where
+    its family waits on them before their partial's add (`mosaic.Issuer.serial_sums`): the waited product's
+    fixed latency (`GpuTarget.product_latency`) and the add of every accumulator element, an fp32 instruction
+    a lane (`Rates.cuda`); none on any other family. No stream hides it (`SplitWalk.serial`): a GH200's
+    kernel gradients of the failing cell's six groups at one tile ran 1.09x and 1.06x their tensor-core sums'
+    time (H50), which a wait hidden under the operands' stream priced equal."""
+    family = family_of(tiles, jnp.bfloat16, target)
+    if not family.serial_sums:
+        return 0.0
+    rates = unit_cost.rates(target, device=False)
+    fixed, _ = target.product_latency or (0.0, 0.0)
+    return fixed + (0.0 if rates.cuda is None else tiles.block_m * tile_columns(tiles, family) / rates.cuda)
+
+
 def decode_seconds(tiles: "Tiles", decoded: tuple, rates: unit_cost.Rates) -> float:
     """A step's decodes (`step_seconds`), in seconds on the multiprocessor's busiest unit (`cost.units`: the
     integer ALU, the FMA pipe's integer multiply-adds and the issue slots they take), each decoded operand's
@@ -264,7 +280,8 @@ def decode_seconds(tiles: "Tiles", decoded: tuple, rates: unit_cost.Rates) -> fl
 
 def _tensor_rate(rates, issued) -> float | None:
     """The multiprocessor's tensor rate (`cost.Rates`) for the operands its MMA issues (`step_seconds`): an
-    FP8 operand's (`product.eight`; a 4-bit float, one byte stored, no rate of its own, the 16-bit's)."""
+    FP8 operand's (`product_modes.eight`; a 4-bit float, one byte stored, no rate of its own, the
+    16-bit's)."""
     if product_of.eight(issued):
         return rates.eight or rates.tensor
     return (rates.tf32 or rates.tensor) if jnp.dtype(issued) == jnp.float32 else rates.tensor
@@ -709,6 +726,9 @@ class SplitWalk:
 
     first_steps: int = 0
     """Steps before *any* output can be stored; zero when a routed group's depth is data-dependent."""
+    serial: float = 0.0
+    """What each step of the busiest program waits past its products, in steps (`summed_seconds`): on its
+    chain after the stream it walks beside, which hides none of it."""
 
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
@@ -759,14 +779,17 @@ class SplitWalk:
         also follow the first tile's products and share bandwidth with operand reads. Those two bounds
         overlap: reads may run before the first store (row 14189). One wave stores after its products
         as one turn does, and a split's partials and their sum pass after its walk, then its replay's
-        launch, idle but for a tile a run flagged (`mosaic_gpu._split_merged`)."""
+        launch, idle but for a tile a run flagged (`mosaic_gpu._split_merged`). Each step's wait past its
+        products (`serial`) follows on its program's chain, whatever the stream."""
         added = 2 * splits * self.passes + 2 * self.launch if splits > 1 else 0.0
+        waited = self.busiest(splits) * self.serial
         waves = unit_cost.spread(self.output * splits, self.wave)
         if self.turns < 2 or waves < 2 or splits > 1:
-            return (self.walk(splits) + self.stored + added) * self.step_seconds
+            return (self.walk(splits) + waited + self.stored + added) * self.step_seconds
         products, stream = self._walked(splits)
         drained = self.stored * (self.output - (waves - 1) * self.wave) / self.output
-        return max(products + drained, max(stream, self.first_steps) + self.stored) * self.step_seconds
+        walked = max(products + drained, max(stream, self.first_steps) + self.stored)
+        return (walked + waited) * self.step_seconds
 
     def idles(self, splits: int) -> bool:
         """Whether a multiprocessor idles while the busiest runs the walk at `splits` slices a tile: its

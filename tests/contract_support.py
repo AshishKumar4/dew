@@ -78,8 +78,9 @@ class Entries(NamedTuple):
 def cancelling_orbit(key_heads: int, heads: int, values: int) -> int:
     """The draws `cancelling_entries` takes to write every value coordinate it moves through once: a value
     head of a key head's group and a column a draw, `heads // key_heads` of the one and `values` of the other,
-    so an exact fixture declaring this many seeds holds every coordinate in its first stage (check 1 redraws
-    only past a failure, which a coordinate never written cannot raise)."""
+    so an exact fixture declaring this many seeds, at most `parity_stages.FLOOR`, holds every coordinate at
+    its first look, its declared seeds (check 1 looks further only past a failure, which a coordinate never
+    written cannot raise)."""
     return heads // key_heads * values
 
 
@@ -421,7 +422,8 @@ def _on_a_mesh(fn, mesh, meshed: dict, *, truths: dict | None, draw, seeds, held
     scale whose values float32 holds: an edge's, which the contract excuses where float64 is no normal
     float32, check 1 cannot measure), a check-1 site (`reference_error.assert_as_exact`) against the
     float64 truth (`truths`: the contract's own float64 run of each order, `_Run`, where the cell gives a
-    truth, its one compiled program run at each draw), its reference the same order off a mesh, over `seeds`
+    truth, its one compiled program run at each draw), its reference the same order's program off a mesh
+    (`_mesh_program`, the local run's, compiled once for both), over `seeds`
     where declared, else the seeds `seeds_for` sizes on every run (a cell's sizing most of its time, row
     8429's 300 s): the mesh's program is another, partitioned, whose floats no common bits hold
     (docs/design/testing.md), and a sum it counts twice fails by its own size. Where the cell set its own
@@ -443,10 +445,14 @@ def _on_a_mesh(fn, mesh, meshed: dict, *, truths: dict | None, draw, seeds, held
         if draw is None:
             continue
 
-        # The same program off the mesh: one of Dew's own paths, an invariance claim (`dew_path`).
+        # The same program off the mesh: one of Dew's own paths, an invariance claim (`dew_path`), the local
+        # run's own program (`_mesh_program`), whose executable the case compiled ahead, run as given. The
+        # gate's compile of it again was one module line for line but its name, missing every cache (36 of a
+        # padded merges cell's 111 compile-seconds).
         @dew_path
+        @as_given
         def off(primals, direction, cotangent, name=name):
-            return _order_result(orders(fn, primals, direction, cotangent)[name], result_leaf)
+            return _mesh_program(fn, name, result_leaf)(primals, direction, cotangent)
 
         # The float64 truth the contract compiled for this order (`_on_float64`, unrewritten as the gate runs
         # a truth), run at each draw: compiled again as a truth of the gate's own, its program was the same

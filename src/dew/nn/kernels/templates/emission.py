@@ -3,7 +3,7 @@
 (`handoffs.Schedule.run`'s conditionals and switch on `lax.axis_index`), an equation its lowering drops (a
 pure one nothing reads, `_emitted_equations`) none. A loop of trips its jaxpr states (`scan`) counts each
 trip as it runs, where it stands. The outermost loop whose trips its data decides (`while`) and that runs its
-walk's steps (`derivatives.WalkStep` marks, `mosaic.stepped`) counts one step of its walk
+walk's steps (`derivative_kinds.WalkStep` marks, `mosaic.stepped`) counts one step of its walk
 (`Emitted.stepped`), a trip's work over the steps the trip runs, which the launch's statement of its walk's
 steps multiplies; any other such loop its body once. A tensor-core product counts its logical operands'
 shapes (its refs' transforms applied), by its operands' precision; an exponential, a conversion and each
@@ -29,7 +29,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
-from jax._src import ad_util, core as jax_core, pjit
+from jax._src import core as jax_core, pjit
 from jax._src.lax import control_flow
 from jax._src.pallas import mpmd, primitives as pallas
 from jax._src.pallas.mosaic import primitives as tpu
@@ -40,7 +40,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
 from jax.experimental.xla_metadata import set_xla_metadata
 
-from dew.nn import derivatives, division, programs
+from dew.nn import derivative_kinds, programs
+from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, launches, multiprocessor, targets
 from dew.nn.kernels.templates import (
     inline_work,
@@ -60,12 +61,24 @@ from dew.nn.kernels.templates.cost import (
     followed,
     issued as issue_slots,
     most,
-    multiplied,
     repeated,
     stored,
+    stored_bytes,
 )
 from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Role, mean, merged_walk
-from dew.nn.kernels.templates.product import product_mode
+from dew.nn.kernels.templates.operation_work import (
+    ACCURATE_FORMS,
+    APPROXIMATE_FORMS,
+    APPROXIMATED,
+    FREE,
+    IEEE_DIVISION,
+    KERNEL_FORMS,
+    OPERATIONS,
+    REDUCTIONS,
+    SPECIAL_FUNCTIONS,
+    elements_of,
+    operation_work,
+)
 from dew.telemetry.instrumentation import BOUNDED
 
 
@@ -101,7 +114,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     `forms_of`), else one MUFU an element each (`operation_work`). A wait on a barrier no landing of its own
     answers waits for what another warpgroup or an earlier trip of a loop lands on it (a producer's copies, a
     pipelined walk's next step's, `_Arrivals`), its roles counted again where a first count found any (row
-    4123). The work a consumer's share issues only where it meets its group's rows (`derivatives.Issued`)
+    4123). The work a consumer's share issues only where it meets its group's rows (`derivative_kinds.Issued`)
     counts at `issued`, the share of its steps whose share does (`Stated.issued`'s, `_Counting.cond`). A
     program of a `cluster` (its CTAs along each of its axes, a core map's) counts each CTA's warpgroups at
     its place in the cluster, its roles the cluster's (`Emitted.ctas`): what one CTA alone issues (a pair's
@@ -111,7 +124,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     (`ValueError`)."""
     values = [_DEVICE if at in device else _barrier(var) or _buffer(var, at)
               for at, var in enumerate(body.invars)]
-    kernel = forms in _KERNEL_FORMS.values()
+    kernel = forms in KERNEL_FORMS.values()
     architecture = generation.lowering_architecture() if kernel else None
     root = layouts(body) if kernel else provenance.Layouts()
     shared = _Shared(forms, _Arrivals(), issued, cluster,
@@ -241,173 +254,24 @@ class _Shared:
 
 
 _ISSUED = object()
-"""Whether a consumer's share issues its products, as a count holds the predicate (`derivatives.Issued`'s
+"""Whether a consumer's share issues its products, as a count holds the predicate (`derivative_kinds.Issued`'s
 mark, `mosaic.Issuer.issued_unless`) and the branch index a conditional on it converts it to: the
 conditional's arms each taken at their share of the walk's steps (`_Counting.cond`)."""
 
 
-_OPERATIONS = frozenset({
-    lax.abs_p, lax.add_p, lax.and_p, lax.ceil_p, lax.clamp_p, lax.div_p, lax.eq_p, lax.floor_p, lax.ge_p,
-    lax.gt_p, lax.le_p, lax.lt_p, lax.max_p, lax.min_p, lax.mul_p, lax.ne_p, lax.neg_p, lax.not_p, lax.or_p,
-    lax.rem_p, lax.select_n_p, lax.shift_left_p, lax.shift_right_logical_p, lax.shift_right_arithmetic_p,
-    lax.sign_p, lax.sub_p, lax.xor_p, lax.integer_pow_p, lax.square_p, lax.round_p,
-    lax.one_minus_square_p, ad_util.add_jaxvals_p, lax.clz_p, lax.is_finite_p, lax.erf_p, lax.expm1_p,
-    lax.nextafter_p, division.correctly_rounded_divide_p})
-"""Elementwise operations of the CUDA cores, one an output element (a cotangent's sum, `add_any`, among
-them; a leading-zero count, `clz`, an integer instruction the finish's exponent reads a subnormal's by,
-`dew.nn.float_bits.binade_of`). A finiteness test is a magnitude's comparison (XLA's elemental emitter: fabs
-and an fcmp), an erf XLA's own rational polynomial (xla/codegen/intrinsic/erf.cc: FMAs and a divide), and an
-expm1 CUDA's expm1f, whose fp32 SASS issues FMAs alone, no MUFU (sm80, probe FS-LIBM2: ten FFMAs and three
-FADDs, where an expf issues a MUFU.EX2); a float's neighbour (`nextafter`) an integer step of its bits; a
-correctly rounded fp32 division (`precision.correctly_rounded_divide`) PTX's `div.rn.f32`, a division's."""
-
-_REDUCTIONS = frozenset({lax.reduce_max_p, lax.reduce_min_p, lax.reduce_sum_p, lax.reduce_prod_p,
-                         lax.reduce_and_p, lax.reduce_or_p, lax.reduce_xor_p})
-"""Reductions of one operation an input element: an extreme, a sum or a product, and the bitwise and, or and
-xor (a mask's all, any and parity), so a producer's row value of any of them is priced (a fused region's
-prologue sides, `fused_gemm._split`). An extreme's index (argmax, argmin) carries its index beside each
-step's value, a compare and two selects as lowered: no rule here, its count its lowering's when a kernel
-reaches one."""
-
-APPROXIMATED = frozenset({lax.exp_p, lax.exp2_p, lax.log_p, lax.log2_p, lax.log1p_p, lax.tanh_p,
-                          lax.logistic_p, lax.sin_p, lax.cos_p, lax.sqrt_p, lax.rsqrt_p, lax.pow_p})
-"""The operations Mosaic GPU computes in the hardware's approximate forms under `approx_math`
-(`mosaic.compiler_params`; its lowering's exp, exp2, log, log2, tanh, sin, cos, sqrt and rsqrt; jax's
-logistic, log1p and pow lower through them)."""
-
-SPECIAL_FUNCTIONS = APPROXIMATED
-"""The special-function units' operations, one an output element, the one rule Dew counts them by: those
-Mosaic GPU lowers to the hardware's approximate forms, or through them (`APPROXIMATED`), square roots among
-them. An fp32 sqrt and rsqrt issue one MUFU each an element on sm80, sm90 and sm100 alike, beside two FMULs
-and an FSETP scaling a subnormal: Mosaic GPU's `sqrt.approx.f32` a MUFU.SQRT and `rsqrt.approx.f32` a
-MUFU.RSQ, and XLA's `sqrt.rn.f32` a MUFU.RSQ refined on the FMA pipe (ptxas 13.0's SASS, probes FS-SQRT2 and
-FS-SQRT4, 2026-11-16), as an exp's MUFU.EX2 is one beside its scaling FMUL."""
-
-_ELEMENTWISE = _OPERATIONS | SPECIAL_FUNCTIONS | {lax.convert_element_type_p, lax.select_n_p,
+_ELEMENTWISE = OPERATIONS | SPECIAL_FUNCTIONS | {lax.convert_element_type_p, lax.select_n_p,
                                                    lax.integer_pow_p}
 """The operations whose output an array's one layout its operands' holds (`provenance.layouts`)."""
 
-MOSAIC_DIVISION = Work(exponentials=1, operations=7)
-"""An fp32 division in a Mosaic GPU kernel, an element: `div.full.f32`, with or without `approx_math`, its
-MUFU.RCP beside five FMULs and two FSETPs (sm90's SASS, FS-DIV-SASS1 and FS-DIV-SASS5)."""
-
-POLYNOMIAL_FORMS: Mapping = {
-    lax.erf_p: Work(exponentials=1, operations=21, integer_operations=2),
-    lax.atan2_p: MOSAIC_DIVISION + Work(exponentials=1, operations=30, integer_operations=3)}
-"""The polynomials a Mosaic GPU kernel issues an element for an fp32 erf and atan2 (fp32 alone: an fp64 one
-lowers to libdevice's `__nv_erf`, `__nv_atan2`) whatever `approx_math`
-(math.erf's and math.atan2's lowering, from the PTX of a warpgroup kernel of one fp32 tile on sm90,
-FS-ERF-FORMS1): an erf one ex2.approx beside 21 fp32 instructions (seven FMAs, nine selects, a multiply, a
-subtraction, an absolute value, a negation and a compare) and two integer ones; an atan2 of two operands a
-reciprocal's MUFU and an fp32 division (`MOSAIC_DIVISION`) beside 30 fp32 instructions and three integer
-ones. Both forms tables of a kernel hold them (row 12426)."""
-
-APPROXIMATE_FORMS: Mapping = {
-    lax.exp_p: Work(exponentials=1, operations=1), lax.exp2_p: Work(exponentials=1),
-    lax.log_p: Work(exponentials=1, operations=1), lax.log2_p: Work(exponentials=1),
-    lax.tanh_p: Work(exponentials=1), lax.sin_p: Work(exponentials=1), lax.cos_p: Work(exponentials=1),
-    lax.sqrt_p: Work(exponentials=1, operations=3), lax.rsqrt_p: Work(exponentials=1, operations=3),
-    lax.logistic_p: Work(exponentials=2, operations=3), lax.div_p: MOSAIC_DIVISION, **POLYNOMIAL_FORMS}
-"""Each special function's issue an element in a Mosaic GPU kernel compiled with `approx_math` (attention's):
-the hardware's approximate form, one MUFU (an exp's and a log's beside the multiply scaling it to base 2; a
-logistic's two, its exp and its reciprocal, beside a negation, a multiply and an add), counted from the PTX
-of a warpgroup kernel of one fp32 tile on sm90 and sm100 alike (FS-APPROX-FORMS3, row 10824); a square root's
-and its reciprocal's MUFU beside two FMULs and an FSETP scaling a subnormal, in their SASS (FS-SQRT2,
-FS-SQRT4); an fp32 division its one form (`MOSAIC_DIVISION`). log1p and pow have none: Mosaic GPU lowers
-neither."""
-
-ACCURATE_FORMS: Mapping = {
-    lax.exp_p: Work(exponentials=1, operations=7, conversions=1, integer_operations=1),
-    lax.exp2_p: Work(exponentials=1),
-    lax.log_p: Work(operations=21, conversions=1, integer_operations=4),
-    lax.log2_p: Work(operations=23, conversions=1, integer_operations=4),
-    lax.tanh_p: Work(exponentials=2, operations=13, integer_operations=3),
-    lax.logistic_p: Work(exponentials=2, operations=9, conversions=1, integer_operations=1),
-    lax.sqrt_p: Work(exponentials=1, operations=3), lax.rsqrt_p: Work(exponentials=1, operations=3),
-    lax.div_p: MOSAIC_DIVISION, **POLYNOMIAL_FORMS}
-"""Each special function's issue an element in a Mosaic GPU kernel compiled without `approx_math` (every
-GEMM launch's), from the same PTX (FS-APPROX-FORMS3, sm90 and sm100): an exp the MUFU beside seven fp32
-instructions (its range reduction's four FMAs, an add, a negation and a multiply), a saturating convert and a
-shift; a logistic the exp's beside an add, a negation and its reciprocal's MUFU; a tanh two MUFU (an exp and
-a reciprocal) beside thirteen fp32 instructions and three integer ones; a log and a log2 no MUFU at all, a
-polynomial of 21 and 23 fp32 instructions (its FMAs, selects and compares) beside four integer ones and a
-convert; exp2, sqrt and rsqrt their approximate forms. A sin's and a cos's accurate form branches to a slow
-reduction for large arguments, which a static count misstates: unpriced, with log1p and pow, which Mosaic
-GPU lowers in neither form. An fp32 division its one form (`MOSAIC_DIVISION`)."""
-
-_F32, _BF16, _F16, _E4M3, _S32 = (np.dtype(jnp.float32), np.dtype(jnp.bfloat16), np.dtype(jnp.float16),
-                                   np.dtype(jnp.float8_e4m3fn), np.dtype(jnp.int32))
-CONVERSION_FORMS: Mapping = {
-    (_F32, _BF16): Work(conversions=0.5), (_F32, _F16): Work(conversions=0.5),
-    (_F32, _E4M3): Work(conversions=0.5),
-    (_BF16, _F32): Work(integer_operations=1), (_F16, _F32): Work(operations=1),
-    (_E4M3, _F32): Work(conversions=0.5, operations=1), (_F32, _S32): Work(conversions=1, operations=2),
-    (_S32, _F32): Work(conversions=1), (_BF16, _F16): Work(integer_operations=1, conversions=0.5)}
-"""An element type conversion's issue an element in a Mosaic GPU kernel, by its source's and its target's
-exact dtypes, from sm90's SASS of a kernel of one
-(FS-CONV-SASS1): a narrowing to a 16- or 8-bit float one F2FP a packed pair (`cvt.rn.bf16x2.f32`,
-`cvt.rn.f16x2.f32`, `cvt.rn.satfinite.e4m3x2.f32`); a bf16 widened by its bits, a PRMT and an IMAD.U32 a
-pair; an fp16 by an HADD2.F32 an element; an e4m3 unpacked to fp16 pairs (F2FP.UNPACK_B) and widened alike;
-an fp32 to an int32 an F2I beside its saturating clamp's two FMNMX; an int32 to an fp32 an I2FP; a bf16 to
-an fp16 through fp32. One to its own dtype nothing, anywhere (FS-CONV-SASS2); any other pair a
-conversion an element, unmeasured."""
-
-_KERNEL_FORMS: Mapping = {"approximate": APPROXIMATE_FORMS, "accurate": ACCURATE_FORMS}
-"""A Mosaic GPU kernel's two forms tables by name, which a kernel's forms are by equality (a copy of one
-alike), so a price cached by name (`_software_division`) reads the same table."""
-
-IEEE_DIVISION = Work(exponentials=1, operations=6)
-"""An fp32 division as PTX's `div.rn.f32` lowers on sm90, an element: on its common path a MUFU.RCP beside
-five FFMAs and an FCHK, its slow path, a subnormal's or an extreme's, a call a count takes as not run (the
-SASS of a hand-written kernel of one, FS-DIV-SASS5). XLA's own fp32 division is it (M-FS-77: plain LLVM
-`fdiv`, PTX `div.rn.f32`)."""
-
-XLA_FORMS: Mapping = {
-    lax.exp_p: Work(exponentials=1, operations=6, integer_operations=1),
-    lax.exp2_p: Work(exponentials=1, operations=7, integer_operations=1),
-    lax.log_p: Work(operations=19, conversions=1, integer_operations=4),
-    lax.log2_p: Work(operations=20, conversions=1, integer_operations=4),
-    lax.log1p_p: Work(operations=19, conversions=1, integer_operations=6),
-    lax.sqrt_p: Work(exponentials=1, operations=3), lax.rsqrt_p: Work(exponentials=1, operations=3)}
-"""Each fp32 special function's issue an element in XLA's own fusions (a program's, `forms` None), from their
-SASS for an H100 and an A100 alike (ptxas 13.0 of the PTX a compile-only client dumps, M-FS-78): an exp and
-an exp2 libdevice's MUFU.EX2 beside its range reduction's six or seven fp32 instructions and a shift; a log,
-a log2 and a log1p no MUFU at all, a polynomial of 19 or 20 fp32 instructions (its FFMAs, multiplies, selects
-and compares) beside an I2F and four or six integer ones; a sqrt and an rsqrt a MUFU.RSQ beside two FMULs
-and an FSETP. A tanh, a logistic, a sin, a cos and a pow branch to slow paths or call a division's, which a
-static count misstates: one exponential an element, as before any was measured."""
 
 TRITON_FORMS: Mapping = {**{function: Work(exponentials=1) for function in APPROXIMATED},
-                         division.correctly_rounded_divide_p: IEEE_DIVISION}
+                         correctly_rounded_divide_p: IEEE_DIVISION}
 """A Pallas Triton kernel's forms (`forms_of`): each special function one exponential an element, as a
 kernel of no measured forms; a correctly rounded fp32 division its native `div.rn.f32`
 (`division.triton_lowerings`, `IEEE_DIVISION`; row 12886)."""
-_FORMS_BY_KIND: Mapping = {**_KERNEL_FORMS, "triton": TRITON_FORMS}
+_FORMS_BY_KIND: Mapping = {**KERNEL_FORMS, "triton": TRITON_FORMS}
 """Each kernel forms table by its kind (`forms_of`'s), the name a count's key reads it by (`_count_key`)."""
 
-
-_FREE = frozenset({
-    lax.axis_index_p, gpu.barrier_arrive_p, gpu.barrier_wait_p, lax.bitcast_convert_type_p,
-    lax.broadcast_in_dim_p, gpu.commit_smem_p, gpu.commit_tmem_p, gpu.fresh_axis_index_p,
-    gpu.griddepcontrol_launch_dependents_p, gpu.griddepcontrol_wait_p, lax.iota_p, gpu_core.layout_cast_p,
-    lax.optimization_barrier_p, gpu.set_max_registers_p, lax.slice_p, lax.squeeze_p, lax.reshape_p,
-    lax.transpose_p, gpu.tcgen05_commit_arrive_p, gpu.wgmma_wait_p, gpu.wait_smem_to_gmem_p,
-    gpu.wait_load_tmem_p, gpu.wgmma_accumulator_deref_p, gpu.wgmma_accumulator_store_p, gpu.load_p,
-    gpu.store_p, state.swap_p, gpu.async_load_tmem_p, gpu.async_store_tmem_p, state.get_p,
-    pallas.program_id_p, tpu.dma_wait_p, gpu.wait_gmem_to_smem_p, pjit.reshard_p, lax.gather_p,
-    lax.dynamic_slice_p, lax.dynamic_update_slice_p, lax.concatenate_p, lax.pad_p, lax.rev_p, lax.split_p,
-    lax.stack_p, lax.tile_p, lax.unstack_p, gpu.commit_group_p, ad_util.stop_gradient_p, jax_core.pvary_p,
-    jax_core.reduced_vary_cast_p, pallas.get_global_p, gpu.async_prefetch_p})
-"""What moves no data between memories and computes nothing a unit's rate prices: synchronization, layouts,
-a value's type cast along manual mesh axes (to vary, or from reduced: no value changes), a global
-allocation's ref (`pl.get_global`: its semaphores' and flags' uses count where they move data), a prefetch
-into the L2 (the copies after it read the bytes it warms and count them, the device traffic it moves early
-the launch's statement's, `Stated`),
-indices, a value's elements rearranged among a role's registers (a gather's, a slice's, a concatenation's;
-every layout move the Pallas fuser tiles: a dynamic slice and its update, whose index arithmetic is scalar,
-which nothing counts, a split, a stack, a tile and an unstack, so a fused prologue's stage holds no
-operation the counter cannot price, `fused_gemm._split`), its reads and writes between its registers and
-its scoped refs, which its products' operands and its copies count, and a stopped gradient, its operand."""
 
 _PRODUCTS = frozenset({gpu.wgmma_ref_p, gpu.tcgen05_mma_p})
 """Tensor-core products whose operands' shapes their transforms state (`_product`)."""
@@ -493,12 +357,8 @@ _TRANSFORMS = ("acc_transforms_tree", "a_transforms_tree", "b_transforms_tree", 
 _EIGHT_BIT = frozenset({jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2)})
 
 
-def _elements(aval) -> int:
-    return math.prod(getattr(aval, "shape", ()))
-
-
 def _bytes(aval) -> int:
-    return _elements(aval) * jnp.dtype(aval.dtype).itemsize
+    return elements_of(aval) * jnp.dtype(aval.dtype).itemsize
 
 
 def _in_place(equation, dying: set, words: Callable, laid: Mapping) -> int:
@@ -694,7 +554,7 @@ def _copied(equation) -> int:
     side = "dst" if equation.primitive is gpu.copy_gmem_to_smem_p else "src"
     shaped = _transformed(avals[0 if side == "src" else 1], params[f"{side}_transforms_treedef"],
                           leaves[side])
-    return resources.stored_bytes(shaped.shape, shaped.dtype)
+    return stored_bytes(shaped.shape, shaped.dtype)
 
 
 def _smem_to_tmem_bytes(equation) -> int:
@@ -703,13 +563,13 @@ def _smem_to_tmem_bytes(equation) -> int:
     params, avals = equation.params, [variable.aval for variable in equation.invars]
     smem_tree = params["smem_tree"]
     shaped = _transformed(avals[0], smem_tree, avals[2:2 + smem_tree.num_leaves])
-    return resources.stored_bytes(shaped.shape, shaped.dtype)
+    return stored_bytes(shaped.shape, shaped.dtype)
 
 
 @dataclasses.dataclass
 class _Loop:
     """A loop being counted (`_Counting.loop`): its body's work a trip, and the walk steps a trip runs (its
-    marks, `derivatives.WalkStep`, along the branches its warpgroup takes)."""
+    marks, `derivative_kinds.WalkStep`, along the branches its warpgroup takes)."""
 
     work: Work = dataclasses.field(default_factory=Work)
     marks: float = 0
@@ -998,13 +858,13 @@ class _Counting:
         elif any(isinstance(atom, jax_core.Var) and atom in products
                  and getattr(atom.aval, "shape", ()) == getattr(output.aval, "shape", ())
                  for atom in equation.invars):
-            added = _elements(output.aval)
+            added = elements_of(output.aval)
             self.add(Work(operations=-added, fused_multiply_adds=added))
 
     def computed(self, equation) -> Work:
         """An arithmetic equation's work (`operation_work`), a reduction's beside it its exchange across the
         lanes its operand's layout spreads it over where its provenance names that layout (`_butterfly`)."""
-        layout = self.scope.get(equation.invars[0]) if equation.primitive in _REDUCTIONS else None
+        layout = self.scope.get(equation.invars[0]) if equation.primitive in REDUCTIONS else None
         if isinstance(layout, fragments.TiledLayout):
             reduced = _laid_reduction(layout, equation.invars[0].aval, equation.params["axes"], self.threads,
                                       equation.primitive, generation.lowering_capability())
@@ -1012,7 +872,7 @@ class _Counting:
                 return reduced
         return operation_work(equation.primitive, [variable.aval for variable in equation.invars],
                               [variable.aval for variable in equation.outvars], equation.params,
-                              forms=self.shared.forms)
+                              generation.gpu_target(), forms=self.shared.forms)
 
     def moved(self, equation, values: list, live: collections.Counter) -> list | None:
         """A read or write of a ref in device memory (`emitted`'s `device`) counted as the bytes it moves,
@@ -1051,7 +911,7 @@ class _Counting:
             if primitive is lax.convert_element_type_p:
                 self.add(operation_work(primitive, [atom.aval for atom in equation.invars],
                                         [atom.aval for atom in equation.outvars], params,
-                                        forms=self.shared.forms))
+                                        generation.gpu_target(), forms=self.shared.forms))
             return _folded(equation, operands)
         if (placed := _placed(primitive, values)) is not None:
             return [placed]
@@ -1080,7 +940,7 @@ class _Counting:
             if primitive in _ARITHMETIC:
                 self.hoist(operation_work(primitive, [variable.aval for variable in equation.invars],
                                           [variable.aval for variable in equation.outvars], params,
-                                          forms=self.shared.forms))
+                                          generation.gpu_target(), forms=self.shared.forms))
             return unknown
         if primitive in _ARITHMETIC:
             self.add(self.computed(equation))
@@ -1108,7 +968,7 @@ class _Counting:
             # (`TPU_PASSES`).
             (contracted, _), _ = params["dimension_numbers"]
             lhs = equation.invars[0].aval
-            self.add(_tensor(lhs.dtype, 2 * _elements(equation.outvars[0].aval)
+            self.add(_tensor(lhs.dtype, 2 * elements_of(equation.outvars[0].aval)
                              * math.prod(lhs.shape[dimension] for dimension in contracted)))
         elif primitive is gpu.inline_mgpu_p:
             self.add(_inlined(params, equation.invars, values, self.lanes, self.residue))
@@ -1116,13 +976,13 @@ class _Counting:
             return self.cond(params["branches"], values, given)
         elif (region := _REGIONS.get(primitive)) is not None:
             return region(self, equation, values, given) or unknown
-        elif primitive is derivatives.marked_call_p and isinstance(params["kind"], _MARKS):
+        elif primitive is derivative_kinds.marked_call_p and isinstance(params["kind"], _MARKS):
             return self.marked(params, values, given)
         elif (expanded := self.expanded(equation)) is not None:
             return self.expansion(*expanded, values, given)
         elif primitive in _CONTROLS:
             self.add(self.controlled(equation))
-        elif primitive not in _FREE:
+        elif primitive not in FREE:
             raise Unpriced(f"no rule prices {primitive} in a kernel's body")
         # An access of the launch's buffers (each of its own operations above, a region's run within it): a
         # copy's either way, a load's, a store's, a ref's read or swap, an atomic update's, a TPU copy's.
@@ -1256,12 +1116,13 @@ class _Counting:
 
     def marked(self, params, values: list, given: list[bool]) -> list:
         """A marked span a count reads by its kind: a rare span's verdict as its common value, False
-        (`derivatives.Rare`), a walk's step counted by its loop and run (`derivatives.WalkStep`), a tile's
-        visit likewise (`derivatives.TileVisit`), and whether a consumer's share issues its products as that
-        predicate (`derivatives.Issued`, `_ISSUED`), its own arithmetic counted where it runs."""
-        if isinstance(params["kind"], derivatives.Rare):
+        (`derivative_kinds.Rare`), a walk's step counted by its loop and run (`derivative_kinds.WalkStep`), a
+        tile's visit likewise (`derivative_kinds.TileVisit`), and whether a consumer's share issues its
+        products as that predicate (`derivative_kinds.Issued`, `_ISSUED`), its own arithmetic counted where
+        it runs."""
+        if isinstance(params["kind"], derivative_kinds.Rare):
             return [np.False_]
-        if isinstance(params["kind"], derivatives.Issued):
+        if isinstance(params["kind"], derivative_kinds.Issued):
             # Its value where the count holds it (a share its warpgroup's index decides), or the arm it lies
             # in states it; else the predicate its launch states the share of.
             (known,) = self.run(params["call_jaxpr"], values, static=given)
@@ -1269,10 +1130,10 @@ class _Counting:
                 return [known]
             self.returned = None
             return [_ISSUED if self.issuing is None else np.bool_(self.issuing)]
-        if isinstance(params["kind"], derivatives.TileVisit):
+        if isinstance(params["kind"], derivative_kinds.TileVisit):
             if self.loops:
                 self.loops[-1].tiles += 1
-        elif isinstance(params["kind"], derivatives.Streamed):
+        elif isinstance(params["kind"], derivative_kinds.Streamed):
             if self.loops:
                 self.loops[-1].streams += 1
         elif self.loops:
@@ -1300,11 +1161,11 @@ class _Counting:
 
     def loop(self, equation, values: list, given: list[bool]) -> None:
         """A loop whose trips its data decides (a while's): the outermost such loop that runs walk steps
-        (`derivatives.WalkStep` marks along the branches its warpgroup takes) a walk, its steady trip's work
-        over its marks one step of it (`walks`), which the launch's statement of its steps multiplies; any
-        other its trip counted once where it stands, its marks its enclosing loop's. A walk over a range (a
-        `fori_loop`'s, `_ranged`) whose steps guard on their place (`ranges.Place`) is counted at its steady
-        trip, its first and last trips' difference from it once where it stands."""
+        (`derivative_kinds.WalkStep` marks along the branches its warpgroup takes) a walk, its steady trip's
+        work over its marks one step of it (`walks`), which the launch's statement of its steps multiplies;
+        any other its trip counted once where it stands, its marks its enclosing loop's. A walk over a range
+        (a `fori_loop`'s, `_ranged`) whose steps guard on their place (`ranges.Place`) is counted at its
+        steady trip, its first and last trips' difference from it once where it stands."""
         params = equation.params
         held = [value if value is not None else ranges.Same(atom)
                 for atom, value in zip(equation.invars, values, strict=True)]
@@ -1763,8 +1624,9 @@ def _placed(primitive, values: list):
     return place.compared(primitive, other) if place is values[0] else None
 
 
-_MARKS = (derivatives.Rare, derivatives.WalkStep, derivatives.Streamed, derivatives.TileVisit,
-          derivatives.Issued)
+_MARKS = (derivative_kinds.Rare, derivative_kinds.WalkStep, derivative_kinds.Streamed,
+derivative_kinds.TileVisit,
+          derivative_kinds.Issued)
 """The marked spans a count reads by their kind (`_Counting.marked`)."""
 
 _REGIONS = {pallas.run_scoped_p: _Counting.scoped, lax.while_p: _Counting.loop, lax.scan_p: _Counting.scanned,
@@ -1843,23 +1705,10 @@ def _platform_branch(platforms) -> int:
     return programs.platform_branch(platforms, name)
 
 
-@functools.lru_cache(maxsize=64)
-def _software_division(operands: tuple, target: targets.GpuTarget, forms: str | None) -> Work:
-    """A correctly rounded division's software form (`division.software_divide`, XLA's and Mosaic
-    GPU's lowering) over operands of `(shape, dtype)` `operands`, traced for `target` (its platform's
-    arithmetic chosen as its program's is) and counted as a kernel's body is, through its protected and
-    marked calls, with a Mosaic GPU kernel's `forms` (by name) or none (row 12886); once an operand set."""
-    with generation.assumed(target):
-        traced = jax.make_jaxpr(division.software_divide)(
-            *(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in operands))
-        counted = emitted(traced.jaxpr, 1, None, forms=_KERNEL_FORMS.get(forms or "")).roles[0]
-    return counted.fixed + sum(counted.walks, Work())
-
-
 def layouts(jaxpr) -> provenance.Layouts:
     """Each array value of a Mosaic GPU kernel's body whose register layout its provenance names
     (`provenance.layouts`), its elementwise operations and reductions the count's."""
-    return provenance.layouts(jaxpr, _ELEMENTWISE, _REDUCTIONS)
+    return provenance.layouts(jaxpr, _ELEMENTWISE, REDUCTIONS)
 
 
 _REDUCTION_PARAMS = ("axes", "accumulator_ilp", "out_sharding")
@@ -1871,7 +1720,7 @@ def _computes(equation) -> tuple | None:
     its primitive, its operand (the variable itself) and each parameter it binds; None for any other
     equation, or a reduction binding one beyond `_REDUCTION_PARAMS`. Only reductions merge here: a repeated
     product's readers decide its fusion (`_Counting.fused`), which a merge would have to rewrite."""
-    if (equation.primitive not in _REDUCTIONS or not isinstance(equation.invars[0], jax_core.Var)
+    if (equation.primitive not in REDUCTIONS or not isinstance(equation.invars[0], jax_core.Var)
             or not set(equation.params) <= set(_REDUCTION_PARAMS)):
         return None
     return (equation.primitive, equation.invars[0],
@@ -1927,40 +1776,7 @@ def _laid_reduction(layout: fragments.TiledLayout, value, axes: Sequence[int], t
                 shuffles=rounds * words * threads)
 
 
-def _fp32_on_cuda(outputs: Sequence, target: targets.GpuTarget | None, fp32: bool | None = None) -> bool:
-    """Whether an operation of results `outputs` is an fp32 one on a CUDA multiprocessor (`target`, else the
-    process's own), whose forms Dew measured (a division's, XLA's special functions'): `_fp32`, on a CUDA
-    target."""
-    held = target or generation.gpu_target()
-    return held.architecture.multiprocessor is not None and _fp32(outputs, fp32)
-
-
-def _fp32(outputs: Sequence, fp32: bool | None = None) -> bool:
-    """Whether an operation of results `outputs` is an fp32 one: by `fp32` where a caller states it (the
-    algebra's evidence, whose terms hold no dtype), else by its results' dtypes; fp64's and narrower floats'
-    unmeasured. A kernel's own forms are a CUDA kernel's whatever process counts them."""
-    return all(aval.dtype == jnp.float32 for aval in outputs) if fp32 is None else fp32
-
-
-
-def _operated(primitive, inputs: Sequence, outputs: Sequence) -> Work:
-    """An elementwise operation's work, one an output element, a clamp's two (a maximum and a minimum: no
-    instruction bounds a value on both sides, and every lowering, XLA's, Mosaic GPU's and Triton's, issues
-    both): on the integer units where its operands are integers or predicates (logic, shifts, integer
-    arithmetic and comparisons: the ALU's LOP3, SHF, IADD3, ISETP and PLOP3, `Work.integer_operations`; a
-    multiply the FMA pipe's IMAD, `Work.integer_multiply_adds`, as a bit form's are, `bits.BitForm.work`),
-    else on the fp32 lanes. Its last operand's type is its operands' (a select's arms', its predicate
-    first)."""
-    count = sum(_elements(aval) for aval in outputs) * (2 if primitive is lax.clamp_p else 1)
-    dtype = jnp.dtype(inputs[-1].dtype)
-    if not (jnp.issubdtype(dtype, jnp.integer) or dtype == jnp.bool_):
-        return Work(operations=count)
-    if primitive is lax.mul_p:
-        return Work(integer_multiply_adds=count)
-    return Work(integer_operations=count)
-
-
-_ARITHMETIC = _OPERATIONS | _REDUCTIONS | SPECIAL_FUNCTIONS | {lax.convert_element_type_p, lax.atan2_p}
+_ARITHMETIC = OPERATIONS | REDUCTIONS | SPECIAL_FUNCTIONS | {lax.convert_element_type_p, lax.atan2_p}
 """The primitives a kernel body's count prices by `operation_work`: its elementwise arithmetic, a product
 apart (`_Counting.equation`'s, a TPU core's)."""
 
@@ -2010,85 +1826,6 @@ def _static(equation, given: Sequence[bool]) -> bool:
         # An iota's, and the platform its program's compile chooses for (`_platform_branch`).
         return True
     return equation.primitive in _PURE and bool(given) and all(given)
-
-
-def operation_work(primitive, inputs: Sequence, outputs: Sequence, params: Mapping,
-                   target: targets.GpuTarget | None = None, *, forms: Mapping | None = None,
-                   fp32: bool | None = None) -> Work:
-    """What one equation of `primitive` computes over operands and results of the avals `inputs` and
-    `outputs` (each its shape and dtype), with `params`, on `target` (the process's own, or the one it
-    assumes, where None: `generation.gpu_target`): the one rule the counter prices a kernel body's
-    elementwise arithmetic by (`emitted`) and the algebra a term (`dew.algebra.cost.work`). An elementwise
-    operation's work (`_operated`); a reduction's one operation an input element; a special function's
-    exponentials and a conversion's conversions, one an output element; a product's `2 m n k`, its output's
-    elements over its contracted ones, in the mode and passes XLA multiplies it in on `target`
-    (`product.product_mode`: on a TPU, an fp32 product's bfloat16 passes); what moves and computes nothing
-    nothing (`_FREE`: a layout change, a barrier); any other primitive's output elements unpriced
-    (`Work.unpriced_operations`). With `forms` (a kernel's: `APPROXIMATE_FORMS`, `ACCURATE_FORMS`), a special
-    function issues its form an output element, one with none unpriced; without, an fp32 one on a CUDA
-    target XLA's own (`XLA_FORMS`, M-FS-78), any other one exponential an element. An fp32 division on a
-    CUDA target issues its kernel's form (`MOSAIC_DIVISION`), XLA's own `div.rn.f32`'s (`IEEE_DIVISION`,
-    M-FS-77); other widths' and a TPU's, unmeasured, an operation an element. A correctly rounded one issues
-    its native form where a kernel's forms state one (a Triton kernel's, `TRITON_FORMS`), else the software
-    division it lowers to (XLA's and Mosaic GPU's, `division.software_divide`), counted as a
-    kernel's body is, through its calls (row 12886). An integer power issues its repeated squaring's
-    multiplies, a negative one beside the division of one by them (row 12948). A kernel's fp32 erf and atan2
-    issue the polynomials its forms state (`POLYNOMIAL_FORMS`); another's erf one operation and atan2
-    unpriced, unmeasured (an fp64 one lowers to libdevice's own). Whether an operation is fp32 its results'
-    dtypes say, or `fp32` where a caller states it (the algebra's terms hold no dtype)."""
-    if primitive is division.correctly_rounded_divide_p:
-        if (native := (forms or {}).get(primitive)) is not None:
-            return repeated(native, sum(_elements(aval) for aval in outputs))
-        kind = next((name for name, table in _KERNEL_FORMS.items() if forms == table), None)
-        return _software_division(tuple((tuple(aval.shape), np.dtype(aval.dtype)) for aval in inputs),
-                                  target or generation.gpu_target(), kind)
-    if primitive is lax.div_p and _fp32_on_cuda(outputs, target, fp32) and (
-            (form := IEEE_DIVISION if forms is None else forms.get(primitive)) is not None):
-        return repeated(form, sum(_elements(aval) for aval in outputs))
-    if primitive is lax.integer_pow_p:
-        # Repeated squaring's multiplies, as jax lowers it, and a negative power's reciprocal of them.
-        power = abs(params["y"])
-        squared = _operated(lax.mul_p, inputs, outputs)
-        squarings = repeated(squared, max(power.bit_length() + power.bit_count() - 2, 0))
-        return squarings if params["y"] >= 0 else squarings + operation_work(
-            lax.div_p, [*inputs, *inputs], outputs, {}, target, forms=forms, fp32=fp32)
-    if (primitive in POLYNOMIAL_FORMS and (form := (forms or {}).get(primitive)) is not None
-            and _fp32(outputs, fp32)):
-        return repeated(form, sum(_elements(aval) for aval in outputs))
-    if primitive in _OPERATIONS:
-        return _operated(primitive, inputs, outputs)
-    if primitive in _REDUCTIONS:
-        return Work(operations=_elements(inputs[0]))
-    if primitive in SPECIAL_FUNCTIONS:
-        elements = sum(_elements(aval) for aval in outputs)
-        if forms is None:
-            measured = XLA_FORMS.get(primitive) if _fp32_on_cuda(outputs, target, fp32) else None
-            return Work(exponentials=elements) if measured is None else repeated(measured, elements)
-        form = forms.get(primitive)
-        return Work(unpriced_operations=elements) if form is None else repeated(form, elements)
-    if primitive is lax.convert_element_type_p:
-        elements = sum(_elements(aval) for aval in outputs)
-        # Its target the dtype it names (`new_dtype`), which the algebra's terms, every value priced at fp32
-        # (`cost.VALUE`), state where their avals do not.
-        source, made = np.dtype(inputs[0].dtype), np.dtype(params.get("new_dtype") or outputs[0].dtype)
-        if source == made:
-            # Its own dtype (a weak type made strong): no instruction (FS-CONV-SASS2's fp32 to fp32).
-            return Work()
-        if forms in _KERNEL_FORMS.values():
-            form = CONVERSION_FORMS.get((source, made))
-            if form is not None:
-                return repeated(form, elements)
-        return Work(conversions=elements)
-    if primitive is lax.dot_general_p:
-        (contracted, _), _ = params["dimension_numbers"]
-        lhs, rhs = inputs[:2]
-        field, passes = product_mode(params.get("precision"), lhs.dtype, rhs.dtype,
-                                     target or generation.gpu_target())
-        flops = 2 * _elements(outputs[0]) * math.prod(lhs.shape[dimension] for dimension in contracted)
-        return multiplied(field, flops * passes)
-    if primitive in _FREE:
-        return Work()
-    return Work(unpriced_operations=sum(_elements(aval) for aval in outputs))
 
 
 def _then(first: Work, then: Work) -> Work:
@@ -2327,7 +2064,7 @@ def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -
     issuing = counted.issued(issue_slots, stated.steps, programs, stated.tiles)
     # A Mosaic GPU program's warps: a core map's (`plgpu.kernel`) or a call compiled with Mosaic GPU's
     # parameters (`forms_of`); another backend's unknown.
-    mosaic = kernel.primitive is mpmd.mpmd_map_p or forms in _KERNEL_FORMS.values()
+    mosaic = kernel.primitive is mpmd.mpmd_map_p or forms in KERNEL_FORMS.values()
     return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing)),
                     _warps(counted) if mosaic else 0.0, counted.live)
 
