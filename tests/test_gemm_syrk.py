@@ -8,7 +8,6 @@ import pytest
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
-from dew.nn.kernels.templates.gemm import syrk
 
 pytestmark = pytest.mark.kernel
 SEEDS = 8

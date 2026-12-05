@@ -16,8 +16,8 @@ import pytest
 from low_precision_support import decoded_weight_dot
 from reference_error import assert_as_exact
 
-from dew.nn.kernels import formats, gemm, generation, grouped_matmul
-from dew.nn.kernels.templates.gemm import factored, packed
+from dew.nn.kernels import formats, gemm, generation
+from dew.nn.kernels.templates.gemm import factored
 
 
 @pytest.mark.parametrize("devices", [2, 4], ids=["whole groups a device", "groups cut by the devices"])
