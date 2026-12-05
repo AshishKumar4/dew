@@ -44748,11 +44748,6 @@ null,
 null,
 919908352
 ],
-"tests/test_recurrence_solve_range.py::test_an_fp32_operand_splits_into_finite_parts_summing_to_it": [
-0.34,
-null,
-919908352
-],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[gated-a fading memory]": [
 30.309,
 null,
