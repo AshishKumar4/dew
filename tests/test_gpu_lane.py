@@ -238,16 +238,12 @@ def test_partial_equal_count_recut_keeps_the_complete_baseline(ci, tmp_path, mon
         root = tmp_path / str(legacy)
         monkeypatch.setenv("DEW_XLA_CACHE_URL", root.as_uri())
         store = ci.r2.FileStore(root)
-        def put_cut(group, cell):
-            cut = group
+        for cut, cell in ((old[0][0], "first"), (old[1][0], "second"), (new[0][0], "partial")):
             if legacy:
                 stamp, rest = cut.split(".", 1)
                 cut = stamp.partition("-")[0] + "." + rest
             name = ci.row("3.12", file, cut + "@prepare-sm90")
             store.put(ci.baseline_key(rev, "3.12", name, held), json.dumps({"unprepared": [cell]}).encode())
-        put_cut(old[0][0], "first")
-        put_cut(old[1][0], "second")
-        put_cut(new[0][0], "partial")
         assert p.before(ci, "3.12", file, "@prepare-sm90", time.monotonic() + 10) == {"first", "second"}
 
 
