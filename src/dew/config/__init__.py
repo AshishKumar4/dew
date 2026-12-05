@@ -62,6 +62,7 @@ from dew.config.sweep import RandomSearch, Search, Space, read_ledger, write_led
 from dew.config.trainer import (
     PASSES,
     Diagnostics as Diagnostics,
+    Located,
     SourceOptions as SourceOptions,
     SourceOptionsKeywords,
     TrainerConfig as TrainerConfig,
@@ -1096,7 +1097,8 @@ class RunConfig:
         if here == str(location(trainer.directory(trainer.name))) or not any(
                 entry.name.isdigit() for entry in held.iterdir()):
             return self
-        return dataclasses.replace(self, trainer=dataclasses.replace(trainer, location=here))
+        return dataclasses.replace(self, trainer=dataclasses.replace(
+            trainer, location=Located(trainer.name, trainer.checkpoint_dir, here)))
 
     @classmethod
     def read(cls, record: Mapping[str, object], *, trust: Sequence[str] = ()) -> Self:
