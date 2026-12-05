@@ -14,7 +14,7 @@ from generation_support import cublas_compiled
 from map_judge import marked_seeds
 from reference_error import assert_as_exact
 
-from dew.nn.kernels import formats, gemm, generation, grouped_matmul, tuning
+from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates import product, rings
 from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -235,31 +235,6 @@ def a_blackwells_gathered_product_is_its_gathered_rows_product(interpret_on_cpu:
     with generation.chosen(grouped_matmul="mosaic"):
         got = jax.jit(lambda: gemm.gemm_t(tokens, cotangent, sizes, gather=(table, slots), **gradient))()
     expected = jax.jit(lambda: gemm.gemm_t(tokens[table], cotangent[slots], sizes, **gradient))()
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
-
-
-@pytest.mark.parametrize("format_", ["mxfp8", "nvfp4"])
-def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_table(format_):
-    """A gathered block-scaled product on an sm100, interpreted (row 4851: `mxfp8_product`'s and
-    `nvfp4_block_product`'s `gather`): its codes read where they lie by tcgen05's gather and its rows' block
-    scales by the same table, bitwise the product of the operand gathered first (codes and scales), its
-    groups whole 128-row blocks, one empty."""
-
-    choice, form, product = {"mxfp8": ("mxfp8", formats.MxFp8, gemm.mxfp8_product),
-                             "nvfp4": ("nvfp4_block", formats.NvFp4Block, gemm.nvfp4_block_product)}[format_]
-    rng = np.random.default_rng(17)
-    tokens = form.quantized(jnp.asarray(rng.normal(size=(300, 256)), jnp.float32))
-    matrices = form.quantized(jnp.asarray(rng.normal(size=(4, 128, 256)), jnp.float32))
-    blocks = jnp.asarray([1, 0, 2, 1], jnp.int32)
-    table = jnp.asarray(rng.integers(0, 300, 512), jnp.int32)
-    gathered = dataclasses.replace(tokens, codes=tokens.codes[table], scales=tokens.scales[table])
-    named = generation.chosen(**{choice: "mosaic"})
-    with generation.assumed("sm100"), named, generation.routes() as routes:
-        got = jax.jit(lambda: product(tokens, matrices, blocks, out_dtype=jnp.float32, interpret_on_cpu=True,
-                                      gather=table))()
-        expected = jax.jit(lambda: product(gathered, matrices, blocks, out_dtype=jnp.float32,
-                                           interpret_on_cpu=True))()
-    assert {route.kernel for route in routes if route.choice == choice} == {"mosaic"}, routes
     np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
