@@ -212,6 +212,11 @@ def test_an_eager_product_of_no_groups_lands_where_a_product_of_its_operands_wou
         np.testing.assert_array_equal(got, np.zeros_like(got))
         assert not np.signbit(got).any()
 
+    def split_as_the_bank(each, label):
+        placed = each.sharding
+        assert isinstance(placed, NamedSharding), label
+        assert placed.mesh == mesh and placed.spec[-1] == "tensor", label
+
     mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
     whole = NamedSharding(mesh, PartitionSpec())
     by_width = NamedSharding(mesh, PartitionSpec(None, None, "tensor"))
@@ -220,7 +225,7 @@ def test_an_eager_product_of_no_groups_lands_where_a_product_of_its_operands_wou
     sizes = jax.device_put(jnp.zeros((0,), jnp.int32), whole)
     for how in ("call", "jvp", "jvp unjitted", "vmap"):
         value, derivative = _no_groups_derivatives(how, rows, bank, sizes)
-        assert value.sharding.mesh == mesh and value.sharding.spec[-1] == "tensor", how
+        split_as_the_bank(value, how)
         for each in (value, *jax.tree.leaves(derivative)):
             assert each.devices() == set(mesh.devices.flat), how
             zeros(each)
@@ -228,12 +233,13 @@ def test_an_eager_product_of_no_groups_lands_where_a_product_of_its_operands_wou
                                           jax.device_put(jnp.full((0, 4, 128), 1.0), by_width),
                                           jax.device_put(jnp.full((0,), 0), whole))
     assert weak.weak_type and (weak + jnp.ones((8, 128), jnp.bfloat16)).dtype == jnp.bfloat16
-    assert weak.sharding.mesh == mesh and weak.sharding.spec[-1] == "tensor"
+    split_as_the_bank(weak, "weak")
     zeros(weak)
     with jax.set_mesh(mesh):
         closed = jax.jit(lambda rows: xla_products.placed_ragged_dot(
             rows, bank, sizes, preferred_element_type=jnp.float32))(rows)
-    assert closed.sharding.spec[-1] == "tensor"
+    placed = closed.sharding
+    assert isinstance(placed, NamedSharding) and placed.spec[-1] == "tensor"
     zeros(closed)
 
     auto = jax.make_mesh((2,), ("tensor",), (AxisType.Auto,), devices=jax.devices()[:2])
