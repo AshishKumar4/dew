@@ -1945,11 +1945,15 @@ def modelled_heavy_masks(draws) -> list:
     9684Xs'), and a recording classed what its live site would not (row 15168). Each scale is squared at its
     leaf's shape, laid out as a measured error is (C order, so its rows sum alike), none where it is stated
     none, and nothing is made for a leaf the rule does not class."""
+    def square(leaf, scale) -> np.ndarray:
+        # The scale against the leaf's zeros, broadcast as their difference was, squared in float64.
+        rounded = np.asarray(0.0 if scale is None else scale, np.float32)
+        shape = np.broadcast_shapes(np.shape(rounded), np.shape(leaf))
+        return np.square(np.broadcast_to(rounded, shape), dtype=np.float64, order="C")
+
     def squared():
         for truth, scales in draws:
-            yield [np.square(np.broadcast_to(0.0 if scale is None else np.asarray(scale, np.float32)
-                                             .astype(np.float64), np.shape(leaf)), order="C")
-                   if _classed(leaf) else None
+            yield [square(leaf, scale) if _classed(leaf) else None
                    for leaf, scale in zip(jax.tree.leaves(truth), scales, strict=True)]
     return _heavy(squared())
 

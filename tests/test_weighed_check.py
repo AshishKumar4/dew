@@ -195,31 +195,35 @@ def test_a_reference_is_classed_alike_run_or_recorded():
 
 def test_a_reference_is_classed_by_its_modelled_errors_whatever_its_scales_layout():
     """The modelled classing is `heavy_masks`' rule over the reference's modelled errors, each scale (float32)
-    against a truth of zeros: a scale broadcast over its leaf's rows, one stated none on a leaf it classes
-    (an error of none), and one laid out in Fortran order, whose rows sum as a C-ordered error's do, so an
-    element at the boundary of its row's uniform share is classed alike (8 + 2**-49 against a row summing
-    to 8 + 2**-48); a scalar leaf and a last axis of one have no class."""
+    against a truth of zeros: a scale broadcast over its leaf's rows or past it (a leading axis of one),
+    one stated none on a leaf it classes (an error of none), and one laid out in Fortran order, whose rows
+    sum as a C-ordered error's do, so an element at the boundary of its row's uniform share is classed
+    alike (8 + 2**-49 against a row summing to 8 + 2**-48); a scalar leaf and a last axis of one have no
+    class."""
     tiny = 2.0 ** -25
     rows = np.array([[2, 1, 1, 1, 1, tiny, tiny, tiny], [2, 1, 1, 1, 1, tiny, tiny, tiny]], np.float32)
     later = np.zeros((2, 8), np.float32)
     later[:, 1] = 2.0 ** -26
-    draws = [([np.zeros((2, 8)), np.zeros((2, 4)), np.zeros((2, 4)), np.zeros(()), np.zeros((3, 1))],
-              [np.asfortranarray(rows), np.array([4.0, 1.0, 1.0, 1.0], np.float32), None,
-               np.float32(1.0), np.ones((3, 1), np.float32)]),
-             ([np.zeros((2, 8)), np.zeros((2, 4)), np.zeros((2, 4)), np.zeros(()), np.zeros((3, 1))],
-              [np.asfortranarray(later), np.array([4.0, 1.0, 1.0, 1.0], np.float32),
-               np.array([[1.0, 1.0, 1.0, 3.0]] * 2, np.float32), np.float32(1.0),
-               np.ones((3, 1), np.float32)])]
+    truth = [np.zeros((2, 8)), np.zeros((2, 4)), np.zeros((2, 4)), np.zeros((2, 4)), np.zeros(()),
+             np.zeros((3, 1))]
+    draws = [(truth, [np.asfortranarray(rows), np.array([4.0, 1.0, 1.0, 1.0], np.float32), None,
+                      np.array([[[1.0, 2.0, 1.0, 1.0]] * 2], np.float32), np.float32(1.0),
+                      np.ones((3, 1), np.float32)]),
+             (truth, [np.asfortranarray(later), np.array([4.0, 1.0, 1.0, 1.0], np.float32),
+                      np.array([[1.0, 1.0, 1.0, 3.0]] * 2, np.float32),
+                      np.array([[[1.0, 2.0, 1.0, 1.0]] * 2], np.float32), np.float32(1.0),
+                      np.ones((3, 1), np.float32)])]
     modelled = parity.modelled_heavy_masks(draws)
 
     def errors(truth, scales):
-        return ([np.broadcast_to(np.asarray(0.0 if scale is None else scale, np.float32).astype(np.float64),
-                                 np.shape(leaf)) for leaf, scale in zip(truth, scales, strict=True)], truth)
+        # Each scale as it is, unbroadcast, against its leaf's zeros: their difference broadcasts it.
+        return ([np.asarray(0.0 if scale is None else scale, np.float32).astype(np.float64)
+                 for scale in scales], truth)
 
     measured = parity.heavy_masks(errors(truth, scales) for truth, scales in draws)
     assert [None if mask is None else mask.tolist() for mask in modelled] == [
         None if mask is None else mask.tolist() for mask in measured]
-    assert modelled[0] is not None and modelled[1] is not None and modelled[3] is None and modelled[4] is None
+    assert modelled[0] is not None and modelled[3] is not None and modelled[4] is None and modelled[5] is None
 
 
 def test_a_program_holding_a_high_level_call_weighs_as_its_expansion_does():
