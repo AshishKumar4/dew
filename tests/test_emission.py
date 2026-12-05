@@ -367,6 +367,47 @@ def test_a_launch_can_hold_as_many_programs_as_its_registers_blocks_and_threads_
     assert (emission.held_of(three, h100), emission.resident_at(three, 2, h100)) == (1, 1)
 
 
+def test_a_triton_launch_issues_over_its_warps_and_is_held_by_them():
+    """A Pallas Triton program issues its body over its warps (`CompilerParams.num_warps`,
+    `emission.triton_warps`): one warp's dependent instructions leave a multiprocessor's schedulers idle
+    between them where eight hide each other's intervals, and a multiprocessor holds as many programs as
+    its threads leave room for. So one program's chain of work prices slower at one warp than at eight,
+    and a multiprocessor holds fewer programs of eight warps than of one (the fused norm launches' price
+    against XLA's, row 15429). Counted as no backend's, its warps were none and its residency unknown."""
+    from jax.experimental.pallas import triton as pltriton
+
+    from dew.nn.kernels.templates import cost
+
+    row = jax.ShapeDtypeStruct((1024,), jnp.float32)
+
+    def chained(x_ref, o_ref):
+        x = x_ref[...]
+        for _ in range(64):
+            x = x * x + 1.0
+        o_ref[...] = x
+
+    def launched(warps: int):
+        launch = pl.pallas_call(chained, out_shape=row, grid=(1,),
+                                compiler_params=pltriton.CompilerParams(num_warps=warps))
+        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(row).jaxpr
+        (kernel,) = [each for each in programs.equations(traced) if "cost_estimate" in each.params]
+        return kernel
+
+    def priced(warps: int) -> tuple[float, int]:
+        """One program's seconds at `warps` warps, and the programs a multiprocessor holds of it."""
+        kernel = launched(warps)
+        work, held = emission.work_of(kernel), emission.held_of(kernel, target)
+        assert work is not None and held is not None, (work, held)
+        warps = emission.warps_of(kernel) or 0.0
+        return cost.launch_seconds(work, 1, target, resident=held, warps=warps), held
+
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        (one, held_one), (eight, held_eight) = priced(1), priced(8)
+    assert one > eight, (one, eight)
+    assert held_eight < held_one, (held_one, held_eight)
+
+
 def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
     """A loaded tile ordered by an optimization barrier before its atomic add into global memory keeps the
     load's layout through the barrier (`provenance`: a barrier holds its operands as they are), so its add
