@@ -1371,6 +1371,7 @@ def test_a_region_traced_again_under_an_explicit_mesh_keeps_its_operands_shardin
     operand carries in and the program reshards the other to holds them alike, where an operand traced again
     unsharded met the resharded one (a looped decoder's gathered block, every remat)."""
     from dew.algebra import normal_form
+    from dew.algebra.forms import aval
 
     mesh = jax.make_mesh((2,), ("fsdp",), (jax.sharding.AxisType.Explicit,), devices=jax.devices()[:2])
     with jax.set_mesh(mesh):
@@ -1381,4 +1382,5 @@ def test_a_region_traced_again_under_an_explicit_mesh_keeps_its_operands_shardin
         closed = jax.make_jaxpr(
             lambda a, b: jnp.einsum("bij,bjk->bik", a, jax.sharding.reshard(b, spec)))(left, right)
         found = normal_form.canonical(closed)
-    assert [out.sharding.spec for out in found.out_avals] == [out.sharding.spec for out in closed.out_avals]
+    assert [aval(var).sharding.spec for var in found.jaxpr.outvars] == [
+        aval(var).sharding.spec for var in closed.jaxpr.outvars]
