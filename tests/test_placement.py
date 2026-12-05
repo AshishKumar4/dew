@@ -224,3 +224,24 @@ def test_a_weak_typed_leafs_placed_shape_lowers_the_program_its_array_is_called_
     shape = placed_shapes(count, sharding, weak=True)
     stepped = jax.jit(lambda count: count + 1)
     assert program_digest(stepped.trace(shape).lower()) == program_digest(stepped.trace(count).lower())
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_layouts_empty_rule_table_splits_a_batchs_rows_over_no_axis():
+    """A layout whose rule table is empty (`Layout(rules=())`) splits a batch's rows over no mesh axis, as a
+    trainer binds it (`dew.training.distributed.ruled`), where the default table splits them over the data
+    axes (row 15454: an empty table bound read as none, the default table's in its place)."""
+    from dew.mesh import batch_axes
+    from dew.training.distributed import ruled
+
+    class Owner:
+        def __init__(self, layout):
+            self.layout = layout
+
+        @ruled
+        def rows(self, mesh):
+            return batch_axes(mesh)
+
+    mesh = jax.make_mesh((8,), ("data",))
+    assert "data" in Owner(Layout()).rows(mesh)
+    assert Owner(Layout(rules=())).rows(mesh) == ()

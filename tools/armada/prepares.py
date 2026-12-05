@@ -7,8 +7,8 @@ from the tests it left unprepared. The standard library alone, loaded by ci.py b
 import ast
 import collections
 import functools
+import hashlib
 import json
-import math
 import os
 import subprocess
 import sys
@@ -32,12 +32,6 @@ cuts are timed, its first cuts seeded from them)."""
 PREPARE_SECONDS = 600.0
 """A dry prepare's weight where armada timed none of its row: the longest file's, tests/test_gpu_models.py's
 for sm90, 580 s on an armada container (2026-11-22; 80 to 322 s on a GPU node's CPU)."""
-CUT_SHORT = 0.75
-"""The share of a dry prepare's full cap (`budget`) from which a timed row up to the cap ran out of its
-time (`groups_of`): what it took is no more than a floor of its work, which counts twice. A tuning heuristic,
-no bound: a process starts late where its task's topology, baseline lookup and earlier rows drew on the shared
-budget, its cap that much earlier (a cold attention cut capped at 217 s, 2026-11-25), and a row that
-completes may take past it too, counting twice all the same."""
 TOPOLOGY_SCRIPT = ("import sys; from pathlib import Path; sys.path.insert(0, 'tests'); "
                    "import generation_support; "
                    "generation_support.node_topology(Path(sys.argv[1]), sys.argv[2])")
@@ -75,159 +69,6 @@ def marked(text: str, mark: str) -> bool:
     return any(_is_mark(node, mark) for node in ast.walk(tree))
 
 
-@functools.cache
-def marked_tests(text: str, mark: str) -> frozenset[str]:
-    """The test functions of a test file's source `text` that carry pytest's mark `mark`, each as its node id
-    names it past its file (`test_a`, `TestB::test_b`): every one where the module's pytestmark names it, else
-    each whose own decorators or its class's do; a parameter's mark marks its function."""
-    return frozenset(_marked_functions(text, mark))
-
-
-Bound = dict[str, tuple[int | None, int | None]]
-"""What a scope's names are bound to where the source states it, as each binding ran: how many values the bound
-object holds (`_count`) and the integer it is (`_integer`), None for either it is not or the source does not say."""
-
-
-@functools.cache
-def _marked_functions(text: str, mark: str) -> dict[str, int]:
-    """`marked_tests`, each with how many tests pytest collects of it (`_parameters`), read in source order:
-    a decorator's values are its names' bindings where its function is defined, as pytest's collection takes
-    them, whatever the module binds them to later."""
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return {}
-    whole = any(isinstance(node, ast.Assign)
-                and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets)
-                and any(_is_mark(each, mark) for each in ast.walk(node.value)) for node in tree.body)
-
-    def tests(body: list[ast.stmt], held: bool, prefix: str, outer: int, bound: Bound) -> dict[str, int]:
-        found = {}
-        for node in body:
-            if isinstance(node, ast.ClassDef):
-                # A class body's own names shadow the module's there, its methods' decorators reading them.
-                found |= tests(node.body, held or any(_is_mark(each, mark) for each in node.decorator_list),
-                               f"{prefix}{node.name}::", outer * _parameters(node.decorator_list, bound),
-                               dict(bound))
-            elif (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
-                  and (held or any(_is_mark(each, mark) for decorator in node.decorator_list
-                                   for each in ast.walk(decorator)))):
-                found[prefix + node.name] = outer * _parameters(node.decorator_list, bound)
-            _bind(node, bound)
-        return found
-    return tests(tree.body, whole, "", 1, {})
-
-
-def _bind(statement: ast.stmt, bound: Bound) -> None:
-    """`bound` as it stands after `statement` runs: a plain assignment's names bound to its value as read now,
-    an annotated one's alike; every other name the statement binds or deletes (a definition's own, an import's,
-    a loop's, an augmented or conditional assignment's, a walrus's) bound to what the source does not state."""
-    if isinstance(statement, ast.Assign) and all(isinstance(target, ast.Name) for target in statement.targets):
-        value = (_count(statement.value, bound), _integer(statement.value, bound))
-        bound |= {target.id: value for target in statement.targets if isinstance(target, ast.Name)}
-        return
-    if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
-        if statement.value is not None:
-            bound[statement.target.id] = (_count(statement.value, bound), _integer(statement.value, bound))
-        return
-    # Bound still, to what the source does not state (a builtin it shadows read as unknown too).
-    bound |= dict.fromkeys(_names_bound(statement), (None, None))
-
-
-def _names_bound(statement: ast.stmt) -> set[str]:
-    """The names `statement` binds or deletes in its own scope: never those of a nested function's or class's body,
-    only its name."""
-    found: set[str] = set()
-    stack: list[ast.AST] = [statement]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            found.add(node.name)
-            if node is not statement:
-                continue
-            stack += [*node.decorator_list, *getattr(node, "bases", [])]
-            continue
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            found.add(node.id)
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            found |= {(alias.asname or alias.name).partition(".")[0] for alias in node.names}
-        elif isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            # Their own scopes; a walrus within one still binds here.
-            found |= {each.target.id for each in ast.walk(node)
-                      if isinstance(each, ast.NamedExpr) and isinstance(each.target, ast.Name)}
-            continue
-        stack += list(ast.iter_child_nodes(node))
-    return found
-
-
-def _parameters(decorators: list[ast.expr], bound: Bound) -> int:
-    """How many tests a function (or each method of a class) is collected as by its `parametrize` decorators:
-    the product of their value counts (`_count`), each read where the source states it; one for each whose
-    values it does not, so the product is then a floor of the collection, not its count."""
-    product = 1
-    for decorator in decorators:
-        if isinstance(decorator, ast.Call) and _is_mark(decorator, "parametrize"):
-            values = decorator.args[1] if len(decorator.args) > 1 else next(
-                (keyword.value for keyword in decorator.keywords if keyword.arg == "argvalues"), None)
-            product *= (_count(values, bound) if values is not None else None) or 1
-    return product
-
-
-def _count(node: ast.expr, bound: Bound) -> int | None:
-    """How many values `node` holds where its source states it: a list, tuple or set display (an element
-    starred by its own count), `range` of integers, `list`, `tuple` or `sorted` of such, a comprehension over
-    one with no condition, or a name bound to any of these where it is read (`bound`); else None."""
-    if isinstance(node, ast.Name):
-        return bound.get(node.id, (None, None))[0]
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        total = 0
-        for each in node.elts:
-            count = _count(each.value, bound) if isinstance(each, ast.Starred) else 1
-            if count is None:
-                return None
-            total += count
-        return total
-    if (isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)) and len(node.generators) == 1
-            and not node.generators[0].ifs and not node.generators[0].is_async):
-        return _count(node.generators[0].iter, bound)
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords \
-            and node.func.id not in bound:
-        if node.func.id in ("list", "tuple", "sorted") and len(node.args) == 1:
-            return _count(node.args[0], bound)
-        if node.func.id == "range" and 1 <= len(node.args) <= 3:
-            bounds: list[int] = []
-            for each in node.args:
-                if (value := _integer(each, bound)) is None:
-                    return None
-                bounds.append(value)
-            return None if bounds[2:] == [0] else len(range(*bounds))
-    return None
-
-
-def _integer(node: ast.expr, bound: Bound) -> int | None:
-    """An integer the source states: a literal, a negated one, or a name bound to one where it is read."""
-    if isinstance(node, ast.Name):
-        return bound.get(node.id, (None, None))[1]
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-        value = _integer(node.operand, bound)
-        return None if value is None else -value
-    return node.value if isinstance(node, ast.Constant) and type(node.value) is int else None
-
-
-def gpu_tests(name: str, text: str, nodes: list[str]) -> int:
-    """How many tests of test file `name` (its source `text`) are marked `gpu`: its recorded node ids
-    (`nodes`, the durations record's: its collection as a run kept it) of such a function, each parameter its
-    own; else, where the record holds none (a file new since), each such function's tests as pytest collects
-    them, read from its `parametrize` decorators' values where the source states them as the function is
-    defined (`_parameters`), a decorator whose values it does not state counting one, so a floor of the
-    collection then, never its count; at least one. What a dry prepare's file is cut into before any run of it
-    is timed (`planned`): read as its functions alone, a new file of eight parametrized kernel parts was one
-    group, its heavy parts in one task (2026-12-01, train 1574's attention kernels)."""
-    functions = _marked_functions(text, "gpu")
-    recorded = [node for node in nodes if node.partition("::")[2].partition("[")[0] in functions]
-    return max(len(recorded) or sum(functions.values()), 1)
-
-
 def prepared_cut(nodes: list[str], count: int) -> list[list[str]]:
     """A dry prepare's `count` groups of a test file's `nodes` (node-id order): runs of consecutive tests
     whose sizes differ by at most one, each group to one run while there are tests (no group empty a test
@@ -241,18 +82,6 @@ def prepared_cut(nodes: list[str], count: int) -> list[list[str]]:
     for index in range(runs):
         groups[index] = nodes[index * len(nodes) // runs:(index + 1) * len(nodes) // runs]
     return groups
-
-
-def tier_files(files: list[str], nodes: Mapping[str, list[str]]) -> list[tuple[str, bool, int]]:
-    """Of test `files`, those the GPU tier runs (a test marked `gpu`), each with whether it holds a test of
-    a user's process (`users_process`) and how many tests are marked `gpu` (`gpu_tests`, of its recorded node
-    ids, `nodes`)."""
-    found = []
-    for name in files:
-        text = Path(name).read_text()
-        if marked(text, "gpu"):
-            found.append((name, marked(text, "users_process"), gpu_tests(name, text, nodes.get(name, []))))
-    return found
 
 
 def prepared_group(group: str, varied: str) -> bool:
@@ -269,31 +98,6 @@ def parsed(row_variant: str) -> tuple[str, bool]:
     """`variant`'s generation and whether it is a user's process's."""
     named = row_variant.removeprefix(PREPARE)
     return named.removesuffix(USERS), named.endswith(USERS)
-
-
-def groups_of(rows: Sequence[float] | None, bound: float) -> int:
-    """How many groups a file is prepared in whose groups' prepares took `rows` seconds (its cut's, in group
-    order; None: never timed): the fewest, cut by count (`prepared_cut`), in which no group's work passes a
-    dry prepare's cap (`bound`, `budget`), each measured group's work read as spread evenly over its tests
-    (the groups of another count are runs of consecutive tests too), as a site's draws are cut to a task's
-    budget (planning.py's `wall_budget`). A row within `CUT_SHORT` of the cap counts twice: one stopped at a
-    cap whatever it had left (train 1640: test_gpu_flows' eighth group of 19, weighed 960 s, stopped at
-    519 s)."""
-    if rows is None:
-        return 1
-    rows = [seconds * (2 if CUT_SHORT * bound <= seconds <= bound else 1) for seconds in rows]
-    measured = len(rows)
-
-    def heaviest(count: int) -> float:
-        # Group `index` of `count` holds the share [index / count, (index + 1) / count) of the file's tests.
-        return max(sum(seconds * measured * max(0.0, min((index + 1) / count, (each + 1) / measured)
-                                                - max(index / count, each / measured))
-                       for each, seconds in enumerate(rows)) for index in range(count))
-
-    count = max(1, math.ceil(sum(rows) / bound))
-    while heaviest(count) > bound:
-        count += 1
-    return count
 
 
 def process(ci, python: str, file: str, group: str, verdict: Path, left: float, *, unit: str, threads: str,
@@ -378,29 +182,72 @@ def held_caps(ci) -> str:
     return json.dumps(caps) if caps else ""
 
 
-def planned(files: list[tuple[str, bool, int]], took: Callable[[str, str], list[float] | None],
-            varied: str, bound: float) -> list[tuple[str, str]]:
-    """The dry prepares' rows (`run`), each a file and its group: each GPU tier file of `files`
-    (`tier_files`) for each generation of `PREPARED`, its lane's process and, where it holds a test of a
-    user's process, that process's, each a row (`variant`, after `varied`, ci.py's `VARIED`). A file is
-    prepared in groups of its tests (`G/N`, `prepared_cut`), each a row: as many as hold each group's work
-    within a dry prepare's cap, `bound` (`budget`), by the rows its last cut took (`took`, by file and
-    variant, in group order: those ci.py's `measured_cut` sums; `groups_of`), and before any run of it is
-    timed one a `gpu`-marked test, so no first prepare of a file sets a train's
-    wall (Main, 2026-11-22: tests/test_gpu_flows.py's ten flows, whole, ran past a task's 1,575 s). A
-    timed file is cut as its work needs, never by a record's count of its tests, which a parametrization
-    since may have outgrown: a group its task finds no prepared test for prepares nothing."""
-    found = []
-    for name, users, tests in files:
+def partition(nodes: Sequence[str], seconds: Mapping[str, float], bound: float) -> list[tuple[str, float]]:
+    """Disjoint nonempty ranges over one complete collected process. A single over-bound node is indivisible."""
+    if not nodes:
+        return []
+    ordered = sorted(nodes)
+    stamp = hashlib.sha256(json.dumps(ordered, separators=(",", ":")).encode()).hexdigest()
+    cuts = []
+    begin, weight = 0, 0.0
+    for i, node in enumerate(ordered):
+        cost = seconds.get(node, PREPARE_SECONDS)
+        if i > begin and weight + cost > bound:
+            cuts.append((begin, i, weight))
+            begin, weight = i, 0.0
+        weight += cost
+    cuts.append((begin, len(ordered), weight))
+    return [(f"p{stamp}.{lo}.{hi}.{i}/{len(cuts)}", cost) for i, (lo, hi, cost) in enumerate(cuts, 1)]
+
+
+def members_of(cut: str, nodes: Sequence[str]) -> list[str]:
+    """Check the actual selected collection against its planner's digest before taking any index slice."""
+    stamp, low, high, _ = cut.split(".")
+    ordered = sorted(nodes)
+    actual = hashlib.sha256(json.dumps(ordered, separators=(",", ":")).encode()).hexdigest()
+    if stamp != "p" + actual or not 0 <= int(low) < int(high) <= len(ordered):
+        raise ValueError("dry prepare collection differs from its plan; this row cannot be graded")
+    return ordered[int(low):int(high)]
+
+
+def collected_variants(python: str, files: Sequence[str]) -> dict[str, dict[str, list[str]]]:
+    """Collect the actual parametrized node IDs and their marks once; never import tests into the planner."""
+    if not files:
+        return {}
+    with tempfile.TemporaryDirectory(prefix="prepare-nodes-") as tmp:
+        result = Path(tmp, "nodes.json")
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(Path(__file__).parent),
+               os.environ.get("PYTHONPATH", ""))), "DEW_PREPARE_COLLECTION": str(result)}
+        proc = subprocess.run([f".venv-{python}/bin/python", "-m", "pytest", "--collect-only", "-q", "-p", "prepares",
+                        "-m", "gpu and not network and not check1_shards and not shards", *files],
+                       env=env, capture_output=True, text=True)
+        if proc.returncode not in (0, 5):
+            raise RuntimeError(f"GPU prepare collection failed:\n{proc.stdout[-6000:]}\n{proc.stderr[-2000:]}")
+        return json.loads(result.read_text())
+
+
+def pytest_collection_finish(session):
+    """The collect-only subprocess installs this plugin, after every marker and selection has run."""
+    groups: dict[str, dict[str, list[str]]] = {}
+    for item in session.items:
+        file = item.nodeid.partition("::")[0]
+        mode = "users" if item.get_closest_marker("users_process") else "lane"
+        groups.setdefault(file, {}).setdefault(mode, []).append(item.nodeid)
+    Path(os.environ["DEW_PREPARE_COLLECTION"]).write_text(json.dumps(groups))
+
+
+def planned(collected: Mapping[str, Mapping[str, list[str]]], samples: Mapping[str, Mapping[str, float]],
+            python: str, varied: str, bound: float) -> list[tuple[str, str, float]]:
+    """Plan each process's collected nodes at that process's measured slow-side cost."""
+    entries = []
+    for name, processes in collected.items():
         for generation in PREPARED:
-            processes = (False, True) if users else (False,)
-            timed = [measured for each in processes
-                     if (measured := took(name, variant(generation, users=each))) is not None]
-            count = max(groups_of(rows, bound) for rows in timed) if timed else tests
-            cuts = [f"{index}/{count}" for index in range(1, count + 1)] if count > 1 else [""]
-            found += [(name, f"{cut}{varied}{variant(generation, users=each)}")
-                      for cut in cuts for each in processes]
-    return found
+            for mode, nodes in processes.items():
+                process = variant(generation, users=mode == "users")
+                observations = samples.get(f"{python}:{name}#{varied}{process}", {})
+                entries.extend((name, f"{cut}{varied}{process}", weight)
+                               for cut, weight in partition(nodes, observations, bound))
+    return entries
 
 
 def unprepared_in(truths: Path, records: Mapping[str, str],
@@ -665,23 +512,17 @@ def entries(ci, python: str, timings: dict, target: float, cache: str, stamped: 
     `reusable`, over its `prepare_shared`) read by a kept task of such rows, as any row is; every other its
     own task, weighed by its last seconds or `PREPARE_SECONDS`, a cold one's more. Its tests begin `TOKEN`,
     so its task runs it as a prepare (`run`)."""
-    grouped = ci.grouped_rows(timings.get("rows", {}))
-
-    def took(name: str, row_variant: str) -> list[float] | None:
-        groups = {group.partition(ci.VARIED)[0]: seconds
-                  for group, seconds in grouped.get((python, name), {}).items()
-                  if group.partition(ci.VARIED)[2] == row_variant}
-        return ci.cuts.measured_rows(groups)
-    parted = ci.run_keys.parted_record()
-    files = tier_files(ci.test_files(), {name: list(tests) for name, tests in parted.items()})
-    rows_ = planned(files, took, ci.VARIED, budget(ci))
+    names = [file for file in ci.test_files() if marked(Path(file).read_text(), "gpu")]
+    scheduled = planned(collected_variants(python, names), timings.get("prepare_nodes", {}), python,
+                        ci.VARIED, budget(ci))
+    costs = {(name, group): weight for name, group, weight in scheduled}
+    rows_ = list(costs)
     if not rows_:
         return []
     missed: dict[str, int] = {}
     found = ci.reusable(python, rows_, ci.prepare_shared(python), missed) if cache != "off" else {}
     print(f"plan: {python}: dry prepares kept {len(found)} of {len(rows_)}; not kept: {missed}",
           file=sys.stderr)
-    measured = timings.get("rows", {})
     entries = [{"name": f"{python}-prepare-kept-{index}", "python": python, "split": "",
                 "tests": " ".join(TOKEN + ci.kept_token(name, group, found[(name, group)])
                                   for name, group in held),
@@ -691,7 +532,7 @@ def entries(ci, python: str, timings: dict, target: float, cache: str, stamped: 
     return entries + [
         {"name": f"{python}-prepare-{index}", "python": python, "tests": TOKEN + name, "split": group,
          "rows": [ci.row(python, name, group)], **stamped,
-         "weight": measured.get(ci.row(python, name, group), PREPARE_SECONDS)}
+         "weight": costs[name, group]}
         for index, (name, group) in enumerate(rows_, start=1) if (name, group) not in found]
 
 
@@ -764,7 +605,10 @@ def listed_cuts(store, prefix: str, row_variant: str, until: float) -> dict[str,
         count = "whole" if cut == "whole" else cut.rpartition("-of-")[2]
         # A key that names no cut (no count of groups) is no run of this file's.
         if own and not rest and (count == "whole" or count.isdecimal()):
-            cuts.setdefault(count, []).append(cut)
+            # Multiple layouts of equal cardinality can have prior groups under the same commit.
+            # A partial or mixed layout cannot establish main's complete prepare baseline.
+            layout = cut.partition(".")[0] if cut.startswith("p") else ""
+            cuts.setdefault(count + (":" + layout if layout else ""), []).append(cut)
     return cuts
 
 
@@ -813,9 +657,14 @@ def _before(ci, python: str, name: str, group: str, until: float) -> set[Cell | 
         # One cut of main's whole, every group of it read with its list: a missing one would read its tests as
         # new to the row.
         whole = False
-        for count, held_cuts in sorted(cuts.items(), key=lambda item: item[0] != "whole"):
+        for identity, held_cuts in sorted(cuts.items(), key=lambda item: item[0] != "whole"):
+            count = identity.partition(":")[0]
             if count != "whole" and len(held_cuts) != int(count):
                 continue
+            if ":" in identity:
+                runs = sorted((int(c.split(".")[1]), int(c.split(".")[2])) for c in held_cuts)
+                if runs[0][0] or any(a[1] != b[0] for a, b in zip(runs, runs[1:])):
+                    continue
             whole = True
             found: set[Cell | str] = set()
             for cut in held_cuts:

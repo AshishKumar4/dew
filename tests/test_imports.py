@@ -263,3 +263,35 @@ def test_the_release_version_is_read_from_a_module_import_dew_does_not_run():
     assert metadata["tool"]["setuptools"]["dynamic"]["version"] == {"attr": "dew._version.__version__"}
 
 
+
+
+POOLED = """
+import json, os
+import dew
+from absl import flags
+from dew._devices import FRACTIONS, cuda_plugin, preallocate_gpu_pool
+imported = [os.environ.get(name) for name in FRACTIONS]
+parsed = flags.FLAGS.is_parsed()
+preallocate_gpu_pool()
+print(json.dumps([cuda_plugin(), imported, [os.environ.get(name) for name in FRACTIONS], parsed]))
+"""
+"""`import dew` in a process of its own on a host with JAX's CUDA plugin, printing the GPU pool's fraction and
+whether Abseil's flags read as parsed after it, then the fraction a training process's preparation writes."""
+
+
+def test_importing_dew_leaves_the_gpu_pool_and_abseils_flags_as_the_process_had_them(tmp_path):
+    """`import dew` writes no GPU pool fraction where JAX's CUDA plugin is installed (row 15456: it held every
+    importing process to 95%, one that trained nothing or shared its GPU among them) and marks no Abseil
+    flag parsed (row 15457: it parsed them for the whole process, for Grain, which reads its own); a training
+    process's preparation writes Dew's 95% (`preallocate_gpu_pool`)."""
+    plugin = tmp_path / "plugins" / "jax_plugins" / "xla_cuda12"
+    plugin.mkdir(parents=True)
+    (plugin / "__init__.py").write_text("def initialize():\n    pass\n")
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("XLA_PYTHON_CLIENT_MEM_FRACTION", "XLA_CLIENT_MEM_FRACTION", "DEW_POOL_WRITTEN")}
+    env |= {"JAX_PLATFORMS": "cpu", "PYTHONPATH": os.pathsep.join((str(SOURCE), str(tmp_path / "plugins")))}
+    ran = subprocess.run([sys.executable, "-c", POOLED], env=env, capture_output=True, text=True, timeout=120)
+    assert ran.returncode == 0, ran.stderr
+    plugged, imported, prepared, parsed = json.loads(ran.stdout.splitlines()[-1])
+    assert plugged and imported == [None, None] and not parsed
+    assert sorted(prepared, key=str) == ["0.95", None]

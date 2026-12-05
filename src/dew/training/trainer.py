@@ -101,7 +101,6 @@ from dew.optim_schedules import (
 from dew.registry import Unrecordable
 from dew.scores import Summary
 from dew.state import MODEL_STATE, Accumulation, TrainState, apart, drawn_in, occupied, together
-from dew.telemetry import profile as telemetry_profile
 from dew.telemetry.instrumentation import StepFlops
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
@@ -1285,16 +1284,12 @@ class Trainer(Generic[Loss, Effects]):
             # A display of this fit's own: one before it may have run other steps.
             self._display = TrainingDisplay()
             profile, checkpoints, profiler = self.profile, self.checkpoints, owned_capture(self.profile)
-            # One boundary lookup at setup: the prefetch worker and the step scopes share whichever profiler
-            # owns the capture.
-            tracer = profiler if profiler is not None else telemetry_profile.active_profile()
             ahead = self._compiler.ahead
             try:
                 # A run handed a step compiled ahead runs every program compiled with it as compiled
                 # (`_taking`).
                 with self._taking(), streaming.noting(self):
-                    trained = self._training_loop(plan, run, profiler, tracer, profile, checkpoints, state,
-                                                  resume)
+                    trained = self._training_loop(plan, run, profiler, profile, checkpoints, state, resume)
                 # The state a checkpoint would hold: the step rebuilds its narrow copies.
                 trained = dataclasses.replace(trained, compute=None)
                 # Whether this fit trained or found the run complete, inside the lifecycle, so a selection
@@ -1400,7 +1395,7 @@ class Trainer(Generic[Loss, Effects]):
         self._optimizer = declaring(self.objective.optimizer(built), _objective_axes(self.objective))
 
     def _training_loop(self, plan: FitPlan, run: FitRun, profiler: Profiler | None,
-                       tracer: Profiler | None, profile: ProfileWindow | None,
+                       profile: ProfileWindow | None,
                        checkpoints: Checkpoints | None,
                        initial: TrainState | None = None, resume: Resume = "auto") -> TrainState:
         """Place the state, dispatch the numerical steps and finish their loop before resource cleanup.
@@ -1437,10 +1432,8 @@ class Trainer(Generic[Loss, Effects]):
             # A schedule's stage ends where the commits reach its tokens (a resume's start ended those).
             self._scheduled(plan, run)
             run.open_window(profile, profiler, seen, bool(compiled))
-            capturing = tracer is not None and tracer.running
-            step_scope = (jax.profiler.StepTraceAnnotation("train", step_num=run.current)
-                          if capturing else contextlib.nullcontext())
-            with step_scope:
+            # Marked for whichever session captures it, Dew's or one JAX opened around the run (row 15459).
+            with jax.profiler.StepTraceAnnotation("train", step_num=run.current):
                 # The first read restores the stream's position and opens its reader on the prefetch
                 # worker, and a stream that may run out can on any read: a process whose read failed stops
                 # its peers before they compile or step without it.

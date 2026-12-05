@@ -30,6 +30,7 @@ from dew.decision.layout import SegmentLayout
 from dew.interop import Pretrained
 from dew.lora import LoRA
 from dew.optim import OptimConfig
+from dew.training import prepare_process
 
 LAYA = ("convaiinnovations/laya", "7b928d828b7b0e022f929d9bd2e44165aa270148")
 QWEN = ("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca")
@@ -115,4 +116,6 @@ def main(options: Options) -> None:
 
 
 if __name__ == "__main__":
+    # Before the first JAX computation, so the run holds 95% of each GPU (`dew.training.prepare_process`).
+    prepare_process()
     main(tyro.cli(Options))
