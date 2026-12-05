@@ -767,8 +767,8 @@ class _Counting:
         last = {owner(atom): at for at, equation in enumerate(equations) if at not in merged
                 for atom in equation.invars if isinstance(atom, jax_core.Var)}
         last.update((owner(atom), len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
-        words = functools.partial(liveness.words, laid=self.scope, threads=self.threads,
-                                  indexed=self.shared.indexed)
+        words = functools.cache(functools.partial(liveness.words, laid=self.scope, threads=self.threads,
+                                                  indexed=self.shared.indexed))
         around, enclosing = self.around, self.scope
         # The values it holds itself (its own refs, its equations' outputs, the inputs its caller hands it,
         # `owned`): its other inputs are its caller's, held there, which no reading of them here frees.
