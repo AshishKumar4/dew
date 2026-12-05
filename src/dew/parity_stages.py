@@ -8,11 +8,12 @@ REDRAW = 4
 FLOOR = 64
 """The fewest seeds check 1 stops at before a site's declared ones, where it declares more (BIBLE §7): a site
 of more than FLOOR declared seeds is first judged at FLOOR, and one of FLOOR or fewer at its declared seeds
-and then at all its seeds, check 1's two stages, so no site sees fewer draws before a pass than check 1's
-two stages showed it. Stopping at 32 missed sparse large faults (Dew ten times off on a tenth of the draws)
-the declared seeds caught, on sites declaring 128 and 512, and a look between a small site's declared seeds
-and its last passed one a site of 8 never shows (a replay of a suite's 110 recorded sites, 2026-12-04);
-from 64, with small sites' two looks, no fault passed more often than under the two stages."""
+and then at all its seeds, check 1's two stages as they were. Stopping at 32 missed sparse large faults (Dew
+ten times off on a tenth of the draws) the declared seeds caught, on sites declaring 128 and 512, and a look
+between a small site's declared seeds and its last passed one a site of 8 never shows; from 64, small sites
+keeping their two looks and an earlier look deciding by its interval wholly to one side alone, no faulted
+site passed that the two stages caught (a replay of a suite's 205 recorded sites, 2026-12-04,
+docs/design/testing.md)."""
 
 SIZING_FROM = 1 << 20
 """The first seed a sizing draws (`seeds_for`, paired or of the reference against itself): past every site's
