@@ -61,7 +61,6 @@ from dew.nn.kernels.templates.attention_mosaic_coop import _coop_allocations
 from dew.nn.kernels.templates.attention_mosaic_derivation import (
     WARPGROUP_WARPS,
     _band_held,
-    _choice_key,
     _column_blocks_of,
     _columns_legal,
     _computed,
@@ -908,31 +907,20 @@ class MosaicForward(_Mainloop[Tiles]):
                           target: targets.GpuTarget, launch: Callable[[Tiles], Tiles | None] | None = None
                           ) -> Tiles:
         """Pick the fastest of `candidates`, each a consumer count at each walked tile that fits it
-        (`_derived`), priced by `price_config` as it launches (`launch`, `_launchable` where None), storing
-        the choice in the tuning store beside verdicts (`tuning.stored_choice` / `tuning.store_choice`) so
-        warm starts trace nothing to price (rows 6710, 6216)."""
+        (`_derived`), priced by `price_config` as it launches (`launch`, `_launchable` where None): part of
+        the launch's derivation, which a start after reads whole from the tuning store
+        (`base._kept_derivation`), tracing nothing to price (rows 6710, 6216, 15490)."""
         if len(candidates) <= 1 or not target.multiprocessors or not cost.rates(target, device=False).tensor:
             return candidates[0]
         launch = launch or (lambda config: self._launchable(ba, config, target))
-        launched = [launch(config) or config for config in candidates]
         facts = _priced(target)
-        key = _choice_key(self, ba, tuple(launched), facts)
-        stored = None if key is None else tuning.stored_choice(target.generation, key)
-        if isinstance(stored, (tuple, list)):
-            key_tuple = tuple(stored)
-            matched = next((c for c in candidates if (c.block_q, c.consumers, c.block_k) == key_tuple), None)
-            if matched is not None:
-                return matched
         prices: dict[Tiles, float] = {}
-        for config, full in zip(candidates, launched, strict=True):
-            price = self.price_config(ba, full, facts)
+        for config in candidates:
+            price = self.price_config(ba, launch(config) or config, facts)
             if price is None:
                 return candidates[0]
             prices[config] = price
-        best = min(candidates, key=prices.__getitem__)
-        if key is not None:
-            tuning.store_choice(target.generation, key, (best.block_q, best.consumers, best.block_k))
-        return best
+        return min(candidates, key=prices.__getitem__)
 
     def _columns_help(self, ba: tokamax.BoundArguments, config: Tiles,
                       target: targets.GpuTarget) -> bool:
@@ -2014,26 +2002,17 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         unpriced: a GPU stating no `global_reduction_requests_per_clock` beside the fused launch's dQ adds),
         or one of whose launches' registers its model holds past their cap (`_launch_models`), whose spills no
         rate prices (an H100's two launches at 128 x 64 one consumer, model 331 at a budget of 248: its dQ
-        took 248 registers and 696 bytes of stack, refused, where the fused one certified). Stored beside the
-        verdicts so a warm start traces nothing to price (`_choice_key`, `tuning.stored_choice`); one whose
-        launches the model cannot count (`price_config`'s None) priced whole by nothing; the first where one
-        alone is legal or the target holds no rates."""
+        took 248 registers and 696 bytes of stack, refused, where the fused one certified). Part of the
+        launch's derivation, which a start after reads whole from the tuning store (`base._kept_derivation`,
+        row 15490); one whose launches the model cannot count (`price_config`'s None) priced whole by
+        nothing; the first where one alone is legal or the target holds no rates."""
         if len(candidates) <= 1 or not target.multiprocessors or not cost.rates(target, device=False).tensor:
             return candidates[0]
         facts = _priced(target)
-        key = _choice_key(self, ba, tuple(candidates), facts)
-        stored = None if key is None else tuning.stored_choice(target.generation, key)
-        if isinstance(stored, (tuple, list)):
-            matched = next((config for config in candidates if config.fused == bool(stored[0])), None)
-            if matched is not None:
-                return matched
         # A price is (unpriced, seconds): a candidate priced whole before any that is not, then the faster;
         # at the generation's facts of the target's size (`_priced`).
         prices = [self.price_config(ba, config, facts) or (True, math.inf) for config in candidates]
-        best = min(zip(prices, range(len(candidates)), candidates, strict=True))[2]
-        if key is not None:
-            tuning.store_choice(target.generation, key, (int(best.fused),))
-        return best
+        return min(zip(prices, range(len(candidates)), candidates, strict=True))[2]
 
     def price_config(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
                      ) -> tuple[bool, float] | None:
