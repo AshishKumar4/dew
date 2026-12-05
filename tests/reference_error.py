@@ -138,6 +138,7 @@ from dew.parity import (
     NARROW_FACTORS as NARROW_FACTORS,
     PARITY,
     RECORDED_KINDS,
+    RESOLUTION,
     ROW_FACTOR,
     SIZING_FROM,
     UPPER_TAIL,
@@ -1067,11 +1068,17 @@ class _SiteTerms:
 
 def _cancelling_terms(draw, truth, program=None):
     """The truth program a site's rows are sized by their terms with (`assert_as_exact`'s `terms`), where its
-    truth holds a row of float64 zero (below RESOLUTION of its leaf) on its first draw, decided from the truth
-    alone before any arm runs (bible §7, ledger 2851): a row whose truth is exactly zero or cancels is judged
-    at the size of what it sums, as the one-draw rule judges it, not held to the reference's residue there (a
-    fused attention's causal first row, whose one key makes its gradient exactly zero in float64, its
-    rounding's residue Dew's and the reference's alike). None where no row is zero, or where the site
+    truth cancels on its first draw, decided from the truth alone before any arm runs (bible §7, ledger
+    2851): a row whose truth is exactly zero or cancels is judged at the size of what it sums, as the
+    one-draw rule judges it, not held to the reference's residue there (a fused attention's causal first row,
+    whose one key makes its gradient exactly zero in float64, its rounding's residue Dew's and the
+    reference's alike). A leaf cancels where it holds a row of float64 zero (below RESOLUTION of its leaf)
+    that its terms size, or where the whole leaf is its terms' residue (its RMS within RESOLUTION of its
+    terms'): a gradient zero by an invariance (attention's key bias, a softmax's shift), whose every row its
+    own residue sized, both arms' worst rows over a residue that moves seed to seed (row 15435: 640 draws
+    passed 4 times the reference's, 128 had not). Its terms are traced only for leaves that hold a zero row
+    or sit below RESOLUTION of the site's largest leaf, the truth alone nominating them. None where none
+    cancels, or where the site
     states a truth no program's terms are traced from (run as given, recorded, a window loop's; ledger
     3198): every other truth traces, and a failure to is the site's. `program`, the truth as the draws
     run it (`_truth_program`: a Truth, or a truth compiled already, a jit or Dew's own programs), evaluates
@@ -1090,8 +1097,10 @@ def _cancelling_terms(draw, truth, program=None):
     inputs = widened(draw(0))
     with jax.enable_x64(new_val=True), arm_arithmetic.on_float64_device():
         leaves = [*map(np.asarray, jax.tree.leaves(_truth_of(run, inputs)))]
+        sizes = [_root_mean_square(leaf) for leaf in leaves]
+        largest = max(sizes, default=0.0)
         zero_leaves = [index for index, leaf in enumerate(leaves)
-                       if np.any(_LaidTruths.of([leaf]).sizes == 0)]
+                       if np.any(_LaidTruths.of([leaf]).sizes == 0) or sizes[index] <= RESOLUTION * largest]
         if not zero_leaves:
             return None
         # Only these leaves can change the decision below: a terms program of every output compiled each
@@ -1107,9 +1116,20 @@ def _cancelling_terms(draw, truth, program=None):
             whole, every = float64_terms(truth, *inputs)
             truths, terms = ([jax.tree.leaves(tree)[index] for index in zero_leaves]
                              for tree in (whole, every))
-    plain, termed = _LaidTruths.of(jax.tree.leaves(truths)), _LaidTruths.of(
-        jax.tree.leaves(truths), _term_leaves(terms, truths))
-    return truth if bool(np.any((plain.sizes == 0) & (termed.sizes > 0))) else None
+    held, summed = jax.tree.leaves(truths), _term_leaves(terms, truths)
+    plain, termed = _LaidTruths.of(held), _LaidTruths.of(held, summed)
+    residue = any(_root_mean_square(leaf) <= RESOLUTION * _root_mean_square(sums)
+                  for leaf, sums in zip(held, summed or [None] * len(held), strict=True)
+                  if sums is not None and np.size(leaf))
+    return truth if residue or bool(np.any((plain.sizes == 0) & (termed.sizes > 0))) else None
+
+
+def _root_mean_square(leaf) -> float:
+    """A float64 leaf's root mean square of its magnitudes, scaled by its largest first (none overflows), 0
+    for an empty leaf or one of zeros."""
+    values = np.abs(np.asarray(leaf, np.float64)).ravel()
+    largest = float(np.max(values)) if values.size else 0.0
+    return largest * float(np.sqrt(np.mean(np.square(values / largest)))) if largest > 0 else 0.0
 
 
 def _site(dew_fn, reference_fn, label: str, *, seeds: int, truth_fn, library_fn, library_row, library_leaves,
