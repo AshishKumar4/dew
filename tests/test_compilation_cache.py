@@ -188,6 +188,17 @@ JAX's cache directory and its settings after, then keeping Dew's own records of 
 whether its derived choice reads back."""
 
 
+UNHOMED = """
+import sys
+from dew._cache import enable_compilation_cache
+from dew.nn.kernels import tuning
+enable_compilation_cache(sys.argv[1])
+print(tuning.gaps("NVIDIA H100"))
+"""
+"""A process naming a bucket's cache, printing the launches its stored picks for a GPU hold
+(`tuning.gaps`)."""
+
+
 def _uncached_environment(tmp_path) -> dict[str, str]:
     """This process's environment for one of its own on the CPU, naming none of JAX's cache settings, its
     cache home under `tmp_path`."""
@@ -208,7 +219,8 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     of JAX, where a named cache's set every program cached and took JAX's kernel caches off (row 15453);
     a named cache sets no threshold of its own: JAX's size threshold stays its default. Dew's own records of
     the cache, its kernels' derived choices, verdicts and measured picks, are kept on this host's disk and
-    read back, none under the bucket's URL in the working directory (row 15528: they were)."""
+    read back, none under the bucket's URL in the working directory (row 15528: they were); a host that can
+    keep none reads no picks, and compiles."""
     import subprocess
     import sys
 
@@ -219,3 +231,10 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     assert ran.returncode == 0, ran.stderr
     assert ran.stdout.split() == ["gs://a-bucket/cache", "5.0", "0", "all", "True"]
     assert not any(work.iterdir())
+    # A host whose cache home is no directory keeps no records: its kernels read no picks, and measure anew.
+    (tmp_path / "file").write_text("")
+    homeless = {**_uncached_environment(tmp_path), "XDG_CACHE_HOME": str(tmp_path / "file")}
+    unhomed = subprocess.run([sys.executable, "-c", UNHOMED, "gs://a-bucket/cache"], cwd=work, env=homeless,
+                             capture_output=True, text=True, timeout=120)
+    assert unhomed.returncode == 0, unhomed.stderr
+    assert unhomed.stdout.split() == ["[]"]

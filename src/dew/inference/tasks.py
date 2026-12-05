@@ -115,7 +115,6 @@ if TYPE_CHECKING:
     from dew.data.text import HFTokenizer, Tokenizer
     from dew.distributed.host import HostPlacement
     from dew.distributed.placement import Layout, MeshSpec
-    from dew.interop.decoder_parts import MaskedWalk
     from dew.objectives.base import Objective
     from dew.quantization import Quantization
     from dew.registry import ModelConfig
@@ -617,12 +616,14 @@ def traced_in_its_form[TaskT: InItsForm, **P, R](
 class ResumedStep:
     """A run's own step its resume rebuilds its objective from (`dew.config.RunConfig.resumed_own`): the step
     its trainer restores (`Checkpoints.latest`, of its local tier or its persistent one), its declaration read
-    as a saved run's (`run`) and its variables' shapes and dtypes (`shapes`), its frozen collections among
-    them, both through the trainer's own checkpointer at that one step (row 15504: a persistent tier's latest
-    model read alone found none before a run's first persistent save, or another step than it restores)."""
+    as a saved run's (`run`), its variables' shapes and dtypes (`shapes`), its frozen collections among them,
+    and what its loss computed beside its model (`training`, `Objective.training_record`), each through the
+    trainer's own checkpointer at that one step (row 15504: a persistent tier's latest model read alone found
+    none before a run's first persistent save, or another step than it restores)."""
 
     run: SavedRun
     shapes: Variables
+    training: JSON
 
     @classmethod
     def of(cls, checkpoints: Checkpoints, directory: str) -> ResumedStep | None:
@@ -639,45 +640,29 @@ class ResumedStep:
         if record is None or 'unrecorded' in record:
             return None
         run = SavedRun.declared(directory, record, step)
-        return cls(run, run.objective.model_tree(checkpoints.stored(step)["variables"]))
+        return cls(run, run.objective.model_tree(checkpoints.stored(step)["variables"]),
+                   checkpoints.training(step))
 
     def source(self, model: nn.Module) -> ResumedSource:
         """`model`, the one this step declares as a resume builds it, as the source a run resuming from the
-        step trains, with what the source it started from gave its task where the run left it unstated,
-        as the step's task recorded it: the end-of-sequence ids its responses stop at (`Ending`, a causal
-        decoder's in its sampling policy) and a masked model's walk (`Walking`), so a resume's task stops
-        and walks as its start's did (row 15505: an LM resume built over the model alone stopped at no id
-        and walked MDLM's default)."""
-        from dew.interop.decoder_parts import MaskedWalk
-
-        kind = self.run.objective.settings
-        settings = None if kind is None else saved_settings(self.run.record, kind)
-        match settings:
-            case TextSettings(sampling=Sampling(eos_token_ids=int(stop))):
-                eos: tuple[int, ...] = (stop,)
-            case TextSettings(sampling=Sampling(eos_token_ids=tuple(stops))) | MaskedSettings(
-                    eos_token_ids=stops) | BlockSettings(eos_token_ids=stops):
-                eos = tuple(stops)
-            case _:
-                eos = ()
-        match settings:
-            case MaskedSettings(solver=Unmask() | Confident() as solver):
-                walk = MaskedWalk(solver, settings.sampling_steps, settings.block, settings.process.endpoint)
-            case _:
-                walk = None
-        return ResumedSource(model, self.shapes, eos, walk)
+        step trains, naming the end-of-sequence ids its objective took from the source it started from
+        (`Ending`), as the step's training record states them (`training`), so a resume's task stops as its
+        start's did, whatever its preview's sampling states (row 15505: an LM resume built over the model
+        alone stopped at no id)."""
+        stops = self.training.get("eos_token_ids") if isinstance(self.training, dict) else None
+        eos = tuple(integer(stop, "eos_token_ids") for stop in stops) if isinstance(stops, list) else ()
+        return ResumedSource(model, self.shapes, eos)
 
 
 @dataclass(frozen=True)
 class ResumedSource:
     """A run's own step's model as its resume trains it (`ResumedStep.source`): a loaded source
     (`dew.objectives.base.Source`) over the step's shapes, which its restore fills, naming the
-    end-of-sequence ids (`Ending`) and masked walk (`Walking`) the run's start took from its source."""
+    end-of-sequence ids (`Ending`) the run's start took from its source."""
 
     model: nn.Module
     variables: Variables
     eos_token_ids: tuple[int, ...]
-    masked_walk: MaskedWalk | None
     text_processor: None = None
 
 

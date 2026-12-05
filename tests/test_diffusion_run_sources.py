@@ -68,7 +68,8 @@ def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(tuned, pipel
     of the pipeline's files is read (`safetensors_io.read_file`, which every read of their bytes goes
     through), and it trains on from the step its checkpoint holds; a REPA-E run among them, which trains
     the pipeline's KL autoencoder end to end (row 15527: its resume handed the objective the
-    autoencoder its task serves through, which has no posterior to train, and stopped)."""
+    autoencoder its task serves through, which has no posterior to train, and stopped), and a run started
+    from it, which trains over that tuned autoencoder as it serves, frozen, and resumes over it."""
     from run_kinds import pictures, read
 
     from dew.data import images as image_steps, presets
@@ -89,15 +90,21 @@ def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(tuned, pipel
                                                     guidance=None, steps=2, unconditional_prob=0.0,
                                                     ema_decay=None, **tuning)))
 
-    def trained(steps: int):
+    def trained(steps: int, run: DiffusionRunConfig = config, name: str = "resumed"):
         # Named in its config, as the command line names it, so its build knows the run it resumes.
-        trainer = TrainerConfig(name="resumed", checkpoint_dir=str(tmp_path / "runs"),
+        trainer = TrainerConfig(name=name, checkpoint_dir=str(tmp_path / "runs"),
                                 steps=steps, log_every=1, eval_every=None,
                                 checkpoint_every=None, multi_host=False, mesh=MeshSpec())
-        return dataclasses.replace(config, trainer=trainer).prepare().train("resumed")
+        return dataclasses.replace(run, trainer=trainer).prepare().train(name)
 
     first = trained(1)
     assert int(first.step) == 1
+    # A REPA-E run's child trains its denoiser alone over the run's tuned autoencoder, frozen.
+    denoiser = ObjectiveConfig(functools.partial(DiffusionObjective, solver=Euler(), guidance=None, steps=2,
+                                                 unconditional_prob=0.0, ema_decay=None))
+    child = dataclasses.replace(config, pretrained=str(tmp_path / "runs" / "resumed"), objective=denoiser)
+    if tuned:
+        assert int(trained(1, child, "child").step) == 1
     read = []
 
     def refused(path, *args, **kwargs):
@@ -108,6 +115,8 @@ def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(tuned, pipel
         monkeypatch.setattr(module, "read_file", refused)
     resumed = trained(2)
     assert read == [] and int(resumed.step) == 2
+    if tuned:
+        assert int(trained(2, child, "child").step) == 2
 
 
 def value(objective, params, batch) -> float:

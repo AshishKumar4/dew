@@ -599,15 +599,16 @@ def _holds(config: "RunConfig", path: str) -> bool:
 
 def _resolves_to(path: str, given: str, held: str) -> bool:
     """Whether the source pin `given` at `path` is one the record's `held` resolved at the run's start (a
-    `revision`'s, or a source's whole reference): a revision that names no commit (a branch or a tag,
-    `names_commit`), or the reference `held` names under such a revision or none."""
+    `revision`'s, or a source's whole reference): `held` names a Hub commit (`names_commit`) and `given` names
+    a branch or a tag in its place, or the same repository under one or none. A pin of a source no commit
+    names (a directory's) is never replaced: its resume compares it as it is (`check_resume`)."""
     from dew.interop.sources import SourceReference, names_commit
 
     if path.endswith("revision"):
-        return not names_commit(given)
+        return names_commit(held) and not names_commit(given)
     asked, pinned = SourceReference.parse(given), SourceReference.parse(held)
-    return (dataclasses.replace(asked, revision=None) == dataclasses.replace(pinned, revision=None)
-            and not names_commit(asked.revision))
+    return (names_commit(pinned.revision) and not names_commit(asked.revision)
+            and dataclasses.replace(asked, revision=None) == dataclasses.replace(pinned, revision=None))
 
 
 def _recorded_at(config: "RunConfig", path: str, record: dict[str, JSON] | None = None) -> JSON:

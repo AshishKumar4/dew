@@ -1649,11 +1649,16 @@ def _partitioned(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.Bound
 
 
 def _stored(path: str) -> list:
-    """The entries of the store at `path`, as JSON; none where it is missing or no store."""
+    """The entries of the store at `path`, as JSON; none where it is missing, this process cannot read it (a
+    bucket cache's local records on a host that can keep none, `dew._cache.records_root`), or it is no
+    store."""
     try:
         with open(path) as file:
             return list(json.load(file)["data"])
     except FileNotFoundError:
+        return []
+    except OSError as unread:
+        _log.warning("the kernel picks at %s cannot be read, so they are measured anew: %s", path, unread)
         return []
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         _log.warning("the kernel picks at %s are not a store, so they are measured anew: %s", path, error)

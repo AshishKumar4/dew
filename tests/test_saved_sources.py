@@ -322,7 +322,7 @@ def test_a_resumes_source_named_by_a_branch_resolves_to_the_commit_its_record_pi
     """A resume naming its source by a branch (`--revision main`, `repo@main`) resolves it to the commit its
     run's record pinned at its start, as one naming no revision does, so it resumes (row 15514: compared
     with the recorded commit, `main` was refused); one naming another commit keeps it, for its resume to
-    refuse."""
+    refuse, as does a directory's source named at a revision, which no commit pinned."""
     from dew.inference.tasks import ResumedStep
 
     pinned, other = "a" * 40, "b" * 40
@@ -332,10 +332,15 @@ def test_a_resumes_source_named_by_a_branch_resolves_to_the_commit_its_record_pi
     for run, path, spelled in ((lm_run, "pretrained", "org/decoder@{}"), (decision_run, "revision", "{}")):
         directory = tmp_path / path
         run.save(str(directory))
-        own = ResumedStep(SavedRun(str(directory), {}, 1), {})
+        own = ResumedStep(SavedRun(str(directory), {}, 1), {}, None)
         for asked, resolved in (("main", pinned), (pinned, pinned), (other, other)):
             resumed = run.override({path: spelled.format(asked)}).pinned_as_resumed(own, path)
             assert getattr(resumed, path) == spelled.format(resolved), (path, asked)
+    source = tmp_path / "source"
+    dataclasses.replace(lm_run, pretrained=str(source)).save(str(tmp_path / "local"))
+    resumed = lm_run.override({"pretrained": f"{source}@main"}).pinned_as_resumed(
+        ResumedStep(SavedRun(str(tmp_path / "local"), {}, 1), {}, None), "pretrained")
+    assert resumed.pretrained == f"{source}@main"
 
 
 def joint_flags() -> list[str]:

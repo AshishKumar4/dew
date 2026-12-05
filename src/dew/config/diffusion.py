@@ -362,12 +362,14 @@ class DiffusionRunConfig(RunConfig):
             # recorded it, its adapter among it, its denoiser at the remat the run configures (`unclimbed`),
             # over that step's shapes, which its restore fills: its source neither read nor exported (row
             # 15383). A REPA-E run trains the KL autoencoder its task serves through the tuned statistics
-            # (`TunedAutoEncoder`), as its start trained it.
+            # (`TunedAutoEncoder`), as its start trained it (row 15527); a run that started from a tuned run
+            # trains over that run's tuned autoencoder, frozen, as it started.
             variables = own.shapes if variables is None else variables
             task = TextToImage.from_saved(own.run, variables=variables)
             task = dataclasses.replace(task, model=unclimbed(task.model))
             autoencoder = task.autoencoder
-            if isinstance(autoencoder, TunedAutoEncoder):
+            tuned = self.objective.fields.get("end_to_end") is not None
+            if tuned and isinstance(autoencoder, TunedAutoEncoder):
                 autoencoder = autoencoder.autoencoder
             model, conditions = task, dict(task.inputs.conditions)
             sample, convention = task.inputs.sample, task.process
