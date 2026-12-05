@@ -275,11 +275,11 @@ class LMRunConfig(DecoderRunConfig):
             run = dataclasses.replace(run, model=self.model.with_fields(max_seq_len=context,
                                                                          vocab_size=table))
         elif (own := self.resumed_own()) is not None:
-            # Resumed, the run trains the model its own step built, its loop and adapter among it, over that
-            # step's shapes: its source neither read nor exported (row 15383).
+            # Resumed, the run trains the model its own step built, as it recorded it, its loop and adapter
+            # among it, over that step's shapes: its source neither read nor exported (row 15383).
             from dew.inference.tasks import saved_model
 
-            built = saved_model(own.record, jnp.dtype(self.compute_dtype()))
+            built = saved_model(own.record, None)
             model, fields = built.build(), dict(built.fields)
         else:
             source = self.pretrained_source(written, vocab_size, context)
