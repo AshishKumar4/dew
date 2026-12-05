@@ -505,7 +505,6 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
         # A bounded walk's flags are rare (`_gmm_tile`): its common walk walks no tile, reading its flags and
         # its groups' table alone, the bytes it moves (row 15428).
         read = (when,) if dense else (when, table)
-        stated = dataclasses.replace(stated, bytes_accessed=unit_cost.stored(*read))
     kernel = family.kernel(body, out_type=out_type, grid=(multiprocessors // pair,), grid_names=("programs",),
                            consumers=consumers + rewriting, producer=producer, resident=tiles.programs,
                            interpret=interpret, approx_math=APPROX_MATH, cluster=pair, registers=registers,
