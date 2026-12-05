@@ -129,3 +129,64 @@ def test_strided_readout_window_and_forked_hooks_match_unstrided(stride, origin,
                     jax.jit(lambda *xs: run_forked(forms_full, xs, strided=False)), forked_draw,
                     f"strided forked hooks stride={stride} origin={origin}", seeds=8,
                     truth_fn=jax.jit(forked_ref))
+
+
+@pytest.mark.parametrize("stride", [2, 3], ids=["s2", "s3"])
+def test_a_strided_replays_hook_rescales_the_query_its_emitting_row_reads(stride):
+    """A walk's `before` hook takes a token's operands and returns those the token uses (`scan._replayed`):
+    under `readout_stride > 1` an emitting row's readout-only query is among them, so a hook that rescales
+    the query rescales that row's readout and its cotangent, as the unstrided replay's does."""
+    chunk = 12
+    readouts = chunk // stride
+    names = tuple(GATED)
+    declared = scan.Scan(gated_delta, gated_readout, GATED, walked="time", state=((KEY, VALUE), jnp.float32),
+                         readout_stride=stride)
+    forms_full = scan.derive_scan(dataclasses.replace(declared, readout_stride=1), saturation=SATURATION)
+    forms_strided = scan.derive_scan(declared, saturation=SATURATION)
+
+    def scaled(t, q):
+        return q * (1.0 + 0.25 * t).astype(q.dtype)
+
+    def before(t, h, step, carried):
+        # A substep that emits nothing takes no query.
+        return h, ({**step, "q": scaled(t, step["q"])} if "q" in step else step), carried
+
+    def after(t, h, out, carried):
+        return out, carried
+
+    def draw(seed):
+        rng = np.random.default_rng([97153, stride, seed])
+        parts = [part[:chunk] for part in gated_draw(seed)]
+        return (*parts, jnp.asarray(rng.standard_normal((KEY, VALUE)), jnp.float32),
+                jnp.asarray(rng.standard_normal((readouts, VALUE)), jnp.float32))
+
+    def run(forms, xs, *, strided: bool):
+        *parts, h0, d_out_s = xs
+        chunk_map = dict(zip(names, parts, strict=True))
+        if strided:
+            fed, d_out = {**chunk_map, "q": chunk_map["q"][stride - 1::stride]}, d_out_s
+        else:
+            fed = chunk_map
+            d_out = jnp.zeros((chunk, VALUE), d_out_s.dtype).at[stride - 1::stride].set(d_out_s)
+        out, _, _ = forms.replay(fed, h0, (before, after, jnp.zeros(())))
+        _, dops, _ = forms.backward(fed, (None, h0), jnp.zeros_like(h0), d_out,
+                                    (before, after, jnp.zeros(()), jnp.zeros(())))
+        return (out, dops["q"]) if strided else (out[stride - 1::stride], dops["q"][stride - 1::stride])
+
+    def truth(*xs):
+        *parts, h0, d_out_s = xs
+
+        def forward(q, k, v, g, beta, h_in):
+            def step(h, token):
+                t, qt, kt, vt, gt, bt = token
+                h = gated_delta(h, qt, kt, vt, gt, bt)
+                return h, gated_readout(h, scaled(t, qt), kt, vt, gt, bt)
+
+            return jax.lax.scan(step, h_in, (jnp.arange(chunk), q, k, v, g, beta))[1][stride - 1::stride]
+
+        out, pull = jax.vjp(forward, *parts, h0)
+        return out, pull(d_out_s)[0][stride - 1::stride]
+
+    assert_as_exact(jax.jit(lambda *xs: run(forms_strided, xs, strided=True)),
+                    jax.jit(lambda *xs: run(forms_full, xs, strided=False)), draw,
+                    f"strided hook's query stride={stride}", seeds=8, truth_fn=jax.jit(truth))

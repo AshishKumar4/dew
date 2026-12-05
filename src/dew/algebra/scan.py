@@ -671,7 +671,10 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
     """`_replayed` for `Scan.readout_stride > 1` (row 9715): updates `stride` times per logical token, each
     group's substeps written out in its step (`stride` is static), as the token walk's: a nested scan of the
     substeps took their decay gradients at twice the token walk's error from float64 (a stride-3 forked
-    walk's 1.62 times the unstrided form's over check 1's 40 draws, the excess at the substeps alone)."""
+    walk's 1.62 times the unstrided form's over check 1's 40 draws, the excess at the substeps alone). A
+    walk's `before` hook takes each substep's update operands, and at a group's emitting row its readout
+    operands beside them, the operands it returns that row's update's and readout's both, as `_replayed`'s
+    hook takes each token's."""
     update_along, readout_only, dead_along, every, placeholders, _, count = _split_walked(
         declaration, names, affine, chunk)
     stride = _readout_stride(declaration, affine, count)
@@ -727,8 +730,12 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
             h, _ = advance(h.astype(carried), sub)
             _, own = after(base + place, h, None, own)
         last = base + stride - 1
-        h, sub, own = before(last, h, jax.tree.map(lambda x: x[-1], substeps), own)
-        h, output = advance(h.astype(carried), sub, readout_step)
+        # The emitting row's update and readout operands together, as the unstrided replay's hook takes each
+        # token's: what the hook returns is the row's update's and its readout's both.
+        step = {**jax.tree.map(lambda x: x[-1], substeps), **readout_step}
+        h, step, own = before(last, h, step, own)
+        h, output = advance(h.astype(carried), {name: step[name] for name in substeps},
+                            {name: step[name] for name in readout_step})
         output, own = after(last, h, output, own)
         return (h, own), output
 
