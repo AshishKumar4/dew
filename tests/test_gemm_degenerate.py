@@ -501,12 +501,17 @@ def test_a_stacked_layers_call_is_the_call_over_its_layers_first_matrices(depth,
     def alone(x, matrices):
         return gemm.gemm(x, matrices, sizes, out_dtype=jnp.float32, interpret_on_cpu=True)
 
+    def both(x, stack, cotangent):
+        out, pull = jax.vjp(stacked, x, stack)
+        want, pull_alone = jax.vjp(alone, x, stack[1, :2])
+        return out, want, pull(cotangent), pull_alone(cotangent)
+
     for gpu in ("xla", *RUNS):
         chosen = {"grouped_matmul": "xla"} if gpu == "xla" else {}
+        # One program a GPU: run op by op, each transposed call of the reverse pass traced its own program,
+        # most of the case's time.
         with generation.assumed("sm90" if gpu == "xla" else gpu), generation.chosen(**chosen):
-            out, pull = jax.vjp(stacked, x, stack)
-            want, pull_alone = jax.vjp(alone, x, stack[1, :2])
-            (d_x, d_stack), (want_x, want_matrices) = pull(cotangent), pull_alone(cotangent)
+            out, want, (d_x, d_stack), (want_x, want_matrices) = jax.jit(both)(x, stack, cotangent)
         np.testing.assert_array_equal(np.asarray(out), np.asarray(want), err_msg=gpu)
         np.testing.assert_array_equal(np.asarray(d_x, np.float32), np.asarray(want_x, np.float32),
                                       err_msg=gpu)
