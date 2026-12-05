@@ -165,3 +165,48 @@ assert int(jax.jit(lambda x: x + 1)(1)) == 2
     ran = subprocess.run([sys.executable, "-c", program], env=env, capture_output=True, text=True,
                          timeout=120)
     assert ran.returncode == 0, ran.stderr
+
+
+CACHED = """
+import sys
+import jax
+from dew._cache import enable_compilation_cache
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 5.0)
+jax.config.update("jax_persistent_cache_enable_xla_caches", "all")
+enable_compilation_cache(sys.argv[1])
+print(jax.config.jax_compilation_cache_dir, jax.config.jax_persistent_cache_min_compile_time_secs,
+      jax.config.jax_persistent_cache_min_entry_size_bytes, jax.config.jax_persistent_cache_enable_xla_caches)
+"""
+"""A process that set two of JAX's cache settings naming its cache (`enable_compilation_cache`), printing
+JAX's cache directory and its settings after."""
+
+
+def _uncached_environment(tmp_path) -> dict[str, str]:
+    """This process's environment for one of its own on the CPU, naming none of JAX's cache settings, its
+    cache home under `tmp_path`."""
+    import os
+    from pathlib import Path
+
+    paths = (Path(__file__).parents[1] / "src", Path(__file__).parent)
+    named = ("JAX_PERSISTENT_CACHE_", "JAX_COMPILATION_CACHE_DIR", "DEW_XLA_CACHE_ROOT")
+    env = {name: value for name, value in os.environ.items() if not name.startswith(named)}
+    return {**env, "JAX_PLATFORMS": "cpu", "XDG_CACHE_HOME": str(tmp_path / "home"),
+            "PYTHONPATH": os.pathsep.join(map(str, paths))}
+
+
+def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_to_make(tmp_path):
+    """A cache named by a bucket's URL is JAX's directory as named, no local directory of that name made in
+    the working directory (row 15452: a `gs:` tree was made, or the run stopped where it could make none),
+    and the settings its caller made of JAX's are kept, a compile-time threshold and a kernel cache asked
+    of JAX, where a named cache's set every program cached and took JAX's kernel caches off (row 15453);
+    a named cache sets no threshold of its own: JAX's size threshold stays its default."""
+    import subprocess
+    import sys
+
+    work = tmp_path / "work"
+    work.mkdir()
+    ran = subprocess.run([sys.executable, "-c", CACHED, "gs://a-bucket/cache"], cwd=work,
+                         env=_uncached_environment(tmp_path), capture_output=True, text=True, timeout=120)
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.split() == ["gs://a-bucket/cache", "5.0", "0", "all"]
+    assert not any(work.iterdir())

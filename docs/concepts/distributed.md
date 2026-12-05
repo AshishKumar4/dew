@@ -207,7 +207,7 @@ None of this happens in five cases:
 - a process that asks JAX for no GPU;
 - a process whose backend has already opened.
 
-`import dew` writes Dew's share where you named no fraction, so a notebook that imports Dew before its first JAX computation gets it too; a `Trainer` run in a process `prepare_process` did not set up sizes the pool for its communicators as its run first touches JAX, unless the backend is already open. A process whose backend opened before `import dew` keeps JAX's 75%, and its run says once how to get Dew's. Every plan records the limit it was made against, the pool's share, and where the share came from (`pool`: `named` by you, `dew` or `sized` by Dew, `jax` where the backend opened before Dew could size it, `compile_only` for GPUs compiled for ahead).
+`import dew` alone leaves JAX's pool: a process that imports Dew and trains nothing, or shares its GPU, keeps JAX's 75%. A training process writes Dew's share where you named no fraction as it prepares itself, `prepare_process` before its first JAX computation, or a `Trainer`'s first run in a process that has computed nothing yet, which also sizes the pool for its communicators. A process whose backend opened first keeps JAX's 75%, and its run says once how to get Dew's. Every plan records the limit it was made against, the pool's share, and where the share came from (`pool`: `named` by you, `dew` or `sized` by Dew, `jax` where the backend opened before Dew could size it, `compile_only` for GPUs compiled for ahead).
 
 If a step that fit fails on its first run anyway, Dew raises the failure as the step's (`dew.training.memory.FirstRunFailed`). The error includes each GPU's free bytes outside the pool, labelled `outside`, both at the fit check and after the failure.
 

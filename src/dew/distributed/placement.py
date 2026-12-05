@@ -16,7 +16,6 @@ from typing import Protocol, runtime_checkable
 
 import jax
 import numpy as np
-from flax import linen as nn
 from jax.experimental import mesh_utils
 from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, PartitionSpec as P
 
@@ -36,6 +35,7 @@ from dew.mesh import (
     LogicalAxisRules,
     MeshAxes,
     batch_axes,
+    bound_rules,
     kept_axes,
     logical_spec,
     mesh_axes,
@@ -764,7 +764,7 @@ class Layout:
         limits = {device.id: limit for device in mesh.local_devices
                   if (limit := device_memory(device).get("bytes_limit")) is not None}
         _refuse_overfull(held, device_bytes, limits)
-        with nn.logical_axis_rules(self.axis_rules):
+        with bound_rules(self.axis_rules):
             rows = batch_axes(mesh)
         return Validation(leaves, device_bytes, limits, rows, _implied_collectives(mesh, rows, split),
                           self._unbound(state), self._by_shape(state))

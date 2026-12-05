@@ -53,7 +53,7 @@ from dew.objectives.lm import LMObjective
 from dew.objectives.routing import ExpertBalance
 from dew.optim import Adam, OptimConfig
 from dew.sampling import Sampling
-from dew.training import TrainerAdvanced
+from dew.training import TrainerAdvanced, prepare_process
 
 
 @dataclass
@@ -549,5 +549,7 @@ def layer_chart(layer: dict, config: Config, x: float, y: float) -> str:
 
 
 if __name__ == "__main__":
+    # Before the first JAX computation, so the run holds 95% of each GPU (`dew.training.prepare_process`).
+    prepare_process()
     with kernels.use(attention="xla"):
         main(tyro.cli(Config))

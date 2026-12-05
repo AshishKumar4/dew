@@ -158,7 +158,9 @@ def key_parts(name: str, split: str, depends: list[str],
         # (`session.kept`), a group whose own tests, and key, stood (review: its row reused, the test unrun).
         cut = cut_of(split)
         evenly = prepares.prepared_group(split, VARIED)
-        held = [members(name, cut, reading, evenly=evenly), reading.named(name)] if cut else []
+        # Measured dry-prepare cuts encode the complete collected variant digest and its slice.
+        held = ([members(name, cut, reading, evenly=evenly), reading.named(name)]
+                if cut and not (evenly and cut.startswith("p")) else [])
         parts.append(("group", split.encode() + (json.dumps(held).encode() if cut else b"")))
     return parts
 
