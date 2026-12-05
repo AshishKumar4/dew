@@ -233,15 +233,14 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     where a tree holds a node no process names (a class made inside a function), or the program calls a host
     callback (`host_callbacks`), an object of this process its text names by place alone: no file can hold
     that program, and each reader of a file's programs takes it as one the file holds none of (`taken`), or
-    refuses it, naming why, where it must keep it (a step compiled ahead); a program holding hoisted constants
-    (`constants`) too, which its text takes by place alone."""
+    refuses it, naming why, where it must keep it (a step compiled ahead). The constants JAX hoisted out of
+    it (`constants`), which its text takes by place alone and its serialized executable holds as compiled
+    (`jax.experimental.serialize_executable`), by their content (`_constants_digest`): a file's executable
+    runs over the constants it was compiled with, so a program over others is another."""
     if called := host_callbacks(lowered):
         raise Unestablished(f"the program calls {len(called)} host callbacks (`jax.pure_callback`, "
                             "`jax.debug.callback`), which no executable serializes, as JAX's persistent "
                             "cache keeps no program that calls one")
-    if held := constants(lowered):
-        raise Unestablished(f"the program runs over {len(held)} constants JAX hoisted out of it, which its "
-                            "text takes by place alone and no serialized executable holds")
     # Its trees node by node, each node's data by value as an identity states it (`dew._stated.stated`), never
     # as JAX prints them, which holds a node's data by its printed form: a checkified program's error tree
     # holds a traceback printed by its address, another in every process. A handed executable gives its
@@ -251,7 +250,32 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     trees = json.dumps([_stated.stated(lowered.in_tree, "a program's arguments' tree"),
                         _stated.stated(lowered.out_tree, "a program's results' tree")], sort_keys=True)
     stated = "" if not options else json.dumps(sorted((name, repr(value)) for name, value in options.items()))
-    return hashlib.sha256(f"{_text_digest(lowered)}\n{trees}\n{types}{stated}".encode()).hexdigest()
+    held = "" if not constants(lowered) else f"\n{_constants_digest(lowered)}"
+    return hashlib.sha256(f"{_text_digest(lowered)}\n{trees}\n{types}{stated}{held}".encode()).hexdigest()
+
+
+def _constants_digest(lowered: jax.stages.Lowered) -> str:
+    """The digest of the constants JAX hoisted out of `lowered` (`constants`) by their content, each its
+    dtype, shape and values (a key's, its data), read once a lowering. Refused (`dew._stated.Unestablished`)
+    where one spans devices of other hosts, whose values this process cannot read."""
+    with _KEYING:
+        if (known := _CONSTANT_DIGESTS.get(lowered)) is not None:
+            return known
+    digest = hashlib.sha256()
+    for constant in constants(lowered):
+        if isinstance(constant, jax.Array) and not constant.is_fully_addressable:
+            raise Unestablished("the program runs over a constant JAX hoisted out of it that spans other "
+                                "hosts' devices, whose values this process cannot read to state it")
+        keyed = jax.numpy.issubdtype(constant.dtype, jax.dtypes.prng_key)
+        values = np.asarray(jax.random.key_data(constant) if keyed else constant)
+        digest.update(f"{constant.dtype}{values.shape}".encode())
+        digest.update(np.ascontiguousarray(values).tobytes())
+    with _KEYING:
+        _CONSTANT_DIGESTS[lowered] = digest.hexdigest()
+    return digest.hexdigest()
+
+
+_CONSTANT_DIGESTS: weakref.WeakKeyDictionary[jax.stages.Lowered, str] = weakref.WeakKeyDictionary()
 
 
 def program_name(lowered: jax.stages.Lowered) -> str:
