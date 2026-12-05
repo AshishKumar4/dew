@@ -359,7 +359,7 @@ class DiffusionRunConfig(RunConfig):
             # Resumed, the run trains the pipeline its own step declares (`TextToImage.from_saved`), its
             # adapter among it, over that step's shapes, which its restore fills: its source neither read
             # nor exported (row 15383).
-            variables = own.shapes() if variables is None else variables
+            variables = own.stored_shapes() if variables is None else variables
             task = TextToImage.from_saved(own, variables=variables, dtype=self._compute)
             model, conditions, autoencoder = task, dict(task.inputs.conditions), task.autoencoder
             sample, convention = task.inputs.sample, task.process
