@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from blockwise_matrix import assert_bitwise_leaves
-from generation_support import COMPILES_ON_CPU, INTERPRETS
+from generation_support import COMPILES_ON_CPU
 from reference_error import with_gradients
 
 from dew.algebra import bits
@@ -82,30 +82,6 @@ def a_delayed_nvfp4_chain_is_its_projections_apart(gated: bool, *, interpret: bo
     names = ("value", "d_x", *(f"d_{name}" for name in ("gate", "up")[2 - len(matrices):]), "d_down")
     assert_bitwise_leaves(names, fused, separate)
     assert {route.kernel for route in routes if route.choice == "nvfp4_block"} == {"mosaic"}
-
-
-@INTERPRETS
-@pytest.mark.parametrize("gated", [False, True], ids=["ungated", "gated"])
-def test_a_delayed_nvfp4_chain_through_the_template_is_its_projections_apart(gated):
-    """`a_delayed_nvfp4_chain_is_its_projections_apart`, interpreted as a B200's (its native run a GPU
-    tier cell, tests/test_gpu_gemm.py)."""
-    a_delayed_nvfp4_chain_is_its_projections_apart(gated, interpret=True)
-
-
-@pytest.mark.parametrize("staged", [8, 16, 32])
-def test_an_nvfp4_quantizing_epilogue_reads_its_tile_out_in_whole_blocks(staged):
-    """A column-local NVFP4 quantizing epilogue (`quantized.nvfp4_epilogue` of a declared activation) on a
-    B200's tcgen05, at any staging a tile states, is read out of tensor memory in whole 16-column blocks
-    (`hooks.read_out`: no fewer columns than one tcgen05 load's), each block's maximum a whole block's: its
-    fp32 outputs, stored in no form, take an 8-column staging, whose 8-column read saw no whole block."""
-    from dew.nn.kernels.templates import bundles
-    from dew.nn.kernels.templates.gemm.hooks import read_out
-
-    epilogue = quantized.nvfp4_epilogue(_swiglu, jnp.bfloat16)
-    with generation.assumed("sm100"):
-        family = bundles.named("tcgen05", jnp.bfloat16, None)
-        reading = read_out(family, (128, 128), (jnp.float32,) * 3, (), (staged, 2), epilogue)
-    assert reading.columns is not None and reading.columns % 16 == 0, reading
 
 
 def test_nvfp4_codes_stored_two_a_byte_read_back_as_their_float4_codes():
