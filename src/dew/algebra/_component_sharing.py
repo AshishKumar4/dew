@@ -106,8 +106,9 @@ class _Fragment:
         raw = statement.value
         if isinstance(raw, Call):
             callee = self.operand(raw.callee) if not isinstance(raw.callee, str) else raw.callee
-            if isinstance(raw.callee, Primitive) and type(callee) is Ref:
-                # A primitive lifted into an argument stays a primitive's callee (`printed._called`).
+            if isinstance(raw.callee, Primitive | PrimitiveRef) and type(callee) is Ref:
+                # A primitive lifted into an argument, at any depth of sharing, stays a primitive's callee
+                # (`printed._called`).
                 callee = PrimitiveRef(callee.name)
             assert isinstance(callee, str | Ref | Primitive)
             # Separate static positions in an already shared call can have the same value in
