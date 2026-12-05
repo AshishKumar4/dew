@@ -1767,14 +1767,10 @@ class PhasedStream(Cursored):
         for index in range(1, len(self._open)):
             if (stream := self._streams.pop(index, None)) is not None:
                 stream.close()
-        # Every phase begins a stage of its own (`phase_stages`): each, by where it began before the ramp cut
-        # the run.
-        begun = [0, *self._ends]
-        staging = [begun.index(stage.records) for stage in self.stages[1:] if stage.records in begun[1:]]
         self._ends = [None if until is None else records_through(stages, until) for until in self._steps[:-1]]
-        # Where each such phase begins as the ramp cuts the run, which the ramp's own stages state beside its
-        # rows' (`dew.data.ramp.RampedStream.stages`).
-        self.staged_at = tuple(end for index in staging if (end := self._ends[index - 1]) is not None)
+        # Where each later phase begins as the ramp cuts the run, a stage of its own (`phase_stages`), which
+        # the ramp's own stages state beside its rows' (`dew.data.ramp.RampedStream.stages`).
+        self.staged_at = tuple(end for end in self._ends if end is not None)
         self._ramped = True
         for index in range(len(self._open)):
             self._stream(index)
@@ -2262,8 +2258,7 @@ class StepPhases(Forwarding):
         tokens = {} if self._tokens is None else {"tokens": list(self._tokens[:phase])}
         from dew.data.plan import PLAN_VERSIONS, described_under
 
-        # Its phases named by this Dew's rule, which its phase's reader writes its plan under (`Plan.record`)
-        # and a restore compares them by (`set_state`), whatever rule a restore read them by before.
+        # Its phases named by the rule its phase's reader writes its plan by (`Plan.record`), this Dew's.
         with described_under(PLAN_VERSIONS[-1]):
             identities = [self._identity(index) for index in range(phase + (not unread))]
         return json.dumps({_position.STEP_PHASES: {
@@ -2398,9 +2393,8 @@ class StepPhases(Forwarding):
         return self._statement(phase)[0]
 
     def _statement(self, phase: int) -> tuple[str, Ends]:
-        """Phase `phase`'s statement (`Loader.stated`), read once a field rule: its identity describes its
-        steps by the rule in force (`dew.data.plan.rule_in_force`), a restore's comparison by the rule of the
-        position it reads (`_read_alike`) and a position this Dew writes by this Dew's (`get_state`)."""
+        """Phase `phase`'s statement (`Loader.stated`), read once a field rule (`plan.rule_in_force`): a
+        restore compares by the rule it was saved under (`_read_alike`), a position names by this Dew's."""
         from dew.data.plan import rule_in_force
 
         key = (phase, rule_in_force())

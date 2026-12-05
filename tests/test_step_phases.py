@@ -558,7 +558,9 @@ def test_a_phase_beginning_inside_an_update_is_refused_whatever_it_shares_with_t
         loader = compile(phases(DataPhase(firsts[0], Steps(end)), DataPhase(firsts[1])), read=read,
                          loading=READ)
         with pytest.raises(ValueError) if refused else contextlib.nullcontext():
-            loader.train(DataPartition(window=2)).close()
+            stream = loader.train(DataPartition(window=2))
+            assert isinstance(stream, Closeable)
+            stream.close()
 
 
 def _budget(tag: int, tokens: int):
@@ -1527,20 +1529,24 @@ class _RejectedOn(phase_device_worker.Pooled):
         return jnp.where(jnp.any(batch["id"] == self.rejected), jnp.inf, loss), aux
 
 
-def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_of_other_device_steps_begins():
-    """Two phases of one batch under a batch ramp, the second cropping no positions where the first crops
-    to two, beginning at step 2 while the ramp still reads eight rows: a rejected step 0 leaves step 1
-    alone in its window, which the second phase's first step drops as a stage of its own begins there
-    (`RampedStream.stages`, `PhasedStream.staged_at`), so no update is made through step 2, steps 2 and 3
-    make one and 4 and 5, of sixteen rows, the next, no update pooling two programs' microbatches."""
+@pytest.mark.parametrize("second", ["other steps", "the same steps"])
+def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_begins(second):
+    """Two phases of one batch under a batch ramp, the second beginning at step 2 while the ramp still reads
+    eight rows, cropping no positions where the first crops to two or running the first's own step object: a
+    rejected step 0 leaves step 1 alone in its window, which the second phase's first step drops as a stage
+    of its own begins there whatever its steps (`RampedStream.stages`, `PhasedStream.staged_at`), so no
+    update is made through step 2, steps 2 and 3 make one and 4 and 5, of sixteen rows, the next, no update
+    pooling two phases' microbatches."""
+    scaled = phase_device_worker.Scaled()
+    later = phase_device_worker.Shifted() if second == "other steps" else scaled
+
     def chain(tag: int, step: DeviceStep) -> Pipeline:
         # Each phase's records its own, so the rejected record is the first phase's alone.
         columns = {name: phase_device_worker.columns(tag, 64, tag)[name] for name in ("x", "a", "b", "id")}
         return Memory(columns, identity=f"corpus{tag}").repeat().batch(16).map(step)
 
     def data() -> Loader:
-        return ramped(compile(phases(DataPhase(chain(0, phase_device_worker.Scaled()), Steps(2)),
-                                     DataPhase(chain(1, phase_device_worker.Shifted()))),
+        return ramped(compile(phases(DataPhase(chain(0, scaled), Steps(2)), DataPhase(chain(1, later))),
                               read="indexed", loading=READ), Ramp(start=8, increment=8, samples=32))
 
     stream = data().train(DataPartition(window=2))
