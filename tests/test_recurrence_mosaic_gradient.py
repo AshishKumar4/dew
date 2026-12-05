@@ -459,9 +459,15 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
     hooks = TURNED if form == "turned" else SITES[form]
     documents = ((0, 24, 40), (10, 48))
     starts = marked(documents, LENGTH) if packed else None
+    # The many-draw packed cell (the rated scan's 128) bounded as a layer bounds its batch (`max_segments`,
+    # its most documents a row): unbounded, the template laid a slot a token, each dead one walked by the
+    # interpreter (1,013 cold CPU-s in suite b74bcec557, tmp/Recurrence/cpuprof). The eight-draw packed cells
+    # stay unbounded, that layout's witnesses under the accurate forms' fast backward.
+    most = max(len(firsts) + (firsts[0] != 0) for firsts in documents)
+    bound = {"max_segments": most} if packed and form == "rated" else {}
 
     def on(operands, starts=None):
-        return chunk_on("mosaic_gpu", hooks, dataclasses.replace(operands, starts=starts))
+        return chunk_on("mosaic_gpu", hooks, dataclasses.replace(operands, starts=starts), **bound)
 
     def recurred(operands, starts=None):
         if hooks.ranks > 1:
