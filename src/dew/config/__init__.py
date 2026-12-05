@@ -114,6 +114,7 @@ from dew.training.tracker import LocalTracker, Tracker, Trackers, WandbTracker
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
+    from dew.inference.tasks import SavedRun
     from dew.interop import Pretrained
     from dew.training._fit import Resumed
     from dew.training.trainer import Trainer
@@ -384,6 +385,22 @@ def _chain_label(chain: Dataset | None) -> str:
     return str(calls[-1]).rpartition(":")[2].rpartition(".")[2] if calls else "data"
 
 
+
+
+def _launched_apart(record: dict[str, JSON]) -> dict[str, JSON]:
+    """A run's class record (`RunConfig.record`) as it is saved: its trainer's fields but those its launch
+    alone states (`TrainerConfig.LAUNCHED`), so a resume of it compiles its own step and finds the run where
+    it lies (rows 15382, 15386)."""
+    fields = record["fields"]
+    assert isinstance(fields, dict)
+    trainer = fields["trainer"]
+    assert isinstance(trainer, dict)
+    named = _records.class_record(trainer) is not None
+    inner = trainer.get("fields", {}) if named else trainer
+    assert isinstance(inner, dict)
+    held: dict[str, JSON] = {key: value for key, value in inner.items() if key not in TrainerConfig.LAUNCHED}
+    saved: dict[str, JSON] = {**trainer, "fields": held} if named else held
+    return {**record, "fields": {**fields, "trainer": saved}}
 
 
 def _chain_record(value: Dataset | Mapping[str, Dataset] | None) -> JSON:
@@ -866,19 +883,15 @@ class RunConfig:
 
         The file is the run's class record, its class's import path and its
         fields (`to_dict`), so `load` rebuilds the run as the class it is, but
-        for what its launch alone states (`TrainerConfig.saved`). The
+        for what its launch alone states (`TrainerConfig.LAUNCHED`). The
         path goes through `epath`, the same filesystem layer Orbax writes the
         checkpoints with, so a `gs://` run directory gets the record too.
         """
         path = epath.Path(directory)
         path.mkdir(parents=True, exist_ok=True)
         target = path / RUN_FILE
-        # What its launch alone states is not the run's (`TrainerConfig.saved`): a step compiled ahead, where
-        # the run was found.
-        trainer = self.trainer.saved()
-        saved = self if trainer == self.trainer else dataclasses.replace(self, trainer=trainer)
         # Whole or not at all: `load` reads it while a run is resumed.
-        write_atomically(target, json.dumps(saved.record(), indent=2, sort_keys=True))
+        write_atomically(target, json.dumps(_launched_apart(self.record()), indent=2, sort_keys=True))
         # The record written is the run's whole account from here on: an intermediate Dew's mark beside
         # it, read where this run was loaded (`load`), is decided and read no more.
         (path / MASKED_DECAY_MARK).unlink(missing_ok=True)
@@ -1088,14 +1101,13 @@ class RunConfig:
         which resumes and writes there (`TrainerConfig.location`, row 15382: it resumed from the directory
         its record named, or started afresh where that was gone); else as it is, a record saved apart from
         its run (a recipe's) writing where it names. A run loaded in Python writes where its trainer names,
-        a fork's own destination among them. Its steps are read by name alone (Orbax's step directories), no
-        checkpoint opened: a run is read before its pool of processes is joined."""
-        trainer, held = self.trainer, epath.Path(directory)
-        if trainer.name is None or not held.is_dir():
+        a fork's own destination among them. Its steps are its committed ones (`Checkpoints.committed`), read
+        without opening a checkpoint: a run is read before its pool of processes is joined."""
+        trainer = self.trainer
+        if trainer.name is None or not epath.Path(directory).is_dir():
             return self
         here = str(location(directory))
-        if here == str(location(trainer.directory(trainer.name))) or not any(
-                entry.name.isdigit() for entry in held.iterdir()):
+        if here == str(location(trainer.directory(trainer.name))) or not Checkpoints(here).committed():
             return self
         return dataclasses.replace(self, trainer=dataclasses.replace(
             trainer, location=Located(trainer.name, trainer.checkpoint_dir, here)))
@@ -1353,6 +1365,40 @@ class RunConfig:
         its own sources beside it. Itself where nothing is left to pin."""
         lora = None if self.lora is None else self.lora.resolved()
         return self if lora == self.lora else dataclasses.replace(self, lora=lora)
+
+    def resumed_own(self) -> "SavedRun | None":
+        """The step of its own this run resumes from, as a saved run (`SavedRun.at`), where it resumes one (a
+        named run its `resume` lets continue, whose directory holds a step, `TrainerConfig.resumes`): the
+        model that step built and the task it trains, its checkpoint's declaration
+        (`Objective.inference_record`), which a run that started from a source rebuilds its objective from,
+        that source neither pinned, read nor exported again (row 15383: a warm start's resume needed its
+        parent's record and step, and exported the parent whole on a cold cache). None where it starts
+        afresh."""
+        from dew.inference.tasks import SavedRun
+
+        trainer = self.trainer
+        if trainer.name is None or trainer.resume == "never" or not trainer.resumes():
+            return None
+        return SavedRun.at(trainer.directory(trainer.name))
+
+    def pinned_as_resumed(self, own: "SavedRun", *paths: str) -> Self:
+        """This run resuming its own step (`own`, `resumed_own`) with each source pin at `paths` it leaves to
+        resolve as the run's record resolved it at its start, which no read of its source repeats (row
+        15383): a step it names by a selection (`latest`, `best`), a revision it leaves unset, a source it
+        names by what its record names at a commit. A pin it states otherwise stays, for its resume to
+        refuse (`check_resume`)."""
+        from dew.interop.sources import SourceReference
+
+        recorded = type(self).load(own.directory)
+        resolved = {}
+        for path in paths:
+            given, held = _recorded_at(self, path), _recorded_at(recorded, path)
+            if (given is None or (path.endswith("step") and not isinstance(given, int)) or (
+                    isinstance(given, str) and isinstance(held, str)
+                    and SourceReference.parse(given) == dataclasses.replace(
+                        SourceReference.parse(held), revision=None))):
+                resolved[path] = held
+        return self.override(resolved) if resolved else self
 
     def with_pinned_run(self, pretrained: str | None) -> Self:
         """This run with the checkpoint it reads of the saved Dew run it starts from (`pretrained`, a

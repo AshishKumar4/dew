@@ -52,6 +52,7 @@ from dew.data.analysis import (
     _members,
     _name,
     _once,
+    _opened,
     _preferred_read,
     _promoted,
     _stated,
@@ -381,15 +382,16 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
     for branch in pipelines:
         for key, measuring in _measured(branch).items():
             measured.setdefault(key, {}).update({each.measure.fact: each for each in measuring})
-    # The sources over one store pinned together, a store its holdout parts measure over read once for them
-    # all, and other stores read beside it, no lock across a read (row 15391: one lock held every read).
-    groups: dict[int, list[Source]] = {}
+    # Sources whose reads open a store in common pinned together, others beside them, no lock across a read.
+    groups: list[tuple[set[int], list[Source]]] = []
     for source in sources.values():
-        groups.setdefault(id(_store(source)), []).append(source)
+        opens = _opened(_store(source))
+        joined = [group for group in groups if group[0] & opens]
+        groups = [*(group for group in groups if all(group is not each for each in joined)),
+                  (opens.union(*(each[0] for each in joined)), [*(s for e in joined for s in e[1]), source])]
 
     def pinned_group(group: Sequence[Source]) -> list[tuple[int, _Facts]]:
-        # Each store held beside its records, so no store made later takes a freed one's address and records.
-        stores: dict[int, tuple[Source, Records]] = {}
+        stores: dict[int, tuple[Source, Records]] = {}  # each beside its records: no address reused
 
         def whole(store: Source) -> Records:
             if id(store) not in stores:
@@ -410,7 +412,7 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
 
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(groups)))) as readers:
         # Each read in this compilation, which fingerprints each source once (`compiling`).
-        tasks = [within(functools.partial(pinned_group, group)) for group in groups.values()]
+        tasks = [within(functools.partial(pinned_group, group)) for _, group in groups]
         pinned = dict(pair for done in readers.map(lambda task: task(), tasks) for pair in done)
 
     return tuple(with_stores(branch, lambda source: pinned[id(source)]) for branch in pipelines)

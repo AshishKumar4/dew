@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from arm_forms import without_ynn
-from reference_error import ahead_arm, as_given
+from reference_error import ahead_arm, as_given, assert_as_exact
 from truths_ahead import UNPREPARED, compiled_truths
 
 from dew.nn.kernels import gemm, generation
@@ -115,3 +115,31 @@ def test_an_arm_whose_launch_takes_a_local_hook_runs_from_its_store(tmp_path):
             found = np.asarray(ahead_arm(doubled, "a doubled product, stored")(x, w))
     assert not (tmp_path / UNPREPARED).exists(), (tmp_path / UNPREPARED).read_text()
     np.testing.assert_array_equal(found, expected)
+
+
+def test_a_sites_prepare_draws_each_of_its_seeds_once(tmp_path):
+    """A site's prepare learns its draws' shapes by drawing each seed on the host, which a NumPy draw does
+    whole even under `jax.eval_shape`: its truths and every arm read that one walk of its draws, each seed
+    drawn once (but its first, whose shapes it keeps a draw of, and which a CPU store's arms are tried on),
+    where each arm's pass drew every seed again (a Qwen3.5-4B MLP cell's prepare, 348 of its 455 s
+    drawing)."""
+    import collections
+
+    from arm_arithmetic import drawn_on_the_host
+
+    from dew.parity_stages import staged_units
+
+    drawn = []
+
+    def draw(seed):
+        drawn.append(seed)
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.standard_normal((4, 8)), jnp.float32),
+                jnp.asarray(rng.standard_normal((8, 3)), jnp.float32))
+
+    with compiled_truths(tmp_path, prepare=True, stamp="drawn"):
+        assert_as_exact(jnp.matmul, without_ynn(jnp.matmul), lambda seed: drawn_on_the_host(draw, seed),
+                        "a product drawn once a seed", seeds=8)
+    counts = collections.Counter(drawn)
+    assert {seed: count for seed, count in counts.items() if seed} == dict.fromkeys(
+        range(1, staged_units(8)), 1), counts

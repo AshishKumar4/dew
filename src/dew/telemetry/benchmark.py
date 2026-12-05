@@ -373,7 +373,16 @@ class DeviceTime:
         return sum(kernel.milliseconds for kernel in self.kernels(fn, *args, evicted=evicted)) / 1e3
 
     def _read(self, fn: Callable, *args) -> tuple[KernelTime, ...]:
-        """CUPTI's reading of one call (`kernels`), refusing a call of no kernel."""
+        """CUPTI's reading of one call (`kernels`), refusing a call of no kernel, and refusing before it
+        subscribes where this process's own profile capture holds CUPTI (`dew.telemetry.profile`'s
+        `active_profile`): what CUPTI raises there is the extension's to word, and on a GH200 the CUDA
+        plugin's Mosaic GPU extension (jax 0.12.2.post10) raised every error of its CUPTI calls as an
+        untranslated nanobind SystemError, its words lost (row 15015)."""
+        from dew.telemetry.profile import active_profile
+
+        if (capture := active_profile()) is not None:
+            raise CuptiHeld(f"this process's profile capture ({capture.directory}) holds CUPTI's one "
+                            "subscription: read device time outside it, or read the capture's kernels")
         # Each read subscribes CUPTI, which only a finalizing read detaches from the process (`_detach`),
         # whether this one reads, launches nothing or fails.
         self._subscribed = True
