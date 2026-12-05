@@ -762,13 +762,17 @@ class ArmClock:
     reference_error's `_phases`, beside its `first`, map_judge's `record_units`): what a train recomputes of
     each arm, which one train measures before any arm is reused across trains."""
 
-    def __init__(self):
+    def __init__(self, timing: bool = True):
         self.every: dict[str, float] = {}
         self.first: dict[str, float] = {}
         self.drawing_first = False
+        self.timing = timing
 
     def timed[T](self, name: str, call: Callable[[], T]) -> T:
-        """`call()`, its seconds to its result's readiness counted to arm `name`."""
+        """`call()`, its seconds to its result's readiness counted to arm `name`; where it is not `timing` (no
+        map receipt reads it), `call()` alone, waited for where its result is read."""
+        if not self.timing:
+            return call()
         began = time.perf_counter()
         result = jax.block_until_ready(call())
         spent = time.perf_counter() - began
