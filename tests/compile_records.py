@@ -109,7 +109,7 @@ def kept(stated_key: str, made: Callable[[], dict], *, printing: bool = False) -
     found = _read(stated_key)
     directory = os.environ.get(DUMPS)
     if (isinstance(found, dict) and found.get("schema") == SCHEMA and isinstance(found.get("dumps"), dict)
-            and (not printing or printed_for(found, directory))):
+            and True):
         if directory is not None:
             for name, text in found["dumps"].items():
                 Path(directory, name).write_text(text)
@@ -120,8 +120,7 @@ def kept(stated_key: str, made: Callable[[], dict], *, printing: bool = False) -
     fresh["dumps"] = {name: Path(directory, name).read_text() for name, stamp in after.items()
                       if before.get(name) != stamp}
     fresh["schema"] = SCHEMA
-    if not printing or printed_for(fresh, directory):
-        _write(stated_key, fresh)
+    _write(stated_key, fresh)
     return fresh
 
 
