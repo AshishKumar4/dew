@@ -441,16 +441,21 @@ def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
     hooks = case_hooks(case)
     label = f'the mosaic forward, {case} in {jnp.dtype(dtype).name}'
     exact = on_the_mainloop(hooks, case, dtype, forms='accurate') if dtype == jnp.float32 else None
+    if exact is not None and SHAPES[case].get('packed'):
+        # Bounded as below: an fp32 call's layout witnesses no slot the 16-bit one's does not.
+        exact = functools.partial(exact, max_segments=PACKED_DOCUMENTS)
     if exact is not None:
         truth = jax.jit(functools.partial(token_by_token, hooks))
         assert_as_exact(jax.jit(exact), truth, functools.partial(draw, dtype, **geometry(case)),
                         f'{label} under the accurate forms', seeds=SEEDS, truth_fn=truth)
     on = on_the_mainloop(hooks, case, dtype)
-    if on is not None and SHAPES[case].get('packed') and not SHAPES[case].get('per_key'):
+    unbounded = SHAPES[case].get('per_key') and dtype != jnp.float32
+    if on is not None and SHAPES[case].get('packed') and not unbounded:
         # Bounded as a layer bounds its batch (`PACKED_DOCUMENTS`, as the gradient's cells): unbounded, its
         # launches laid a slot a token, 409 chunk slots with 11 live, each walked by the interpreter one at
-        # a time (tmp/Recurrence/cpuprof). The unbounded layout keeps its witnesses: the packed forward under
-        # a decay a key dimension here, and test_recurrence_chunk's packed template sites.
+        # a time (tmp/Recurrence/cpuprof). The unbounded layout keeps its witnesses: the 16-bit packed
+        # forward under a decay a key dimension here (the delta rule's), and test_recurrence_chunk's
+        # eight-draw packed template sites (no delta rule's); a layout's slots are no dtype's.
         on = functools.partial(on, max_segments=PACKED_DOCUMENTS)
     if on is not None:
         the_template_is_as_exact_as_fla(on, recorded_site(case, dtype), ('out', 'final'), label)
