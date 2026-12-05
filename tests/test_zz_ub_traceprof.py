@@ -52,14 +52,18 @@ def test_trace_profile():
     took = []
 
     def profiled(self, split):
+        # The first candidate unprofiled, the second under the profiler: what each candidate traces again.
         begun = time.perf_counter()
-        profile.enable()
+        if took:
+            profile.enable()
         try:
-            lowering(self, split)
+            found = lowering(self, split)
         finally:
             profile.disable()
             took.append(time.perf_counter() - begun)
-        raise Lowered
+        if len(took) == 2:
+            raise Lowered
+        return found
 
     planning.FitSearch.lowering = profiled
     try:
@@ -75,7 +79,7 @@ def test_trace_profile():
         if "/src/dew/" in path:
             rel = path.split("/src/dew/")[-1]
             parts = rel.split("/")
-            group = "dew/" + "/".join(parts[:3] if parts[0] == "nn" and len(parts) > 3 else parts[:2])
+            group = "dew/" + rel
         elif "site-packages/" in path:
             rel = path.split("site-packages/")[-1]
             group = "/".join(rel.split("/")[:3])
