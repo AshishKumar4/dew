@@ -406,3 +406,23 @@ def test_a_chained_sum_overflowing_its_output_dtype_is_walked_again():
     np.testing.assert_array_equal(got, expected)
 
 
+def test_a_chained_launchs_bounded_walk_states_its_common_walk():
+    """A chained launch's bounded walk walks the tiles its flagged walk flags alone (`chained.guarded_walk`),
+    a running sum gone non-finite, which is rare: its launch states its common walk, no tile walked, so no
+    FLOP and only its flags' and groups' table's bytes, where the flagged launch states its products. Row
+    15428: a 20 us replay stated a chained product's 3.09 TFLOP, which XLA's scheduler read."""
+    from dew.nn import programs
+    from dew.nn.kernels.templates.cost import stored
+
+    products = [(jax.ShapeDtypeStruct((1024, width), jnp.bfloat16),
+                 jax.ShapeDtypeStruct((2, FEATURES, width), jnp.bfloat16)) for width in CHAINED]
+    launch, operands = _chained_call(products, (512, 512), jnp.bfloat16, interpret=False)
+    with generation.assumed("sm90"):
+        traced = jax.make_jaxpr(launch)(*operands)
+    launches = {equation.params["name"]: equation for equation in programs.equations(traced.jaxpr)
+                if "cost_estimate" in equation.params}
+    flagged, bounded = (launches[name].params["cost_estimate"] for name in (tiling.GMM, tiling.GUARDED_GMM))
+    assert flagged.flops > 0 and bounded.flops == 0
+    read = [var.aval for var in launches[tiling.GUARDED_GMM].invars
+            if hasattr(var.aval, "dtype") and var.aval.dtype == jnp.int32]
+    assert bounded.bytes_accessed == stored(*read) < flagged.bytes_accessed
