@@ -273,12 +273,12 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             request.taken = count
         return placed
 
-    def compile_waiting(self) -> tuple[object, ...]:
+    def compile_waiting(self) -> None:
         """Compile the program each pass over the requests waiting now runs, as the steps would take them
         (`_selected`: oldest first, at most `rows` requests looked at a pass), each once and before any
         step, so serving them compiles none: a known offline workload, submitted whole, then run
         (`run`), compiles its own passes' programs alone, not every shape the task serves at (row
-        15396). Returns their shapes, which `programs` holds beside those compiled up front."""
+        15396). `programs` holds their shapes beside those compiled up front."""
         # The queue as each step finds it, over counts of its own: a request leaves it when its rows are all
         # taken (a step answers it), and one cancelled as a step drops it, at its first row.
         left = collections.deque(self._waiting.queue)
@@ -310,7 +310,6 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             for (task, variables), rows in passes:
                 compiled += task.compile_passes(variables, rows)
         self.programs = tuple(dict.fromkeys([*self.programs, *compiled]))
-        return tuple(dict.fromkeys(compiled))
 
     def _selected(self, requests: Iterable[_Request[Row, Payload, Output, Answer]],
                   taken: dict[_Request[Row, Payload, Output, Answer], int],

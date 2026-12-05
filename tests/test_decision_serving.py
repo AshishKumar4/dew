@@ -205,9 +205,9 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
     online = ScoringServer.from_task(*task.scoring())
     known = ScoringServer(*task.scoring())
     futures = [[server.submit(body) for body in bodies] for server in (online, known)]
-    compiled = known.compile_waiting()
+    known.compile_waiting()
     assert online.programs == task.pass_shapes
-    assert compiled == known.programs and compiled and set(compiled) < set(online.programs)
+    assert known.programs and set(known.programs) < set(online.programs)
     for server in (online, known):
         server.run()
     for each, again in zip(*futures, strict=True):
@@ -231,7 +231,8 @@ def test_a_server_of_a_known_workload_compiles_every_program_its_passes_run_what
     task = replace(decide, budget=replace(decide.budget, options=None))
     known = ScoringServer(*task.scoring(), rows=rows)
     futures = [known.submit(body) for body in bodies]
-    assert known.compile_waiting()
+    known.compile_waiting()
+    assert known.programs
     with Compiles(None) as compiles:
         known.run()
     assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
