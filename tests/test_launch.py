@@ -163,7 +163,7 @@ def test_a_gpu_pool_of_more_processes_than_gpus_is_refused_before_any_rank_start
     assert refused.returncode != 0 and "needs 9 GPUs" in said, said
     slurm = {**env, "CUDA_VISIBLE_DEVICES": gpus, "SLURM_JOB_ID": "1", "SLURM_STEP_NODELIST": "node0",
              "SLURM_NTASKS": "9", "SLURM_PROCID": "0", "SLURM_LOCALID": "0", "SLURM_NODEID": "0",
-             "SLURM_STEP_TASKS_PER_NODE": "9"}
+             "SLURM_STEP_TASKS_PER_NODE": "9", "SLURM_GPUS_ON_NODE": "8"}
     placed = launcher(*program, env=slurm)
     said = output(placed, timeout=120)
     assert placed.returncode != 0 and "would have none" in said, said
@@ -173,3 +173,29 @@ def test_a_gpu_pool_of_more_processes_than_gpus_is_refused_before_any_rank_start
     said = output(rehearsal, timeout=300)
     assert rehearsal.returncode == 0, said
     assert marker.read_text() == "x" * 9
+
+
+def test_a_slurm_step_of_a_task_a_gpu_each_bound_to_its_own_runs_in_place(tmp_path):
+    """A Slurm step of four tasks on a node of four GPUs, each task bound to its own (its
+    CUDA_VISIBLE_DEVICES one GPU), runs its program in place: the node's tasks are held to its allocation
+    (SLURM_GPUS_ON_NODE), not to the one GPU a task sees (the review of row 15384: every such step was
+    refused)."""
+    marker = tmp_path / "ran"
+    env = {name: value for name, value in ENV.items() if name != "JAX_PLATFORMS"}
+    step = {**env, "CUDA_VISIBLE_DEVICES": "0", "SLURM_JOB_ID": "1", "SLURM_STEP_NODELIST": "node0",
+            "SLURM_NTASKS": "4", "SLURM_PROCID": "0", "SLURM_LOCALID": "0", "SLURM_NODEID": "0",
+            "SLURM_STEP_TASKS_PER_NODE": "4", "SLURM_GPUS_ON_NODE": "4"}
+    placed = launcher("--", sys.executable, "-c", f"open({str(marker)!r}, 'a').write('x')", env=step)
+    said = output(placed, timeout=120)
+    assert placed.returncode == 0 and marker.read_text() == "x", said
+
+
+def test_a_slurm_allocation_kept_off_gpus_starts_its_tasks_with_srun():
+    """A Slurm allocation's launch kept off GPUs (JAX_PLATFORMS=cpu) of four tasks a node starts them with
+    srun, refusing no task count against GPUs it does not use (the review of row 15384: every count was
+    refused)."""
+    env = {**{name: value for name, value in ENV.items() if name != "JAX_PLATFORMS"}, "SLURM_JOB_ID": "1"}
+    started = launcher("--dry-run", "--processes-per-host", "4", "--env", "JAX_PLATFORMS=cpu", "--",
+                       sys.executable, "-c", "pass", env=env)
+    said = output(started, timeout=120)
+    assert started.returncode == 0 and "--ntasks-per-node=4" in said, said
