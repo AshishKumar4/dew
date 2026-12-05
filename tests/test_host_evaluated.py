@@ -66,3 +66,40 @@ def test_an_attention_masks_constants_fold_on_the_host_with_no_program_compiled(
     bound = chain(lambda primitive, operands, params: primitive.bind(*map(jnp.asarray, operands), **params))
     assert np.asarray(folded).dtype == np.int32
     np.testing.assert_array_equal(np.asarray(folded), np.asarray(bound))
+
+
+def test_an_arrays_entries_fold_at_once_as_the_scalars_exact_rules_fold_each():
+    """Each elementwise primitive an array folds at once (`programs._WHOLE`), over arrays of every integer
+    width and booleans holding each width's least, greatest, zero and minus one beside random entries,
+    folds every entry as the scalars' exact rule (`scalar_folded`) folds it alone: a width's wrap included,
+    a boolean's sum its or. An array was folded scalar by scalar, 93 of test_algebra_recognize's 588 s."""
+    import jax.numpy as jnp
+
+    rng = np.random.default_rng(2611)
+    for dtype in map(np.dtype, (np.bool_, np.int8, np.uint8, np.int16, np.uint16, np.int32, np.uint32,
+                                np.int64, np.uint64)):
+        if dtype == np.bool_:
+            edges = np.array([False, True])
+            drawn = rng.integers(0, 2, 64).astype(np.bool_)
+        else:
+            limits = jnp.iinfo(dtype)
+            edges = np.array([limits.min, limits.max, 0, 1, limits.max - 1, limits.min + 1], dtype)
+            drawn = rng.integers(limits.min, limits.max, 64, dtype=dtype, endpoint=True)
+        values = np.concatenate([edges, drawn])
+        # Every edge against every edge, and the drawn entries against themselves turned.
+        a = np.concatenate([np.repeat(edges, len(edges)), drawn])
+        b = np.concatenate([np.tile(edges, len(edges)), drawn[::-1]])
+        compared = (lax.lt_p, lax.le_p, lax.gt_p, lax.ge_p, lax.eq_p, lax.ne_p)
+        for primitive in programs._WHOLE:
+            # A clamp between the two's lesser and greater, about a third drawn apart from both.
+            unary = primitive in (lax.neg_p, lax.not_p)
+            operands = ([np.minimum(a, b), values[np.arange(len(a)) % len(values)], np.maximum(a, b)]
+                        if primitive is lax.clamp_p else [a] if unary else [a, b])
+            out = np.dtype(np.bool_) if primitive in compared else dtype
+            whole = programs._whole(primitive, operands, {}, out)
+            if whole is None:
+                assert dtype == np.bool_ and primitive in (lax.sub_p, lax.neg_p)
+                continue
+            each = [programs.scalar_folded(primitive, scalars, {}, out)
+                    for scalars in zip(*operands, strict=True)]
+            np.testing.assert_array_equal(whole, np.asarray(each, out), err_msg=f"{primitive} {dtype}")

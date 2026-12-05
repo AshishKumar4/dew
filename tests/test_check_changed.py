@@ -14,7 +14,8 @@ from tool_support import git
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 GATE = ("check.sh", "check_gates", "lint_inputs.sh", "base_history.sh", "lint_slop.py", "lint_scopes.py",
         "lint_assertions.py", "lint_texts.py", "lint_tolerances.py", "lint_promotions.py",
-        "lint_derivatives.py", "lint_divisors.py", "lint_precisions.py", "duplicates.py", "forked.py")
+        "lint_derivatives.py", "lint_divisors.py", "lint_precisions.py", "duplicates.py", "forked.py",
+        "test_types.py", "check_tool_types.py")
 # Twenty lines beside the comparison, so a copy with its comparison gone is still the same file to Git.
 CLOSE = ("import numpy as np\n\n" + "".join(f"WIDTH_{index} = {index}\n" for index in range(20))
          + "\n\ndef test_close():\n    np.testing.assert_allclose(np.ones(2), np.ones(2), rtol=1e-6)\n")
@@ -33,6 +34,12 @@ def checkout(tmp_path: Path) -> Path:
         (root / name).mkdir(parents=True)
     for name in GATE:
         shutil.copy(TOOLS / name, root / "tools" / name)
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    (root / ".python-version").write_text(version + "\n")
+    (root / f".venv-{version}").symlink_to(sys.prefix, target_is_directory=True)
+    # The scratch checkout exercises these gates independently; its ruff settings are intentionally default.
+    pyright = '[tool.pyright]\nstubPath="stubs"\nextraPaths=["src", "tests", "tools"]\n'
+    (root / "pyproject.toml").write_text(pyright)
     (root / "tests/test_close.py").write_text(CLOSE)
     (root / "tools/tolerance_inventory.json").write_text(inventory(HELD))
     git(root, "init", "-q", "-b", "main")

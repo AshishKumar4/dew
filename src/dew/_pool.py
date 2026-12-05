@@ -219,21 +219,30 @@ def slurm_tasks_here() -> int | None:
     return nodes[int(os.environ.get("SLURM_NODEID", "0"))]
 
 
-def refuse_idle_gpus(tasks: int, gpus: int | None, where: str) -> None:
-    """Refuse a Slurm placement of `tasks` tasks on a node of `gpus` GPUs
-    other than one a task: jax gives each Slurm task the one GPU at its
-    SLURM_LOCALID, so a node running fewer tasks than it has GPUs trains on
-    that many, and nothing reports the rest, and a task past the node's
-    GPUs has none to open (row 15384). A node whose GPUs could not be
-    counted (None) is not refused."""
-    if gpus is not None and 0 < tasks != gpus:
-        fewer = tasks < gpus
+def refuse_idle_gpus(tasks: int, gpus: int | None, where: str, *, node: int | None = None) -> None:
+    """Refuse a Slurm placement of `tasks` tasks a node that leaves a GPU idle or a task with none: jax
+    gives each Slurm task the one GPU at its SLURM_LOCALID, so a node running fewer tasks than the `gpus`
+    GPUs its task sees trains on that many, and nothing reports the rest; and a task past the node's GPUs
+    (`node`, its allocation's, `slurm_node_gpus`, or those a launch on the node counts) has none to open
+    (row 15384). A count unknown (None) or of none (a launch kept off GPUs) refuses nothing: a task bound
+    to its own GPU sees one of its node's, which no task count is held to."""
+    if gpus and 0 < tasks < gpus:
         raise ValueError(
             f"{where} runs {tasks} task{'s' if tasks > 1 else ''} on a node of {gpus} GPUs, and jax "
-            f"gives each Slurm task only the GPU at its SLURM_LOCALID, so "
-            + (f"{gpus - tasks} would sit idle" if fewer else f"{tasks - gpus} would have none")
-            + f"; allocate with --ntasks-per-node={gpus}, or start it with "
-            f"dew launch --processes-per-host {gpus}")
+            f"gives each Slurm task only the GPU at its SLURM_LOCALID, so {gpus - tasks} would sit idle; "
+            f"allocate with --ntasks-per-node={gpus}, or start it with dew launch --processes-per-host "
+            f"{gpus}")
+    if node and tasks > node:
+        raise ValueError(
+            f"{where} runs {tasks} tasks on a node of {node} GPUs, and jax gives each Slurm task only the "
+            f"GPU at its SLURM_LOCALID, so {tasks - node} would have none; allocate with "
+            f"--ntasks-per-node={node}, or start it with dew launch --processes-per-host {node}")
+
+
+def slurm_node_gpus() -> int | None:
+    """The GPUs Slurm allocated this node (SLURM_GPUS_ON_NODE), None where it states none."""
+    stated = os.environ.get("SLURM_GPUS_ON_NODE")
+    return int(stated) if stated else None
 
 
 STACKS_SIGNAL = signal.SIGUSR2

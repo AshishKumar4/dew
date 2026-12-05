@@ -51,6 +51,7 @@ from dew._pool import (
     local_gpu_count,
     refuse_idle_gpus,
     runs_on_gpu,
+    slurm_node_gpus,
     slurm_tasks_here,
     verified_visible,
     visible_list,
@@ -222,7 +223,7 @@ class Launch:
                              f"from it, so drop {', '.join(refused)}")
         tasks = slurm_tasks_here()
         if cluster.name == "slurm" and tasks is not None and runs_on_gpu(os.environ):
-            refuse_idle_gpus(tasks, local_gpu_count(), "this slurm step")
+            refuse_idle_gpus(tasks, local_gpu_count(), "this slurm step", node=slurm_node_gpus())
         place = cluster.place()
         process = "a process" if place.process_id is None else f"process {place.process_id}"
         of = "" if place.process_count is None else f" of {place.process_count}"
@@ -253,9 +254,9 @@ class Launch:
                     if per_node else local_gpu_count())
         tasks = self.processes_per_host
         if tasks is None and "SLURM_NTASKS_PER_NODE" in os.environ:
-            refuse_idle_gpus(int(os.environ["SLURM_NTASKS_PER_NODE"]), gpus, allocation)
+            refuse_idle_gpus(int(os.environ["SLURM_NTASKS_PER_NODE"]), gpus, allocation, node=gpus)
         elif tasks is not None:
-            refuse_idle_gpus(tasks, gpus, allocation)
+            refuse_idle_gpus(tasks, gpus, allocation, node=gpus)
         else:
             tasks = gpus or None
         argv = ["srun", "--kill-on-bad-exit=1", "--export=ALL", "--label"]
