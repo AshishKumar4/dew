@@ -47,8 +47,7 @@ def test_a_run_over_a_dream_release_saves_and_serves_its_walk(tmp_path):
     among it (ledger 2563): a run of it saves the walk, and the run's task (`MaskedGeneration.from_run`,
     `dew.pipeline` of the run) walks the release's grid and generates the live task's tokens. The source
     written back (`Pretrained.save`) carries its own code, its sampling among it, and reloads with the
-    same walk. Resumed over its own step's model alone (`ResumedStep.source`), its objective walks the
-    release's walk as its start did (row 15505: it walked MDLM's)."""
+    same walk."""
     import grain.python as grain
     import optax
 
@@ -57,7 +56,7 @@ def test_a_run_over_a_dream_release_saves_and_serves_its_walk(tmp_path):
     from dew.data.dataset import Loader
     from dew.diffusion.discrete import MDLM
     from dew.inference import RunProcessor, pipeline
-    from dew.inference.tasks import MaskedGeneration, ResumedStep
+    from dew.inference.tasks import MaskedGeneration
     from dew.objectives.diffusion.masked import MaskedDiffusionObjective
     from dew.training import Trainer
 
@@ -78,13 +77,24 @@ def test_a_run_over_a_dream_release_saves_and_serves_its_walk(tmp_path):
     for restored in (MaskedGeneration.from_run(str(run)), pipeline(str(run))):
         assert (restored.solver, restored.steps, restored.block, restored.process.endpoint) == walked
         np.testing.assert_array_equal(restored(prompt, 8, key=7).host().tokens, expected)
-    # Resumed over its own step's model, the source read nowhere, its objective walks the release's walk.
-    with Checkpoints(str(run)) as checkpoints:
-        own = ResumedStep.of(checkpoints, str(run))
-    assert own is not None
-    process = MDLM(mask_id=source.model.mask_token_id)()
-    resumed = MaskedDiffusionObjective(own.source(source.model), process, 8, ema_decay=None,
-                                       processor=RunProcessor(ByteTokenizer()))
-    assert (resumed.solver, resumed.steps, resumed.block, resumed.process.endpoint) == walked
     source.save(tmp_path / "saved")
     assert Pretrained.load(tmp_path / "saved", dtype="float32").masked_walk == walk
+
+
+@attending("xla")
+def test_a_run_over_a_dream_release_resumes_walking_its_walk(tmp_path):
+    """A run over a Dream release resumed from its own step, its release read nowhere, trains on and saves
+    the release's walk, its grid's end among it, as its first step did (row 15505: the resume built its
+    step's model alone and walked MDLM's, which its trainer refused as another computation)."""
+    from run_kinds import dreamed, trained
+
+    from dew.inference.tasks import MaskedGeneration
+
+    run = dreamed(tmp_path, drawn=False)
+    trained(run, tmp_path, "walked", trainer={"name": "walked", "checkpoint_final": True})
+    trained(run, tmp_path, "walked", trainer={"name": "walked", "steps": 2, "checkpoint_final": True})
+    tasks = [MaskedGeneration.from_run(str(tmp_path / "runs" / "walked"), step=step) for step in (1, 2)]
+    walk = Pretrained.load(tmp_path / "dream", dtype="float32").masked_walk
+    assert walk is not None
+    assert [(task.solver, task.steps, task.block, task.process.endpoint) for task in tasks] == [
+        (walk.solver, walk.steps, walk.block, walk.endpoint)] * 2

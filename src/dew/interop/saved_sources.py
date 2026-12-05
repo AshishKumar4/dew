@@ -176,16 +176,14 @@ def step_records(artifact: dict[str, JSON] | list[JSON] | str | int | float | bo
     its media processor's source; `dew.data.text.held_place`), which a release carries at the same place
     (row 15512: a native release carried the tokenizer's alone); none for a step that declares no objective,
     an objective that names no task, or a task that keeps none."""
-    from dew.data.text import HELD_FILES, held_place
+    from dew.data.text import held_files
     from dew.inference.tasks import SavedRunTask, declared_objective
 
     if not isinstance(artifact, dict) or "objective" not in artifact:
         return ()
-    held: tuple[epath.Path, ...] = ()
-    for _, hashed in held_sources(artifact):
-        place = held_place(directory, hashed)
-        if (place / HELD_FILES).exists():
-            held = (*held, *(place / path for path in hashed), place / HELD_FILES)
+    # One copy a set of files: a processor whose files are its tokenizer's shares its copy.
+    copies = {tuple(sorted(hashed.items())): hashed for _, hashed in held_sources(artifact)}
+    held = tuple(path for hashed in copies.values() for path in held_files(directory, hashed))
     task = declared_objective(artifact).saved_task
     if task is None or not issubclass(task, SavedRunTask):
         return held
