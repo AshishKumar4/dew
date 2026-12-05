@@ -120,7 +120,7 @@ def snapshot_here(name: str) -> str:
     (`HUB_SNAPSHOT`), named as the pinned resolver finds it on any host: its repo at its commit
     (`repo@commit`, `pin_files`), which this host's hub cache holds or the hub hands down; any other name,
     or a directory this host holds, as it is. A run Dew saves now holds its tokenizer's files in itself
-    (`dew.inference.tasks.hold_tokenizer`); this reads the runs saved before
+    (`dew.inference.tasks.hold_sources`); this reads the runs saved before
     (`dew.inference.tasks.earlier_shapes`)."""
     found = HUB_SNAPSHOT.search(name)
     if found is None or Path(name).is_dir():
@@ -624,12 +624,7 @@ class HFTokenizer:
         files a record holds (`files`): a tokenizer is what its files are, wherever they stand."""
         source = self.name
         if self.files is not None and self.held is not None:
-            place = held_place(self.held, self.files)
-            if (place / HELD_FILES).exists():
-                # The copy its run holds, as a directory of this host's (a run on a bucket among them), its
-                # files its own: a run is outside input, and a link out would copy another file in.
-                _unlinked(place, self.files)
-                source = cached_tokenizer(place, self.files)
+            source = held_copy(self.held, self.files) or source
         pinned = pin_tokenizer(source, local_files_only=self.local_files_only)
         if self.files is not None and pinned.files != self.files:
             differing = sorted(path for path in {*pinned.files, *self.files}
@@ -1194,12 +1189,24 @@ def train_tokenizer(dataset: Dataset, base: str, path: str, *, vocab_size: int, 
 
 
 HELD_TOKENIZERS = "tokenizer"
-"""Where a run keeps the tokenizers its records name, in the run's own directory, each under its files'
-digest (`held_place`)."""
+"""Where a run keeps the sources its records name the files of, its tokenizer and its media processor's, in
+the run's own directory, each under its files' digest (`held_place`)."""
 
 HELD_FILES = "files.json"
 """The file a held tokenizer's directory names its files and their hashes in, written last: a directory that
-holds it holds them whole (`hold_tokenizer`)."""
+holds it holds them whole (`dew.inference.tasks.hold_sources`)."""
+
+
+def held_copy(run: str, files: Mapping[str, str]) -> str | None:
+    """The copy the run in `run` holds of the source whose files hash to `files` (`held_place`: its tokenizer,
+    or its media processor's, `dew.inference.tasks.hold_sources`), as a directory of this host's (a run on
+    a bucket among them, `cached_tokenizer`), its files its own: a run is outside input, and a link out
+    would copy another file in (`_unlinked`). None where the run holds none."""
+    place = held_place(run, files)
+    if not (place / HELD_FILES).exists():
+        return None
+    _unlinked(place, files)
+    return cached_tokenizer(place, files)
 
 
 def held_place(run: str, files: Mapping[str, str]) -> epath.Path:
@@ -1271,25 +1278,26 @@ def confined_files(files: Mapping[str, str]) -> dict[str, str]:
 
 
 def _unlinked(held: epath.Path, files: Mapping[str, str]) -> None:
-    """Refuse (ValueError) a run's held tokenizer copy (`held_place`) a file of which a link takes out of
+    """Refuse (ValueError) a run's held copy of a source (`held_place`) a file of which a link takes out of
     its directory; a bucket's holds no links."""
     if is_uri(str(held)):
         return
     root = Path(held).resolve()
     for path in files:
         if not Path(held / path).resolve().is_relative_to(root):
-            raise ValueError(f"the tokenizer the run holds at {held} links {path} out of its directory")
+            raise ValueError(f"the copy the run holds at {held} links {path} out of its directory")
 
 
 def copy_checked(source: epath.Path, target: epath.Path, files: Mapping[str, str]) -> None:
-    """Each of a tokenizer's `files` copied from the directory `source` into `target`, each read and checked
-    against its hash before it is written: a path out of the directory (`confined_files`), a file missing,
-    or one whose bytes differ, is refused, naming it. The one copier of a tokenizer's files, into a run
-    (`dew.inference.tasks.hold_tokenizer`) and into this host's cache (`cached_tokenizer`)."""
+    """Each of a source's `files` (a tokenizer's, a media processor's) copied from the directory `source` into
+    `target`, each read and checked against its hash before it is written: a path out of the directory
+    (`confined_files`), a file missing, or one whose bytes differ, is refused, naming it. The one copier of
+    a source's files, into a run (`dew.inference.tasks.hold_sources`) and into this host's cache
+    (`cached_tokenizer`)."""
     for path, digest in confined_files(files).items():
         contents = (source / path).read_bytes()
         if hashlib.sha256(contents).hexdigest() != digest:
-            raise ValueError(f"the tokenizer at {source} differs from its record in {path}")
+            raise ValueError(f"the source at {source} differs from its record in {path}")
         (target / path).parent.mkdir(parents=True, exist_ok=True)
         (target / path).write_bytes(contents)
 
