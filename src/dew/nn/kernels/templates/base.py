@@ -21,6 +21,7 @@ from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import report, resources
 
 _log = logging.getLogger(__name__)
+_WHO: dict = {}
 
 DERIVATIONS_HELD = 4096
 """The launches' derived configs a process keeps (`_derived_once`), the least recently read dropped past
@@ -59,6 +60,12 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
     on every start (row 15392's profile). Derived each start where no key states what decides it."""
     key = _derivation_key(derive, op, ba, inputs, contexts)
     if key is not None and isinstance(stored := tuning.stored_choice(target.generation, key), tuple):
+        fresh = derive(op, ba, target)
+        if fresh != stored[0]:
+            import sys
+            print("KEPT-MISMATCH", type(op).__name__, "stored", stored[0], "fresh", fresh, "key", key,
+                  "identity", inputs[0][:3000], "target", target.generation, "contexts", contexts,
+                  "who", _WHO.get(key), file=sys.stderr, flush=True)
         return stored[0]
     with _facts.recording() as reads:
         config = derive(op, ba, target)
@@ -69,6 +76,7 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
            _facts.stated(((inputs[0],), {})))
     if key is not None and all(read == own for read in reads):
         tuning.store_choice(target.generation, key, (config,))
+        _WHO[key] = (type(op).__name__, repr(op)[:1500], config, inputs[0][:3000], reads)
     return config
 
 
