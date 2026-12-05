@@ -221,6 +221,35 @@ def test_collected_prepare_groups_run_each_real_variant_node_exactly_once(ci, tm
     assert sorted(Path("ran").read_text().splitlines()) == ["normal0", "normal1", "normal2", "users"]
 
 
+def test_partial_equal_count_recut_keeps_the_complete_baseline(ci, tmp_path, monkeypatch):
+    import time
+
+    file = "tests/test_layout.py"
+    nodes = [file + "::test_" + s for s in "abcd"]
+    p = ci.prepares
+    old = p.partition(nodes, dict.fromkeys(nodes, 1), 2)
+    new = p.partition(nodes, dict(zip(nodes, (2, 1, .5, .5), strict=True)), 2)
+    rev = "a" * 40
+    monkeypatch.setenv("DEW_MAINLINE", rev)
+    monkeypatch.setenv("DEW_XLA_CACHE_TOKEN", "token")
+    held = ci.run_keys.device_class()
+    for legacy in (False, True):
+        root = tmp_path / str(legacy)
+        monkeypatch.setenv("DEW_XLA_CACHE_URL", root.as_uri())
+        store = ci.r2.FileStore(root)
+        def put_cut(group, cell):
+            cut = group
+            if legacy:
+                stamp, rest = cut.split(".", 1)
+                cut = stamp.partition("-")[0] + "." + rest
+            name = ci.row("3.12", file, cut + "@prepare-sm90")
+            store.put(ci.baseline_key(rev, "3.12", name, held), json.dumps({"unprepared": [cell]}).encode())
+        put_cut(old[0][0], "first")
+        put_cut(old[1][0], "second")
+        put_cut(new[0][0], "partial")
+        assert p.before(ci, "3.12", file, "@prepare-sm90", time.monotonic() + 10) == {"first", "second"}
+
+
 def test_prepare_packs_actual_nodes_per_variant_and_never_splits_an_overbound_node(ci):
     file = "tests/test_gpu_flows_x.py"
     lane = [f"{file}::test_v[{v}]" for v in (1, 2, 3, 4)]
