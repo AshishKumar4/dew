@@ -133,6 +133,29 @@ def test_a_decision_run_started_from_a_native_release_trains_records_it_and_answ
     assert answer.probabilities.shape == (3,) and np.all(answer.probabilities > 0)
 
 
+def test_a_run_started_from_a_saved_run_resumes_with_its_source_and_its_release_gone(tmp_path, monkeypatch):
+    """A decision run started from a saved decision run (`--pretrained <run>`) resumes on a host that lacks
+    both the saved run and its release, and trains its second step: its resume builds the model and task
+    its own step declares, its tokenizer the copy it holds, the saved run it started from neither pinned,
+    read nor exported again (row 15383: it refused, the saved run's record and step gone, and exported
+    that run whole on a cold cache)."""
+    from dew.interop.saved_sources import RELEASES
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "training_host"))
+    first = decision(tmp_path, drawn=False)
+    trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
+    source = tmp_path / "runs" / "first"
+    run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"], default=first)
+    trained(run, tmp_path, "second", trainer={"name": "second", "checkpoint_final": True})
+    shutil.move(source, tmp_path / "moved")
+    resuming = tmp_path / "resuming_host"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(resuming))
+    trained(run, tmp_path, "second", trainer={"name": "second", "steps": 2, "checkpoint_final": True})
+    assert SavedRun.at(str(tmp_path / "runs" / "second")).step == 2
+    released = resuming / "dew" / RELEASES
+    assert not released.exists() or not any(released.iterdir())
+
+
 def test_a_run_started_from_a_saved_run_resumes_and_serves_on_hosts_lacking_its_releases_and_its_source(
         tmp_path, monkeypatch):
     """A decision run started from a saved decision run (`--pretrained <run>`) reads its tokenizer within its

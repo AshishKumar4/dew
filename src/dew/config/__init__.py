@@ -114,6 +114,7 @@ from dew.training.tracker import LocalTracker, Tracker, Trackers, WandbTracker
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
+    from dew.inference.tasks import SavedRun
     from dew.interop import Pretrained
     from dew.training._fit import Resumed
     from dew.training.trainer import Trainer
@@ -1364,6 +1365,21 @@ class RunConfig:
         its own sources beside it. Itself where nothing is left to pin."""
         lora = None if self.lora is None else self.lora.resolved()
         return self if lora == self.lora else dataclasses.replace(self, lora=lora)
+
+    def resumed_own(self) -> "SavedRun | None":
+        """The step of its own this run resumes from, as a saved run (`SavedRun.at`), where it resumes one (a
+        named run its `resume` lets continue, whose directory holds a step, `TrainerConfig.resumes`): the
+        model that step built and the task it trains, its checkpoint's declaration
+        (`Objective.inference_record`), which a run that started from a source rebuilds its objective from,
+        that source neither pinned, read nor exported again (row 15383: a warm start's resume needed its
+        parent's record and step, and exported the parent whole on a cold cache). None where it starts
+        afresh."""
+        from dew.inference.tasks import SavedRun
+
+        trainer = self.trainer
+        if trainer.name is None or trainer.resume == "never" or not trainer.resumes():
+            return None
+        return SavedRun.at(trainer.directory(trainer.name))
 
     def with_pinned_run(self, pretrained: str | None) -> Self:
         """This run with the checkpoint it reads of the saved Dew run it starts from (`pretrained`, a

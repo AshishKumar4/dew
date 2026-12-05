@@ -534,6 +534,16 @@ class Decide(SavedRunTask, InItsForm):
                    derives_sharing=False, named_encoder=bundle.named_encoder)
 
     @classmethod
+    def resumed(cls, run: SavedRun, dtype: DTypeLike | None) -> Self:
+        """The task a run's own step declares (`_recorded`) over its variables' shapes (`SavedRun.shapes`):
+        what a decision run resuming from that step trains (`DecisionObjective`'s backbone), the source it
+        started from neither read nor exported (row 15383), its tokenizer the copy the run holds."""
+        from dew.inference.tasks import saved_model
+
+        return cls._recorded(run.directory, run.record, saved_model(run.record, dtype).build(), run.shapes(),
+                             Weights(run.step, ema=False), dtype)
+
+    @classmethod
     def _recorded(cls, directory: str, record: Mapping[str, object], backbone, variables: Variables,
                   weights: Weights, dtype: DTypeLike | None) -> Self:
         """The task a run's `record` describes over `backbone` and `variables`, the `weights` they are:
