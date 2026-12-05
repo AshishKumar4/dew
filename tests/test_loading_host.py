@@ -3,9 +3,13 @@ among its pool's processes (`dew._pool.share_host`), and a worker's own memory a
 holds it (`dew.data.workers.worker_start`)."""
 
 import dataclasses
+import os
+import subprocess
 import sys
 import types
+from pathlib import Path
 
+import psutil
 import pytest
 
 from dew import _pool
@@ -32,17 +36,36 @@ def test_processes_sharing_a_host_each_size_for_their_share_of_it():
     assert _pool.shared_by(mine, [mine, *[_key("other", every)] * 7]) == _pool.HostShare(208.0, 1, {})
 
 
-def test_processes_on_overlapping_cpus_or_under_one_limited_parent_share_them(tmp_path):
+OVERLAPPING = """import json, os, sys
+from pathlib import Path
+os.sched_getaffinity = lambda pid: {0, 1, 2, 3}
+from dew import _pool
+from dew.data.dataset import Host
+# Its peer as the pool gathers it: this process's keys, pinned to CPU 4 for 3.
+_pool.share_host(lambda mine: [mine, json.loads(json.dumps(mine).replace("[0, 1, 2, 3]", "[0, 1, 2, 4]"))])
+print(Host.current(Path(sys.argv[1]), Path(sys.argv[2])).cpus)
+"""
+"""A pool process allowed CPUs {0, 1, 2, 3} whose one peer is allowed {0, 1, 2, 4}, joining its pool in a
+process of its own and printing the CPUs it sizes its loading for, under no cgroup limit."""
+
+
+def test_processes_pinned_to_overlapping_cpus_size_for_their_share_of_each(tmp_path):
     """Two processes of a pool pinned to overlapping CPUs ({0, 1, 2, 3} and {0, 1, 2, 4}) each size for their
-    share of each CPU, 2.5 each, not 4; and two processes in cgroups of their own under one parent of four
-    CPUs and 8 GiB each size for half the parent's, though each child's own limits are looser, three CPUs
-    and 6 GiB (row 15385: each sized for the whole of what they shared, together overcommitting it)."""
-    overlapping = _pool.shared_by(_key("node", [0, 1, 2, 3]), [_key("node", [0, 1, 2, 3]),
-                                                               _key("node", [0, 1, 2, 4])])
-    assert overlapping.cpus == 2.5
-    unlimited = tmp_path / "unlimited"
-    unlimited.write_text("0::/\n")
-    assert Host.current(tmp_path, unlimited, share=overlapping).cpus == 2
+    share of each CPU, 2.5 of them, not their four (row 15385: each sized for the four it is allowed, the two
+    together for five CPUs' work)."""
+    membership = tmp_path / "cgroup"
+    membership.write_text("0::/\n")
+    paths = (Path(__file__).parents[1] / "src", Path(__file__).parent)
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": os.pathsep.join(map(str, paths))}
+    ran = subprocess.run([sys.executable, "-c", OVERLAPPING, str(tmp_path), str(membership)], env=env,
+                         capture_output=True, text=True, timeout=120, check=True)
+    assert int(ran.stdout.split()[-1]) == 2
+
+
+def test_processes_under_one_limited_parent_share_it(tmp_path, monkeypatch):
+    """Two processes in cgroups of their own under one parent of four CPUs and 8 GiB each size for half the
+    parent's, though each child's own limits are looser, three CPUs and 6 GiB (row 15385: each sized for the
+    whole of what they shared, together overcommitting it)."""
     parent = tmp_path / "pod"
     for group, cpus, memory in ((parent, 4, 8), (parent / "a", 3, 6), (parent / "b", 3, 6)):
         group.mkdir(parents=True, exist_ok=True)
@@ -51,12 +74,31 @@ def test_processes_on_overlapping_cpus_or_under_one_limited_parent_share_them(tm
         (group / "memory.current").write_text("0\n")
     membership = tmp_path / "cgroup"
     membership.write_text("0::/pod/a\n")
-    mine = _pool.sharing_key(tmp_path, membership)
-    theirs = {**mine, "levels": sorted([str(parent), str(parent / "b")])}
+    # Eight CPUs allowed and 64 GiB free, past both limits, so each bound is the parent's half.
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: types.SimpleNamespace(available=64 * 2**30))
+    mine = {**_pool.sharing_key(tmp_path, membership), "allowed": list(range(8))}
+    theirs = {**mine, "levels": sorted([_pool.level_identity(parent), _pool.level_identity(parent / "b")])}
     share = _pool.shared_by(mine, [mine, theirs])
-    assert share.bound == {str(parent): 2, str(parent / "a"): 1}
+    assert share.bound == {_pool.level_identity(parent): 2, _pool.level_identity(parent / "a"): 1}
     host = Host.current(tmp_path, membership, share=share)
-    assert host.cpus <= 2 and host.memory <= 4 * 2**30
+    assert (host.cpus, host.memory) == (2, 4 * 2**30)
+
+
+def test_processes_seeing_one_limited_level_at_paths_of_their_own_share_it(tmp_path, monkeypatch):
+    """Two processes that see one limited cgroup level at paths of their own (a container's namespace seeing
+    its pod's at its root, the host at the pod's path) share it, each sized for half its four CPUs (the
+    review of row 15385: levels named by path counted one cgroup as two, each process sized for all four)."""
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: types.SimpleNamespace(available=64 * 2**30))
+    pod = tmp_path / "host" / "pod"
+    pod.mkdir(parents=True)
+    (pod / "cpu.max").write_text("400000 100000\n")
+    (tmp_path / "container").symlink_to(pod)
+    membership = tmp_path / "cgroup"
+    membership.write_text("0::/\n")
+    host = {**_pool.sharing_key(pod, membership), "allowed": list(range(8))}
+    container = {**_pool.sharing_key(tmp_path / "container", membership), "allowed": list(range(8, 16))}
+    share = _pool.shared_by(host, [host, container])
+    assert Host.current(pod, membership, share=share).cpus == 2
 
 
 @pytest.fixture

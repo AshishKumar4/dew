@@ -109,6 +109,16 @@ def _store(source: Source) -> Source:
     return store
 
 
+def _opened(store: Source) -> set[int]:
+    """The stores a whole read of `store` opens, by identity: those its fields hold (a concatenation's, a
+    view's source), each in turn, else itself (`dew.data.compile._pin_sources` reads apart only stores no
+    other read opens)."""
+    held = [] if not dataclasses.is_dataclass(store) else [
+        each for field in dataclasses.fields(store) for value in [getattr(store, field.name)]
+        for each in (value if isinstance(value, tuple) else (value,)) if isinstance(each, Source)]
+    return set().union(*map(_opened, held)) if held else {id(store)}
+
+
 def _in_memory(source: Source) -> bool:
     """Whether a source holds its records in memory (`Memory`), itself or
     through the sources that wrap it."""

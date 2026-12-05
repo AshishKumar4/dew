@@ -174,6 +174,8 @@ class Pause:
         `examples`, pauses at, each None where that budget is not set or the fraction reaches its end,
         where the run ends anyway (all None: it completes unpaused). Refuses a pause before the first
         update."""
+        if self.fraction == 1:
+            return None, None, None
         updates = None if steps is None else steps // accumulation
         step = None if updates is None else round(self.fraction * updates) * accumulation
         if step == 0:
