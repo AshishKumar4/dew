@@ -1618,22 +1618,18 @@ def _kernel_launches(launches: Keyed):
 
 
 def _read(path: str) -> tuple[Keyed, list]:
-    """The launches stored at `path` that this checkout's kernels read
-    (`_keyed`), and the stored entries they do not, as JSON: another
-    checkout's launches (a kernel another branch adds, another branch's
-    config fields, or another signature of a kernel, with an operand more or
-    one fewer), which a write keeps as they are. An entry is read only where its argument names are exactly
-    its kernel's parameters. Each launch is read alone, so one launch this
-    checkout cannot read leaves the others readable. A missing file, or one
+    """The launches stored at `path` that this checkout's kernels read (`_keyed`), and the stored entries they
+    do not, as JSON: another checkout's launches (a kernel another branch adds, another branch's config
+    fields, or another signature of a kernel, with an operand more or one fewer), which a write keeps as they
+    are. An entry is read only where its argument names are exactly its kernel's parameters. Each launch is
+    read alone, so one launch this checkout cannot read leaves the others readable. A missing file, or one
     that is not JSON, holds nothing."""
     ours, foreign = _looked_up(path)
     return {key: launch for key, _, launch in ours}, foreign
 
 
 def _looked_up(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
-    """The store at `path` as a lookup reads it (`_partitioned`): none where this process cannot read it (a
-    bucket cache's local records on a host that can keep none, `dew._cache.records_root`), its launches then
-    measured anew. A writer's read under its lock (`_store`) raises instead, replacing nothing."""
+    """`_partitioned` as a lookup reads it: none where this process cannot read the store; `_store` raises."""
     try:
         return _partitioned(path)
     except OSError as unread:
