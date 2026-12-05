@@ -189,10 +189,10 @@ def test_a_release_stating_no_sharing_serves_its_questions_over_one_copy_of_its_
 
 @attending("xla")
 def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(decide):
-    """A scoring server of a known offline workload (`Decide.scoring`'s `known`) compiles the programs of the
-    shapes its bodies' passes take (`planned_shapes`), none of the rest of the default ladder, which a
-    server of unknown traffic compiles whole (`pass_shapes`); it answers each body as that server does
-    (row 15396)."""
+    """A scoring server of a known offline workload, its bodies submitted whole, compiles the programs of the
+    shapes its passes take as its own steps would take them (`ScoringServer.compile_waiting`), none of the
+    rest of the default ladder, which a server of unknown traffic compiles whole (`pass_shapes`); it answers
+    each body as that server does (row 15396)."""
     from dataclasses import replace
 
     from dew.decision import Question
@@ -202,12 +202,12 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
              for body in bodies]
     options = max(len(question.options) for _, questions in asked for question in questions.values())
     task = replace(decide, budget=replace(decide.budget, options=options))
-    rows = [row for rows in task.rows(asked) for row in rows]
     online = ScoringServer.from_task(*task.scoring())
-    known = ScoringServer.from_task(*task.scoring(known=bodies))
-    assert online.programs == task.pass_shapes
-    assert known.programs == task.planned_shapes(rows) and set(known.programs) < set(online.programs)
+    known = ScoringServer(*task.scoring())
     futures = [[server.submit(body) for body in bodies] for server in (online, known)]
+    compiled = known.compile_waiting()
+    assert online.programs == task.pass_shapes
+    assert compiled == known.programs and compiled and set(compiled) < set(online.programs)
     for server in (online, known):
         server.run()
     for each, again in zip(*futures, strict=True):
@@ -215,21 +215,23 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
 
 
 @attending("xla")
-def test_a_server_of_a_known_workload_compiles_every_program_its_passes_run_whatever_its_budget(decide):
-    """A scoring server of a known offline workload (`Decide.scoring`'s `known`) compiles each program its
-    bodies' passes run, by their own rows (`planned_passes`): over a budget declaring no options, a
-    release's default, each pass's own width (its rows' widest, rounded up to a power of two), so serving
-    them compiles nothing; one that compiled one-option probes of the declared width alone, or none where
-    none is declared, compiled its passes as each first came (row 15411)."""
+@pytest.mark.parametrize("rows", [None, 1])
+def test_a_server_of_a_known_workload_compiles_every_program_its_passes_run_whatever_its_budget(decide, rows):
+    """A scoring server of a known offline workload compiles each program its passes run as its own steps
+    take them (`ScoringServer.compile_waiting`, one planner of a pass), so serving them compiles nothing:
+    over a budget declaring no options, a release's default, each pass's own width (its rows' widest,
+    rounded up to a power of two) (row 15411), and under a server's bound on the requests a step looks at
+    (`rows`), the passes that bound makes, which a warm-up planning the workload apart from the server's
+    steps did not compile (the 06:00 audit's #9)."""
     from dataclasses import replace
 
     from dew.telemetry.compiles import Compiles
 
     bodies = [REQUEST, {**REQUEST, "state": "Is the site down?"}]
     task = replace(decide, budget=replace(decide.budget, options=None))
-    known = ScoringServer.from_task(*task.scoring(known=bodies))
-    assert known.programs
+    known = ScoringServer(*task.scoring(), rows=rows)
     futures = [known.submit(body) for body in bodies]
+    assert known.compile_waiting()
     with Compiles(None) as compiles:
         known.run()
     assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
