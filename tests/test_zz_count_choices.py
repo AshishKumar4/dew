@@ -66,6 +66,9 @@ def _install():
         return store_choice(target, key, choice)
 
     base._kept_derivation = counted_kept
+    # A store of its own, empty: every derivation runs, so a decline beside the inner store shows.
+    import tempfile
+    tuning.verdicts_kept_in(tempfile.mkdtemp(prefix="zz-choices-")).__enter__()
     tuning.stored_choice, tuning.store_choice = counted_stored, counted_store
 
 
