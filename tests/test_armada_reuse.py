@@ -38,7 +38,8 @@ def test_a_row_that_observed_cpu_is_reused_only_on_its_actual_placement(
     common = ci.shared("3.12")
     assert ci.reused("3.12", file, "", common) is not None
     # A stale exact-token lookup bundle is not the execution placement for this new sensitive record.
-    assert ci.reused("3.12", file, "", common, kept=("GenuineIntel-6-143", "a" * 64), replacement=True) is None
+    stale_token = ("GenuineIntel-6-143", "a" * 64)
+    assert ci.reused("3.12", file, "", common, kept=stale_token, replacement=True) is None
     impact = {}
     assert not ci.reusable("3.12", [(file, "")], common, {}, impact=impact)
     assert impact["placement_deferred"] == ["3.12:" + file]
