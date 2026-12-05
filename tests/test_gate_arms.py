@@ -7,6 +7,7 @@ import itertools
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from arm_forms import without_ynn
 from reference_error import ahead_arm, as_given, assert_as_exact
 from truths_ahead import UNPREPARED, compiled_truths
@@ -181,7 +182,8 @@ def test_compiled_once_shares_no_program_another_structure_or_its_constants_tell
     """Within `report.compiled_once`, a lowering of one text whose arguments' structure differs (a pair
     of arrays, or the arrays apart) is compiled again, and so is one closing over other constants, which
     JAX hoists as arguments its executable keeps and its text does not state: each computes its own
-    constant, as compiled alone (the first's executable would compute with the first's)."""
+    constant, as compiled alone (the first's executable would compute with the first's). Two closing over
+    one array share their executable."""
     from dew.nn.kernels.templates import report
 
     # Constants past the size JAX prints in a program's text, which it hoists as arguments instead.
@@ -199,6 +201,48 @@ def test_compiled_once_shares_no_program_another_structure_or_its_constants_tell
         one, other = report.xla_compiled(scaled(first), None), report.xla_compiled(scaled(second), None)
         np.testing.assert_array_equal(one(x), np.asarray(x) * first)
         np.testing.assert_array_equal(other(x), np.asarray(x) * second)
+        assert report.xla_compiled(scaled(first), None) is one
+
+
+def test_compiled_once_compiles_a_program_two_workers_ask_for_at_once_once():
+    """Two workers of a parallel compile (`report.attempts`, the one holder in each's context) asking for
+    one program while the first compiles it: the second takes the first's executable, compiled once, where
+    each missed the holder and compiled its own (the 06:00 audit's #4); a refused compile is not held, so the
+    next ask compiles it afresh."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dew.nn.kernels.templates import report
+
+    holder, compiled, asked, done = report.CompiledOnce(), [], threading.Event(), object()
+
+    def compile():
+        compiled.append(None)
+        # Holding until the second worker asks, and a moment past it, while it reaches the holder.
+        asked.wait(timeout=30)
+        threading.Event().wait(0.2)
+        return done
+
+    def ask():
+        asked.set()
+        return holder.compiled("a program", compile)
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(holder.compiled, "a program", compile)
+        while not compiled:
+            threading.Event().wait(0.01)
+        second = pool.submit(ask)
+        assert first.result() is second.result() is done and len(compiled) == 1
+
+    class Refused(Exception):
+        """A compile XLA refused."""
+
+    def refused():
+        raise Refused
+
+    with pytest.raises(Refused):
+        holder.compiled("another", refused)
+    assert holder.compiled("another", lambda: done) is done
 
 
 def test_an_arm_held_for_a_store_is_traced_once_through_its_check_and_first_compile():
