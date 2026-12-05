@@ -134,10 +134,10 @@ STACKED = 32
 """The examples each draw of the trainer's gradient stacks (`stacked`), each its own weights and batch: a
 norm's scale or a layer's scalar sums its gradient over every token, one value an example, whose error
 is one Gaussian a draw, its log squared error spread pi / sqrt(2) wide, so two arms' ratio of it is a
-Cauchy no count of draws within MOST_SEEDS resolves (ledger 2469: 2.17 to 2.31 measured,
-tmp/Gate/sizing/noise-2469.json). Stacked, every leaf holds a row an example, its error a draw's mean
-of them, paired example by example (`assert_as_exact`'s `examples`), each draw's median spread inside
-the gate's 0.40. Each example keeps the site's geometry, its rows and shapes."""
+Cauchy no count of draws within MOST_SEEDS resolves (ledger 2469: 2.17 to 2.31 measured). Stacked, every
+leaf holds a row an example, its error a draw's mean of them, paired example by example
+(`assert_as_exact`'s `examples`), each draw's median spread inside the gate's 0.40. Each example keeps the
+site's geometry, its rows and shapes."""
 
 
 def stacked(fn, *, given: bool = False):

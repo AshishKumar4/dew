@@ -1,4 +1,4 @@
-"""Attention on the GPU (G14, the owner's rule: no unit tests on GPUs): each attention route whose kernel
+"""Attention on the GPU (G14: no unit tests on GPUs): each attention route whose kernel
 runs on a GPU alone and no model flow reaches (tests/test_gpu_flows.py, row 5461's covering set), run in one
 process (`gpu_flow`), each cell its own file's property; a route's shapes and hooks past these are the CPU's,
 interpreted and through the compile gate:
@@ -82,11 +82,11 @@ again as the mode moves, in each order, which a compile-only prepare's one compi
 UNEVEN_WALKS = ("lengths-starts", "cross-causal-lengths-starts", "causal-chunk")
 """The call forms whose programs in one launch walk very different key-tile counts, none among them: an
 mbarrier phase or a ring slot a producer and its consumers disagree on shows on a GPU alone, whose roles run
-asynchronously, where the interpreter runs them in sequence (the attention lane, 11-11)."""
+asynchronously, where the interpreter runs them in sequence."""
 
 TRANSCENDENTAL = "softcap"
 """The score hook whose transcendental (tanh) a GPU computes on its approximate instruction (MUFU), which the
-interpreter computes exactly (the attention lane, 11-11)."""
+interpreter computes exactly."""
 
 
 def _dtype(dtype) -> str:
@@ -277,7 +277,7 @@ KERNEL_CELLS = (kernels.flash_through_dews_attention_refuses_rows_it_would_misre
 is the two-GPU flow's (tests/test_gpu_mesh_attention.py)."""
 
 LIBRARY_AXES = ("implementation", "kernel", "causal", "sunk", "window", "sinks", "as_mask", "call", "case")
-"""A library kernel's native axes, the parameters of its checks a GPU alone shows (Main, 11-11): a library's
+"""A library kernel's native axes, the parameters of its checks a GPU alone shows: a library's
 kernel (FlashAttention's, cuDNN's, tokamax's Triton) has no CPU form, so the kernel and every axis of how it
 takes Dew's call (its mask, packing, offsets, window and sinks, and the call a requirement names) enter its
 class's covering, beside each check itself; its shapes do not."""

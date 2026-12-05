@@ -3,8 +3,8 @@ generation is its cell in `grouped_matmul`'s selector (`grouped_matmul.DECLARED`
 timed the products holding cells (`MEASURED`, `SCOREBOARDS`), each as Dew's records name it. A cell is a
 generation's, not an instruction family's: one family's generations part in speed against their references
 (mma.sync's A100 forward at 1.000x XLA's dot where an A10's is 1.28x), so a receipt is evidence for the
-generation it ran on alone, and a generation no receipt timed takes the template (bible §6, 2026-11-24:
-"templates should replace ref routes on parity")."""
+generation it ran on alone, and a generation no receipt timed takes the template (a template replaces
+a reference route at parity)."""
 
 import enum
 import math
@@ -170,8 +170,8 @@ class Scoreboard(NamedTuple):
     the two temporaries' bytes), and the receipt (`evidence`). A product is at parity where the template's
     median is within `generation.PARITY` of XLA's, holding no more temporaries (`at_parity`:
     kernel-templates.md §1, compute time and peak memory); a kind takes the template whole only
-    once every product it timed is (bible §6, 2026-11-24: "templates should replace ref routes on parity"),
-    and keeps XLA's dot otherwise, its lagging products its derivation's to climb (`winner`), its products at
+    once every product it timed is (a template replaces a reference route at parity), and keeps XLA's dot
+    otherwise, its lagging products its derivation's to climb (`winner`), its products at
     parity the template's, each a cell of its own over the receipt's rows (`timings`)."""
 
     generation: str

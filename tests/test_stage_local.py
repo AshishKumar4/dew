@@ -677,8 +677,8 @@ STAGE_LOCAL = {"adam": lambda: optax.adam(1e-3), "sgd-momentum": lambda: optax.s
                "clipped-adamw": lambda: optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(1e-3)),
                "mapped-by-row": mapped_by_row,
                "mapped-two-rows-a-step": functools.partial(mapped_by_row, batch_size=2),
-               # A config's Muon built before the trainer is handed it, read as its config is (Main's
-               # ruling on row 14192: kept whole, its scan stacking its runs within each step).
+               # A config's Muon built before the trainer is handed it, read as its config is (row
+               # 14192: kept whole, its scan stacking its runs within each step).
                "muon-built": lambda: OptimConfig(optimizer=Muon(), lr=1e-3).build(8),
                # The same build wrapped by optax's own transformation, which states none of it: read, its
                # Newton-Schulz joining and cutting one replica's stacks along their rows (row 15433).

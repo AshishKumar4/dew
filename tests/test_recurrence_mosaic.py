@@ -407,7 +407,7 @@ def drawn_forward(case: str, dtype: str) -> Callable:
     """A drawn forward case's test, each case of `INTERPRETED_FORWARD` one:
     `the_mosaic_forward_is_as_exact_as_its_reference` run by the test it decorates, a check-1 site of its own
     (its `check1_shards` mark). A map task of 128 seeds of the three 256-seed cases took 1045 to 1071 s on
-    main's CI (Main, 2026-11-02); the 128-seed cases under a decay a key dimension 250 s and past 600 s whole
+    main's CI; the 128-seed cases under a decay a key dimension 250 s and past 600 s whole
     (int-g1-each at 7683420535), a task of 8 seeds of both 117 to 125 s, half of it their compiles
     (keyed-shards at 7e3a5fb48); on the routes its covering gives it (`COVERED`, `routed`)."""
     assert (case, dtype) in FORWARD_SITES, (case, dtype)
@@ -482,7 +482,7 @@ def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
     if on is not None and SHAPES[case].get('packed') and not unbounded:
         # Bounded as a layer bounds its batch (`PACKED_DOCUMENTS`, as the gradient's cells): unbounded, its
         # launches laid a slot a token, 409 chunk slots with 11 live, each walked by the interpreter one at
-        # a time (tmp/Recurrence/cpuprof). The unbounded layout keeps its witnesses: the 16-bit packed
+        # a time (a CPU profile). The unbounded layout keeps its witnesses: the 16-bit packed
         # forward under a decay a key dimension here (the delta rule's), and test_recurrence_chunk's
         # eight-draw packed template sites (no delta rule's); a layout's slots are no dtype's.
         on = functools.partial(on, max_segments=PACKED_DOCUMENTS)
@@ -608,7 +608,7 @@ def every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_
             formed(forms, jax.eval_shape)(functools.partial(chunk_on, 'mosaic_gpu', hooks), sample)
         return
     # Packed documents bounded as a layer bounds its batch (`max_segments`, the draw's most a row): unbounded,
-    # the template laid a slot a token, each dead one walked by the interpreter (tmp/Recurrence/cpuprof). The
+    # the template laid a slot a token, each dead one walked by the interpreter (a CPU profile). The
     # unbounded layout's witnesses are test_recurrence_chunk's eight-draw packed template sites.
     bound = {'max_segments': MOST_DOCUMENTS} if packed else {}
     dew = jax.jit(formed(forms, functools.partial(chunk_on, 'mosaic_gpu', hooks, **bound)))

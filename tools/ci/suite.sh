@@ -7,7 +7,7 @@
 # The suite runs both Pythons as tasks of about five minutes each on Dew's armada deployment (.armada.json,
 # tools/armada/ci.py), on at most its pool, the gangs' containers beside it. A straggler at the end runs again
 # (task.speculative). Mounted workers share JAX's native per-key compilation cache; others use local disk.
-# Suite tasks run on any CPU the region gives (owner, 2026-12-02: a GPU/TPU library's CI is held by no CPU model;
+# Suite tasks run on any CPU the region gives (a GPU/TPU library's CI is held by no CPU model;
 # train 1590 waited hours on one class's placement). A row is recorded, and reused, on the class it ran on, and a
 # check-1 site's judge pools draws from every class its map tasks ran on, each draw judged against the float64 truth
 # its own host computed (tests/check1_judge.py).

@@ -11,7 +11,7 @@ accurate form, `template.ACCURATE`'s) holds check 1 (`reference_error.assert_as_
 as exact as the reference. The default, which folds log2(e) into the scale where the scale allows and
 takes FlashAttention's arithmetic for the backward's products and dQ (about the template's own anchored
 D, not FlashAttention's rowsum(dO * O)), is finite wherever the rounded truth is and holds the exact-zero
-claims (`assert_finite`, `_held_empty`; the owner's ruling, 2026-10-23) on every family but the fold's
+claims (`assert_finite`, `_held_empty`) on every family but the fold's
 documented divergences (`algebra.Forward.base2`; docs/design/kernel-templates.md, §3, the exponent's
 forms), which the accurate form alone runs. Its error at these inputs is no claim, and it ties values the
 reference keeps apart, its documented divergence (docs/design/testing.md, a template's stability suite):
@@ -334,7 +334,7 @@ def _subnormal_band(seed: int, rows: int = 64, *, later: bool = False):
     denominator is a drawn 2^-133 to 2^-126, bf16's subnormal band, on a value near bf16's largest in its
     first column, and the third of weight a drawn 1/200 to 1/2, which takes the denominator past 1; every
     other value 0. The reference rounds the second key's share to its subnormal and keeps its product, 2^-6
-    to 2^1, which a weight halved past the denominator's binade rounds to zero (Main's counterexample to a
+    to 2^1, which a weight halved past the denominator's binade rounds to zero (a counterexample to a
     power-of-two scale at the denominator's binade). The first key's weighted value passes 2^127, so the
     scaled walk scales the row (`algebra.SCALED_WALK`) and takes the second's weight, below fp32's least
     normal at that scale, in its small weights' product, raised (`algebra.at_scale`), so it keeps every bit

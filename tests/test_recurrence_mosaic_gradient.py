@@ -461,7 +461,7 @@ def test_an_fp32_call_on_the_template_trains_as_the_portable_math_under_the_accu
     starts = marked(documents, LENGTH) if packed else None
     # The many-draw packed cell (the rated scan's 128) bounded as a layer bounds its batch (`max_segments`,
     # its most documents a row): unbounded, the template laid a slot a token, each dead one walked by the
-    # interpreter (1,013 cold CPU-s in suite b74bcec557, tmp/Recurrence/cpuprof). The eight-draw packed cells
+    # interpreter (1,013 cold CPU-s in suite b74bcec557). The eight-draw packed cells
     # stay unbounded, that layout's witnesses under the accurate forms' fast backward.
     most = max(len(firsts) + (firsts[0] != 0) for firsts in documents)
     bound = {"max_segments": most} if packed and form == "rated" else {}

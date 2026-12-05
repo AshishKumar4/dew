@@ -398,7 +398,7 @@ TIMED_TAILS = (
 """The dense launches whose split-alike tails a receipt timed against their last waves walked, each
 past `dense_tail`'s cluster rule (`TimedTail`); until a balanced tail's price meets its absolute time
 (M-NG-87: its saving within 3-17%, its time 1.4-2.3x short of the measured, the partials' exchange on each
-tile's critical path, `mosaic.Family.fixed_up`; Main, 2026-11-30) no other launch takes one by its price."""
+tile's critical path, `mosaic.Family.fixed_up`) no other launch takes one by its price."""
 
 
 def _timed_tail(tiles: "Tiles", dtype, called: tuple[int, int, int], target, pairs: int, *, stored: float,

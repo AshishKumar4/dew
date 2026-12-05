@@ -404,7 +404,7 @@ def recurrent() -> tuple[str, ...]:
     """The registry's recurrent mixer kinds (`recurrent_of`), each read by its cache statement alone
     (`cache_shapes`), as every task collecting this file reads them: over its initialized decoder's
     variables they took 13 s of each task's start (main's train 1089: this file's 112 tasks half their
-    start; the owner's audit, 2026-11-20)."""
+    start)."""
     return recurrent_of(cache_shapes)
 
 

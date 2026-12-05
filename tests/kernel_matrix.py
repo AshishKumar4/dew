@@ -1,12 +1,12 @@
-"""The template kernel families' check-1 matrices (Main, 2026-11-02, after the attention dK escape on main).
+"""The template kernel families' check-1 matrices (after the attention dK escape on main).
 
 Each family declares its axes (`AXES`) and one matrix cell function (`CELLS`): a route-level training flow,
 the forward and its backward in one program as a user calls them, held to check 1 with the float64 terms,
 its launch form pinned. Its cells cover every pair of axis values the family's route serves
 (docs/design/testing.md's covering scenarios): what it serves is read from the route's own analyses
 (`supported`, the cell module's), never a second list. The CPU runs every cell, interpreted. Main's GPU
-tier runs `FLOWS` on an H100 and an A100, each over the cases a GPU-only red seeded (`seeded_cells`: the
-owner's ruling of 2026-11-11, row 5461's covering set), and tests/test_kernel_matrix.py holds each family's
+tier runs `FLOWS` on an H100 and an A100, each over the cases a GPU-only red seeded (`seeded_cells`:
+row 5461's covering set), and the matrices' own test holds each family's
 cells to its supported pairs (`covered`). A TPU tier runs `TPU_FLOWS`. Nothing here needs a GPU.
 """
 

@@ -455,7 +455,7 @@ seams: "jax-build": {
 	kind:    "shared-kernel"
 	purpose: "the JAX build every CI and development install runs on is pinned here, beside the declared dependencies"
 	paths:   ["constraints.txt"]
-	consult: ["the CI and the JAX fork's maintainers (Platform), who build its wheels for every Python and CUDA"]
+	consult: ["the CI and the JAX fork's maintainers, who build its wheels for every Python and CUDA"]
 }
 
 seams: dependencies: {

@@ -293,7 +293,7 @@ preallocates where no XLA_PYTHON_CLIENT_MEM_FRACTION is set."""
 ARMADA_SEEN = ("environment", "environments", "env")
 """.armada.json's parts a test process runs in, beside its task's command and secrets (`armada_seen`):
 its pool, size, target, plan and the task's deadline and mode decide where and when tasks run, never
-what a test sees (owner, 2026-10-27: a pool change reran every file)."""
+what a test sees (a pool change once reran every file)."""
 
 
 def armada_seen(text: str | None) -> str:
@@ -346,13 +346,13 @@ def shared_parts(python: str, locks: tuple[str, ...] = ()) -> list[tuple[str, by
     importers' input alone, with its package's other modules (`inputs`), a helper module under tests/ the
     input of each run that imported a module of its name (followed.py's `shadowing`), a test module no other
     file's, and a fixture is its openers', listers' and probers' (executed.py's `Opens`, followed.py's
-    `PROBES`): so a train that loses a head runs again only what that head's files reached (owner, 2026-10-27:
-    8 fixtures changed reran all 485 tasks of train 222's second round)."""
+    `PROBES`): so a train that loses a head runs again only what that head's files reached
+    (8 fixtures changed reran all 485 tasks of train 222's second round)."""
     parts = [("python", python.encode())]
     # A conftest.py, which pytest loads by its path for every test beside and below it, and a package's
     # __init__.py; a helper module is the input of each run that imported a module of its name, which it
     # would shadow (followed.py's `shadowing`, digests.py's `looked_up`), so a helper of a new name reruns
-    # no file (owner, 2026-10-29: train 315's one new helper under tests/ reran all 2490 tasks).
+    # no file (train 315's one new helper under tests/ reran all 2490 tasks).
     parts.append(("tests' conftest.py and __init__.py names", b"".join(
         str(path).encode() for path in sorted(Path("tests").rglob("*.py"))
         if "__pycache__" not in path.parts and path.name in ("conftest.py", "__init__.py"))))

@@ -22,8 +22,8 @@ exponents' inclusive prefix (per key), `Gamma[i, j, k] = exp(G_ik - G_jk)` for `
 Mamba-2's state-space dual where no token corrects (`w = U`), derived from the token update rather than
 written. The prefix is taken compensated (each partial a float and its rounding error, `compensated_add`),
 and every difference of two partials from both parts: a plain prefix loses about 1e-6 of a deep decay
-(ledger 2098). A chunk's adjoint (`backward`) is its token update's, replayed per chunk (`replay`, the
-owner's ruling of 2026-11-07): the chunk walked token by token by the affine map's parts from the state
+(ledger 2098). A chunk's adjoint (`backward`) is its token update's, replayed per chunk (`replay`):
+the chunk walked token by token by the affine map's parts from the state
 entering it and differentiated, each token's state cotangent erased before its decay's is formed, where the
 forms' derivative cancelled independently rounded inverse, decay and readout paths (row 1966: an aligned
 key's decay gradient 2.04 times the token scan's error, its exact zero lost, NaNs near float32's largest).
@@ -1992,7 +1992,7 @@ def _scaled_exp_tangent(primals, tangents):
     """`scaled_exp`'s value and tangent, a linear map of the moving tangents with its transpose declared
     (`generation.linear_map`): the value's tangent and cotangent decayed by the same factors (the declared
     function again), and the exponent's the direction or the cotangent times the decayed value
-    (`_times_decayed`), as the plain formula's `value * exp(exponent)` (Main's ruling on row 13750, 11-28:
+    (`_times_decayed`), as the plain formula's `value * exp(exponent)` (row 13750:
     row 5426's envelope, `tests/contract_support.assert_contract`, finite wherever the plain formula is). A
     value the decay keeps normal holds the product in range (2^127 by 2^127 under `e^-90` or `e^-150`); one
     it underflows reads zero (1 under `e^-120` by 2^120). The range-exact product of the three, each term

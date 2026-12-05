@@ -1,4 +1,4 @@
-"""Every Pallas launch's declared outputs as it writes them (the unwritten-output audit, Main 11-08: a
+"""Every Pallas launch's declared outputs as it writes them (the unwritten-output audit: a
 declared output left unwritten on some path trips `jax_debug_nans` wherever the launch runs alone, and holds
 whatever memory held before). `launched_outputs` traces a call, finds each `pallas_call` in its program,
 nested bodies included (a `pl.kernel`'s, Mosaic GPU's `plgpu.kernel`'s, binds `mpmd_map`: it is a launch

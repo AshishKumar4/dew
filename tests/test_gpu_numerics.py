@@ -1,4 +1,4 @@
-"""A GPU's numerics and its kernels' configs (G14, the owner's rule: no unit tests on GPUs), run as flows
+"""A GPU's numerics and its kernels' configs (G14: no unit tests on GPUs), run as flows
 (`gpu_flow`), one a group of cells (`GROUPS`), each cell its own file's property:
 
 - The GPU divides fp32 to the nearest float, as `import dew` sets (test_precision_policy).

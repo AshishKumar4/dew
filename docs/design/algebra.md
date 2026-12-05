@@ -499,7 +499,7 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
   and 9B steps' compiles. A step compiled ahead records its planning's seconds by part
   (`AheadOfTime.planned_parts`: JAX's traces, the algebra's passes, JAX's lowerings and XLA's compiles, each
   summed over the planning's threads) beside their whole (`planned_seconds`), for the perf gate's compile
-  rows to report (row 5339; their columns are Platform's, row 6108). It is a reported measurement, not a
+  rows to report (rows 5339 and 6108). It is a reported measurement, not a
   gate.
 - **Report:** each region's rule sets that fired and each program's whole pass's seconds go in the one kernel
   report (`dew.nn.kernels.templates.report`: `report.rewrites`, `report.passes`; §6.8).
@@ -727,8 +727,7 @@ root's operand and a negative power's base by their floor, which an infinite one
 `2**(2**b max(|l|, |a|) + 1)`, and an integer power of a negative exponent `2**(y l)` where the positive power
 is a float: a normalization's `x * rsqrt(mean(x**2) + eps)` is bounded by its `eps`. A bound is stated of a
 value proven finite alone (`terms.Apart.finite`), whatever its rule composes over the reals: a rewrite's side
-condition may not read a bound of a value that may be a NaN or an infinity (owner, 2026-11-14, of algebra
-bounds against float finiteness, row 5780: "yes"). A quotient by a value nothing holds away from zero may be a
+condition may not read a bound of a value that may be a NaN or an infinity (row 5780). A quotient by a value nothing holds away from zero may be a
 NaN, so its tanh states no bound, and a product of a value that overflowed its dtype states none, its real
 factors' bound notwithstanding; a program that leans on such a bound states what makes the value finite (a
 declared range away from zero). A window the pass cuts from a program (`program._windows`) takes each value
@@ -957,7 +956,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
     reductions over one row's values, which XLA makes one kernel, and once it under-counts. The table measures
     rows 1 to 5 on sm80, sm90 and sm100 at 4096 rows of 128, 1024 and 16384 float32 columns, and rows 6 to 8 on
     sm90 at 1024 and 16384. A price that counts such a chain once needs the chosen DAG's reductions, which no
-    node's own price holds: fusion-aware extraction, row 6009 (Main, 2026-11-14).
+    node's own price holds: fusion-aware extraction, row 6009.
 
     | program | its reductions and products: `fused`'s kernels | XLA's kernels |
     |---|---|---|
@@ -1449,7 +1448,7 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
     log-sum-exp and moment merges;
   - `linear_scan`: a token's algebra over its state and its affine forms; the chunk's identities, compact
     WY, the state-space dual, a solve's inverse by doubling or its substitution, and a solve's linearity.
-    A scan's adjoint is its token update's, replayed per chunk (the owner, 2026-11-07): from each chunk's
+    A scan's adjoint is its token update's, replayed per chunk: from each chunk's
     entering state, a checkpoint a chunk, its tokens walked by the update's affine parts and differentiated,
     each token's state cotangent erased before its decay's is formed. Forward mode and every higher order
     take the same replay; the forward's value stays the forms'. The forms' own derivative cancelled
@@ -1913,7 +1912,7 @@ about it is an estimate.
 
 ### 7.4 Interface with the GEMM template (its first consumer, row 3733)
 
-Agreed with the GEMM template's owner (2026-11-03):
+Its terms:
 
 - A declaration names the fragment layout the family's MMA reads, which the family bundle supplies: on sm90
   the wgmma A-operand fragment, the weight taken as A and swapped onto M at decode shapes so the decoder writes

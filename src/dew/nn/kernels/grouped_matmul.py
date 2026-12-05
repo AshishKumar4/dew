@@ -167,13 +167,14 @@ def _launch_kernel(name: str, *measured: _Need) -> selection.Kernel[GroupedCase]
 
 DECLARED_ONLY = _Need('declared', lambda case: DECLARED.get(case.cell, (None,))[0] is CUTLASS,
                       "CUTLASS's launches run on the cells where they measured faster than the template "
-                      "(`DECLARED`), and where a call names them", row='bible da64ae5', kind='measured')
-"""Keeps CUTLASS off non-declared cells (bible §6)."""
+                      "(`DECLARED`), and where a call names them",
+                      row='measured: the fastest measured route (kernel-templates.md §7)', kind='measured')
+"""Keeps CUTLASS off non-declared cells (kernel-templates.md §7)."""
 
 DENSE_MEASURED = _Need('dense', lambda case: not case.kind.dense,
                       "Triton's dense launches measured slower than XLA's dot on every generation timed "
                       "(DENSE1, 10 projections at 8192 tokens: A100 1.735x to 1.947x, H100 1.149x to 1.738x)",
-                      row='bible da64ae5', kind='measured')
+                      row='measured: the fastest measured route (kernel-templates.md §7)', kind='measured')
 """Keeps Triton off dense products where XLA dot is faster."""
 
 IMPLEMENTATIONS = ((MosaicGmm(), MosaicTgmm()), (Gmm(), Tgmm()), (CutlassGmm(), CutlassTgmm()))
@@ -257,9 +258,9 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
 
 DECLARED = _declared()
 """The grouped GEMM's declared cells (`selection.Op.declared`), where a route measured faster than the
-template's default on a generation, each with its receipt (owner, bible da64ae5; "whatever is the
-best/fastest remains the route until our templates catch up", ops 361caffc; bible §6 2026-11-24: "templates
-should replace ref routes on parity"): (device generation, kind of call) to (that route's kernel, the
+template's default on a generation, each with its receipt (the fastest route
+remains until the template catches up; the template replaces a reference
+route at parity): (device generation, kind of call) to (that route's kernel, the
 receipt). A kind takes the template once every product any receipt timed of it is at parity, whole
 (`grouped_cells.Scoreboard`: the template matching or beating the best kernel at every shape it serves,
 kernel-templates.md §1), and a generation no receipt timed takes the template; on a kind XLA keeps, a product
@@ -273,7 +274,7 @@ this list."""
 
 GROUPED: selection.Op[GroupedCase] = selection.Op(generation.Choice.GROUPED_MATMUL, (
     MOSAIC, TRITON, CUTLASS, PRODUCTS_APART, XLA), declared=DECLARED)
-"""The grouped selector, in a fixed order, the template first (owner, bible da64ae5): Mosaic GPU's launch
+"""The grouped selector, in a fixed order, the template first: Mosaic GPU's launch
 where it takes the call, the TPU's launch on a TPU, Triton's where they refuse, else XLA's program, but a
 declared cell runs its old route (`DECLARED`); CUTLASS's launches on their declared cells and by name
 alone (`DECLARED_ONLY`). Every implementation shares the template's signature, so each binds the call's

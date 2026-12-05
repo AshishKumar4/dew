@@ -1,6 +1,6 @@
 """Each template kernel family's check-1 matrix (tests/kernel_matrix.py) covers every pair of axis values its
 route serves, and nothing it does not: main's GPU tier runs its cells after a publish that reaches the kernels
-(Main, 2026-11-02, after the attention dK escape, where the tier had no GQA width-128 backward cell). A family
+(after the attention dK escape, where the tier had no GQA width-128 backward cell). A family
 whose axes, or whose route's support, change fails here until its cases are regenerated
 (`kernel_matrix.covering`)."""
 

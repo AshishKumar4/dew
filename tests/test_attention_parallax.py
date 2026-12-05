@@ -125,7 +125,7 @@ WITNESSES = {
     "a softmax tail's second product": lambda: _witness((0.0, -128.0), (0.0, 2.0 ** 126), (0.0, 1.0)),
     "a later tile dominating the first": lambda: _witness(
         (0.0,) * 128 + (256.0, 256.0), (2.0 ** 100,) + (0.0,) * 128 + (4.0,), (0.0,) * 129 + (1.0,)),
-    # The tail across tiles (the owner's note): a first tile at logit -128 whose key 0 carries `2^126`, a
+    # The tail across tiles: a first tile at logit -128 whose key 0 carries `2^126`, a
     # second at 0.
     "a tile's tail across tiles": lambda: _witness(
         (-128.0,) * 128 + (0.0,) * 128, (2.0 ** 126,) + (0.0,) * 255, (1.0,) + (0.0,) * 255),

@@ -95,7 +95,7 @@ def _product(groups: int, out_dtype: str, kernel: str):
 
 CUBLASLT_PRECISION = jax.lax.Precision.DEFAULT
 """The precision a cuBLASLt FP8 arm's dots state (`cublaslt`, test_gemm_blockwise's kernel gradient): XLA
-enables cuBLASLt's FP8 fast accumulation, the form the owner's parity holds (docs/design/testing.md, "FP8
+enables cuBLASLt's FP8 fast accumulation, the form the parity holds (docs/design/testing.md, "FP8
 products"), only at a dot's DEFAULT compute precision (`IsFastAccumEnabled`,
 xla/stream_executor/cuda/cuda_blas_lt.cc), and a dot stating none takes the lane's
 JAX_DEFAULT_MATMUL_PRECISION=highest (tests/lane_environment.py), under which the arm summed in fp32."""
@@ -104,7 +104,7 @@ JAX_DEFAULT_MATMUL_PRECISION=highest (tests/lane_environment.py), under which th
 def cublaslt_arm(fn):
     """`fn`, a program whose dots multiply FP8 codes into fp32, compiled as cuBLASLt's FP8 GEMM runs each
     (`generation_support.cublas_compiled`), the reference arm of a block-scaled FP8 form on Hopper
-    (docs/design/testing.md, "FP8 products": held at parity with cuBLASLt, the owner's ruling of 2026-11-11);
+    (docs/design/testing.md, "FP8 products": held at parity with cuBLASLt);
     on a CPU its dots are XLA's own, exact."""
     return cublas_compiled(fn, "__cublas$lt$matmul$f8")
 

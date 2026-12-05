@@ -305,7 +305,7 @@ def test_a_sites_map_tasks_hold_as_many_units_as_two_targets_hold_at_its_measure
 
 
 def test_no_task_of_a_plan_is_weighed_past_the_wall_caps_budget(ci, tmp_path):
-    """No task runs past 15 minutes of wall (`session.WALL_CAP`, the owner's rule), so no task's estimate
+    """No task runs past 15 minutes of wall (`session.WALL_CAP`), so no task's estimate
     passes `WALL_FILL` of it: a site's map task holds no more of its draws than the budget, where two targets
     of draws passed the cap (829caf4ff's cold suite: test_linear_attention's draws 80-120, weighed 828 s, ran
     1,003 s); and light files are packed into as many tasks as hold each within the target, where the fewest
@@ -877,7 +877,7 @@ def test_a_judge_asks_for_its_later_draws_only_where_its_first_stage_finds_somet
     seeds, and the judge over them alone passes where the first stage passes, its row green and asking
     nothing, and where it finds something writes its ask (LATER, `ask_later`) and its row is red and asks
     for more (armada's `more`); once the later map tasks have drawn, the judge over them all judges as one
-    that drew every seed (Main, 2026-11-02: the second stage drawn every run, read only where the first
+    that drew every seed (the second stage drawn every run, read only where the first
     found something)."""
     out = site_checkout(tmp_path, GATED)
     entries = planned(ci)

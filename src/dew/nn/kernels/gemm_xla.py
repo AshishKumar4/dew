@@ -67,7 +67,7 @@ def _local_extent(operand, contracted: int) -> int:
 
 def direct_dtype(lhs, lhs_axis: int, rhs, rhs_axis: int, out_dtype, precision: PrecisionLike, wide):
     """Output dtype for a primal-only CUDA dense XLA dot (`xla_mainloop`, `_gemm_t`, row 12898): bfloat16
-    directly, XLA's own dense bf16 dot (Dense's, the reference's arithmetic, owner 11-25), where both operands
+    directly, XLA's own dense bf16 dot (Dense's, the reference's arithmetic), where both operands
     and the output are bfloat16, neither the call nor `jax_default_matmul_precision` asks for an explicit dot
     algorithm (`_PLAIN_PRECISIONS`), and no partitioning the trace sees splits the contraction
     (`_local_contraction`): cuBLASLt then accumulates in fp32 and stores bf16, no fp32 temporary or trailing

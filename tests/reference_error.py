@@ -1170,7 +1170,7 @@ def _site(dew_fn, reference_fn, label: str, *, seeds: int, truth_fn, library_fn,
                              f"recorded has no terms")
     _enough_seeds(seeds, label)
     if (library_fn is None) != (library_row is None) or (library_fn is None) != (not library_leaves):
-        raise ValueError(f"{label}: a library arm is the owner's exception, named with its ledger row and "
+        raise ValueError(f"{label}: a library arm is an approved exception, named with its ledger row and "
                          f"the leaves it covers")
     return terms_fn, dict(also or {})
 
@@ -1291,7 +1291,7 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
     nominal 5e-4 over every look (CONFIDENCE). Every judgement's stage and look are logged (STAGES_LOG). A
     leaf the reference holds exactly on every seed, Dew must too.
 
-    `library_fn`, the owner's exception under BIBLE §7 (recorded on ledger row `library_row`): where Dew's
+    `library_fn`, an approved exception (recorded on ledger row `library_row`): where Dew's
     arm decomposes a product the reference computes whole and the library's own accuracy at the
     pieces' shapes is the residual, a library arm on the same inputs runs the arm's pieces through the
     library and combines them exactly (in float64), and Dew is held within PARITY of the larger of the
@@ -1309,7 +1309,7 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
     site's geometry: a leaf its pooled ratio leaves inconclusive is then judged by its examples' paired
     ratios (`_typical_status`: each draw's statistic its examples' median, and their tail about it).
 
-    `terms` sizes each row by the larger of its float64 truth's RMS and its terms' (owner, 10-29); by
+    `terms` sizes each row by the larger of its float64 truth's RMS and its terms'; by
     default (None) a site whose truth holds a row of float64 zero on its first draw is sized so
     (`_cancelling_terms`, ledger 2851), False never: the
     truth program, `truth_fn` or the reference's, evaluated op by op with each output's terms

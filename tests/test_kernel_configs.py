@@ -822,7 +822,7 @@ def test_a_build_holding_the_first_builds_verdicts_selects_its_program_untraced(
     makes, whose program the first build's lowering digest already named (no build-dependent input but
     its verdicts reaches a derivation: `_judged_alike`'s audit). Where that assembler refuses a kernel the
     first's held, the build traces again and steps: its certifications hold the refusal and its program is
-    another (the owner's 70% cut, BIBLE §7: the gate traced each case once a build)."""
+    another (a 70% cut: the gate traced each case once a build)."""
     run = subprocess.run([sys.executable, "-c", ALIKE_BUILDS], capture_output=True, text=True,
                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=1500)
     assert run.returncode == 0, run.stderr[-3000:]

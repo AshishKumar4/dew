@@ -284,7 +284,7 @@ def assert_contract(fn, primals, direction, cotangent, label: str, *, truth_fn=N
     formula, JAX's own derivatives of it), the plain formula's is finite; and where no order of summation
     can overflow: of the terms the float64 run's sums add (`float64_signed_sums`, a sum behind a sum at its
     own), the positive ones' sum and the size of the negative ones' sum each inside float32's range, the
-    largest any order of them passes through (the owner's choice of 2026-11-10, row 5426: finiteness held
+    largest any order of them passes through (row 5426: finiteness held
     only where no summation order can overflow). So a form that overflows where the plain formula's own
     operations stay in range fails (row 1768, a contraction Dew summed before the division that brought it
     back), as does one that overflows over terms that cancel inside the range in every order (2^126 twice
@@ -456,8 +456,7 @@ def _on_a_mesh(fn, mesh, meshed: dict, *, truths: dict | None, draw, seeds, held
 
         # The float64 truth the contract compiled for this order (`_on_float64`, unrewritten as the gate runs
         # a truth), run at each draw: compiled again as a truth of the gate's own, its program was the same
-        # (two of a contract cell's float64 compiles, 37 to 43 CPU-s of two cells cold, tmp/Recurrence/
-        # compileinv).
+        # (two of a contract cell's float64 compiles, 37 to 43 CPU-s of two cells cold).
         @as_given
         def truth(primals, direction, cotangent, wide=None if truths is None else truths[name]):
             return wide.at(primals, direction, cotangent)
@@ -472,7 +471,7 @@ def _training_mesh():
     on (`_on_a_mesh`); None where the cell set its own mesh, under which its orders already run, and in a GPU
     tier part (`store_wire.COMPILED`): its prepare's devices are its host's CPUs and its store compiles for
     one compile-only GPU, so no mesh of its run's devices is one its prepare holds, and a launch's specs
-    over a mesh are each order's own on the CPU lane's devices, where every case runs too (the GEMM lane's
+    over a mesh are each order's own on the CPU lane's devices, where every case runs too (a
     dry prepare of the NVFP4 product's cell: "Received incompatible devices for jitted computation")."""
     from store_wire import COMPILED
 
@@ -542,7 +541,7 @@ def assert_drawn_contract(fn, inputs, scale: float, label: str, **options) -> No
     direction and cotangent at `scale` (an `EDGES` value), in the cell's domain. Its fixed inputs are the
     builder's at seed 0, and at the normal scale alone the builder is the mesh's check-1 draw (`draw`),
     check 1 measuring what float32 holds while an edge's values, which the contract excuses where float64
-    is no normal float32, stay judged by the contract alone (Main's ruling, 2026-11-18)."""
+    is no normal float32, stay judged by the contract alone."""
     draw = (lambda seed: inputs(seed, scale)) if scale == EDGES["normal"] else None
     assert_contract(fn, *inputs(0, scale), label, draw=draw, **options)
 

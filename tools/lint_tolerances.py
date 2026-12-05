@@ -82,7 +82,7 @@ DISTANCES = frozenset({"dew._accuracy.distance", "reference_error.distance"})
 """Distances between two values: an error, whatever the values are."""
 ONE_DRAW = frozenset({"one_draw.assert_as_exact_as_the_reference"})
 """The gate's one-draw rules, a comparison each call until it judges through check 1's drawn seeds
-(`assert_as_exact`), under the inventory's ratchet (the maintainer's ruling, row 2089)."""
+(`assert_as_exact`), under the inventory's ratchet (row 2089)."""
 
 TOLERANCE_KEYWORDS = frozenset({"atol", "rtol"})
 TOLERANCE_NAME = re.compile(r"(?:^|_)(?:tolerance|tol|atol|rtol)s?$", re.IGNORECASE)

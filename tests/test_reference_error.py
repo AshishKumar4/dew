@@ -137,7 +137,7 @@ def noised_draw(seed):
 
 
 def test_check_1_sizes_a_cancelling_row_by_its_terms_and_admits_nothing_else():
-    """Term sizing (`assert_as_exact`'s `terms`, owner 10-29): a row whose truth cancels exactly, Dew's an
+    """Term sizing (`assert_as_exact`'s `terms`): a row whose truth cancels exactly, Dew's an
     ulp or so off its zero where the reference's sum cancels to it, is judged at its terms' size by the
     row rule and admitted, by default too, its truth holding a row of float64 zero (`_cancelling_terms`,
     ledger 2851), where without terms (False) it fails as a row of float64 zero against the reference's

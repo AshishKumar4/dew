@@ -125,7 +125,7 @@ def kernel_report(routes, *lowered: jax.stages.Lowered) -> KernelReport:
     """The `KernelReport` of a step whose trace reported `routes` and lowered to `lowered`, its one program
     or each of its several (a host step's, each program's launches once a call of it), its calls without
     their kernels' IR, which nothing that reads a report reads: a run keeps the report after it releases
-    the program (`planning.Planned.released`, the data lane)."""
+    the program (`planning.Planned.released`)."""
     return KernelReport(tuple(routes), tuple((replace(call, ir=b""), runs) for program in lowered
                                              for call, runs in kernel_launches(program)))
 

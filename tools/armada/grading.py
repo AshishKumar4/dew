@@ -92,7 +92,7 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
     test, so its row is said stale and run again (`STALE`), never a red of its tests, as is one whose task's
     time ran out in another file's test before every test its collection selected reported; one that began
     and ended with no report is a red of its file whole, the file it `reached` last and its exit, a signal's
-    named, kept for whoever it routes to (Main, 2026-11-09: a write the runner could not make filed 43 GPU
+    named, kept for whoever it routes to (a write the runner could not make filed 43 GPU
     tier parts' files as reds)."""
     failed = [(case, kind, node) for case in own for kind in ("failure", "error")
               if (node := case.find(kind)) is not None]

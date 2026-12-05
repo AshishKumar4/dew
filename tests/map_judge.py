@@ -106,7 +106,7 @@ def record_units(label: str, payload: Callable[[int, int], object], upto: int | 
     it, the plan's span its task draws (`task_start`, `task_stop`, DRAWS's), the seconds from the task's
     process's start to its units (`before`: its imports, collection, the site's setup and compiles) and those
     its units took (`draws`), so a run's map tasks say what each paid
-    before any draw (Main, 2026-11-02: the map task's fixed cost measured before it is cut), the CPU class
+    before any draw (the map task's fixed cost measured before it is cut), the CPU class
     it ran on (`host`: the plan reports how much longer a slower class takes, `costs.slowest`), the
     algebra's stored derivations its units read and derived afresh (`stored_hits`, `stored_misses`,
     `_stored`: the plan cuts a site whose draws read the store past its declared count only by what they

@@ -1,4 +1,4 @@
-"""The GEMM template and the Mosaic toolkit on the GPU (G14, the owner's rule: no unit tests on GPUs), run in
+"""The GEMM template and the Mosaic toolkit on the GPU (G14: no unit tests on GPUs), run in
 one process (`gpu_flow`), each cell its own file's property:
 
 - A dense product's exact sums survive one row tile through Triton's MMA accumulation (test_gemm_template).
@@ -351,10 +351,10 @@ def _syrk_and_tail_cells():
 
 
 PARTIAL_TILE = "a TMA copy of a partial tile, which reads zeros and clips stores where the interpreter pads"
-"""Why a width no tile divides stays on the GPU (the GEMM lane, 11-11)."""
+"""Why a width no tile divides stays on the GPU."""
 
 RING = "a ring's asynchronous slots, which the interpreter walks in one order"
-"""Why the toolkit's rings stay on the GPU (the GEMM lane, 11-11)."""
+"""Why the toolkit's rings stay on the GPU."""
 
 SHARED = "a collective cp.async pipeline's meets, which the interpreter takes as no-ops (row 5272)"
 
@@ -365,7 +365,7 @@ CONVERTED = ("a quantized stage's conversion in registers (its cvt, its packed i
 """Why two mma.sync consumers' shared walk stays on an A100 (row 12652)."""
 
 CLUSTER = "a cluster's multicast of a shared block, which the interpreter loads whole in each program"
-"""Why a pair of multiprocessors' cooperative tile stays on the GPU (the GEMM lane, 11-12)."""
+"""Why a pair of multiprocessors' cooperative tile stays on the GPU."""
 
 TANGENT_SUMS = declared_cells_memory.a_dense_bf16_products_tangent_sums_its_terms_before_rounding
 """The tangent's cancellation check (tests/test_declared_cells_memory.py), run on CUDA's fallback."""
@@ -387,10 +387,10 @@ EXACT_CODES = "exact codes its run compiles and reads, no check-1 site for a pre
 native launch's, which a compile-only prepare's device cannot run."""
 
 CUBLAS_BF16 = "cuBLASLt's dense bf16 product stored in bf16, which no CPU dot computes"
-"""Why the XLA fallback's direct bf16 product stays on the GPU (the GEMM lane, 11-25)."""
+"""Why the XLA fallback's direct bf16 product stays on the GPU."""
 
 BALANCED_TAIL = "a balanced tail's partials fixed up across programs, which the interpreter runs in one order"
-"""Why a dense kernel gradient's balanced tail stays on the GPU (the GEMM lane, 11-12)."""
+"""Why a dense kernel gradient's balanced tail stays on the GPU."""
 
 A100_BALANCED_TAILS = ((320, 192, 1408, (64, 128, 64, 3, 2)), (320, 384, 704, (128, 64, 64, 3, 4)))
 """Dense bf16 kernel gradients' rows, depth and width, each at a one-consumer mma.sync tile (its rows,

@@ -33,7 +33,7 @@ def test_an_equally_exact_arm_passes_at_its_declared_seeds_and_one_three_times_o
 def test_a_value_not_finite_on_the_last_draw_a_site_evaluates_fails_it():
     """A site whose every leaf passes at its first look (64 of its 256 declared seeds, `parity_stages.looks`)
     stops there, and a NaN on the last draw it evaluated fails it, not finite: the hard rules read every
-    draw a site evaluates, whatever look its ratio decides at (owner, 2026-12-04), its own draws or a pool
+    draw a site evaluates, whatever look its ratio decides at, its own draws or a pool
     past the look a judge holds (seed 100 of 128 pooled). Clean, the same draws pass at that look, drawing no
     seed past it."""
     from dew.parity_stages import looks

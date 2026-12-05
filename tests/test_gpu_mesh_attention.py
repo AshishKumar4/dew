@@ -1,4 +1,4 @@
-"""Attention on two GPUs (G14, the owner's rule: no unit tests on GPUs; ledger 2221's two-GPU batch), run in
+"""Attention on two GPUs (G14: no unit tests on GPUs; ledger 2221's two-GPU batch), run in
 one process (`gpu_flow`), each cell its own file's property, each skipped where this process sees fewer than
 two:
 

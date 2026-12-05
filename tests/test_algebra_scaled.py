@@ -1,7 +1,7 @@
 """The scaled value and the convex mean over it (docs/design/algebra.md §6.12), by what each holds exactly:
 the construct's arithmetic lands the float the reals' result is where its intermediates pass fp32's range; the
-merge of finished states at fp32's edges (the cases of the five review rounds, the attention lane's
-handoff/merge_cases.md) stays within its outputs' hull and finite where its value is, keeps what exactly
+merge of finished states at fp32's edges (the cases of the five review rounds)
+stays within its outputs' hull and finite where its value is, keeps what exactly
 opposite terms leave, and its second derivative is the law's own, jitted and op by op. Its accuracy against
 float64 is held through the gate (check 1: the finished merge's cells of tests/test_attention_algebra.py) and
 every order's finiteness by its contract (tests/test_contracts_algebra.py)."""

@@ -159,7 +159,7 @@ class Op[C]:
     kernel it prefers (where it names none, or the op states no rule, the first of its kernels that takes the
     case, `select`), `unlowered(kernel)` why this host cannot lower the target's kernel, None where it lowers
     it (`Unlowerable`), and `declared`: the cells where a measurement found another kernel faster than the
-    op's preference (a template's old route, owner, bible da64ae5; a standalone kernel against XLA's program),
+    op's preference (a template's old route; a standalone kernel against XLA's program),
     each cell (`Celled.cell`: the scope the receipt measured, a template's instruction family or a device's
     generation, and the kind of call) to that kernel (one of `kernels`, the object itself) and the receipt. A
     declared cell runs its kernel where it takes the call; any other call, and a declared one its kernel
@@ -382,7 +382,7 @@ def _old_route[C](op: Op[C], case: C, *, reported: bool = True
     return kernel, preferred, Refusal(
         'measured', f"{name} measured faster than {preferred} on this cell "
                     f"({', '.join(str(part) for part in cell if part)}): {receipt}",
-        'bible da64ae5', kind='measured')
+        'measured: the fastest measured route (kernel-templates.md §7)', kind='measured')
 
 
 def _preferred[C](op: Op[C], case: C) -> str:

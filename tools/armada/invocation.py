@@ -128,6 +128,6 @@ def pytest_command(run: list[str], tests: list[str], split: str) -> list[str]:
 
 
 MARKS = ("gpu",)
-"""The marks of tests a GPU runs: its behavioural flows' (tests/test_gpu_*.py, the owner's rule of no unit
+"""The marks of tests a GPU runs: its behavioural flows' (tests/test_gpu_*.py, under the rule of no unit
 tests on a GPU, ledger 2452), and the few gpu-marked tests not yet a flow's cells. A kernel's tests run on the
 CPU alone, interpreted; each kernel's native run is a flow's cell."""

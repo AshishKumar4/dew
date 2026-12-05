@@ -1599,8 +1599,8 @@ def _prove_equation(equation: jcore.JaxprEqn, name: str, magnitude_of: Callable[
     exponentiated = name in ("exp", "exp2") and held_apart[0].sign < 0
     bound = UNIT + 1 if exponentiated else _bounded(equation, name, operands, held_apart)
     proved = _apart(equation, name, held_apart, operands, bound)
-    # A bound is stated of a value proven finite alone, as a rewrite's side condition reads it (row 5780;
-    # owner, 2026-11-14): a NaN's tanh is no number, and a product of a value that overflowed reads the
+    # A bound is stated of a value proven finite alone, as a rewrite's side condition reads it (row 5780):
+    # a NaN's tanh is no number, and a product of a value that overflowed reads the
     # bound its real factors have and computes an infinity.
     return (bound if proved.finite else None), proved
 

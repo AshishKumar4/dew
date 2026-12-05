@@ -4,7 +4,7 @@ inside one plain step's enclosure on the stored state before it and the tile's o
 inside the finish's enclosure on the last state.
 
 One plain fold-form step of a query row over key tile j (attention_algebra.py on base/kernels, its order
-confirmed by the attention lane, 11-06):
+confirmed):
 
 1. the products `s = q kᵀ`, bf16 operands on the tensor cores in fp32 (the native-dot contract,
    `interval_certificates.dot`), a masked entry -inf;
@@ -450,7 +450,7 @@ def backward_witnessed(query, key, value, dout, kept, records: dict, *, lane: La
     """Each gradient of the backward's `records` (`backward_launched`: its certify form's, with the rows of D
     its launches took, `template.BackwardRows`) held elementwise to its enclosure under the mask `kept`, from
     the forward's stored maxima and denominators, natural units (as the forward's witness holds each state
-    from the stored ones; the attention lane's order, 2026-11-27), for the schedule that ran, which its rows
+    from the stored ones), for the schedule that ran, which its rows
     state: each query's and key's products `s` (fp32 on the tensor cores), the weights
     `P = exp2(s f - m log2(e)) (1/l)` (the walk's factor `f`; the maximum's units an fp32 product; the
     multiply and the subtraction one FMA or two roundings; `1/l` a divide within two steps of its correctly

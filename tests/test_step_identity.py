@@ -652,7 +652,7 @@ def test_a_position_saved_before_reached_code_is_held_to_what_it_saved(tmp_path,
     any held code (`without held`), one main saved for an hour with each step's class text appended to its
     code list (`held in its code list`) and one saved since with it under `held` (`held apart`) hold nothing
     that proves the code the step reaches unchanged, so an exact resume is refused, changed or not, and a
-    relaxed one reads on naming the step (Main: missing evidence is not proof of unchanged code; train 909's
+    relaxed one reads on naming the step (missing evidence is not proof of unchanged code; train 909's
     F8: the class text read as changed code)."""
     import json
 

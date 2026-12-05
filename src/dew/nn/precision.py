@@ -571,8 +571,8 @@ def logistic_and_slope(x) -> tuple[jax.Array, jax.Array]:
     it by hand, by the run's numerics as `activations.logistic`'s derived tangent is
     (`dew.algebra.tangent_cases`' `logistic`): the fast forms' `s (1 - s)`, JAX's own, which reads the rounded
     `s(x)`, one past x near 17 in fp32, its derivative then zero where float64's is 4.1e-8, a finite
-    imprecision at extreme range the default does not pay a second logistic for (BIBLE §6, owner 2026-12-02:
-    "fast default, exact opt-in"); the accurate forms' `s(x) s(-x)`, which keeps it."""
+    imprecision at extreme range the default does not pay a second logistic for (a fast default,
+    the exact form opt-in); the accurate forms' `s(x) s(-x)`, which keeps it."""
     from dew.nn.kernels import generation
 
     value = logistic_value(x)
@@ -1205,8 +1205,8 @@ def exact_float32(precision: jax.lax.PrecisionLike) -> jax.lax.PrecisionLike:
     mamba_ssm's (`fla_gdn._dot`) multiply an fp32 product as their upstream's Triton dots do at their own
     default, one TF32, under a run's numerics at the default precision (`Numerics()`), and decline a run
     whose configured precision is above the default (`ACCURATE`'s 'highest', `recurrence_chunk.
-    _port_precision`), whose call takes the portable math at that precision (the owner, 2026-11-11: "tf32
-    default, fp32 if accurate")."""
+    _port_precision`), whose call takes the portable math at that precision (TF32 by default,
+    fp32 where accurate)."""
     return jax.lax.Precision.HIGHEST if precision is None else precision
 
 

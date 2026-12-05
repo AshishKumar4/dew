@@ -886,8 +886,8 @@ outlasting a prepare's task timeout (Train 1247's P01b, 27 minutes on sm90)."""
 
 @in_parts(FLOWS)
 def test_the_native_kernels_certify_on_this_gpu(part):
-    """Check 2's native certificates of the template kernels on this GPU, a part a family (`gpu_flow`, the
-    owner's rule: no unit tests on GPUs; `in_parts` by name): every cell of `part` on each generation this
+    """Check 2's native certificates of the template kernels on this GPU, a part a family (`gpu_flow`:
+    no unit tests on GPUs; `in_parts` by name): every cell of `part` on each generation this
     device runs, its products admitted, its exact sums a depth step at a time, and each injected fault
     refused, each cell's failure kept and all raised together (row 12845: the flow's one way to split)."""
     run_cells(FLOWS[part]())

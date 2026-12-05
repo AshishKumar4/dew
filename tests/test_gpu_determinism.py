@@ -1,4 +1,4 @@
-"""Every ordered schedule's reproducibility on the GPU (G14, the owner's rule: no unit tests on GPUs;
+"""Every ordered schedule's reproducibility on the GPU (G14: no unit tests on GPUs;
 kernel-templates.md §8: every deterministic schedule is bitwise reproducible on each target), run in one
 process (`gpu_flow`): each cell a reduction of three or more partials, which a GPU's arrival order could sum
 in any order and the template sums in a fixed one, the same program on the same inputs run again, retraced,

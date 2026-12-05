@@ -86,7 +86,7 @@ print(json.dumps({name: least_limit(device, [(p["resident"], p["beside"], p["tem
 """
 """Each unit's least pool, in the pool's bytes the lane's budget counts, by Dew's own admission
 (dew.training.memory `needed`, the inverse of `admitted`) of the most demanding of its programs on this
-GPU, its allocator's stranding counted: one accounting, the one the planner trusts (Main, 2026-11-17).
+GPU, its allocator's stranding counted: one accounting, the one the planner trusts.
 `needed` is the GPU's memory whose pool admits it, and the pool its share of that (`allocator_limit`)
 (train 997's review: read as pool bytes, every need was its share's inverse larger)."""
 
@@ -140,7 +140,7 @@ def unschedulable(prepared: dict[str, float], budget: float, whole: float, devic
     what its row says: whether a lane of the whole GPU, given `whole`, would hold it. A prepared need is an
     admission's requirement, not a hint: never cut to the share, as a measured peak is so its next run
     measures it again (`gpu_needs`), since run below it the accounting says it will not fit, and it runs
-    out (Main, 2026-11-17: the sinks flows did)."""
+    out (the sinks flows did)."""
     gib = 2 ** 30
     return {name: f"unschedulable on {device}: its prepared programs need {need / gib:.2f} GiB, past this "
                   f"lane's {budget / gib:.1f} GiB" + ("" if need > whole else f"; a lane of the whole GPU's "

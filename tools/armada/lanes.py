@@ -186,7 +186,7 @@ def gpu_prepared(python: str, tests: list[str], out: Path, *, processes: int, de
     (tests/tier_wire.py's PREPARE, under which tests/conftest.py has each test prepare its check-1 sites'
     truths and arms for the node's GPU rather than run, one that prepares none skipped) and its unit's name
     (UNIT): every test of the part, so a site its run reaches never goes unprepared, and its run calls stored
-    executables and compiles nothing while it holds the GPU (Main, 2026-11-17: the day's GPU jobs left 2034 of
+    executables and compiles nothing while it holds the GPU (the day's GPU jobs left 2034 of
     3238 held GPU-minutes idle, tracing and compiling on the host), at most `processes` at once, as its run
     will select and cut it (a group `<file>#G/N` holds in its prepare the tests it holds in its run: the same
     selection, the same weights, DEW_SPLIT_DURATIONS), so each such test computes what its run reads and must
@@ -280,7 +280,7 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
     test named apart read "no evidence ran"). With `network`, the network lane: each file's
     network-marked tests alone, which every other task deselects (`invocation.SELECTION`), run with the Hub
     open on a node that reaches it, their records on a class of their own (`device_class`), so the test
-    cache reruns only those whose inputs changed (the maintainer, 2026-10-25: no CI run reached the published
+    cache reruns only those whose inputs changed (no CI run reached the published
     checkpoints' parity tests).
 
     A file's process is given the share its last run on this GPU's class measured, green or red (a group
@@ -290,7 +290,7 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
     out of a measured share is red: it took more than its last run, whose peak its next run is given. A
     file no run on this class measured borrows its share from the largest any other GPU class's last run
     measured (`borrowed`), so a first lane on a class packs its files as a measured one does; one red
-    under it is red, run once, as every red is (owner, 2026-11-07: a red under sharing is a red), and its
+    under it is red, run once, as every red is (a red under sharing is a red), and its
     measured peak is the next lane's. A file given the lane's whole share (measured on no class, measured
     that large, or with a child the lane did not follow, as the fla reference's in another environment's
     Python) grows its pool as it uses it rather than taking the share at its first GPU op

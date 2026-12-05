@@ -2,7 +2,7 @@
 """Generate native audio fixtures from Transformers 5.16.1 on Torch CPU.
 
 Every weight is initialized locally. The fixtures contain two unequal-length
-16 kHz waveforms, the owner's NumPy preprocessing, encoder/projector outputs,
+16 kHz waveforms, the NumPy preprocessing, encoder/projector outputs,
 input gradients and one SGD update. No pretrained weights are downloaded.
 
   python tools/audio_reference.py --out tests/fixtures/audio

@@ -27,7 +27,7 @@ TOKEN = "prepare:"
 """What begins a dry prepare task's tests (its file, or a kept row's token): no file name, so the land
 queue's targeted runs, which read a plan's entries by their files, take no prepare for a run of a file."""
 PREPARED = ("sm90",)
-"""The GPU generations each GPU tier file is prepared dry for (Main, 2026-11-22: sm90 first; sm80 once sm90's
+"""The GPU generations each GPU tier file is prepared dry for (sm90 first; sm80 once sm90's
 cuts are timed, its first cuts seeded from them)."""
 PREPARE_SECONDS = 600.0
 """A dry prepare's weight where armada timed none of its row: the longest file's, tests/test_gpu_models.py's
@@ -142,7 +142,7 @@ running at its cap, its programs' upload to the shared cache, its report."""
 
 
 def budget(ci) -> float:
-    """What a dry prepare's tests may take (`cap_after` of the owner's 15-minute wall, session.py's
+    """What a dry prepare's tests may take (`cap_after` of the 15-minute wall, session.py's
     `WALL_CAP`): its groups are cut to it (`planned`) and its task runs to that wall (`run`), its topology,
     baseline lookups, processes and their records' publication within it (row 13014's baseline unwritten by
     its end leaves its row stale)."""
@@ -434,7 +434,7 @@ def graded(rows: list[dict], unprepared: Mapping[str, list[dict]], before: Abstr
         if capped and (found.get("output") or "").startswith(head := capped_banner(capped)):
             found = {**found, "output": found["output"][len(head):].lstrip("\n")}
         if not isinstance(before, str):
-            # Main's decision_laya prepare capped its five tests, which a run that reached them failed
+            # main's decision_laya prepare capped its five tests, which a run that reached them failed
             # alike at main's commit (2026-11-25): no run of main's says how they go. A baseline keeping its
             # cells by their fields gives main's capped ones so; an older one's identities are read back.
             # Kept apart: main's cells by their fields, compared and read for its caps by field alone, and an
@@ -687,7 +687,7 @@ def run(ci, python: str, tests: list[str], split: str, out: Path, deadline: floa
     that declares it compiles at run is neither. A row left no time is said stale. The fixtures are the task's
     own fetch's (ci.py's `task`)."""
     began = time.monotonic()
-    # The owner's 15-minute wall (session.py's WALL_CAP), which the plan cuts its groups to (`budget`): its
+    # The 15-minute wall (session.py's WALL_CAP), which the plan cuts its groups to (`budget`): its
     # topology, baseline lookups and processes draw on it (its records' publication and restores may run
     # past it).
     deadline = min(deadline, ci.session.WALL_CAP)

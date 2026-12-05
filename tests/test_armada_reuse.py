@@ -87,7 +87,7 @@ def test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_e
     """The plan reads the test cache with its read token: the files whose rows ran green on exactly these
     inputs, on the class .armada.json pins the tasks to, share one task, which looks each row up again in
     its container, and only a changed file plans a task of its own, so containers scale with the change;
-    the verdict still names every file, the unchanged ones' rows reused (the maintainer, 2026-10-28: a lane
+    the verdict still names every file, the unchanged ones' rows reused (a lane
     run with most files unchanged booted a container a task, each exiting after a lookup)."""
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     assert planned() == ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
@@ -116,7 +116,7 @@ def test_a_plan_without_build_output_or_fetched_payloads_finds_what_a_task_recor
     """The plan's checkout, clean, keys rows as the task's checkout does, though the task's holds an editable
     install's metadata under src/ (setuptools' dewml.egg-info) and the fetched fixtures' payloads, which the
     planner never downloads: a build's output is no input, and a fetched payload is keyed by the digest its
-    manifest pins (the maintainer, 2026-10-28: a one-file change planned 493 tasks, as the planner's src/
+    manifest pins (a one-file change planned 493 tasks, as the planner's src/
     listing and walk lacked them)."""
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     payload = tmp_path / "tests/fixtures/model.npz"

@@ -1,6 +1,6 @@
 # The canonical mma.sync Family (design note)
 
-Owner: the GEMM lane (GEMM templates, the shared Mosaic toolkit). This note records the original design,
+Scope: the GEMM templates and the shared Mosaic toolkit. This note records the original design,
 not a qualification of every tile it describes. On A100, two warpgroups in JAX's collective cp.async
 pipeline took 1.04–1.50× the time of one (CONSUMERS1); two independent one-warpgroup programs per
 multiprocessor took 0.73–0.89× (CONSUMERS3). This was not a removal of two-consumer support:
@@ -48,7 +48,7 @@ JAX's `plgpu.emit_pipeline`, at 0.11.2 and at 0.12 (pyjax012 `jax/_src/pallas/mo
 
 ## 3. Decision: JAX's pipeline, fixed in the fork where it cannot express the need
 
-Bible §1 and the owner: integrate JAX's machinery where it is as good or better, and fix its gaps in the
+The rule: integrate JAX's machinery where it is as good or better, and fix its gaps in the
 fork.
 
 1. **mma.sync walks through Dew's own cp.async schedule** (`mosaic_sm80._streamed`; the fork audit of
@@ -101,7 +101,7 @@ fork.
    segment count and grid. They do not isolate the cost of a drain. The per-tile drain stays;
    the flattened pipeline is not built.
 
-### Sources the derivation learns from (owner, bible §6)
+### Sources the derivation learns from
 
 JAX's machinery first, where it is as good or better: `emit_pipeline` and its warp-specialized form, the
 fuser, and Tokamax. Then what the best kernels choose on each family, cited per rule:

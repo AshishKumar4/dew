@@ -287,7 +287,7 @@ def seeded() -> None:
     written = save(FIXTURE.with_name("seeds.npz"), {**arrays, "provenance": provenance(
         "AshishKumar4/FlaxDiff", COMMIT, "cpu", "python tools/flaxdiff_pipeline_reference.py --seeds",
         jax=jax.__version__)}, reference=f"AshishKumar4/FlaxDiff {COMMIT}",
-        license="the owner's own code")
+        license="the author's own code")
     print(f"{written}: {sorted(arrays)}")
 
 

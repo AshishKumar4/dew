@@ -1,4 +1,4 @@
-"""The recurrences on the GPU (G14, the owner's rule: no unit tests on GPUs): each native recurrence route's
+"""The recurrences on the GPU (G14: no unit tests on GPUs): each native recurrence route's
 cases the CPU does not interpret, run in one process (`gpu_flow`), each cell its own file's property:
 
 - The template finite and on par where chunked forms break, every form, regime and product
@@ -263,7 +263,7 @@ def a_layer_choosing_the_fused_step_decodes_on_a_mesh_as_on_one_device(axis: str
 
 
 STRESS = "a stress regime a model's draws do not reach"
-"""Why a cell keeps its regime on the GPU (Main, 11-11): the template's and the SSD port's stress inputs,
+"""Why a cell keeps its regime on the GPU: the template's and the SSD port's stress inputs,
 where the GPU's own rounding (TF32, `ex2.approx`) meets a regime a flow's ordinary draws never show, every
 one of them. The template's 120 took 1,851 s on an A100 and 1,578 s on a GH200 (the tier at 173b18381);
 interpreted, their gradients' declared draws would take about 22 CPU-hours a run, and a long sequence's and
@@ -276,22 +276,22 @@ stating no precision, ran in TF32, 1823 times the fp32 recurrence's distance fro
 interpreter, exact, and the suite's process, at 'highest', never show."""
 
 RACES = "a race or an asynchronous order the interpreter's one schedule cannot show"
-"""Why a repeat-bitwise cell stays on the GPU: the interpreter runs one schedule (the recurrence lane, 11-11:
-07cf6603271's register reuse differed run to run on a GH200 while every CPU check passed)."""
+"""Why a repeat-bitwise cell stays on the GPU: the interpreter runs one schedule
+(07cf6603271's register reuse differed run to run on a GH200 while every CPU check passed)."""
 
 PACKED_PORT = "the FLA port's packed training, which no flow packs"
 """Why a port's packed training stays on the GPU: no model flow packs documents."""
 
 FORKED = "a forked call's walk over its table, which no flow forks"
 """Why a forked call stays on the GPU: its walks take each document's memory up from the call's table and
-store the finals later documents take, across launches whose order the interpreter's one schedule fixes
-(the recurrence lane, 11-11), and no model flow forks a call."""
+store the finals later documents take, across launches whose order the interpreter's one schedule fixes,
+and no model flow forks a call."""
 
 NATIVE_ROUNDING = "an fp32 call's products and exponentials at the GPU's own rounding"
 """Why an fp32 call at the default precision stays on the GPU: its products round as each instruction family
-rounds an fp32 operand (mma.sync's TF32 'rna', a warpgroup MMA's TF32 read; the run's fast forms, the
-owner's "tf32 default") and its exponentials are ex2.approx's, which the interpreter computes exactly (the
-recurrence lane, 11-11): a cell each GPU kind runs, its family's own."""
+rounds an fp32 operand (mma.sync's TF32 'rna', a warpgroup MMA's TF32 read; the run's fast forms,
+TF32 by default) and its exponentials are ex2.approx's, which the interpreter computes exactly: a cell each
+GPU kind runs, its family's own."""
 
 
 def template_stability_cells(site: str, product: str) -> list[Cell]:
@@ -443,7 +443,7 @@ def fp32_template_cells() -> list[Cell]:
     """The template's fp32 forward and training step at the default precision (the fast forms, `formed`'s) on
     each GPU's instruction family, in a user's process (`USERS`), where the default precision is JAX's own:
     its products round as each family rounds an fp32 operand (mma.sync's TF32 'rna', a warpgroup MMA's TF32
-    read; the owner's "tf32 default") and its exponentials are ex2.approx's, which the interpreter computes
+    read; TF32 by default) and its exponentials are ex2.approx's, which the interpreter computes
     exactly."""
     return [
         # The fp32 forward each instruction family takes at a GPU's widths (an sm80's, an sm90's, an sm100's;
@@ -548,7 +548,7 @@ USERS = {"portable", "fp32 template", *FORKED_FAMILIES}
 (`users_process`, tests/conftest.py) and not in the suite's, whose JAX_DEFAULT_MATMUL_PRECISION=highest
 (tests/lane_environment.py) gives every product that states no precision IEEE float32: the portable math's
 state products, stating none, ran there exact and in a user's A100 process as TF32, 1823 times the fp32
-recurrence's distance from float64 (M-JS-96), which no cell saw (the recurrence lane, 11-11)."""
+recurrence's distance from float64 (M-JS-96), which no cell saw."""
 
 
 @pytest.mark.parametrize("family", [

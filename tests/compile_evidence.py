@@ -1,5 +1,5 @@
-"""Compile-only gates' assembler evidence, kept by what decides it (Main, 2026-11-30: the compile gates' cells
-assembled the same programs train after train, 3.7 hours of Attention's alone).
+"""Compile-only gates' assembler evidence, kept by what decides it (the compile gates' cells
+assembled the same programs train after train, 3.7 hours of attention's alone).
 
 A Mosaic GPU kernel's evidence is what JAX's CUDA build's ptxas says of its PTX and makes of it, and what
 nvdisasm lists of that: ptxas's report, the cubin and the listing. Each is a function of the PTX text, the

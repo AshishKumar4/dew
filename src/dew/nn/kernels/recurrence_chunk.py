@@ -650,8 +650,8 @@ class PortCase:
         """The call's cell (`selection.Celled`, `PORT_CELLS`): its device's generation and what a launch's
         shard computes (`PortCell`): a receipt routes the shapes it timed on the generation it timed them
         on, never its family's others (docs/design/kernel-templates.md: one family's generations part in
-        speed against their references), the owner's rule (PLAN's Priorities: the fastest measured route
-        remains until the template catches up)."""
+        speed against their references): the fastest measured route
+        remains until the template catches up."""
         if self.transition or self.reads:
             # A transition of its own, or an erase along reads of its own, no receipt's workload
             # (`TRANSITION_HANDOFF`, `READS_HANDOFF`).
@@ -830,7 +830,7 @@ kernels (`fla_rule`; "the port" below) faster than the recurrence template, each
 and that receipt; every time below sets the template against that port, not against upstream fla's own
 kernels or FlashQLA's
 (tools/benchmark_recurrence.py's `fla` and `flashqla` arms): the delta rule's selector runs the port on them
-where it takes the call (`Op.declared`, owner, bible da64ae5); the list shrinks as the template wins its
+where it takes the call (`Op.declared`); the list shrinks as the template wins its
 cells, and no cell is picked or ranked at run time. A Blackwell's forward at each timed shape is the port's;
 its training the port's at Qwen3.5-27B's gated delta net and Kimi Linear's delta attention, the template's at
 Qwen3-Next's gated delta net, 1.196 ms against the port's 1.422 (js106). Every other cell is the

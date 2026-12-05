@@ -2138,9 +2138,9 @@ def _duplicated(lineage: dict[str, frozenset[str]]) -> Iterator[tuple[str, str]]
 
 
 PUBLISHED_SINCE = "56f716accaf06273e8f18fc5070c666cbb4c2aa2"
-"""Main's tip when SLOP020 began holding main's history step by step along its first parents (the owner's
-decision of 2026-12-04, row 15336's ratchet red): its history up to it was held commit by commit as it
-landed, and stands as held then (a lane's transient states among it, 62009f8a8's, no step of main's)."""
+"""Main's tip when SLOP020 began holding main's history step by step along its first parents (row 15336's
+ratchet red): its history up to it was held commit by commit as it landed, and stands as held then (a
+lane's transient states among it, 62009f8a8's, no step of main's)."""
 
 
 def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
@@ -2149,7 +2149,7 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
     of the rule HEAD's own commits changed since `base` authorizes a count against it), whatever states its
     commits passed through; and the base's own published steps, each step of its first parents after
     `PUBLISHED_SINCE`, against its first parent alone, a landing merge's against main as it stood, so main
-    never loosens from one landing to the next (the owner's decision: main lands heads as merges, its first
+    never loosens from one landing to the next (main lands heads as merges, its first
     parents its own states). With no `base`, every commit of HEAD's history whose inventory differs from a
     parent's is held to that parent's, merges included (`--full-history`, no simplification): a merge to
     its loosest parent's count, file by file, each parent's own raise judged at its own commit, and to
@@ -2389,7 +2389,7 @@ RECORDED = {"site/src/data/hero.py": "site/src/data/capture.json"}
 """Python files whose bytes a recording pins, each with the recording that names their sha256
 (`meta.script_sha256`): the landing hero's script, whose capture the site's build checks it against
 (site/src/pages/index.astro), so an edit fails the build until the hero is recorded again on a host as
-fast as the recording's (the owner keeps the 60 s recording). The gate reads such a file only
+fast as the recording's (the 60 s recording is kept). The gate reads such a file only
 once its bytes are no longer the recorded ones, which an edit makes them."""
 
 

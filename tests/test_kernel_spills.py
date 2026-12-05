@@ -964,8 +964,8 @@ def test_a_kept_refusal_is_kept_no_longer_once_its_launch_is_refused_at_another_
     (`ReofferedUntilAnother`), lowered with its launches certified aside on a compile-only H100: the refusal
     is kept, so the program is not lowered afresh past it (`report.refused_in`); once the launch is refused
     at another tile too (a handed plan's refusal, `report.refuse`), after which its derivation steps past
-    both, the program launching the first tile is lowered afresh past it again (Toolkit's review of row
-    5556: a kept refusal went stale)."""
+    both, the program launching the first tile is lowered afresh past it again (row
+    5556's review: a kept refusal went stale)."""
     from dew.nn.kernels import tuning
     from dew.nn.kernels.generation import compile_only_gpus
 

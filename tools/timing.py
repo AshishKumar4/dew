@@ -1,4 +1,4 @@
-"""The measurement lane's timing harness: a manifest of cases, timed in one window per GPU kind.
+"""The timing harness: a manifest of cases, timed in one window per GPU kind.
 
 A case is a builder (an import path, `builder(cell, implementation)` returning `(call, draw)`: the callable
 and a draw of its arguments by index, so every arm meets the same inputs in the same order), its cells (the
@@ -58,7 +58,7 @@ at `LEVEL` (`dew.telemetry.benchmark.judged`), and six rounds are the fewest who
 at 0.95 (five reach 0.9375 at most); the rounds, not the calls within one, are a window's independent
 pairs."""
 WARMUP = 1
-"""A case's warm-up rounds unless it names its own, before its `ROUNDS` (the measurement lane's harness proof,
+"""A case's warm-up rounds unless it names its own, before its `ROUNDS` (the harness's proof,
 2026-11-06, A100: the A/A's round ratios ran 0.797-1.002, a first round holding an arm's cold work)."""
 NCU_SECTIONS = ("SpeedOfLight", "MemoryWorkloadAnalysis", "SchedulerStats", "WarpStateStats", "LaunchStats",
                 "Occupancy")
@@ -475,8 +475,8 @@ def jobs(ref: str, manifests: dict[str, Path], name: str) -> dict:
     timing ran Nsight Compute with them closed), packed beside the node's other jobs and alone on its GPU
     around its rounds, at `ref`, running this harness over that kind's manifest (beside the jobs' file,
     which stages it as $SESSION/extra/<its name>), its minutes a minute for each 60 timed calls and
-    `PROFILED_MINUTES` for each profiled cell and arm past `WINDOW_MINUTES` (the measurement lane batches
-    every pending measurement of a kind into its window, bible §6)."""
+    `PROFILED_MINUTES` for each profiled cell and arm past `WINDOW_MINUTES` (every pending
+    measurement of a kind is batched into its window, bible §6)."""
     windows = []
     for kind, path in manifests.items():
         manifest = json.loads(path.read_text())

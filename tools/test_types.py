@@ -2,7 +2,7 @@
 attribute check (reportAttributeAccessIssue alone) over each test file HEAD adds, changes or renames since its
 merge-base with BASE, run at HEAD and at that merge-base (a renamed file at its old path), each tree read
 with its own pyproject.toml's pyright settings and its own source; a finding HEAD has more often than the
-merge-base, by file and message, fails (owner, 2026-11-22: a dead field's read, `miss.frame`, passed every
+merge-base, by file and message, fails (a dead field's read, `miss.frame`, passed every
 run that never reached it). The tests are no declared type boundary and hold findings of their own (1,867
 attribute reads pyright cannot prove on Dew's classes at 2026-11-22: a narrowed return type, a union's
 members), which this reads as the base it compares with, never as a fault; a change that removes one read

@@ -79,7 +79,7 @@ WGMMA = mosaic_sm90.WGMMA.name
 """An H100's warpgroup MMA layout with a producer, the tiles' family where a site states its own."""
 INTERPRETED_ON = {"sm90": WGMMA, "sm80": "mma.sync"}
 """The GPUs an interpreted cell runs as (`_device`), each family's own walk: an H100's warpgroup MMA and an
-A100's mma.sync (Main 11-08: an interpreted check of one family alone left the A100's backward unchecked on
+A100's mma.sync (an interpreted check of one family alone left the A100's backward unchecked on
 a CPU). A cell of one family's mechanism names its GPU itself; the others run on each (`ON_EACH_FAMILY`)."""
 _INTERPRETED = contextvars.ContextVar("interpreted_on", default="sm90")
 FED = {"dkv_family": "wgmma.fed", "dkv_consumers": 2}

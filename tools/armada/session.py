@@ -67,7 +67,7 @@ def cost(held: Entry) -> float:
     """What a test costs a task that runs it, by its entry: the greater of its warm and cold times where a
     cold one is recorded, else its warm one. Cuts and weights read this whatever the cache holds, so a cut is
     one function of the record, the same in the plan and in the task that recomputes its group (split.py), and
-    a group runs within its share cold as warm (Main, 2026-11-18, row 7939: 14 cells recorded at 0.2-18.8 s
+    a group runs within its share cold as warm (row 7939: 14 cells recorded at 0.2-18.8 s
     warm, packed in one group, took 25-100 s each cold and set a run's 1,107 s wall; a cut by the cache's
     state would change its groups' bundles each run)."""
     warm, cold = warm_cold(held)
@@ -85,7 +85,7 @@ task timeout (.armada.json's), so the verdict is written."""
 GRACE = 60.0
 """Seconds an interrupted task's tests have to end before their process group is killed."""
 WALL_CAP = 900.0
-"""The longest a task may run (the owner's rule, 2026-12-03: no test runs past 15 minutes of wall), which the
+"""The longest a task may run (no test runs past 15 minutes of wall), which the
 plan holds every task's estimate within (`WALL_FILL`)."""
 WALL_FILL = 0.75
 """The share of `WALL_CAP` a task's estimate may take (planning.py's `wall_budget`): the cold suite at 829caf4ff ran
@@ -104,11 +104,11 @@ SHARED_SETUP = "shared_setup"
 class-scoped fixture's making: `@pytest.mark.shared_setup("name")` on each test's own decorator, of a
 literal name, as the plan reads it from the source (`shared_setups`). A split file's tests of one name
 run in one group (`cut`), so the setup is paid once; a fixture that only cleans up, or one every test
-takes (autouse), is no reason to mark (Main, 2026-11-02: the joint release's fit and an admitted plan,
+takes (autouse), is no reason to mark (the joint release's fit and an admitted plan,
 45-95 s each, paid twice where a cut parted their tests). With `by`, a literal regular expression, the
 setup is one a parameter's: the tests of one name whose parameter ids its first match keys alike share
-it, across test functions (`setup_key`), as a model's compiled programs a process caches are (Main,
-2026-11-20: 7 model files cut in node-id order paid each model's load, trace and compile in every
+it, across test functions (`setup_key`), as a model's compiled programs a process caches are (7
+model files cut in node-id order paid each model's load, trace and compile in every
 group its 8-20 tests fell in, ~16,000 s a run). A setup's tests run in one group however heavy, as one
 test heavier than a group does (`holds`): a `by` keys setups each a group's worth at most."""
 
@@ -123,7 +123,7 @@ def declared_marks(name: str, text: str) -> dict[str, tuple[str, dict[str, int],
     """The sites test file `name`, whose source is `text`, declares (ci.py's `sites`), each by its name with
     its mark's kind of `SHARDS`, its literal counts and the line that holds it: a test's own decorator, or a
     parameter's of the test's one literal parametrize list, `pytest.param(..., id="<id>", marks=...)`, its
-    site `test[id]` (Main's ruling, 2026-11-09: test_recurrence's ~60 hook combinations, each a check-1 site
+    site `test[id]` (test_recurrence's ~60 hook combinations, each a check-1 site
     of its own seeds); or an entry of the file's module-level literal `CHECK1_SHARDS` (`declared`),
     whose generated cells its code marks from it (row 6444). A mark written otherwise would set its site
     aside from its file's tasks and plan none of its own, so nothing would run it: its file is refused, by

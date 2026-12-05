@@ -22,7 +22,7 @@ BELOW: list[dict] = []
 """What each FP8 site this test judged measured (`assert_fp8_below`), the JUnit property `fp8_below`
 (tests/conftest.py) of a test that passes as of one that fails: a leaf, the arm it is held below, Dew's
 pooled ratio to that arm and its interval, Dew's ratio to the dequantized reference (the measured miss of
-check 1's parity, which goes to the owner) and the seeds they were measured over."""
+check 1's parity, escalated for a decision) and the seeds they were measured over."""
 
 
 def _fp8_codes(operand) -> bool:

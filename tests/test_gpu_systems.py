@@ -1,4 +1,4 @@
-"""A run's systems on the GPU (G14, the owner's rule: no unit tests on GPUs): each system that reads a GPU of
+"""A run's systems on the GPU (G14: no unit tests on GPUs): each system that reads a GPU of
 its own, run in one process (`gpu_flow`), each cell its own file's property, each with a directory of its
 own:
 

@@ -201,7 +201,7 @@ CHUNK = 8
 loop takes a row's states in `ceil(S / 8)` trips, so no program grows with the states. Eight: a step's halving
 trees are three levels deep and its tile `[8, C]` (a term's exact product holds about a dozen such arrays
 live), where the decode merge's kernel loaded its row's whole `[S, C]` and unrolled every state, its
-compile 236 s at 64 slices and past 15 minutes at 256 (the attention lane's sm90 probe); its widest row, 256
+compile 236 s at 64 slices and past 15 minutes at 256 (an sm90 probe); its widest row, 256
 slices (B1 x 131072 at 512 keys a slice), takes 32 trips."""
 
 

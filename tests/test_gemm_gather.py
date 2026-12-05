@@ -42,8 +42,8 @@ def a_gathered_product_is_on_par(interpret: bool = False, *, paired: bool = Fals
     whatever the precision asked: 1.658x the reference at the suite's highest precision on a GH200 (M-EM-19),
     as summed through gemm.gemm its error is the reference's. `cublas`, at the default precision on a Hopper
     (a user's process's cells): the template's default form, warpgroup MMA's running sum as cuBLAS's own, is
-    held to cuBLAS on the same inputs by the library arm (BIBLE §7's exception, row 5491; the owner's
-    ruling of 2026-11-12, "Ofcourse Cublas parity!"), within 1.5 of the larger of the reference's error and
+    held to cuBLAS on the same inputs by the library arm (BIBLE §7's exception, row 5491:
+    parity with cuBLAS), within 1.5 of the larger of the reference's error and
     cuBLAS's: XLA's default product there is a Triton fusion on mma.sync, whose running sum the template's
     read 1.658 times the error of (M-EM-19c), where cuBLAS's equals the template's."""
     tiles = tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma')

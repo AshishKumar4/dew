@@ -1664,8 +1664,8 @@ FlashAttention's rowsum(dO * O)) with each bf16 score cotangent narrowed for one
 first D, as FlashAttention's arithmetic takes them; True, the cotangents' products to fp32's accuracy and
 dQ at the refined D (`attention_algebra.cotangent_product`, `dq_finish`). The template's accurate form is
 this with natural logits (`natural=True, accurate=True`, a forward and backward of the one form), which the
-stability suite holds to check 1 at extreme inputs, where the default holds to finiteness (the owner's
-ruling, 2026-10-23). Every backward's default reads it."""
+stability suite holds to check 1 at extreme inputs, where the default holds to finiteness.
+Every backward's default reads it."""
 
 
 FP32_BLOCK = 16

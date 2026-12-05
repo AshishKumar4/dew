@@ -1,4 +1,4 @@
-"""The GPU tier's model flows (G14, the owner's rule: no unit tests on GPUs; row 5461's covering set): each
+"""The GPU tier's model flows (G14: no unit tests on GPUs; row 5461's covering set): each
 model family that takes a distinct default route on a GPU, its training step and decode loop on par with
 the reference path's against float64 truths (tests/model_flows.py).
 

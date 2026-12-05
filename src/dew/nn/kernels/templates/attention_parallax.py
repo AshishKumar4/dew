@@ -46,7 +46,7 @@ them), then landed with its decay at its contraction's own power (`_landing`: a 
 key's for `dk`, `dk2` and `dV`) before its product with its operand and the scale, and taken back by that
 power after, so a term fp32 holds is kept whatever its factors (train 1423's review).
 
-Its range contract (Main's rulings of 2026-11-27 on Parallax P-II): every weight and moment, and every
+Its range contract (Parallax P-II): every weight and moment, and every
 product of one weight with one cotangent, value, key or query, is formed range-safe, so a term fp32 holds
 is kept however far its factors lie apart; within one contraction (`dV = Σ w (1 - τ) g`, `dq`, `dk`, `dr`,
 `dk2`), terms whose magnitudes span more than fp32's range relative to the row's largest (an `e^-160`
@@ -56,11 +56,11 @@ taken at one power a row over the pairs it sees (`_row_bounds`): its largest vis
 (`HELD`, the headroom threshold), a visible dot more than fp32's range below that largest held to plain
 fp32's parity (row 14033); the row's power taken by its second query before its products, so an entry of
 `r` more than fp32's range below the row's largest visible dot past `2^125` flushes, as plain fp32's
-product overflows there (Main's ruling on train 1444's review, row 14033). Each value channel is taken
+product overflows there (train 1444's review, row 14033). Each value channel is taken
 to one power a tile over the keys its queries see (`_channel_powers`), the covariance's one `[Q, K] @
 [K, Dv]` contraction: a row's seen values more than fp32's range below another row's seen value of the same
 channel and key head are held to plain fp32's parity, and so is a row's: two of its live keys' values in
-one channel more than fp32's range apart, `2^127` beside `2^-120` (Main's rulings of 2026-11-28, row 14033;
+one channel more than fp32's range apart, `2^127` beside `2^-120` (row 14033;
 rank-one key and channel scaling would still leave two channels of opposite extremes). Every higher
 order differentiates the dense reference (`reference`), whose tails read as the plain formula's (row 14007):
 a lifted term meets a tangent or cotangent at its own size, its power taken first (`_shifted`).
@@ -255,7 +255,7 @@ def _row_bounds(left: jax.Array, right: jax.Array, spans: KeySpans, tile: int) -
     none): a hidden key bounds nothing (its `2^127` took a visible pair's `2^-100 · 2^100` below fp32's
     least normal, train 1423's review). One power a row: a visible pair's dot more than fp32's range below
     the row's largest visible dot past `2^125`, which plain fp32 forms as infinity, is held to plain fp32's
-    parity (Main's ruling of 2026-11-27, row 14033)."""
+    parity (row 14033)."""
     def step(reached, index):
         start = index * tile
         seen = dense(spans, start + jnp.arange(tile))[:, None, None]
@@ -459,8 +459,8 @@ product's before the power, so a lifted term keeps its product with a small valu
 do so before the power; a direction along `by` meets the terms at their
 own size (`_shifted_tangent`): equal logits, second products `[1, -1]`, values 0 along `[2^126, -2^126]`
 read the covariance's tangent `2^126`, where `2^60`-lifted terms met `2^125` before their `2^-60` and
-overflowed (train 1444's review). Its tails' tangents so read as plain fp32's (Main's ruling of
-2026-11-27, row 14007)."""
+overflowed (train 1444's review). Its tails' tangents so read as plain fp32's (row
+14007)."""
 
 
 def merged(held: Moments, tile: Moments, powers: jax.Array) -> Moments:
@@ -895,7 +895,7 @@ def reference(query: jax.Array, second: jax.Array, key: jax.Array, second_key: j
     its power taken first (`_shifted`), and its `g · v` forms as the plain formula's does, so at a softmax
     tail under a large cotangent (`e^-128` under `2^127`) a derivative reads 0 or overflows where float64's
     is a normal fp32, as the plain fp32 formula's does, every order finite within its contract
-    (`test_parallax_holds_every_order`; Main's ruling of 2026-11-27, row 14007); the walk's first derivative
+    (`test_parallax_holds_every_order`; row 14007); the walk's first derivative
     (`derivative`) holds them."""
     scale = logit_scale(query.shape[-1], scale)
     keys = max(key.shape[1], 1)

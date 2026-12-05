@@ -346,7 +346,7 @@ def test_the_template_is_as_exact_over_a_forked_call_interpreted(layout):
     the program's columns as its other operands do, which the unforked sites hold over two blocks; the GPU
     flow runs it at 256 (tests/test_gpu_recurrence.py). Its four states each a thread's own loop step, as
     sixteen are, the slots' reads and stores of every state the same code (a state loop the interpreter
-    walked a callback an access, 229 of the cell's 379 cold CPU-s at sixteen, tmp/Recurrence/cpuprof); the
+    walked a callback an access, 229 of the cell's 379 cold CPU-s at sixteen, a CPU profile); the
     GPU flow runs sixteen."""
     the_template_is_as_exact_over_a_forked_call(layout, channels=128, states=4)
 
@@ -813,7 +813,7 @@ def test_a_spill_steps_the_kernel_that_spilled():
     registers no tile sets, leaves the call no config (rows 3851, 3861). Interpreted, the stepped config
     lowers to the default's programs, so its output and gradients on par from float64 are
     `test_the_template_is_as_exact_as_its_reference_interpreted[None]`'s check 1, the same programs on the
-    same draws (duplicate census D1, tmp/Recurrence/dupcensus); natively the GPU tier's."""
+    same draws (duplicate census D1); natively the GPU tier's."""
     bound = _bound(SHAPES["interpreted"][1])
     target = generation.gpu_target('sm90')
     with generation.assumed(target):

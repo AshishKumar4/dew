@@ -1,4 +1,4 @@
-"""A sweep's cases that went red in CI, by their test ids (the owner's rule, 2026-12-03: a test that never
+"""A sweep's cases that went red in CI, by their test ids (a test that never
 helped find anything is cut; a sweep's cases that went red in one run are one event, kept as one case of each
 dimension its cause touched, and a case that went red on its own is kept as it is)."""
 
