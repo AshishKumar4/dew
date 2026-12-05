@@ -40,7 +40,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._facts import Held
 from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, terms
-from dew.algebra.forms import aval, typed
+from dew.algebra.forms import aval, meshed, typed
 from dew.nn.derivative_kinds import marked_call_p
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
@@ -476,7 +476,8 @@ def _equalities(index: fusion.Index, spans: Sequence[tuple[Candidate, tuple[int,
                 computed += _declaration(candidate, step_inputs)(*values)
             return computed
 
-        closed = normal_form.canonical(jax.make_jaxpr(joint_body)(*(typed(var) for var in step_inputs)))
+        with meshed(step_inputs):
+            closed = normal_form.canonical(jax.make_jaxpr(joint_body)(*(typed(var) for var in step_inputs)))
         return _check_joint(closed, [len(scan_body.outvars)] * len(spans), accurate, saturating=saturating)
     places = sorted(set().union(*(set(span) for _, span in spans)))
     made = {var for place in places for var in index.jaxpr.eqns[place].outvars}
@@ -496,7 +497,8 @@ def _equalities(index: fusion.Index, spans: Sequence[tuple[Candidate, tuple[int,
             computed += _declaration(candidate)(*(held[var] for var in candidate.operands))
         return computed
 
-    closed = normal_form.canonical(jax.make_jaxpr(joint)(*(typed(var) for var in inputs)))
+    with meshed(inputs):
+        closed = normal_form.canonical(jax.make_jaxpr(joint)(*(typed(var) for var in inputs)))
     return _check_joint(closed, [len(candidate.outputs) for candidate, _ in spans], accurate,
                         saturating=saturating)
 
@@ -526,8 +528,9 @@ def _declaration(candidate: Candidate, operands: Sequence[jcore.Var] | None = No
     def traced() -> Callable:
         # Dew's own choices by the platform read as their default branch (`forms.inlined`): its product under
         # a wide arithmetic is the product a program writes; a program's own choices stay as written.
-        written = jax.make_jaxpr(lambda *values: jax.tree.leaves(forms.inlined(declared)(*values)))(
-            *(typed(var) for var in args))
+        with meshed(args):
+            written = jax.make_jaxpr(lambda *values: jax.tree.leaves(forms.inlined(declared)(*values)))(
+                *(typed(var) for var in args))
         return jcore.jaxpr_as_fun(written)
     return _cache.holding(_DECLARATIONS, key, traced, fusion.DECISIONS_HELD)
 
@@ -1154,8 +1157,9 @@ def _selections(index: fusion.Index, operands: Sequence[jcore.Var], places: Sequ
             and index.producer.get(atom) not in places)
     inputs = list(dict.fromkeys([*operands, *read]))
     run, consts = _window(index, places, inputs, [output])
-    closed = normal_form.canonical(jax.make_jaxpr(lambda *values: run(*consts, *values))(
-        *(typed(var) for var in inputs)))
+    with meshed(inputs):
+        closed = normal_form.canonical(jax.make_jaxpr(lambda *values: run(*consts, *values))(
+            *(typed(var) for var in inputs)))
     fills: dict[float, None] = {}
     windows: dict[int, None] = {}
     for equation in closed.jaxpr.eqns:
@@ -1240,7 +1244,8 @@ def _traced_taken(attend: Callable, operands: Sequence[jcore.Var], rows: Mapping
 
     with generation.routes(alone=True) as found:
         try:
-            jax.eval_shape(attend, *(typed(var) for var in operands))
+            with meshed(operands):
+                jax.eval_shape(attend, *(typed(var) for var in operands))
         except KernelRefused:
             # A kernel a call names that does not take the call: the program's own math runs it.
             return False

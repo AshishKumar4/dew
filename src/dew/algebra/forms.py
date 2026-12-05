@@ -6,6 +6,7 @@ templates take their derived forms behind (`derived`). An extracted form's value
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import inspect
 import weakref
@@ -161,6 +162,19 @@ def typed(atom) -> jax.ShapeDtypeStruct:
     operands, where one input traced unsharded met a value the region resharded)."""
     held = aval(atom)
     return jax.ShapeDtypeStruct(held.shape, held.dtype, sharding=held.sharding)
+
+
+def meshed(atoms) -> contextlib.AbstractContextManager:
+    """The mesh `atoms`' types name, set as the trace's while a program is traced again at them (`typed`): the
+    Explicit mesh a region's values were typed under, where the trace's own context holds another (a pass
+    run under an Auto mesh); no change where they name none."""
+    meshes = {mesh for atom in atoms if (mesh := aval(atom).sharding.mesh).axis_names}
+    if not meshes:
+        return contextlib.nullcontext()
+    if len(meshes) > 1:
+        raise Refused(f"a region's values typed under {len(meshes)} meshes")
+    (mesh,) = meshes
+    return jax.sharding.use_abstract_mesh(mesh)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
