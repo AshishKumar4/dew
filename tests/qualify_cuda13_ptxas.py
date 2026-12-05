@@ -5,6 +5,7 @@ import hashlib
 import tempfile
 from pathlib import Path
 
+import compile_records
 import kernel_compile as gate
 from test_kernel_configs import _gathered_on_a_b200
 
@@ -34,7 +35,7 @@ def qualify():
         matches = []
         for path in Path(directory).glob('*.ptx'):
             ptx = path.read_text()
-            entry = gate.PTX_ENTRY.search(ptx)
+            entry = compile_records.PTX_ENTRY.search(ptx)
             if entry and assembled.kernel_of(entry[1]) == (binary.kernel, binary.launch, binary.index):
                 matches.append(ptx)
         if len(matches) != 1:
