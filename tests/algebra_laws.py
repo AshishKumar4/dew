@@ -107,12 +107,15 @@ def certify(*, init: Callable, step: Callable, merge: Callable, finish: Callable
     whole = {name: first[name] for name in shapes if name not in walked}
     whole_types = {name: tile_types[name] for name in whole}
 
+    merging = _program(lambda x, y, given: merge(x, y, given, shapes=shapes),
+                       (state_types, state_types, whole_types))
+    stepping = _program(step, (state_types, tile_types))
+
     def merged(a, b):
-        return _evaluate(lambda x, y, given: merge(x, y, given, shapes=shapes),
-                         (state_types, state_types, whole_types), (a, b, whole))
+        return merging(a, b, whole)
 
     def stepped(state, tile):
-        return _evaluate(step, (state_types, tile_types), (state, tile))
+        return stepping(state, tile)
 
     empty_symbols = tuple(_constant(part) for part in empty)
     _equal("identity", merged(empty_symbols, states[0]), states[0])
@@ -131,7 +134,8 @@ def certify(*, init: Callable, step: Callable, merge: Callable, finish: Callable
 
     finished = _outputs(_evaluate(finished_of, (state_types, whole_types), (walked_state, whole)))
     theirs = _outputs(_evaluate(lambda tile: declared(**tile), (joined_types,), (joined,)))
-    along = [_outputs(_evaluate(mapped, (tile_types,), (tile,))) for tile in tiles] if mapped else None
+    mapping = _program(mapped, (tile_types,)) if mapped else None
+    along = [_outputs(mapping(tile)) for tile in tiles] if mapping else None
     for index, (mine, their) in enumerate(zip(finished, theirs, strict=True)):
         if mine is None and along is not None:
             parts = [np.asarray(found[index], object) for found in along]
@@ -251,18 +255,28 @@ def _symbols(prefix: str, shape) -> np.ndarray:
     return np.asarray(found, dtype=object).reshape(shape)
 
 
-def _evaluate(function: Callable, types: tuple, arguments: tuple):
-    """`function` over SymPy arrays `arguments`: traced at `types` (each argument's shapes and dtypes), each
-    choice by platform its default branch (`forms.inlined`: every branch computes one real function), and its
-    program evaluated over them (`evaluate`), in its output's structure."""
+def _program(function: Callable, types: tuple) -> Callable:
+    """`function` as a function over SymPy arrays: traced once at `types` (each argument's shapes and dtypes),
+    each choice by platform its default branch (`forms.inlined`: every branch computes one real function),
+    and its program evaluated over the arrays it is given (`evaluate`), in its output's structure. A form
+    traces alike at the same types, so a law's sides that apply it again evaluate the one program."""
     leaves, structure = jax.tree.flatten(types)
 
     def flat(*values):
         return function(*jax.tree.unflatten(structure, values))
 
     closed = jax.make_jaxpr(forms.inlined(flat))(*leaves)
-    found = evaluate(closed.jaxpr, closed.consts, jax.tree.leaves(arguments))
-    return jax.tree.unflatten(jax.tree.structure(jax.eval_shape(function, *types)), found)
+    made = jax.tree.structure(jax.eval_shape(function, *types))
+
+    def run(*arguments):
+        return jax.tree.unflatten(made, evaluate(closed.jaxpr, closed.consts, jax.tree.leaves(arguments)))
+
+    return run
+
+
+def _evaluate(function: Callable, types: tuple, arguments: tuple):
+    """`function` over SymPy arrays `arguments`, traced at `types` (`_program`)."""
+    return _program(function, types)(*arguments)
 
 
 def evaluate(jaxpr: jcore.Jaxpr, consts, arguments) -> list:
@@ -516,10 +530,16 @@ def _orderings(expression):
         yield expression
         return
     compared = sorted({argument for atom in atoms for argument in atom.args} - {LEAST}, key=str)
+    # Orders that decide every extremum alike decide the expression alike: each decision once, in the order
+    # its first order makes it (k arguments of one maximum, k! orders, k decisions).
+    decisions = set()
     for order in itertools.permutations(compared):
         rank = {argument: place for place, argument in enumerate(order)} | {LEAST: -1}
         decided = {atom: (max if isinstance(atom, sympy.Max) else min)(atom.args, key=rank.__getitem__)
                    for atom in atoms}
+        if (decision := frozenset(decided.items())) in decisions:
+            continue
+        decisions.add(decision)
         yield from _orderings(expression.xreplace(decided))
 
 
