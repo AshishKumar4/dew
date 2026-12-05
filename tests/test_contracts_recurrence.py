@@ -469,8 +469,28 @@ def test_the_diagonal_scan_holds_its_orders(edge, taken):
                           without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
+@pytest.mark.parametrize("edge", EDGES_BEYOND)
 def test_the_wkv4_scan_holds_its_orders(edge):
+    """`assert_wkv4_contract` at an edge of float32's range, every order at once."""
+    assert_wkv4_contract(edge)
+
+
+WKV4_SEEDS = {"jvp of grad": 256, "jvp of grad, nested jit": 256, "jvp of grad, scanned": 256}
+"""The wkv4 scan's normal-draw sites' declared draws by order set where they are not `SIZED_SEEDS`: each
+jvp of its gradient on the mesh sized 256 under a qualification at b7bffc581a0, every other order 8. One cell
+of every order sized each run and took 398 s, its three jvps of the gradient each doubling to 256 with a
+confirming block."""
+
+
+@pytest.mark.parametrize("taken", list(ORDER_SETS))
+def test_the_wkv4_scan_holds_its_orders_over_normal_draws(taken):
+    """`assert_wkv4_contract` in the normal domain over an order set (`ORDER_SETS`), check 1 over its
+    declared draws (`WKV4_SEEDS`, else `SIZED_SEEDS`); the remat orders, which an interpreted kernel takes
+    none of (`INTERPRETED_REMAT`), beside the nested one."""
+    assert_wkv4_contract("normal", order_set(taken, INTERPRETED_REMAT), WKV4_SEEDS.get(taken, SIZED_SEEDS))
+
+
+def assert_wkv4_contract(edge: str, taking: tuple[str, ...] | None = None, seeds: int | None = None) -> None:
     """RWKV4's WKV on the template's channel walk (`templates.recurrence.wkv4`, a custom VJP over its
     launches, interpreted off a GPU) as every caller reaches it (`kernels.rwkv4.wkv4` with the kernels named,
     whose products' wrapper takes every order through the portable scan, `_per_product`), over one span of
@@ -499,7 +519,7 @@ def test_the_wkv4_scan_holds_its_orders(edge):
         return joined(*rwkv4.recurrent_wkv4(*operands))
 
     assert_drawn_contract(kernel, draw, EDGES[edge], f"the wkv4 scan {edge}", truth_fn=plain,
-                          plain_fn=plain, without=INTERPRETED_REMAT)
+                          plain_fn=plain, taking=taking, without=INTERPRETED_REMAT, seeds=seeds)
 
 
 def _gated(h, q, k, v, g, beta):

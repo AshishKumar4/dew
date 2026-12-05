@@ -18475,11 +18475,6 @@ null,
 null,
 5461942272
 ],
-"tests/test_contracts_recurrence.py::test_the_wkv4_scan_holds_its_orders[normal]": [
-294.892,
-102.976,
-5461942272
-],
 "tests/test_contracts_sampling.py::test_a_guided_prediction_holds_every_order[near the largest]": [
 0.229,
 0.327,
