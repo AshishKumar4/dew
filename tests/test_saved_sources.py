@@ -323,6 +323,9 @@ def test_a_run_whose_step_declares_no_model_resumes_from_its_source(tmp_path):
     assert run.resumed_own() is None
     resumed = run.override({"pretrained": "org/decoder@main"}).pinned()
     assert isinstance(resumed, LMRunConfig) and resumed.pretrained == f"org/decoder@{pinned}"
+    # A run no record states pins its source as it starts: a pin of a commit is its own.
+    (tmp_path / "runs" / "named" / "run.json").unlink()
+    assert run.pinned().pretrained == f"org/decoder@{pinned}"
 
 
 def test_a_resumes_source_named_by_a_branch_resolves_to_the_commit_its_record_pinned(tmp_path):

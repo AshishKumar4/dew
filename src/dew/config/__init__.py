@@ -1385,15 +1385,19 @@ class RunConfig:
     def resumed_run(self) -> str | None:
         """The directory of this run where it resumes a step of its own (a named run its `resume` lets
         continue, whose directory holds a step its trainer restores, `Checkpoints.latest`, local tier or
-        persistent), whatever that step declares; None where it starts afresh. Its source pins are its
-        record's then (`pinned_as_resumed`), its model its step's where the step declares one
-        (`resumed_own`; row 15536: a step declaring none had its source pins resolved afresh, and a moved
-        branch refused the resume)."""
+        persistent), whatever that step declares, and whose record states it (`RUN_FILE`); None where it
+        starts afresh or no record states it. Its source pins are its record's then (`pinned_as_resumed`), its
+        model its step's where the step declares one (`resumed_own`; row 15536: a step declaring none had its
+        source pins resolved afresh, and a moved branch refused the resume)."""
         trainer = self.trainer
         if trainer.name is None or trainer.resume == "never":
             return None
+        directory = trainer.directory(trainer.name)
+        # A run its record does not state (one trained from Python, no `RUN_FILE`) pins as it starts.
+        if not (epath.Path(directory) / RUN_FILE).exists():
+            return None
         with trainer.checkpoints(trainer.name) as checkpoints:
-            return None if checkpoints.latest is None else trainer.directory(trainer.name)
+            return None if checkpoints.latest is None else directory
 
     def resumed_own(self) -> "ResumedStep | None":
         """The step of its own this run resumes from, where it resumes one (a named run its `resume` lets
