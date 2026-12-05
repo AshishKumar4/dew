@@ -350,6 +350,11 @@ class DecideSettings:
     """The context's condition where the run configured its encoder (`DecisionModel.context`), as any
     condition records (`dew.registry.to_record`), rebuilt over the run's `context` weights
     (`Condition.bound`); None, the backbone's own (`context_encoder`)."""
+    processor_files: Mapping[str, str] | None = field(default=None, metadata={_records.ADDED: True})
+    """What the media processor's source is: each of its metadata files' hash
+    (`dew.interop.processors.Processor.source_files`), which the run holds a copy of
+    (`dew.inference.tasks.hold_sources`) and a load reads, its source gone (row 15383); None where the run
+    records no processor, or recorded none of its files, as runs before it did."""
 
 
 CALIBRATIONS = "calibrations"
@@ -446,9 +451,11 @@ class Decide(SavedRunTask, InItsForm):
     which a release of it names again; None for a task read from none."""
     derives_sharing: bool = field(default=True, repr=False, compare=False)
     """Whether the task states how a request's questions share a state where its layout states none
-    (`SegmentLayout.shared_for`), as a task built in code and one served from a release do (`of`); one a run
-    trains from a release, or read from a run, lays its rows out as they were declared (`released`,
-    `_recorded`), a layout that states none a question a row."""
+    (`SegmentLayout.shared_for`), as every task that serves does: one built in code, one served from a
+    release (`of`) and one read from a run (`_recorded`), so a run's task and its export answer alike; the
+    task a run trains from a release lays its rows out as the release declared them (`released`), a layout
+    that states none a question a row, and a run trained from any task reads its declared layout
+    (`declared`)."""
 
     sharing: tuple[int | None, int | None] | None = field(default=None, repr=False, compare=False)
     """The sharing (`SegmentLayout.shared_state`) the layout the task was given states, and the sharing the
@@ -540,16 +547,16 @@ class Decide(SavedRunTask, InItsForm):
                    derives_sharing=False, named_encoder=bundle.named_encoder)
 
     @classmethod
-    def resumed(cls, run: SavedRun, dtype: DTypeLike | None) -> Self:
+    def resumed(cls, run: SavedRun) -> Self:
         """The task a run's own step declares (`_recorded`) over its variables' shapes
-        (`SavedRun.stored_shapes`): what a decision run resuming from that step trains (`DecisionObjective`'s
-        backbone), the source it started from neither read nor exported (row 15383), its tokenizer the copy
-        the run holds."""
+        (`SavedRun.stored_shapes`), every component computing as it recorded: what a decision run resuming
+        from that step trains (`DecisionObjective`'s backbone), the source it started from neither read nor
+        exported (row 15383), its tokenizer and media processor the copies the run holds."""
         from dew.inference.tasks import saved_model
 
-        backbone = saved_model(run.record, dtype).build()
+        backbone = saved_model(run.record, None).build()
         return cls._recorded(run.directory, run.record, backbone, run.stored_shapes(),
-                             Weights(run.step, ema=False), dtype)
+                             Weights(run.step, ema=False), None)
 
     @classmethod
     def _recorded(cls, directory: str, record: Mapping[str, object], backbone, variables: Variables,
@@ -558,7 +565,6 @@ class Decide(SavedRunTask, InItsForm):
         its head, layout, tokenizer, special tokens and processor as the run recorded them."""
         from dew.data.text import tokenizer_for
         from dew.inference.tasks import saved_settings
-        from dew.interop.pretrained import load_processor
 
         settings = saved_settings(record, DecideSettings)
         width, head_dtype = DecisionModel.head_size(backbone)
@@ -574,20 +580,21 @@ class Decide(SavedRunTask, InItsForm):
                               settings.context_encoder, context)
         if settings.tokenizer is None:
             raise ValueError("the run records no tokenizer to lay its rows out with")
-        processor = None if settings.processor is None else load_processor(settings.processor, backbone)
+        processor = None if settings.processor is None else _held_processor(directory, settings, backbone)
         # Its passes pad to the options the run trained at, so a server compiles their programs up front.
         budget = Budget(options=settings.options)
-        # Its rows laid out as the run recorded them: a layout that states no sharing, from a run saved
-        # before rows shared a state (data plan version 12), a question a row as it trained. One
-        # that states its sharing, saved under such a plan, trained its rows in streams
-        # (`SegmentLayout.streamed`, which the plan's version states and no record holds) and is laid
-        # here as documents continuing the shared part: the same tokens at the same positions, each
-        # question reading the shared part and itself (with siblings, the questions before it), so the
-        # same function, each held to its questions' own rows.
+        # Its rows laid out as the run recorded them, served as any task serves (`derives_sharing`): a layout
+        # that states no sharing, from a run saved before rows shared a state (data plan version 12), trained
+        # a question a row and serves its questions over one copy of its state where its backbone and head
+        # read each as its own row (`shared_for`), as its export loaded serves them (`of`), the same function;
+        # its declared layout stays the run's (`declared`). One that states its sharing, saved under such a
+        # plan, trained its rows in streams (`SegmentLayout.streamed`, which the plan's version states and no
+        # record holds) and is laid here as documents continuing the shared part: the same tokens at the same
+        # positions, each question reading the shared part and itself (with siblings, the questions before
+        # it), so the same function, each held to its questions' own rows.
         tokenizer = tokenizer_for(settings.tokenizer, files=settings.tokenizer_files, held=directory)
         return cls(model, variables, settings.layout, tokenizer, settings.specials,
-                   name=str(epath.Path(directory).name), weights=weights, processor=processor, budget=budget,
-                   derives_sharing=False)
+                   name=str(epath.Path(directory).name), weights=weights, processor=processor, budget=budget)
 
     @classmethod
     def default_step(cls, directory: str) -> int | None:
@@ -1941,6 +1948,26 @@ def _context_part(model: DecisionModel, variables: Variables) -> dict[str, Varia
     beside the backbone's and the head's; none for the backbone's own."""
 
     return {} if model.context is None else {"context": part(variables, "context")}
+
+
+def _held_processor(directory: str, settings: DecideSettings, backbone) -> Processor | None:
+    """The media processor a run in `directory` records (`DecideSettings.processor`), read from the copy of
+    its source's files the run holds (`processor_files`, `dew.data.text.held_copy`) where it holds one, its
+    source its record's, whatever host and whether or not that source stands (row 15383); else from its
+    source (`load_processor`)."""
+    from dew.data.text import held_copy
+    from dew.interop.pretrained import load_processor
+    from dew.registry import trust_sources, trusts_source
+
+    source = settings.processor
+    assert source is not None
+    copied = None if settings.processor_files is None else held_copy(directory, settings.processor_files)
+    if copied is None:
+        return load_processor(source, backbone)
+    if source.remote_code and trusts_source(source.name):
+        trust_sources((copied,))
+    loaded = load_processor(replace(source, name=copied, revision=None), backbone)
+    return None if loaded is None else replace(loaded, source=source, files=settings.processor_files)
 
 
 def trained_tree(model: DecisionModel, variables: Variables) -> Variables:

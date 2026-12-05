@@ -141,23 +141,25 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
     return found
 
 
-def eager_sites(python: str, sites: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
-    """The check-1 sites of `sites` (each its file and test) whose judge's last run on a class the tasks
-    run on (`pinned_classes`) needed its later map tasks (`LATER_JUDGED`), which the plan then draws in the
-    first wave (`site_entries`): read with the plan's read token from each class's last-run record
+def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[str, str], int]:
+    """The check-1 sites of `sites` (each its file and test) by the look their judge's last run on a class the
+    tasks run on (`pinned_classes`) stopped at (`STOPPED`), the latest of the classes', which the plan's first
+    wave then draws to (`costs.waves_of`): read with the plan's read token from each class's last-run record
     (`record_key`, whatever inputs it ran on and whatever its key), apart from reuse, which it never grants.
-    A site no class's record says so of, a record or field missing, or a Worker that did not answer, keeps
-    its later tasks later."""
+    A site no class's record names a stop of, a record or field missing, or a Worker that did not answer,
+    draws its first look first."""
     token, held = os.environ.get(ci.READ_TOKEN), ci.pinned_classes()
     if not sites or not token or not held or "DEW_XLA_CACHE_URL" not in os.environ:
-        return set()
+        return {}
 
-    def needed(site: tuple[str, str]) -> bool:
-        return any(((ci.recorded(ci.record_key(python, ci.row(python, *site), each), token) or {}).get("row")
-                    or {}).get(ci.LATER_JUDGED) is True for each in held)
+    def stop(site: tuple[str, str]) -> int:
+        found = [((ci.recorded(ci.record_key(python, ci.row(python, *site), each), token) or {}).get("row")
+                  or {}).get(ci.STOPPED) for each in held]
+        looks = [each for each in found if isinstance(each, int) and not isinstance(each, bool)]
+        return max(looks, default=0)
 
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
-        return {site for site, later in zip(sites, pool.map(needed, sites), strict=True) if later}
+        return {site: stopped for site, stopped in zip(sites, pool.map(stop, sites), strict=True) if stopped}
 
 
 def green_record(python: str, name: str, split: str, common: str, token: str, classes: list[str],
@@ -278,9 +280,9 @@ def fresh(recorded: dict, name: str, common: str, reading: "Reading | None" = No
         common, name, ci.parsed_row(recorded["row"]["name"])[2], recorded["depends"], reading)
 
 
-LATER_JUDGED = "check1_later"
-"""A check-1 site judge's row's word that its judgement needed its later map tasks (`later_judged`), which the
-next plan reads to draw them in the first wave (`eager_sites`)."""
+STOPPED = "check1_stop"
+"""A check-1 site judge's row's word for the look its judgement stopped at, the latest of its references'
+(`stopped`), which the next plan's first wave draws to (`stopped_sites`)."""
 
 
 def rate(python: str, name: str, test: str, spans: Sequence[tuple[int, int]], measured: Mapping[str, float],
@@ -358,7 +360,7 @@ def site_classes(python: str, name: str, test: str) -> list[str]:
 
 def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                  kept: Mapping[tuple[str, str], str], timings: dict, target: float,
-                 eager: Container[tuple[str, str]] = (), ceiling: float | None = None,
+                 stops: Mapping[tuple[str, str], int] = {}, ceiling: float | None = None,
                  heavy: Container[str] = ()) -> list[dict]:
     """The plan's entries for each site of `marked` (`sites`, by its file) under `python`: a map task each
     `per_task` of its units, or as many as two of `target` hold once their rate is told (`cut_draws`,
@@ -368,16 +370,17 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     whose judge's row ran green on exactly these inputs (`kept`, `reusable`) has none: a kept task reads its
     row, and no draw runs. A map task weighs what armada measured it at, under its task's name
     (`site_task`), else its setup and units as the site's map tasks of its kind that armada measured cost
-    (`rate`: its first stage runs every time, so a later task its judge has not asked for since weighs what
+    (`rate`: its first wave runs every time, so a later task its judge has not asked for since weighs what
     its seeds take), else the target: armada keeps the measures of the tasks a run named, so a site the last
     run reused has none, and the durations record times its judge's pooling, no measure of its draws
     (`folded`); a judge, its row's pooling as armada measured it, else the target. A judge
     names no row: armada reads one whose map tasks did not all pass red under its task's name, naming them,
-    which a named row would leave not graded. A check-1 site's tasks past its first stage are later, run
-    only where its judge asks for them, but a site of `eager` (its judge's last run needed them,
-    `eager_sites`), whose later tasks, its second stage's and its weighed check's alike, run in the first wave
-    beside its first stage's: its judge reads each stage's seeds alone (`_staged` slices them), so its verdict
-    is the one it reaches asking, and it asks for nothing its pool holds. No map task holds more work than
+    which a named row would leave not graded. A check-1 site's tasks past its first wave are later, each
+    wave's (`costs.waves_of`, its `later` the wave) run only where its judge asks for it past the waves
+    before, its weighed check's with its last; its first wave draws to its first look, or to the look its
+    judge last stopped at (`stops`, `stopped_sites`): its judge judges each look over that look's seeds alone
+    (`parity.staged_site`), so its verdict is the one it reaches asking, and it asks for nothing its pool
+    holds. No map task holds more work than
     `ceiling` seconds (`wall_budget`), where given. A check-1 site whose whole run fits it runs inline, one
     task and no judge (`inline_entry`)."""
     measured = timings.get("rows", {})
@@ -395,7 +398,8 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                                        heavy)) is not None:
                 entries.append(inline)
                 continue
-            spans = ci.costs.cut_draws(mark, rates, target, pace, ceiling)
+            stopped = stops.get((name, test), 0)
+            spans = ci.costs.cut_draws(mark, rates, target, pace, ceiling, stopped)
             maps = []
             for start, stop in spans:
                 group = f"{test}.draws-{start}-{stop}"
@@ -404,12 +408,12 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                 cost = rates[start >= mark.units]
                 weight = measured.get(task_name) or (
                     cost.seconds(start, stop) if cost is not None else target)
-                # A check-1 site's second-stage seeds, drawn only where its judge's first stage asks for
-                # them (armada's `later`), or at once where its last judgement needed them (`eager`).
+                # A check-1 site's seeds past its first wave, drawn only where its judge asks for their
+                # wave past the waves before (armada's `later`, the wave's number).
+                wave = ci.costs.wave_of(mark, start, stopped)
                 maps.append({"name": task_name, "python": python, "tests": name, "split": group,
                              "rows": [ci.row(python, name, group)], "weight": weight,
-                             **({"later": True} if start >= mark.timed and (name, test) not in eager
-                                else {})})
+                             **({"later": wave} if wave else {})})
             task = ci.run_keys.site_task(python, name, test)
             # A judge keeps the veto an inline run of its site measured (`kept_words`).
             veto = [ci.costs.costed(task, ci.costs.INLINE)]
@@ -427,7 +431,7 @@ def inline_entry(python: str, name: str, test: str, mark: "Mark", rates: "Mappin
     `ceiling` (`costs.inline_seconds`: every stage and its weighed check at the slowest class's `pace`, and
     its judgement, its judge's word `costs.JUDGED`, else its row's seconds where no run of it inline has
     timed that row too) and no run of it inline took longer (`costs.INLINE`'s word, which can only bar it:
-    a run that decided at its first stage drew none of the rest). Its use is its own (`keyed`), apart from its
+    a run that decided at its first look drew none of the rest). Its use is its own (`keyed`), apart from its
     judge's. None, the site keeping its map tasks and judge, where any of that is unknown or past `ceiling`,
     or where its file's tests peak past what a medium container holds (`session.heavy_files`). Its 176 sites
     of 211 drawing within 450 s ran 213 map tasks and 176 judges, each paying its own start (train
@@ -556,12 +560,12 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                             "weight": weight,
                             **({"site": True} if any(each in sited for each in held_rows) else {}),
                             **stamped})
-        # The sites to run whose judge's last run needed its later map tasks draw them at once
-        # (`eager_sites`).
-        eager = ci.eager_sites(python, [(name, test) for name, held in marked.items() for test in held
-                                        if (name, test) not in found])
+        # The sites to run whose judge last stopped past its first look draw to that look at once
+        # (`stopped_sites`).
+        stops = ci.stopped_sites(python, [(name, test) for name, held in marked.items() for test in held
+                                          if (name, test) not in found])
         entries += [{**entry, **stamped}
-                    for entry in ci.site_entries(python, marked, found, timings, target, eager, budget,
+                    for entry in ci.site_entries(python, marked, found, timings, target, stops, budget,
                                                  heavy)]
         # The GPU tier's files prepared dry on the floor Python's CPU (`prepare_entries`), beside its rows,
         # apart from what reach and the census read, each task on a `PREPARE_SIZE` container.
