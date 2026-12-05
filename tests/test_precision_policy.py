@@ -2233,3 +2233,21 @@ def test_a_values_next_up_is_numpys_nextafter_toward_infinity(dtype):
     np.testing.assert_array_equal(np.isnan(got), np.isnan(expected))
     kept = ~np.isnan(expected)
     np.testing.assert_array_equal(got[kept].view(width), expected[kept].view(width))
+
+
+def test_a_runs_matmul_precision_takes_every_level_jax_names():
+    """A run's matmul precision takes each level by any name JAX gives it, its aliases among them
+    ('float32' for 'highest', 'tensorfloat32' for 'high', 'bfloat16' for 'default'), and runs its products
+    at that level, where a table of three refused the aliases (row 15455); a name JAX gives no level is
+    refused, as JAX refuses it."""
+    from dew.nn import precision_values
+
+    for alias, level in (("float32", "highest"), ("tensorfloat32", "high")):
+        with generation.run_precision(Numerics("32-true", matmul=alias)):
+            assert precision_values.effective_precision(None) == level
+    # The default level leaves what the run's caller configured.
+    lowest = Numerics("32-true", matmul="bfloat16")
+    with jax.default_matmul_precision("high"), generation.run_precision(lowest):
+        assert precision_values.effective_precision(None) == "high"
+    with pytest.raises(ValueError):
+        Numerics(matmul="float31")

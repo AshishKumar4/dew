@@ -82,9 +82,9 @@ def _seen() -> None:
 
 def flags_hold(flags: str) -> bool:
     """Whether every flag of `flags` holds for each runtime XLA loads: carried by XLA_FLAGS while the
-    process has not loaded jaxlib, or as Dew last saw them before it did (`_UNPARSED`); each read as XLA
-    reads `flags` alone, its last occurrence's value, a bare flag's 'true'. A flag set after jaxlib loaded
-    is unproven: XLA may have parsed its flags before, with no public way to tell. Flags that held stay
+    process has not loaded jaxlib, or as Dew last saw them before it did (`_UNPARSED`); each flag's
+    occurrences read in order as XLA reads them (`_carries`), a bare flag's 'true'. A flag set after jaxlib
+    loaded is unproven: XLA may have parsed its flags before, with no public way to tell. Flags that held stay
     certain while nothing rewrites XLA_FLAGS without them before a runtime XLA loads later parses them."""
     parsed = os.environ.get('XLA_FLAGS', '') if "jaxlib" not in sys.modules else _UNPARSED
     return parsed is not None and _carries(parsed, flags)
@@ -116,10 +116,23 @@ def hold_xla_flags(flags: str | None) -> None:
 
 def _carries(loaded: str, flags: str) -> bool:
     """Whether the XLA_FLAGS `loaded` carry every flag of `flags`, both read as XLA reads them
-    (`dew._xla_flags`)."""
-    asked = {name.removeprefix("--"): _xla_flags.value(name, span) for name, span in _xla_flags.spans(flags)
-             if name}
-    return all(_flag(loaded, name) == value for name, value in asked.items())
+    (`dew._xla_flags`): each flag's occurrences in `flags`, in order, the last of its occurrences in
+    `loaded`. XLA applies a flag's occurrences in turn (a list flag's `+X` and `-X` amend what came before,
+    `xla_backend_extra_options` merges them), so a flag's last value alone proves nothing: `flags` asking
+    `=FUSION,CUBLAS` then `=-CUBLAS` hold no setting `loaded`'s lone `=-CUBLAS` makes (row 15451). Applied
+    again after the same occurrences, they change nothing."""
+    asked, carried = _occurrences(flags), _occurrences(loaded)
+    return all(carried.get(name, [])[len(carried.get(name, [])) - len(values):] == values
+               for name, values in asked.items())
+
+
+def _occurrences(flags: str) -> dict[str, list[str]]:
+    """Each flag `flags` names, its values in the order XLA reads them (`dew._xla_flags.value`)."""
+    occurrences: dict[str, list[str]] = {}
+    for name, span in _xla_flags.spans(flags):
+        if name:
+            occurrences.setdefault(name, []).append(_xla_flags.value(name, span))
+    return occurrences
 
 
 def deviceless(device) -> bool:
@@ -502,12 +515,11 @@ def preallocate_gpu_pool() -> None:
     against 444 ms; gdn-one-path 99397ff40, runs/parity-*-gdn).
     JAX's default 75% holds less than that step's 71.8 GiB peak.
 
-    `import dew` writes it, the earliest point Dew runs and the only one before a notebook's first JAX
-    computation opens the backend (a key, a model's init): every process Dew is imported into first, a
-    notebook's and a training process's alike (`dew.training.prepare_process` and a Trainer's first run
-    ask again, idempotent). A process whose backend opened before `import dew` keeps the pool it took, JAX's
-    75%, its plans stating it (`pool_statement`) and its run saying once how to get Dew's
-    (`dew.training.runtime.pooled`)."""
+    A training process writes it as it prepares itself (`dew.training.runtime.pooled`:
+    `dew.training.prepare_process`, a Trainer's first run), never `import dew`: a process that imports Dew
+    and trains nothing, or shares its GPU, keeps JAX's pool (row 15456). One whose backend opened before it
+    prepared keeps the pool it took, JAX's 75%, its plans stating it (`pool_statement`) and its run saying
+    once how to get Dew's."""
     if backend_open():
         return
     if cuda_plugin() and allocator() != "platform" and not any(name in os.environ for name in FRACTIONS):

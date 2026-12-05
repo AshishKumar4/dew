@@ -124,6 +124,12 @@ def default_compilation_cache_dir() -> str:
     """
     if jax.config.jax_compilation_cache_dir:
         return jax.config.jax_compilation_cache_dir
+    return _local_cache_dir()
+
+
+def _local_cache_dir() -> str:
+    """Dew's own directory for compiled executables on this host, whatever JAX is configured with
+    (`default_compilation_cache_dir`'s, unconfigured)."""
     minor = f"python{sys.version_info.major}.{sys.version_info.minor}"
     if root := os.environ.get("DEW_XLA_CACHE_ROOT"):
         return os.path.join(root, f"jax-{jax.__version__}", f"jaxlib-{_jaxlib()}", minor)
@@ -184,7 +190,7 @@ _UNCACHED = threading.RLock()
 (`uncached`), so neither restores a setting the other made; one thread may do both, nested."""
 
 
-def enable_compilation_cache(path: str):
+def enable_compilation_cache(path: str, *, implicit: bool = False):
     """Persist compiled executables so restarts skip XLA compilation, and the
     GPU autotuner's picks beside them.
 
@@ -212,10 +218,18 @@ def enable_compilation_cache(path: str):
     jax 0.11.2's XLA measures nothing there and gives each instruction the
     first configuration that compiles, but would still take a stored pick
     over that one, so such a run names an empty directory.
+
+    A bucket's cache (gs://, `is_uri`) is JAX's to read and write; the picks and
+    lowerings, files of this host's, are kept where `_sidecars` says (row 15452).
+    JAX's settings the caller made are theirs (`_asked`, row 15453): a kernel
+    cache they asked JAX for takes the picks' place, and the thresholds that
+    cache every program are the implicit cache's alone (`implicit`,
+    `persist_compilations`).
     """
     from jax.experimental.compilation_cache import compilation_cache
 
-    os.makedirs(path, exist_ok=True)
+    if not is_uri(path):
+        os.makedirs(path, exist_ok=True)
     global _LOCAL_CACHE_LIMIT
     with _UNCACHED:
         moved = jax.config.jax_compilation_cache_dir not in (None, path)
@@ -235,23 +249,71 @@ def enable_compilation_cache(path: str):
             # between the two settles it on the old one; a compile on another thread already settling
             # it is waited for, under JAX's own initialization lock (Dew's JAX build, row 2836).
             compilation_cache.reset_cache()
-    # The autotuner's picks follow the policy above, through XLA_FLAGS; JAX's own placement of them
-    # in the cache directory would name one directory for every jaxlib and write picks from a
-    # process this policy keeps to reading (`jax._src.compiler.get_compile_options`).
-    jax.config.update('jax_persistent_cache_enable_xla_caches', 'none')
-    keep_lowerings(path)
-    # JAX's defaults skip small and fast compilations; a run's many small programs (its schedule, its
-    # metrics, its data's transforms) each compile again on every restart without them, so every
-    # program is cached, unless the user named a threshold (JAX_PERSISTENT_CACHE_MIN_*), which is theirs.
-    if 'JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES' not in os.environ:
-        jax.config.update('jax_persistent_cache_min_entry_size_bytes', -1)
-    if 'JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS' not in os.environ:
-        jax.config.update('jax_persistent_cache_min_compile_time_secs', 0.0)
-    if xla_flag('xla_gpu_per_fusion_autotune_cache_dir') is None:
-        picks = autotune_dir(path) if keeps_picks() else ''
+    local = _sidecars(path)
+    # The autotuner's picks follow the policy above, through XLA_FLAGS, unless the caller asked JAX for
+    # its kernel caches: JAX's own placement of them in the cache directory would name one directory for
+    # every jaxlib and write picks from a process this policy keeps to reading
+    # (`jax._src.compiler.get_compile_options`).
+    asked = _asked('jax_persistent_cache_enable_xla_caches')
+    if asked is None:
+        _set('jax_persistent_cache_enable_xla_caches', 'none')
+    unpicked = xla_flag('xla_gpu_per_fusion_autotune_cache_dir') is None
+    if asked in (None, 'none') and local is not None and unpicked:
+        picks = autotune_dir(local) if keeps_picks() else ''
         if picks:
             os.makedirs(picks, exist_ok=True)
         apply_xla_flags(f"--xla_gpu_per_fusion_autotune_cache_dir={picks}")
+    if local is not None:
+        keep_lowerings(local)
+    # JAX's defaults skip small and fast compilations; a run's many small programs (its schedule, its
+    # metrics, its data's transforms) each compile again on every restart without them, so the implicit
+    # cache keeps every program, unless the user set a threshold, which is theirs.
+    for name, value in _EVERY_PROGRAM.items():
+        if implicit and _asked(name) is None:
+            _set(name, value)
+
+
+def _sidecars(path: str) -> str | None:
+    """Where the picks and lowerings of the executable cache at `path` are kept, files of this host's: beside
+    it where it is a directory of this host's, in Dew's local cache directory for a bucket's (gs://,
+    `is_uri`) where this process can keep files there (`_unwritable`), else nowhere (row 15452)."""
+    if not is_uri(path):
+        return path
+    local = _local_cache_dir()
+    return local if _unwritable(local) is None else None
+
+
+type Setting = int | float | str
+"""A value of one of JAX's cache settings Dew may set (`_JAX_DEFAULTS`)."""
+
+_JAX_DEFAULTS: dict[str, Setting] = {'jax_persistent_cache_min_entry_size_bytes': 0,
+                 'jax_persistent_cache_min_compile_time_secs': 1.0,
+                 'jax_persistent_cache_enable_xla_caches': 'xla_gpu_per_fusion_autotune_cache_dir'}
+"""JAX's own values of the cache settings Dew may set (`jax._src.config`): a live value neither these nor
+Dew's own (`_SET`) is the caller's."""
+
+_EVERY_PROGRAM: dict[str, Setting] = {'jax_persistent_cache_min_entry_size_bytes': -1,
+                  'jax_persistent_cache_min_compile_time_secs': 0.0}
+"""The thresholds under which JAX's persistent cache keeps every program, whatever its size and compile
+time."""
+
+_SET: dict[str, Setting] = {}
+"""The value Dew last set of each of JAX's cache settings (`_set`)."""
+
+
+def _asked(name: str) -> Setting | None:
+    """The value of JAX's setting `name` the caller asked for, None where they asked none: named in the
+    environment (as JAX reads it, `NAME`), or set on JAX's live configuration to other than JAX's default
+    (`_JAX_DEFAULTS`) and Dew's own (`_SET`)."""
+    value = getattr(jax.config, name)
+    own = _SET.get(name, _JAX_DEFAULTS[name])
+    return value if name.upper() in os.environ or value not in (_JAX_DEFAULTS[name], own) else None
+
+
+def _set(name: str, value: Setting) -> None:
+    """Set JAX's setting `name` to `value` as Dew's own (`_asked`)."""
+    jax.config.update(name, value)
+    _SET[name] = value
 
 
 def keep_lowerings(path: str) -> None:
@@ -693,13 +755,14 @@ def persist_compilations() -> None:
         return
     if jax.config.jax_compilation_cache_dir:
         # A directory the user or a launcher named (JAX_COMPILATION_CACHE_DIR) is theirs, and the
-        # kernels' lowerings follow it: left off, every program and process lowered every Mosaic kernel
-        # again, 35 to 50 s a program on a 4B decoder's step (FS-TRACE-REAL).
-        keep_lowerings(jax.config.jax_compilation_cache_dir)
+        # kernels' lowerings follow it (`_sidecars`): left off, every program and process lowered every
+        # Mosaic kernel again, 35 to 50 s a program on a 4B decoder's step (FS-TRACE-REAL).
+        if (local := _sidecars(jax.config.jax_compilation_cache_dir)) is not None:
+            keep_lowerings(local)
         return
     directory = default_compilation_cache_dir()
     if not _implicit_refused(directory):
-        enable_compilation_cache(directory)
+        enable_compilation_cache(directory, implicit=True)
 
 
 @functools.cache
