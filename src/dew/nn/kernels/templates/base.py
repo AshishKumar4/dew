@@ -71,7 +71,9 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
     template's candidates traces each one's launches, 10 s of a Qwen3.5-9B scoring program's 19 s lowering
     on every start (row 15392's profile). Derived each start where no key states what decides it."""
     key = _derivation_key(derive, op, ba, inputs, contexts)
-    if key is not None and isinstance(stored := tuning.stored_choice(target.generation, key), tuple):
+    if key is None:
+        return derive(op, ba, target)
+    if isinstance(stored := tuning.stored_choice(target.generation, key), tuple):
         return stored[0]
     with _facts.recording() as reads:
         config = derive(op, ba, target)
@@ -83,7 +85,7 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
     keyed: dict[Hashable, Hashable] = {_fact(report.refusals_of, inputs[0]): _facts.stated(inputs[2]),
              **{_fact(setting): _facts.stated(value)
                 for setting, value in zip(SETTINGS, contexts[-len(SETTINGS):], strict=True)}}
-    if key is not None and all(keyed.get(read, _UNKEYED) == answer for read, (_, answer) in reads.items()):
+    if all(keyed.get(read, _UNKEYED) == answer for read, (_, answer) in reads.items()):
         tuning.store_choice(target.generation, key, (config,))
     return config
 
