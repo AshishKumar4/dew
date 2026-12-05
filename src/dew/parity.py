@@ -59,8 +59,9 @@ check 1's budgets (`_staged`), 5e-4 over as many as nine looks, which 2,000 resa
 CONFIDENCE = 0.999
 """Check 1's stated confidence in its ratio's decisions: a pass certifies a leaf's RMS ratio no more
 than PARITY², and an over by its ratio that it is above one, each but for a nominal 5e-4 (PASS_BUDGET or
-two stages' UPPER_TAIL, LOWER_TAIL) over every look a site takes. A leaf failed by a row, a row of float64 zero or a value not
-finite is failed by that rule, over every draw the site evaluated, which certifies no ratio."""
+two stages' UPPER_TAIL, LOWER_TAIL) over every look a site takes. A leaf failed by a row, a row of float64
+zero or a value not finite is failed by that rule, over every draw the site evaluated, which certifies no
+ratio."""
 LOWER_TAIL = 5e-4
 """The lower tail of a leaf's bootstrap interval, the over side's whole 5e-4: a site of more than FLOOR
 seeds spends it equally over its looks (`staged_site`), an over decided at any of them; one of FLOOR or
@@ -1658,7 +1659,7 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
                                 f"{leaf}: the reference equals float64 on every seed and dew does not"))
         else:
             found = rule(ratioed, index, leaf, tails, contained=contained, typical=typical,
-                         **({} if bounds is None else {"judged": bounds[index]}))
+                         judged=None if bounds is None else bounds[index])
             if found is not None:
                 (unresolved if found.rule == "inconclusive" else over).append(found)
         # The paired examples' test keeps its width's factor (its null is exchangeability, whatever a row's
@@ -1755,13 +1756,14 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
     two_stages = at is not None or seeds <= FLOOR
     tails = ((LOWER_TAIL, UPPER_TAIL) if two_stages
              else (LOWER_TAIL / len(planned), PASS_BUDGET / len(planned)))
-    held, draws = 0, [None] * len(labels)
+    held, draws = 0, list[_Draws]()
     for index, look in enumerate(planned):
         reach = max(look, evaluated or 0)
         if reach > held:
             # Each reference's draws to the look, the ones evaluated already kept (an arm runs once a draw).
-            draws = [fn(held, reach) if part is None else part.joined(fn(held, reach))
-                     for fn, part in zip(drawn_for, draws, strict=True)]
+            further = [fn(held, reach) for fn in drawn_for]
+            draws = further if not draws else [part.joined(more)
+                                               for part, more in zip(draws, further, strict=True)]
             held = reach
         last = index == len(planned) - 1
         found = [_judgement(part, label, tails, typical=last, ratio_rule=ratio_rule, power=power,
