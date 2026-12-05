@@ -29,7 +29,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._cache import ALGEBRA
 from dew._facts import Held
-from dew.algebra import carry, cost, engine, extract, fusion, records, rules, setting, terms, walks
+from dew.algebra import carry, cost, engine, extract, forms, fusion, records, rules, setting, terms, walks
 from dew.nn.derivative_kinds import Activation, Algebra, KernelGlue, Surrogate, marked_call_p
 from dew.nn.kernels import generation, targets
 from dew.nn.programs import (
@@ -442,9 +442,10 @@ def _splices(window: jcore.Jaxpr, yielded: list[jcore.Var], done: Rewrite,
     first root that reads it, so a value two roots read is computed once, as extraction priced the roots
     together (spec alignment, 8995: each root traced apart emitted a shared product twice); a root of the
     form an earlier root makes is that root's value (`_placed`)."""
-    # Each input as the window holds it (`fusion.typed`): in a manual mesh's body the axes it varies over too,
+    # Each input as the window holds it (`forms.typed`): in a manual mesh's body the axes it varies over too,
     # so a form traced over them varies as the values it replaces do.
-    leaves = [fusion.typed(var.aval, weak=True) for var in window.invars if isinstance(var.aval, ShapedArray)]
+    leaves = [forms.typed(var, placed=False, weak=True) for var in window.invars
+              if isinstance(var.aval, ShapedArray)]
     if len(leaves) != len(window.invars):
         return {}
     changed_forms: list[terms.Term] = []

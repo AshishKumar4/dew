@@ -1030,8 +1030,11 @@ def _attentions(index: fusion.Index, place: int) -> Iterator[Candidate]:
                 given = () if extra is None else (extra,)
                 region = _between(index, (q, k, v, *given), (output,)) or ()
                 fills, windows = _selections(index, (q, k, v, *given), region, output)
-                # Under a sequence axis the call takes no fill: its exchanges weigh a masked key nothing.
-                fills = fills if sequence_shards() == 1 else []
+                # Under a sequence axis the call takes no fill: its exchanges weigh a masked key nothing. The
+                # axis read under the operands' own mesh, which its candidates are traced under (`meshed`).
+                with meshed((q, k, v, *given)):
+                    shards = sequence_shards()
+                fills = fills if shards == 1 else []
                 scales = _scalars(index, region, (jax.lax.div_p, jax.lax.mul_p))
                 yield from _attention_candidates(q, k, v, output, extra, [None, *scales], [None, *fills],
                                                  [None, *windows])
@@ -1213,8 +1216,9 @@ def _attention_taken(attend: Callable, operands: Sequence[jcore.Var], options: H
     (`attention_kernels.keeps_reference_rows` of the call's `rows`: whether it hides keys, fills a wholly
     hidden row, or adds a bias; a row of no mass NaN, row 14116), asked once by what it reads (`_TAKEN`): its
     operands' shapes and dtypes, the call's `options` and the context its kernels are chosen in
-    (`fusion.choice_context`)."""
-    key = (tuple((aval(var).shape, aval(var).dtype) for var in operands), options, fusion.choice_context())
+    (`fusion.choice_context`), each operand's type its placement too, under which its call is traced (`meshed`).
+    """
+    key = (tuple(typed(var) for var in operands), options, fusion.choice_context())
     return _cache.holding(_TAKEN, key, lambda: _traced_taken(attend, operands, rows), fusion.DECISIONS_HELD)
 
 

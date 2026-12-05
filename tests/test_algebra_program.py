@@ -766,7 +766,7 @@ def _mapped_over_rows(program, specs, devices: int = 2):
 def test_a_mapped_bodys_sums_take_their_cheaper_form_varying_as_the_values_they_replace():
     """Two sums a manual mesh's body joins (`two_sums`, every input split along their rows): the cheaper
     form, traced over the window's inputs as the body types them (their manual axes among them,
-    `fusion.typed`), varies as the values it replaces do, so it is spliced (row 6578's review, F5: traced
+    `forms.typed`), varies as the values it replaces do, so it is spliced (row 6578's review, F5: traced
     over unsplit types, its values varied over nothing and the output-type gate discarded it), and the
     program computes what it computes (check 1)."""
     mapped = _mapped_over_rows(two_sums, (("data",), ("data",), ("data",)))
