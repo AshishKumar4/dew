@@ -535,6 +535,15 @@ class SavedRun:
             resolved = checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)
         return resolved.projected(self.objective.model_tree)
 
+    def shapes(self) -> Variables:
+        """The model's variables at this step as their shapes and dtypes alone (`Checkpoints.stored`), its
+        frozen collections among them: the tree a run resuming from the step builds its state around, whose
+        restore then fills it (row 15383)."""
+        from dew.checkpoints import Checkpoints
+
+        with Checkpoints(self.directory) as checkpoints:
+            return self.objective.model_tree(checkpoints.stored(self.step)["variables"])
+
     def variables(self, *, ema: bool | None, mesh: MeshSpec | Mesh | None = None,
                   layout: Layout | None = None, param_dtype: DTypeLike | Storage | None = None,
                   parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS,
