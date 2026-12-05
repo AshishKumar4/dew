@@ -105,7 +105,7 @@ def priced(jaxpr: jax_core.Jaxpr, forms: Mapping | None) -> bool:
 def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: Sequence[int] = (),
             forms: Mapping | None = None, issued: float = 1.0,
             cluster: Mapping[str, int] = MappingProxyType({}),
-            segments: tuple[float, ...] | None = None) -> Emitted:
+            segments: tuple[float, ...] | None = None, threads: int = resources.THREADS) -> Emitted:
     """`body`, a kernel's jaxpr (its `mpmd_map`'s or its `pallas_call`'s), as each of a program's
     `warpgroups` warpgroups along `axis` runs it (`Emitted`; a program of one, no axis, a TPU's or an
     mma.sync family's). Its operands at the indices `device` are refs in device memory, each read and write
@@ -121,7 +121,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     leader's products) counted once, what each issues (its rows' finish) each's (row 14275). A walking
     warpgroup's loops step at the `segments` of its walk's steps it states (`Stated.segments`, an equal run of
     its loops a segment), their mean where None; segments its loops do not divide into are refused
-    (`ValueError`)."""
+    (`ValueError`). A role's body runs over `threads` threads: a warpgroup's, a Triton program's warps'."""
     values = [_DEVICE if at in device else _barrier(var) or _buffer(var, at)
               for at, var in enumerate(body.invars)]
     kernel = forms in KERNEL_FORMS.values()
@@ -130,7 +130,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     shared = _Shared(forms, _Arrivals(), issued, cluster,
                      congruent=provenance.congruences(body) if kernel else {},
                      indexed=provenance.indexed(body, _ELEMENTWISE) if kernel else frozenset(),
-                     control=None if architecture is None else architecture.control)
+                     control=None if architecture is None else architecture.control, threads=threads)
     # Each warpgroup's place: its CTA's index along each cluster axis, its own along `axis`.
     places: list[dict[Hashable, int]] = [
         {**dict(zip(cluster, cta, strict=True)), **({} if axis is None else {axis: index})}
@@ -249,6 +249,9 @@ class _Shared:
     control: multiprocessor.Control | None = None
     """Its control primitives' instructions a warp as its kernel's architecture lowers them
     (`Architecture.control`, `_Counting.controlled`); None where unmeasured, or for no Mosaic GPU kernel."""
+    threads: int = resources.THREADS
+    """The threads a role's body runs over (`_Counting.threads`): a warpgroup's, or a Pallas Triton program's
+    warps' (`triton_warps`), which a value's registers a thread spread over (`liveness.words`)."""
     expansions: dict[int, tuple] = dataclasses.field(default_factory=dict)
     touched: set[int] = dataclasses.field(default_factory=set)
 
@@ -1021,8 +1024,9 @@ class _Counting:
 
     @property
     def threads(self) -> int:
-        """The threads of its role: a warp's lanes in a warp's body (`lanes`), else a warpgroup's."""
-        return inline_work.WARP if self.lanes is not None else resources.THREADS
+        """The threads of its role: a warp's lanes in a warp's body (`lanes`), else its body's (`_Shared`: a
+        warpgroup's, a Triton program's)."""
+        return inline_work.WARP if self.lanes is not None else self.shared.threads
 
     def picked(self, atoms: Sequence) -> bool:
         """Whether `atoms`, a ref's transforms' leaves, pick its place by a value the program does not hold
@@ -2028,7 +2032,9 @@ def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -
         counted = emitted(body, mesh.num_threads or 1, mesh.thread_name, forms=forms, issued=share,
                           cluster=_cluster(kernel), segments=shares)
     else:
-        counted = emitted(body, 1, None, forms=forms, issued=share, segments=shares)
+        warps = triton_warps(kernel)
+        counted = emitted(body, 1, None, forms=forms, issued=share, segments=shares,
+                          threads=resources.THREADS if warps is None else warps * inline_work.WARP)
     # Its programs as its count's: a cluster's CTAs one program of the count (`Emitted.ctas`), each CTA a
     # multiprocessor's program (`launch_programs`).
     programs = math.prod(_grid(kernel))
@@ -2063,10 +2069,12 @@ def _launched(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -
     # Its walking roles' issue slots, the most one of them issues a step (`Work.issue_excess`).
     issuing = counted.issued(issue_slots, stated.steps, programs, stated.tiles)
     # A Mosaic GPU program's warps: a core map's (`plgpu.kernel`) or a call compiled with Mosaic GPU's
-    # parameters (`forms_of`); another backend's unknown.
+    # parameters (`forms_of`); a Triton program's every warp, each issuing its one body (`triton_warps`);
+    # another backend's unknown.
     mosaic = kernel.primitive is mpmd.mpmd_map_p or forms in KERNEL_FORMS.values()
-    return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing)),
-                    _warps(counted) if mosaic else 0.0, counted.live)
+    warps = _warps(counted) if mosaic else float(triton_warps(kernel) or 0)
+    return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing)), warps,
+                    counted.live)
 
 
 def _warps(counted: Emitted) -> float:
@@ -2161,6 +2169,21 @@ def resident_of(kernel) -> int:
     return max(1, held.min_blocks_per_sm)
 
 
+def triton_warps(kernel) -> int | None:
+    """The warps each program of a Pallas Triton launch runs (its `CompilerParams.num_warps`; Pallas's 4
+    where it names none, jax/_src/pallas/triton/pallas_call_registration.py), every one issuing the
+    program's body over its share of the block; None for another backend's launch."""
+    params = None if kernel.primitive is mpmd.mpmd_map_p else kernel.params.get("compiler_params")
+    held = params.get("triton") if isinstance(params, Mapping) else params
+    if not isinstance(held, triton_core.CompilerParams):
+        return None
+    return TRITON_WARPS if held.num_warps is None else held.num_warps
+
+
+TRITON_WARPS = 4
+"""The warps a Pallas Triton program runs where its parameters name none (Pallas's default)."""
+
+
 def held_of(kernel, target: targets.GpuTarget) -> int | None:
     """The programs a multiprocessor of `target` can hold at once of a Mosaic GPU launch as its plan compiled
     it, by its registers, blocks and threads: as many as its register file holds at the most registers its
@@ -2170,7 +2193,10 @@ def held_of(kernel, target: targets.GpuTarget) -> int | None:
     roles raise their registers (setmaxnreg) takes its residency's share whole (`resources.RAISES_HONORED`),
     so it holds its `min_blocks_per_sm` alone; one of few threads holds more however many registers its
     compile takes (an A100's 128-thread forward, two at 255 registers a thread). It reads no shared memory,
-    which a caller's plan bounds (`resident_at`)."""
+    which a caller's plan bounds (`resident_at`). A Pallas Triton launch's at most those its threads, blocks
+    and its count's live registers leave room for (`_triton_held`)."""
+    if (warps := triton_warps(kernel)) is not None:
+        return _triton_held(kernel, warps, target)
     if kernel.primitive is not mpmd.mpmd_map_p:
         return None
     (mesh,) = kernel.params["meshes"]
@@ -2180,6 +2206,23 @@ def held_of(kernel, target: targets.GpuTarget) -> int | None:
         held = resources.facts()
         registers = held.registers // (resources.thread_share(threads, floor) * threads)
         return max(floor, min(registers, held.resident_blocks, held.resident_threads // threads))
+
+
+def _triton_held(kernel, warps: int, target: targets.GpuTarget) -> int:
+    """The programs a multiprocessor of `target` holds at most of a Pallas Triton launch of `warps` warps a
+    program: within its resident blocks and threads, and its register file at the registers its count
+    finds a thread holding at once (`Launched.live`, in the allocator's steps), which its compile takes at
+    least: Triton's compile chooses its registers, which no parameter states."""
+    threads = warps * inline_work.WARP
+    launched = _LAUNCHED.get(_body(kernel))
+    live = max(launched.live, default=0) if launched is not None else 0
+    with generation.as_target(target):
+        held = resources.facts()
+        fitting = min(held.resident_blocks, held.resident_threads // threads)
+        if not live:
+            return max(1, fitting)
+        registers = -(-live // held.register_step) * held.register_step
+        return max(1, min(fitting, held.registers // (registers * threads)))
 
 
 def resident_at(kernel, planned: int, target: targets.GpuTarget) -> int:
