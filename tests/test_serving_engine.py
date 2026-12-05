@@ -100,7 +100,8 @@ def test_a_reload_of_words_another_form_packed_is_refused_and_keeps_the_served_p
 
     from dew.nn.kernels.formats import NvFp4
 
-    served = NvFp4.quantized(jnp.linspace(-1.0, 1.0, 32 * 16, dtype=jnp.float32).reshape(32, 16))
+    # One whole 256-deep stage, as a packed matrix holds its depth.
+    served = NvFp4.quantized(jnp.linspace(-1.0, 1.0, 256 * 16, dtype=jnp.float32).reshape(256, 16))
     other = dataclasses.replace(served, form=bytes(len(served.form)))
     server = ScoringServer.from_task(Formed("a"), {"w": served})
     with pytest.raises(ValueError):
