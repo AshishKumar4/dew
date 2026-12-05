@@ -274,13 +274,17 @@ def enable_compilation_cache(path: str, *, implicit: bool = False):
 
 
 def _sidecars(path: str) -> str | None:
-    """Where the picks and lowerings of the executable cache at `path` are kept, files of this host's: beside
-    it where it is a directory of this host's, in Dew's local cache directory for a bucket's (gs://,
-    `is_uri`) where this process can keep files there (`_unwritable`), else nowhere (row 15452)."""
-    if not is_uri(path):
-        return path
-    local = _local_cache_dir()
-    return local if _unwritable(local) is None else None
+    """Where the picks and lowerings of the executable cache at `path` are kept, files of this host's
+    (`_sidecar_place`): beside it where it is a directory of this host's, in Dew's local cache directory for
+    a bucket's where this process can keep files there (`_unwritable`), else nowhere (row 15452)."""
+    place = _sidecar_place(path)
+    return place if place == path or _unwritable(place) is None else None
+
+
+def _sidecar_place(path: str) -> str:
+    """The directory of this host's files of the executable cache at `path`: the cache's own where it is a
+    directory of this host's, Dew's local cache directory for a bucket's (gs://, `is_uri`)."""
+    return _local_cache_dir() if is_uri(path) else path
 
 
 type Setting = int | float | str
@@ -420,27 +424,23 @@ def _jaxlib() -> str:
     return importlib.metadata.version('jaxlib')
 
 
-def records_root() -> str | None:
+def records_root() -> str:
     """Where Dew's own records of the executable cache this process compiles to are kept, files of this
-    host's as XLA's picks are (`autotune_dir` of its `_sidecars`): its kernels' measured picks
-    (`kernel_picks_path`), certification's verdicts and derived choices (`dew.nn.kernels.tuning`); None
-    where it keeps none, a bucket's cache on a host that can keep no file of its own. A bucket's URI is
-    JAX's alone to read and write (row 15528: these were made under a `gs:` tree in the working
-    directory)."""
-    local = _sidecars(default_compilation_cache_dir())
-    return None if local is None else autotune_dir(local)
+    host's as XLA's picks are (`autotune_dir` of where its sidecars go, `_sidecar_place`, whether or not
+    this process can write there): its kernels' measured picks (`kernel_picks_path`), certification's
+    verdicts and derived choices (`dew.nn.kernels.tuning`), each read and written where its reader states. A
+    bucket's URI is JAX's alone to read and write (row 15528: these were made under a `gs:` tree in the
+    working directory)."""
+    return autotune_dir(_sidecar_place(default_compilation_cache_dir()))
 
 
-def kernel_picks_path(device_kind: str) -> str | None:
+def kernel_picks_path(device_kind: str) -> str:
     """The file of Dew's kernel configs measured on GPUs of `device_kind`
     (`dew.nn.kernels.tuning`), beside XLA's picks (`records_root`), one file a jax: Pallas lowers a kernel
     in jax, which a release moves without jaxlib, so a store shared by every jax kept each fork's copy of a
-    GPU's picks that every other jax's read parsed (row 3837); None where the cache keeps no records."""
-    root = records_root()
-    if root is None:
-        return None
+    GPU's picks that every other jax's read parsed (row 3837)."""
     name = device_kind.lower().replace(' ', '_').replace('/', '_')
-    return os.path.join(root, 'kernels', f"jax-{jax.__version__}", f"{name}.json")
+    return os.path.join(records_root(), 'kernels', f"jax-{jax.__version__}", f"{name}.json")
 
 
 _CONTEXTS: list = []

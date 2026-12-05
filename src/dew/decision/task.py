@@ -549,7 +549,7 @@ class Decide(SavedRunTask, InItsForm):
                    derives_sharing=False, named_encoder=bundle.named_encoder)
 
     @classmethod
-    def resumed(cls, own: ResumedStep, remat: RematPolicy | None) -> Self:
+    def resumed(cls, own: "ResumedStep", remat: "RematPolicy | None") -> Self:
         """The task a run's own step declares (`_recorded`) over its variables' shapes (`ResumedStep`), every
         component computing as it recorded, its backbone at the layer remat its run configures (`remat`,
         `dew.training.memory.unclimbed`; row 15515: at the rung its planner climbed to, it stated a remat
