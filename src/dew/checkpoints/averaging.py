@@ -37,6 +37,13 @@ class Averaged:
     runs: tuple[tuple[str, int, bool], ...]
 
 
+class NotOneModel(ValueError):
+    """Runs whose weights are not one model's to average, a model soup's refusal (`averaged_pinned`,
+    `dew.decision.Decide.averaged`): another model, other variables, an integer or boolean variable that
+    differs, or a task's other settings, the run and how it differs named. A caller dropping a candidate
+    from a soup catches it alone, no other error taken for it (row 15394)."""
+
+
 def averaged(runs: Sequence[str | os.PathLike[str]], *, step: int | str | None = None,
              ema: bool | None = None, mesh=None, layout=None, trust: Sequence[str] = ()) -> Averaged:
     """The fp32 mean of `runs`' effective weights, each run's at `step`, its latest where None
@@ -59,7 +66,7 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
     one base average. The runs are of one model: their model classes and wrappers, adapters aside, the
     same, their fields that say what it computes the same (`registry.computing_differences`), whatever
     remat, dropout or numerics each trained under, and their trees of the same leaves and shapes; any
-    other run is refused (ValueError), naming it and the fields it differs in. Where
+    other run is refused (`NotOneModel`), naming it and the fields it differs in. Where
     each run started is the caller's to know: runs drawn from other initial weights average to no
     model of either. The mean is elementwise, so each process takes it over the shards it holds, on
     the host in fp32 (`_taken`), one run's shards beside it at a time, a subnormal kept as float64's
@@ -68,7 +75,7 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
     across the runs."""
     if len(runs) < 2:
         raise ValueError(f"an average is of two or more runs, got {len(runs)}")
-    from dew._coordination import agreed
+    from dew._coordination import agreed, from_every_process
     from dew.distributed.host import place_leaf
 
     means: list = []
@@ -89,7 +96,7 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
             continue
         if shape != structure or any(np.shape(leaf) != tuple(held.shape) for held, leaf in zip(
                 means, leaves, strict=True)):
-            raise ValueError(f"the run in {entry[0]} holds other variables than {read[0][0]}")
+            raise NotOneModel(f"the run in {entry[0]} holds other variables than {read[0][0]}")
 
         # Every process places the run's leaves as the first run's before any compares them: a placement
         # is a collective, which no process may be left in because a peer refused. Then a process whose
@@ -99,8 +106,13 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
             leaf = leaves[index]
             if placement is not None and not (isinstance(leaf, jax.Array) and leaf.sharding == placement):
                 leaves[index] = jax.device_put(leaf, placement)
-        agreed(f"averaging {entry[0]}", functools.partial(_taken_in, means, leaves, firsts, count, entry[0],
-                                                          read[0][0]))
+        refused = agreed(f"averaging {entry[0]}", functools.partial(_taken_in, means, leaves, firsts, count,
+                                                                    entry[0], read[0][0]))
+        # A refusal one process's shards found, every process's: each raises it alike (`NotOneModel`), as a
+        # refusal read off the records is raised, where `agreed` would give its peers another error.
+        found = next((said for said in from_every_process(refused) if said is not None), None)
+        if found is not None:
+            raise NotOneModel(found)
         del leaves
         read.append(entry)
     assert structure is not None and model is not None
@@ -123,16 +135,20 @@ def _refuse_another(model: ModelConfig, base: ModelConfig, directory: str, first
                      computing_differences(model.member, model.arguments, base.arguments,
                                            kept=(_records.TRAINS,)).items()]
     if differing:
-        raise ValueError(f"the run in {directory} trains another model than {first}'s, so their weights "
-                         f"are not one model's to average: {'; '.join(differing)}")
+        raise NotOneModel(f"the run in {directory} trains another model than {first}'s, so their weights "
+                          f"are not one model's to average: {'; '.join(differing)}")
 
 
-def _taken_in(means: list, leaves: list, firsts: list, count: int, directory: str, first: str) -> None:
+def _taken_in(means: list, leaves: list, firsts: list, count: int, directory: str, first: str) -> str | None:
     """`means` with the `count`th run's `leaves` taken in (`_mean_of`), each let go in turn, so the run's
-    tree leaves as the mean takes it."""
+    tree leaves as the mean takes it; the refusal its shards found (`NotOneModel`'s words), else None."""
     for index, leaf in enumerate(leaves):
-        means[index] = _mean_of(means[index], _held(leaf, firsts[index]), count, directory, first)
+        try:
+            means[index] = _mean_of(means[index], _held(leaf, firsts[index]), count, directory, first)
+        except NotOneModel as refusal:
+            return str(refusal)
         leaves[index] = None
+    return None
 
 
 def _held(leaf, sharding):
@@ -215,8 +231,8 @@ def _taken(held: np.ndarray, leaf: np.ndarray, count: int, directory: str, first
         return averaged
     if not jnp.issubdtype(held.dtype, jnp.inexact):
         if not np.array_equal(held, leaf):
-            raise ValueError(f"an integer or boolean variable of the run in {directory} differs from "
-                             f"{first}'s, which no mean of their weights reconciles")
+            raise NotOneModel(f"an integer or boolean variable of the run in {directory} differs from "
+                              f"{first}'s, which no mean of their weights reconciles")
         return held
     two = np.float32(2)
     # Each branch is computed whole and the other's lanes discarded: an overflow there is never read.

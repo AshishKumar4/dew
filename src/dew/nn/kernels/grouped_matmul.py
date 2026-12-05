@@ -503,30 +503,41 @@ def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_oper
              joined: jax.Array | None = None, beside: tuple = (), chained: tuple = (), *, out_dtype,
              trans_rhs: bool, hooks: Hooks = NO_HOOKS, interpret: bool, promoted: bool = False,
              dense: bool = False) -> tuple:
-    """The launches, arguments and options of each group's rows of `tokens` times its matrix of `kernel`,
-    both of one dtype, with the template's hooks (`gemm.gemm`). `promoted`,
-    the declared product's (`templates.product.Product`), adds each depth step's partial apart
-    (`exact_sums`); `dense`, one group of every row (a dense product), the plain tiled kernel where Triton
-    runs it; `paired`, a second matrix of `kernel`'s shape multiplied by the same rows (Mosaic GPU's
-    launch alone takes it); `first`, an int32 scalar, the matrix of `kernel`, a stack of more matrices
-    than `sizes` has groups, that the first group reads, group `g` reading `first + g` where it lies (a
-    banked layer's experts, `gemm.gemm`'s `layer`); `gather`, int32 `[rows]`, the rows of `tokens` the
+    """The launches, arguments and options of each group's rows of `tokens` times its matrix of `kernel`, both
+    of one dtype, with the template's hooks (`gemm.gemm`). `promoted`, the declared product's
+    (`templates.product.Product`), adds each depth step's partial apart (`exact_sums`), which an unpromoted
+    fp32 output leaves to its launch (`_summed`); `dense`, one group of every row (a dense product), the plain
+    tiled kernel where Triton runs it; `paired`, a second matrix of `kernel`'s shape multiplied by the same
+    rows (Mosaic GPU's launch alone takes it); `first`, an int32 scalar, the matrix of `kernel`, a stack of
+    more matrices than `sizes` has groups, that the first group reads, group `g` reading `first + g` where it
+    lies (a banked layer's experts, `gemm.gemm`'s `layer`); `gather`, int32 `[rows]`, the rows of `tokens` the
     product's rows are, in order (a mixture of experts' tokens read where they lie, row 1376); `scatter`,
-    int32 `[rows]` a permutation, the output row each product row lands at (its slots written in token
-    order); Mosaic GPU's launch alone takes either; `joined`, rows of `tokens`' shape that `paired` multiplies
-    into the one product (`mosaic_gpu.gmm`'s `joined`: a paired product's input gradient, row 6783);
-    `beside`, matrices of `kernel`'s groups and depth side by side with it, each its own output (Mosaic
-    GPU's launch alone takes them: `mosaic_gpu.gmm`'s `beside`, row 6794); `chained`, further `(rows,
-    matrix)` products summed with it over their contractions joined end to end (Mosaic GPU's launch alone:
-    `mosaic_gpu.gmm`'s `chained`, a multi-matrix input gradient, row 8282)."""
+    int32 `[rows]` a permutation, the output row each product row lands at (its slots written in token order);
+    Mosaic GPU's launch alone takes either; `joined`, rows of `tokens`' shape that `paired` multiplies into
+    the one product (`mosaic_gpu.gmm`'s `joined`: a paired product's input gradient, row 6783); `beside`,
+    matrices of `kernel`'s groups and depth side by side with it, each its own output (Mosaic GPU's launch
+    alone takes them: `mosaic_gpu.gmm`'s `beside`, row 6794); `chained`, further `(rows, matrix)` products
+    summed with it over their contractions joined end to end (Mosaic GPU's launch alone: `mosaic_gpu.gmm`'s
+    `chained`, a multi-matrix input gradient, row 8282)."""
     optional = (paired, first, gather, scatter, joined, tuple(beside) or None,
                 tuple(map(tuple, chained)) if chained else None)
     last = max((place for place, value in enumerate(optional) if value is not None), default=-1)
     arguments = (tokens, kernel, sizes, tuple(prologue_operands), tuple(epilogue_operands),
                  *optional[:last + 1])
     options = {'out_dtype': jnp.dtype(out_dtype).name, 'trans_rhs': trans_rhs, 'hooks': hooks,
-               'interpret': interpret, 'exact_sums': promoted, 'dense': dense}
+               'interpret': interpret, 'exact_sums': _summed(promoted, tokens, out_dtype), 'dense': dense}
     return _GMMS, arguments, options
+
+
+def _summed(promoted: bool, tokens, out_dtype) -> bool | None:
+    """A call's `exact_sums`: True where its product is promoted; None, the launch's own choice
+    (`grouped_launch._GroupedLaunch.sums_exactly`), where it is not and its 16-bit products' sums are an fp32
+    output's, which no 16-bit output's one rounding hides (row 15359); else False."""
+    if promoted:
+        return True
+    if jnp.dtype(tokens.dtype).itemsize == 2 and jnp.dtype(out_dtype) == jnp.float32:
+        return None
+    return False
 
 
 def tgmm_call(tokens, cotangent, sizes, prologue_operands: tuple = (), gather: tuple | None = None, *,
@@ -541,5 +552,5 @@ def tgmm_call(tokens, cotangent, sizes, prologue_operands: tuple = (), gather: t
     arguments = (tokens, cotangent, sizes, tuple(prologue_operands),
                  *(() if gather is None else (tuple(gather),)))
     options = {'out_dtype': jnp.dtype(out_dtype).name, 'hooks': hooks, 'interpret': interpret,
-               'exact_sums': promoted, 'dense': dense}
+               'exact_sums': _summed(promoted, tokens, out_dtype), 'dense': dense}
     return _TGMMS, arguments, options
