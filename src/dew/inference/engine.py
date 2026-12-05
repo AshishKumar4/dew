@@ -77,10 +77,10 @@ def normalized(variables: Variables, source: list) -> Variables:
                              for (_, new), (_, old) in zip(incoming, source, strict=True)])
 
 
-def _plain(tree: object) -> object:
+def _plain(tree: Mapping[str, object]) -> dict[str, object]:
     """`tree` with each mapping a plain dict, a frozen one's and a plain one's nodes alike, every other node
     and leaf as it is (`reloaded`)."""
-    return {key: _plain(value) for key, value in tree.items()} if isinstance(tree, Mapping) else tree
+    return {key: _plain(value) if isinstance(value, Mapping) else value for key, value in tree.items()}
 
 
 def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False) -> Variables:
