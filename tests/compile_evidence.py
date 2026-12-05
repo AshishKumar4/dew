@@ -51,7 +51,9 @@ class Publications:
 
     def put(self, key: str, token: str, body: bytes) -> None:
         try:
-            if artifacts := os.environ.get("ARMADA_ARTIFACTS"):
+            artifacts = os.environ.get("ARMADA_ARTIFACTS")
+            owned_store = os.environ.get("DEW_COMPILE_OUTBOX_STORE")
+            if artifacts and owned_store and owned_store == os.environ.get("DEW_XLA_CACHE_URL"):
                 target = Path(artifacts, "compile-cache-outbox", key)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".new-", delete=False) as tmp:
