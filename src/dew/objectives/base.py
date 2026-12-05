@@ -2079,7 +2079,7 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     def run_tokenizer(self) -> Tokenizer | None:
         """The tokenizer the objective's task encodes text with (its processor's), which a checkpoint holds
-        in the run (`dew.inference.tasks.hold_tokenizer`); None where it has none."""
+        in the run (`dew.inference.tasks.hold_sources`); None where it has none."""
         from dew.inference.tasks import RunProcessor
 
         return self.processor.tokenizer if isinstance(self.processor, RunProcessor) else None

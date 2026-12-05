@@ -375,6 +375,29 @@ class Processor:
     source: SourceReference | None = None
     directory: Path | None = None
     """Where this process reads the files. Only `source` records their identity."""
+    files: Mapping[str, str] | None = None
+    """What its source is, as a run holds it: each of its snapshot's metadata files' hash (`source_files`),
+    stated where its load read them from a run's held copy of them (`dew.decision.task.Decide`)."""
+
+    def source_files(self) -> Mapping[str, str] | None:
+        """What its source is: each file of its snapshot's root a load reads but weights (`METADATA_PATTERNS`,
+        its own code too where it runs it) by its hash, as a run records them to hold them
+        (`dew.inference.tasks.hold_sources`, row 15383); None for a processor that records no source."""
+        if self.files is not None or self.source is None or self.directory is None:
+            return self.files
+        return self._hashed
+
+    @cached_property
+    def _hashed(self) -> Mapping[str, str]:
+        from dew.data.text import pin_files
+        from dew.interop.sources import METADATA_PATTERNS, snapshot
+
+        # Its snapshot's root, whatever folder within it the processor reads (`load_processor`).
+        assert self.source is not None
+        root = snapshot(self.source.name, self.source.revision, weights=False)
+        patterns = (*METADATA_PATTERNS, *(("*.py",) if self.source.remote_code else ()))
+        pinned, _ = pin_files(str(root), patterns)
+        return {str(path): str(digest) for path, digest in _records.record(pinned["files"], "files").items()}
 
     @cached_property
     def _media_reference(self) -> HostProcessor:

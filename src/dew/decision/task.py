@@ -350,6 +350,11 @@ class DecideSettings:
     """The context's condition where the run configured its encoder (`DecisionModel.context`), as any
     condition records (`dew.registry.to_record`), rebuilt over the run's `context` weights
     (`Condition.bound`); None, the backbone's own (`context_encoder`)."""
+    processor_files: Mapping[str, str] | None = field(default=None, metadata={_records.ADDED: True})
+    """What the media processor's source is: each of its metadata files' hash
+    (`dew.interop.processors.Processor.source_files`), which the run holds a copy of
+    (`dew.inference.tasks.hold_sources`) and a load reads, its source gone (row 15383); None where the run
+    records no processor, or recorded none of its files, as runs before it did."""
 
 
 CALIBRATIONS = "calibrations"
@@ -542,16 +547,16 @@ class Decide(SavedRunTask, InItsForm):
                    derives_sharing=False, named_encoder=bundle.named_encoder)
 
     @classmethod
-    def resumed(cls, run: SavedRun, dtype: DTypeLike | None) -> Self:
+    def resumed(cls, run: SavedRun) -> Self:
         """The task a run's own step declares (`_recorded`) over its variables' shapes
-        (`SavedRun.stored_shapes`): what a decision run resuming from that step trains (`DecisionObjective`'s
-        backbone), the source it started from neither read nor exported (row 15383), its tokenizer the copy
-        the run holds."""
+        (`SavedRun.stored_shapes`), every component computing as it recorded: what a decision run resuming
+        from that step trains (`DecisionObjective`'s backbone), the source it started from neither read nor
+        exported (row 15383), its tokenizer and media processor the copies the run holds."""
         from dew.inference.tasks import saved_model
 
-        backbone = saved_model(run.record, dtype).build()
+        backbone = saved_model(run.record, None).build()
         return cls._recorded(run.directory, run.record, backbone, run.stored_shapes(),
-                             Weights(run.step, ema=False), dtype)
+                             Weights(run.step, ema=False), None)
 
     @classmethod
     def _recorded(cls, directory: str, record: Mapping[str, object], backbone, variables: Variables,
@@ -560,7 +565,6 @@ class Decide(SavedRunTask, InItsForm):
         its head, layout, tokenizer, special tokens and processor as the run recorded them."""
         from dew.data.text import tokenizer_for
         from dew.inference.tasks import saved_settings
-        from dew.interop.pretrained import load_processor
 
         settings = saved_settings(record, DecideSettings)
         width, head_dtype = DecisionModel.head_size(backbone)
@@ -576,7 +580,7 @@ class Decide(SavedRunTask, InItsForm):
                               settings.context_encoder, context)
         if settings.tokenizer is None:
             raise ValueError("the run records no tokenizer to lay its rows out with")
-        processor = None if settings.processor is None else load_processor(settings.processor, backbone)
+        processor = None if settings.processor is None else _held_processor(directory, settings, backbone)
         # Its passes pad to the options the run trained at, so a server compiles their programs up front.
         budget = Budget(options=settings.options)
         # Its rows laid out as the run recorded them, served as any task serves (`derives_sharing`): a layout
@@ -1944,6 +1948,26 @@ def _context_part(model: DecisionModel, variables: Variables) -> dict[str, Varia
     beside the backbone's and the head's; none for the backbone's own."""
 
     return {} if model.context is None else {"context": part(variables, "context")}
+
+
+def _held_processor(directory: str, settings: DecideSettings, backbone) -> Processor | None:
+    """The media processor a run in `directory` records (`DecideSettings.processor`), read from the copy of
+    its source's files the run holds (`processor_files`, `dew.data.text.held_copy`) where it holds one, its
+    source its record's, whatever host and whether or not that source stands (row 15383); else from its
+    source (`load_processor`)."""
+    from dew.data.text import held_copy
+    from dew.interop.pretrained import load_processor
+    from dew.registry import trust_sources, trusts_source
+
+    source = settings.processor
+    assert source is not None
+    copied = None if settings.processor_files is None else held_copy(directory, settings.processor_files)
+    if copied is None:
+        return load_processor(source, backbone)
+    if source.remote_code and trusts_source(source.name):
+        trust_sources((copied,))
+    loaded = load_processor(replace(source, name=copied, revision=None), backbone)
+    return None if loaded is None else replace(loaded, source=source, files=settings.processor_files)
 
 
 def trained_tree(model: DecisionModel, variables: Variables) -> Variables:

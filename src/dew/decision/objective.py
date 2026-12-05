@@ -977,7 +977,9 @@ class DecisionObjective(Objective[Ratio | Weighted]):
             self.options,
             recorded_files(RunProcessor(self.tokenizer)),
             None if self.model.context is None else record(to_record(self.model.context, Condition),
-                                                           "context condition"))
+                                                           "context condition"),
+            None if self.image_processor is None or self.image_processor.directory is None
+            else self.image_processor.source_files())
 
     def recorded_model(self) -> nn.Module:
         """The backbone; the head is a task setting of its own."""

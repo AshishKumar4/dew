@@ -18,9 +18,9 @@ same rules as a site that does them itself, and refuses what the pool does not h
 
 LATER = "DEW_CHECK1_LATER"
 """A judge's file to write where its judgement needs the units its pool does not hold yet, from the first
-it does not on (`map_judge.ask_later`): the plan marks a check-1 site's second-stage map tasks later, which
-armada runs only where the judge's first judgement asks for them, and the judge then judges again over all
-its map tasks."""
+it does not on (`map_judge.ask_later`), to its next look: the plan marks a check-1 site's map tasks past its
+first wave later by their wave (tools/armada/costs.py's `waves_of`), each of which armada runs only where the
+judge asks for it past the waves before, and the judge then judges again over every wave drawn."""
 
 CENSUS = "DEW_GATE_CENSUS"
 """The environment variable whose being set runs check 1's arms with YNNPACK's fusions on (no WITHOUT_YNN,
@@ -29,8 +29,9 @@ queue's census run), each red it finds filed and judged Dew's or XLA:CPU's (row 
 docs/design/testing.md, "the YNNPACK switch")."""
 
 STAGES = "DEW_CHECK1_STAGES"
-"""The file check 1 appends each judgement it completes to, its stage among it (`check1_judge._logged`),
-which the plan reads to draw a site's later map tasks in its first wave."""
+"""The file check 1 appends each judgement it completes to, its stage and look among it
+(`check1_judge._logged`), whose latest look the plan's next first wave draws to (tools/armada's
+`stopped`)."""
 
 QUALIFY = "DEW_CHECK1_QUALIFY"
 """The environment variable that makes each check-1 site size itself before its verdict
