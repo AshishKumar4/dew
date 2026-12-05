@@ -1352,7 +1352,7 @@ if __name__ == "__main__":
     main()
 ```
 
-Launch it from the first host. `dew launch` uses ssh to start one process per GPU on each host (four in all) and gives each process its GPU, the coordinator address, the process count and its rank. The remote shell does not read a login profile, so give the interpreter's absolute path:
+Launch it from the first host. `dew launch` uses ssh to start one process on each host, which drives both of the host's GPUs, and gives each process the coordinator address, the process count and its rank (`--processes-per-host 2` would start a process per GPU instead). The remote shell does not read a login profile, so give the interpreter's absolute path:
 
 ```bash
 dew launch --hosts 10.0.0.1,10.0.0.2 \
