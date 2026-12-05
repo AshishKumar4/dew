@@ -23,7 +23,7 @@ from jax.extend import core as jcore
 from jax.extend.core import primitives
 
 from dew.algebra import terms
-from dew.algebra.forms import aval, softmax_stopped
+from dew.algebra.forms import aval, softmax_stopped, typed
 from dew.nn.derivative_kinds import marked_call_p, stated_operation
 from dew.nn.programs import SCALAR_FOLDED, called, entrywise, host_evaluated, live, on_host, own_preset
 
@@ -37,7 +37,7 @@ def canonical(closed: jcore.Jaxpr) -> jcore.Jaxpr:
     the same booleans), and each equation that repeats another's primitive, parameters and operands, and
     holds no effect, read as that one."""
     flat = jax.make_jaxpr(functools.partial(_evaluated, closed.jaxpr, closed.consts))(
-        *(jax.ShapeDtypeStruct(aval(var).shape, aval(var).dtype) for var in closed.jaxpr.invars))
+        *(typed(var) for var in closed.jaxpr.invars))
     jaxpr = flat.jaxpr
     # A typed PRNG key stays the key it is: NumPy holds none (`terms.typed_key`).
     local: dict[jcore.Var, jcore.Var | jcore.Literal] = {

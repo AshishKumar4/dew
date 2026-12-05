@@ -155,6 +155,14 @@ def aval(atom) -> ShapedArray:
     return atom.aval
 
 
+def typed(atom) -> jax.ShapeDtypeStruct:
+    """An atom's array type as an operand a program is traced at again: its shape, its dtype and its sharding,
+    so a region read under an Explicit mesh traces as it was typed (a dot's batch axes sharded alike on both
+    operands, where one input traced unsharded met a value the region resharded)."""
+    held = aval(atom)
+    return jax.ShapeDtypeStruct(held.shape, held.dtype, sharding=held.sharding)
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class WalkLaw(Protected):
     """A protected floating implementation whose walk uses a law under a proved weight domain.
