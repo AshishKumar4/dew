@@ -247,7 +247,8 @@ def test_a_site_past_the_floor_plans_its_later_draws_by_waves_of_its_looks_and_i
     assert ci.costs.waves_of(mark) == [(0, 64), (64, 128), (128, 256), (256, 640)]
     assert ci.costs.waves_of(mark, 256) == [(0, 256), (256, 384), (384, 512), (512, 640)]
     assert ci.costs.waves_of(mark, 640) == [(0, 640)]
-    wide = ci.costs.Mark(units=staged_units(512), per_task=64, line=2, timed=512, check1=True, looks=looks(512))
+    wide = ci.costs.Mark(units=staged_units(512), per_task=64, line=2, timed=512, check1=True,
+                         looks=looks(512))
     assert ci.costs.waves_of(wide) == [(0, 64), (64, 128), (128, 512), (512, 2560)]
     spans = [(entry["split"], entry.get("later")) for entry in ci.plan(30.0, {})
              if entry["python"] == "3.12" and ".draws-" in entry["split"]]

@@ -377,7 +377,8 @@ def waves_of(mark: Mark, stop: int = 0) -> list[tuple[int, int]]:
         held = {look for look in (mark.timed, mark.units) if look in later}
         free = [look for look in later if look not in held][:LATER_ROUNDS - len(held)]
         later = sorted({*held, *free})
-    return list(zip([0, first, *later[:-1]], [first, *later], strict=True))
+    ends = [first, *later]
+    return list(zip([0, *ends[:-1]], ends, strict=True))
 
 
 def wave_of(mark: Mark, start: int, stop: int = 0) -> int:
