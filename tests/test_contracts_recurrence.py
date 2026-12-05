@@ -881,16 +881,20 @@ def test_the_delta_rule_ports_hold_their_orders(per_key, edge, taken):
     (`recurrence_chunk.chunk_gated_delta_rule`), whose products' wrapper takes every order through the
     portable math (`_per_product`, row 2655), from a zero memory: each order of `taken`'s set finite
     wherever float64 is a normal float32 and the delta rule a token at a time is (`plain_delta_rule`, in
-    float64 the truth), at queries, keys and values whose products near float32's least normal. One head of
-    one chunk at the ports' blocks (fla's BK = BV = BT = 64): the orders' route is the call's whatever its
-    heads, and two heads interpreted each cell's ported kernels twice (545 recorded s over the 32 cells)."""
+    float64 the truth), at queries, keys and values whose products near float32's least normal. One chunk at
+    the ports' blocks (fla's BK = BV = BT = 64), the gated delta rule's of one head: the orders' route is the
+    call's whatever its heads, two interpreting each cell's ported kernels twice (545 recorded s over the 32
+    cells); Kimi's two, whose vjp on the mesh check 1 left unresolved within 512 seeds at one."""
+    heads = 2 if per_key else 1
+
     def draw(seed, scale):
         (query, key, value, g, beta, _), direction, _ = delta_rule_draw(
-            2661 + per_key, seed, scale, key_heads=1, value_heads=1, width=64, length=64, per_key=per_key)
+            2661 + per_key, seed, scale, key_heads=heads, value_heads=heads, width=64, length=64,
+            per_key=per_key)
         cotangent = normal_draw(draw_stream(2661 + per_key, seed, 3, fixture=2663), value.shape)[0]
         return (query, key, value, g, beta), direction[:5], cotangent
 
-    memory = jnp.zeros((1, 1, 64, 64), jnp.float32)
+    memory = jnp.zeros((1, heads, 64, 64), jnp.float32)
 
     def ported(*operands):
         with generation.chosen(gated_delta_rule="fla"):
