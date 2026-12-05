@@ -38,6 +38,7 @@ from dew.optim import (
     AdamW,
     Cosine,
     Muon,
+    MuonClip,
     Optax,
     OptimConfig,
     OptimizerSpec,
@@ -430,9 +431,11 @@ WHOLE = {"lamb": lambda: optax.lamb(1e-3), "adafactor": lambda: optax.adafactor(
          # A loop over a stack that carries across its rows, acts beside its results, or takes no step.
          "carried-across-rows": carried_across_rows, "mapped-beside-a-callback": mapped_beside_a_callback,
          "called-beside": called_beside, "called-on-a-layer": called_on_a_layer,
-         # The same build wrapped by a transformation of optax's own, which states none of it.
-         "muon-built-wrapped": lambda: optax.chain(OptimConfig(optimizer=Muon(), lr=1e-3).build(8),
-                                                   optax.scale(1.0)),
+         # A layer-wise build wrapped by a transformation of optax's own, which states none of it, so its
+         # update is read, not trusted (`dew.optim.layerwise`): MuonClip's, whose QK-Clip reads the forward's
+         # maxima, which no reading of its update takes as its layers'.
+         "muonclip-built-wrapped": lambda: optax.chain(OptimConfig(optimizer=MuonClip(), lr=1e-3).build(8),
+                                                       optax.scale(1.0)),
          # A layer-wise spec's build split into groups by the layers' own paths, which label a stack's
          # layers apart: its update one rule a group, plain SGD's, which holds no state (train 1504's F1:
          # trusted, it crashed at its first commit).
@@ -676,7 +679,11 @@ STAGE_LOCAL = {"adam": lambda: optax.adam(1e-3), "sgd-momentum": lambda: optax.s
                "mapped-two-rows-a-step": functools.partial(mapped_by_row, batch_size=2),
                # A config's Muon built before the trainer is handed it, read as its config is (Main's
                # ruling on row 14192: kept whole, its scan stacking its runs within each step).
-               "muon-built": lambda: OptimConfig(optimizer=Muon(), lr=1e-3).build(8)}
+               "muon-built": lambda: OptimConfig(optimizer=Muon(), lr=1e-3).build(8),
+               # The same build wrapped by optax's own transformation, which states none of it: read, its
+               # Newton-Schulz joining and cutting one replica's stacks along their rows (row 15433).
+               "muon-built-wrapped": lambda: optax.chain(OptimConfig(optimizer=Muon(), lr=1e-3).build(8),
+                                                         optax.scale(1.0))}
 
 """Transformations whose update reads each stored layer of a stacked leaf by the same expression of that
 layer's entries as over the stored layers (`whole_reading`): each run stays stage-local."""
@@ -707,7 +714,8 @@ def test_a_transform_that_may_read_a_leaf_whole_keeps_every_layer_whole_and_trai
         uneven = decoder(num_layers=6, kv_shared_layers=(4, 5))
         assert saving(functools.partial(trainer, uneven, optax.adam(1e-3), STAGED, 8, ema=None)) > 0
         return
-    model, local = decoder(), name in STAGE_LOCAL
+    # QK-Clip on a decoder whose queries and keys no norm divides, which it refuses otherwise.
+    model, local = decoder(**({"qk_norm": False} if name.startswith("muonclip") else {})), name in STAGE_LOCAL
     given = (STAGE_LOCAL if local else WHOLE)[name]()
     saved = saving(functools.partial(trainer, model, given, STAGED, 8, ema=None))
     run = trainer(model, given, STAGED, 8, ema=None)
