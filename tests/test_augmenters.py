@@ -16,16 +16,13 @@ import random
 import cv2
 import numpy as np
 import pytest
-from data_support import CAPTION_TEMPLATES, FLIP_JITTER, keep_captions, parse_grain_flags
+from data_support import CAPTION_TEMPLATES, FLIP_JITTER, keep_captions
 
 from dew.data import Loading, Memory, images, presets
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
 from dew.data.images import EncodeCaptions
 from dew.data.sources.codec import pack_dict_of_byte_arrays, unpack_dict_of_byte_arrays
-
-parse_grain_flags()
-
 
 LABELS = ("pink rose", "yellow tulip", "white lily", "blue orchid")
 SCALE = 48

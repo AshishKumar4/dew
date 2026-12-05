@@ -11,7 +11,6 @@ import time
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Protocol
 
-import flax.linen as nn
 import jax
 
 from dew._records import JSON
@@ -20,6 +19,7 @@ from dew.data.dataset import DataPartition, Loader
 from dew.data.handed import Handed
 from dew.data.pipeline import Dataset, ObjectiveData
 from dew.data.plan import DataResume, PlanChanged
+from dew.mesh import bound_rules
 from dew.telemetry.instrumentation import count_compilation_cache
 from dew.training._fit import data_resumed
 from dew.training.budget import Horizon, run_steps, run_tokens
@@ -156,7 +156,7 @@ def resume_admitted[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", loader
         return saved
 
     # The shares fit reads by, its layout placing the rows, the saved one's among them.
-    with nn.logical_axis_rules(trainer.layout.axis_rules):
+    with bound_rules(trainer.layout.axis_rules):
         data_resumed(loader, trainer._stream_partition(), position, resume=trainer.data_resume, step=step)
     return read[0]
 

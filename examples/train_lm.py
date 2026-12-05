@@ -28,7 +28,7 @@ from dew.nn.backbones import CausalTransformer
 from dew.objectives.lm import LMObjective, Samples
 from dew.optim import OptimConfig
 from dew.sampling import Sampling
-from dew.training import Checkpoints, Trainer
+from dew.training import Checkpoints, Trainer, prepare_process
 
 
 @dataclass
@@ -87,4 +87,6 @@ def main(config: Config):
 
 
 if __name__ == "__main__":
+    # Before the first JAX computation, so the run holds 95% of each GPU (`dew.training.prepare_process`).
+    prepare_process()
     main(tyro.cli(Config))

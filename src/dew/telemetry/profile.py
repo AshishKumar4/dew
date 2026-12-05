@@ -124,16 +124,17 @@ class CaptureOptions:
     python_tracer_level: int = 0
     activity_cap: int = ACTIVITY_CAP
 
-    def profile_options(self) -> jax.profiler.ProfileOptions:
-        """JAX's options for a capture of these (`jax.profiler.start_trace`'s `profiler_options`)."""
+    def profile_options(self, *, hlo: bool = True) -> jax.profiler.ProfileOptions:
+        """JAX's options for a capture of these (`jax.profiler.start_trace`'s `profiler_options`), the HLO
+        of every live executable exported beside the trace where `hlo` asks it: XProf's reports attribute
+        device time to HLO by it, and a profile-guided compile reads its modules. A capture read for its
+        trace alone exports none (a run's own window, `dew.training.profiling.owned_capture`; row 15450):
+        it cost 0.95 s and 3.4 MB for a 4-layer decoder's fit that had evaluated and sampled first (RTX
+        4080), and 400 unrelated compiled programs made a CPU capture of small work take 15 s and 75 MB."""
         options = jax.profiler.ProfileOptions()
         options.host_tracer_level = self.host_tracer_level
         options.python_tracer_level = self.python_tracer_level
-        # Exporting every live executable's HLO cost 0.95 s and 3.4 MB for a
-        # 4-layer decoder's fit that had evaluated and sampled first (RTX 4080).
-        # 400 unrelated compiled programs made a CPU capture of small work take
-        # 15 s and 75 MB.
-        options.enable_hlo_proto = True
+        options.enable_hlo_proto = hlo
         if jax.default_backend() == "tpu":
             options.advanced_configuration = {"tpu_trace_mode": "TRACE_COMPUTE_AND_SYNC"}
         elif jax.default_backend() == "gpu":
@@ -572,14 +573,14 @@ def exporting(capture: str, metadata: dict[str, JSON]) -> None:
 
 
 def region(name: str) -> AbstractContextManager[None]:
-    """Return a context manager that marks a named span in the running
-    capture, or does nothing when no capture is running.
+    """Return a context manager that marks a named span in any running capture, Dew's or one JAX opened
+    (`jax.profiler.trace`, a profiling server's), and costs a check where none runs (row 15459: only Dew's
+    were marked).
 
     The call site does not need to know whether a profiler is running or
     which one; `with region("input.wait"):` reads the same either way.
     """
-    active = active_profile()
-    return nullcontext() if active is None else active.region(name)
+    return jax.profiler.TraceAnnotation(name)
 
 
 __all__ = ["Profiler", "region"]

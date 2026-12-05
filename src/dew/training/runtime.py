@@ -184,8 +184,9 @@ def pooled(*, joins: bool) -> None:
     if backend_open():
         if pool_statement()["source"] == "jax":
             _log.warning("JAX's backend opened before Dew sized its GPU pool, so this run's plans are held "
-                         "to JAX's 75%% of each GPU; import dew before any JAX computation, or set %s=%s "
-                         "before the process starts, for Dew's", FRACTIONS[1], DEW_SHARE)
+                         "to JAX's 75%% of each GPU; call dew.training.prepare_process() before the "
+                         "process's first JAX computation (a key, a model's init), or set %s=%s before it "
+                         "starts, for Dew's", FRACTIONS[1], DEW_SHARE)
         return
     preallocate_gpu_pool()
     if not joins:

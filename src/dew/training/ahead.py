@@ -1260,11 +1260,10 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
     # the first batch its own reader delivers (`phase_batch`). A phase's step is planned afresh at the split
     # the run was given, as its run plans it at its boundary; the evaluations' programs compile with the
     # first step's.
-    from flax import linen as nn
-
+    from dew.mesh import bound_rules
     from dew.training.phase_passes import phase_of
 
-    with nn.logical_axis_rules(trainer.layout.axis_rules):
+    with bound_rules(trainer.layout.axis_rules):
         partition = trainer._stream_partition()
     if target.phases:
         phased: Iterable[tuple[int, Batch | None]] = ((phase, phase_batch(loader, partition, phase))
@@ -1334,9 +1333,8 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
     (`Trainer.validate`). A run its checkpoint completes has no step to take, and is refused. What a step
     compiled ahead (`AheadTarget.compiled`) and an offline view of a run (`dew.config.RunConfig.viewed`)
     start from."""
-    from flax import linen as nn
-
     from dew.data.dataset import DataPartition
+    from dew.mesh import bound_rules
     from dew.training._fit import committed_place, first_batch, resumed_first
     from dew.training.interval import committed_tokens
     from dew.training.startup import resumed_step
@@ -1349,7 +1347,7 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
                          "step to take")
     # The shares fit reads by, its layout placing the rows, the saved one's among them, read on from or
     # started again as the run's data resume decides (`Trainer.data_resume`, `data_resumed`).
-    with nn.logical_axis_rules(trainer.layout.axis_rules):
+    with bound_rules(trainer.layout.axis_rules):
         partition = trainer._stream_partition()
         if checkpoints is None or resumed is None:
             batch = first_batch(loader, partition)
