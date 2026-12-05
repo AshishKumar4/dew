@@ -75,18 +75,13 @@ def test_required_prepare_seals_its_baseline_and_pointer_locally_before_a_result
     sha = commit(tmp_path, "required prepare source")
     ci.run_keys.head_commit.cache_clear()
     ran = {"exitCode": 0, "unprepared": ["a"], "unprepared_cells": [["test", "where", "why"]]}
-    artifacts = tmp_path / "artifacts"
-    artifacts.mkdir(exist_ok=True)
-    monkeypatch.setenv("ARMADA_ARTIFACTS", str(artifacts))
     monkeypatch.setenv("DEW_XLA_CACHE_URL", url)
     monkeypatch.delenv("DEW_REQUIRED_OUTBOX_STORE", raising=False)
     assert not ci.run_keys.baselined("3.12", name, held, ran)
     monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", url)
     assert ci.run_keys.baselined("3.12", name, held, ran, green="a" * 64)
-    sealed, = (artifacts / "required-baselines").glob("*.json")
-    request = json.loads(sealed.read_bytes())
-    assert request == {"key": ci.baseline_key(sha, "3.12", name, held),
-                       "baseline": {k: ran[k] for k in ("unprepared", "unprepared_cells")}, "green": "a" * 64}
+    assert ran["prepare_publication"] == {"key": ci.baseline_key(sha, "3.12", name, held), "green": "a" * 64}
+    assert ran["unprepared_cells"] == [["test", "where", "why"]]
     assert not stored and not requests
 
 
