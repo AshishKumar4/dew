@@ -1379,11 +1379,10 @@ class Checkpoints:
 
     def _hold(self, artifact: JSON, tokenizer: Tokenizer | None) -> None:
         """The run holding `tokenizer`, where given, as `artifact`, a step's inference declaration, states
-        it (`dew.inference.tasks.hold_tokenizer`)."""
-        if tokenizer is not None:
-            from dew.inference.tasks import hold_tokenizer
+        it, and each other source it records the files of (`dew.inference.tasks.hold_sources`)."""
+        from dew.inference.tasks import hold_sources
 
-            hold_tokenizer(artifact, self.directory, tokenizer)
+        hold_sources(artifact, self.directory, tokenizer)
 
     def save(
         self,
@@ -1405,7 +1404,7 @@ class Checkpoints:
         """Write `state` under `step`, asynchronously, a train state with its rollout's tree of arrays where
         it holds one (`rollout`), which `rollout_state` reads back, and the run holding `tokenizer`, where
         given, the one the step's inference declaration (`artifact`) states the files of, before the step is
-        written (`dew.inference.tasks.hold_tokenizer`): a committed step's tokenizer is in its run. A run's
+        written (`dew.inference.tasks.hold_sources`): a committed step's tokenizer is in its run. A run's
         trainer states how it laid the state out (`_Laid`): a pipeline's rows held apart are written each
         array on part of the pool by the processes holding it, each leaf one global array placed alike on
         every process, never a value each process holds of its own under one name, which Orbax refuses as
