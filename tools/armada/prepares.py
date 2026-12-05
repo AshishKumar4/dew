@@ -220,9 +220,9 @@ def collected_variants(python: str, files: Sequence[str]) -> dict[str, dict[str,
                os.environ.get("PYTHONPATH", ""))), "DEW_PREPARE_COLLECTION": str(result)}
         proc = subprocess.run([f".venv-{python}/bin/python", "-m", "pytest", "--collect-only", "-q", "-p", "prepares",
                         "-m", "gpu and not network and not check1_shards and not shards", *files],
-                       env=env, stdout=subprocess.DEVNULL)
+                       env=env, capture_output=True, text=True)
         if proc.returncode not in (0, 5):
-            raise subprocess.CalledProcessError(proc.returncode, proc.args)
+            raise RuntimeError(f"GPU prepare collection failed:\n{proc.stdout[-6000:]}\n{proc.stderr[-2000:]}")
         return json.loads(result.read_text())
 
 
