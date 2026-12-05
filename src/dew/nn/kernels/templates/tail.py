@@ -104,6 +104,7 @@ class Traffic:
         return self.step_seconds * cost.spread(programs, self.multiprocessors)
 
 
+@functools.lru_cache(maxsize=4096)
 def balanced(tiles: int, steps: int, programs: int, traffic: Traffic, *, handoff_steps: float,
              scoped: bool, partial_bytes: int) -> Tail | None:
     """A dense product's tail (`Tail`) where balancing its last wave is faster than walking it, each priced
@@ -135,7 +136,7 @@ def balanced(tiles: int, steps: int, programs: int, traffic: Traffic, *, handoff
     drift = _drift(waves, steps, programs, traffic) if scoped else 0.0
 
     def shared(candidate: Tail) -> float:
-        return (_rounds(candidate, rows, columns, traffic) + handoff_steps * traffic.step_seconds
+        return (_rounds(candidate, tiles, programs, traffic) + handoff_steps * traffic.step_seconds
                 + 2 * candidate.partials() * partial_bytes / traffic.bandwidth + drift)
 
     # The cheapest, the first of equal prices (stream-K's), each priced once.
@@ -153,18 +154,28 @@ def _partitions(tail: int, steps: int, programs: int) -> tuple[int, ...]:
                                 *(tail * split for split in range(2, min(programs // tail, steps) + 1)))))
 
 
+@functools.lru_cache(maxsize=4096)
 def _drift(waves: int, steps: int, programs: int, traffic: Traffic) -> float:
     """The seconds a scoped family's whole waves take more launched persistent than as blocks: each wave
     past the first its `programs` walking `steps` with every block its own (the L2 holding fewer rounds
-    than its steps: their shared blocks drifted out) where walked as blocks they share them (`_walked`)."""
+    than its steps: their shared blocks drifted out) where walked as blocks they share them (`_walked`),
+    every wave read at once and their excesses added in wave order."""
     asked = programs * (traffic.row_bytes + traffic.column_bytes)
     window = 0 if traffic.l2_bytes is None else traffic.l2_bytes // asked
     if waves <= 1 or steps <= window:
         return 0.0
     drifted = steps * max(traffic.issued(programs), asked / traffic.bandwidth)
-    return sum(max(0.0, drifted - _walked(steps, *snaked(np.arange(wave * programs, (wave + 1) * programs),
-                                                            traffic.grid, 1, traffic.band), traffic))
-               for wave in range(1, waves))
+    rows, columns = (lines.reshape(waves - 1, programs) for lines in snaked(
+        np.arange(programs, waves * programs), traffic.grid, 1, traffic.band))
+    read = _distinct(rows) * traffic.row_bytes + _distinct(columns) * traffic.column_bytes
+    walked = steps * np.maximum(traffic.issued(programs), read / traffic.bandwidth)
+    return sum(np.maximum(0.0, drifted - walked).tolist())
+
+
+def _distinct(lines: np.ndarray) -> np.ndarray:
+    """Each row of `lines`' count of distinct values."""
+    ordered = np.sort(lines, axis=1)
+    return 1 + np.count_nonzero(ordered[:, 1:] != ordered[:, :-1], axis=1)
 
 
 def snaked(index: np.ndarray, shape: tuple[int, int], minor_dim: int,
@@ -188,7 +199,8 @@ def _walked(steps: int, rows: np.ndarray, columns: np.ndarray, traffic: Traffic)
     return steps * max(traffic.issued(len(rows)), read / traffic.bandwidth)
 
 
-def _rounds(tail: Tail, rows: np.ndarray, columns: np.ndarray, traffic: Traffic) -> float:
+@functools.lru_cache(maxsize=4096)
+def _rounds(tail: Tail, tiles: int, programs: int, traffic: Traffic) -> float:
     """The seconds a balanced tail's rounds take: in each, every program walks the next step of its range
     (tile `iteration // steps`, step `iteration % steps`), reading its tile's row and column blocks at that
     step; a block missed where no program read it within the rounds the L2 holds (a round asks at most
@@ -196,7 +208,12 @@ def _rounds(tail: Tail, rows: np.ndarray, columns: np.ndarray, traffic: Traffic)
     line's (a tile row's or column's) at a step, so its reads are those of the line's tiles at that step:
     each line's tiles' turns, a column a step, sorted down the tiles, are every block's reads in order (a
     lexsort of every iteration by block and turn took an A100's 8192 x 25600 -> 5120 input gradient's
-    derivation 8.2 of its 9.7 seconds, row 15136)."""
+    derivation 8.2 of its 9.7 seconds, row 15136); every line's blocks are sorted at once, by line and then
+    by turn down each step's column. The tail is the last `tiles` mod `programs` of `tiles` in the snake. A
+    derivation prices a tail again for many of its candidates, so each is priced once (`lru_cache`, as
+    `balanced` and `_drift` are): an A100 scoreboard's routes priced 38118 tails, 16874 distinct, in 48 of
+    their 72 seconds."""
+    rows, columns = snaked(np.arange(tail.waves * programs, tiles), traffic.grid, 1, traffic.band)
     bounds = tail.bounds()
     program = np.repeat(np.arange(tail.partitions), np.diff(bounds))
     turn = np.arange(tail.iterations) - bounds[program]
@@ -206,12 +223,16 @@ def _rounds(tail: Tail, rows: np.ndarray, columns: np.ndarray, traffic: Traffic)
     rounds = int(turn.max()) + 1
     missed = np.zeros(rounds)
     for lines, size in ((rows, traffic.row_bytes), (columns, traffic.column_bytes)):
-        for line in np.unique(lines):
-            read = np.sort(turns[lines == line], axis=0)
-            # A block's first read misses, and one after a gap longer than the L2 holds.
-            first = np.ones(read.shape, dtype=bool)
-            first[1:] = read[1:] - read[:-1] > window
-            missed += np.bincount(read[first], minlength=rounds) * size
+        # Each tile's line by its rank, the tiles in line order: each step's column sorted by line, then turn.
+        line = np.unique(lines, return_inverse=True)[1]
+        order = np.argsort(line, kind="stable")
+        grouped = line[order][:, None]
+        read = np.sort(grouped * rounds + turns[order], axis=0) - grouped * rounds
+        # A block's first read misses (a line's first in each column), and one after a gap longer than the
+        # L2 holds.
+        first = np.ones(read.shape, dtype=bool)
+        first[1:] = (grouped[1:] != grouped[:-1]) | (read[1:] - read[:-1] > window)
+        missed += np.bincount(read[first], minlength=rounds) * size
     active = np.bincount(turn, minlength=rounds)
     issued = traffic.step_seconds * cost.spread(active, traffic.multiprocessors)
     return float(np.maximum(issued, missed / traffic.bandwidth).sum())
