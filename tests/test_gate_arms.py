@@ -143,3 +143,35 @@ def test_a_sites_prepare_draws_each_of_its_seeds_once(tmp_path):
     counts = collections.Counter(drawn)
     assert {seed: count for seed, count in counts.items() if seed} == dict.fromkeys(
         range(1, staged_units(8)), 1), counts
+
+
+def test_sites_sharing_their_programs_compile_each_once_in_a_gpu_parts_prepare(tmp_path, monkeypatch):
+    """Two check-1 sites of a GPU tier part's prepare whose arms and truth lower to one program each (a
+    family's regimes sharing their arms at one shape, each regime's site its own functions) compile each
+    program once (`report.compiled_once`): the second site compiles nothing, its programs the first's
+    executables. JAX keys a compile by its jitted function, so each site compiled every program again (a
+    recurrence family's prepare: six of each nine programs alike, about 800 of its 1,300 compile-CPU-s)."""
+    import model_flows
+    import tier_wire
+    from generation_support import node_target, node_topology
+    from truths_ahead import prepared
+
+    from dew.telemetry.compiles import Compiles
+
+    monkeypatch.setenv(model_flows.TOPOLOGY, str(node_topology(tmp_path / "topology.bin", gpu="sm90")))
+    monkeypatch.setenv(tier_wire.PREPARE, "1")
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.standard_normal((4, 8)), jnp.float32),
+                jnp.asarray(rng.standard_normal((8, 3)), jnp.float32))
+
+    def site(label: str) -> list:
+        # Each site its own functions, alike: a regime's arms as the site's wrappers make them.
+        with Compiles(None) as compiles:
+            assert_as_exact(lambda x, w: x @ w, without_ynn(lambda x, w: x @ w), draw, label, seeds=8)
+        return [program for program in compiles.programs if program.kind == "compiled"]
+
+    with prepared(tmp_path / "store", stamp="a", target=node_target()):
+        first, second = site("a product, one regime"), site("a product, another regime")
+    assert first and not second, (first, second)
