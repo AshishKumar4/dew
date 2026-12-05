@@ -865,3 +865,25 @@ def test_an_arm_a_site_builds_again_for_each_label_compiles_once():
     finally:
         monitoring.unregister_event_duration_listener(listen)
     assert counts == [["ours", "reference"], [], ["ours", "reference"]], counts
+
+
+def test_a_truth_leaf_zero_by_an_invariance_is_sized_by_what_it_sums():
+    """A site whose truth holds a leaf that is wholly its terms' residue, the gradient of a softmax
+    attention by its keys' bias (zero by the softmax's shift invariance, float64's rounding of it in its
+    place), beside a leaf of real size, is sized by its terms (`_cancelling_terms`): that leaf's row is held
+    at the size of what it sums, as a leaf's row of float64 zero is. Its own residue sized it, moving seed
+    to seed, so its worst rows' ratio followed that residue's tail: a model's data-parallel cell passed
+    4 times the reference's worst over 640 draws, which 128 had not reached (row 15435)."""
+    from reference_error import _cancelling_terms
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return tuple(jnp.asarray(rng.standard_normal(shape), jnp.float32)
+                     for shape in ((8, 16), (8, 16), (8, 16), (16,)))
+
+    def truth(q, k, v, bias):
+        def attended(v, bias):
+            return jnp.sum(jax.nn.softmax(q @ (k + bias).T, axis=-1) @ v)
+        return jax.grad(attended, argnums=(0, 1))(v, bias)
+
+    assert _cancelling_terms(draw, truth) is truth
