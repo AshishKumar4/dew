@@ -285,18 +285,19 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
             current = ci.epoch(python, place, kept[0], common, token)[0]
         except ci.Unread:
             found = None
-        if (usable_record(found, placed=True, inline=inline) and found["key"] == kept[1]
+        if (usable_record(found, placed=False, inline=inline) and found["key"] == kept[1]
                 and ci.fresh(found, name, common, reading)
                 and ci.standing(found, current)):
             if named is not None:
                 named[found["row"]["name"]] = kept
             return {**found["row"], "cached": found["key"]}
         # The read-only fleet planner resolves the exact, placement-independent token it emitted.
-        # Only a task on its executing cgroup may replace that record with a newly applicable hit.
+        # A kept task may replace it only with another placement-independent hit. Untagged execution
+        # tasks alone check records against the resources of the real run.
         if not replacement:
             return None
     hit = ci.green_record(python, name, split, common, token, ci.reused_classes(network), reading, [],
-                          inline=inline)
+                          placed=kept is None, inline=inline)
     if hit is None:
         return None
     if named is not None:
