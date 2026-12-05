@@ -262,7 +262,7 @@ class LMRunConfig(DecoderRunConfig):
         generated = max(0 if samples is None else len(samples.prompt) + samples.max_new_tokens,
                         0 if self.rollout is None else tokens.seq_len + 1)
         context = tokens.seq_len + 1 if samples is None else max(tokens.seq_len, generated)
-        run, source = self, None
+        run, source, own = self, None, None
         if self.pretrained is None:
             self.built_fresh()
             # A fresh masked-diffusion model may corrupt to the id past the
@@ -274,13 +274,20 @@ class LMRunConfig(DecoderRunConfig):
             # The run records the model it built, the widths its data derived among its fields.
             run = dataclasses.replace(run, model=self.model.with_fields(max_seq_len=context,
                                                                          vocab_size=table))
+        elif (own := self.resumed_own()) is not None:
+            # Resumed, the run trains the model its own step built, its loop and adapter among it, over that
+            # step's shapes: its source neither read nor exported (row 15383).
+            from dew.inference.tasks import saved_model
+
+            built = saved_model(own.record, jnp.dtype(self.compute_dtype()))
+            model, fields = built.build(), dict(built.fields)
         else:
             source = self.pretrained_source(written, vocab_size, context)
             source = self.looped(source)
             # Its fields name the mask id a masked objective reads, which a loop leaves as loaded.
             model, fields = source.model, dict(source.model_config)
-        variables = None if source is None else source.variables
-        if self.lora is not None:
+        variables = own.stored_shapes() if own is not None else None if source is None else source.variables
+        if self.lora is not None and own is None:
             if source is None:
                 key = jax.random.key(self.trainer.key)
                 # One program, not each operation's (row 8732).
@@ -368,9 +375,12 @@ class LMRunConfig(DecoderRunConfig):
         (`SourceReference.pinned`)."""
         from dew.interop.sources import pinned_source
 
-        run = super().pinned().with_pinned_run(self.pretrained)
         if self.pretrained is None:
-            return run
+            return super().pinned()
+        if (own := self.resumed_own()) is not None:
+            # A resume rebuilds from its own step, its source read nowhere, pinned as its record names it.
+            return super().pinned().pinned_as_resumed(own, "source.step", "pretrained")
+        run = super().pinned().with_pinned_run(self.pretrained)
         pretrained = pinned_source(self.pretrained)
         return run if pretrained == self.pretrained else dataclasses.replace(run, pretrained=pretrained)
 

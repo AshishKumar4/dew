@@ -348,10 +348,22 @@ class DiffusionRunConfig(RunConfig):
     def _objective(self, variables: Variables | None) -> DiffusionObjective:
         """The configured objective over `variables`."""
         mask = None
+        own = None if self.pretrained is None else self.resumed_own()
         if self.pretrained is None:
             self.built_fresh()
             model, conditions, autoencoder = self._scratch(variables)
             sample, convention = self.sample_field(), None
+        elif own is not None:
+            from dew.inference.images import TextToImage
+
+            # Resumed, the run trains the pipeline its own step declares (`TextToImage.from_saved`), its
+            # adapter among it, over that step's shapes, which its restore fills: its source neither read
+            # nor exported (row 15383).
+            variables = own.stored_shapes() if variables is None else variables
+            task = TextToImage.from_saved(own, variables=variables, dtype=self._compute)
+            model, conditions, autoencoder = task, dict(task.inputs.conditions), task.autoencoder
+            sample, convention = task.inputs.sample, task.process
+            mask = None if task.inputs.mask is None else self.mask_field(sample, task.inputs.mask)
         else:
             # A REPA-E run keeps its tuned autoencoder under `params`, where the pipeline's
             # metadata binds it at the pipeline's own `autoencoder`; the trained tree is kept whole.
@@ -448,6 +460,10 @@ class DiffusionRunConfig(RunConfig):
             if alignment.source is not None:
                 objective = objective.with_fields(
                     alignment=dataclasses.replace(alignment, source=pinned_source(alignment.source)))
+        if self.pretrained is not None and (own := self.resumed_own()) is not None:
+            # A resume rebuilds from its own step, its source read nowhere, pinned as its record names it.
+            return dataclasses.replace(super().pinned(), objective=objective).pinned_as_resumed(
+                own, "source.step", "pretrained")
         pretrained = None if self.pretrained is None else pinned_source(self.pretrained)
         return dataclasses.replace(super().pinned().with_pinned_run(self.pretrained), objective=objective,
                                    pretrained=pretrained)

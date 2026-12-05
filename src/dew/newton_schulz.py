@@ -8,6 +8,7 @@ import contextlib
 import contextvars
 import functools
 import inspect
+import itertools
 import math
 from collections.abc import Callable, Iterator, Sequence
 from typing import Literal
@@ -219,7 +220,8 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
         if axes:
             spec = jax.sharding.PartitionSpec(outer or None, inner or None)
             own = jax.shard_map(own, in_specs=spec, out_specs=spec, axis_names=set(axes), check_vma=False)
-        return own(shared).reshape(padded.shape)[:, :count]
+        done = own(shared).reshape(padded.shape)
+        return done if padded is mine else done[:, :count]
 
     leaves, structure = jax.tree.flatten(updates)
     stacks = []
@@ -237,15 +239,24 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
     replicas = math.prod(mesh.shape[axis] for axis in outer)
     for members in sets:
         parts = [stacks[index][0] for index in members]
-        # Each replica's own matrices joined beside each other (`[replicas, matrices]`), so the join moves
-        # none across replicas.
         kept = outer if all(not part.shape[0] % replicas for part in parts) else ()
         apart = math.prod(mesh.shape[axis] for axis in kept)
-        mine = [part.reshape(apart, -1, *part.shape[1:]) for part in parts]
-        orthogonal = iterated(jnp.concatenate(mine, axis=1), kept)
-        starts = np.cumsum([0, *(each.shape[1] for each in mine)])
-        for index, part, start, end in zip(members, parts, starts[:-1], starts[1:], strict=True):
-            done[index] = stacks[index][1](orthogonal[:, start:end].reshape(part.shape))
+        starts = np.cumsum([0, *(part.shape[0] // apart for part in parts)])
+        if apart == 1:
+            # One replica's stacks joined along their first axis, as a stack of layers is read row by row
+            # (a stage-local run's update, `dew.training.stages`), and cut back along it.
+            whole = parts[0] if len(parts) == 1 else jnp.concatenate(parts)
+            orthogonal = iterated(whole.reshape(1, *whole.shape), kept).reshape(whole.shape)
+            taken = [orthogonal[start:end] for start, end in itertools.pairwise(starts)]
+        else:
+            # Each replica's own matrices joined beside each other (`[replicas, matrices]`), so the join
+            # moves none across replicas.
+            mine = [part.reshape(apart, -1, *part.shape[1:]) for part in parts]
+            orthogonal = iterated(jnp.concatenate(mine, axis=1), kept)
+            taken = [orthogonal[:, start:end].reshape(part.shape)
+                     for part, start, end in zip(parts, starts[:-1], starts[1:], strict=True)]
+        for index, matrices in zip(members, taken, strict=True):
+            done[index] = stacks[index][1](matrices)
     return jax.tree.unflatten(structure, done)
 
 
