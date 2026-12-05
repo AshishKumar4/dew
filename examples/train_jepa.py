@@ -24,7 +24,7 @@ from dew.objectives.jepa import (
     MultiBlockMask,
 )
 from dew.optim import OptimConfig
-from dew.training import Checkpoints, Trainer
+from dew.training import Checkpoints, Trainer, prepare_process
 
 
 @dataclass
@@ -82,4 +82,6 @@ def main(config: Config, data=None):
 
 
 if __name__ == "__main__":
+    # Before the first JAX computation, so the run holds 95% of each GPU (`dew.training.prepare_process`).
+    prepare_process()
     main(tyro.cli(Config))

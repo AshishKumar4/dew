@@ -20,17 +20,19 @@ GPU pool in one piece for a step's temporaries, and
 float, as a CPU and the references Dew is held to do (`dew._devices`). If you
 set any of them yourself in XLA_FLAGS, your value is kept.
 
-With JAX's CUDA plugin installed, `import dew` also holds XLA's GPU pool to 95%
-of each GPU (`XLA_PYTHON_CLIENT_MEM_FRACTION=0.95`, `dew._devices.preallocate_gpu_pool`)
-where JAX would take 75%: a training step's plan is made against the pool's
-limit, and at 75% plans split and recompute where the GPU holds the step (a
-GH200's were made against 70.88 GiB of its 94.5). Your own fraction, in either
-of JAX's names, is kept, and the platform's allocator, which holds no pool, gets
-none. A process whose JAX backend opened before `import dew` keeps 75%; its plans
-record that limit as JAX's, and its run says once how to get Dew's. A process that
-shares its GPU with another program (an inference engine beside it, as
-examples/train_rlvr.py's vLLM and SGLang backends do) names the trainer's share
-before its first JAX computation (`dew.training.share_pool`). Where jax was
+`import dew` leaves XLA's GPU pool at JAX's own 75%. A training process holds it
+to 95% of each GPU (`XLA_PYTHON_CLIENT_MEM_FRACTION=0.95`,
+`dew._devices.preallocate_gpu_pool`) where it prepares itself before its first
+JAX computation: `dew.training.prepare_process`, `dew train` and `dew launch`, or a
+Trainer's first run in a process that has computed nothing yet. A training step's
+plan is made against the pool's limit, and at 75% plans split and recompute where
+the GPU holds the step (a GH200's were made against 70.88 GiB of its 94.5). Your
+own fraction, in either of JAX's names, is kept, and the platform's allocator,
+which holds no pool, gets none. A training process whose JAX backend opened first
+keeps 75%; its plans record that limit as JAX's, and its run says once how to get
+Dew's. A process that shares its GPU with another program (an inference engine
+beside it, as examples/train_rlvr.py's vLLM and SGLang backends do) names the
+trainer's share before its first JAX computation (`dew.training.share_pool`). Where jax was
 imported before Dew, XLA may have parsed its flags already and Dew's are
 unproven; where the JAX backend has already opened, they cannot take effect,
 and Dew logs a warning.
@@ -46,22 +48,17 @@ whose JAX opened on the CPU, come with the process's setup: `prepare_process`,
 or the first `Trainer.fit` of a program that never called it
 (`dew.training.runtime.ready_process`).
 
-`import dew` marks absl's flags parsed when nothing has parsed them, as
-`absl.app` would: Grain's worker processes read absl flags as they start, and
-a program that never ran `absl.app` would stop them there. A program that
-parses its flags itself, through `absl.app` or `FLAGS(argv)`, still does.
+`import dew` leaves absl's flags as the program has them: Grain reads its own
+whether or not they are parsed, in a loader's process and in its workers'.
 """
 
 from importlib import import_module as _import_module
 from typing import TYPE_CHECKING
 
-from absl import flags as _flags
-
 from dew._devices import (
     connect_at_creation as _connect_at_creation,
     divide_exactly as _divide_exactly,
     keep_roundings as _keep_roundings,
-    preallocate_gpu_pool as _preallocate_gpu_pool,
     ungraph_multi_gpu as _ungraph_multi_gpu,
     unpartition_gpu_pool as _unpartition_gpu_pool,
 )
@@ -71,18 +68,8 @@ _keep_roundings()
 _divide_exactly()
 _unpartition_gpu_pool()
 _ungraph_multi_gpu()
-_preallocate_gpu_pool()
 _connect_at_creation()
 
-
-def _parse_absl_flags() -> None:
-    """Mark absl's flags parsed where nothing has parsed them, as `absl.app` would, for Grain,
-    which reads its own flags as it starts worker processes."""
-    if not _flags.FLAGS.is_parsed():
-        _flags.FLAGS.mark_as_parsed()
-
-
-_parse_absl_flags()
 
 if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
     from dew import kernels

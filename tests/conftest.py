@@ -50,6 +50,9 @@ if _cold is not None:
 else:
     _cache = default_compilation_cache_dir()
 if _cache:
+    # Every program kept, as the implicit cache keeps them: a named one keeps JAX's thresholds.
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+    jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
     enable_compilation_cache(_cache)
     for _name in ("jax_persistent_cache_min_compile_time_secs",
                   "jax_persistent_cache_min_entry_size_bytes", "jax_persistent_cache_enable_xla_caches"):

@@ -55,11 +55,6 @@ DTYPE_PRESETS = {
 """The usual dtypes by Lightning's names: float32 parameters computing in bf16 by default, float32
 throughout, bf16 throughout, and float16 compute over float32 parameters."""
 
-MATMUL_PRECISIONS = ("default", "high", "highest")
-"""JAX's matmul precision levels (`jax_default_matmul_precision`): "default" TF32 for a float32 product
-on a GPU and one bf16 pass on a TPU, "highest" IEEE float32."""
-
-
 PROJECTION_ROLES = ("mixer", "mlp", "experts", "router", "shared_gate")
 """The roles a model's projections play, which a low-precision recipe chooses among (`LowPrecision`): a
 token mixer's (attention's queries, keys, values and output, a linear mixer's), a dense feed-forward's, the
@@ -175,9 +170,14 @@ class Numerics:
         if isinstance(self.matmul, str) and self.matmul in jax.lax.DotAlgorithmPreset.__members__:
             # A record holds a preset by its name (`dew.registry.to_record`).
             object.__setattr__(self, "matmul", jax.lax.DotAlgorithmPreset[self.matmul])
-        if not isinstance(self.matmul, jax.lax.DotAlgorithmPreset) and self.matmul not in MATMUL_PRECISIONS:
-            raise ValueError(f"a run's matmul precision is one of JAX's levels {MATMUL_PRECISIONS} or a "
-                             f"jax.lax.DotAlgorithmPreset, not {self.matmul!r}")
+        if not isinstance(self.matmul, jax.lax.DotAlgorithmPreset):
+            # Any level JAX names, its aliases among them ('bfloat16', 'tensorfloat32', 'float32'), as JAX
+            # reads it (row 15455: a table of three refused the rest).
+            try:
+                jax.lax.Precision(self.matmul)
+            except ValueError as error:
+                raise ValueError(f"a run's matmul precision is a level jax.default_matmul_precision names or "
+                                 f"a jax.lax.DotAlgorithmPreset, not {self.matmul!r}") from error
         if self.forms not in ("fast", "accurate"):
             raise ValueError(f"a run's forms are fast or accurate, not {self.forms!r}")
         if self.loss_scaling not in ("auto", "none", "dynamic"):
