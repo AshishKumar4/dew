@@ -45,7 +45,8 @@ def _install():
                     DECLINED_BY[name] += 1
 
     def counted_stored(target, key):
-        found = stored_choice(target, key)
+        # Cold: no choice read back, so every derivation and every inner pricing runs.
+        found = None
         frame = _FRAME.get()
         if frame is not None:
             import inspect
@@ -63,12 +64,9 @@ def _install():
             import inspect
             if inspect.stack()[1].function == "_kept_derivation":
                 frame["stored"] = True
-        return store_choice(target, key, choice)
+        return None
 
     base._kept_derivation = counted_kept
-    # A store of its own, empty: every derivation runs, so a decline beside the inner store shows.
-    import tempfile
-    tuning.verdicts_kept_in(tempfile.mkdtemp(prefix="zz-choices-")).__enter__()
     tuning.stored_choice, tuning.store_choice = counted_stored, counted_store
 
 
