@@ -79,7 +79,7 @@ tests cut by their count (tools/armada/prepares.py's `prepared_cut`, split.py), 
 SHARDS = {"check1_shards": "seeds", "shards": "units"}
 """The marks of a site too long for one task (pyproject.toml's markers), each by the count it declares:
 `check1_shards(seeds=S, per_task=P)` on a test whose `assert_as_exact` sites (tests/reference_error.py)
-declare S seeds, which check 1's two stages draw (1 + REDRAW) times over; and `shards(units=N,
+declare S seeds, which check 1's looks draw to (1 + REDRAW) times over at most; and `shards(units=N,
 per_task=P)` on a test whose work is N units of its own, split the same way (a witness's items). CI runs
 either as armada's map and judge (ci.py's `site_entries`): map tasks of P units each over the units its
 stages or its work take, and one judge."""
