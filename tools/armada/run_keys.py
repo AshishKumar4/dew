@@ -767,22 +767,24 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
                            "peak": ran["peak"], "shares": ran["shares"], "pools": ran["pools"],
                            "arena": ran.get("arena") if row_["exitCode"] == 0 else None,
                            "epoch": current}).encode()
-        # The record under these inputs, which `reused` reads, and the last run's, which the GPU tier and
-        # lane read, only once the first is written, so it is never newer.
-        if written(record_key(python, row_["name"], held, common), token, body, until=until):
-            written(record_key(python, row_["name"], held), token, body, until=until)
-            # The run of exactly these inputs, kept by their key (`green_key`): a green one, or a red one,
-            # which replaces a green row of the same inputs so no later run reuses it (a flaky red).
-            ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
-            kept_green = ran_on is not None and written(green_key(python, row_["name"], held, ran_on), token,
-                                                        body, until=until)
-            if key is not None and kept_green and row_["name"] not in unnamed:
-                if due(row_):
-                    if not baselined(python, row_["name"], held, row_, green=key):
-                        unnamed.add(row_["name"])
-                else:
-                    named_at_commit(python, row_["name"], held, key, token, until)
+        ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
+        kept_green = write_result(python, row_["name"], held, common, ran_on, token, body, until)
+        if key is not None and kept_green and row_["name"] not in unnamed:
+            if due(row_):
+                if not baselined(python, row_["name"], held, row_, green=key):
+                    unnamed.add(row_["name"])
+            else:
+                named_at_commit(python, row_["name"], held, key, token, until)
     return unnamed
+
+
+def write_result(python: str, place: str, held: str, common: str, ran_on: str | None, token: str,
+                 body: bytes, until: float | None) -> bool:
+    """Update the shared-input and last-run records before publishing the exact key a main pointer may name."""
+    if not written(record_key(python, place, held, common), token, body, until=until):
+        return False
+    written(record_key(python, place, held), token, body, until=until)
+    return ran_on is not None and written(green_key(python, place, held, ran_on), token, body, until=until)
 
 
 ARTIFACTS = "/armada/task/artifacts"
