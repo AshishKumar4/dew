@@ -201,7 +201,16 @@ def test_collected_prepare_groups_run_each_real_variant_node_exactly_once(ci, tm
                           "@pytest.mark.gpu\n@pytest.mark.users_process\ndef test_users():\n"
                           "    open('ran', 'a').write('users\\n')\n"
                           "def test_cpu():\n    raise AssertionError('not a GPU prepare')\n")
-    selected = ci.prepares.collected_variants("3.12", [file])
+    broken = "tests/test_broken_gpu.py"
+    Path(broken).write_text("import pytest\npytestmark = pytest.mark.gpu\nimport a_module_that_does_not_exist\n")
+    mixed = ci.prepares.entries(ci, "3.12", {}, 750, "off", {})
+    failed, = [e for e in mixed if e["tests"] == broken]
+    out = tmp_path / "collection-red.json"
+    ci.collect("3.12", [broken], out, 120)
+    bad, = json.loads(out.read_bytes())["rows"]
+    assert failed["rows"] == [bad["name"]] and bad["exitCode"] == 1
+    assert "a_module_that_does_not_exist" in bad["output"]
+    selected = ci.collection.selected("3.12", ci.prepares.PREPARE_MARKS, [broken, file], tolerant=True).nodes
     assert len(selected[file]["lane"]) == 3 and selected[file]["users"] == [file + "::test_users"]
     env = {**os.environ, "DEW_SPLIT_EVENLY": "1", "PYTHONPATH": str(Path(ci.prepares.__file__).parent)}
     for _, group, _ in ci.prepares.planned(selected, {}, "3.12", "@", 750):
