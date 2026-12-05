@@ -254,12 +254,9 @@ def enable_compilation_cache(path: str, *, implicit: bool = False):
     # its kernel caches: JAX's own placement of them in the cache directory would name one directory for
     # every jaxlib and write picks from a process this policy keeps to reading
     # (`jax._src.compiler.get_compile_options`).
-    asked = _asked('jax_persistent_cache_enable_xla_caches')
-    if asked is None:
+    if _asked('jax_persistent_cache_enable_xla_caches') is None:
         _set('jax_persistent_cache_enable_xla_caches', 'none')
-    unpicked = xla_flag('xla_gpu_per_fusion_autotune_cache_dir') is None
-    if asked in (None, 'none') and local is not None and unpicked:
-        picks = autotune_dir(local) if keeps_picks() else ''
+    if local is not None and (picks := picks_place(local)) is not None:
         if picks:
             os.makedirs(picks, exist_ok=True)
         apply_xla_flags(f"--xla_gpu_per_fusion_autotune_cache_dir={picks}")
@@ -793,11 +790,24 @@ def _implicit_refused(directory: str) -> bool:
     return True
 
 
+def picks_place(local: str) -> str | None:
+    """Where this process keeps its GPU picks beside the sidecars at `local`, the one decision
+    `enable_compilation_cache` applies and `_unwritable` probes: None where the caller named their place,
+    JAX's own kernel caches (`jax_persistent_cache_enable_xla_caches` asked other than none; Dew's own 'none'
+    is no caller's, `_asked`) or XLA's directory (`xla_gpu_per_fusion_autotune_cache_dir`), which Dew leaves
+    as named; '' where it keeps none (`keeps_picks`), which XLA's flag states; else `autotune_dir`."""
+    if (_asked('jax_persistent_cache_enable_xla_caches') not in (None, 'none')
+            or xla_flag('xla_gpu_per_fusion_autotune_cache_dir') is not None):
+        return None
+    return autotune_dir(local) if keeps_picks() else ''
+
+
 def _unwritable(directory: str) -> str | None:
     """Why this process cannot keep a file in the cache at `directory` and the GPU picks beside it where it
-    keeps them (`autotune_dir`, as `enable_compilation_cache` makes it), each made where absent, None where it
-    can: a file written in each and removed."""
-    kept = (directory, *((autotune_dir(directory),) if keeps_picks() else ()))
+    opens them (`picks_place`), each made where absent, None where it can: a file written in each and
+    removed. A picks directory it would not open refuses nothing (row 15502: an unwritable one beside a
+    cache whose picks XLA's flags placed elsewhere turned the executable cache off)."""
+    kept = (directory, *((picks,) if (picks := picks_place(directory)) else ()))
     try:
         for each in kept:
             os.makedirs(each, exist_ok=True)
