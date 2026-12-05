@@ -158,12 +158,15 @@ class WorldModelRunConfig(RunConfig):
             raise ValueError(f"{held.run} trained a {kind.__name__}, no tokenizer")
         saved.trains(kind)
         tokenizer = saved.model.build(**saved.numerics_fields(), **saved.derived({"frame": frame}))
+        from dew.objectives.drawn import fresh_draw
+
         with Checkpoints(held.run) as checkpoints:
             variables = checkpoints.variables(step=held.step, ema=False)
         # Drawn plain, as a checkpoint holds it: a draw's boxes (`nn.with_logical_partitioning`) are its
-        # table's.
-        fresh = unboxed(jax.eval_shape(lambda key: tokenizer.init(key, jnp.zeros((1, *frame))),
-                                       jax.random.key(0)))
+        # table's; within a fresh draw, no launch certified at its shapes (`fresh_draw`).
+        with fresh_draw():
+            fresh = unboxed(jax.eval_shape(lambda key: tokenizer.init(key, jnp.zeros((1, *frame))),
+                                           jax.random.key(0)))
         try:
             fitting = jax.tree.map(lambda drawn, read: np.shape(drawn) == np.shape(read), fresh, variables)
         except ValueError:
