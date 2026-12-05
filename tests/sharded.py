@@ -62,10 +62,10 @@ def collectives(text: str | jax.stages.Compiled) -> list[tuple[str, list[tuple[i
             if (kind := collective(instruction.op)) and not instruction.op.endswith("-start")]
 
 
-def collective_axes(text: str | jax.stages.Compiled, mesh: jax.sharding.Mesh, *, values: bool = False
+def collective_axes(text: str | bytes | jax.stages.Compiled, mesh: jax.sharding.Mesh, *, values: bool = False
                     ) -> set[tuple[str, frozenset[str]]]:
-    """`(op, axes)` of every collective in compiled HLO `text` (or a compiled executable's module, read
-    without printing it: XLA prints attributes its parser refuses, an all-reduce-start's
+    """`(op, axes)` of every collective in compiled HLO `text` (or a compiled executable's module, or its
+    serialization, read without printing it: XLA prints attributes its parser refuses, an all-reduce-start's
     `output_to_operand_aliasing`) over `mesh`, of those of values alone where `values` (each result array a
     float's or a complex's, `VALUES`): the axes along which
     the devices of one of its groups (`HloInstruction.groups`) differ, each group's positions read

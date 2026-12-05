@@ -352,11 +352,13 @@ class _Computation:
     constants: dict[str, int] = field(default_factory=dict)
 
 
-def hlo_module(source: str | Iterable[str] | jax.stages.Compiled):
+def hlo_module(source: str | Iterable[str] | bytes | jax.stages.Compiled):
     """The HLO module `source` holds: a compiled executable's optimized one (its first, as JAX's own
-    `Compiled.as_text` prints it), or one written as text (an XLA dump, whole or as its lines; a module a
-    test writes), read by XLA's own parser (`dew.telemetry.hlo.module_from_text`). None for an executable
-    that holds no module."""
+    `Compiled.as_text` prints it), its serialization (`HloModuleProto` bytes, as a record keeps it), or one
+    written as text (an XLA dump, whole or as its lines; a module a test writes), read by XLA's own parser
+    (`dew.telemetry.hlo.module_from_text`). None for an executable that holds no module."""
+    if isinstance(source, bytes):
+        return source
     if isinstance(source, jax.stages.Compiled):
         executable = source.runtime_executable()
         modules = [] if executable is None else executable.hlo_modules()
@@ -376,7 +378,7 @@ def _integer(literal, element: str) -> int | None:
     return int(values[0]) if len(values) == 1 else None
 
 
-def _read(source: str | Iterable[str] | jax.stages.Compiled, *, described: bool = True
+def _read(source: str | Iterable[str] | bytes | jax.stages.Compiled, *, described: bool = True
           ) -> tuple[dict[str, _Computation], str | None]:
     """The module's computations, and the name of its entry computation (`hlo_module`), each instruction
     read through XLA's own schema (`dew.telemetry.hlo.instructions`), keeping the facts the counts read: of
@@ -670,7 +672,7 @@ def reported_instruction(expression: str) -> Reported | None:
     return Reported(found.group('op'), target.group(1) if target else '')
 
 
-def hlo_instructions(source: str | Iterable[str] | jax.stages.Compiled) -> dict[str, HloInstruction]:
+def hlo_instructions(source: str | Iterable[str] | bytes | jax.stages.Compiled) -> dict[str, HloInstruction]:
     """Every instruction of the module `source` holds (`hlo_module`: a compiled executable's, or an XLA dump's
     after-optimizations HLO, whole or as its lines) by name, read as the FLOP count reads it
     (`hlo_flops`). Each computation's body is gathered once, so the fusions that call one share its
