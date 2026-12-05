@@ -1822,7 +1822,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
     def compile(self, variables: Variables) -> tuple[PassShape, ...]:
         # The text passes' programs (`Decide.pass_shapes`), those a known workload's passes take where it
         # holds them (`known`); a pass of images compiles on its first.
-        return self.decide._compiled(variables, self.pass_shapes if self.known is None else self.known)
+        return self.decide._compiled(variables, self.decide.pass_shapes if self.known is None else self.known)
 
 
 @dataclass(frozen=True)
