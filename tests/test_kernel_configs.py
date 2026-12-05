@@ -866,6 +866,29 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
     assert (writer.queued, writer.skipped) == (128, 0)
 
 
+def test_a_nonagent_store_keeps_healthy_writes_even_after_one_write_failed(tmp_path, monkeypatch):
+    import compile_evidence
+
+    # GPU sessions have an artifact directory but no CPU agent capable of publishing into their store.
+    monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path / "out"))
+    monkeypatch.delenv("DEW_COMPILE_OUTBOX_STORE", raising=False)
+    store = tmp_path / "objects"
+    store.mkdir()
+    monkeypatch.setenv("DEW_XLA_CACHE_URL", store.as_uri())
+    writer = compile_evidence.Publications()
+    writer.put("illegal:key", "test", b"failure")
+    def publish(i):
+        worker_key = compile_evidence.PREFIX + f"{i:064x}"
+        writer.put(worker_key, "test", str(i).encode())
+        return compile_evidence.records.store("test").get(worker_key)
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(8) as pool:
+        rows = list(pool.map(publish, range(128)))
+    assert rows == [str(i).encode() for i in range(128)]
+    assert (writer.queued, writer.skipped) == (128, 1)
+
+
 KEPT_COMPILES = """
 import json, os, sys
 import compile_evidence, compile_records
