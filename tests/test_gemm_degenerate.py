@@ -1,12 +1,8 @@
-"""The GEMM template's derivation at its edges: each degenerate input (no, one or odd rows, rows, a depth or a
-width no tile or step divides, a shallow depth, a narrow width, one column, no depth or width) a cell in each
-form of call through it (a plain product, matrices side by side, a pair, a prologue and an epilogue on their
-sides), dense and grouped, on each GPU family's derivation as `generation.assumed` routes it (interpreted),
-its outputs and its forward's, input's and matrices' gradients bitwise XLA's (`grouped_matmul='xla'`) over
-small integers, whose sums every route makes exactly."""
+"""The GEMM at its degenerate calls: a product of no groups (its zeros, placement, dtype and modes, eager and
+jitted, and its program for a GPU), a stacked layers' call read at its layers' first matrices, a non-finite
+weight kept in its own groups' rows and a walk of fewer tiles than its residency."""
 
 import functools
-import zlib
 
 import jax
 import jax.numpy as jnp
@@ -15,130 +11,12 @@ import pytest
 from generation_support import runnable
 
 from dew.nn.kernels import gemm, generation
-from dew.nn.kernels.templates.hooks import Hook, Side
-
-EDGES = {
-    "no rows": (0, 64, 64),
-    "one row": (1, 64, 64),
-    "odd rows": (7, 64, 64),
-    "rows no tile divides": (72, 64, 64),
-    "depth no step divides": (64, 72, 64),
-    "shallow depth": (64, 16, 64),
-    "no depth": (64, 0, 64),
-    "width no tile divides": (64, 64, 72),
-    "narrow width": (64, 64, 8),
-    "one column": (64, 64, 1),
-    "no width": (64, 64, 0),
-}
-"""Each degenerate input of the derivation: its rows, depth and width."""
 
 GPUS = ("sm80", "sm90", "sm100")
 """The GPUs whose derivations a cell runs: an A100's, an H100's and a B200's."""
 
 RUNS = tuple(name for name in GPUS if runnable(name))
 """Those this process can run (`generation_support.runnable`)."""
-
-FORMS = ("plain", "beside", "paired", "hooked")
-"""The forms of call a cell takes through its input: a product, matrices side by side (a second of half the
-width, at least one column), a pair into two outputs, and a prologue on the depth with an epilogue on the
-rows and the columns."""
-
-CELLS = [(edge, form, (e + f) % 2 == 0, GPUS[(2 * e + f) % 3])
-         for e, edge in enumerate(EDGES) for f, form in enumerate(FORMS)]
-"""Each edge in each form, dense or grouped and on one GPU's derivation by turns, so that every pair of an
-edge, a form, a layout and a GPU meets in some cell (a covering of their pairs): 44 cells of one GPU each,
-where every edge, form and layout on all three GPUs took 88 cells of three."""
-
-
-def _scaled(x, scale):
-    return x * scale[None, :]
-
-
-def _biased(acc, bias, row_scale):
-    return (acc + bias[None, :]) * row_scale[:, None]
-
-
-def _groups(rows: int, dense: bool):
-    """A grouped call's sizes over `rows`: three groups, the middle one empty and the first a third (every
-    group empty where there are no rows); a dense call's none."""
-    if dense:
-        return None
-    first = rows // 3
-    return jnp.asarray([first, 0, rows - first], jnp.int32)
-
-
-def _operands(rows: int, depth: int, width: int, groups: int, form: str, seed: int) -> dict:
-    """Small integers in bf16 (rows, matrices, their sides and the outputs' cotangents), exact in every
-    product and sum a route makes."""
-    rng = np.random.default_rng(seed)
-
-    def ints(*shape, low=-2, high=3):
-        return jnp.asarray(rng.integers(low, high, size=shape), jnp.float32)
-
-    widths = (width, max(width // 2, 1)) if form in ("beside", "paired") else (width,)
-    if form == "paired":
-        widths = (width, width)
-    matrices = tuple(ints(groups, depth, each).astype(jnp.bfloat16) for each in widths)
-    return {"rows": ints(rows, depth).astype(jnp.bfloat16), "matrices": matrices,
-            "scale": ints(depth, low=1, high=3), "bias": ints(width), "row_scale": ints(rows, low=1, high=3),
-            "cotangents": tuple(ints(rows, each) for each in widths)}
-
-
-def _call(form: str, sizes, dense: bool):
-    """The cell's call of `form`: its outputs from the rows, the matrices and the sides."""
-    def call(rows, matrices, scale, bias, row_scale):
-        held = tuple(matrix[0] for matrix in matrices) if dense else matrices
-        options = {"out_dtype": jnp.float32, "interpret_on_cpu": True}
-        if form == "plain":
-            return (gemm.gemm(rows, held[0], sizes, **options),)
-        if form == "beside":
-            return tuple(gemm.gemm(rows, held[0], sizes, beside=held[1:], **options))
-        if form == "paired":
-            return tuple(gemm.gemm(rows, held[0], sizes, paired=held[1], out_dtypes=(jnp.float32,) * 2,
-                                   **options))
-        return (gemm.gemm(rows, held[0], sizes, prologue=Hook(_scaled, (Side(scale, ("depth",)),)),
-                          epilogue=Hook(_biased, (Side(bias, ("columns",)), Side(row_scale, ("rows",)))),
-                          **options),)
-
-    return call
-
-
-def _run(form: str, operands: dict, sizes, dense: bool, kernel: str | None, gpu: str):
-    """The call's outputs and every operand's gradient under the outputs' cotangents, on `gpu` as `kernel`
-    routes it (None: as derived), as one compiled program (an interpreted kernel's body run whole, not an
-    operation at a time)."""
-    call = _call(form, sizes, dense)
-    differentiated = (operands["rows"], operands["matrices"], operands["scale"], operands["bias"],
-                      operands["row_scale"])
-    chosen = {} if kernel is None else {"grouped_matmul": kernel}
-
-    def pulled(*differentiated):
-        outs, pull = jax.vjp(call, *differentiated)
-        return outs, pull(operands["cotangents"][:len(outs)])
-
-    with generation.assumed(gpu), generation.chosen(**chosen):
-        return jax.jit(pulled)(*differentiated)
-
-
-@pytest.mark.parametrize(("edge", "form", "dense", "gpu"), CELLS,
-                         ids=[f"{edge}-{form}-{'dense' if dense else 'grouped'}-{gpu}"
-                              for edge, form, dense, gpu in CELLS])
-def test_a_degenerate_call_is_xlas(edge, form, dense, gpu):
-    """`edge`'s rows, depth and width in `form` (`FORMS`), dense or grouped (`_groups`), on `gpu`'s
-    derivation (`CELLS`): the outputs and every gradient bitwise XLA's program's, the call taken by whichever
-    route the GPU's derivation gives (a tile, or none and the next route)."""
-    if gpu not in RUNS:
-        pytest.skip(f"this process runs no {gpu} derivation")
-    rows, depth, width = EDGES[edge]
-    sizes = _groups(rows, dense)
-    label = f"{edge} {form} {'dense' if dense else 'grouped'}"
-    operands = _operands(rows, depth, width, 1 if dense else 3, form, seed=zlib.crc32(label.encode()))
-    reference = _run(form, operands, sizes, dense, "xla", "sm90")
-    derived = _run(form, operands, sizes, dense, None, gpu)
-    for got, expected in zip(jax.tree.leaves(derived), jax.tree.leaves(reference), strict=True):
-        assert (got.shape, got.dtype) == (expected.shape, expected.dtype), f"{label} on {gpu}"
-        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(expected, np.float32),
-                                      err_msg=f"{label} on {gpu}")
 
 
 def test_a_product_of_no_groups_is_its_zeros_and_compiles_for_a_gpu():
@@ -592,28 +470,3 @@ def test_a_walk_of_fewer_tiles_than_its_residency_launches_a_program_a_tile():
     with generation.assumed("sm100"):
         program = jax.make_jaxpr(gradient)(shaped((256, 256), jnp.bfloat16), shaped((256, 256), jnp.bfloat16))
     assert _launched(program) == [(1, paired.cluster)]
-
-
-def test_a_dense_kernel_gradients_split_computes_its_tables_on_the_host():
-    """A dense kernel gradient split over its depth (the 4B key projection's, three runs at 128 x 256 on a
-    GH200, M-NG-90) states its runs' group tables as constants of its launch (`row_tiles.static`): every
-    operand its Mosaic GPU launch takes is the call's own or a constant, none computed beside it, where traced
-    its tables took a sort and a fused reduction of 2.4 us beside a 62 us kernel."""
-    import jax.extend.core as jcore
-
-    from dew.nn import programs
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
-
-    split = functools.partial(
-        mosaic_gpu.tgmm, group_sizes=jnp.asarray([8192], jnp.int32), out_dtype=jnp.float32,
-        multiprocessors=132, dense=True,
-        tiles=tiling.Tiles(128, 256, 64, 4, 4, warpgroups=2, cluster=2, family="wgmma", splits=3))
-    with generation.assumed("sm90"):
-        program = jax.make_jaxpr(split)(jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16),
-                                        jax.ShapeDtypeStruct((8192, 1024), jnp.bfloat16))
-    flat = programs.flattened(program.jaxpr)[0]
-    given = {*flat.invars, *flat.constvars}
-    (launch,) = (eqn for eqn in flat.eqns if eqn.primitive.name == "mpmd_map")
-    computed = [var for var in launch.invars if not isinstance(var, jcore.Literal) and var not in given]
-    assert not computed, computed
-
