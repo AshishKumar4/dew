@@ -168,9 +168,10 @@ ROWS_WITNESSES = (
     {'route': 'sm100', 'case': 'a decay a key dimension, packed', 'dtype': 'fp32', 'pass': 'forward'})
 """The interpreted sites that keep their GPU geometry on each routed bundle (`narrowed`), which every covering
 keeps: what only two rows show, one site each on mma.sync's and tcgen05's routes, whose interpreted cells are
-tcgen05's only routine check (no native tier runs a B200's). One sequence's fp32 forward: programs over
-rows by heads, a row past the first (its launches' value tiles the GPU's too, which its narrowed values would
-not reach, tmp/Recurrence REC-routes-launches-2-8e15ec8b). A decay a key dimension's packed forward: a packed
+tcgen05's only routine check (no native tier runs a B200's). One sequence's fp32 forward under the fast
+forms: programs over rows by heads, a row past the first (its launches' value tiles the GPU's too, which its
+narrowed values would not reach, tmp/Recurrence REC-routes-launches-2-8e15ec8b); its accurate forms' check
+(the pass 'accurate') draws the narrowed geometry. A decay a key dimension's packed forward: a packed
 row continuing its entering memory (`draw`'s second row, its first document from token 9)."""
 
 
@@ -478,13 +479,17 @@ def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
     (`on_the_mainloop`)."""
     hooks = case_hooks(case)
     label = f'the mosaic forward, {case} in {jnp.dtype(dtype).name}'
-    exact = on_the_mainloop(hooks, case, dtype, forms='accurate') if dtype == jnp.float32 else None
+    # The accurate forms' check is a pass of its own (`narrowed`): a rows witness's two rows are its fast
+    # check's, the template at its derived tiles; the accurate check's launches (the template's, or where it
+    # refuses the call the mainloop's rule at its narrowest tiles) lay the same programs over rows by heads.
+    exact = (on_the_mainloop(hooks, case, dtype, forms='accurate', passed='accurate')
+             if dtype == jnp.float32 else None)
     if exact is not None and SHAPES[case].get('packed'):
         # Bounded as below: an fp32 call's layout witnesses no slot the 16-bit one's does not.
         exact = functools.partial(exact, max_segments=PACKED_DOCUMENTS)
     if exact is not None:
         truth = jax.jit(functools.partial(token_by_token, hooks))
-        drawn = functools.partial(draw, dtype, **geometry(case, dtype, 'forward'))
+        drawn = functools.partial(draw, dtype, **geometry(case, dtype, 'accurate'))
         assert_as_exact(jax.jit(exact), truth, drawn, f'{label} under the accurate forms', seeds=SEEDS,
                         truth_fn=truth)
     on = on_the_mainloop(hooks, case, dtype)
