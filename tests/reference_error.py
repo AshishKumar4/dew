@@ -121,7 +121,7 @@ from arm_forms import (
     without_ynn as without_ynn,
 )
 from check1_judge import SWITCHED as SWITCHED, Verdict, _judged_pooled, _logged, _narrow, _verdicts
-from check1_wire import DRAWS, QUALIFY
+from check1_wire import QUALIFY
 from float64_terms import evaluated_on, float64_terms, lowered, scan_groups
 from map_judge import drawing, host_class, judging, record_units
 from store_wire import COMPILED, judged, reading, running
@@ -963,10 +963,7 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
     # its executable is no library's (row 14096).
     truth_or_reference = truth_fn or _unchecked(reference_fn)
     truth_and_terms = functools.partial(_truth_and_terms, truth_or_reference, terms_fn)
-    # Each arm timed to its results' readiness only in a map task (DRAWS), whose receipt reads it (`_phases`):
-    # anywhere else each arm is waited for where its results are read.
-    clock = (ArmClock(timing=False) if timed is None
-             else timed.setdefault("clock", ArmClock(timing=bool(os.environ.get(DRAWS)))))
+    clock = ArmClock.of(timed)
     def rows_at(at, seed):
         """Every arm's evidence on the draw at `seed`, the `at`th, its orders' worst rows the larger."""
         nonlocal names, widths

@@ -18,7 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 from arm_arithmetic import Unrewritten, Written, as_written, once, shared, unrewritten
 from check1_judge import SWITCHED
-from check1_wire import CENSUS
+from check1_wire import CENSUS, DRAWS
 
 
 def _stack_draws(trees):
@@ -767,6 +767,15 @@ class ArmClock:
         self.first: dict[str, float] = {}
         self.drawing_first = False
         self.timing = timing
+
+    @classmethod
+    def of(cls, timed: dict | None) -> "ArmClock":
+        """A site's clock, `timed`'s (the sink a map task's receipt reads, reference_error's `_phases`),
+        timing its arms only in a map task (DRAWS); none timed where no sink holds it, each arm waited for
+        where its results are read."""
+        if timed is None:
+            return cls(timing=False)
+        return timed.setdefault("clock", cls(timing=bool(os.environ.get(DRAWS))))
 
     def timed[T](self, name: str, call: Callable[[], T]) -> T:
         """`call()`, its seconds to its result's readiness counted to arm `name`; where it is not `timing` (no
