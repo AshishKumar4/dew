@@ -68,9 +68,14 @@ def test_trace_profile():
         pass
     finally:
         planning.FitSearch.lowering = lowering
-    out = io.StringIO()
-    stats = pstats.Stats(profile, stream=out)
-    stats.sort_stats("cumulative").print_stats(r"dew/", 45)
-    stats.sort_stats("tottime").print_stats(18)
-    lines = [line[:190] for line in out.getvalue().splitlines() if line.strip() and "{built-in" not in line[:30]]
-    raise AssertionError(f"lowering took {took}\n" + "\n".join(lines[:110]))
+    stats = pstats.Stats(profile, stream=io.StringIO())
+    rows = []
+    for (path, line, name), (calls, _, own, cumulative, _) in stats.stats.items():
+        short = path.split("/src/dew/")[-1] if "/src/dew/" in path else path.split("site-packages/")[-1]
+        rows.append((cumulative, own, calls, f"{short[-48:]}:{line}({name[:30]})"))
+    dew = sorted((row for row in rows if "dew" in row[3] or row[3].startswith(("nn/", "training/"))),
+                 reverse=True)[20:70]
+    own = sorted(rows, key=lambda row: -row[1])[:22]
+    raise AssertionError(f"lowering took {took}\nCUM\n" + "\n".join(
+        f"{cum:6.1f} {calls:6d} {where}" for cum, _, calls, where in dew) + "\nOWN\n" + "\n".join(
+        f"{mine:6.1f} {calls:7d} {where}" for _, mine, calls, where in own))
