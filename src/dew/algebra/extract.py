@@ -295,7 +295,9 @@ class _Program:
         for owner, members in classes.items():
             self.rows.append(({position[id(node)]: 1.0 for node in members}, 0.0, 1.0))
             for node in members:
-                for child in set(node.children):
+                # Each child class once, in the order the node reads them: a set's order is its members'
+                # hashes', another process's, which ordered the program's rows apart.
+                for child in dict.fromkeys(node.children):
                     if child not in classes:
                         continue
                     if child == owner:

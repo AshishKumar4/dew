@@ -267,7 +267,9 @@ class DecisionRunConfig(DecoderRunConfig):
     remat: str | None = None
     """A `REMAT_POLICIES` name for the loaded backbone's layers, applied before
     looping and LoRA. The trainer's fitting ladder starts here; a policy
-    outside `DECODER_REMAT` cannot climb. None keeps the checkpoint's policy."""
+    outside `DECODER_REMAT` cannot climb. `none` clears the checkpoint's policy: the backbone states no
+    recomputation, which the trainer's remat then decides alone (`TrainerConfig.remat`: its `none` recomputes
+    nothing, its `auto` plans a rung where the step does not fit). None keeps the checkpoint's policy."""
     head: JointShape | Letters | None = None
     """The head drawn over the backbone: the joint schema head, which then reads the joint layout, or
     the letter readout of the backbone's own logits (`Letters`), over lettered rows; None draws
@@ -324,6 +326,9 @@ class DecisionRunConfig(DecoderRunConfig):
         among them (`SourceReference.pinned`), so its record names the commit it read."""
         from dew.interop.sources import SourceReference
 
+        if (own := self.resumed_own()) is not None:
+            # A resume rebuilds from its own step, its source read nowhere, pinned as its record names it.
+            return super().pinned().pinned_as_resumed(own, "source.step", "revision")
         run = super().pinned().with_pinned_run(self.pretrained)
         revision = SourceReference(self.pretrained, self.revision, self.subfolder).pinned().revision
         return run if revision == self.revision else dataclasses.replace(run, revision=revision)
@@ -378,6 +383,13 @@ class DecisionRunConfig(DecoderRunConfig):
         dtype = self.compute_dtype()
         budgets = self._row_fields()
         self._refuse_unread_context()
+        own = self.resumed_own()
+        if own is not None:
+            # Resumed, the run trains the model and task its own step declares, its tokenizer the copy it
+            # holds: its source neither read nor exported (row 15383).
+            return self._prepared(self.objective.build(
+                backbone=Decide.resumed(own, dtype), **self.exit_settings(),
+                context_trained=self.context_text_trained), release=False, assumed=frozenset())
         derived: dict[str, object] = dict(self._context_derived(dtype))
         from dew.decision.slot_source import reads_blocks
         from dew.decision.sources import PretrainedDecision
@@ -407,7 +419,8 @@ class DecisionRunConfig(DecoderRunConfig):
             if not isinstance(start.model, RematChoosing):
                 raise ValueError(f"--remat chooses a decoder's layer policy (RematChoosing), which "
                                  f"{type(start.model).__name__} does not support")
-            start = dataclasses.replace(start, model=start.model.with_remat(remat_policy(self.remat)))
+            policy = None if self.remat == "none" else remat_policy(self.remat)
+            start = dataclasses.replace(start, model=start.model.with_remat(policy))
         start = self.looped(start)
         if self.context is not None:
             # Drawn from a key of their own, apart from the adapter's and the head's.
@@ -426,6 +439,11 @@ class DecisionRunConfig(DecoderRunConfig):
         else:
             derived.update(self._fresh_head(start, blocked, budgets))
         objective = self.objective.build(backbone=start, **derived, **self.exit_settings())
+        return self._prepared(objective, release=release, assumed=assumed)
+
+    def _prepared(self, objective, *, release: bool, assumed: frozenset[str]) -> Prepared:
+        """The run over `objective`, its data compiled and summarized, scored on its held-out rows, which
+        calibrate it after it trains (`build_run`): `release` and `assumed` as its capacities read them."""
         assert isinstance(objective, DecisionObjective), "a decision run's objective is a DecisionObjective"
         summary: dict[str, object] = {"pretrained": self.pretrained,
                                       "capacities": self._capacities(objective, release, assumed)}
