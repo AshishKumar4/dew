@@ -82,7 +82,16 @@ def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False) 
     dtypes, so the caller may donate its buffers right after: `served` its arrays, or their shapes, dtypes
     and placements alone (`jax.ShapeDtypeStruct`, a released server's, `Server.release`). `borrowed`, each
     leaf is placed and cast with no copy of its own, an array already on that placement and in that dtype
-    taken as it is: the caller holds the tree unchanged while it is served (`Server.reload`)."""
+    taken as it is: the caller holds the tree unchanged while it is served (`Server.reload`). Refused,
+    before any leaf is copied, where `incoming`'s nodes are not `served`'s, a frozen and a plain mapping
+    alike: a node's static fields hold what its leaves are (a packed matrix's `form`, the encoder that
+    packed its words, `dew.nn.kernels.formats.NvFp4`), so leaves rebuilt into `served`'s nodes would be
+    read by another node's fields."""
+    from flax.core import unfreeze
+
+    if jax.tree.structure(unfreeze(incoming)) != jax.tree.structure(unfreeze(served)):
+        raise ValueError("reloaded variables must have the served tree's nodes, their static fields (a "
+                         "packed matrix's form) among them")
     leaves = []
     incoming_leaves, _ = jax.tree_util.tree_flatten_with_path(incoming)
     served_leaves, structure = jax.tree_util.tree_flatten_with_path(served)

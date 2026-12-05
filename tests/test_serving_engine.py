@@ -79,3 +79,32 @@ def test_a_requests_callback_reloads_from_inside_its_step():
         assert server.submit("y").result() == ("b", "b", "y", 2.0)
     finally:
         engine.close()
+
+
+@dataclass(frozen=True)
+class Formed(Named):
+    """`Named` over a packed matrix: each row answered with the form its served matrix states, the encoder
+    that packed its words (`NvFp4.form`)."""
+
+    def forward(self, variables, rows):
+        return [(row, variables["w"].form.hex()) for row in rows]
+
+
+def test_a_reload_of_words_another_form_packed_is_refused_and_keeps_the_served_pair():
+    """A reload whose packed matrix holds words of the served one's shapes but states another encoder's form
+    (`NvFp4.form`, a static field of its node) is refused before any leaf is copied, the served pair kept:
+    its words rebuilt into the served node would be read by the served form, the wrong weights served."""
+    import dataclasses
+
+    import pytest
+
+    from dew.nn.kernels.formats import NvFp4
+
+    served = NvFp4.quantized(jnp.linspace(-1.0, 1.0, 32 * 16, dtype=jnp.float32).reshape(32, 16))
+    other = dataclasses.replace(served, form=bytes(len(served.form)))
+    server = ScoringServer.from_task(Formed("a"), {"w": served})
+    with pytest.raises(ValueError):
+        server.reload(Formed("b"), {"w": other})
+    request = server.submit("x")
+    server.run()
+    assert request.result() == ("a", "a", "x", served.form.hex())
