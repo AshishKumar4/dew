@@ -577,16 +577,16 @@ class Trainer(Generic[Loss, Effects]):
         self.accumulation = self.update.of_tokens(loader.each_token_batch)
         self._update_read = True
         self.phase_passes.read(loader.each_device)
-        # Unstaged until its stream is read (`staged`): a ramp of a fit before is none of this one's, nor
-        # its batches read whole.
+        examples = clocked(examples, steps, bound_ends=loader.bound_ends,
+                           custom_progress=self.step is not None and progress)
+        if (examples is None) != (self._shape.examples is None):
+            vars(self).pop("_staging", None)  # read for the other clock's commit (`_staging`)
+        # Unstaged until its stream is read (`staged`): no ramp of a fit before, nor its batches read whole.
         self._shape = dataclasses.replace(
-            self._shape, prefetch=prefetch, rows=loader.batches or (loader.batch,),
-            ramp=(), stage_starts=frozenset(),
-            split=self._given_split if self._shape.ramp else self._shape.split,
-            examples=clocked(examples, steps, bound_ends=loader.bound_ends,
-                             custom_progress=self.step is not None and progress))
-        # A read that counts its passes for a cadence of them (`Loader.pass_examples` with no epochs bound,
-        # `dew.data.compile`'s `count_passes`), counted on the host alone: no part of the step's program.
+            self._shape, prefetch=prefetch, rows=loader.batches or (loader.batch,), ramp=(),
+            stage_starts=frozenset(), split=self._given_split if self._shape.ramp else self._shape.split,
+            examples=examples)
+        # A read counting its passes for a cadence (`Loader.pass_examples`, no epochs bound), on the host.
         self._counting = (self._shape.examples is None and loader.epochs is None
                           and loader.pass_examples is not None)
 

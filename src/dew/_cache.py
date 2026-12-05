@@ -713,15 +713,18 @@ def _implicit_refused(directory: str) -> str | None:
     (a read-only home, row 15388: its error stopped a run's load and a task's), each probing apart before any
     of JAX's settings move, or processes reading it as directories of their own (`seen_by_every_process`).
     A directory a run or a caller names is theirs, and its error stops them (`enable_compilation_cache`)."""
-    from dew._coordination import from_every_process, seen_by_every_process
+    from dew._coordination import from_every_process, pool_size, seen_by_every_process
 
-    reasons = from_every_process(_unwritable(directory))
+    # A process alone probes for itself, its backend unopened: XLA reads the flags `enable_compilation_cache`
+    # sets as the backend opens, which a pool's round (`jax.process_count`) would open first.
+    alone = pool_size() == 1
+    reasons = [_unwritable(directory)] if alone else from_every_process(_unwritable(directory))
     failed = next(((rank, reason) for rank, reason in enumerate(reasons) if reason is not None), None)
     if failed is not None:
         rank, reason = failed
-        where = "" if len(reasons) == 1 else f" on process {rank}"
+        where = "" if alone else f" on process {rank}"
         return f"is not writable{where} ({reason})"
-    if len(reasons) > 1 and not all(seen_by_every_process(directory)):
+    if not alone and not all(seen_by_every_process(directory)):
         return "is a directory of each process's own, which would compile a step on some and wait on others"
     return None
 

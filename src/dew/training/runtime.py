@@ -48,7 +48,15 @@ from dew._devices import (
     xla_flag,
 )
 from dew._logging import configure as configure_logging
-from dew._pool import PREEMPTED_EXIT, joins_pool, refuse_idle_gpus, runs_on_gpu, share_host, slurm_tasks_here
+from dew._pool import (
+    PREEMPTED_EXIT,
+    joins_pool,
+    refuse_idle_gpus,
+    runs_on_gpu,
+    share_host,
+    slurm_node_gpus,
+    slurm_tasks_here,
+)
 from dew.clusters import ClusterEnvironment, Joining, Scheduler, detected_environment
 from dew.training import faults
 
@@ -279,7 +287,8 @@ def _join_process_pool(environment: ClusterEnvironment | None, joins: bool) -> N
         # Before joining: a pool whose ranks see GPUs they will not use
         # trains on fewer than it was given, and nothing reports it.
         gpus = communicators.local_gpus()
-        refuse_idle_gpus(tasks, None if gpus is None else len(gpus), "this slurm step")
+        refuse_idle_gpus(tasks, None if gpus is None else len(gpus), "this slurm step",
+                         node=slurm_node_gpus())
     if not joins:
         return
     joining = Joining() if environment is None else environment.joining()
