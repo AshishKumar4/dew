@@ -16,7 +16,7 @@ import time
 from collections import Counter
 from collections.abc import Container, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 ci: Any = __spec__.loader_state
 """tools/armada/ci.py's names, read as each is used (`ci._Names`), which ci.py hands as this file's spec's
@@ -131,7 +131,9 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
                 misses_by_file.update({path for part in why[0] if (path := input_path(part)) is not None})
         impact.update(planned=len(ordinary), kept=sum(r in found for r in ordinary), observed=coverage.rows,
                       universal_files=sorted({path for part in coverage.parts or () if (path := input_path(part))}),
-                      missed_by_file=dict(misses_by_file))
+                      missed_by_file=dict(misses_by_file),
+                      placement_deferred=[ci.row(python, *r) for r in ordinary
+                                          if r not in found and PLACEMENT in misses.get(r, [])])
     missed.update(Counter(misses[e][0] for e in rows if e not in found))
     if changed is not None:
         unkept = [each for each in rows if each not in found]
@@ -161,11 +163,17 @@ def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[s
         return {site: stopped for site, stopped in zip(sites, pool.map(stop, sites), strict=True) if stopped}
 
 
-def usable_record(record, *, placed: bool, inline: bool) -> bool:
+PLACEMENT = "awaiting the executing task's resource limits"
+
+
+def usable_record(record, *, placed: bool, inline: bool, why: list[str] | None = None,
+                  epoch: str | None = None) -> TypeGuard[dict]:
     """A planner has no destination cgroup. An inline site owns its draws; a pooled row does not."""
     if record is None or record.get("depends") is None:
         return False
     if not placed and any(limit in record["depends"] for limit in ci.run_keys.followed.LIMITS.values()):
+        if why is not None and epoch is not None and record.get("key") and ci.standing(record, epoch):
+            why.append(PLACEMENT)
         return False
     return not inline or bool(record["row"].get("inline"))
 
@@ -216,7 +224,7 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         found = ci.recorded(ci.record_key(python, place, each, common), token)
         # The last run's inputs hashed once: its own key where fresh (`fresh`), else the green run of exactly
         # these, kept by that key (`green_key`) whatever ran since; why it was not, the class's word.
-        admitted = usable_record(found, placed=placed, inline=inline)
+        admitted = usable_record(found, placed=placed, inline=inline, why=why, epoch=current)
         recorded_set = found["depends"] if admitted else None
         parts = None if recorded_set is None else ci.run_keys.key_parts(name, split, recorded_set, reading)
         key = None if parts is None else ci.run_keys.hashed(common, parts)
@@ -239,7 +247,8 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         base = graded_base or ci.mainline()
         named = {} if base is None else ci.recorded(ci.main_key(base, python, place, each), token) or {}
         main_run = None if not named else ci.recorded(ci.green_key(python, place, each, named["key"]), token)
-        if (usable_record(main_run, placed=placed, inline=inline) and main_run["key"] == named["key"]
+        if (usable_record(main_run, placed=placed, inline=inline, why=why, epoch=current)
+                and main_run["key"] == named["key"]
                 and ci.run_keys.cache_key(common, name, split, main_run["depends"], reading) == named["key"]
                 and ci.standing(main_run, current)):
             return main_run, each
