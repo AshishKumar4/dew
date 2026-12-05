@@ -297,7 +297,8 @@ def _symmetric_poly_rule(precision: PrecisionLike, out_dtype, interpret_on_cpu: 
 
     def backward(saved, operands, cotangent):
         del saved
-        return _symmetric_poly_bwd(precision, *operands, cotangent)
+        a, coeffs = operands
+        return _symmetric_poly_bwd(precision, a, coeffs, cotangent)
 
     def portable(a, coeffs):
         # Over the matrix widened, its derivative's contributions summed wide, as the Gram's are.
