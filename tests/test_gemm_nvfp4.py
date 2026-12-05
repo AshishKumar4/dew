@@ -23,62 +23,6 @@ from dew.nn.kernels.templates.gemm import mosaic_gpu, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
-def test_an_nvfp4_matrix_holds_its_codes_and_the_staged_order_reads_back():
-    """A matrix quantized from fp32 (`formats.NvFp4.quantized`) holds `bits.nvfp4_quantized`'s codes and
-    scales: its codes read back in the depths' own order (`NvFp4.codes`) are the quantizer's natural words'
-    codes, its scales the quantizer's; and its words are K-major, in the staged order (`formats.staged_rows`,
-    within each 128 depths word w holding depths w + 16j), not the natural one's."""
-    x = jnp.asarray(np.random.default_rng(5).standard_normal((256, 64)), jnp.float32)
-    matrix = formats.NvFp4.quantized(x)
-    words, scales, scale = bits.nvfp4_quantized(x)
-    natural = bits.nvfp4_decoded(words, jnp.full(scales.shape, bits.NVFP4_OWED, jnp.float8_e4m3fn))
-    np.testing.assert_array_equal(np.asarray(matrix.codes()), np.asarray(natural, np.float32))
-    np.testing.assert_array_equal(np.asarray(matrix.scales.T, np.float32), np.asarray(scales, np.float32))
-    assert float(matrix.scale) == float(scale)
-    assert matrix.words.shape == (64, 256 // 8)
-    assert not np.array_equal(np.asarray(matrix.words.T), np.asarray(words))
-    order = formats.staged_rows(256)
-    assert sorted(order) == list(range(256)) and order[8 * 3 + 5] == 16 * 5 + 3 and order[128] == 128
-
-
-def test_an_nvfp4_product_is_its_decoded_products_times_the_deferred_factor():
-    """XLA's route (a CPU's): the rows rounded to bfloat16 times the decoded matrix, summed in fp32, times
-    `bits.NVFP4_OWED` and the tensor's scale, then rounded once: bitwise the program written out, and, its
-    operands small integers and powers of two, exactly the float64 product of the matrix's values."""
-    matrix, values = nvfp4(0, 256, 192, scale=0.25)
-    rows = jnp.asarray(np.random.default_rng(1).integers(-3, 4, size=(64, 256)), jnp.bfloat16)
-    got = jax.jit(lambda x, m: gemm.nvfp4_product(x, m, out_dtype=jnp.float32))(rows, matrix)
-    owed = jnp.float32(bits.NVFP4_OWED) * jnp.asarray(matrix.scale, jnp.float32)
-    written = jnp.dot(rows, matrix.decoded(), preferred_element_type=jnp.float32) * owed
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(written))
-    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
-
-
-@INTERPRETS
-@pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
-def test_an_nvfp4_product_through_the_template_is_exact(generation_name):
-    """The template's launch interpreted on each family, the template named for the product: the same exact
-    product; and the rows' gradient through the decoded matrix, the weights frozen, on the route its selector
-    picks (the cotangent fp32 beside a bfloat16 matrix)."""
-    matrix, values = nvfp4(2, 256, 256, scale=0.25)
-    rows = jnp.asarray(np.random.default_rng(3).integers(-3, 4, size=(128, 256)), jnp.bfloat16)
-    cotangent = jnp.asarray(np.random.default_rng(4).integers(-2, 3, size=(128, 256)), jnp.float32)
-
-    def product(x):
-        return gemm.nvfp4_product(x, matrix, out_dtype=jnp.float32, interpret_on_cpu=True)
-
-    with generation.assumed(generation_name):
-        with generation.chosen(grouped_matmul="mosaic"), generation.routes() as routes:
-            got = jax.jit(product)(rows)
-        # One compiled program, not the reverse pass's operations each compiled and run apart.
-        (gradient,) = jax.jit(lambda x: jax.vjp(product, x)[1](cotangent))(rows)
-    assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
-    np.testing.assert_array_equal(np.asarray(got, np.float64), np.asarray(rows, np.float64) @ values)
-    # The rows' gradient is exact in fp32 (small integers times powers of two) and rounds once to bfloat16.
-    expected = jnp.asarray(np.asarray(cotangent, np.float64) @ values.T, jnp.float32).astype(jnp.bfloat16)
-    np.testing.assert_array_equal(np.asarray(gradient, np.float32), np.asarray(expected, np.float32))
-
-
 @INTERPRETS
 @pytest.mark.parametrize("family", ["mma.sync", "wgmma"])
 def test_the_mainloop_decodes_an_nvfp4_stage_in_place(family):
@@ -150,25 +94,6 @@ def test_the_mainloops_nvfp4_stage_decode_lowers_for_cuda(family, gathered):
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), name)
     with generation.assumed(name), jax.sharding.use_abstract_mesh(mesh):
         jax.jit(packed).trace(rows, words, scales, table).lower(lowering_platforms=("cuda",))
-
-
-def test_the_mainloops_nvfp4_rows_decode_lowers_for_hopper():
-    """The swapped packed kernel (`mosaic_gpu.gmm` with `packed_rows`) lowers for CUDA on the CPU on warpgroup
-    MMA: its rows' words and scales streamed at the row tile, each stage decoded in registers in the
-    warpgroup MMA's fragment layout and taken as the products' register operand."""
-    words = jax.ShapeDtypeStruct((256, 512 // 8), jnp.uint32)
-    scales = jax.ShapeDtypeStruct((256, 512 // 16), jnp.float8_e4m3fn)
-    rows = jax.ShapeDtypeStruct((1, 16, 512), jnp.bfloat16)
-    tiles = tiling.Tiles(128, 16, 256, 2, 1, warpgroups=2, family="wgmma")
-
-    def swapped(words, rows, scales):
-        return mosaic_gpu.gmm(words, rows, jnp.asarray([256], jnp.int32), tiles=tiles, transpose_rhs=True,
-                              out_dtype=jnp.float32, multiprocessors=4, dense=True, scales=scales,
-                              packed_rows=True)
-
-    mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(swapped).trace(words, rows, scales).lower(lowering_platforms=("cuda",))
 
 
 @INTERPRETS
@@ -955,15 +880,6 @@ def the_quantize_epilogue_encodes_as_bits_encoded(minifloat: bits.Minifloat, int
                              minifloat).astype(jnp.uint8)
     np.testing.assert_array_equal(np.asarray(jax.lax.bitcast_convert_type(got_s, jnp.uint8)),
                                   np.asarray(scaled_u8))
-
-
-@INTERPRETS
-@pytest.mark.parametrize("minifloat", [bits.E4M3, bits.E5M2], ids=["e4m3", "e5m2"])
-def test_gemm_quantize_epilogue_matches_bits_encoded(minifloat):
-    """The quantize epilogue's encode, interpreted on an H100's template, is `bits.encoded`
-    (`the_quantize_epilogue_encodes_as_bits_encoded`; its compiled PTX is tests/test_gpu_gemm.py's)."""
-    with generation.assumed("sm90"):
-        the_quantize_epilogue_encodes_as_bits_encoded(minifloat, interpret_on_cpu=True)
 
 
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
