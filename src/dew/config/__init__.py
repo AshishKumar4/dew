@@ -393,11 +393,13 @@ def _launched_apart(record: dict[str, JSON]) -> dict[str, JSON]:
     fields = record["fields"]
     assert isinstance(fields, dict)
     trainer = fields["trainer"]
-    assert isinstance(trainer, Mapping)
-    named = _records.class_record(trainer)
-    held = {key: value for key, value in (trainer if named is None else named[1]).items()
-            if key not in TrainerConfig.LAUNCHED}
-    return {**record, "fields": {**fields, "trainer": held if named is None else {**trainer, "fields": held}}}
+    assert isinstance(trainer, dict)
+    named = _records.class_record(trainer) is not None
+    inner = trainer.get("fields", {}) if named else trainer
+    assert isinstance(inner, dict)
+    held: dict[str, JSON] = {key: value for key, value in inner.items() if key not in TrainerConfig.LAUNCHED}
+    saved: dict[str, JSON] = {**trainer, "fields": held} if named else held
+    return {**record, "fields": {**fields, "trainer": saved}}
 
 
 def _chain_record(value: Dataset | Mapping[str, Dataset] | None) -> JSON:
