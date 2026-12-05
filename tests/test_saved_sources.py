@@ -378,10 +378,14 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     Qwen 3.5's chat backbone, its image processor with it) holds that processor's files as it holds its
     tokenizer's, so with the release gone it resumes and trains its second step, and its task loads, its
     processor read from the run's copy (row 15383: the processor was read from the release it recorded,
-    which a resume and a load needed in place)."""
+    which a resume and a load needed in place). The files a native release of its step carries hold the
+    processor's copy, as they hold the tokenizer's (row 15512: they held the tokenizer's alone)."""
     from run_kinds import QWEN_TINY
 
+    from dew._records import json_value, record
+    from dew.data.text import held_place
     from dew.decision import Decide
+    from dew.interop.saved_sources import step_records
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     release = tmp_path / "release"
@@ -395,32 +399,15 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     assert Decide.from_run(str(tmp_path / "runs" / "media")).processor is not None
     shutil.move(release, tmp_path / "moved")
     trained(run, tmp_path, "media", trainer={"name": "media", "steps": 2, "checkpoint_final": True})
-    task = Decide.from_run(str(tmp_path / "runs" / "media"))
+    media = str(tmp_path / "runs" / "media")
+    task = Decide.from_run(media)
     assert task.weights.step == 2 and task.processor is not None
-
-
-@attending("xla")
-def test_a_media_decision_runs_native_release_carries_its_processor(tmp_path, monkeypatch):
-    """A decision run whose head's format holds no backbone of its family (a fresh head over Qwen 3.5's chat
-    backbone, which ships an image processor) exports as its native release, which carries the copy of the
-    processor's files the run holds as it carries its tokenizer's: with the release the run started from
-    gone, the export loads as its task with its processor (`dew.pipeline`; row 15512: the export carried
-    the tokenizer's copy alone, and its processor was read from the gone release)."""
-    from run_kinds import QWEN_TINY
-
-    from dew.inference.loading import pipeline
-
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    release = tmp_path / "release"
-    release.mkdir()
-    for part in QWEN_TINY.iterdir():
-        (release / part.name).symlink_to(part.resolve())
-    run = DecisionRunConfig.cli(["--pretrained", str(release), "--rows.max-len", "768"],
-                                default=decision(tmp_path, drawn=False))
-    trained(run, tmp_path, "media", trainer={"checkpoint_final": True})
-    shutil.move(release, tmp_path / "moved")
-    export_run(SavedRun.pinned(str(tmp_path / "runs" / "media")), tmp_path / "exported")
-    assert pipeline(str(tmp_path / "exported")).processor is not None
+    # A native release of the step carries the processor's copy beside the tokenizer's (row 15512).
+    saved = SavedRun.at(media)
+    files = {str(name): str(digest) for name, digest in record(saved.record["processor_files"],
+                                                               "processor_files").items()}
+    carried = {str(path) for path in step_records(json_value(saved.record, "record"), media, saved.step)}
+    assert {str(held_place(media, files) / name) for name in files} <= carried
 
 
 @attending("xla")
