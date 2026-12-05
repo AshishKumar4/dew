@@ -15,6 +15,7 @@ from flax.linen.dtypes import promote_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.custom_derivatives import SymbolicZero
 
+from ... import _facts
 from ..derivative_kinds import KernelGlue, Protected
 from ..derivatives import contracted, declared_tangent
 from ..precision import accumulated, at_least_fp32, ragged, rounded_operand, scaled_partial, stated_algorithm
@@ -333,7 +334,7 @@ def exponent_scaled(lhs_codes: jax.Array, lhs_exponents: jax.Array, kernel_codes
         return _block_walk(lhs_codes, kernel_codes, group_sizes, depth, start, added, finished,
                            precision=jax.lax.Precision.DEFAULT)
 
-    if not wide_cpu_arithmetic() or jax.config.jax_default_matmul_precision == FP32_SUMS:
+    if not wide_cpu_arithmetic() or _facts.matmul_precision() == FP32_SUMS:
         return narrow()
 
     def wide():
@@ -479,7 +480,7 @@ def _ragged_tangent(primals, tangents):
     # the default alone, which a TPU's kernel takes at no other); frozen, the matrix moves nothing.
     tangent = (jnp.zeros((rows.shape[0], matrix.shape[-1]), jnp.float32) if isinstance(d_rows, SymbolicZero)
                else xla_ragged_dot(d_rows.astype(jnp.float32), matrix, group_sizes,
-                                                precision=jax.config.jax_default_matmul_precision,
+                                                precision=_facts.matmul_precision(),
                                                 preferred_element_type=jnp.float32))
     return _decoded_ragged_dot(rows, matrix, group_sizes), tangent
 
