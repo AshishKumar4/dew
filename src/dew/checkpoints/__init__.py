@@ -135,6 +135,7 @@ from dew.checkpoints._state_trees import (
 from dew.checkpoints._step_records import counted_processes, gather_positions, read_position, step_record
 from dew.checkpoints.averaging import (
     Averaged as Averaged,
+    NotOneModel as NotOneModel,
     averaged as averaged,
     averaged_pinned as averaged_pinned,
 )

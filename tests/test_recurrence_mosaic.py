@@ -49,6 +49,7 @@ from test_recurrence_chunk import (
     HOOKS,
     KEY_WIDTH,
     LENGTH,
+    MOST_DOCUMENTS,
     ROUTES,
     SEEDS as HOOK_SEEDS,
     assert_packed_on_par,
@@ -572,7 +573,11 @@ def every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_
         with pytest.raises(REFUSED):
             formed(forms, jax.eval_shape)(functools.partial(chunk_on, 'mosaic_gpu', hooks), sample)
         return
-    dew = jax.jit(formed(forms, functools.partial(chunk_on, 'mosaic_gpu', hooks)))
+    # Packed documents bounded as a layer bounds its batch (`max_segments`, the draw's most a row): unbounded,
+    # the template laid a slot a token, each dead one walked by the interpreter (tmp/Recurrence/cpuprof). The
+    # unbounded layout's witnesses are test_recurrence_chunk's eight-draw packed template sites.
+    bound = {'max_segments': MOST_DOCUMENTS} if packed else {}
+    dew = jax.jit(formed(forms, functools.partial(chunk_on, 'mosaic_gpu', hooks, **bound)))
     reference = jax.jit(functools.partial(token_by_token, hooks))
     assert_as_exact(dew, reference, functools.partial(hooked_draw, hooks, packed),
                     f'the mosaic forward, {hooks} packed={packed} under the {forms} forms',
