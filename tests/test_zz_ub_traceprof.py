@@ -69,13 +69,18 @@ def test_trace_profile():
     finally:
         planning.FitSearch.lowering = lowering
     stats = pstats.Stats(profile, stream=io.StringIO())
-    rows = []
-    for (path, line, name), (calls, _, own, cumulative, _) in stats.stats.items():
-        short = path.split("/src/dew/")[-1] if "/src/dew/" in path else path.split("site-packages/")[-1]
-        rows.append((cumulative, own, calls, f"{short[-48:]}:{line}({name[:30]})"))
-    dew = sorted((row for row in rows if "dew" in row[3] or row[3].startswith(("nn/", "training/"))),
-                 reverse=True)[20:70]
-    own = sorted(rows, key=lambda row: -row[1])[:22]
-    raise AssertionError(f"lowering took {took}\nCUM\n" + "\n".join(
-        f"{cum:6.1f} {calls:6d} {where}" for cum, _, calls, where in dew) + "\nOWN\n" + "\n".join(
-        f"{mine:6.1f} {calls:7d} {where}" for _, mine, calls, where in own))
+
+    def short(key):
+        path, line, name = key
+        path = path.split("/src/dew/")[-1] if "/src/dew/" in path else path.split("site-packages/")[-1]
+        return f"{path[-40:]}:{line}({name[:24]})"
+
+    own = sorted(stats.stats.items(), key=lambda item: -item[1][2])[:24]
+    lines = [f"lowering took {took}"]
+    lines += [f"OWN {stat[2]:6.1f} CUM {stat[3]:6.1f} N {stat[1]:8d} {short(key)}" for key, stat in own]
+    for key, stat in own[:4]:
+        callers = sorted(stat[4].items(), key=lambda item: -item[1][3])[:4]
+        lines += [f"  <-{short(key)[-30:]} from {short(caller)} cum {c[3]:6.1f} n {c[1]}" for caller, c in callers]
+    for line in lines:
+        print("ZZ", line[:150])
+    print("ZZEND", flush=True)
