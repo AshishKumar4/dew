@@ -1,11 +1,12 @@
 """The accurate form's ties claim (docs/design/testing.md, fast and accurate forms: it keeps apart every pair
-of values the reference keeps apart), as the gate holds it (`reference_error.assert_merges_no_ties`): which
+of values the reference keeps apart), as the gate holds it (`ties.assert_merges_no_ties`): which
 pairs it holds, and which the reference keeps apart."""
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, assert_merges_no_ties
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact
+from ties import assert_merges_no_ties
 
 U = 2.0 ** -23
 """float32's ulp at one."""

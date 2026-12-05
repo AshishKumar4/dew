@@ -40,10 +40,10 @@ from reference_error import (
     FEWEST_SEEDS,
     as_given,
     assert_as_exact,
-    assert_merges_no_ties,
     widened,
     with_gradients,
 )
+from ties import assert_merges_no_ties
 
 from dew.nn.documents import CrossDocuments
 from dew.nn.kernels import decode_attention, decode_launch, generation, tuning
