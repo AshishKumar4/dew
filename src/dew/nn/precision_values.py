@@ -3,6 +3,8 @@
 (`templates.product_modes`) reads them without the precision seams (`dew.nn.precision`)."""
 import jax
 
+from dew import _facts
+
 
 def precision_names(precision: jax.lax.PrecisionLike) -> frozenset[str]:
     """The canonical names a `jax.lax.PrecisionLike` spells, unordered.
@@ -45,4 +47,4 @@ def effective_precision(precision: jax.lax.PrecisionLike) -> jax.lax.PrecisionLi
     one (`jax_default_matmul_precision`, a run's `Numerics.matmul`, `generation.run_precision`), which a
     route takes as the call's declaration, honouring it or handing the call to a route that does, never
     replacing it with a backend's own arithmetic."""
-    return precision if precision_names(precision) else jax.config.jax_default_matmul_precision
+    return precision if precision_names(precision) else _facts.configured("jax_default_matmul_precision")

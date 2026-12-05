@@ -742,7 +742,7 @@ def _wide_cpu_products(*operands) -> bool:
 def _sums_in_float64(*operands) -> bool:
     """Whether a CPU sums these operands' products in float64 (`accumulated`): Dew's wide CPU arithmetic's
     products (`_wide_cpu_products`), in no scope that states fp32 sums (`FP32_SUMS`)."""
-    return _wide_cpu_products(*operands) and jax.config.jax_default_matmul_precision != FP32_SUMS
+    return _wide_cpu_products(*operands) and _facts.configured("jax_default_matmul_precision") != FP32_SUMS
 
 
 def sums_in_float64(*operands) -> bool:
@@ -1773,7 +1773,7 @@ def compensates_loops() -> bool:
     from dew.nn.kernels.generation import backend
 
     return (wide_cpu_arithmetic() and backend() == "cpu"
-            and jax.config.jax_default_matmul_precision != FP32_SUMS and not _intercepted())
+            and _facts.configured("jax_default_matmul_precision") != FP32_SUMS and not _intercepted())
 
 
 def running_sum(shape: tuple[int, ...], dtype: DTypeLike) -> jax.Array:

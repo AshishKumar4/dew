@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.custom_derivatives import zero_from_primal
 
+from dew import _facts
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import contracted, straight_through, with_gradients_formed
 from dew.nn.float_bits import binade_of
@@ -108,7 +109,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
     output = hooks.output
     wide = None if output.fn is None else jnp.promote_types(query.dtype, jnp.float32).name
     config = _Config(scale, *run_forms(natural, accurate), narrowed, in_key,
-                     jax.config.jax_default_matmul_precision, wide)
+                     _facts.configured("jax_default_matmul_precision"), wide)
     out = _attend(config, query, key, value, spans, dataclasses.replace(hooks, output=NO_HOOK))
     if output.fn is None:
         return out
@@ -378,7 +379,7 @@ def holds_prologue(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
     (M-NA-99)."""
     if hooks.query.fn is None:
         return False
-    config = _Config(None, *run_forms(), None, in_key, jax.config.jax_default_matmul_precision)
+    config = _Config(None, *run_forms(), None, in_key, _facts.configured("jax_default_matmul_precision"))
     for residuals in (False, True):
         _, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=residuals,
                                                  published=False)

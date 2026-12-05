@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING
 import jax
 import jax.numpy as jnp
 
+from dew import _facts
 from dew.nn.decode_geometry import grouped_query
 from dew.nn.precision import FP32_PRODUCTS
 from dew.nn.precision_values import precision_names
@@ -130,7 +131,7 @@ def run_products(case: "AttentionCase") -> bool:
     them: fp32 operands in IEEE fp32 (`highest`, F32_F32_F32), which the decode kernels compute (the decode
     kernel's highest precision, the template's exact parts), not TF32's or bf16 passes', which xla's
     attention honors; 16-bit operands summed in fp32, every declaration but an algorithm summing narrower."""
-    names = precision_names(jax.config.jax_default_matmul_precision) - {"DEFAULT"}
+    names = precision_names(_facts.configured("jax_default_matmul_precision")) - {"DEFAULT"}
     if not names:
         return True
     if jnp.dtype(case.dtype) == jnp.dtype(jnp.float32):
@@ -139,7 +140,7 @@ def run_products(case: "AttentionCase") -> bool:
 
 
 PRODUCTS = _Need('products', run_products,
-                 lambda case: f"the run declares products ({jax.config.jax_default_matmul_precision}) the "
+                 lambda case: f"the run declares products ({_facts.configured("jax_default_matmul_precision")}) the "
                               f"decode kernels do not compute for {case.dtype} operands: xla's attention "
                               "honors them", row=INHERENT)
 """The run's declared products a decode kernel computes (`run_products`), the decode selector's kernels'
