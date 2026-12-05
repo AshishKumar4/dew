@@ -171,66 +171,96 @@ def test_a_weakly_typed_product_of_no_groups_stays_weak():
     assert wide.dtype == jnp.float32 and wide.weak_type
 
 
+def _no_groups_derivatives(how, rows, bank, sizes):
+    """A ragged product of no groups' value and derivative taken eagerly by `how`: called alone (`call`), a
+    JVP in both operands (`jvp`; under `jax.disable_jit`, `jvp unjitted`) or a batch of two of its rows
+    (`vmap`): `(value, derivative)`, the derivative's leaves none where it is called alone."""
+    from dew.nn.kernels import xla_products
+
+    def product(rows, bank):
+        return xla_products.placed_ragged_dot(rows, bank, sizes, preferred_element_type=jnp.float32)
+
+    if how == "call":
+        return product(rows, bank), ()
+    if how.startswith("jvp"):
+        moves = (jnp.ones_like(rows), jnp.ones_like(bank))
+        with jax.disable_jit(how == "jvp unjitted"):
+            return jax.jvp(product, (rows, bank), moves)
+    batched = jax.vmap(lambda rows: product(rows, bank))(jnp.stack([rows, rows]))
+    return batched[0], batched
+
+
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("weak", [False, True], ids=["strong", "weak"])
-def test_an_eager_product_of_no_groups_lands_on_its_operands_mesh(weak):
-    """A ragged product of no groups called eagerly outside any mesh context over a bank its two Explicit
-    devices split by its width, the rows and sizes committed to the same mesh
-    (`xla_products.placed_ragged_dot`): its zeros made on those devices at the product's placement, its
-    columns split as the bank's (train 1484's review: zeros allocated at the abstract mesh were refused);
-    over weakly typed operands, weak as JAX types the product, so beside bfloat16 the sum stays bfloat16
-    (its confirm)."""
+def test_an_eager_product_of_no_groups_lands_where_a_product_of_its_operands_would():
+    """A ragged product of no groups called or transformed eagerly outside any mesh context
+    (`xla_products.placed_ragged_dot`) makes its zeros, +0, where JAX places a product of its operands:
+    over a bank two Explicit devices split by its width, the rows holding a NaN and the infinities, called
+    and through a JVP (jitted or not) and a batch, on those devices with its columns split as the bank's
+    (train 1484's review: zeros allocated at the abstract mesh were refused; train 1493's review K-F1: an
+    eager JVP made its zero tangent there, on no device), over weakly typed operands weak as JAX types the
+    product (its confirm), and jitted over its rows with the bank and sizes a closure's, in the mesh's
+    context (train 1490's review K-F1: a mesh entered while JAX traced was refused); over a mesh of two Auto
+    devices on both (`sharding.placed_zeros`'s review: on the default device alone); and over operands
+    committed to the second device, the first the default, committed there, called and transformed (row
+    14112's second and third reviews, train 1493's review K-F1: on the default device, uncommitted)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels import xla_products
 
-    mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
-
-    def filled(shape, value):
-        return jnp.full(shape, value) if weak else jnp.full(shape, value, jnp.float32)
-
-    rows = jax.device_put(filled((8, 4), 1.0), NamedSharding(mesh, PartitionSpec()))
-    bank = jax.device_put(filled((0, 4, 128), 1.0), NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
-    sizes = jax.device_put(jnp.full((0,), 0) if weak else jnp.zeros((0,), jnp.int32),
-                           NamedSharding(mesh, PartitionSpec()))
-    out = xla_products.placed_ragged_dot(rows, bank, sizes,
-                                         preferred_element_type=None if weak else jnp.float32)
-    if weak:
-        assert out.weak_type and (out + jnp.ones((8, 128), jnp.bfloat16)).dtype == jnp.bfloat16
-    placed = out.sharding
-    assert isinstance(placed, NamedSharding) and placed.mesh == mesh and placed.spec[-1] == "tensor"
-    np.testing.assert_array_equal(np.asarray(out), np.zeros((8, 128), np.float32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_jitted_product_of_no_groups_over_a_closed_over_bank_keeps_its_placement():
-    """A ragged product of no groups jitted over its rows in the mesh's context, its bank and sizes a
-    closure's concrete arrays its two Explicit devices split by width: its zeros placed as the bank's
-    columns, no mesh entered while JAX traces (train 1490's review K-F1: `jax.set_mesh` inside the trace
-    was refused, the mesh already in scope)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.kernels import xla_products
+    def zeros(each):
+        got = np.asarray(each, np.float32)
+        np.testing.assert_array_equal(got, np.zeros_like(got))
+        assert not np.signbit(got).any()
 
     mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
-    bank = jax.device_put(jnp.ones((0, 4, 128), jnp.float32), NamedSharding(mesh, PartitionSpec(None, None,
-                                                                                                "tensor")))
-    sizes = jax.device_put(jnp.zeros((0,), jnp.int32), NamedSharding(mesh, PartitionSpec()))
-    rows = jax.device_put(jnp.ones((8, 4), jnp.float32), NamedSharding(mesh, PartitionSpec()))
+    whole = NamedSharding(mesh, PartitionSpec())
+    by_width = NamedSharding(mesh, PartitionSpec(None, None, "tensor"))
+    held = jnp.ones((8, 4), jnp.float32).at[0, :3].set(jnp.asarray([jnp.nan, jnp.inf, -jnp.inf]))
+    rows, bank = jax.device_put(held, whole), jax.device_put(jnp.ones((0, 4, 128), jnp.float32), by_width)
+    sizes = jax.device_put(jnp.zeros((0,), jnp.int32), whole)
+    for how in ("call", "jvp", "jvp unjitted", "vmap"):
+        value, derivative = _no_groups_derivatives(how, rows, bank, sizes)
+        assert value.sharding.mesh == mesh and value.sharding.spec[-1] == "tensor", how
+        for each in (value, *jax.tree.leaves(derivative)):
+            assert each.devices() == set(mesh.devices.flat), how
+            zeros(each)
+    weak = xla_products.placed_ragged_dot(jax.device_put(jnp.full((8, 4), 1.0), whole),
+                                          jax.device_put(jnp.full((0, 4, 128), 1.0), by_width),
+                                          jax.device_put(jnp.full((0,), 0), whole))
+    assert weak.weak_type and (weak + jnp.ones((8, 128), jnp.bfloat16)).dtype == jnp.bfloat16
+    assert weak.sharding.mesh == mesh and weak.sharding.spec[-1] == "tensor"
+    zeros(weak)
     with jax.set_mesh(mesh):
-        out = jax.jit(lambda rows: xla_products.placed_ragged_dot(rows, bank, sizes,
-                                                                  preferred_element_type=jnp.float32))(rows)
-    placed = out.sharding
-    assert isinstance(placed, NamedSharding) and placed.spec[-1] == "tensor"
-    np.testing.assert_array_equal(np.asarray(out), np.zeros((8, 128), np.float32))
+        closed = jax.jit(lambda rows: xla_products.placed_ragged_dot(
+            rows, bank, sizes, preferred_element_type=jnp.float32))(rows)
+    assert closed.sharding.spec[-1] == "tensor"
+    zeros(closed)
+
+    auto = jax.make_mesh((2,), ("tensor",), (AxisType.Auto,), devices=jax.devices()[:2])
+    on_auto = (jax.device_put(operand, NamedSharding(auto, PartitionSpec()))
+               for operand in (jnp.ones((8, 4), jnp.float32), jnp.ones((0, 4, 128), jnp.float32),
+                               jnp.zeros((0,), jnp.int32)))
+    value, _ = _no_groups_derivatives("call", *on_auto)
+    assert value.devices() == set(auto.devices.flat)
+    zeros(value)
+
+    device = jax.devices()[1]
+    committed = jax.device_put((jnp.ones((8, 4), jnp.float32), jnp.ones((0, 4, 128), jnp.float32),
+                                jnp.zeros((0,), jnp.int32)), device)
+    for how in ("call", "jvp", "jvp unjitted", "vmap"):
+        value, derivative = _no_groups_derivatives(how, *committed)
+        for each in (value, *jax.tree.leaves(derivative)):
+            assert each.devices() == {device} and each.committed, how
+            zeros(each)
 
 
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16], ids=["bf16", "f16"])
-def test_an_eager_product_of_no_groups_holds_where_half_float_sums_are_refused(dtype):
-    """A ragged product of no groups over half-float rows and bank, called eagerly with
-    `jax_allow_f16_reductions` off (`xla_products.placed_ragged_dot`): its zeros +0 of the product's shape
-    and type, where the zeros read from their operands had summed half floats, which that flag refuses
-    (train 1509's K-F1)."""
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.bool_], ids=["bf16", "f16", "bool"])
+def test_an_eager_product_of_no_groups_is_its_typed_zeros(dtype):
+    """A ragged product of no groups over rows and a bank of `dtype`, called eagerly with
+    `jax_allow_f16_reductions` off and no preferred dtype (`xla_products.placed_ragged_dot`): its zeros of
+    the product's shape and type, +0 a half float's and false a bool's, where the zeros read from their
+    operands summed them, which that flag refuses for half floats (train 1509's K-F1) and a sum takes not
+    for bools (theme 26's review)."""
     from jax._src import config as jax_config
 
     from dew.nn.kernels import xla_products
@@ -242,116 +272,6 @@ def test_an_eager_product_of_no_groups_holds_where_half_float_sums_are_refused(d
     got = np.asarray(out, np.float32)
     np.testing.assert_array_equal(got, np.zeros_like(got))
     assert not np.signbit(got).any()
-
-
-def test_an_eager_product_of_no_groups_over_bools_is_its_false_zeros():
-    """A ragged product of no groups over boolean rows and bank, called eagerly
-    (`xla_products.placed_ragged_dot`, no preferred dtype: JAX types it bool): its zeros false, of the
-    product's shape and type (theme 26's review: the zeros read from their operands summed bools, which a sum
-    takes not)."""
-    from dew.nn.kernels import xla_products
-
-    out = xla_products.placed_ragged_dot(jnp.ones((8, 4), jnp.bool_), jnp.ones((0, 4, 128), jnp.bool_),
-                                         jnp.zeros((0,), jnp.int32))
-    assert out.dtype == jnp.bool_ and out.shape == (8, 128)
-    assert not np.asarray(out).any()
-
-
-def _no_groups_derivatives(how, rows, bank, sizes):
-    """A ragged product of no groups' value and derivative taken eagerly by `how`: a JVP in both operands
-    (`jvp`; under `jax.disable_jit`, `jvp unjitted`) or a batch of two of its rows (`vmap`): `(value,
-    derivative)`."""
-    from dew.nn.kernels import xla_products
-
-    def product(rows, bank):
-        return xla_products.placed_ragged_dot(rows, bank, sizes, preferred_element_type=jnp.float32)
-
-    if how.startswith("jvp"):
-        moves = (jnp.ones_like(rows), jnp.ones_like(bank))
-        with jax.disable_jit(how == "jvp unjitted"):
-            return jax.jvp(product, (rows, bank), moves)
-    batched = jax.vmap(lambda rows: product(rows, bank))(jnp.stack([rows, rows]))
-    return batched[0], batched
-
-
-DERIVATIVES = ("jvp", "jvp unjitted", "vmap")
-"""Each eager transformation `_no_groups_derivatives` takes a product of no groups through."""
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("how", DERIVATIVES)
-def test_an_eager_derivative_of_a_product_of_no_groups_lands_on_its_operands_mesh(how):
-    """A ragged product of no groups over a bank its two Explicit devices split by its width, its rows
-    holding a NaN and the infinities, transformed eagerly outside any mesh context
-    (`xla_products.placed_ragged_dot`): its value and its derivative (a tangent, a batch) +0 everywhere,
-    made on those devices, the value's columns split as the bank's (train 1493's review K-F1: an eager
-    `jax.jvp` made its zero tangent at the abstract mesh, on no device)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
-    held = jnp.ones((8, 4), jnp.float32).at[0, :3].set(jnp.asarray([jnp.nan, jnp.inf, -jnp.inf]))
-    rows = jax.device_put(held, NamedSharding(mesh, PartitionSpec()))
-    bank = jax.device_put(jnp.ones((0, 4, 128), jnp.float32),
-                          NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
-    sizes = jax.device_put(jnp.zeros((0,), jnp.int32), NamedSharding(mesh, PartitionSpec()))
-    value, derivative = _no_groups_derivatives(how, rows, bank, sizes)
-    placed = value.sharding
-    assert isinstance(placed, NamedSharding) and placed.mesh == mesh and placed.spec[-1] == "tensor"
-    for each in (value, *jax.tree.leaves(derivative)):
-        assert each.devices() == set(mesh.devices.flat)
-        got = np.asarray(each)
-        np.testing.assert_array_equal(got, np.zeros_like(got))
-        assert not np.signbit(got).any()
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("how", DERIVATIVES)
-def test_an_eager_derivative_of_a_product_of_no_groups_lands_on_its_operands_device(how):
-    """A ragged product of no groups over operands committed to the second of two devices, the first the
-    default, transformed eagerly (`xla_products.placed_ragged_dot`): its value and its derivative committed
-    to its operands' device, where JAX places a product of them (train 1493's review K-F1: under an eager
-    transformation its zeros were made uncommitted on the default device)."""
-    device = jax.devices()[1]
-    rows, bank, sizes = jax.device_put((jnp.ones((8, 4), jnp.float32), jnp.ones((0, 4, 128), jnp.float32),
-                                        jnp.zeros((0,), jnp.int32)), device)
-    value, derivative = _no_groups_derivatives(how, rows, bank, sizes)
-    for each in (value, *jax.tree.leaves(derivative)):
-        assert each.devices() == {device} and each.committed
-        np.testing.assert_array_equal(np.asarray(each), np.zeros(each.shape, np.float32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_an_eager_product_of_no_groups_on_an_auto_mesh_lands_on_its_devices():
-    """A ragged product of no groups called eagerly outside any mesh context over operands placed on a mesh
-    of two Auto devices: its zeros made on both, as a product of them would be (`sharding.placed_zeros`'s
-    review: an Auto mesh's operands' zeros were made on the default device alone)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.kernels import xla_products
-
-    mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Auto,), devices=jax.devices()[:2])
-    rows, bank, sizes = (jax.device_put(operand, NamedSharding(mesh, PartitionSpec()))
-                         for operand in (jnp.ones((8, 4), jnp.float32), jnp.ones((0, 4, 128), jnp.float32),
-                                         jnp.zeros((0,), jnp.int32)))
-    out = xla_products.placed_ragged_dot(rows, bank, sizes, preferred_element_type=jnp.float32)
-    assert out.devices() == set(mesh.devices.flat)
-    np.testing.assert_array_equal(np.asarray(out), np.zeros((8, 128), np.float32))
-
-
-@pytest.mark.mesh(devices=2)
-def test_an_eager_product_of_no_groups_lands_on_its_operands_device():
-    """A ragged product of no groups called eagerly over operands committed to the second of two devices,
-    the first the default (`xla_products.placed_ragged_dot`): its zeros committed to its operands' device,
-    where JAX places a product of them (row 14112's second review: they were made on the default device;
-    its third: uncommitted there)."""
-    from dew.nn.kernels import xla_products
-
-    device = jax.devices()[1]
-    rows, bank, sizes = jax.device_put((jnp.ones((8, 4), jnp.float32), jnp.ones((0, 4, 128), jnp.float32),
-                                        jnp.zeros((0,), jnp.int32)), device)
-    out = xla_products.placed_ragged_dot(rows, bank, sizes, preferred_element_type=jnp.float32)
-    assert out.devices() == {device} and out.committed
-    np.testing.assert_array_equal(np.asarray(out), np.zeros((8, 128), np.float32))
 
 
 STACKED = {"no depth": (0, 8), "no width": (8, 0), "a layer's first groups": (64, 128)}
