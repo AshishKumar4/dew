@@ -216,11 +216,32 @@ def stand_in(tables: Mapping[str, _generated.Forms]) -> None:
     _OVERRIDES.set(Overrides({**held.tables, **tables}))
 
 
+_STOOD_READ: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
+    "dew.algebra.tangents.stood_read", default=None)
+"""The names whose standing-in forms a `stood_read` block read (`_forms`)."""
+
+
+@contextlib.contextmanager
+def stood_read() -> Iterator[set[str]]:
+    """Within the block, the name of each derived tangent whose forms standing in (`overridden`) the block
+    read, gathered in the yielded set: a value the block computes is the standing forms' own where it is
+    not empty, and the same under any forms standing in where it is (generation's gates, `generate.in_range`,
+    hold such a value for every candidate)."""
+    read: set[str] = set()
+    token = _STOOD_READ.set(read)
+    try:
+        yield read
+    finally:
+        _STOOD_READ.reset(token)
+
+
 def _forms(name: str) -> _generated.Forms:
     """The derived tangent `name`'s forms: generation's standing in (`overridden`), else the generated
     module's."""
     held = _OVERRIDES.get()
     if held is not None and name in held.tables:
+        if (read := _STOOD_READ.get()) is not None:
+            read.add(name)
         return held.tables[name]
     from dew.algebra import tangent_cases_derived
 
