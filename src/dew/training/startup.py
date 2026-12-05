@@ -277,7 +277,7 @@ def numerics_differs(saved: JSON | None) -> list[str]:
 
 def _declared(matmul: JSON | str | jax.lax.Precision | jax.lax.DotAlgorithmPreset) -> frozenset[str] | None:
     """A declared product precision's canonical names (`precision_names`), None for JAX's own default."""
-    from dew.nn.precision import precision_names
+    from dew.nn.precision_values import precision_names
 
     name = matmul.name if isinstance(matmul, jax.lax.DotAlgorithmPreset | jax.lax.Precision) else matmul
     if not isinstance(name, str) or name.lower() == "default":

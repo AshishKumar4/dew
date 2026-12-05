@@ -22,7 +22,8 @@ from .kernels import decode_attention, generation
 from .kernels.generation import INHERENT, Choice, device_generation, gpu_placed
 from .kernels.selection import Kernel, Op, Requirement
 from .kernels.targets import capability
-from .precision import asks_default_precision, wide_cpu_arithmetic
+from .precision import wide_cpu_arithmetic
+from .precision_values import asks_default_precision
 
 SIXTEEN_BIT = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 """The operands FlashAttention's kernels and tokamax's Triton attention are built for, which neither states

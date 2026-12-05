@@ -40,7 +40,7 @@ from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache
 from dew.algebra import bits
-from dew.nn import derivatives
+from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import (
     across,
@@ -405,14 +405,14 @@ def converts(dtype) -> bool:
             or jnp.dtype(dtype) in (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2)))
 
 
-step_index = derivatives.marked(derivatives.WalkStep(), lambda index: index)
-"""A walk step's index through its mark (`derivatives.WalkStep`), the identity inlined as it lowers: the one
-marker every kernel's walk takes its steps by (`stepped`; the decode merge's chunks, `merged._chunks`)."""
+step_index = derivatives.marked(derivative_kinds.WalkStep(), lambda index: index)
+"""A walk step's index through its mark (`derivative_kinds.WalkStep`), the identity inlined as it lowers: the
+one marker every kernel's walk takes its steps by (`stepped`; the decode merge's chunks, `merged._chunks`)."""
 
-share_issues = derivatives.marked(derivatives.Issued(), jnp.logical_not)
+share_issues = derivatives.marked(derivative_kinds.Issued(), jnp.logical_not)
 """Whether a consumer's share issues its products, of whether it is `idle` (`Issuer.issued_unless`), through
-its mark (`derivatives.Issued`), its negation inlined as it lowers: the predicate a count of its launch's work
-takes at the steps its launch states issue (`cost.Stated.issued`, row 14227)."""
+its mark (`derivative_kinds.Issued`), its negation inlined as it lowers: the predicate a count of its
+launch's work takes at the steps its launch states issue (`cost.Stated.issued`, row 14227)."""
 
 
 def stepped(segments) -> tuple:
@@ -768,10 +768,10 @@ class Issuer[Accumulator](abc.ABC):
     template splits fp32 operands into bf16 parts instead."""
 
     fp8_formats: tuple = ()
-    """The 8-bit float formats its products take (`product.eight`), both operands read K-major as Hopper's
-    warpgroup MMA reads them ('Only f16 WGMMA supports transposes'): PTX's e4m3 and e5m2 on warpgroup MMA
-    and tcgen05; none on mma.sync, whose FP8 forms are Ada's and consumer Blackwell's, which no bundle of
-    Dew's runs yet (row 3620)."""
+    """The 8-bit float formats its products take (`product_modes.eight`), both operands read K-major as
+    Hopper's warpgroup MMA reads them ('Only f16 WGMMA supports transposes'): PTX's e4m3 and e5m2 on
+    warpgroup MMA and tcgen05; none on mma.sync, whose FP8 forms are Ada's and consumer Blackwell's, which no
+    bundle of Dew's runs yet (row 3620)."""
 
     block_formats: tuple = ()
     """The operand formats its block-scaled products take, each block of their depth scaled in the
@@ -878,6 +878,13 @@ class Issuer[Accumulator](abc.ABC):
     """Whether its persistent walk sums an exactly summed launch's steps a window at a time itself
     (`persist`'s `summed`), each window's products in an accumulator of their own promoted into the running
     sum by an IEEE add: a step then needs no consumer issuing its products (`summed_apart`)."""
+
+    serial_sums: bool = False
+    """Whether an exactly summed walk outside its persist (no `sums_in_persist`) waits on each step's
+    products before adding their partial into its running sum in fp32 (`mosaic_gpu._walked_products`), so
+    the products overlap neither that add nor the next step's issue: its step is priced as its products
+    waited on, then the add (`pricing.step_seconds`'s `summed`). Stated only where a measurement shows it:
+    any other family's exactly summed step is priced as its tensor-core sums' step."""
 
     def tensor_columns(self, columns: int, accumulators: int, summed: bool = False) -> int:
         """The tensor memory columns a program's `accumulators` fp32 accumulators of `columns` columns each

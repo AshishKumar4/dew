@@ -763,6 +763,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
                            "shared": SHARED_PARTS.get(common),
                            **({"read": read} if ran["depends"] is None and read is not None else {}),
                            "peak": ran["peak"], "shares": ran["shares"], "pools": ran["pools"],
+                           "arena": ran.get("arena") if row_["exitCode"] == 0 else None,
                            "epoch": current}).encode()
         # The record under these inputs, which `reused` reads, and the last run's, which the GPU tier and
         # lane read, only once the first is written, so it is never newer.

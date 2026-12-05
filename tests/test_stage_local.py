@@ -26,7 +26,9 @@ from token_support import token_rows
 
 from dew.batch import FROZEN, merge
 from dew.checkpoints import Checkpoints, _Laid
+from dew.data import Memory
 from dew.data.dataset import Loader
+from dew.data.pipeline import Pipeline
 from dew.distributed.batches import shard_batch
 from dew.lora import Adapter, LoRA
 from dew.nn.backbones.layer_names import stacked_rows
@@ -34,6 +36,7 @@ from dew.objectives.lm import LMObjective
 from dew.optim import (
     Adam,
     AdamW,
+    Cosine,
     Muon,
     Optax,
     OptimConfig,
@@ -715,3 +718,50 @@ def test_a_transform_that_may_read_a_leaf_whole_keeps_every_layer_whole_and_trai
     else:
         assert saved == 0
         assert run.plan["layers_whole_for"]
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.mesh(devices=8)
+def test_a_run_on_the_examples_clock_reads_its_optimizer_as_its_commit_steps_it():
+    """Over two stages, a run bounded in examples whose windows a pack fills as its streamed documents arrive,
+    so no plan counts its steps ahead, whose optimizer's rate is a cosine over the run's progress (`Cosine`,
+    no decay horizon of its own) and whose rule reads its leaves row by row (AdamW named by its import path),
+    trains to its bound, its layers stacked on each stage: its update read as its commit steps it, handed the
+    run's progress, never as a run handed none, which no update on the run's progress takes (row 15381: such a
+    run died before its first step)."""
+    lengths = np.random.default_rng(15381).integers(4, SEQ, size=6 * BATCH)
+    documents = [{"text": np.arange(length, dtype=np.int32) % VOCAB} for length in lengths]
+    optimizer = OptimConfig(optimizer=Optax("optax:adamw"), lr=1e-3, schedule=Cosine(warmup_steps=0))
+    run = trainer(decoder(), optimizer, STAGED, 8, ema=None)
+    packed = Pipeline(Memory(documents)).read("streamed").pack(SEQ + 1).batch(BATCH)
+    state = run.fit(packed, examples=4 * BATCH, log_every=1)
+    assert int(state.step) > 0 and "layers_whole_for" not in run.plan
+
+
+def scaled_whole_by_progress() -> optax.GradientTransformationExtraArgs:
+    """Each update scaled by its leaf's largest entry where a commit hands it the run's progress (a run
+    bounded in examples), a read across a stacked leaf's layers, and the update as it is where none is."""
+    def update(updates, state, params=None, *, progress=None, **extra):
+        if progress is None:
+            return updates, state
+        return jax.tree.map(lambda leaf: leaf / (1 + jnp.max(jnp.abs(leaf))), updates), state
+
+    return optax.GradientTransformationExtraArgs(lambda params: optax.EmptyState(), update)
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.mesh(devices=8)
+def test_a_trainers_second_fit_on_the_examples_clock_reads_its_update_as_that_clock_steps_it():
+    """A trainer that fit in steps, its update handed no progress reading each layer alone and so stacked on
+    each stage, fits again bounded in examples on a stream no plan counts ahead: that commit hands the run's
+    progress, under which the update reads each leaf whole, so every layer is kept whole, as its plan names
+    (the review of row 15381: the first fit's reading, cached, stacked the second's)."""
+    given = optax.chain(scaled_whole_by_progress(), optax.sgd(1e-3))
+    run = trainer(decoder(), given, STAGED, 8, ema=None)
+    assert int(run.fit(stream(), steps=1, log_every=1).step) == 1
+    assert "layers_whole_for" not in run.plan
+    lengths = np.random.default_rng(15381).integers(4, SEQ, size=6 * BATCH)
+    documents = [{"text": np.arange(length, dtype=np.int32) % VOCAB} for length in lengths]
+    run.fit(Pipeline(Memory(documents)).read("streamed").pack(SEQ + 1).batch(BATCH), examples=4 * BATCH,
+            log_every=1)
+    assert run.plan["layers_whole_for"]

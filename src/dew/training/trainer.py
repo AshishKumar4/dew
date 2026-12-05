@@ -577,16 +577,16 @@ class Trainer(Generic[Loss, Effects]):
         self.accumulation = self.update.of_tokens(loader.each_token_batch)
         self._update_read = True
         self.phase_passes.read(loader.each_device)
-        # Unstaged until its stream is read (`staged`): a ramp of a fit before is none of this one's, nor
-        # its batches read whole.
+        examples = clocked(examples, steps, bound_ends=loader.bound_ends,
+                           custom_progress=self.step is not None and progress)
+        if (examples is None) != (self._shape.examples is None):
+            vars(self).pop("_staging", None)  # read for the other clock's commit (`_staging`)
+        # Unstaged until its stream is read (`staged`): no ramp of a fit before, nor its batches read whole.
         self._shape = dataclasses.replace(
-            self._shape, prefetch=prefetch, rows=loader.batches or (loader.batch,),
-            ramp=(), stage_starts=frozenset(),
-            split=self._given_split if self._shape.ramp else self._shape.split,
-            examples=clocked(examples, steps, bound_ends=loader.bound_ends,
-                             custom_progress=self.step is not None and progress))
-        # A read that counts its passes for a cadence of them (`Loader.pass_examples` with no epochs bound,
-        # `dew.data.compile`'s `count_passes`), counted on the host alone: no part of the step's program.
+            self._shape, prefetch=prefetch, rows=loader.batches or (loader.batch,), ramp=(),
+            stage_starts=frozenset(), split=self._given_split if self._shape.ramp else self._shape.split,
+            examples=examples)
+        # A read counting its passes for a cadence (`Loader.pass_examples`, no epochs bound), on the host.
         self._counting = (self._shape.examples is None and loader.epochs is None
                           and loader.pass_examples is not None)
 
@@ -675,12 +675,12 @@ class Trainer(Generic[Loss, Effects]):
     def _staging(self) -> StageLocal:
         """Where the step keeps each pipelined run stacked by stage (`StageLocal.of`); none for a CPU-owned
         state, which streams its stack's banks, nor a DiLoCo run, whose groups' copies stack apart. An
-        optimizer read layer by layer, its config's (`OptimConfig.stacked`) or one a config built and the
-        run was handed, which its objective runs as it was given (`layerwise`), is trusted to; any other is
-        read (`whole_reading`)."""
+        optimizer read layer by layer (`OptimConfig.stacked`, `layerwise`) is trusted to; any other is read as
+        its commit calls it, handed the run's progress where it is bounded in examples."""
         built = self._config.stacked() if self._config is not None else self._layerwise
+        local = self.layout.stage_local and self.diloco is None and not self.host_master
         return StageLocal.of(self.objective, self.device_mesh, optimizer=None if built else self.optimizer,
-                             local=self.layout.stage_local and self.diloco is None and not self.host_master)
+                             local=local, progressed=self._shape.examples is not None)
 
     def _groups(self, state: TrainState) -> dict[str, str] | None:
         """Where the optimizer's split sent each parameter (`OptimConfig.groups`), read under the axes the

@@ -27,7 +27,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew._devices import deterministic_ops_requested
-from dew.nn import derivatives
+from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import generation, launches, recurrence_algebra as algebra, targets, tuning
 from dew.nn.kernels.chunked_launch import Forked, zero_padded
 from dew.nn.kernels.templates import base, mosaic, report, resources, scan as block_scan, swizzling
@@ -1093,7 +1093,8 @@ def _scan_backward(scan: Scan, residuals, grads):
 
 
 _scan = derivatives.contracted("test_the_selective_scan_holds_its_orders")(
-    derivatives.declared_derivative(derivatives.KernelGlue(), _scan_primal, _scan_forward, _scan_backward,
+    derivatives.declared_derivative(derivative_kinds.KernelGlue(), _scan_primal, _scan_forward,
+    _scan_backward,
                                     nondiff_argnums=(8,)))
 
 

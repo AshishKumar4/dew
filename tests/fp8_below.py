@@ -42,7 +42,7 @@ def assert_fp8_below(dew_fn, named_fn, draw, label: str, *, seeds: int, named: s
     cuBLASLt's GEMM of that block does and is held to parity with it, check 1's own (`assert_as_exact`
     with that arm as its reference), not this.
 
-    It is check 1 against the named arm (`_staged`: its draws, its two pre-declared stages, its rows and
+    It is check 1 against the named arm (`_staged`: its draws, its pre-declared looks, its rows and
     values) with one rule changed, the pooled ratio's: a leaf holds where its ratio's interval lies wholly
     under one (`dew.parity._below_one`), where check 1 allows PARITY. A leaf the named arm holds exactly
     has nothing to be below: Dew off float64 there fails as under check 1, and Dew exact there fails too,

@@ -15,7 +15,8 @@ import jax.numpy as jnp
 from jax.typing import DTypeLike
 
 from .binades import as_plain, balanced, binade_parts, normal, ranged_product
-from .derivatives import Protected, contracted, declared_tangent, surrogate
+from .derivative_kinds import Protected
+from .derivatives import contracted, declared_tangent, surrogate
 from .precision import at_least_fp32, computed_einsum
 
 

@@ -26,7 +26,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.activations import silu
-from dew.nn.derivatives import KernelGlue, Protected, contracted, with_gradients_formed
+from dew.nn.derivative_kinds import KernelGlue, Protected
+from dew.nn.derivatives import contracted, with_gradients_formed
 from dew.nn.precision import at_least_fp32, compensated_sum, l2_normed
 
 from . import generation

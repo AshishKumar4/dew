@@ -48,7 +48,15 @@ from dew._devices import (
     xla_flag,
 )
 from dew._logging import configure as configure_logging
-from dew._pool import PREEMPTED_EXIT, joins_pool, refuse_idle_gpus, runs_on_gpu, share_host, slurm_tasks_here
+from dew._pool import (
+    PREEMPTED_EXIT,
+    joins_pool,
+    refuse_idle_gpus,
+    runs_on_gpu,
+    share_host,
+    slurm_node_gpus,
+    slurm_tasks_here,
+)
 from dew.clusters import ClusterEnvironment, Joining, Scheduler, detected_environment
 from dew.training import faults
 
@@ -189,7 +197,8 @@ def ready_process() -> None:
     that joined a pool of processes itself as a joining process), Dew's
     log handler (`dew._logging.configure`), the persistent compilation cache under the user's cache directory
     (`dew._cache.persist_compilations`), which a run's own directory, a pool whose processes do not
-    share it, or JAX_ENABLE_COMPILATION_CACHE=false leaves alone, and the refusal of a machine with
+    share it or cannot write it (said once, the run going on uncached), or JAX_ENABLE_COMPILATION_CACHE=false
+    leaves alone, and the refusal of a machine with
     an NVIDIA GPU whose JAX opened with none (`dew._devices.refuse_cpu_only_jax`) and of a GPU holding
     tensor memory under a cuBLAS that frees it twice (`dew._devices.refuse_unsafe_cublas`), which open the
     backend, so the cache's flags come first; first of all, its fatal signals Python's fault handler's
@@ -278,7 +287,8 @@ def _join_process_pool(environment: ClusterEnvironment | None, joins: bool) -> N
         # Before joining: a pool whose ranks see GPUs they will not use
         # trains on fewer than it was given, and nothing reports it.
         gpus = communicators.local_gpus()
-        refuse_idle_gpus(tasks, None if gpus is None else len(gpus), "this slurm step")
+        refuse_idle_gpus(tasks, None if gpus is None else len(gpus), "this slurm step",
+                         node=slurm_node_gpus())
     if not joins:
         return
     joining = Joining() if environment is None else environment.joining()

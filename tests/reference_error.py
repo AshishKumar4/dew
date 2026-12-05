@@ -1365,16 +1365,20 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
     (its stages, a sizing's and a map task's draws, a prepared run's), its AssertionError the site's failure.
 
     A leaf passes when its pooled ratio (`_pooled`) is at most PARITY and its seeds resolve it: the
-    ratio's bootstrap interval over them (tails LOWER_TAIL and UPPER_TAIL, widened to hold the ratio)
-    lying wholly at or under PARITY, or no wider than PARITY. Check 1 is two pre-declared stages
-    (`_staged`): where every leaf passes at the declared seeds the site passes; where any leaf does not
-    (over PARITY, inconclusive, failing a row or a value), the site draws REDRAW times as many further
-    seeds and every leaf is judged again over all of them, its ratio, its interval and its rows. Over
-    PARITY there, it fails, a finding in the code or the reference arm; still inconclusive there, it is
-    Inconclusive, never a pass, and its site is sized again (`seeds_for`). A pass certifies the ratio at
-    most PARITY² and an over by its ratio above one, each at a nominal 5e-4 (CONFIDENCE). Every
-    judgement's stage is logged (STAGES_LOG). A leaf the reference holds exactly on every seed, Dew
-    must too.
+    ratio's bootstrap interval over them (widened to hold the ratio) lying wholly at or under PARITY, or
+    no wider than PARITY. Check 1 judges a site at pre-declared looks (`parity_stages.looks`,
+    `parity.staged_site`). Where `seeds` is 64 or fewer, they are its two stages: where every leaf passes
+    at the declared seeds the site passes, and where any does not (over PARITY, inconclusive, failing a row
+    or a value) it draws REDRAW times as many further seeds and every leaf is judged again over all of them.
+    Where `seeds` is larger, they run from 64 seeds, doubling, beside each multiple of `seeds` to (1 + REDRAW)
+    times it, each spending an equal share of its budgets: the site stops where every leaf passes, its
+    ratio over the look's seeds (before its last look by its interval wholly at or under PARITY) and its
+    rows and values over every seed it evaluated, and fails where a leaf's interval lies wholly over PARITY
+    or a value is not finite. At its last look a leaf over PARITY fails, a finding in the code or the
+    reference arm, and one still inconclusive is Inconclusive, never a pass, and its site is sized again
+    (`seeds_for`). A pass certifies the ratio at most PARITY² and an over by its ratio above one, each at a
+    nominal 5e-4 over every look (CONFIDENCE). Every judgement's stage and look are logged (STAGES_LOG). A
+    leaf the reference holds exactly on every seed, Dew must too.
 
     `library_fn`, the owner's exception under BIBLE §7 (recorded on ledger row `library_row`): where Dew's
     arm decomposes a product the reference computes whole and the library's own accuracy at the
@@ -1750,11 +1754,11 @@ def assert_moves(original_fn, changed_fn, draw, label: str, *, seeds: int, truth
     """A change that must move the result beyond rounding (a sensitivity check): over check 1's draws
     (`assert_as_exact`), some leaf of `changed_fn` sits further from the original's float64 run than
     PARITY times `original_fn`'s own rounding, by the lower end of its pooled ratio's interval, so a
-    change rounding could account for passes at a nominal 5e-4 at most over its leaves and both stages
+    change rounding could account for passes at a nominal 5e-4 at most over its leaves and both its stages
     (`_moved`). The truth is `original_fn` on the inputs widened to float64, or `truth_fn`, which must be
     the original's own float64 semantics (an output dtype it closes over), never another computation's.
-    A leaf the original holds exactly moves on any departure from it. Two pre-declared stages, as check
-    1's: at `seeds`, then, where no leaf moved, REDRAW times as many further seeds; still unmoved, it
+    A leaf the original holds exactly moves on any departure from it. Two pre-declared stages of its own:
+    at `seeds`, then, where no leaf moved, REDRAW times as many further seeds; still unmoved, it
     fails, or is Inconclusive where a leaf's interval still reaches above PARITY. Where the change is
     structural and the alternative is bitwise identity (another seed, another mask), exact inequality
     says enough and this is not needed."""
@@ -1893,8 +1897,8 @@ def null_runs(reference_fn, draw, label: str, *, seeds: int, runs: int, first: i
     """Check 1 run `runs` times on an equally exact pair, the reference against itself on disjoint
     draws: each run's verdict, "pass", "over" or "inconclusive", the stage it reached and its findings
     (`_judgement`'s, each naming its leaf and rule), a run judged as `assert_as_exact` judges a site
-    (`_staged`: its declared `seeds`, its second stage, every leaf's ratio, interval and rows), or as the
-    procedure before it with `two_stage` false. Run r of a call takes draws no other run of any call
+    (`_staged`: its declared `seeds`' looks, every leaf's ratio, interval and rows), or as the procedure
+    before check 1's stages with `two_stage` false. Run r of a call takes draws no other run of any call
     with the same `first` grid takes: seeds from (first + r)·2·(1 + REDRAW)·seeds on, the first half its
     "Dew"'s and the second its reference's, so the runs are independent repetitions as far as `draw`
     makes its draws so. The null control of a site's operation class: its false-red rate, every
@@ -2126,7 +2130,7 @@ def indexed_recording(stored, site: str, seeds: int, *, inputs_of=None, truth_fn
 
     With `leaves`, the recording is read for those leaves alone (`_of_leaves`): a site whose leaves are
     judged in groups, each its own test, reads each group so, its Dew arm and truth giving that group's
-    leaves. Check 1 judges every leaf on its own tails, so a group draws its second stage on its own
+    leaves. Check 1 judges every leaf on its own tails, so a group draws its later looks on its own
     leaves' account alone, which looks at a passing leaf no more often than the whole site would."""
     if leaves is not None:
         stored = _of_leaves(stored, site, leaves)

@@ -46,8 +46,8 @@ from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew import _facts
 from dew.algebra import tangents
+from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import (
-    Protected,
     bound_span,
     contracted,
     declared_derivative,
@@ -61,12 +61,12 @@ from dew.nn.derivatives import (
 # lowerings and software form its own module's (`dew.nn.division`).
 from dew.nn.division import (
     correctly_rounded_divide as correctly_rounded_divide,
-    correctly_rounded_divide_p as correctly_rounded_divide_p,
     divided as divided,
     lowered_divide as lowered_divide,
 )
 from dew.nn.float_bits import exact_power2, split_bits, two_factor_reach, whole_power2, widened_exactly
 from dew.nn.nested import nested
+from dew.nn.precision_values import asks_default_precision, effective_precision, precision_names
 from dew.nn.programs import canonical_precision, equations, own_preset
 from dew.nn.sharding import explicit_spec
 
@@ -398,24 +398,6 @@ def _blocked_spread(value: jax.Array, sizes: tuple[int, ...], outer_product) -> 
     return flat.reshape((*sizes, *value.shape))
 
 
-def precision_names(precision: jax.lax.PrecisionLike) -> frozenset[str]:
-    """The canonical names a `jax.lax.PrecisionLike` spells, unordered.
-
-    JAX's alias is None, a string, a `jax.lax.Precision`, a dot algorithm
-    preset or a dot algorithm, or a pair of precisions; flax's is the same
-    without the algorithms. A string is read as JAX reads
-    `jax_default_matmul_precision`: a dot algorithm preset's name is that
-    preset ('F32_F32_F32'), any other goes through `jax.lax.Precision`, so
-    'tensorfloat32' is 'HIGH' and 'bfloat16' is 'DEFAULT'; a preset keeps its
-    own name, and a dot algorithm, which has none, is named by its fields.
-    """
-    if precision is None:
-        return frozenset()
-    written = (precision,) if isinstance(
-        precision, str | jax.lax.Precision | jax.lax.DotAlgorithmPreset | jax.lax.DotAlgorithm) else precision
-    return frozenset(_name(one) for one in written if one is not None)
-
-
 FP32_PRODUCTS = frozenset({"HIGHEST", "F32_F32_F32"})
 """The precision names that declare fp32 operands' products in IEEE fp32 (`precision_names`): `highest` and
 the F32_F32_F32 preset, which `jax_default_matmul_precision` spells 'highest', 'float32' or the preset's
@@ -431,32 +413,6 @@ def declares_fp32_products(precision: jax.lax.PrecisionLike) -> bool:
     """Whether `precision` (a run's `jax_default_matmul_precision`, `Numerics.matmul`) declares fp32
     operands' products in IEEE fp32 (`FP32_PRODUCTS`), however it is spelled."""
     return bool(precision_names(precision) & FP32_PRODUCTS)
-
-
-def _name(precision: str | jax.lax.Precision | jax.lax.DotAlgorithmPreset | jax.lax.DotAlgorithm) -> str:
-    """The name of one precision `precision_names` takes, a string read as JAX reads one."""
-    if isinstance(precision, jax.lax.DotAlgorithm):
-        return repr(precision)
-    if not isinstance(precision, str):
-        return precision.name
-    if precision in jax.lax.DotAlgorithmPreset.__members__:
-        return jax.lax.DotAlgorithmPreset[precision].name
-    return jax.lax.Precision(precision).name
-
-
-def asks_default_precision(precision: jax.lax.PrecisionLike, *, configured: bool = False) -> bool:
-    """Whether `precision` asks for no more than the default. With
-    `configured`, an unset precision reads `jax_default_matmul_precision`,
-    the default a product without one gets."""
-    return precision_names(effective_precision(precision) if configured else precision) <= {'DEFAULT'}
-
-
-def effective_precision(precision: jax.lax.PrecisionLike) -> jax.lax.PrecisionLike:
-    """The precision a product multiplies at, resolved once: the one it states, else the run's configured
-    one (`jax_default_matmul_precision`, a run's `Numerics.matmul`, `generation.run_precision`), which a
-    route takes as the call's declaration, honouring it or handing the call to a route that does, never
-    replacing it with a backend's own arithmetic."""
-    return precision if precision_names(precision) else jax.config.jax_default_matmul_precision
 
 
 def stated_algorithm(precision: jax.lax.PrecisionLike
@@ -1232,8 +1188,6 @@ def float32_matmul(lhs, rhs, precision: jax.lax.PrecisionLike = None,
                        preferred_element_type=preferred_element_type)
 
 
-
-
 EXACT_FLOAT32 = jax.lax.Precision.HIGHEST
 """The precision a genuinely exact boundary names, IEEE float32 whatever JAX's configured precision
 (`exact_float32`'s where its call states none): each user names its reason where it reads it (row 12921)."""
@@ -1353,7 +1307,7 @@ def rounded_to(x: jax.Array, dtype: Dtype) -> jax.Array:
 
 
 def _protected(transform: Callable) -> Callable:
-    """`transform` as one span the algebra pass keeps as it is (`dew.nn.derivatives.Protected`), as
+    """`transform` as one span the algebra pass keeps as it is (`dew.nn.derivative_kinds.Protected`), as
     reassociation would cancel the residual an error-free transform keeps (`bound_span`: its arrays the span's
     operands, its constants bound in, so a constant still splits where it is known, `two_product`)."""
     return bound_span(Protected(), transform)

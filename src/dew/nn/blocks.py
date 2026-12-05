@@ -13,7 +13,8 @@ from flax.typing import Dtype, PrecisionLike
 from jax.typing import DTypeLike
 
 from dew.nn.dense import Dense, DenseGeneral
-from dew.nn.derivatives import Protected, contracted
+from dew.nn.derivative_kinds import Protected
+from dew.nn.derivatives import contracted
 from dew.nn.dropout import Dropout
 
 from . import activations

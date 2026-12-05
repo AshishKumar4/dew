@@ -22,9 +22,9 @@ from dew.algebra.rules import BOUND_AS, CONTRACTED, dtype as dtype_fact, param_d
 from dew.algebra.terms import RESCALE, Region, Term, args_of, integer, integers, key, text
 from dew.nn import programs
 from dew.nn.kernels.targets import GpuTarget
-from dew.nn.kernels.templates import cost as kernel_cost
+from dew.nn.kernels.templates import cost as kernel_cost, operation_work
 from dew.nn.kernels.templates.cost import Work
-from dew.nn.kernels.templates.product import product_mode
+from dew.nn.kernels.templates.product_modes import product_mode
 
 
 @functools.lru_cache
@@ -99,12 +99,8 @@ def _shapes(graph: EGraph, operands, held: dict | None) -> list[tuple[int, ...]]
 
 def _operation_work(primitive, inputs, outputs, params, on: GpuTarget,
                     fp32: bool | None = None) -> Work:
-    """`emission.operation_work`, the kernels' counter's one rule, imported where a price first asks: the
-    emission's module loads the templates' resources, which no process reading the algebra alone imports (the
-    test cache keys a row on each module it loads)."""
-    from dew.nn.kernels.templates import emission
-
-    return emission.operation_work(primitive, inputs, outputs, params, on, fp32=fp32)
+    """`operation_work.operation_work`, the kernels' counter's one rule, on `on`."""
+    return operation_work.operation_work(primitive, inputs, outputs, params, on, fp32=fp32)
 
 
 def _priced(primitive, params, shapes: list[tuple[int, ...]], made: tuple[int, ...],
@@ -260,9 +256,9 @@ def product_work(rows: int, depth: int, columns: int, *, count: int = 1, dtype=j
                  precision: jax.lax.PrecisionLike = None, on: GpuTarget) -> Work:
     """`count` products of `[rows, depth] @ [depth, columns]` operands of `dtype` at `precision` (the default
     where unstated), in the mode and passes they multiply in on `on` (the price's target,
-    `product.product_mode`, the kernels' counter's and `work`'s one rule), each a kernel of XLA's fusion, its
-    root, its result of `dtype` kept on chip, written and read (`work`'s products): a chunk form's products
-    (`dew.algebra.linear_scan`, at the precision they run at), Dew's fp32 products."""
+    `product_modes.product_mode`, the kernels' counter's and `work`'s one rule), each a kernel of XLA's
+    fusion, its root, its result of `dtype` kept on chip, written and read (`work`'s products): a chunk
+    form's products (`dew.algebra.linear_scan`, at the precision they run at), Dew's fp32 products."""
     field, passes = product_mode(precision, dtype, dtype, on)
     held = Work(kernels=float(count), kept_bytes=kept(rows * columns * count, np.dtype(dtype).itemsize))
     return held + kernel_cost.multiplied(field, 2.0 * rows * depth * columns * count * passes)

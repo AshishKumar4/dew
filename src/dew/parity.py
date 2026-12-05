@@ -21,7 +21,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.parity_stages import SIZING_FROM, staged_units
+from dew.parity_stages import FLOOR, SIZING_FROM, looks, staged_units
 
 FACTOR = 2.0
 
@@ -53,18 +53,28 @@ states the rule and its measurement)."""
 BOOTSTRAP = 2000
 """Resamples of a site's seeds for the pooled ratio's interval (`_interval`), drawn by one fixed key so
 an assertion decides alike on every run."""
+LOOK_RESAMPLES = 40_000
+"""Resamples of a look's intervals (`_look_intervals`), by one fixed key: a look's tails are its share of
+check 1's budgets (`_staged`), 5e-4 over as many as nine looks, which 2,000 resamples cannot interpolate."""
 CONFIDENCE = 0.999
 """Check 1's stated confidence in its ratio's decisions: a pass certifies a leaf's RMS ratio no more
-than PARITY², and an over by its ratio that it is above one, each but for a nominal 5e-4 (LOWER_TAIL,
-UPPER_TAIL). A leaf failed by a row, a row of float64 zero or a value not finite is failed by that
-rule, which certifies no ratio."""
+than PARITY², and an over by its ratio that it is above one, each but for a nominal 5e-4 (PASS_BUDGET or
+two stages' UPPER_TAIL, LOWER_TAIL) over every look a site takes. A leaf failed by a row, a row of float64
+zero or a value not finite is failed by that rule, over every draw the site evaluated, which certifies no
+ratio."""
 LOWER_TAIL = 5e-4
-"""The lower tail of a leaf's bootstrap interval, the over side's whole 5e-4, spent at stage 2 alone, where
-an over is decided (`_staged`). Nominal: the rates hold as far as the percentile bootstrap's endpoint
-coverage does, and 2,000 resamples interpolate an endpoint this far out."""
+"""The lower tail of a leaf's bootstrap interval, the over side's whole 5e-4: a site of more than FLOOR
+seeds spends it equally over its looks (`staged_site`), an over decided at any of them; one of FLOOR or
+fewer, judged at its two stages, decides an over at its last alone, reading it whole, as an interval read
+outside the looks (a sizing's) does. Nominal: the rates hold as far as the percentile bootstrap's endpoint
+coverage does."""
+PASS_BUDGET = 5e-4
+"""The pass side's whole budget, spent equally over the looks of a site of more than FLOOR seeds
+(`staged_site`), a pass possible at any."""
 UPPER_TAIL = 2.5e-4
-"""The upper tail at each of check 1's two stages: the pass side's 5e-4 spent equally over them, a pass
-possible at either (nominal, as LOWER_TAIL)."""
+"""The upper tail at each of the two stages of a site of FLOOR seeds or fewer (`staged_site`): the pass
+side's 5e-4 spent equally over them, a pass possible at either; and of an interval read outside check 1's
+looks, a sizing's (`_sized`) and a moved check's (tests/reference_error.py's `assert_moves`)."""
 FEWEST_SEEDS = 8
 """The fewest seeds check 1 judges by, an engineering minimum and no statistical threshold: over very few
 seeds a bootstrap has so few distinct resamples that its interval can sit wholly to one side of PARITY by
@@ -238,6 +248,45 @@ def _interval(mine: np.ndarray, theirs: np.ndarray,
 
     picks = np.random.default_rng(0).integers(0, len(mine), (BOOTSTRAP, len(mine)))
     return _quantiles(_ratio_of_logs(logsumexp(mine[picks], axis=1), logsumexp(theirs[picks], axis=1)), tails)
+
+
+LOOK_CHUNK = 2000
+"""Resamples a look's intervals draw at once (`_look_intervals`), bounding their counts' memory."""
+
+
+def _look_intervals(draws: "_Draws", tails: tuple[float, float]) -> list[tuple[float, float, float]]:
+    """Each leaf's pooled ratio and its interval over `draws` (`_judged`'s, its `tails` left out), every leaf
+    resampled by the same LOOK_RESAMPLES resamples of the seeds, each a count of every seed in it: an arm's
+    resampled sum of squared errors is the counts' product with its errors, each leaf's scaled by its largest
+    so float64 holds the sum (`_resampled_logs`), at a look's cost of one product for every leaf."""
+    mine, theirs = np.asarray(draws.mine, np.float64), np.asarray(draws.theirs, np.float64)
+    count, rng, ratios = len(mine), np.random.default_rng(0), []
+    for start in range(0, LOOK_RESAMPLES, LOOK_CHUNK):
+        rows = min(LOOK_CHUNK, LOOK_RESAMPLES - start)
+        picks = rng.integers(0, count, (rows, count)) + count * np.arange(rows)[:, None]
+        counts = np.bincount(picks.ravel(), minlength=rows * count).reshape(rows, count).astype(np.float64)
+        ratios.append(_ratio_of_logs(_resampled_logs(counts, mine), _resampled_logs(counts, theirs)))
+    held = np.concatenate(ratios)
+    return [(_pooled(mine[:, leaf], theirs[:, leaf]), *_quantiles(held[:, leaf], tails))
+            for leaf in range(mine.shape[1])]
+
+
+def _resampled_logs(counts: np.ndarray, logs: np.ndarray) -> np.ndarray:
+    """The log of each resample's sum (rows of `counts`, each seed's count in it) of the squared errors whose
+    logs are `logs` (seed by leaf), -inf where every seed it holds is exact: the counts' product with each
+    leaf's errors scaled by its largest, which float64 holds; a resample whose scaled sum underflows though
+    it holds an error that is not exact summed again by its logs (SciPy's log-sum-exp)."""
+    from scipy.special import logsumexp
+
+    top = np.max(logs, axis=0)
+    shift = np.where(top > -np.inf, top, 0.0)
+    with np.errstate(under="ignore", divide="ignore"):
+        summed = np.log(counts @ np.exp(logs - shift)) + shift
+    underflowed = (summed == -np.inf) & (counts @ (logs > -np.inf).astype(np.float64) > 0)
+    for row, leaf in zip(*np.nonzero(underflowed), strict=True):
+        held = counts[row] > 0
+        summed[row, leaf] = logsumexp(logs[held, leaf] + np.log(counts[row, held]))
+    return summed
 
 
 def _control_interval(mine: np.ndarray, control: np.ndarray,
@@ -509,15 +558,21 @@ def _resolves(low: float, high: float) -> bool:
     return high <= PARITY * max(low, 1e-300)
 
 
-def _status(ratio: float, low: float, high: float, *, contained: bool = True, limit: float = PARITY) -> str:
+def _status(ratio: float, low: float, high: float, *, contained: bool = True, limit: float = PARITY,
+            settled: bool = True) -> str:
     """A leaf's verdict by its pooled ratio and interval against `limit` (PARITY, or its power against a
     reference as written, WRITTEN): "pass", "over" or "inconclusive". The interval is taken to hold the
     ratio (low and high widened to it, which no endpoint's coverage loses by), so a pass certifies the
     ratio's high end at most PARITY times `limit`, whether the interval lies wholly at or under `limit` or
     is resolved (no wider than PARITY) with the ratio under it, and an over its low end above one.
     Straddling `limit` and wider than PARITY, the leaf is inconclusive, as is a ratio or end that is not a
-    number. Not `contained`, the earlier rule: the interval as it is, a leaf over `limit` by its ratio
-    wherever the interval does not straddle it unresolved."""
+    number. Not `settled` (a look before a sequential site's last, `staged_site`), a resolved interval
+    straddling `limit` is inconclusive too, whatever its ratio, the site drawing on: a decision before the
+    last look is its interval wholly to one side of `limit`, which its tails bound (a resolved pass at a
+    look of fewer seeds than a site declares passed faults its two stages caught, tests/test_check1_power.py,
+    and the second stage alone decided overs). Not
+    `contained`, the earlier rule: the interval as it is, a leaf over `limit` by its ratio wherever the
+    interval does not straddle it unresolved."""
     if not contained:
         if low <= limit < high and not _resolves(low, high):
             return "inconclusive"
@@ -529,7 +584,7 @@ def _status(ratio: float, low: float, high: float, *, contained: bool = True, li
         return "pass"
     if low > limit:
         return "over"
-    if _resolves(low, high):
+    if _resolves(low, high) and settled:
         return "pass" if ratio <= limit else "over"
     return "inconclusive"
 
@@ -1501,17 +1556,19 @@ def _judged(draws: _Draws, index: int, tails: tuple[float, float] = (LOWER_TAIL,
 
 
 def _at_parity(draws: _Draws, index: int, leaf: str, tails: tuple[float, float], *, contained: bool,
-               typical: bool, limit: float = PARITY) -> Finding | None:
+               typical: bool, limit: float = PARITY, settled: bool = True,
+               judged: tuple[float, float, float] | None = None) -> Finding | None:
     """Check 1's rule for a leaf's pooled ratio (`_judgement`'s): its finding where the leaf is over
     `limit` (`_status`: PARITY, or its power against a reference as written) or its draws leave it
     inconclusive, none where it passes; with `typical` (a final verdict), a leaf its pooled ratio leaves
     inconclusive passed by its typical draw where that decides (`_typical_status`). A leaf both hold
-    exactly on every seed has no ratio and passes."""
+    exactly on every seed has no ratio and passes. `judged`, its pooled ratio and interval where a look
+    read every leaf's at once (`_look_intervals`)."""
     a, b, count = draws.mine[:, index], draws.theirs[:, index], len(draws.mine)
     if _exact(b):
         return None
-    ratio, low, high = _judged(draws, index, tails)
-    status = _status(ratio, low, high, contained=contained, limit=limit)
+    ratio, low, high = judged or _judged(draws, index, tails)
+    status = _status(ratio, low, high, contained=contained, limit=limit, settled=settled)
     # The ratio's log from its sums' logs, finite where a sum or the ratio itself would overflow.
     measure = (_log_sum(a) - _log_sum(b)) / 2
     found = None
@@ -1534,7 +1591,7 @@ def _at_parity(draws: _Draws, index: int, leaf: str, tails: tuple[float, float],
 
 
 def _below_one(draws: _Draws, index: int, leaf: str, tails: tuple[float, float], *, contained: bool,
-               typical: bool) -> Finding | None:
+               typical: bool, judged: tuple[float, float, float] | None = None) -> Finding | None:
     """The FP8 products' rule for a leaf's pooled ratio against a named arm (`_judgement`'s `ratio_rule`,
     docs/design/testing.md, "FP8 products"): none where Dew's error is below the arm's, its ratio's interval
     (`_judged`, taken to hold the ratio) wholly under one; a "pooled" finding where it lies wholly at or over
@@ -1542,13 +1599,13 @@ def _below_one(draws: _Draws, index: int, leaf: str, tails: tuple[float, float],
     the whole interval at either stage: no interval is resolved by its width and no typical draw passes a
     leaf, as check 1's parity allows (`contained`, `typical`). A leaf both hold exactly on every seed has
     nothing to be below and fails with no measure, a form at parity being check 1's to hold: a finding as
-    any other, so a first stage of exact seeds draws the second before it is the verdict."""
+    any other, so a look of exact seeds draws the next before it is the verdict."""
     a, b, count = draws.mine[:, index], draws.theirs[:, index], len(draws.mine)
     if _exact(b):
         return Finding(leaf, "no measure", 0.0, f"{leaf}: dew and the named arm both equal float64 on "
                        f"every one of {count} seeds, so nothing is below; a form at parity holds check 1 "
                        f"(`assert_as_exact`)")
-    ratio, low, high = _judged(draws, index, tails)
+    ratio, low, high = judged or _judged(draws, index, tails)
     measure = (_log_sum(a) - _log_sum(b)) / 2
     found = (f"{leaf}: dew's RMS error from float64 is {ratio:.3f} times the named arm's over {count} seeds, "
              f"interval [{low:.3f}, {high:.3f}]")
@@ -1565,7 +1622,8 @@ def _below_one(draws: _Draws, index: int, leaf: str, tails: tuple[float, float],
 
 def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TAIL, UPPER_TAIL), *,
                contained: bool = True, typical: bool = False, ratio_rule=None,
-               power: int = 1, deferring: bool = False) -> tuple[list[Finding], list[Finding]]:
+               power: int = 1, deferring: bool = False, rated: int | None = None,
+               looked: bool = False, settled: bool = True) -> tuple[list[Finding], list[Finding]]:
     """Check 1's findings over `draws` (`assert_as_exact`): each leaf its pooled ratio fails (`ratio_rule`:
     by default over PARITY, `_at_parity`; under the FP8 products' contract not below a named arm,
     `_below_one`), a row or a value it fails, and each leaf its draws leave inconclusive; with `typical` (a
@@ -1577,8 +1635,14 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
     in units of the reference's rounding there: at an element its computation amplifies (a step's update of
     a gradient a few of its epsilons across), the two arms' errors are two values' alike, and the reference's
     worst row lies at another element wherever its own error there was the smaller, so RULED_SHARE's
-    both-ruled factor does not apply (row 10145: equally exact arms decided red in 3 of 8 runs)."""
-    rule = ratio_rule or functools.partial(_at_parity, limit=PARITY ** power)
+    both-ruled factor does not apply (row 10145: equally exact arms decided red in 3 of 8 runs). Each
+    leaf's ratio is judged over its first `rated` seeds where given (a look's, `_staged`), and every other
+    rule over all of `draws`, every seed the site evaluated; `looked`, every leaf's interval read at once
+    (`_look_intervals`); `settled`, the site's last look, where a resolved interval decides an over
+    (`_status`)."""
+    rule = ratio_rule or functools.partial(_at_parity, limit=PARITY ** power, settled=settled)
+    ratioed = draws if rated is None or rated >= len(draws.mine) else draws.between(0, rated)
+    bounds = _look_intervals(ratioed, tails) if looked else None
     over, unresolved = [], []
     for index, name in enumerate(draws.names):
         leaf, count = label + name, len(draws.mine)
@@ -1594,7 +1658,8 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
             over.append(Finding(leaf, "exact reference", _root_mean(a),
                                 f"{leaf}: the reference equals float64 on every seed and dew does not"))
         else:
-            found = rule(draws, index, leaf, tails, contained=contained, typical=typical)
+            found = rule(ratioed, index, leaf, tails, contained=contained, typical=typical,
+                         judged=None if bounds is None else bounds[index])
             if found is not None:
                 (unresolved if found.rule == "inconclusive" else over).append(found)
         # The paired examples' test keeps its width's factor (its null is exchangeability, whatever a row's
@@ -1635,37 +1700,81 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
     return over, unresolved
 
 
-def needs_second_stage(draws: _Draws, label: str, *, ratio_rule=None, power: int = 1) -> bool:
-    """Whether a site's first-stage `draws` against one reference draw check 1's second stage
-    (`_staged`): any of its leaves not passing, every factor to `power`."""
-    return any(_judgement(draws, label, (LOWER_TAIL, UPPER_TAIL), ratio_rule=ratio_rule, power=power))
+DECIDING = frozenset({"pooled", "not finite"})
+"""The rules a look's finding stops a site on, failed (`_staged`): a ratio decided over its look's share of
+the budget, and a value not finite, which no later draw undoes. A row's and the rest are judged again at a
+later look, as check 1's second stage judged them, final at the last."""
 
 
-def _staged(drawn, seeds: int, label: str, *, two_stage: bool = True, ratio_rule=None,
-            further: bool | None = None, power: int = 1,
-            deferring: bool = False) -> tuple[list[Finding], list[Finding], int]:
-    """Check 1's two pre-declared stages over `drawn(start, stop)`, the draws of seeds start to stop: at
-    `seeds`, a site whose every leaf passes (`_judgement`: its ratio by `ratio_rule`, its rows and values,
-    every factor to `power`) passes; any leaf that does not draws the second stage, REDRAW times as many
-    further seeds, and every leaf is judged again over all of them, that verdict final. Its findings, the
-    leaves left inconclusive and the stage reached. `further`, where given, is the site's own decision over
-    every reference it compares (`check1_judge._verdicts`): each judged on the range any of them draws. With
-    `two_stage` false, the procedure before it, for comparison: tails PREVIOUS_TAILS, the interval as it is,
-    only a leaf whose ratio is over PARITY drawing again. `deferring`, a site that declares its weighed check
-    (`_judgement`'s): a worst row one element of Dew's rules is left to that check."""
-    tails = (LOWER_TAIL, UPPER_TAIL) if two_stage else PREVIOUS_TAILS
+def _staged(drawn, seeds: int, label: str, *, two_stage: bool = True, ratio_rule=None, power: int = 1,
+            deferring: bool = False,
+            evaluated: int | None = None) -> tuple[list[Finding], list[Finding], int]:
+    """Check 1 over `drawn(start, stop)`, the draws of seeds start to stop, judged at its looks
+    (`staged_site`, one reference): its findings, the leaves left inconclusive and the stage reached, 1
+    where it stopped within its declared `seeds`, else 2. With `two_stage` false, the procedure before
+    check 1's stages, for comparison: tails PREVIOUS_TAILS, the interval as it is, the declared seeds and,
+    only where a leaf's ratio is over PARITY, REDRAW times as many further ones."""
+    if two_stage:
+        (found,), look, _ = staged_site([drawn], seeds, [label], [power], ratio_rule=ratio_rule,
+                                        deferring=deferring, evaluated=evaluated)
+        return (*found, 2 if look > seeds else 1)
     draws = drawn(0, seeds)
-    if further is None and two_stage:
-        further = needs_second_stage(draws, label, ratio_rule=ratio_rule, power=power)
-    elif further is None:
-        further = any(not _exact(draws.theirs[:, index]) and _judged(draws, index, tails)[0] > PARITY
-                      for index in range(len(draws.names)))
+    further = any(not _exact(draws.theirs[:, index]) and _judged(draws, index, PREVIOUS_TAILS)[0] > PARITY
+                  for index in range(len(draws.names)))
     if further:
         draws = draws.joined(drawn(seeds, staged_units(seeds)))
-    # The stage drawn by the pooled ratio alone; the final verdict's leaves it leaves inconclusive asked of
-    # their typical draw (`_judgement`'s `typical`).
-    return (*_judgement(draws, label, tails, contained=two_stage, typical=two_stage, ratio_rule=ratio_rule,
-                        power=power, deferring=deferring), 2 if further else 1)
+    return (*_judgement(draws, label, PREVIOUS_TAILS, contained=False, ratio_rule=ratio_rule, power=power,
+                        deferring=deferring), 2 if further else 1)
+
+
+def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int, labels: Sequence[str],
+                powers: Sequence[int], *, ratio_rule=None, deferring: bool = False,
+                evaluated: int | None = None, at: Sequence[int] | None = None
+                ) -> tuple[list[tuple[list[Finding], list[Finding]]], int, list["_Draws"]]:
+    """Check 1 over a site's references, `drawn_for[index](start, stop)` reference `index`'s draws of seeds
+    start to stop, judged under `labels[index]` with every factor to `powers[index]`, at the site's looks
+    (`looks(seeds)`: `seeds` and its last where it is FLOOR or fewer, else from FLOOR to (1 + REDRAW) times
+    `seeds`), each spending an equal share of
+    the over side's budget and the pass side's (LOWER_TAIL, PASS_BUDGET): the site stops at the first look
+    where every leaf of every reference passes, its ratio over the look's seeds (`_judgement`'s `rated`) and
+    every other rule over every seed it evaluated, or where a leaf is decided failed (DECIDING: its ratio's
+    interval wholly over its bound, a value not finite); before its last look a ratio decides by its
+    interval wholly to one side of its bound alone, and at the last its verdicts are final, a resolved
+    interval deciding either way (`_status`'s `settled`) and a leaf its pooled ratio leaves inconclusive
+    asked of its typical draw. The site evaluates its draws to each look as it reaches it, and
+    to `evaluated` where its draws hold that many already (a judge's pool, whose map tasks drew them), every
+    rule but the ratio's then read over all of them. Each reference's findings, as `_judgement` gives them,
+    the look the site stopped at and each reference's draws it evaluated. `deferring`, a site that declares
+    its weighed check: a worst row one element of Dew's rules is left to that check. `at`, looks of the
+    caller's in place of the site's (a host class judged alone on every draw it holds, check1_judge's
+    `_passes_alone`).
+
+    A site of FLOOR seeds or fewer, and a caller's looks, are judged as check 1's two stages judged them
+    (`two_stages`): at their tails, a resolved interval deciding at either, an over decided at its last look
+    alone and a value not finite at any, so no such site's power is less than those stages gave it."""
+    planned = looks(seeds) if at is None else tuple(at)
+    two_stages = at is not None or seeds <= FLOOR
+    tails = ((LOWER_TAIL, UPPER_TAIL) if two_stages
+             else (LOWER_TAIL / len(planned), PASS_BUDGET / len(planned)))
+    held, draws = 0, list[_Draws]()
+    for index, look in enumerate(planned):
+        reach = max(look, evaluated or 0)
+        if reach > held:
+            # Each reference's draws to the look, the ones evaluated already kept (an arm runs once a draw).
+            further = [fn(held, reach) for fn in drawn_for]
+            draws = further if not draws else [part.joined(more)
+                                               for part, more in zip(draws, further, strict=True)]
+            held = reach
+        last = index == len(planned) - 1
+        found = [_judgement(part, label, tails, typical=last, ratio_rule=ratio_rule, power=power,
+                            deferring=deferring, rated=look, looked=not two_stages,
+                            settled=last or two_stages)
+                 for part, label, power in zip(draws, labels, powers, strict=True)]
+        deciding = {"not finite"} if two_stages else DECIDING
+        failed = any(finding.rule in deciding for over, _ in found for finding in over)
+        if last or failed or not any(over or unresolved for over, unresolved in found):
+            return found, look, draws
+    raise AssertionError("a site's looks end at their last")
 
 
 # Check 1's conditioning (ledger 1714): a site declares the weighed check's own seeds beside its `seeds`;
@@ -1979,11 +2088,12 @@ def _enough_seeds(seeds: int, label: str) -> None:
 def judge(draw, seeds: int, label: str, *, examples: bool = False,
           conditioning: Conditioning | None = None) -> None:
     """Check 1 over `draw(seed)`, each a draw's three trees of arrays alike, ours, the reference's and the
-    float64 truth's (`_evidence`): its two stages (`_staged`, REDRAW times `seeds` further seeds drawn where
-    a leaf does not pass at `seeds`), every leaf's pooled ratio, rows and values judged, and with `examples`
-    each leaf's first axis its independent examples. With `conditioning`, the weighed check (`Weighed`):
-    each draw adds its inputs, `(ours, reference, truth, inputs)`, and both arms are judged in units of the
-    reference's rounding there, a caller's second judgement where the unweighted one stays Inconclusive.
+    float64 truth's (`_evidence`): its looks (`_staged`, `parity_stages.looks`, stopping where every leaf
+    passes), every leaf's pooled ratio, rows and values judged, and with
+    `examples` each leaf's first axis its independent examples. With `conditioning`, the weighed check
+    (`Weighed`): each draw adds its inputs, `(ours, reference, truth, inputs)`, and both arms are judged in
+    units of the reference's rounding there, a caller's second judgement where the unweighted one stays
+    Inconclusive.
     Raises GateFailure where a leaf is over, Inconclusive where one is left unresolved, as is a run of
     fewer than FEWEST_SEEDS seeds; returns where every leaf passes."""
     _enough_seeds(seeds, label)

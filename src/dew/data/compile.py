@@ -17,7 +17,6 @@ import dataclasses
 import functools
 import itertools
 import os
-import threading
 import typing
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -53,10 +52,12 @@ from dew.data.analysis import (
     _members,
     _name,
     _once,
+    _opened,
     _preferred_read,
     _promoted,
     _stated,
     _steps,
+    _store,
     _unsupported,
     _until,
     _volatile,
@@ -381,18 +382,25 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
     for branch in pipelines:
         for key, measuring in _measured(branch).items():
             measured.setdefault(key, {}).update({each.measure.fact: each for each in measuring})
-    # Each store held beside its records, so no store made later takes a freed one's address and records.
-    stores: dict[int, tuple[Source, Records]] = {}
-    reading = threading.Lock()
+    # Sources whose reads open a store in common pinned together, others beside them, no lock across a read.
+    groups: list[tuple[set[int], list[Source]]] = []
+    for source in sources.values():
+        opens = _opened(_store(source))
+        joined = [group for group in groups if group[0] & opens]
+        groups = [*(group for group in groups if all(group is not each for each in joined)),
+                  (opens.union(*(each[0] for each in joined)), [*(s for e in joined for s in e[1]), source])]
 
-    def whole(store: Source) -> Records:
-        # A store several holdout parts measure over is read once for them all.
-        with reading:
+    def pinned_group(group: Sequence[Source]) -> list[tuple[int, _Facts]]:
+        stores: dict[int, tuple[Source, Records]] = {}  # each beside its records: no address reused
+
+        def whole(store: Source) -> Records:
             if id(store) not in stores:
                 stores[id(store)] = (store, store.records(read))
             return stores[id(store)][1]
 
-    def pin(source: Source) -> _Facts:
+        return [(id(source), pin(source, whole)) for source in group]
+
+    def pin(source: Source, whole: Callable[[Source], Records]) -> _Facts:
         if isinstance(source, _Facts):
             return source
         label = source.label()
@@ -402,10 +410,10 @@ def _pin_sources(pipelines: Sequence[Pipeline], read: Read) -> tuple[Pipeline, .
         held = None if records is None else _PinnedRead(records)
         return _Facts(source, read, source.fingerprint(), metadata, source.describe(), held, label)
 
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(sources)))) as readers:
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(groups)))) as readers:
         # Each read in this compilation, which fingerprints each source once (`compiling`).
-        tasks = [within(functools.partial(pin, source)) for source in sources.values()]
-        pinned = dict(zip(sources, readers.map(lambda task: task(), tasks), strict=True))
+        tasks = [within(functools.partial(pinned_group, group)) for _, group in groups]
+        pinned = dict(pair for done in readers.map(lambda task: task(), tasks) for pair in done)
 
     return tuple(with_stores(branch, lambda source: pinned[id(source)]) for branch in pipelines)
 
@@ -1219,16 +1227,9 @@ def _compiled(
         resume=resume,
         statistics=statistics,
     )
-    held_reader = (
-        None
-        if validation is None
-        else functools.partial(
-            _validation_reader,
-            pipeline=validation,
-            build=_validation_build(staged.build, validation, read),
-            host=_held_coordinated(validation, packed) + _held_steps(validation) + host,
-        )
-    )
+    held_reader = None if validation is None else _Held(
+        validation, _validation_build(staged.build, validation, read),
+        _held_coordinated(validation, packed) + _held_steps(validation) + host)
     records = epoch_records(train, build)
     if records == 0:
         raise ValueError(f"corpus {_name(train)} has no accepted rows")
@@ -1949,21 +1950,28 @@ def _training_stated(
     return named.identity(), ends
 
 
-def _validation_reader(
-    partition: DataPartition, *, pipeline: Pipeline, build: _Build, host: tuple[HostStep, ...]
-) -> Iterator[Batch]:
-    _one_shape(host, partition)
-    opened: Iterator[Batch]
-    if not build.global_order:
-        build = dataclasses.replace(build, loading=dataclasses.replace(build.loading, workers=0))
-    # A token budget is fixed-length rows by now (`_budgeted`).
-    if build.read == "streamed":
-        opened = _CanonicalPass(
-            functools.partial(build.batches, pipeline, fill=False), partition, build.batch
-        )
-    else:
-        opened = build.batches(pipeline, partition)
-    return _Host(opened, host) if host else opened
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Held:
+    """A finite evaluation branch's reader, a run's `validation` or a `held` split's: `pipeline` read in
+    `build`'s batches, each through `host`'s steps, whose packed fields' bounds `_one_bound` sets."""
+
+    pipeline: Pipeline
+    build: _Build
+    host: tuple[HostStep, ...]
+
+    def __call__(self, partition: DataPartition) -> Iterator[Batch]:
+        _one_shape(self.host, partition)
+        build = self.build
+        opened: Iterator[Batch]
+        if not build.global_order:
+            build = dataclasses.replace(build, loading=dataclasses.replace(build.loading, workers=0))
+        # A token budget is fixed-length rows by now (`_budgeted`).
+        if build.read == "streamed":
+            opened = _CanonicalPass(functools.partial(build.batches, self.pipeline, fill=False), partition,
+                                    build.batch)
+        else:
+            opened = build.batches(self.pipeline, partition)
+        return _Host(opened, self.host) if self.host else opened
 
 
 def _one_shape(host: tuple[HostStep, ...], partition: DataPartition) -> None:
@@ -2266,9 +2274,7 @@ def _one_bound[Entry](readers: Mapping[str, Reader | Entry], chains: Mapping[str
     known split's bound to it: a sequence kernel's work follows the bound (`dew.nn.chunked_launch`). A
     reader that is not one of `held`'s (a reader of the caller's, an evaluation suite) is passed on as it
     is."""
-    # Each held reader `validation` compiled (`_validation_reader`).
-    compiled = {name: entry for name, entry in readers.items()
-                if isinstance(entry, functools.partial) and entry.func is _validation_reader}
+    compiled = {name: entry for name, entry in readers.items() if isinstance(entry, _Held)}
     # Merged among splits of one shape alone, their packed field, its windows' length and their batch: a
     # split of another shape compiles apart whatever bound it declares, and a bound past its windows' own
     # makes its sequence kernels launch for documents none of its windows holds (row 12846: a pack(512)
@@ -2277,7 +2283,7 @@ def _one_bound[Entry](readers: Mapping[str, Reader | Entry], chains: Mapping[str
     widths = {name: _declared(chains[name]).widths if name in chains else {} for name in compiled}
     most: dict[tuple[str, int | None, int], int] = {}
     for name, entry in compiled.items():
-        for step in _packed_steps(entry):
+        for step in (step for step in entry.host if isinstance(step, Coordinated)):
             if step.max_segments is not None:
                 shape = _shape_of(entry, widths[name], step.fields[0])
                 most[shape] = max(most.get(shape, 0), step.max_segments)
@@ -2285,26 +2291,21 @@ def _one_bound[Entry](readers: Mapping[str, Reader | Entry], chains: Mapping[str
             for name, entry in readers.items()}
 
 
-def _shape_of(reader: functools.partial, widths: Mapping[str, int], ids: str) -> tuple[str, int | None, int]:
+def _shape_of(reader: _Held, widths: Mapping[str, int], ids: str) -> tuple[str, int | None, int]:
     """The shape a held reader's packed field `ids` batches in: the field, its windows' length (the longest
     window its chain as written declares, as its bound was read, `widths` of `_declared`; None where none
     shows) and the reader's batch."""
-    return ids, widths.get(ids), reader.keywords["build"].batch
+    return ids, widths.get(ids), reader.build.batch
 
 
-def _packed_steps(reader: functools.partial) -> tuple[Coordinated, ...]:
-    """The packed fields' steps (`Coordinated`) a held reader runs on the host."""
-    return tuple(step for step in reader.keywords["host"] if isinstance(step, Coordinated))
-
-
-def _held_bounded(reader: functools.partial, widths: Mapping[str, int],
-                  most: Mapping[tuple[str, int | None, int], int]) -> functools.partial:
+def _held_bounded(reader: _Held, widths: Mapping[str, int],
+                  most: Mapping[tuple[str, int | None, int], int]) -> _Held:
     """`reader` with each packed field's step whose bound it knows declaring `most`'s for its shape
     (`_shape_of`, by its chain's window `widths`)."""
     host = tuple(Coordinated.laid(step.fields, most[_shape_of(reader, widths, step.fields[0])], step.laid_out)
                  if isinstance(step, Coordinated) and step.max_segments is not None else step
-                 for step in reader.keywords["host"])
-    return functools.partial(reader.func, *reader.args, **{**reader.keywords, "host": host})
+                 for step in reader.host)
+    return dataclasses.replace(reader, host=host)
 
 
 def _endless(chain: Pipeline) -> Pipeline:
@@ -2438,8 +2439,7 @@ def validation(
     packed = _coordinated(pipeline)
     # A token budget is fixed-length rows by now (`_budgeted`).
     build = _build(pipeline, read, loading, batch=_output_batch(prepared[0]), training=False, seed=seed)
-    return functools.partial(_validation_reader, pipeline=pipeline, build=build.tuned(pipeline),
-                             host=packed + _held_steps(pipeline) + host)
+    return _Held(pipeline, build.tuned(pipeline), packed + _held_steps(pipeline) + host)
 
 
 @compiling

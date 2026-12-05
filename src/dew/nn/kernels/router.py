@@ -28,7 +28,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn import categorical
-from dew.nn.derivatives import KernelGlue, contracted, declared_tangent
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.precision import compensated_sum, divided, renormalized_sum
 
 from . import generation
