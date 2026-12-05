@@ -52,7 +52,7 @@ from jax.custom_batching import custom_vmap
 from jax.custom_derivatives import SymbolicZero
 from jax.extend import core as jcore
 
-from dew import _cache
+from dew import _cache, _facts
 from dew._cache import ALGEBRA
 from dew.algebra import (
     carry,
@@ -2062,7 +2062,7 @@ def _linear_tangent(primals, tangents, out, moved, pulled, joined=None):
     # 256 and -255.5 under a shared bf16 exponent summed in bf16 read 0, not 0.5, and float64 values 2^130
     # and -2^130 + 2^126 summed in fp32 read inf less inf, not 2^126 (train 1398's and a head review).
     work = jnp.promote_types(jnp.result_type(*primals), jnp.float32)
-    x64 = jax.config.x64_enabled
+    x64 = _facts.x64()
 
     def transposed(held, cotangent):
         # A wide partial sum may have been staged with x64 enabled locally around the forward.

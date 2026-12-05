@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax.typing import Dtype, PrecisionLike
 
+from dew import _facts
 from dew.nn import programs
 from dew.nn.float_bits import widened_exactly
 from dew.nn.kernels import generation
@@ -101,7 +102,7 @@ def promoted(*, above: bool, outputs: tuple) -> bool:
 
 def _refusal(compute: jnp.dtype, operands: tuple, above: bool, precision: PrecisionLike = None
              ) -> str | None:
-    if jax.config.jax_enable_x64:
+    if _facts.x64():
         return "x64 widens the kernels' int32 group offsets"
     if not eight(compute) and not exact_products(precision, compute):
         return ("a declared dot algorithm narrows or widens the products, which the kernels multiply whole "
