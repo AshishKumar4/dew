@@ -736,3 +736,32 @@ def test_a_run_on_the_examples_clock_reads_its_optimizer_as_its_commit_steps_it(
     packed = Pipeline(Memory(documents)).read("streamed").pack(SEQ + 1).batch(BATCH)
     state = run.fit(packed, examples=4 * BATCH, log_every=1)
     assert int(state.step) > 0 and "layers_whole_for" not in run.plan
+
+
+def scaled_whole_by_progress() -> optax.GradientTransformationExtraArgs:
+    """Each update scaled by its leaf's largest entry where a commit hands it the run's progress (a run
+    bounded in examples), a read across a stacked leaf's layers, and the update as it is where none is."""
+    def update(updates, state, params=None, *, progress=None, **extra):
+        if progress is None:
+            return updates, state
+        return jax.tree.map(lambda leaf: leaf / (1 + jnp.max(jnp.abs(leaf))), updates), state
+
+    return optax.GradientTransformationExtraArgs(lambda params: optax.EmptyState(), update)
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.mesh(devices=8)
+def test_a_trainers_second_fit_on_the_examples_clock_reads_its_update_as_that_clock_steps_it():
+    """A trainer that fit in steps, its update handed no progress reading each layer alone and so stacked on
+    each stage, fits again bounded in examples on a stream no plan counts ahead: that commit hands the run's
+    progress, under which the update reads each leaf whole, so every layer is kept whole, as its plan names
+    (the review of row 15381: the first fit's reading, cached, stacked the second's)."""
+    given = optax.chain(scaled_whole_by_progress(), optax.sgd(1e-3))
+    run = trainer(decoder(), given, STAGED, 8, ema=None)
+    assert int(run.fit(stream(), steps=1, log_every=1).step) == 1
+    assert "layers_whole_for" not in run.plan
+    lengths = np.random.default_rng(15381).integers(4, SEQ, size=6 * BATCH)
+    documents = [{"text": np.arange(length, dtype=np.int32) % VOCAB} for length in lengths]
+    run.fit(Pipeline(Memory(documents)).read("streamed").pack(SEQ + 1).batch(BATCH), examples=4 * BATCH,
+            log_every=1)
+    assert run.plan["layers_whole_for"]

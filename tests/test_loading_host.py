@@ -3,8 +3,11 @@ among its pool's processes (`dew._pool.share_host`), and a worker's own memory a
 holds it (`dew.data.workers.worker_start`)."""
 
 import dataclasses
+import os
+import subprocess
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -32,17 +35,36 @@ def test_processes_sharing_a_host_each_size_for_their_share_of_it():
     assert _pool.shared_by(mine, [mine, *[_key("other", every)] * 7]) == _pool.HostShare(208.0, 1, {})
 
 
-def test_processes_on_overlapping_cpus_or_under_one_limited_parent_share_them(tmp_path):
+OVERLAPPING = """import json, os, sys
+from pathlib import Path
+os.sched_getaffinity = lambda pid: {0, 1, 2, 3}
+from dew import _pool
+from dew.data.dataset import Host
+# Its peer as the pool gathers it: this process's keys, pinned to CPU 4 for 3.
+_pool.share_host(lambda mine: [mine, json.loads(json.dumps(mine).replace("[0, 1, 2, 3]", "[0, 1, 2, 4]"))])
+print(Host.current(Path(sys.argv[1]), Path(sys.argv[2])).cpus)
+"""
+"""A pool process allowed CPUs {0, 1, 2, 3} whose one peer is allowed {0, 1, 2, 4}, joining its pool in a
+process of its own and printing the CPUs it sizes its loading for, under no cgroup limit."""
+
+
+def test_processes_pinned_to_overlapping_cpus_size_for_their_share_of_each(tmp_path):
     """Two processes of a pool pinned to overlapping CPUs ({0, 1, 2, 3} and {0, 1, 2, 4}) each size for their
-    share of each CPU, 2.5 each, not 4; and two processes in cgroups of their own under one parent of four
-    CPUs and 8 GiB each size for half the parent's, though each child's own limits are looser, three CPUs
-    and 6 GiB (row 15385: each sized for the whole of what they shared, together overcommitting it)."""
-    overlapping = _pool.shared_by(_key("node", [0, 1, 2, 3]), [_key("node", [0, 1, 2, 3]),
-                                                               _key("node", [0, 1, 2, 4])])
-    assert overlapping.cpus == 2.5
-    unlimited = tmp_path / "unlimited"
-    unlimited.write_text("0::/\n")
-    assert Host.current(tmp_path, unlimited, share=overlapping).cpus == 2
+    share of each CPU, 2.5 of them, not their four (row 15385: each sized for the four it is allowed, the two
+    together for five CPUs' work)."""
+    membership = tmp_path / "cgroup"
+    membership.write_text("0::/\n")
+    paths = (Path(__file__).parents[1] / "src", Path(__file__).parent)
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": os.pathsep.join(map(str, paths))}
+    ran = subprocess.run([sys.executable, "-c", OVERLAPPING, str(tmp_path), str(membership)], env=env,
+                         capture_output=True, text=True, timeout=120, check=True)
+    assert int(ran.stdout.split()[-1]) == 2
+
+
+def test_processes_under_one_limited_parent_share_it(tmp_path):
+    """Two processes in cgroups of their own under one parent of four CPUs and 8 GiB each size for half the
+    parent's, though each child's own limits are looser, three CPUs and 6 GiB (row 15385: each sized for the
+    whole of what they shared, together overcommitting it)."""
     parent = tmp_path / "pod"
     for group, cpus, memory in ((parent, 4, 8), (parent / "a", 3, 6), (parent / "b", 3, 6)):
         group.mkdir(parents=True, exist_ok=True)
