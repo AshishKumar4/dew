@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import itertools
 import types
 
 import jax
@@ -313,20 +314,15 @@ def test_ternary_weight_product_holds_check_1_on_both_routes():
                         seeds=8, truth_fn=functools.partial(decoded_weight_dot, dtype=jnp.float64))
 
 
-@pytest.mark.parametrize("cotangent_placed", [True, False], ids=["cotangent placed as the output",
-                                                                 "unplaced cotangent"])
-@pytest.mark.parametrize("in_context", [True, False], ids=["under its mesh", "outside its mesh's context"])
 @pytest.mark.mesh(devices=2)
-def test_a_column_split_ternary_pullback_over_an_odd_half_width_runs_on_an_explicit_mesh(in_context,
-                                                                                         cotangent_placed):
+def test_a_column_split_ternary_pullback_over_an_odd_half_width_runs_on_an_explicit_mesh():
     """A ternary product 6146 columns wide (3073 a device) whose per-column scale an Explicit axis of two
-    devices splits by those columns, its cotangent placed as its output is or unplaced, jitted under its
-    mesh or outside
-    its context (the placed arguments' types carrying it): its rows' gradient is the unsplit one's, exactly
-    over small integers, the exact rescue (traced in every pullback) cutting its column chunks whole on each
-    device for every operand it cuts and its sums placed on that mesh, its rows whole (train 1426's review:
-    a chunk of 3073 columns was unplaceable, sized by the cotangent alone; its sums meshless beside the
-    columns' split)."""
+    devices splits by those columns, its cotangent placed as its output is and unplaced, jitted under its
+    mesh and outside its context (the placed arguments' types carrying it): its rows' gradient is the unsplit
+    one's, exactly over small integers, the exact rescue (traced in every pullback) cutting its column chunks
+    whole on each device for every operand it cuts and its sums placed on that mesh, its rows whole (train
+    1426's review: a chunk of 3073 columns was unplaceable, sized by the cotangent alone; its sums meshless
+    beside the columns' split)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(14261)
@@ -345,19 +341,20 @@ def test_a_column_split_ternary_pullback_over_an_odd_half_width_runs_on_an_expli
     mesh = jax.make_mesh((2,), ("tensor",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     placed = dataclasses.replace(weights, scale=jax.device_put(
         jnp.asarray(weights.scale), NamedSharding(mesh, PartitionSpec("tensor"))))
-    held = jax.device_put(cotangent, NamedSharding(mesh, PartitionSpec())) if cotangent_placed else cotangent
-    with jax.set_mesh(mesh) if in_context else contextlib.nullcontext():
-        grad = jax.jit(functools.partial(pulled, placed=cotangent_placed))(
-            jax.device_put(rows, NamedSharding(mesh, PartitionSpec())), placed, held)
-    np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain))
+    for cotangent_placed, in_context in itertools.product((True, False), (True, False)):
+        held = (jax.device_put(cotangent, NamedSharding(mesh, PartitionSpec())) if cotangent_placed
+                else cotangent)
+        with jax.set_mesh(mesh) if in_context else contextlib.nullcontext():
+            grad = jax.jit(functools.partial(pulled, placed=cotangent_placed))(
+                jax.device_put(rows, NamedSharding(mesh, PartitionSpec())), placed, held)
+        np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain),
+                                      err_msg=f"placed={cotangent_placed} in_context={in_context}")
 
 
-@pytest.mark.parametrize("cotangent_placed", [True, False], ids=["cotangent placed as the product",
-                                                                 "unplaced cotangent"])
 @pytest.mark.mesh(devices=2)
-def test_an_eager_ternary_pullback_of_explicitly_split_rows_runs_outside_its_mesh(cotangent_placed):
+def test_an_eager_ternary_pullback_of_explicitly_split_rows_runs_outside_its_mesh():
     """A ternary product of rows an Explicit axis splits by their rows, pulled back eagerly (no `jit`)
-    outside its mesh's context, the cotangent placed as the product is or unplaced: the rows' gradient is
+    outside its mesh's context, the cotangent placed as the product is and unplaced: the rows' gradient is
     the unsplit one's, exactly over small integers, the pullback's seed made on the rows' own devices
     (train 1426's review: an eager allocation at an abstract mesh had no devices)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
@@ -375,18 +372,16 @@ def test_an_eager_ternary_pullback_of_explicitly_split_rows_runs_outside_its_mes
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     split = NamedSharding(mesh, PartitionSpec("data"))
     out, pull = jax.vjp(product, jax.device_put(rows, split))
-    (grad,) = pull(jax.device_put(cotangent, out.sharding) if cotangent_placed else jnp.asarray(cotangent))
-    np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain))
+    for held in (jax.device_put(cotangent, out.sharding), jnp.asarray(cotangent)):
+        (grad,) = pull(held)
+        np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain))
 
 
-@pytest.mark.parametrize("in_context", [True, False], ids=["under its mesh", "outside its context"])
-@pytest.mark.parametrize("shape", [(1, 64), (8, 1, 64), (64,), ()], ids=["rank-changing", "widened",
-                                                                       "trailing", "scalar"])
 @pytest.mark.mesh(devices=2)
-def test_a_broadcasts_transpose_sums_a_split_cotangent_keeping_its_placement(shape, in_context):
+def test_a_broadcasts_transpose_sums_a_split_cotangent_keeping_its_placement():
     """`sharding.unbroadcast` of a `[8, 16, 64]` cotangent an Explicit axis splits by its leading rows, back
-    to an operand's `shape` broadcast to it (a rank-changing `[1, 64]` under a batch axis, a widened `[8, 1,
-    64]`, a trailing `[64]`, a scalar), jitted under its mesh or outside its context: the sum JAX's own
+    to each operand shape broadcast to it (a rank-changing `[1, 64]` under a batch axis, a widened `[8, 1,
+    64]`, a trailing `[64]`, a scalar), jitted under its mesh and outside its context: the sum JAX's own
     broadcast pullback gives of the plain cotangent, exactly over small integers, its placement the split
     cotangent's sum's where its rows remain (train 1437's review: a pullback traced from plain zeros refused
     the split cotangent)."""
@@ -396,16 +391,19 @@ def test_a_broadcasts_transpose_sums_a_split_cotangent_keeping_its_placement(sha
 
     rng = np.random.default_rng(14373)
     cotangent = rng.integers(-3, 4, (8, 16, 64)).astype(np.float32)
-    _, pull = jax.vjp(lambda wide: jnp.broadcast_to(wide, cotangent.shape), jnp.zeros(shape, jnp.float32))
-    (plain,) = pull(jnp.asarray(cotangent))
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     split = jax.device_put(cotangent, NamedSharding(mesh, PartitionSpec("data")))
-    with jax.set_mesh(mesh) if in_context else contextlib.nullcontext():
-        summed = jax.jit(lambda each: sharding.unbroadcast(each, shape))(split)
-    assert summed.shape == shape
-    np.testing.assert_array_equal(np.asarray(summed), np.asarray(plain))
-    if len(shape) == 3:
-        assert summed.sharding.spec[0] == "data", summed.sharding
+    for shape in ((1, 64), (8, 1, 64), (64,), ()):
+        _, pull = jax.vjp(lambda wide: jnp.broadcast_to(wide, cotangent.shape), jnp.zeros(shape, jnp.float32))
+        (plain,) = pull(jnp.asarray(cotangent))
+        for in_context in (True, False):
+            with jax.set_mesh(mesh) if in_context else contextlib.nullcontext():
+                summed = jax.jit(lambda each, shape=shape: sharding.unbroadcast(each, shape))(split)
+            assert summed.shape == shape, (shape, in_context)
+            np.testing.assert_array_equal(np.asarray(summed), np.asarray(plain),
+                                          err_msg=f"{shape} {in_context}")
+            if len(shape) == 3:
+                assert summed.sharding.spec[0] == "data", (shape, in_context, summed.sharding)
 
 
 @pytest.mark.mesh(devices=2)
@@ -535,15 +533,14 @@ def test_a_packed_pullbacks_joint_higher_derivative_meets_in_one_exact_sum():
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
-@pytest.mark.parametrize("mesh_kind", ["explicit", "explicit outside its context", "checked map"])
 @pytest.mark.mesh(devices=2)
-def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as_it(mesh_kind, grouped):
+def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as_it(grouped):
     """Reverse mode over a ternary rows' pullback in its scale (the gradient of the pulled-back rows' sum),
-    its rows and their cotangent split over two devices (an Explicit axis's placement, or a checked
-    `shard_map`'s varying rows), its scale every device's (one, or a bank's one a group, `[2, 1, 1]`, read
-    at each row): the scale's gradient is the unsplit one's, typed and placed as the scale (train 1409's
-    review: the transpose's adjoint kept the rows' variation and placement, which JAX refused for the
-    replicated scale)."""
+    its rows and their cotangent split over two devices (an Explicit axis's placement, jitted in its mesh's
+    context and outside it, and a checked `shard_map`'s varying rows), its scale every device's (one, or a
+    bank's one a group, `[2, 1, 1]`, read at each row): the scale's gradient is the unsplit one's, typed and
+    placed as the scale (train 1409's review: the transpose's adjoint kept the rows' variation and
+    placement, which JAX refused for the replicated scale)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(14093)
@@ -562,28 +559,27 @@ def test_reverse_mode_over_a_packed_pullback_takes_its_scales_gradient_placed_as
 
     rows = jnp.zeros((16, 256), jnp.float32)
     plain = jax.grad(summed, argnums=2)(rows, cotangent, scale, sizes)
-    axis_type = AxisType.Explicit if mesh_kind.startswith("explicit") else AxisType.Auto
-    mesh = jax.make_mesh((2,), ("data",), axis_types=(axis_type,), devices=jax.devices()[:2])
-    if mesh_kind.startswith("explicit"):
-        # Jitted under its mesh's context, or outside it, the placed arguments' types carrying it alone (row
-        # 13986: the exact rescue's sums placed as their products are).
-        split = NamedSharding(mesh, PartitionSpec("data"))
-        context = jax.set_mesh(mesh) if mesh_kind == "explicit" else contextlib.nullcontext()
+    # Jitted under its mesh's context and outside it, the placed arguments' types carrying it alone (row
+    # 13986: the exact rescue's sums placed as their products are).
+    explicit = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
+    split = NamedSharding(explicit, PartitionSpec("data"))
+    for context in (jax.set_mesh(explicit), contextlib.nullcontext()):
         with context:
             grad = jax.jit(jax.grad(summed, argnums=2))(jax.device_put(rows, split),
                                                         jax.device_put(cotangent, split), scale, sizes)
-    else:
-        # Each device's rows' sum differentiated in the scale every device holds: its gradient summed over
-        # the devices, as the scale's own transpose sums it; a bank's each device's own groups' sizes (its
-        # eight rows the first expert's, then the second's).
-        local = jnp.asarray([[8, 0], [0, 8]], jnp.int32) if grouped else jnp.zeros((2, 0), jnp.int32)
+        np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain))
+    # Each device's rows' sum differentiated in the scale every device holds: its gradient summed over the
+    # devices, as the scale's own transpose sums it; a bank's each device's own groups' sizes (its eight rows
+    # the first expert's, then the second's).
+    local = jnp.asarray([[8, 0], [0, 8]], jnp.int32) if grouped else jnp.zeros((2, 0), jnp.int32)
 
-        def each_device(rows, cotangent, scale, local):
-            return jax.grad(summed, argnums=2)(rows, cotangent, scale, local[0] if grouped else None)
+    def each_device(rows, cotangent, scale, local):
+        return jax.grad(summed, argnums=2)(rows, cotangent, scale, local[0] if grouped else None)
 
-        specs = (PartitionSpec("data"), PartitionSpec("data"), PartitionSpec(), PartitionSpec("data"))
-        grad = jax.jit(jax.shard_map(each_device, mesh=mesh, in_specs=specs, out_specs=PartitionSpec(),
-                                     check_vma=True))(rows, cotangent, scale, local)
+    checked = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
+    specs = (PartitionSpec("data"), PartitionSpec("data"), PartitionSpec(), PartitionSpec("data"))
+    grad = jax.jit(jax.shard_map(each_device, mesh=checked, in_specs=specs, out_specs=PartitionSpec(),
+                                 check_vma=True))(rows, cotangent, scale, local)
     np.testing.assert_array_equal(np.asarray(grad), np.asarray(plain))
 
 
