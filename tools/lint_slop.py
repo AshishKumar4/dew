@@ -2164,9 +2164,11 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
                     "--", INVENTORY).splitlines()
         before = [f"^{parent}" for parent in (made[0].split() if made else [])]
         listed = _git(checkout, "rev-list", "--full-history", "--parents", "HEAD", *before, "--", INVENTORY)
-        oldest_first = _git(checkout, "rev-list", "--full-history", "--topo-order", "--reverse", "--parents",
-                            "HEAD", *before, "--", INVENTORY)
         merged = _git(checkout, "merge-base", "HEAD", base).strip() if base else None
+        # The renames traced through the history only where a merge's are held (`_lineage`): with a base, the
+        # published steps are held against one parent each and HEAD's own commits are only read.
+        oldest_first = "" if merged else _git(checkout, "rev-list", "--full-history", "--topo-order",
+                                              "--reverse", "--parents", "HEAD", *before, "--", INVENTORY)
         # The commits HEAD's history adds to the base's: only their rereadings of the rule authorize.
         fresh = set(_git(checkout, "rev-list", "HEAD", f"^{merged}").split()) if merged else None
         # The base's own steps along its first parents, past main's tip when they began to be held so (a
