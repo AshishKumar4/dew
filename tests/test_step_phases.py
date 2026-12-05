@@ -542,26 +542,23 @@ def test_a_run_over_phases_of_other_batches_lays_each_update_out_in_its_own_phas
     assert not (tmp_path / "indivisible").exists() or not any((tmp_path / "indivisible").iterdir())
 
 
-def test_a_phase_of_the_same_batch_beginning_inside_an_update_keeps_the_update_whole():
-    """Two phases of reads cut per share, of one batch and no device step, the second beginning one step
-    in, inside an update of two steps: nothing the step lays out changes there, so the update pools both
-    phases' batches, the first's gradients among them, as a run handed those two batches does."""
-    import grain.python as grain
-
-    data = compile(phases(DataPhase(source(1), Steps(1)), DataPhase(source(2))), read="indexed", loading=READ)
-    stream = data.train(DataPartition())
-    batches = [{name: np.asarray(batch[name]) for name in ("tokens", VALID_ROWS) if name in batch}
-               for batch in itertools.islice(stream, 2)]
-    assert isinstance(stream, Closeable)
-    stream.close()
-
-    def accumulating() -> Trainer:
-        return Trainer(Counted(), optax.sgd(0.1), key=jax.random.key(0), accumulation=2,
-                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
-
-    phased = accumulating().fit(data, steps=2, log_every=100)
-    handed = accumulating().fit(grain.MapDataset.source(batches), steps=2, log_every=100)
-    assert_same(parameters(phased), parameters(handed), "the update across the phases' boundary lost a batch")
+@pytest.mark.parametrize("read_as", ["per-share", "global"])
+def test_a_phase_beginning_inside_an_update_is_refused_whatever_it_shares_with_the_one_before(read_as):
+    """Two phases of one batch and no device step, the second beginning one step in, inside an update of
+    two steps: refused before any is read, as a phase of another batch is, whether each share cuts its
+    order (a budget of tokens after steps that drop rows) or one global order holds it; begun where an
+    update does, it reads. Carried across the boundary, the update lost the first phase's batch, or
+    replayed it through the next phase's program."""
+    if read_as == "per-share":
+        firsts, read = (source(1), source(2)), "indexed"
+    else:
+        firsts = tuple(Pipeline(Memory(Indexed(tag, 64))).shuffle(tag).repeat().batch(8) for tag in (1, 2))
+        read = "memory"
+    for end, refused in ((2, False), (1, True)):
+        loader = compile(phases(DataPhase(firsts[0], Steps(end)), DataPhase(firsts[1])), read=read,
+                         loading=READ)
+        with pytest.raises(ValueError) if refused else contextlib.nullcontext():
+            loader.train(DataPartition(window=2)).close()
 
 
 def _budget(tag: int, tokens: int):

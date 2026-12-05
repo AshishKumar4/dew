@@ -314,8 +314,7 @@ def made_where_entered(loader: Loader, ends: list[int | None], made: list[int]) 
 
         stated = [functools.partial(phase.stated, partition) for phase in loader.phases if phase.stated]
         return StepPhases([functools.partial(make, index) for index in range(len(loader.phases))], ends,
-                          batches=loader.batches, stated=stated,
-                          steps=[tuple(map(id, phase.device)) for phase in loader.phases])
+                          batches=loader.batches, stated=stated)
 
     return dataclasses.replace(loader, train=training)
 

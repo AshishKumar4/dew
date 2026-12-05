@@ -26,7 +26,7 @@ import math
 import statistics
 import threading
 import time
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypeGuard, runtime_checkable
 
@@ -774,16 +774,13 @@ class Ramp:
         return steps_through(self.stages(final, window), records, tail)
 
 
-def phase_stages(batches: Sequence[int], starts: Sequence[int], steps: Sequence[Hashable] = ()
-                 ) -> tuple[Stage, ...]:
-    """The stages of a read of phases on the step clock (`Loader.stages`): the first phase's batch, and each
-    phase's whose batch, or device steps (`steps`, each phase's by their objects, none where they are one
-    set), the one before it does not read, from the record it `starts` at: an update's window holds one
-    batch's microbatches through one program, so a window a rejection left part filled is dropped there, as
-    a ramp's stage drops it (`dew.training.Trainer._staged`)."""
-    steps = tuple(steps) or (None,) * len(batches)
-    return tuple(Stage(batch, start) for index, (batch, start) in enumerate(zip(batches, starts, strict=True))
-                 if not index or batch != batches[index - 1] or steps[index] != steps[index - 1])
+def phase_stages(batches: Sequence[int], starts: Sequence[int]) -> tuple[Stage, ...]:
+    """The stages of a read of phases on the step clock (`Loader.stages`): each phase's batch from the record
+    it `starts` at, every phase a stage of its own, which begins where an update does
+    (`dew.data.compile._updates_aligned`): an update's window holds one phase's microbatches, of its batch
+    and layout, through its program, so a window a rejection left part filled is dropped there, as a ramp's
+    stage drops it (`dew.training.Trainer._staged`)."""
+    return tuple(Stage(batch, start) for batch, start in zip(batches, starts, strict=True))
 
 
 def steps_through(stages: Sequence[Stage], records: int, tail: Tail = "dropped") -> int:
@@ -1770,8 +1767,8 @@ class PhasedStream(Cursored):
         for index in range(1, len(self._open)):
             if (stream := self._streams.pop(index, None)) is not None:
                 stream.close()
-        # Of one batch, a phase begins a stage of its own only where its device steps differ from the one
-        # before it (`phase_stages`): the phases beginning one, by where they began before the ramp cut them.
+        # Every phase begins a stage of its own (`phase_stages`): each, by where it began before the ramp cut
+        # the run.
         begun = [0, *self._ends]
         staging = [begun.index(stage.records) for stage in self.stages[1:] if stage.records in begun[1:]]
         self._ends = [None if until is None else records_through(stages, until) for until in self._steps[:-1]]
@@ -2056,8 +2053,8 @@ class StepPhases(Forwarding):
     the phase it stands in, the steps the run has read, and that phase's reader's own position, which
     resumes it as its own; a phase the run completed is refused where this run's ends it elsewhere or
     reads it otherwise. What a phase's reader read ahead of its end is never trained on: the next phase
-    reads its own from its first step. Its stages (`stages`, `phase_stages`) state each phase of another
-    batch or device steps (`steps`) than the one before it, from its first step, as `PhasedStream`'s do.
+    reads its own from its first step. Its stages (`stages`, `phase_stages`) state each phase from its first
+    step, as `PhasedStream`'s do.
 
     A read on the committed-token clock (`tokens`, the committed tokens each phase ends at, the last's where
     the data ends or None) knows no phase's end in steps ahead: the trainer ends the phase it stands in at
@@ -2084,8 +2081,7 @@ class StepPhases(Forwarding):
     def __init__(self, readers: Sequence[Callable[[], Iterator[Batch]]], ends: Sequence[int | None], *,
                  batches: Sequence[int], stated: Sequence[Callable[[], tuple[str, Ends]]],
                  opened: Callable[[int], None] = lambda phase: None,
-                 shared: Sequence[Mapping[str, str]] = (), tokens: Sequence[int | None] | None = None,
-                 steps: Sequence[Hashable] = ()):
+                 shared: Sequence[Mapping[str, str]] = (), tokens: Sequence[int | None] | None = None):
         if len(readers) != len(ends) or len(batches) != len(ends) or len(stated) != len(ends):
             raise ValueError(f"phases need one end, one batch and one statement each: {len(readers)} phases, "
                              f"{len(ends)} ends, {len(batches)} batches, {len(stated)} statements")
@@ -2098,15 +2094,12 @@ class StepPhases(Forwarding):
         self._stated: dict[tuple[int, int], tuple[str, Ends]] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
-        # The step each phase begins at, apart from the device steps each reads through (`steps`), which
-        # decide with its batch whether it begins a stage.
         begins = (0, *(end for end in self._ends if end is not None))
         # A step's records as `stages` count them: a phase's steps of its own batch.
         starts = tuple(itertools.accumulate(
             ((after - before) * batch
              for before, after, batch in zip(begins, begins[1:], batches, strict=False)), initial=0))
-        self.stages = () if tokens is not None else phase_stages(self.batches[:len(starts)], starts,
-                                                                  tuple(steps)[:len(starts)])
+        self.stages = () if tokens is not None else phase_stages(self.batches[:len(starts)], starts)
         self._readers: dict[int, Iterator[Batch]] = {}
         self._steps = 0
         self._current: int | None = None
