@@ -815,19 +815,28 @@ def cell(check, *args) -> Cell:
                 generation, mosaic="triton" not in args)
 
 
+def signed_cells(check, kernel: str, generation_name: str) -> list[Cell]:
+    """`check`'s cells of one launch, one a draw's signs (SIGNED)."""
+    return [cell(check, kernel, generation_name, signed) for signed in SIGNED]
+
+
 FLOWS = {
     "gemm products": lambda: [
         *(cell(the_grouped_gemm_templates_products_certify_natively, k, g, s)
           for k, g in (*PLAIN, *CUTLASS) for s in SIGNED),
         *(cell(fp32_operands_certify_natively_as_products_of_their_tf32_values, k, g, s)
           for k, g in TRITON for s in SIGNED)],
-    "gemm exact sums": lambda: [
-        *(cell(a_depth_step_of_exact_zeros_leaves_the_native_accumulator_bit_identical, k, g)
-          for k, g in EXACT),
-        *(cell(the_kernel_gradients_exact_sums_certify_natively_a_step_at_a_time, k, g, s)
-          for k, g in EXACT for s in SIGNED),
-        *(cell(the_forwards_exact_sums_certify_natively_a_depth_step_at_a_time, k, g, s)
-          for k, g in TRITON for s in SIGNED)],
+    "gemm exact zeros": lambda: [
+        cell(a_depth_step_of_exact_zeros_leaves_the_native_accumulator_bit_identical, k, g)
+        for k, g in EXACT],
+    # A launch's exact sums its own flow, each a check's two draws: the thirteen cells together outlasted a
+    # prepare's group cap on sm90 with seven left (train 20261204T213508Z's task 2061, 790 CPU-s).
+    **{f"gemm exact kernel gradients {k} {g}": functools.partial(
+        signed_cells, the_kernel_gradients_exact_sums_certify_natively_a_step_at_a_time, k, g)
+       for k, g in EXACT},
+    **{f"gemm exact forwards {k} {g}": functools.partial(
+        signed_cells, the_forwards_exact_sums_certify_natively_a_depth_step_at_a_time, k, g)
+       for k, g in TRITON},
     "gemm faults": lambda: [
         *(cell(the_kernel_gradients_certificate_refuses_a_lost_block_and_a_misrouted_row, k, g)
           for k, g in PLAIN),
