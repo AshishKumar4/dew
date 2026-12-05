@@ -271,8 +271,6 @@ class ObservedScoring:
         from dew.inference.scoring import ScoringRequest
 
         admitted = self.task.admit(request)
-        if len(admitted.rows) != len(request["questions"]):
-            raise ValueError("the qualification pool has one question per row")
         asked = tuple((name, len(question["criteria"])) for name, question in request["questions"].items())
         return ScoringRequest(admitted.rows, (asked, admitted.payload))
 
@@ -291,9 +289,12 @@ class ObservedScoring:
 
         asked, admitted = payload
         counts = dict(asked)
+        # A row's logits are `[Q, K]`, one row a question it lays in slot order: a request's questions
+        # share a row where the task serves them over one copy of its state (`Decide.of`).
         for row, output in zip(admitted.rows, outputs, strict=True):
-            [laid] = row.questions
-            self.values[laid.name] = np.asarray(output.logits)[0, :counts[laid.name]].copy()
+            logits = np.asarray(output.logits)
+            for slot, laid in enumerate(row.questions):
+                self.values[laid.name] = logits[slot, :counts[laid.name]].copy()
         return self.task.answer(admitted, outputs)
 
 
