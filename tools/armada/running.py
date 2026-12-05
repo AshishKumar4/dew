@@ -718,7 +718,7 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
         # asks of the commit it tests (`run_keys.BASELINES`).
         unnamed = (ci.run_keys.baselines(python, ran, ci.run_keys.device_class(network))
                    if ci.run_keys.baselines_asked() else set())
-    if unnamed:
+    if unnamed or any("prepare_publication" in r for r in ran):
         out.write_text(json.dumps({"rows": rows + ci.unbaselined(python, ran, unnamed)}))
 
 

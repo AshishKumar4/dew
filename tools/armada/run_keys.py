@@ -14,7 +14,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import threading
 from collections.abc import Callable, Collection, Container, Mapping, Sequence
 from pathlib import Path
@@ -408,41 +407,23 @@ def due(ran: Mapping) -> bool:
     return ran.get("exitCode") == 0 and "unprepared" in ran
 
 
-def baselined(python: str, place: str, held: str, ran: Mapping, *, green: str | None = None) -> bool:
-    """Seal a prepare's exact baseline; the agent must publish and read it back before grading this task."""
-    if not due(ran) or (commit := head_commit()) is None:
+def baseline_target(python: str, place: str, held: str = "__worker__") -> str:
+    """An assignment's expected shared name, with its worker CPU class supplied at verified completion."""
+    commit = head_commit()
+    if commit is None:
+        raise ValueError("a required prepare needs its submitted commit")
+    return baseline_key(commit, python, place, held)
+
+
+def baselined(python: str, place: str, held: str, ran: dict, *, green: str | None = None) -> bool:
+    """Attach the publication request to the actual result row; its cells already travel in the durable outbox."""
+    if not due(ran) or head_commit() is None:
         return True
-    artifacts = os.environ.get("ARMADA_ARTIFACTS")
     owned = os.environ.get("DEW_REQUIRED_OUTBOX_STORE")
-    if not artifacts or not owned or owned != os.environ.get("DEW_XLA_CACHE_URL"):
+    if not owned or owned != os.environ.get("DEW_XLA_CACHE_URL"):
         return False
-    key = baseline_key(commit, python, place, held)
-    baseline = {"unprepared": ran["unprepared"],
-                **({"unprepared_cells": ran["unprepared_cells"]} if "unprepared_cells" in ran else {})}
-    request = {"key": key, "baseline": baseline, **({"green": green} if green is not None else {})}
-    directory = Path(artifacts) / "required-baselines"
-    try:
-        directory.mkdir(exist_ok=True)
-        target = directory / (hashlib.sha256(key.encode()).hexdigest() + ".json")
-        with tempfile.NamedTemporaryFile(dir=directory, prefix=".new-", delete=False) as tmp:
-            staged = Path(tmp.name)
-            try:
-                tmp.write(json.dumps(request, separators=(",", ":")).encode())
-                tmp.flush()
-                os.fchmod(tmp.fileno(), 0o644)
-                os.fsync(tmp.fileno())
-                os.replace(staged, target)
-            finally:
-                staged.unlink(missing_ok=True)
-        for parent in (directory, directory.parent):
-            fd = os.open(parent, os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-    except OSError as error:
-        print(f"could not seal required baseline for {place}: {error}", file=sys.stderr)
-        return False
+    ran["prepare_publication"] = {"key": baseline_target(python, place, held),
+                                  **({"green": green} if green is not None else {})}
     return True
 
 
@@ -673,7 +654,7 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
     kept again where they digested more (`digest_table`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
-        return set()
+        return {r["name"] for r in rows if due(r) and head_commit() is not None}
     kept = digest_table(token, until)
     try:
         return _record(python, rows, log, common, network, opened, unkeyed, changed, began_in, until)
@@ -774,8 +755,10 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         if parts is None and ran["depends"] is not None:
             parts = key_parts(name, split, ran["depends"])
         stated = (why or None) if key is None and row_["exitCode"] == 0 else None
+        # A pending publication belongs to this execution, not to a reusable stored row.
+        kept_row = {k: v for k, v in row_.items() if k != "prepare_publication"} if due(row_) else row_
         body = json.dumps({"key": key, "why": stated,
-                           "depends": ran["depends"], "row": row_, "reads": ran["reads"],
+                           "depends": ran["depends"], "row": kept_row, "reads": ran["reads"],
                            "parts": None if parts is None else part_digests(parts),
                            **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
                               else {}),
@@ -791,9 +774,9 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
             # The run of exactly these inputs, kept by their key (`green_key`): a green one, or a red one,
             # which replaces a green row of the same inputs so no later run reuses it (a flaky red).
             ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
-            if ran_on is not None:
-                written(green_key(python, row_["name"], held, ran_on), token, body, until=until)
-            if key is not None and row_["name"] not in unnamed:
+            kept_green = ran_on is not None and written(green_key(python, row_["name"], held, ran_on), token,
+                                                        body, until=until)
+            if key is not None and kept_green and row_["name"] not in unnamed:
                 if due(row_):
                     if not baselined(python, row_["name"], held, row_, green=key):
                         unnamed.add(row_["name"])
