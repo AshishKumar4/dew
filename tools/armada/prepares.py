@@ -605,7 +605,10 @@ def listed_cuts(store, prefix: str, row_variant: str, until: float) -> dict[str,
         count = "whole" if cut == "whole" else cut.rpartition("-of-")[2]
         # A key that names no cut (no count of groups) is no run of this file's.
         if own and not rest and (count == "whole" or count.isdecimal()):
-            cuts.setdefault(count, []).append(cut)
+            # Multiple layouts of equal cardinality can have prior groups under the same commit.
+            # A partial or mixed layout cannot establish main's complete prepare baseline.
+            layout = cut.partition(".")[0] if cut.startswith("p") else ""
+            cuts.setdefault(count + (":" + layout if layout else ""), []).append(cut)
     return cuts
 
 
@@ -654,9 +657,14 @@ def _before(ci, python: str, name: str, group: str, until: float) -> set[Cell | 
         # One cut of main's whole, every group of it read with its list: a missing one would read its tests as
         # new to the row.
         whole = False
-        for count, held_cuts in sorted(cuts.items(), key=lambda item: item[0] != "whole"):
+        for identity, held_cuts in sorted(cuts.items(), key=lambda item: item[0] != "whole"):
+            count = identity.partition(":")[0]
             if count != "whole" and len(held_cuts) != int(count):
                 continue
+            if ":" in identity:
+                runs = sorted((int(c.split(".")[1]), int(c.split(".")[2])) for c in held_cuts)
+                if runs[0][0] or any(a[1] != b[0] for a, b in zip(runs, runs[1:])):
+                    continue
             whole = True
             found: set[Cell | str] = set()
             for cut in held_cuts:

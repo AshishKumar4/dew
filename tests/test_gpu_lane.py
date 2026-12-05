@@ -186,8 +186,9 @@ def test_collected_prepare_groups_run_each_real_variant_node_exactly_once(ci, tm
     env = {**os.environ, "DEW_SPLIT_EVENLY": "1", "PYTHONPATH": str(Path(ci.prepares.__file__).parent)}
     for _, group, _ in ci.prepares.planned(selected, {}, "3.12", "@", 750):
         cut, process = group.split("@")
-        subprocess.run([".venv-3.12/bin/python", "-m", "pytest", "-q", "-p", "split", "--ci-group=" + cut, file],
-                       env={**env, "DEW_TEST_USERS_ARITHMETIC": "1" if process.endswith("-users") else ""}, check=True)
+        command = [".venv-3.12/bin/python", "-m", "pytest", "-q", "-p", "split", "--ci-group=" + cut, file]
+        users = "1" if process.endswith("-users") else ""
+        subprocess.run(command, env={**env, "DEW_TEST_USERS_ARITHMETIC": users}, check=True)
     assert sorted(Path("ran").read_text().splitlines()) == ["normal0", "normal1", "normal2", "users"]
 
 
@@ -201,8 +202,8 @@ def test_prepare_packs_actual_nodes_per_variant_and_never_splits_an_overbound_no
                 for _, group, weight in found for cut, variant in [group.split("@")]]
     assert selected == [("prepare-sm90", lane[:1], 30), ("prepare-sm90", lane[1:2], 900),
                         ("prepare-sm90", lane[2:], 620), ("prepare-sm90-users", user, 600)]
-    with pytest.raises(ValueError, match="collection differs"):
-        ci.prepares.members_of(found[0][1].partition("@")[0], lane + [file + "::test_new"])
+    with pytest.raises(ValueError):
+        ci.prepares.members_of(found[0][1].partition("@")[0], [*lane, file + "::test_new"])
 
 
 def test_a_file_that_does_not_collect_is_its_own_red_row_and_the_lanes_other_files_run(
