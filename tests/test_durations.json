@@ -34389,11 +34389,6 @@ null,
 0.356,
 2256965632
 ],
-"tests/test_kernel_spills.py::test_a_run_handed_a_step_compiled_ahead_derives_within_the_steps_refusals_alone": [
-22.059,
-null,
-2256965632
-],
 "tests/test_kernel_spills.py::test_a_run_handed_a_step_compiled_ahead_for_the_canonical_h100_takes_it_on_one_of_its_multiprocessors": [
 0.0,
 null,

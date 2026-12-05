@@ -168,9 +168,14 @@ def test_a_step_whose_launch_spills_is_compiled_ahead_at_its_next_config(tmp_pat
     carries the refusal (`AheadOfTime.refusals`), and another process that starts from it derives past the
     refused tile, which it never compiles, its plan recording its own refusals alone (train 329's review).
     The saved plan read back holds every field of each miss (row 6518: a serialization-only refusal's codes
-    were dropped)."""
+    were dropped). A process handed the step, whatever launches it refused before, lowers it within the
+    launch configs the step's compiles refused alone (`dew.training.ahead.handed`): one it refused of
+    another program is no refusal there, and is the process's own again after (ledger 2453, where a refusal
+    shared through a cache led a handed run to derive another program)."""
     step = str(tmp_path / "step.dew-aot")
     first = spilled(tmp_path, PRELUDE + AHEAD, str(nonce), step, "fresh")
+    scoped = spilled(tmp_path, SCOPED, step)
+    assert scoped["within"] == scoped["step"] and scoped["after"]
     assert first["refusals"] and first["stepped"][:1] == [True]
     spills, refused = first["planned"]["spills"], first["planned"]["refused"]
     assert [spill["config"] for spill in spills] == first["missed"] and spills[0]["stepped"]
@@ -333,19 +338,6 @@ print(json.dumps({"within": sorted(map(repr, within)), "step": sorted(map(repr, 
 """
 """A process on the step's GPU (`AheadOfTime.target`) that refused a launch of another program, handed the
 step compiled ahead at argv[1]."""
-
-
-@COMPILE_ONLY
-@lowers("sm90")
-def test_a_run_handed_a_step_compiled_ahead_derives_within_the_steps_refusals_alone(tmp_path, nonce):
-    """A process handed a step compiled ahead, whatever launches it or its cache refused before, lowers
-    it within the launch configs the step's compiles refused alone (`dew.training.ahead.handed`): one it
-    refused of another program is no refusal there, and is the process's own again after (ledger 2453,
-    where a refusal shared through a cache led a handed run to derive another program)."""
-    step = str(tmp_path / "step.dew-aot")
-    spilled(tmp_path, PRELUDE + AHEAD, str(nonce), step, "fresh")
-    scoped = spilled(tmp_path, SCOPED, step)
-    assert scoped["within"] == scoped["step"] and scoped["after"]
 
 
 @CERTIFIES_AT_RUN
