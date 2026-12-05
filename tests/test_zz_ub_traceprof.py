@@ -73,21 +73,20 @@ def test_trace_profile():
     finally:
         planning.FitSearch.lowering = lowering
     stats = pstats.Stats(profile, stream=io.StringIO())
-    import collections
-    groups = collections.Counter()
-    for (path, _, name), stat in stats.stats.items():
-        if "/src/dew/" in path:
-            rel = path.split("/src/dew/")[-1]
-            parts = rel.split("/")
-            group = "dew/" + rel
-        elif "site-packages/" in path:
-            rel = path.split("site-packages/")[-1]
-            group = "/".join(rel.split("/")[:3])
-        else:
-            group = "builtin:" + name.split(" ")[0][:30]
-        groups[group] += stat[2]
-    total = sum(groups.values())
-    print("ZZ lowering took", took, "own total", round(total, 1), flush=True)
-    for group, seconds in groups.most_common(28):
-        print(f"ZZ {seconds:7.1f} {group}", flush=True)
+    def short(key):
+        path, line, name = key
+        path = path.split("/src/dew/")[-1] if "/src/dew/" in path else path.split("site-packages/")[-1]
+        return f"{path[-34:]}:{line}({name[:22]})"
+
+    print("ZZ lowering took", took, flush=True)
+    for key, stat in stats.stats.items():
+        path, line, name = key
+        watched = (path.endswith("dew/_stated.py") and stat[1] > 20000) or (
+            path.endswith("dew/_facts.py") and name == "stated") or (
+            path.endswith("templates/emission.py") and name in ("_launched", "_counted_once", "emitted"))
+        if not watched:
+            continue
+        print(f"ZZ {short(key)} n {stat[1]} own {stat[2]:.1f} cum {stat[3]:.1f}", flush=True)
+        for caller, c in sorted(stat[4].items(), key=lambda item: -item[1][1])[:3]:
+            print(f"ZZ    <- {short(caller)} n {c[1]} cum {c[3]:.1f}", flush=True)
     print("ZZEND", flush=True)
