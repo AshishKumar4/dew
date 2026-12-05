@@ -284,14 +284,15 @@ def stages_file() -> Path:
 def reused_rows(python: str, tests: list[str], group: str, common: str, network: bool,
                 kept: Mapping[str, tuple[str, str]] | None = None,
                 named: dict[str, tuple[str, str]] | None = None,
-                reading: "Reading | None" = None) -> list[dict]:
+                reading: "Reading | None" = None, *, inline: bool = False) -> list[dict]:
     """The green rows of `tests` in `group` recorded on these inputs on this host's class (`reused`), those
     its plan kept read where it found them (`kept`), said, each one's run (its class and key) in `named` by
     its row's name. They are looked up before any test runs, from one reading of the checkout (`Reading`)."""
     kept = kept or {}
     reading = ci.run_keys.Reading() if reading is None else reading
     rows = [found for name in tests
-            if (found := ci.reused(python, name, group, common, network, kept.get(name), reading, named))]
+            if (found := ci.reused(python, name, group, common, network, kept.get(name), reading, named,
+                                   inline=inline, replacement=True))]
     if rows:
         print(f"{len(rows)} files ran green on these inputs on {', '.join(ci.reused_classes(network))}; "
               "their rows are reused")
@@ -411,9 +412,8 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
     began = time.monotonic()
     named: dict[str, tuple[str, str]] = {}
     rows = ([] if cache == "off" or site is not None and not site["inline"]
-            else ci.reused_rows(python, tests, group, common, network, kept, named, reading))
-    if site is not None and site["inline"]:
-        rows = [row for row in rows if row.get("inline")]  # an inline observation owns its draws too
+            else ci.reused_rows(python, tests, group, common, network, kept, named, reading,
+                                inline=bool(site and site["inline"])))
     tests = [name for name in tests if ci.row(python, name, group) not in {found["name"] for found in rows}]
     if kept and afford:
         tests, stale_rows = ci.afforded(python, tests, group, kept, deadline - (time.monotonic() - began))

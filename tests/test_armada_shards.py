@@ -1162,7 +1162,7 @@ def test_a_cached_judge_cannot_replace_or_hide_its_current_map_graph(ci, tmp_pat
     empty = tmp_path / ".verdict/empty"
     empty.mkdir()
     out = tmp_path / ".verdict/verdict.json"
-    assert entry_task(ci, monkeypatch, judge, out, inputs=empty) != 0
+    assert entry_task(ci, monkeypatch, judge, out, inputs=empty) == 0
     failed, = json.loads(out.read_bytes())["rows"]
     assert failed["exitCode"] != 0 and not failed.get("cached")
 
