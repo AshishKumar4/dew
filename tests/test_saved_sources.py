@@ -323,6 +323,7 @@ def test_a_resumes_source_named_by_a_branch_resolves_to_the_commit_its_record_pi
     run's record pinned at its start, as one naming no revision does, so it resumes (row 15514: compared
     with the recorded commit, `main` was refused); one naming another commit keeps it, for its resume to
     refuse, as does a directory's source named at a revision, which no commit pinned."""
+    from dew.config.lm import LMRunConfig
     from dew.inference.tasks import ResumedStep
 
     pinned, other = "a" * 40, "b" * 40
@@ -340,7 +341,7 @@ def test_a_resumes_source_named_by_a_branch_resolves_to_the_commit_its_record_pi
     dataclasses.replace(lm_run, pretrained=str(source)).save(str(tmp_path / "local"))
     resumed = lm_run.override({"pretrained": f"{source}@main"}).pinned_as_resumed(
         ResumedStep(SavedRun(str(tmp_path / "local"), {}, 1), {}, None), "pretrained")
-    assert resumed.pretrained == f"{source}@main"
+    assert isinstance(resumed, LMRunConfig) and resumed.pretrained == f"{source}@main"
 
 
 def joint_flags() -> list[str]:
