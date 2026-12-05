@@ -401,7 +401,7 @@ def a_pulled_launch_is_timed_with_its_backward():
 
 
 @pytest.mark.parametrize("capacity", [1, 2])
-def test_only_competing_compiles_need_the_host_slot_count(monkeypatch, capacity):
+def test_only_competing_compiles_need_the_host_slot_count(capacity):
     from concurrent.futures import ThreadPoolExecutor
 
     from dew.nn.kernels.templates import report
@@ -411,8 +411,7 @@ def test_only_competing_compiles_need_the_host_slot_count(monkeypatch, capacity)
         asked.set()
         return capacity
 
-    monkeypatch.setattr(report, "compile_threads", slots)
-    gate = report.CompileSlots()
+    gate = report.CompileSlots(slots)
     for background in (False, True):
         with gate.held(background=background):
             assert not asked.is_set()

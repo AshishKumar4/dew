@@ -1951,9 +1951,9 @@ class CompileSlots:
     start's program compiled beside its work, `options.compiling`) takes one only while one is free and no
     other waits, so on a host of one slot a step's compile never queues behind it."""
 
-    def __init__(self):
+    def __init__(self, capacity: Callable[[], int]):
         self._free, self._waiting = 1, 0
-        self._sized = False
+        self._capacity: Callable[[], int] | None = capacity
         self._changed = threading.Condition()
 
     @contextlib.contextmanager
@@ -1961,9 +1961,9 @@ class CompileSlots:
         """A slot held for the block, taken as its priority allows."""
         with self._changed:
             # One compile fits on every host. Read the quota only when another compile wants its slot.
-            if self._free == 0 and not self._sized:
-                self._free = compile_threads() - 1
-                self._sized = True
+            if self._free == 0 and self._capacity is not None:
+                self._free = self._capacity() - 1
+                self._capacity = None
             if background:
                 self._changed.wait_for(lambda: self._free > 0 and self._waiting == 0)
             else:
@@ -1982,7 +1982,7 @@ class CompileSlots:
                 self._changed.notify_all()
 
 
-_COMPILE_SLOTS = CompileSlots()
+_COMPILE_SLOTS = CompileSlots(compile_threads)
 
 
 def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, *,
