@@ -238,6 +238,49 @@ def test_a_task_reuses_a_green_row_only_on_the_cpu_class_and_inputs_it_ran_on(ci
     assert run("GenuineIntel-6-143") == 12
 
 
+def test_a_direct_main_reuses_the_prior_graded_lineage_hidden_by_a_lane(
+        ci, tmp_path, monkeypatch, cache_worker):
+    name = "tests/test_lineage.py"
+    fixtures = tmp_path / "tests/fixtures"
+    fixtures.mkdir()
+    for resource in ("main", "lane"):
+        (fixtures / resource).write_text("data")
+    source = ("from pathlib import Path\ndef test_reads():\n"
+              "    assert Path('tests/fixtures/main').read_text()\n")
+    written(tmp_path, {"test_lineage.py": source})
+    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
+    base = commit(tmp_path, "prior main")
+    # Each real fleet task starts a fresh interpreter on its own checkout.
+    ci.run_keys.head_commit.cache_clear()
+    ci.task("3.12", [name], "", out, 120)
+    place = ci.row("3.12", name, "")
+    pointer = ci.recorded(ci.main_key(base, "3.12", place, ci.run_keys.device_class()), "token")
+    assert pointer is not None, json.loads(out.read_text())
+    (tmp_path / name).write_text(source.replace("fixtures/main", "fixtures/lane"))
+    commit(tmp_path, "lane reads different inputs")
+    ci.run_keys.head_commit.cache_clear()
+    ci.task("3.12", [name], "", out, 120)
+    (tmp_path / name).write_text(source)
+    tip = commit(tmp_path, "ungraded main restores its original inputs")
+    monkeypatch.setenv("DEW_MAINLINE", tip)
+    common = ci.shared("3.12")
+    assert ci.reused("3.12", name, "", common) is None
+    monkeypatch.setenv("DEW_GRADED_RESULT_BASE", base)
+    hit = ci.reused("3.12", name, "", common)
+    assert hit and hit["cached"] == pointer["key"] and ci.mainline() == tip
+    _, _, requests = cache_worker
+    split = "1/2@prepare-sm90"
+    prepare = ci.row("3.12", name, split)
+    held = ci.run_keys.device_class()
+    ci.begun("3.12", prepare, held, common, "token")
+    requests.clear()
+    assert ci.green_record("3.12", name, split, common, "token", [held], None, []) is None
+    assert "/" + ci.main_key(tip, "3.12", prepare, held) in requests
+    assert "/" + ci.main_key(base, "3.12", prepare, held) not in requests
+    (fixtures / "main").write_text("real change")
+    assert ci.reused("3.12", name, "", common) is None
+
+
 def test_a_fixture_reruns_only_the_files_that_opened_listed_or_probed_it(ci, tmp_path, monkeypatch,
                                                                          cache_worker):
     """A fixture's arrival reruns the files whose runs opened it, listed its directory, or asked whether it
