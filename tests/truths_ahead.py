@@ -549,12 +549,15 @@ def prepared(directory: Path, *, stamp: str, target) -> Iterator[CompiledTruths]
     into `directory` for the node's GPU (`target`, its `GpuTarget`: `generation_support.node_target`), this
     process as on that GPU (`CompiledTruths.on_its_gpu`), and their programs' needs (`admitted_needs`) filed
     under the part's unit as it closes, whatever its test ended in (`tier_wire.unit_needs`, as a flow's are,
-    row 7900), by which the lane sizes the unit's worker."""
+    row 7900), by which the lane sizes the unit's worker. Each program its sites compile is compiled once
+    (`report.compiled_once`): sites sharing their arms lower one program again, each regime's."""
     import tier_wire
+
+    from dew.nn.kernels.templates import report
 
     try:
         with (compiled_truths(directory, prepare=True, stamp=stamp, target=target) as store,
-              store.on_its_gpu()):
+              store.on_its_gpu(), report.compiled_once()):
             yield store
     finally:
         arms, truths = compiled_memory(directory, arms=True), compiled_memory(directory)
