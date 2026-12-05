@@ -356,21 +356,28 @@ class Mark:
 
 LATER_ROUNDS = 3
 """The most later waves a check-1 site's map tasks are cut into past its first (`waves_of`): each a round of
-map tasks and a judgement again that a train's longest chain waits for, so the looks past the third later
-wave's start are one wave, its judge judging each in turn over it."""
+map tasks and a judgement again that a train's longest chain waits for, so a site of more looks than that
+judges several of them in turn over one wave."""
 
 
 def waves_of(mark: Mark, stop: int = 0) -> list[tuple[int, int]]:
     """A site's unweighted units by wave, each wave's map tasks drawn only where its judge asks for them past
     the waves before (armada's `later`, `wave_of`): a check-1 site's first to its first look, or to the look
-    its judge last stopped at (`stop`, planning.py's `stopped_sites`), then each later look a wave, the looks
-    past the `LATER_ROUNDS`'s start one wave to its last; a `shards` test's units one wave. A wave ends at a
-    look, so a judge's ask past its pool (`map_judge.ask_later`, to its next look) is the next wave's."""
+    its judge last stopped at (`stop`, planning.py's `stopped_sites`), then each later look a wave, at most
+    `LATER_ROUNDS` of them: past that, its declared seeds (`timed`) and its last look end waves, each wave
+    else ending at its earliest looks, so a site never draws past its declared seeds before its judgement
+    there asks it to, as check 1's two stages drew none (a 512-seed site undecided at 256 drew to 2,560 where
+    its declared 512 decided it, test_loop's saturated gate); a `shards` test's units one wave. A wave ends at
+    a look, so a judge's ask past its pool (`map_judge.ask_later`, to its next look) is the next wave's."""
     if not mark.looks:
         return [(0, mark.units)]
     first = next((look for look in mark.looks if look >= stop), mark.units)
     later = [look for look in mark.looks if look > first]
-    ends = [first, *(later if len(later) <= LATER_ROUNDS else [*later[:LATER_ROUNDS - 1], mark.units])]
+    if len(later) > LATER_ROUNDS:
+        held = {look for look in (mark.timed, mark.units) if look in later}
+        free = [look for look in later if look not in held][:LATER_ROUNDS - len(held)]
+        later = sorted({*held, *free})
+    ends = [first, *later]
     return list(zip([0, *ends[:-1]], ends, strict=True))
 
 
