@@ -734,6 +734,13 @@ def release() -> None:
     _program.cache_clear()
 
 
+def _traced_call(traced, *args, **kwargs):
+    from jax._src import pjit, tree_util  # scratch: the fork patch's `Traced.call` body
+    args_flat = tree_util.tree_leaves_checked(traced.in_tree, (args, kwargs))
+    out_flat = pjit.jit_p.bind(*traced._consts, *args_flat, **traced._params)
+    return tree_util.tree_unflatten(traced.out_tree, out_flat)
+
+
 class OuterProgram:
     """`function` jitted (`jax.jit`, under `arguments`), every compile of it read through the kernel
     templates' reports (`dew.nn.kernels.templates.report.compiled`): where a launch's kernel spills, its
@@ -955,7 +962,7 @@ class OuterProgram:
         static = {at + len(args) if at < 0 else at for at in self.numbers}
         dynamic = tuple(arg for at, arg in enumerate(args) if at not in static)
         named = {name: value for name, value in kwargs.items() if name not in self.names}
-        return traced.call(*dynamic, **named)
+        return _traced_call(traced, *dynamic, **named)
 
     def __call__(self, *args, **kwargs):
         from dew.nn.kernels.templates import report
