@@ -62,7 +62,7 @@ from dew.data.analysis import (
 )
 from dew.data.cache import _Mapped
 from dew.data.completion import Completed, Numbered, cuts, reach, released
-from dew.data.concurrent import Concurrently, Made, Pool, dies_with_parent
+from dew.data.concurrent import Concurrently, Made, Pool, absl_flags_parsed, started_worker
 from dew.data.dataset import (
     SHARED_BYTES,
     DataPartition,
@@ -2042,11 +2042,12 @@ class _Build:
             # A column too small for a shared segment of its own crosses pickled (`SHARED_BYTES`).
             options = gx.DatasetOptions(min_shm_size=SHARED_BYTES)
             mirrored = WorkerMirrors(_as_iter(rows, self.loading))
+            absl_flags_parsed()
             rows = gx.WithOptionsIterDataset(mirrored, options).mp_prefetch(
                 pygrain.MultiprocessingOptions(
                     num_workers=stage.count, per_worker_buffer_size=stage.buffer
                 ),
-                worker_init_fn=dies_with_parent,
+                worker_init_fn=started_worker,
             )
         elif isinstance(stage, Native):
             # A Grain step reads cache fills through an iterator that owns them (`_Filled`).
