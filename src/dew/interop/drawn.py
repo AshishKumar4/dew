@@ -31,8 +31,14 @@ def extension_drawn(model: nn.Module, selected: Callable[[tuple[str, ...]], bool
 
 
 def initialized(model: nn.Module, key: jax.Array) -> Variables:
-    """`model`'s variables drawn from `key`, plain, over one token for each prediction depth it reads."""
+    """`model`'s variables drawn from `key`, plain, over one token for each prediction depth it reads,
+    within a fresh draw (`fresh_draw`): its forward makes no variable, so no launch is derived, traced or
+    certified at its shapes, its shapes alone traced (a source's layout, a loop's new parameters) or the
+    draw run (row 15392: a Qwen3.5-9B's abstract draw certified its launches for an A100, 326 s of a cold
+    start)."""
     from dew.nn.protocols import Predicting
+    from dew.objectives.drawn import fresh_draw
 
     length = 1 + (model.num_nextn_predict_layers if isinstance(model, Predicting) else 0)
-    return unboxed(model.init(key, jnp.zeros((1, length), jnp.int32)))
+    with fresh_draw():
+        return unboxed(model.init(key, jnp.zeros((1, length), jnp.int32)))
