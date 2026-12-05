@@ -1647,7 +1647,8 @@ def _below_one(draws: _Draws, index: int, leaf: str, tails: tuple[float, float],
 def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TAIL, UPPER_TAIL), *,
                contained: bool = True, typical: bool = False, ratio_rule=None,
                power: int = 1, deferring: bool = False, rated: int | None = None,
-               looked: bool = False, settled: bool = True) -> tuple[list[Finding], list[Finding]]:
+               looked: bool = False, settled: bool = True,
+               ratios: dict[int, Finding | None] | None = None) -> tuple[list[Finding], list[Finding]]:
     """Check 1's findings over `draws` (`assert_as_exact`): each leaf its pooled ratio fails (`ratio_rule`:
     by default over PARITY, `_at_parity`; under the FP8 products' contract not below a named arm,
     `_below_one`), a row or a value it fails, and each leaf its draws leave inconclusive; with `typical` (a
@@ -1663,10 +1664,13 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
     leaf's ratio is judged over its first `rated` seeds where given (a look's, `_staged`), and every other
     rule over all of `draws`, every seed the site evaluated; `looked`, every leaf's interval read at once
     (`_look_intervals`); `settled`, the site's last look, where a resolved interval decides an over
-    (`_status`)."""
+    (`_status`). `ratios`, each leaf's ratio finding by its index where another judgement of the same
+    look's seeds found it already, those this one finds kept there: a look over a judge's pool and over its
+    own seeds rates the one prefix, bootstrapped once (`staged_site`)."""
     rule = ratio_rule or functools.partial(_at_parity, limit=PARITY ** power, settled=settled)
     ratioed = draws if rated is None or rated >= len(draws.mine) else draws.between(0, rated)
-    bounds = _look_intervals(ratioed, tails) if looked else None
+    ratios = {} if ratios is None else ratios
+    bounds = _look_intervals(ratioed, tails) if looked and len(ratios) < len(draws.names) else None
     over, unresolved = [], []
     for index, name in enumerate(draws.names):
         leaf, count = label + name, len(draws.mine)
@@ -1682,9 +1686,10 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
             over.append(Finding(leaf, "exact reference", _root_mean(a),
                                 f"{leaf}: the reference equals float64 on every seed and dew does not"))
         else:
-            found = rule(ratioed, index, leaf, tails, contained=contained, typical=typical,
-                         judged=None if bounds is None else bounds[index])
-            if found is not None:
+            if index not in ratios:
+                ratios[index] = rule(ratioed, index, leaf, tails, contained=contained, typical=typical,
+                                     judged=None if bounds is None else bounds[index])
+            if (found := ratios[index]) is not None:
                 (unresolved if found.rule == "inconclusive" else over).append(found)
         # The paired examples' test keeps its width's factor (its null is exchangeability, whatever a row's
         # error is); the maximum's takes a row one value rules at one value's (`_Draws.factor`).
@@ -1794,11 +1799,15 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
             held = reach
         last = index == len(planned) - 1
 
-        def judged(parts: list[_Draws], last: bool = last, look: int = look) -> list:
+        # Each reference's ratios over the look's seeds, found once for both its judgements (`_judgement`).
+        rated: list[dict[int, Finding | None]] = [{} for _ in labels]
+
+        def judged(parts: list[_Draws], last: bool = last, look: int = look,
+                   rated: list[dict[int, Finding | None]] = rated) -> list:
             return [_judgement(part, label, tails, typical=last and at is None, ratio_rule=ratio_rule,
                                power=power, deferring=deferring, rated=look, looked=not two_stages,
-                               settled=last or two_stages)
-                    for part, label, power in zip(parts, labels, powers, strict=True)]
+                               settled=last or two_stages, ratios=ratios)
+                    for part, label, power, ratios in zip(parts, labels, powers, rated, strict=True)]
 
         # The look's own seeds, and every seed evaluated where the site holds more (a judge's pool): it passes
         # where both pass, and fails where either decides.
