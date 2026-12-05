@@ -569,7 +569,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                                                  heavy)]
         # The GPU tier's files prepared dry on the floor Python's CPU (`prepare_entries`), beside its rows,
         # apart from what reach and the census read, each task on a `PREPARE_SIZE` container.
-        if python == ci.PYTHONS[0] and not census:
+        if python == ci.PYTHONS[0] and not census and os.environ.get("DEW_PLAN_TEST_ROWS_ONLY") != "1":
             entries += [{**entry, "size": ci.PREPARE_SIZE}
                         for entry in ci.prepares.entries(ci, python, timings, target, cache,
                                                          stamped)]
