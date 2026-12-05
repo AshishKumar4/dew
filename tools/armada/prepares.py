@@ -475,7 +475,7 @@ def graded(rows: list[dict], unprepared: Mapping[str, list[dict]], before: Abstr
             red = ({"exitCode": 1, "output": "\n".join([*said, found.get("output") or ""]),
                     "new_unprepared": sorted(record["identity"] for record in new)} if new else {})
         elif before == UNREAD and judged_ and not found.get("exitCode"):
-            red = {"exitCode": 1, "kind": stale, "failed": [], "output": (
+            red = {"exitCode": 1, "kind": stale, "failed": [], "baseline_unread": True, "output": (
                 f"not graded: it left {len(judged_)} cells unprepared in its {generation} prepare, and "
                 "main's runs of it were not read whole; it runs again")}
         else:

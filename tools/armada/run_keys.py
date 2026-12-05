@@ -397,42 +397,39 @@ def baselines_asked() -> bool:
     return (given := os.environ.get(BASELINES)) is not None and given == head_commit()
 
 
-def baselines(python: str, rows: list[dict], held: str, until: float | None = None, *,
-              asked: bool = False) -> set[str]:
-    """Each green dry prepare's row of `rows` on class `held` given its baseline at this commit (`baselined`),
-    within `until` where one is given: the rows whose baseline the store did not take, which stand stale
-    (`ci.unbaselined`). Without the store, none where a run's records are its own (they write no baseline
-    either); every one due where its baselines were `asked` of it (`BASELINES`): a pass told to write them
-    that cannot leaves no row green without its baseline."""
-    token = os.environ.get("DEW_XLA_CACHE_TOKEN")
-    if not token or "DEW_XLA_CACHE_URL" not in os.environ:
-        return {row_["name"] for row_ in rows if due(row_)} if asked else set()
-    return {row_["name"] for row_ in rows if not baselined(python, row_["name"], held, token, row_, until)}
+def baselines(python: str, rows: list[dict], held: str) -> set[str]:
+    """Rows whose required baseline could not be sealed into the task's durable result outbox."""
+    return {r["name"] for r in rows if not baselined(python, r["name"], held, r)}
 
 
 def due(ran: Mapping) -> bool:
-    """Whether a row owes its commit a baseline: a green dry prepare's (`baselined`)."""
+    """Whether this green dry prepare owes its commit a baseline."""
     return ran.get("exitCode") == 0 and "unprepared" in ran
 
 
-def baselined(python: str, place: str, held: str, token: str, ran: Mapping,
-              until: float | None = None) -> bool:
-    """Whether a dry prepare's green row (`ran`) on class `held` has this commit's baseline (`baseline_key`)
-    written now, tried once within `until` where one is given, or none is due; a green row with none stands
-    stale (`unbaselined`)."""
-    if (commit := head_commit()) is None or not due(ran):
+def baseline_target(python: str, place: str, held: str = "__worker__") -> str:
+    """An assignment's expected shared name, with its worker CPU class supplied at verified completion."""
+    commit = head_commit()
+    if commit is None:
+        raise ValueError("a required prepare needs its submitted commit")
+    return baseline_key(commit, python, place, held)
+
+
+def baselined(python: str, place: str, held: str, ran: dict, *, green: str | None = None) -> bool:
+    """Attach the publication request to the actual result row; its cells already travel in the durable outbox."""
+    if not due(ran) or head_commit() is None:
         return True
-    # Its cells by their fields too where the row keeps them (`prepares.cells_of` reads them so).
-    kept = {"unprepared": ran["unprepared"],
-            **({"unprepared_cells": ran["unprepared_cells"]} if "unprepared_cells" in ran else {})}
-    return written(baseline_key(commit, python, place, held), token, json.dumps(kept).encode(), tries=1,
-                   until=until)
+    owned = os.environ.get("DEW_REQUIRED_OUTBOX_STORE")
+    if not owned or owned != os.environ.get("DEW_XLA_CACHE_URL"):
+        return False
+    ran["prepare_publication"] = {"key": baseline_target(python, place, held),
+                                  **({"green": green} if green is not None else {})}
+    return True
 
 
 def named_at_commit(python: str, place: str, held: str, key: str, token: str,
                     until: float | None = None) -> None:
-    """Row `place`'s green run of `key` on class `held` named this commit's own (`main_key`), tried once; a
-    dry prepare's only once its baseline is written (`baselined`), so a name alone is a baseline lost."""
+    """Name an ordinary green result. A prepare's pointer is published by its required outbox instead."""
     if (commit := head_commit()) is not None:
         written(main_key(commit, python, place, held), token, json.dumps({"key": key}).encode(), tries=1,
                 until=until)
@@ -657,7 +654,7 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
     kept again where they digested more (`digest_table`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
-        return set()
+        return {r["name"] for r in rows if due(r) and head_commit() is not None}
     kept = digest_table(token, until)
     try:
         return _record(python, rows, log, common, network, opened, unkeyed, changed, began_in, until)
@@ -688,7 +685,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     # Each green dry prepare's baseline first, whatever of its admission to reuse below (record, key,
     # epoch): a row is named the commit's own only once its baseline is written (`named_at_commit`).
     held = device_class(network)
-    unnamed = baselines(python, rows, held, until)
+    unnamed = baselines(python, rows, held)
     # Each file's record in the process's log (followed.py's `recorded`): none for a file it never reached.
     executed = followed.recorded(log)
     if opened is not None:
@@ -758,8 +755,10 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         if parts is None and ran["depends"] is not None:
             parts = key_parts(name, split, ran["depends"])
         stated = (why or None) if key is None and row_["exitCode"] == 0 else None
+        # A pending publication belongs to this execution, not to a reusable stored row.
+        kept_row = {k: v for k, v in row_.items() if k != "prepare_publication"} if due(row_) else row_
         body = json.dumps({"key": key, "why": stated,
-                           "depends": ran["depends"], "row": row_, "reads": ran["reads"],
+                           "depends": ran["depends"], "row": kept_row, "reads": ran["reads"],
                            "parts": None if parts is None else part_digests(parts),
                            **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
                               else {}),
@@ -768,18 +767,24 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
                            "peak": ran["peak"], "shares": ran["shares"], "pools": ran["pools"],
                            "arena": ran.get("arena") if row_["exitCode"] == 0 else None,
                            "epoch": current}).encode()
-        # The record under these inputs, which `reused` reads, and the last run's, which the GPU tier and
-        # lane read, only once the first is written, so it is never newer.
-        if written(record_key(python, row_["name"], held, common), token, body, until=until):
-            written(record_key(python, row_["name"], held), token, body, until=until)
-            # The run of exactly these inputs, kept by their key (`green_key`): a green one, or a red one,
-            # which replaces a green row of the same inputs so no later run reuses it (a flaky red).
-            ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
-            if ran_on is not None:
-                written(green_key(python, row_["name"], held, ran_on), token, body, until=until)
-            if key is not None and row_["name"] not in unnamed:
+        ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
+        kept_green = write_result(python, row_["name"], held, common, ran_on, token, body, until)
+        if key is not None and kept_green and row_["name"] not in unnamed:
+            if due(row_):
+                if not baselined(python, row_["name"], held, row_, green=key):
+                    unnamed.add(row_["name"])
+            else:
                 named_at_commit(python, row_["name"], held, key, token, until)
     return unnamed
+
+
+def write_result(python: str, place: str, held: str, common: str, ran_on: str | None, token: str,
+                 body: bytes, until: float | None) -> bool:
+    """Update the shared-input and last-run records before publishing the exact key a main pointer may name."""
+    if not written(record_key(python, place, held, common), token, body, until=until):
+        return False
+    written(record_key(python, place, held), token, body, until=until)
+    return ran_on is not None and written(green_key(python, place, held, ran_on), token, body, until=until)
 
 
 ARTIFACTS = "/armada/task/artifacts"
