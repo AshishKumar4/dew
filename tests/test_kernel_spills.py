@@ -241,7 +241,8 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, d
     compile-only B200 (`RECURRENT_AHEAD`), twice over one cache: each process lowers the step once, the cold
     one certifies each launch's configs once each (whatever its walk takes: a config refused steps the
     launch's producer down at trace, each rung compiled alone with its outputs live, as a step reads them),
-    and the warm one reads the verdicts stored, certifying nothing. Certification that dropped the outputs
+    and the warm one reads the verdicts stored, certifying nothing; the H100's warm start is a GH200's,
+    whose verdicts are the compile target's (rows 6717, 7322). Certification that dropped the outputs
     never compiled the output launch, and the program's compile stepped it down a whole-step relowering a
     rung, again in every process (LF-PROMO3: 8 lowerings of the 4B's step, cold and warm). Each
     certification's program is named by its launch, direction and config
@@ -251,13 +252,12 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, d
     under the step's own mesh), where the step lowered its kernels again, each a cache miss, 34 of a 4B's 36
     kernels on a B200 the ones certification had made (FS-CERTSPLIT4: 27 s of its lowering). The H100's
     starts are under deterministic ops, which keep no picks but keep the verdicts (row 7308: every warm start
-    under --xla_gpu_deterministic_ops certified every launch again), the B200's under the lane's flags. The
-    H100's verdicts are read by a GH200 too, the compile target's (rows 6717, 7322), from the same cold
-    process's cache."""
+    under --xla_gpu_deterministic_ops certified every launch again), the B200's under the lane's flags."""
     cache = tmp_path / "cache"
     # The lane's own flags each time, whatever they are, with deterministic ops for the H100.
     flags = f"{keeping_picks()} {DETERMINISTIC_OPS}" if deterministic else keeping_picks()
-    runs = [fresh(RECURRENT_AHEAD, target, cache_dir=cache, flags=flags) for _ in range(2)]
+    warm_on = "NVIDIA GH200 480GB" if target == "sm90" else target
+    runs = [fresh(RECURRENT_AHEAD, kind, cache_dir=cache, flags=flags) for kind in (target, warm_on)]
     cold, warm = (run["events"] for run in runs)
     modules = runs[0]["modules"]
     assert len(set(modules)) == len(modules), collections.Counter(modules).most_common(3)
@@ -271,15 +271,13 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, d
     misses = runs[0]["misses"]
     assert all(stepped for *_, stepped in misses), misses
     assert len({tuple(miss) for miss in misses}) == len(misses), misses
+    # Certification's verdicts are the compile target's (`report.verdict_target`): the warm start reads each
+    # the cold one compiled, another kind of sm90 (a compile-only GH200) the H100's (rows 6717, 7322: a
+    # GH200's run read none of a compile-only H100's verdicts and certified each launch again).
     if target == "sm90":
-        # Certification's verdicts are the compile target's (`report.verdict_target`): another kind of sm90
-        # (a compile-only GH200) certifying the same launches over the H100's cache reads them, certifying
-        # nothing (rows 6717, 7322: a GH200's run read none of a compile-only H100's verdicts and certified
-        # each launch again); the cold H100's each compiled there.
-        gh200 = fresh(RECURRENT_AHEAD, "NVIDIA GH200 480GB", cache_dir=cache, flags=flags)
-        assert runs[0]["kind"] != gh200["kind"] == "NVIDIA GH200 480GB", (runs[0]["kind"], gh200["kind"])
-        assert runs[0]["stored"] and not any(runs[0]["stored"]), runs[0]["stored"]
-        assert gh200["stored"] and all(gh200["stored"]), gh200["stored"]
+        assert runs[0]["kind"] != runs[1]["kind"] == warm_on, [run["kind"] for run in runs]
+    assert runs[0]["stored"] and not any(runs[0]["stored"]), runs[0]["stored"]
+    assert runs[1]["stored"] and all(runs[1]["stored"]), runs[1]["stored"]
 
 
 HANDED = """
