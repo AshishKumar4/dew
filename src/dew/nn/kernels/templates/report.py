@@ -1199,9 +1199,10 @@ def _published(target: str, keys: tuple[str | None, ...], measured: dict) -> dic
     verdict."""
     from dew.nn.kernels import tuning
 
-    held = [tuning.store_verdict(target, key, measured) for key in keys if key is not None]
-    refusing = [each for each in held if any(binary.refused for _, binary in each.values())]
-    return (refusing or held or [measured])[0]
+    for key in keys:
+        if key is not None:
+            measured = tuning.store_verdict(target, key, measured)
+    return measured
 
 
 def _progressed(key: tuple) -> None:
