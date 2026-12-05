@@ -184,8 +184,9 @@ def test_compiled_once_shares_no_program_another_structure_or_its_constants_tell
     constant, as compiled alone (the first's executable would compute with the first's)."""
     from dew.nn.kernels.templates import report
 
-    x = jnp.arange(8, dtype=jnp.float32)
-    first, second = np.arange(8, dtype=np.float32), np.arange(8, dtype=np.float32) + 3
+    # Constants past the size JAX prints in a program's text, which it hoists as arguments instead.
+    x = jnp.arange(4096, dtype=jnp.float32)
+    first, second = np.arange(4096, dtype=np.float32), np.arange(4096, dtype=np.float32) + 3
 
     def scaled(constant):
         return jax.jit(lambda x: x * constant).lower(x)
