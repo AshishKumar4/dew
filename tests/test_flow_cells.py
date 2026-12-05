@@ -63,8 +63,8 @@ def test_a_second_site_of_one_label_fails_its_prepare_never_passing_on_its_zeros
     import numpy as np
     from truths_ahead import SiteCollision, compiled_truths, named
 
-    inputs = np.ones(3)
-    programs = {named("truth", inputs): (lambda x: x * 2, [jax.ShapeDtypeStruct((3,), np.float64)])}
+    inputs = np.ones(3, np.float32)
+    programs = {named("truth", inputs): (lambda x: x * 2, [jax.ShapeDtypeStruct((3,), np.float32)])}
     held = {name: {"constants": []} for name in programs}
     with compiled_truths(tmp_path / "store", prepare=True, stamp="a") as store:
         with store.preparing("a site"):
