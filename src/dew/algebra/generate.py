@@ -395,18 +395,26 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
     from dew.nn.kernels import options
 
     truth = options.owned_program(function if truth is None else truth)
+    # What no candidate changes at a draw, its values, its reference's and its truth's, computed once for
+    # every candidate held against that reference (`error.choose` asks of each in turn).
+    fixed: dict[tuple[Callable, str, int], tuple] = {}
 
     def admitted(candidate: Callable, reference: Callable) -> bool:
         ours, theirs = options.owned_program(candidate), options.owned_program(reference)
 
         # Each form computed as it is: the pass off, as the gate holds it for a reference and the truth.
-        def judged(drawn: Draw) -> Callable[[int], tuple]:
+        def judged(family: str, drawn: Draw) -> Callable[[int], tuple]:
             def draw(seed: int):
-                values = drawn(seed, operands)
+                if (found := fixed.get((reference, family, seed))) is None:
+                    values = drawn(seed, operands)
+                    with algebra.passes(on=False):
+                        other = theirs(*values)
+                        with jax.enable_x64(new_val=True):
+                            true = truth(*map(_widened, values))
+                    found = fixed[reference, family, seed] = (values, other, true)
+                values, other, true = found
                 with algebra.passes(on=False):
-                    mine, other = ours(*values), theirs(*values)
-                    with jax.enable_x64(new_val=True):
-                        true = truth(*map(_widened, values))
+                    mine = ours(*values)
                 return mine, other, true
             return draw
 
@@ -414,7 +422,7 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
         # errors are no other's population.
         try:
             for family, drawn in cases.judged():
-                parity.judge(judged(drawn), cases.seeds, f"{label}, {family}")
+                parity.judge(judged(family, drawn), cases.seeds, f"{label}, {family}")
         except parity.GateFailure:
             return False
         return True
@@ -437,36 +445,48 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
 
     true_of = options.owned_program(truth)
     plain_of = None if plain is None else options.owned_program(plain)
+    # What no candidate changes at a draw (its values, its second direction, the plain formula's and the
+    # truth's values and second orders), computed once for every candidate `error.choose` asks of in turn.
+    fixed: dict[tuple[str, int], tuple] = {}
+
+    def drawn_at(label: str, drawn: Draw, seed: int) -> tuple:
+        if (found := fixed.get((label, seed))) is not None:
+            return found
+        values = drawn(seed, operands)
+        along = base = None
+        with algebra.passes(on=False):
+            with jax.enable_x64(new_val=True):
+                true = true_of(*map(_widened, values))
+            if label != LEAST_NORMAL:
+                base = None if plain_of is None else plain_of(*values)
+                if primals is not None:
+                    # The second direction at the first's magnitudes, its entries moved along each row.
+                    along = tuple(np.roll(np.asarray(value), 1, axis=-1)
+                                  for value in values[primals:2 * primals])
+                    if plain is not None:
+                        base = (base, _second_order(plain, values, along, primals))
+                    with jax.enable_x64(new_val=True):
+                        true = (true, _second_order(truth, tuple(map(_widened, values)),
+                                                    tuple(map(_widened, along)), primals, reads=False))
+        found = fixed[label, seed] = (values, along, base, true)
+        return found
 
     def held(candidate: Callable) -> bool:
         ours = options.owned_program(candidate)
         for label, drawn in cases.judged():
             for seed in range(cases.seeds):
-                values = drawn(seed, operands)
+                values, along, base, true = drawn_at(label, drawn, seed)
                 if label == LEAST_NORMAL:
                     # As an FTZ target computes it: no normal truth flushed to zero.
                     with algebra.passes(on=False):
                         mine = _flushing(candidate)(*values)
-                        with jax.enable_x64(new_val=True):
-                            true = true_of(*map(_widened, values))
                     if _flushed_away(mine, true):
                         return False
                     continue
                 with algebra.passes(on=False):
                     mine = ours(*values)
-                    base = None if plain_of is None else plain_of(*values)
-                    with jax.enable_x64(new_val=True):
-                        true = true_of(*map(_widened, values))
                     if primals is not None:
-                        # The second direction at the first's magnitudes, its entries moved along each row.
-                        along = tuple(np.roll(np.asarray(value), 1, axis=-1)
-                                      for value in values[primals:2 * primals])
                         mine = (mine, _second_order(candidate, values, along, primals))
-                        if plain is not None:
-                            base = (base, _second_order(plain, values, along, primals))
-                        with jax.enable_x64(new_val=True):
-                            true = (true, _second_order(truth, tuple(map(_widened, values)),
-                                                        tuple(map(_widened, along)), primals, reads=False))
                 if _escapes(mine, true, base):
                     return False
         return True
