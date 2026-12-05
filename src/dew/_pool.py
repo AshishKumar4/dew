@@ -212,26 +212,40 @@ def slurm_tasks_here() -> int | None:
     counts = os.environ.get("SLURM_STEP_TASKS_PER_NODE") or os.environ.get("SLURM_TASKS_PER_NODE")
     if counts is None:
         return None
+    return _per_node(counts)[int(os.environ.get("SLURM_NODEID", "0"))]
+
+
+def slurm_node_cpus() -> int | None:
+    """The fewest CPUs the Slurm allocation around this process gives any of its nodes
+    (SLURM_JOB_CPUS_PER_NODE, written as `72` or `72(x2),36`), which a task alone on each node may take on
+    every one; None where Slurm wrote none."""
+    counts = os.environ.get("SLURM_JOB_CPUS_PER_NODE")
+    return None if not counts else min(_per_node(counts))
+
+
+def _per_node(counts: str) -> list[int]:
+    """Slurm's per-node counts, `4` or `2(x3),1`, a count a node."""
     nodes: list[int] = []
     for entry in counts.split(","):
         count, _, repeat = entry.partition("(x")
         nodes += [int(count)] * (int(repeat.rstrip(")")) if repeat else 1)
-    return nodes[int(os.environ.get("SLURM_NODEID", "0"))]
+    return nodes
 
 
 def refuse_idle_gpus(tasks: int, gpus: int | None, where: str, *, node: int | None = None) -> None:
-    """Refuse a Slurm placement of `tasks` tasks a node that leaves a GPU idle or a task with none: jax
-    gives each Slurm task the one GPU at its SLURM_LOCALID, so a node running fewer tasks than the `gpus`
-    GPUs its task sees trains on that many, and nothing reports the rest; and a task past the node's GPUs
-    (`node`, its allocation's, `slurm_node_gpus`, or those a launch on the node counts) has none to open
-    (row 15384). A count unknown (None) or of none (a launch kept off GPUs) refuses nothing: a task bound
-    to its own GPU sees one of its node's, which no task count is held to."""
-    if gpus and 0 < tasks < gpus:
+    """Refuse a Slurm placement of `tasks` tasks a node that leaves a GPU idle or a task with none: a
+    node's one task drives every GPU it sees (`dew.training.runtime.prepare_process`), but jax gives each
+    of several Slurm tasks the one GPU at its SLURM_LOCALID, so a node running more than one and fewer than
+    the `gpus` GPUs its task sees trains on that many, and nothing reports the rest; and a task past the
+    node's GPUs (`node`, its allocation's, `slurm_node_gpus`, or those a launch on the node counts) has none
+    to open (row 15384). A count unknown (None) or of none (a launch kept off GPUs) refuses nothing: a task
+    bound to its own GPU sees one of its node's, which no task count is held to."""
+    if gpus and 1 < tasks < gpus:
         raise ValueError(
-            f"{where} runs {tasks} task{'s' if tasks > 1 else ''} on a node of {gpus} GPUs, and jax "
-            f"gives each Slurm task only the GPU at its SLURM_LOCALID, so {gpus - tasks} would sit idle; "
-            f"allocate with --ntasks-per-node={gpus}, or start it with dew launch --processes-per-host "
-            f"{gpus}")
+            f"{where} runs {tasks} tasks on a node of {gpus} GPUs, and jax gives each of several Slurm "
+            f"tasks only the GPU at its SLURM_LOCALID, so {gpus - tasks} would sit idle; allocate with "
+            f"--ntasks-per-node=1, a task driving every GPU of its node (dew launch's default), or "
+            f"--ntasks-per-node={gpus}, a task a GPU")
     if node and tasks > node:
         raise ValueError(
             f"{where} runs {tasks} tasks on a node of {node} GPUs, and jax gives each Slurm task only the "
