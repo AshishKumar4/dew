@@ -1295,6 +1295,8 @@ class _State:
         self.barriers: dict = {}
         self.flight: frozenset = frozenset()
         self.tracked: tuple = tuple(frozenset() for _ in range(threads))
+        self.changed: list = []
+        """The barrier slots the move that made this state arrived at (`arrive`), which `check` reads."""
 
     def key(self):
         return self.positions, frozenset(self.barriers.items()), self.flight, self.tracked
@@ -1303,6 +1305,7 @@ class _State:
         made = _State.__new__(_State)
         made.positions, made.barriers, made.flight, made.tracked = (self.positions, dict(self.barriers),
                                                                      self.flight, self.tracked)
+        made.changed = []
         return made
 
     def barrier(self, at, arrivals) -> _Barrier:
@@ -1346,6 +1349,7 @@ class _State:
         transactions = state.transactions + transaction
         if pending < 0:
             raise Violation("early", f"{at}: more arrivals than its {arrivals[at[0]]} a phase", trace)
+        self.changed.append(at)
         if pending == 0 and transactions == 0:
             self.barriers[at] = _Barrier(state.phases + 1, arrivals[at[0]], 0, frozenset())
         else:
@@ -1386,7 +1390,7 @@ class _State:
                 made.arrive(barrier, arrivals, issuer, moved)
             elif barrier:
                 made.arrive(barrier, arrivals, issuer, moved, transaction=-1, count=False)
-            made.check(awaited, moved)
+            made.check(awaited, moved, None)
             yield made, moved
         for thread, program in enumerate(threads):
             position = self.positions[thread]
@@ -1396,7 +1400,7 @@ class _State:
             made = self.step(thread, program, arrivals, counts, moved)
             if made is not None:
                 made.positions = (*self.positions[:thread], position + 1, *self.positions[thread + 1:])
-                made.check(awaited, moved)
+                made.check(awaited, moved, thread)
                 moved = made.advance_local(threads, moved)
                 yield made, moved
 
@@ -1470,9 +1474,20 @@ class _State:
         "fill": _step_fill, "fill_wait": _step_fill_wait,
     }
 
-    def check(self, awaited, trace) -> None:
+    def check(self, awaited, trace, mover: int | None) -> None:
         """No barrier runs past the completion a thread's next wait on it awaits (`_awaited`): a wait naming
-        no phase, two phases past the thread's last observed."""
+        no phase, two phases past the thread's last observed. The state this one was made from held it
+        (every explored state is checked, and a position advanced past local events awaits what it did), so
+        only the thread that moved (`mover`, None for a landing) and the barriers the move changed
+        (`changed`) can break it, and are read first; a break is reported as the whole read reports it."""
+        positions, barriers = self.positions, self.barriers
+        broken = any(barriers[at].phases > completion for thread, position in enumerate(positions)
+                     for at in self.changed if (completion := awaited[thread][position].get(at)) is not None)
+        if mover is not None and not broken:
+            broken = any((state := barriers.get(at)) is not None and state.phases > completion
+                         for at, completion in awaited[mover][positions[mover]].items())
+        if not broken:
+            return
         for thread, position in enumerate(self.positions):
             for at, completion in awaited[thread][position].items():
                 state = self.barriers.get(at)
