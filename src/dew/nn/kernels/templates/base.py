@@ -19,6 +19,7 @@ from dew import _cache, _code, _facts
 from dew._facts import Held
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import report, resources
+from dew.nn.precision import wide_cpu_arithmetic
 
 _log = logging.getLogger(__name__)
 
@@ -32,15 +33,17 @@ _DERIVED: collections.OrderedDict[Hashable, Held[Hashable]] = collections.Ordere
 `_cache.holding`), the least recently read first."""
 
 
-SETTINGS = (_facts.matmul_precision, _facts.x64)
-"""JAX's settings a derivation reads (`dew._facts`), which its key states (`derivation_contexts`): the
-precision an fp32 attention call's parts sum at, which refuses the Mosaic mainloop above the default, and
-x64, which refuses the GEMM kernels."""
+SETTINGS = (_facts.matmul_precision, _facts.x64, wide_cpu_arithmetic)
+"""The process's settings a derivation reads (`dew._facts`), which its key states (`derivation_contexts`):
+JAX's matmul precision, at which an fp32 attention call's parts sum (the Mosaic mainloop refused above the
+default), and x64, which refuses the GEMM kernels; and the tests' wide CPU arithmetic, which a launch's
+legality and price read (`dew.nn.precision.wide_cpu_arithmetic`): 13 of 78 derivations of the attention
+template's tests, kept by no start where it was unstated (row 15490)."""
 
 
 def derivation_contexts() -> tuple:
     """The contexts a launch's derivation reads beside the launch (`_derived_once`): the run's numerics, its
-    algebra pass and its kernel choices (`dew._cache`), and JAX's settings it reads (`SETTINGS`)."""
+    algebra pass and its kernel choices (`dew._cache`), and the settings it reads (`SETTINGS`)."""
     return (_cache.NUMERICS.value, _cache.ALGEBRA.value, _cache.KERNEL_CHOICES.value,
             *(setting() for setting in SETTINGS))
 
@@ -48,7 +51,7 @@ def derivation_contexts() -> tuple:
 def _derived_once(derive: Callable) -> Callable:
     """A launch's `derived`, run once for what it reads: the call, the target and the configs its compiles
     refused (`report.derivation_inputs`), and the contexts its forms and costs read (`derivation_contexts`:
-    the run's numerics, algebra pass and kernel choices, JAX's settings); held through `_cache.holding`, the
+    the run's numerics, algebra pass and kernel choices, the settings); held through `_cache.holding`, the
     latest `DERIVATIONS_HELD`; every eligibility check
     and planner candidate after reads that once (row 4259: the GEMM's tile, derived at every check, took 36
     s of a Qwen3.5-4B step's compile_ahead). A start after reads it from the tuning store
@@ -77,7 +80,7 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
         config = derive(op, ba, target)
     # Kept only where its key states every fact it read, each answering as the key holds it: its own
     # launch's refusals as its snapshot (`report.refusals_of`; a refusal another compile recorded meanwhile
-    # stepped it to a config the key does not state, row 15491) and JAX's settings as its contexts
+    # stepped it to a config the key does not state, row 15491) and the settings as its contexts
     # (`SETTINGS`); another fact's answer (another launch's refusals, a wheel's presence) would hold it where
     # that answer no longer does.
     keyed: dict[Hashable, Hashable] = {_fact(report.refusals_of, inputs[0]): _facts.stated(inputs[2]),
