@@ -693,26 +693,31 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
             h, *_at_token(declaration, names, affine, step, update_only=True))), one).dtype
     h = h.astype(carried)
 
-    def advance(h, sub, readout_step=None):
-        z, b, u, strength, c, _, erase = _at_token(declaration, names, affine, {**placeholders, **sub},
-                                                   update_only=True)
+    def advance(h, step, emits=False):
+        # One substep's operands as one map: its update's, and where it emits (a group's last) its readout's
+        # beside them, whatever a walk's hook left of them.
+        given = {**placeholders, **step}
+        z, b, u, strength, c, _, erase = _at_token(declaration, names, affine, given, update_only=True)
         entered = (None if not affine.before else h if declaration.reset is None
-                   else jnp.where(sub[declaration.reset], 0.0, h))
+                   else jnp.where(step[declaration.reset], 0.0, h))
         _, cut = vanished(z, affine.base2)
         h = jnp.where(cut[:, None], 0.0, h)
         decay = (_token_factors(z, affine.base2) if split_read
                  else jnp.broadcast_to(_exp(affine.base2, z), (h.shape[0],)))
         factors = jax.tree.map(lambda factor: factor[:, None], decay)
-        readout = (None if readout_step is None
-                   else _readout_at_token(names, affine, {**placeholders, **sub, **readout_step}))
+        readout = _readout_at_token(names, affine, given) if emits else None
         return _replay_step(h, b, u, strength, c, erase, entered, decay, factors, affine, split_read, readout)
+
+    def emitting(substeps, readout_step):
+        # A group's last substep's operands, its readout's beside its update's.
+        return {**jax.tree.map(lambda x: x[-1], substeps), **readout_step}
 
     if walked is None:
         def plain_group(h, inputs):
             substeps, readout_step = inputs
             for place in range(stride - 1):
                 h, _ = advance(h, jax.tree.map(lambda x, place=place: x[place], substeps))
-            return advance(h, jax.tree.map(lambda x: x[-1], substeps), readout_step)
+            return advance(h, emitting(substeps, readout_step), emits=True)
 
         h, outputs = lax.scan(plain_group, h, (grouped, readout_only))
         return outputs, h
@@ -731,11 +736,9 @@ def _replayed_strided(declaration: Scan, names: Sequence[str], affine, chunk: Ma
             _, own = after(base + place, h, None, own)
         last = base + stride - 1
         # The emitting row's update and readout operands together, as the unstrided replay's hook takes each
-        # token's: what the hook returns is the row's update's and its readout's both.
-        step = {**jax.tree.map(lambda x: x[-1], substeps), **readout_step}
-        h, step, own = before(last, h, step, own)
-        h, output = advance(h.astype(carried), {name: step[name] for name in substeps},
-                            {name: step[name] for name in readout_step})
+        # token's: what the hook returns is the row's operands, its update's and its readout's both.
+        h, step, own = before(last, h, emitting(substeps, readout_step), own)
+        h, output = advance(h.astype(carried), step, emits=True)
         output, own = after(last, h, output, own)
         return (h, own), output
 
