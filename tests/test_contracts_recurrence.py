@@ -375,13 +375,13 @@ def assert_selective_contract(edge: str, taken: tuple[str, ...], seeds: int | No
                           taking=taken, without=INTERPRETED_REMAT, seeds=seeds)
 
 
-def ssd_draw(seed: int, scale: float, rows: int = 1):
-    """Mamba2's operands `(x, dt, a, b, c, skip, state)` over `rows` rows, their direction and the
-    outputs' cotangents: inputs, the groups' input gates and the state at `scale`, positive steps, decays
-    under zero."""
+def ssd_draw(seed: int, scale: float, rows: int = 1, heads: int = 2):
+    """Mamba2's operands `(x, dt, a, b, c, skip, state)` over `rows` rows of `heads` heads (one group), their
+    direction and the outputs' cotangents: inputs, the groups' input gates and the state at `scale`, positive
+    steps, decays under zero."""
     x, steps, decay, b, c, skip, state = normal_draw(
-        seed, (rows, 64, 2, 16), (rows, 64, 2), (2,), (rows, 64, 1, 16), (rows, 64, 1, 16), (2,),
-        (rows, 2, 16, 16))
+        seed, (rows, 64, heads, 16), (rows, 64, heads), (heads,), (rows, 64, 1, 16), (rows, 64, 1, 16),
+        (heads,), (rows, heads, 16, 16))
     primals = (x * scale, jax.nn.softplus(steps), -jnp.exp(decay), b * scale, c, skip, state * scale)
     drawn = normal_draw(seed + 1, *(t.shape for t in primals))
     direction = tuple(along * (scale if at in (0, 3, 6) else 1.0) for at, along in enumerate(drawn))
@@ -953,9 +953,10 @@ def test_the_ssd_port_holds_its_orders(edge, taken):
     (`mamba2.chunk_ssd`), whose products' wrapper takes every order through the portable math
     (`_per_product`, row 2655): each order of `taken`'s set finite wherever float64 is a normal float32 and
     the recurrence a token at a time is (`plain_ssd`), at inputs, gates and states whose products near
-    float32's least normal."""
+    float32's least normal. One head of one chunk: the orders' route is the call's whatever its heads, and
+    two interpreted each cell's ported kernels twice (262 recorded s over the 16 cells)."""
     def draw(seed, scale):
-        return ssd_draw(2674 + 4096 * seed, scale)
+        return ssd_draw(2674 + 4096 * seed, scale, heads=1)
 
     def ported(*operands):
         with generation.chosen(ssd="pallas"):
