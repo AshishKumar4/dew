@@ -16,6 +16,7 @@ from reference_error import (
     GateFailure,
     as_given,
     assert_as_exact,
+    assert_within_roundings,
     distance,
     indexed_recording,
     null_rate_bound,
@@ -887,3 +888,21 @@ def test_a_truth_leaf_zero_by_an_invariance_is_sized_by_what_it_sums():
         return jax.grad(attended, argnums=(0, 1))(v, bias)
 
     assert _cancelling_terms(draw, truth) is truth
+
+
+def test_a_chain_within_its_roundings_holds_and_one_past_them_or_past_the_normals_does_not():
+    """A float32 product of three factors, two correctly rounded multiplications, is within two roundings of
+    its float64 truth (`assert_within_roundings`); three ulps off it is not; and a truth below float32's
+    normals, whose rounding is absolute, holds no relative bound and is refused."""
+    rng = np.random.default_rng(15442)
+    a, b, c = (rng.uniform(0.5, 2.0, 64).astype(np.float32) for _ in range(3))
+    truth = a.astype(np.float64) * b * c
+    ours = a * b * c
+    assert_within_roundings(ours, truth, roundings=2, dtype=np.float32)
+    off = ours
+    for _ in range(3):
+        off = np.nextafter(off, np.float32(np.inf))
+    with pytest.raises(AssertionError):
+        assert_within_roundings(off, truth, roundings=2, dtype=np.float32)
+    with pytest.raises(AssertionError):
+        assert_within_roundings(np.float32(1e-40), np.float64(1e-40), roundings=1, dtype=np.float32)

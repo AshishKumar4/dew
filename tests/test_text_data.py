@@ -17,7 +17,6 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
-from data_support import parse_grain_flags
 from token_support import write_token_corpus
 
 from dew.data import ByteTokenizer, Loading, presets
@@ -25,8 +24,6 @@ from dew.data.compile import compile, held
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import Dataset
 from dew.data.sources.tokens import TokenFiles
-
-parse_grain_flags()
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

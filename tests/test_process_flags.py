@@ -163,3 +163,26 @@ def test_a_process_that_may_open_more_than_one_gpu_graphs_nothing_unless_its_run
     assert multi_gpu_ungraphed(env, opens) is ungraphed
 
 
+
+
+ORDERED = """
+import dew
+from dew._devices import flags_hold
+print(flags_hold("--xla_gpu_enable_command_buffer=FUSION,CUBLAS --xla_gpu_enable_command_buffer=-CUBLAS"),
+      flags_hold("--xla_gpu_enable_command_buffer=-CUBLAS"))
+"""
+"""A process whose XLA_FLAGS take CUBLAS out of the command buffers, asking whether a run's flags setting them
+to FUSION and CUBLAS and then taking CUBLAS out hold, and whether its own one flag does."""
+
+
+def test_a_list_flags_occurrences_hold_only_where_the_process_applied_them_in_turn():
+    """A process whose XLA_FLAGS took CUBLAS out of XLA's default command buffers holds its own flag, but
+    not a run's that sets them to FUSION and CUBLAS and then takes CUBLAS out, whose last occurrence alone
+    it carries: XLA applies each occurrence in turn, so the run's leaves FUSION alone where the process's
+    leaves every other default (row 15451: compared by last values, it held, and the command never ran
+    again with the run's flags)."""
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(ROOT / "src"),
+           "XLA_FLAGS": "--xla_gpu_enable_command_buffer=-CUBLAS"}
+    ran = subprocess.run([sys.executable, "-c", ORDERED], env=env, capture_output=True, text=True, check=True,
+                         timeout=120)
+    assert ran.stdout.split() == ["False", "True"], ran.stderr
