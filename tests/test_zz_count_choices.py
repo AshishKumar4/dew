@@ -1,6 +1,7 @@
 """Scratch probe (row 15490): how often a launch's kept derivation is declined (`base._kept_derivation`: a fact
 it read that its key does not state) while the attention's inner priced choice (`_choice_key`) is consulted,
-and which facts declined it. Loaded with `-p zz_count_choices`; prints its counts as the session ends."""
+and which facts declined it. Listed first, it installs at collection and prints its counts at exit."""
+import atexit
 import collections
 import contextvars
 
@@ -9,7 +10,7 @@ DECLINED_BY: collections.Counter = collections.Counter()
 _FRAME: contextvars.ContextVar = contextvars.ContextVar("zz_frame", default=None)
 
 
-def pytest_configure(config):
+def _install():
     from dew import _facts
     from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import attention_mosaic, base, report
@@ -68,6 +69,14 @@ def pytest_configure(config):
     tuning.stored_choice, tuning.store_choice = counted_stored, counted_store
 
 
-def pytest_sessionfinish(session, exitstatus):
+def _report():
     print("ZZCOUNTS", dict(COUNTS), flush=True)
     print("ZZDECLINEDBY", dict(DECLINED_BY.most_common(12)), flush=True)
+
+
+_install()
+atexit.register(_report)
+
+
+def test_counting():
+    """Installed at collection, before any other test runs."""
