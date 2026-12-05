@@ -34374,25 +34374,15 @@ null,
 7.137,
 2739572736
 ],
-"tests/test_kernel_spills.py::test_a_recurrent_step_is_lowered_once_cold_and_once_warm[deterministic ops-sm100]": [
-189.239,
-null,
-5347782656
-],
-"tests/test_kernel_spills.py::test_a_recurrent_step_is_lowered_once_cold_and_once_warm[deterministic ops-sm90]": [
-115.306,
-null,
-4913524736
-],
-"tests/test_kernel_spills.py::test_a_recurrent_step_is_lowered_once_cold_and_once_warm[keeping picks-sm100]": [
+"tests/test_kernel_spills.py::test_a_recurrent_step_is_lowered_once_cold_and_once_warm[sm100-keeping picks]": [
 191.142,
 null,
 3755491328
 ],
-"tests/test_kernel_spills.py::test_a_recurrent_step_is_lowered_once_cold_and_once_warm[keeping picks-sm90]": [
+"tests/test_kernel_spills.py::test_a_recurrent_step_is_lowered_once_cold_and_once_warm[sm90-deterministic ops]": [
 167.38,
 null,
-2659483648
+4913524736
 ],
 "tests/test_kernel_spills.py::test_a_released_program_drops_its_executables_and_compiles_again": [
 0.515,

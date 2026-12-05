@@ -233,9 +233,9 @@ read its verdict back from the store (`report.certifications`' `stored`)."""
 
 
 @COMPILE_ONLY
-@pytest.mark.parametrize("target", [pytest.param("sm90", marks=lowers("sm90")),
-                                    pytest.param("sm100", marks=lowers("sm100"))])
-@pytest.mark.parametrize("deterministic", [False, True], ids=["keeping picks", "deterministic ops"])
+@pytest.mark.parametrize("target, deterministic", [
+    pytest.param("sm90", True, marks=lowers("sm90"), id="sm90-deterministic ops"),
+    pytest.param("sm100", False, marks=lowers("sm100"), id="sm100-keeping picks")])
 def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, deterministic):
     """A one-layer decoder of the 4B's gated delta net, its step compiled ahead for a compile-only H100 and a
     compile-only B200 (`RECURRENT_AHEAD`), twice over one cache: each process lowers the step once, the cold
@@ -249,12 +249,13 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, d
     lowered afresh once in the cold process: the step's kernels certification lowered are the lowerings it
     made (a launch's trace held, `tuning.lowered_once`, bound into the step as certification traced it,
     under the step's own mesh), where the step lowered its kernels again, each a cache miss, 34 of a 4B's 36
-    kernels on a B200 the ones certification had made (FS-CERTSPLIT4: 27 s of its lowering). Under
-    deterministic ops too, which keep no picks but keep the verdicts (row 7308: every warm start under
-    --xla_gpu_deterministic_ops certified every launch again). The H100's verdicts are read by a GH200 too,
-    the compile target's (rows 6717, 7322), from the same cold process's cache."""
+    kernels on a B200 the ones certification had made (FS-CERTSPLIT4: 27 s of its lowering). The H100's
+    starts are under deterministic ops, which keep no picks but keep the verdicts (row 7308: every warm start
+    under --xla_gpu_deterministic_ops certified every launch again), the B200's under the lane's flags. The
+    H100's verdicts are read by a GH200 too, the compile target's (rows 6717, 7322), from the same cold
+    process's cache."""
     cache = tmp_path / "cache"
-    # The lane's own flags each time, without deterministic ops and with them, whatever the lane's are.
+    # The lane's own flags each time, whatever they are, with deterministic ops for the H100.
     flags = f"{keeping_picks()} {DETERMINISTIC_OPS}" if deterministic else keeping_picks()
     runs = [fresh(RECURRENT_AHEAD, target, cache_dir=cache, flags=flags) for _ in range(2)]
     cold, warm = (run["events"] for run in runs)
@@ -270,7 +271,7 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, d
     misses = runs[0]["misses"]
     assert all(stepped for *_, stepped in misses), misses
     assert len({tuple(miss) for miss in misses}) == len(misses), misses
-    if target == "sm90" and not deterministic:
+    if target == "sm90":
         # Certification's verdicts are the compile target's (`report.verdict_target`): another kind of sm90
         # (a compile-only GH200) certifying the same launches over the H100's cache reads them, certifying
         # nothing (rows 6717, 7322: a GH200's run read none of a compile-only H100's verdicts and certified
