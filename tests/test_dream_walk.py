@@ -89,12 +89,14 @@ def test_a_run_over_a_dream_release_resumes_walking_its_walk(tmp_path):
     from run_kinds import dreamed, trained
 
     from dew.inference.tasks import MaskedGeneration
+    from dew.interop import PretrainedMaskedDecoder
 
     run = dreamed(tmp_path, drawn=False)
     trained(run, tmp_path, "walked", trainer={"name": "walked", "checkpoint_final": True})
     trained(run, tmp_path, "walked", trainer={"name": "walked", "steps": 2, "checkpoint_final": True})
     tasks = [MaskedGeneration.from_run(str(tmp_path / "runs" / "walked"), step=step) for step in (1, 2)]
-    walk = Pretrained.load(tmp_path / "dream", dtype="float32").masked_walk
-    assert walk is not None
+    loaded = Pretrained.load(tmp_path / "dream", dtype="float32")
+    assert isinstance(loaded, PretrainedMaskedDecoder) and loaded.masked_walk is not None
+    walk = loaded.masked_walk
     assert [(task.solver, task.steps, task.block, task.process.endpoint) for task in tasks] == [
         (walk.solver, walk.steps, walk.block, walk.endpoint)] * 2
