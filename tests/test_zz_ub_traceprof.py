@@ -69,13 +69,21 @@ def test_trace_profile():
     finally:
         planning.FitSearch.lowering = lowering
     stats = pstats.Stats(profile, stream=io.StringIO())
-    rows = []
-    for (path, line, name), (calls, _, own, cumulative, _) in stats.stats.items():
-        short = path.split("/src/dew/")[-1] if "/src/dew/" in path else path.split("site-packages/")[-1]
-        rows.append((cumulative, own, calls, f"{short[-48:]}:{line}({name[:30]})"))
-    dew = sorted((row for row in rows if "dew" in row[3] or row[3].startswith(("nn/", "training/"))),
-                 reverse=True)[20:70]
-    own = sorted(rows, key=lambda row: -row[1])[:22]
-    raise AssertionError(f"lowering took {took}\nCUM\n" + "\n".join(
-        f"{cum:6.1f} {calls:6d} {where}" for cum, _, calls, where in dew) + "\nOWN\n" + "\n".join(
-        f"{mine:6.1f} {calls:7d} {where}" for _, mine, calls, where in own))
+    import collections
+    groups = collections.Counter()
+    for (path, _, name), stat in stats.stats.items():
+        if "/src/dew/" in path:
+            rel = path.split("/src/dew/")[-1]
+            parts = rel.split("/")
+            group = "dew/" + "/".join(parts[:3] if parts[0] == "nn" and len(parts) > 3 else parts[:2])
+        elif "site-packages/" in path:
+            rel = path.split("site-packages/")[-1]
+            group = "/".join(rel.split("/")[:3])
+        else:
+            group = "builtin:" + name.split(" ")[0][:30]
+        groups[group] += stat[2]
+    total = sum(groups.values())
+    print("ZZ lowering took", took, "own total", round(total, 1), flush=True)
+    for group, seconds in groups.most_common(28):
+        print(f"ZZ {seconds:7.1f} {group}", flush=True)
+    print("ZZEND", flush=True)
