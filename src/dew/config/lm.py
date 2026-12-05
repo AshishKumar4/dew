@@ -286,7 +286,7 @@ class LMRunConfig(DecoderRunConfig):
             source = self.looped(source)
             # Its fields name the mask id a masked objective reads, which a loop leaves as loaded.
             model, fields = source.model, dict(source.model_config)
-        variables = own.shapes() if own is not None else None if source is None else source.variables
+        variables = own.stored_shapes() if own is not None else None if source is None else source.variables
         if self.lora is not None and own is None:
             if source is None:
                 key = jax.random.key(self.trainer.key)

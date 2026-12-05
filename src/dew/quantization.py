@@ -2026,7 +2026,7 @@ def split_columns(leaf, widths: Sequence[int], *, axis: int = -1) -> list:
         checked(leaf.shape[axis])
         return arrays(leaf)
     if isinstance(leaf, jax.ShapeDtypeStruct):
-        # A tree of shapes alone (a resume's, `dew.inference.tasks.SavedRun.shapes`) splits into its members'.
+        # A tree of shapes alone (a resume's, `SavedRun.stored_shapes`) splits into its members' shapes.
         checked(leaf.shape[axis])
         at = axis % leaf.ndim
         return [jax.ShapeDtypeStruct((*leaf.shape[:at], width, *leaf.shape[at + 1:]), leaf.dtype)

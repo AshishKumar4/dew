@@ -535,7 +535,7 @@ class SavedRun:
             resolved = checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)
         return resolved.projected(self.objective.model_tree)
 
-    def shapes(self) -> Variables:
+    def stored_shapes(self) -> Variables:
         """The model's variables at this step as their shapes and dtypes alone (`Checkpoints.stored`), its
         frozen collections among them: the tree a run resuming from the step builds its state around, whose
         restore then fills it (row 15383)."""
