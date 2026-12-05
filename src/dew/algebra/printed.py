@@ -1,10 +1,11 @@
 """A program written back as Python (docs/design/algebra.md §6.11): a jaxpr printed as a plain JAX function,
-each equation its primitive bound at its own parameters (`lax.<name>_p.bind`), so the function computes
-exactly what the jaxpr does, bit for bit, but for a choice by the platform it lowers for, printed as its
-default branch (a GPU's and a TPU's: Dew's products under a CPU's wide arithmetic choose the CPU's own,
-`dew.nn.precision`); and a compensated candidate (`compensated`, §6.9) whose elementwise sums carry
-their own and their direct products' rounding residuals, and whose reductions compensate their sums.
-The transforms are protected from the pass. Generation and dev-time admission measure the same text.
+each equation its primitive bound at its own parameters (`lax.<name>_p.bind`; one of several operands through
+`_generated.bound`, its operands cast to vary alike first as JAX's own operations cast them), so the function
+computes exactly what the jaxpr does, bit for bit, but for a choice by the platform it lowers for, printed as
+its default branch (a GPU's and a TPU's: Dew's products under a CPU's wide arithmetic choose the CPU's own,
+`dew.nn.precision`); and a compensated candidate (`compensated`, §6.9) whose elementwise sums carry their own
+and their direct products' rounding residuals, and whose reductions compensate their sums. The transforms are
+protected from the pass. Generation and dev-time admission measure the same text.
 """
 
 from __future__ import annotations
@@ -201,6 +202,9 @@ def expression(value: Operand) -> str:
     if isinstance(value, Primitive):
         return f"lax.{value.value.name}_p"
     if isinstance(value, Call):
+        if isinstance(value.callee, Primitive) and len(value.operands) > 1:
+            # Its operands cast to vary alike before it binds, as JAX's own operation casts them.
+            return f"_generated.bound({', '.join([expression(value.callee), *_arguments(value)])})"
         return f"{_callee(value.callee)}({', '.join(_arguments(value))})"
     if isinstance(value, Layout):
         return _tuple(map(expression, value.dimensions))
