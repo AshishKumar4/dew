@@ -1258,8 +1258,25 @@ def whole_run(tmp_path_factory):
     return {**report, "params": dumped_params(out)}
 
 
+@pytest.fixture(scope="module")
+def killed_run(tmp_path_factory) -> Path:
+    """The run directory of a run killed after five steps, three of them committed: the preemption both
+    resumes start from, each from a copy of it."""
+    directory = tmp_path_factory.mktemp("killed-run")
+    run_dir = directory / "run"
+    blocked = channel(directory / "blocked")
+    killed = spawn("fit", directory / "killed.json",
+                   **fit_flags(run_dir, block_after=BLOCK_AFTER, notify=blocked))
+    [handed] = told([(killed, blocked)])
+    assert killed.returncode == -signal.SIGKILL, "the run was not preempted"
+    assert handed == BLOCK_AFTER, "the run did not get past its checkpoint"
+    assert committed_steps(worker.checkpoint_dir(run_dir, "preempt")) == [SAVE_EVERY], \
+        "the kill was not mid-epoch"
+    return run_dir
+
+
 @pytest.mark.slow
-def test_a_killed_run_resumes_on_the_batch_after_its_checkpoint(tmp_path, whole_run):
+def test_a_killed_run_resumes_on_the_batch_after_its_checkpoint(tmp_path, whole_run, killed_run):
     """A preempted run redoes the work it never checkpointed, and no more.
 
     The killed process trained five steps and had committed three, so the
@@ -1268,16 +1285,7 @@ def test_a_killed_run_resumes_on_the_batch_after_its_checkpoint(tmp_path, whole_
     the parameters of the run nobody killed, bit for bit.
     """
     run_dir = tmp_path / "run"
-    checkpoints = worker.checkpoint_dir(run_dir, "preempt")
-    blocked = channel(tmp_path / "blocked")
-    killed = spawn("fit", tmp_path / "killed.json",
-                   **fit_flags(run_dir, block_after=BLOCK_AFTER, notify=blocked))
-    [handed] = told([(killed, blocked)])
-
-    assert killed.returncode == -signal.SIGKILL, "the run was not preempted"
-    assert handed == BLOCK_AFTER, "the run did not get past its checkpoint"
-    assert committed_steps(checkpoints) == [SAVE_EVERY], "the kill was not mid-epoch"
-
+    shutil.copytree(killed_run, run_dir)
     resumed = run_worker("fit", tmp_path / "resumed.json", **fit_flags(run_dir))
     position = resumed["restored_dataset_state"]
     assert position is not None, "the checkpoint carries no position for the data pipeline"
@@ -1295,20 +1303,14 @@ def test_a_killed_run_resumes_on_the_batch_after_its_checkpoint(tmp_path, whole_
 
 
 @pytest.mark.slow
-def test_two_preemptions_in_one_epoch_still_land_where_the_whole_run_did(tmp_path, whole_run):
+def test_two_preemptions_in_one_epoch_still_land_where_the_whole_run_did(tmp_path, whole_run, killed_run):
     """Resuming a resume has to work: a rerun into the run's own directory
     continues from the last step that landed, so two kills and two resumes
     still end where the run nobody killed ended.
     """
     run_dir = tmp_path / "run"
+    shutil.copytree(killed_run, run_dir)
     checkpoints = worker.checkpoint_dir(run_dir, "preempt")
-
-    blocked = channel(tmp_path / "blocked-first")
-    first = spawn("fit", tmp_path / "first.json",
-                  **fit_flags(run_dir, block_after=BLOCK_AFTER, notify=blocked))
-    told([(first, blocked)])
-    assert first.returncode == -signal.SIGKILL
-    assert committed(checkpoints, SAVE_EVERY).exists()
 
     # The second window: three more steps, a checkpoint at six, killed again.
     blocked = channel(tmp_path / "blocked-second")
