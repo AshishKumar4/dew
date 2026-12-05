@@ -186,3 +186,45 @@ def context_run() -> DecisionRunConfig:
                        ).pipe(decisions).read("memory").batch(8).loading(Loading(workers=0))
     return Fitted(data=contexted, pretrained=str(QWEN), source=SourceOptions(text_only=True),
                   context=CrossContext(layers=(0,), length=64))
+
+
+def test_a_warm_start_clears_its_checkpoints_remat_apart_from_the_trainers(tmp_path):
+    """A decision run warm-started from a saved looped one (`--pretrained <run>`), whose native release keeps
+    its decoder's own fields (no family's layout writes a loop), its remat (`minimal`) among them: with
+    `--remat` left out its backbone states the checkpoint's policy, which a trainer's remat `none` would
+    state a second time, so the run refuses that (`_refuse_two_remats`), as before; `--remat none` clears
+    it, the backbone stating no recomputation, so under the trainer's `auto` the planner may still climb a
+    rung from none, and under its `none` the step trains recomputing nothing, its checkpoint and its record
+    naming no remat. `--remat none` was refused as no policy's name (row 15378)."""
+    from run_kinds import decision, trained
+
+    from dew.config import SourceOptions
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES, remat_policy
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.training.memory import recompute_record, remat_more, remat_stated
+
+    def recorded(name: str) -> dict:
+        [metadata] = (tmp_path / "runs" / name).glob("*/_CHECKPOINT_METADATA")
+        return json.loads(metadata.read_text())["custom_metadata"]
+
+    def stated(remat) -> list:
+        """The policies a record states, by module, as `remat_policy` reads a name or a record."""
+        return [remat_policy(entry) for entry in (remat if isinstance(remat, list) else [remat])
+                if entry is not None]
+
+    first = dataclasses.replace(decision(tmp_path, drawn=False), remat="minimal",
+                                loop=Loop(2, implicit=True, step_norm=False), calibrate=False)
+    trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
+    assert stated(recorded("first")["artifact"]["model"]["fields"]["remat"]) == [REMAT_POLICIES["minimal"]]
+    warm = dataclasses.replace(first, remat=None, loop=None, pretrained=str(tmp_path / "runs" / "first"),
+                               source=SourceOptions(step="latest"))
+    assert stated(recompute_record(warm.prepare().objective)) == [REMAT_POLICIES["minimal"]]
+    with pytest.raises(ValueError):
+        trained(warm, tmp_path, "kept", trainer={"remat": "none"})
+    cleared = DecisionRunConfig.cli(["--remat", "none"], default=warm)
+    planned = cleared.prepare().objective
+    assert not remat_stated(planned) and remat_more(planned)
+    trained(cleared, tmp_path, "cleared", trainer={"remat": "none", "checkpoint_final": True})
+    custom = recorded("cleared")
+    assert not stated(custom["rung"]["remat"]) and custom["artifact"]["model"]["fields"]["remat"] is None
+    assert json.loads((tmp_path / "runs" / "cleared" / "run.json").read_text())["fields"]["remat"] == "none"
