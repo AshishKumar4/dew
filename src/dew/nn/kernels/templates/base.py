@@ -9,15 +9,18 @@ it (`staged_bytes`). The launch takes that config, the same on every run.
 import collections
 import dataclasses
 import functools
+import logging
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import ClassVar, TypeGuard
 
 import tokamax
 
-from dew import _cache
+from dew import _cache, _code, _facts
 from dew._facts import Held
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import report, resources
+
+_log = logging.getLogger(__name__)
 
 DERIVATIONS_HELD = 4096
 """The launches' derived configs a process keeps (`_derived_once`), the least recently read dropped past
@@ -35,14 +38,55 @@ def _derived_once(derive: Callable) -> Callable:
     the contexts a derivation's forms and costs read (`dew._cache`); held through `_cache.holding`, the
     latest `DERIVATIONS_HELD`; every eligibility check
     and planner candidate after reads that once (row 4259: the GEMM's tile, derived at every check, took 36
-    s of a Qwen3.5-4B step's compile_ahead)."""
+    s of a Qwen3.5-4B step's compile_ahead). A start after reads it from the tuning store
+    (`_kept_derivation`)."""
     @functools.wraps(derive)
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget):
-        key = (derive, report.derivation_inputs(self, ba, target), _cache.NUMERICS.value,
-               _cache.ALGEBRA.value, _cache.KERNEL_CHOICES.value)
-        return _cache.holding(_DERIVED, key, lambda: derive(self, ba, target), DERIVATIONS_HELD)
+        inputs = report.derivation_inputs(self, ba, target)
+        contexts = (_cache.NUMERICS.value, _cache.ALGEBRA.value, _cache.KERNEL_CHOICES.value)
+        return _cache.holding(_DERIVED, (derive, inputs, *contexts),
+                              lambda: _kept_derivation(derive, self, ba, target, inputs, contexts),
+                              DERIVATIONS_HELD)
 
     return derived
+
+
+def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: targets.GpuTarget,
+                     inputs: tuple, contexts: tuple) -> Hashable | None:
+    """`derive`'s config for `ba` on `target`, as a start before derived it where the tuning store holds it
+    for what decides it (`_derivation_key`, `tuning.stored_choice`), else derived and kept there: pricing a
+    template's candidates traces each one's launches, 10 s of a Qwen3.5-9B scoring program's 19 s lowering
+    on every start (row 15392's profile). Derived each start where no key states what decides it."""
+    key = _derivation_key(derive, op, ba, inputs, contexts)
+    if key is not None and isinstance(stored := tuning.stored_choice(target.generation, key), tuple):
+        return stored[0]
+    with _facts.recording() as reads:
+        config = derive(op, ba, target)
+    # Kept only where its key states every fact it read: none, or its own launch's refusals
+    # (`report.refusals_of`, keyed); another fact's answer (another launch's refusals, a wheel's presence)
+    # would hold it where that answer no longer does.
+    own = (f"{report.refusals_of.__module__}.{report.refusals_of.__qualname__}",
+           _facts.stated(((inputs[0],), {})))
+    if key is not None and all(read == own for read in reads):
+        tuning.store_choice(target.generation, key, (config,))
+    return config
+
+
+def _derivation_key(derive: Callable, op, ba: tokamax.BoundArguments, inputs: tuple, contexts: tuple
+                    ) -> str | None:
+    """What decides `derive`'s config for a stored derivation (`report.stored_key`): what its in-process
+    holding keys on (`_derived_once`: the launch's identity, the whole target, the configs its compiles
+    refused, deterministic ops, the run's numerics, algebra pass and kernel choices) beside the template's
+    code and its hooks' (`op_provenance`) and the installation's seal. None where one of them has no JSON
+    form (`tuning.encoded`) or the installation no seal."""
+    identity, target, refusals, deterministic = inputs
+    try:
+        fields = (f"{derive.__module__}.{derive.__qualname__}", identity, tuning.encoded(target),
+                  tuning.encoded(refusals), deterministic, *(tuning.encoded(context) for context in contexts))
+    except TypeError as unencoded:
+        _log.debug("%s's derivation is kept by no start: %s", type(op).__name__, unencoded)
+        return None
+    return report.stored_key(_code.op_provenance(op, ba.arguments), *fields)
 
 
 class Template[Config: Hashable](tuning.KernelOp):
