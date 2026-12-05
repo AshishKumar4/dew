@@ -441,20 +441,26 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
     (`_second_order`), against its truth's own derivative. With `plain` (the plain formula, as the
     every-order contract's `plain_fn`), a position where its own value is not finite is held by none."""
     from dew import algebra
+    from dew.algebra import tangents
     from dew.nn.kernels import options
 
     true_of = options.owned_program(truth)
     plain_of = None if plain is None else options.owned_program(plain)
     # What no candidate changes at a draw (its values, its second direction, the plain formula's and the
-    # truth's values and second orders), computed once for every candidate `error.choose` asks of in turn.
+    # truth's values and second orders), computed once for every candidate `error.choose` asks of in turn:
+    # held only while none has read a form standing in for a site (`tangents.stood_read`), the candidate
+    # under judgement's own (`_TangentCase.chosen`). A compiled truth reads one only as it traces, a call of
+    # the trace after it reading none, so one draw that read one holds none from then on.
     fixed: dict[tuple[str, int], tuple] = {}
+    standing = False
 
     def drawn_at(label: str, drawn: Draw, seed: int) -> tuple:
+        nonlocal standing
         if (found := fixed.get((label, seed))) is not None:
             return found
-        values = drawn(seed, operands)
         along = base = None
-        with algebra.passes(on=False):
+        with tangents.stood_read() as read, algebra.passes(on=False):
+            values = drawn(seed, operands)
             with jax.enable_x64(new_val=True):
                 true = true_of(*map(_widened, values))
             if label != LEAST_NORMAL:
@@ -468,7 +474,12 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
                     with jax.enable_x64(new_val=True):
                         true = (true, _second_order(truth, tuple(map(_widened, values)),
                                                     tuple(map(_widened, along)), primals, reads=False))
-        found = fixed[label, seed] = (values, along, base, true)
+        found = (values, along, base, true)
+        if read:
+            standing = True
+            fixed.clear()
+        elif not standing:
+            fixed[label, seed] = found
         return found
 
     def held(candidate: Callable) -> bool:
