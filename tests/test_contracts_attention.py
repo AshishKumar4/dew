@@ -3,7 +3,6 @@ mode, its kernels' reverse rules, the paged decode kernel, a head's sinks (ledge
 tests/contract_support.py)."""
 
 import functools
-import itertools
 
 import jax
 import jax.numpy as jnp
@@ -51,29 +50,24 @@ def attention_inputs(salt: int, shape: tuple):
     return inputs
 
 
-def fused_kernel_cases() -> list:
-    """`test_a_fused_attention_kernel_holds_every_order`'s cases: splash's every order in one case an edge,
-    the template's an order set a case (`ORDER_SETS`): its every order in one case compiled each order's four
-    arms side by side, their portable walks' second orders at once, 93 to 197 s a case and its task's
-    resident peak past armada's 10 GiB (main's tests/test_durations.json at a6ee2ec53, 7.2 to 9.2 GB)."""
-    whole = [pytest.param("tpu", edge, None, id=f"tpu-{edge}") for edge in EDGES]
-    return whole + [pytest.param("template", edge, taken, id=f"template-{edge}-{taken}")
-                    for edge, taken in itertools.product(EDGES, ORDER_SETS)]
-
-
-@pytest.mark.parametrize(("implementation", "edge", "taken"), fused_kernel_cases())
-def test_a_fused_attention_kernel_holds_every_order(implementation, edge, taken):
+@pytest.mark.parametrize(("implementation", "taken"),
+                         [("tpu", None), *(("template", taken) for taken in ORDER_SETS)])
+def test_a_fused_attention_kernel_holds_every_order(implementation, taken):
     """The template's route (`attention_route._attend`) and splash (`splash._attention`, interpreted off a
     TPU), each differentiated at every order (`generation.linear_tangent`, row 2654): every order runs
     (forward mode, reverse mode, higher orders, remat, nested jit, scanned), finite wherever float64 is a
     normal float32 and the plain attention formula is, at queries, keys and values whose products near
-    float32's ends; the template's over an order set a case (`fused_kernel_cases`)."""
+    float32's ends; the template's over an order set a case (`ORDER_SETS`: every order in one case held its
+    task's resident peak past armada's 10 GiB). Every edge in one case, one function across them, so each
+    order's programs are traced and compiled once and every edge runs them
+    (`contract_support._mesh_program`; a test's end releases them past its memory budget, conftest.py)."""
     def fused(query, key, value):
         return attention.scaled_dot_product_attention(query, key, value, implementation=implementation)
 
-    assert_drawn_contract(fused, attention_inputs(2657, (1, 128, 2, 64)), EDGES[edge],
-                          f"{implementation} attention {edge}", truth_fn=plain_attention,
-                          plain_fn=plain_attention, taking=None if taken is None else ORDER_SETS[taken])
+    for edge, scale in EDGES.items():
+        assert_drawn_contract(fused, attention_inputs(2657, (1, 128, 2, 64)), scale,
+                              f"{implementation} attention {edge}", truth_fn=plain_attention,
+                              plain_fn=plain_attention, taking=None if taken is None else ORDER_SETS[taken])
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -133,14 +127,14 @@ def test_the_paged_decode_kernel_holds_every_order(edge, kernel="gpu_paged"):
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_padded_merges_derivatives_are_the_laws(edge, taken):
+def test_a_padded_merges_derivatives_are_the_laws(taken):
     """`merged.merged_padded` (a split decode step's slices merged where its launch wrote them; its value one
     launch on a GPU, its tangent the law's path's, a custom JVP): every order runs, finite wherever float64
     is a normal float32 and the plain merge (`attention_oracle.plain_merged`, independent of the law) is, at
     padded outputs and maxima near float32's ends, two slices' totals drawn positive, the plain merge its
     truth; each order set a case of its own (`ORDER_SETS`: every order in one case, the law's path its plain
-    formula and truth, held its group to 1,798 s)."""
+    formula and truth, held its group to 1,798 s), every edge in one, its programs traced once for them all
+    (`test_a_fused_attention_kernel_holds_every_order`)."""
     spec = algebra.finished_form(algebra.Forward("full", 3, ids=False, scale=1.0, natural=True))
 
     def inputs(seed: int, scale: float) -> tuple:
@@ -156,15 +150,15 @@ def test_a_padded_merges_derivatives_are_the_laws(edge, taken):
         return merged.merged_padded(spec, padded, stacked, queries=2, width=8).acc
 
     plain = functools.partial(plain_merged, rate=1.0, queries=2, width=8)
-    assert_drawn_contract(merge, inputs, EDGES[edge], f"a padded merge {edge} ({taken})", truth_fn=plain,
-                          plain_fn=plain, seeds=FEWEST_SEEDS, taking=ORDER_SETS[taken])
+    for edge, scale in EDGES.items():
+        assert_drawn_contract(merge, inputs, scale, f"a padded merge {edge} ({taken})", truth_fn=plain,
+                              plain_fn=plain, seeds=FEWEST_SEEDS, taking=ORDER_SETS[taken])
 
 
 # The interpreter's remat orders apart: no CPU takes them (`INTERPRETED_REMAT`).
 @pytest.mark.parametrize("taken", [taken for taken, orders in ORDER_SETS.items()
                                    if set(orders) - set(INTERPRETED_REMAT)])
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_sparse_latent_kernel_holds_every_order(edge, taken):
+def test_the_sparse_latent_kernel_holds_every_order(taken):
     """`sparse_selection.templated_context` (the attention template's decode over each query's selected
     latents, its value, interpreted off a GPU), the blocked XLA path's derivatives through
     `generation.linear_tangent`: every order runs in the absorbed queries, the rope queries, the latents and
@@ -199,8 +193,9 @@ def test_the_sparse_latent_kernel_holds_every_order(edge, taken):
         return jnp.einsum("bqhk,bqkr->bqhr", jax.nn.softmax(logits, axis=-1), keys)
 
     with generation.assumed("sm80"):
-        assert_drawn_contract(sparse, inputs, EDGES[edge], f"the sparse latent kernel {edge} ({taken})",
-                              truth_fn=plain, plain_fn=plain, seeds=8, taking=ORDER_SETS[taken])
+        for edge, size in EDGES.items():
+            assert_drawn_contract(sparse, inputs, size, f"the sparse latent kernel {edge} ({taken})",
+                                  truth_fn=plain, plain_fn=plain, seeds=8, taking=ORDER_SETS[taken])
 
 
 def plain_parallax(query, second, key, second_key, value):
@@ -213,8 +208,7 @@ def plain_parallax(query, second, key, second_key, value):
     return jnp.einsum("bhqk,bkhd->bqhd", weights * (1 + mean - seconds), value)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_parallax_holds_every_order(edge):
+def test_parallax_holds_every_order():
     """Parallax (`attention_parallax.attend`: its forward and first derivative its key tiles' walks, every
     higher order its reference's in XLA): every order runs, finite wherever float64 is a normal float32 and
     the plain formula is, at queries, keys and values whose products near float32's ends."""
@@ -229,8 +223,9 @@ def test_parallax_holds_every_order(edge):
     def parallax(query, second, key, second_key, value):
         return attention_parallax.attend(query, second, key, second_key, value, spans)
 
-    assert_drawn_contract(parallax, inputs, EDGES[edge], f"parallax {edge}", truth_fn=plain_parallax,
-                          plain_fn=plain_parallax)
+    for edge, scale in EDGES.items():
+        assert_drawn_contract(parallax, inputs, scale, f"parallax {edge}", truth_fn=plain_parallax,
+                              plain_fn=plain_parallax)
 
 
 def plain_scores(query, key):
@@ -238,8 +233,7 @@ def plain_scores(query, key):
     return jnp.einsum("bqd,bkd->bqk", query, key) * query.shape[-1] ** -0.5
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_fused_attention_call_in_forward_mode_holds_every_order(edge):
+def test_a_fused_attention_call_in_forward_mode_holds_every_order():
     """`attention.forward_differentiable` (a fused call under `forward_mode_attention`: the template's value,
     the reference path's tangent, a custom JVP): every order runs, finite wherever float64 is a normal
     float32 and the plain attention formula is, at queries, keys and values whose products near float32's
@@ -250,13 +244,13 @@ def test_a_fused_attention_call_in_forward_mode_holds_every_order(edge):
             lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, implementation="reference"),
             query, key, value)
 
-    assert_drawn_contract(fused, attention_inputs(2654, (1, 16, 2, 16)), EDGES[edge],
-                          f"a fused call in forward mode {edge}", truth_fn=plain_attention,
-                          plain_fn=plain_attention)
+    for edge, scale in EDGES.items():
+        assert_drawn_contract(fused, attention_inputs(2654, (1, 16, 2, 16)), scale,
+                              f"a fused call in forward mode {edge}", truth_fn=plain_attention,
+                              plain_fn=plain_attention)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_heads_sinks_hold_every_order(edge):
+def test_a_heads_sinks_hold_every_order():
     """`template.sinks`' spread of each head's sink over its batch rows and queries (reverse mode one
     compensated sum, row 4524): every order runs, finite wherever float64 is a normal float32 and the plain
     broadcast is."""
@@ -268,12 +262,14 @@ def test_a_heads_sinks_hold_every_order(edge):
     def plain(values):
         return jnp.broadcast_to(values[None, :, None], (2, 3, 5))
 
-    assert_drawn_contract(lambda values: template.sinks(values, 2, 5, 4).m, inputs, EDGES[edge],
-                          f"a head's sinks {edge}", plain_fn=plain)
+    def sinks(values):
+        return template.sinks(values, 2, 5, 4).m
+
+    for edge, scale in EDGES.items():
+        assert_drawn_contract(sinks, inputs, scale, f"a head's sinks {edge}", plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_quantized_attention_holds_its_reverse_orders(edge):
+def test_a_quantized_attention_holds_its_reverse_orders():
     """A quantized model's attention on the template (`attention_quantized.attend`, row 4858), a reverse-only
     custom derivative: its primal and its straight-through reverse derivative run, finite wherever float64
     is a normal float32 and the plain attention formula is, at queries, keys and values whose products near
@@ -286,15 +282,16 @@ def test_a_quantized_attention_holds_its_reverse_orders(edge):
         return jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(jnp.where(causal, logits, -jnp.inf), axis=-1),
                           value)
 
-    assert_drawn_contract(lambda query, key, value: attention_quantized.attend(query, key, value, spans,
-                                                                               template.Hooks()),
-                          attention_inputs(4858, (1, 128, 2, 64)), EDGES[edge],
-                          f"quantized attention {edge}", truth_fn=plain, plain_fn=plain,
-                          without=REVERSE_ONLY)
+    def quantized(query, key, value):
+        return attention_quantized.attend(query, key, value, spans, template.Hooks())
+
+    for edge, scale in EDGES.items():
+        assert_drawn_contract(quantized, attention_inputs(4858, (1, 128, 2, 64)), scale,
+                              f"quantized attention {edge}", truth_fn=plain, plain_fn=plain,
+                              without=REVERSE_ONLY)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_narrowing_settle_holds_every_order(edge):
+def test_the_narrowing_settle_holds_every_order():
     """`narrowing.narrowing_settled` (a surrogate whose derivative is its quotient's on every entry): every
     order finite wherever float64 is a normal float32 and the plain quotient is, the quotient's own, over
     drawn fp32 quotients of sums over a divisor of 3/2 as an fp16 output narrows them."""
@@ -311,8 +308,9 @@ def test_the_narrowing_settle_holds_every_order(edge):
         (out, along, cotangent) = normal_draw(seed, (9,), (9,), (9,), scale=scale)
         return (out,), (along,), cotangent
 
-    assert_drawn_contract(settled, inputs, EDGES[edge], f"the narrowing settle {edge}", truth_fn=plain,
-                          plain_fn=plain)
+    for edge, scale in EDGES.items():
+        assert_drawn_contract(settled, inputs, scale, f"the narrowing settle {edge}", truth_fn=plain,
+                              plain_fn=plain)
 
 
 @pytest.mark.parametrize("taken", ORDER_SETS)
@@ -339,8 +337,7 @@ def test_a_giant_heads_clip_holds_every_order(taken):
                         plain_fn=plain, taking=ORDER_SETS[taken])
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_jax_nns_range_safe_form_holds_every_order(edge):
+def test_jax_nns_range_safe_form_holds_every_order():
     """jax.nn's form range-safe as the template takes it (`attention.range_safe`, the reference path's and
     MSA's teacher's logits: the query's power of two before its products, a declared tangent at the whole
     scale): every order runs, finite wherever float64 is a normal float32 and the plain formula is, at
@@ -357,5 +354,6 @@ def test_jax_nns_range_safe_form_holds_every_order(edge):
     def scores(query, key):
         return reference_scores(query, key, "bqd,bkd->bqk", scale_logits=True)
 
-    assert_drawn_contract(scores, inputs, EDGES[edge], f"jax.nn's range-safe form {edge}",
-                          truth_fn=plain_scores, plain_fn=plain_scores)
+    for edge, scale in EDGES.items():
+        assert_drawn_contract(scores, inputs, scale, f"jax.nn's range-safe form {edge}",
+                              truth_fn=plain_scores, plain_fn=plain_scores)
