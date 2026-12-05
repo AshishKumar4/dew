@@ -932,12 +932,17 @@ and `hit` as they are, `ptxas` with the ptxas version every key reads changed, `
 
 @COMPILES_ON_CPU
 @lowers("sm90")
-def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_another_misses(tmp_path):
+def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_another_misses(tmp_path,
+                                                                                       monkeypatch):
     """A case's certification compiles and its program's compile kept by what decides them
     (`compile_records`): a process reading them back compiles nothing and holds the record the compiles made,
     its binaries, thunks, certifications' verdicts and each kernel's registers, spilled bytes and cap; a
     process whose ptxas states another version, or whose XLA flags differ, reads none and compiles each again
-    (BIBLE §7: a gate compiled every unchanged launch again each train)."""
+    (BIBLE §7: a gate compiled every unchanged launch again each train). A launch's compile alone that printed
+    none of its kernels' PTX (Mosaic GPU compiles a module once a process, so after one outside the gate it
+    prints none) is kept by no run that prints it, and no such record serves one (row 15492)."""
+    import compile_records
+
     store = tmp_path / "store.json"
 
     def ran(mode: str, flags: str = "") -> dict:
@@ -955,6 +960,25 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
         key: value for key, value in fill.items() if key != "made"}
     for other in (ran("ptxas"), ran("flag", "--xla_gpu_enable_command_buffer=")):
         assert other["made"] == fill["made"], other["made"]
+
+    stated, body = next((key, each) for key, each in json.loads(store.read_text()).items() if each["dumps"])
+    printing, written, compiles = tmp_path / "dumps", {}, []
+    printing.mkdir()
+
+    def compiled(*, prints: bool):
+        def made() -> dict:
+            compiles.append(prints)
+            for name, text in body["dumps"].items() if prints else ():
+                (printing / name).write_text(text)
+            return {key: value for key, value in body.items() if key not in ("dumps", "schema")}
+        return made
+
+    monkeypatch.setenv(compile_records.DUMPS, str(printing))
+    monkeypatch.setattr(compile_records, "STORE", [{stated: {**body, "dumps": {}}}.get, written.__setitem__])
+    compile_records.kept(stated, compiled(prints=False), printing=True)
+    assert compiles == [False] and not written, (compiles, written)
+    compile_records.kept(stated, compiled(prints=True), printing=True)
+    assert compiles == [False, True] and written[stated]["dumps"] == body["dumps"], compiles
 
 
 PAIRED_BUILDS = """
