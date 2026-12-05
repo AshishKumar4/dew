@@ -176,9 +176,11 @@ def test_the_chunked_delta_rule_holds_every_order(packed, edge, taken):
              else recurrence)
     # Each order one program (`jax.jit`): run op by op, an order's eager dispatch compiled 2,570 programs of
     # one or two ops, 109 of the case's 156 s near float32's largest (cProfile on armada, row 4433).
+    # One sequence's second jvps sized 16, every other set 8 (`SIZED_SEEDS`).
+    seeds = 2 * SIZED_SEEDS if not packed and taken.startswith("second jvp") else SIZED_SEEDS
     assert_drawn_contract(jax.jit(rule), draw, DELTA_RULE_EDGES[edge], f"the chunked delta rule {edge}",
                           truth_fn=jax.jit(recurrence), plain_fn=jax.jit(plain),
-                          taking=ORDER_SETS[taken])
+                          taking=ORDER_SETS[taken], seeds=seeds)
 
 
 def plain_delta_rule(query, key, value, g, beta, state, scale):
@@ -288,6 +290,14 @@ def assert_template_contract(edge: str, taken: str, seeds: int | None = None) ->
                           truth_fn=jax.jit(recurrent), plain_fn=jax.jit(recurrent),
                           taking=order_set(taken, INTERPRETED_REMAT, TEMPLATE_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=seeds)
+
+
+SIZED_SEEDS = 8
+"""The draws each normal-edge drawn contract here declares for its orders' check 1 on the training mesh
+(`contract_support._on_a_mesh`), the count `seeds_for` sized for every one of its orders under a
+qualification (DEW_CHECK1_QUALIFY at b7bffc581a0), one sequence's second jvps of the chunked delta rule
+twice it: undeclared, each run sized them again, the pilot draws and their confirming block two thirds of
+the draws its interpreted kernels evaluated."""
 
 
 EDGES_BEYOND = [edge for edge in EDGES if edge != "normal"]
@@ -417,7 +427,7 @@ def test_the_short_conv_holds_every_order(edge):
         return jax.nn.silu(summed)
 
     assert_drawn_contract(kernel, draw, EDGES[edge], f"the short conv {edge}", truth_fn=plain,
-                          plain_fn=plain, without=INTERPRETED_REMAT)
+                          plain_fn=plain, without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
@@ -456,7 +466,7 @@ def test_the_diagonal_scan_holds_its_orders(edge, taken):
 
     assert_drawn_contract(kernel, draw, EDGES[edge], f"the diagonal scan {edge}", truth_fn=plain,
                           plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT),
-                          without=INTERPRETED_REMAT)
+                          without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -666,7 +676,7 @@ def test_a_turned_template_call_holds_every_order(edge, taken):
 
     plainly = jax.jit(_turned_plainly)
     assert_drawn_contract(jax.jit(rule), draw, EDGES[edge], f"a turned template call {edge}",
-                          truth_fn=plainly, plain_fn=plainly, taking=ORDER_SETS[taken])
+                          truth_fn=plainly, plain_fn=plainly, taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -785,7 +795,7 @@ def test_a_run_updating_in_its_backward_moves_as_its_step_would(edge):
         return primals, direction, normal_draw(4798 + 4096 * seed, (2, 4))[0]
 
     assert_drawn_contract(run, draw, EDGES[edge], f"a run updating in its backward {edge}",
-                          without=REVERSE_ONLY)
+                          without=REVERSE_ONLY, seeds=SIZED_SEEDS)
 
 
 @pytest.mark.parametrize("edge", sorted(EDGES))
@@ -868,7 +878,7 @@ def test_a_convs_bias_holds_every_order(edge):
                 normal_draw(1712 + 4096 * seed, (2, 5, 8))[0])
 
     assert_drawn_contract(lambda bias: conv_bias(bias, (2, 5)), draw, EDGES[edge], f"a conv's bias {edge}",
-                          plain_fn=lambda bias: jnp.broadcast_to(bias, (2, 5, 8)))
+                          plain_fn=lambda bias: jnp.broadcast_to(bias, (2, 5, 8)), seeds=SIZED_SEEDS)
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
@@ -881,20 +891,16 @@ def test_the_delta_rule_ports_hold_their_orders(per_key, edge, taken):
     (`recurrence_chunk.chunk_gated_delta_rule`), whose products' wrapper takes every order through the
     portable math (`_per_product`, row 2655), from a zero memory: each order of `taken`'s set finite
     wherever float64 is a normal float32 and the delta rule a token at a time is (`plain_delta_rule`, in
-    float64 the truth), at queries, keys and values whose products near float32's least normal. One chunk at
-    the ports' blocks (fla's BK = BV = BT = 64), the gated delta rule's of one head: the orders' route is the
-    call's whatever its heads, two interpreting each cell's ported kernels twice (545 recorded s over the 32
-    cells); Kimi's two, whose vjp on the mesh check 1 left unresolved within 512 seeds at one."""
-    heads = 2 if per_key else 1
-
+    float64 the truth), at queries, keys and values whose products near float32's least normal. Two heads: at
+    one, the vjp's check 1 on the mesh resolved its pooled ratio only at 512 seeds (the gated delta rule's) or
+    not within them (Kimi's)."""
     def draw(seed, scale):
         (query, key, value, g, beta, _), direction, _ = delta_rule_draw(
-            2661 + per_key, seed, scale, key_heads=heads, value_heads=heads, width=64, length=64,
-            per_key=per_key)
+            2661 + per_key, seed, scale, key_heads=2, value_heads=2, width=64, length=64, per_key=per_key)
         cotangent = normal_draw(draw_stream(2661 + per_key, seed, 3, fixture=2663), value.shape)[0]
         return (query, key, value, g, beta), direction[:5], cotangent
 
-    memory = jnp.zeros((1, heads, 64, 64), jnp.float32)
+    memory = jnp.zeros((1, 2, 64, 64), jnp.float32)
 
     def ported(*operands):
         with generation.chosen(gated_delta_rule="fla"):
@@ -940,7 +946,7 @@ def test_the_chunked_op_holds_every_order(edge):
         return precedent_chunked(query, key, value, g[..., None], beta, chunk_size=4) + skip[:, None] * value
 
     assert_drawn_contract(chunked, draw, EDGES[edge], f"the chunked op {edge}", truth_fn=recurrent,
-                          plain_fn=precedent if edge == "near the largest" else recurrent)
+                          plain_fn=precedent if edge == "near the largest" else recurrent, seeds=SIZED_SEEDS)
 
 
 @pytest.mark.parametrize("edge", EDGES_BEYOND)
@@ -968,7 +974,7 @@ def test_the_ssd_port_holds_its_orders(edge, taken):
 
     assert_drawn_contract(jax.jit(ported), draw, EDGES[edge], f"the ssd port {edge}",
                           truth_fn=jax.jit(plain_ssd), plain_fn=jax.jit(plain_ssd),
-                          taking=ORDER_SETS[taken])
+                          taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
 @pytest.mark.parametrize("edge", [edge for edge in EDGES if edge != "near the largest"])
@@ -998,7 +1004,7 @@ def test_the_tpu_ssd_scan_holds_its_orders(edge):
         return manual_map(local, *recurrence_chunk.ssd_specs(x.shape))(x, b, c, a, state, None)
 
     assert_drawn_contract(tpu, draw, EDGES[edge], f"the TPU ssd scan {edge}", truth_fn=stepwise_scan,
-                          plain_fn=stepwise_scan, without=REVERSE_ONLY)
+                          plain_fn=stepwise_scan, without=REVERSE_ONLY, seeds=SIZED_SEEDS)
 
 
 def plain_ssd(x, dt, a, b, c, skip, state):
