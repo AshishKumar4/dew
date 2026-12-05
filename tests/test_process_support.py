@@ -5,9 +5,11 @@ import os
 import select
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from process_support import ProcessGroup, drained, output, running, start_process
+import pytest
+from process_support import ProcessGroup, drained, output, run_pool, running, start_process
 
 
 def test_finalizer_kills_descendants_after_the_session_leader_exits():
@@ -87,3 +89,18 @@ def gone_within(pid: int, seconds: float) -> bool:
         return bool(select.select([ended], [], [], seconds)[0])
     finally:
         os.close(ended)
+
+
+def test_a_pool_fails_at_its_first_failed_worker_whatever_an_earlier_one_still_runs(tmp_path):
+    """A pool of two ranks, the first of which runs on while the second fails at once: the pool fails as
+    the second does, by its failure (an AssertionError naming it, never the timeout's `Stuck`), within one
+    deadline for both, where waiting on the first under its own deadline before the second held the pool
+    its whole timeout and named a stuck rank in place of the failed one."""
+    def start(mode, out, *, processes, process_id, coordinator):
+        code = "import time; time.sleep(120)" if process_id == 0 else "raise SystemExit(1)"
+        return start_process([sys.executable, "-c", code], devices=1)
+
+    began = time.monotonic()
+    with pytest.raises(AssertionError):
+        run_pool("none", tmp_path, 2, timeout=60, start=start)
+    assert time.monotonic() - began < 30
