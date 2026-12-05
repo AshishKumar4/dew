@@ -87,7 +87,7 @@ class Formed(Named):
     that packed its words (`NvFp4.form`), and the matrix's tensor scale."""
 
     def forward(self, variables, rows):
-        return [(row, variables["w"].form.hex(), float(variables["w"].scale)) for row in rows]
+        return [(row, (variables["w"].form.hex(), float(variables["w"].scale))) for row in rows]
 
 
 def test_a_reload_of_words_another_form_packed_is_refused_and_keeps_the_served_pair():
@@ -110,7 +110,7 @@ def test_a_reload_of_words_another_form_packed_is_refused_and_keeps_the_served_p
         server.reload(Formed("b"), {"w": other})
     request = server.submit("x")
     server.run()
-    assert request.result() == ("a", "a", "x", served.form.hex(), float(served.scale))
+    assert request.result() == ("a", "a", "x", (served.form.hex(), float(served.scale)))
 
 
 @dataclass(frozen=True)
