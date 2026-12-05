@@ -15,8 +15,8 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
 from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
-from test_recurrence_chunk import chunk_on, token_by_token
-from test_recurrence_stability import SITES, cotangents
+from test_recurrence_chunk import chunk_on, cotangents, token_by_token
+from test_recurrence_stability import SITES, stressed
 from test_recurrence_template_stability import bf16
 
 from dew.nn.kernels import recurrence_algebra as algebra
@@ -119,14 +119,22 @@ EXACT_PAIRS = dataclasses.replace(UNBOUND_QUERIES, decay_bound=None)
 (`anchored.anchoring`), the reference the bounded call's gradients are held to."""
 
 
+CANCELLING_HEADS = 2
+"""The cancelling draws' value heads: a head's query channel is the element the two-part loss drops, every
+head's the same arithmetic, so two hold it on each draw (the stability suite's 16 a gradient's, whose heads'
+own parameters need them, took a draw 140 s interpreted, train-20261205T071055Z's tasks)."""
+
+
 def _cancelling(seed):
     """A draw whose third token's score cotangents cancel to their 24th bit (`(operands, cotangents)`): zero
     queries, decays and memory, keys `e0` and `-e0` written whole, values `(a, 2^-9 b, 2^-20 m)` and
     `(0, 0, -2^-20 m)` (`a`, `b`, `m` drawn in [1, 2) on bf16's grid), so the corrected values are
     `(a, 2^-9 b, 2^-20 m)` and `(a, 2^-9 b, 0)`, and a unit cotangent on the third token's three value
     columns: its score cotangents `a + 2^-9 b + 2^-20 m` and `a + 2^-9 b`, its query's first channel
-    `scale 2^-20 m` a value head."""
-    operands, (out, final) = cotangents(UNBOUND_QUERIES, 'the decay bound', 0)
+    `scale 2^-20 m` a value head (`CANCELLING_HEADS`)."""
+    (operands,) = stressed(UNBOUND_QUERIES, 'the decay bound', 0, value_heads=CANCELLING_HEADS)
+    out, final = cotangents(operands, 0)
+    operands = dataclasses.replace(operands, starts=None)
     a, b, m = (1.0 + np.random.default_rng([13497, seed]).integers(0, 128, 3) / 128.0)
     writes = jnp.zeros_like(operands.beta).at[:, :2].set(1.0)
     key = jnp.zeros_like(operands.key).at[:, 0, :, 0].set(1.0).at[:, 1, :, 0].set(-1.0)
