@@ -181,7 +181,8 @@ def test_compiled_once_shares_no_program_another_structure_or_its_constants_tell
     """Within `report.compiled_once`, a lowering of one text whose arguments' structure differs (a pair
     of arrays, or the arrays apart) is compiled again, and so is one closing over other constants, which
     JAX hoists as arguments its executable keeps and its text does not state: each computes its own
-    constant, as compiled alone (the first's executable would compute with the first's)."""
+    constant, as compiled alone (the first's executable would compute with the first's). Two closing over
+    one array share their executable."""
     from dew.nn.kernels.templates import report
 
     # Constants past the size JAX prints in a program's text, which it hoists as arguments instead.
@@ -199,3 +200,41 @@ def test_compiled_once_shares_no_program_another_structure_or_its_constants_tell
         one, other = report.xla_compiled(scaled(first), None), report.xla_compiled(scaled(second), None)
         np.testing.assert_array_equal(one(x), np.asarray(x) * first)
         np.testing.assert_array_equal(other(x), np.asarray(x) * second)
+        assert report.xla_compiled(scaled(first), None) is one
+
+
+def test_compiled_once_compiles_a_program_two_workers_ask_for_at_once_once(monkeypatch):
+    """Two workers of a parallel compile (`report.attempts`, the one holder in each's context) asking
+    for one program while the first compiles it: the second takes the first's executable, compiled once,
+    where each missed the holder and compiled its own (the 06:00 audit's #4)."""
+    import contextvars
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dew.nn.kernels.templates import report
+
+    x = jnp.arange(8, dtype=jnp.float32)
+    compiled, asked = [], threading.Event()
+    real = report._compiled
+
+    def held(lowered, options, *, background):
+        compiled.append(lowered)
+        # The first compile holds until the second worker asks, and a moment past it.
+        asked.wait(timeout=30)
+        time.sleep(0.2)
+        return real(lowered, options, background=background)
+
+    monkeypatch.setattr(report, "_compiled", held)
+
+    def ask(lowered):
+        asked.set()
+        return report.xla_compiled(lowered, None)
+
+    with report.compiled_once(), ThreadPoolExecutor(2) as pool:
+        lowered = [jax.jit(lambda x: x + 1).lower(x) for _ in range(2)]
+        first = pool.submit(contextvars.copy_context().run, report.xla_compiled, lowered[0], None)
+        while not compiled:
+            time.sleep(0.01)
+        second = pool.submit(contextvars.copy_context().run, ask, lowered[1])
+        assert first.result() is second.result() and len(compiled) == 1

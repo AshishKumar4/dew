@@ -1998,52 +1998,66 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     # written only where the log is read.
     _log.debug("a compile's options: %s", Said(compiled_with))
     held = _COMPILED_ONCE.get()
-    key = None if held is None else held.key(lowered, compiled_with)
-    if held is not None and key is not None and (found := held.get(key)) is not None:
-        return found
+    if held is None:
+        return _compiled(lowered, compiled_with, background=background)
+    return held.compiled(held.key(lowered, compiled_with),
+                         lambda: _compiled(lowered, compiled_with, background=background))
+
+
+def _compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions, *,
+              background: bool) -> jax.stages.Compiled:
+    """`lowered` compiled by XLA under `options` in one of this process's compile slots (`xla_compiled`)."""
     try:
         with compile_slots().held(background=background):
-            compiled = lowered.compile(compiled_with)
+            return lowered.compile(options)
     except jax.errors.JaxRuntimeError as error:
         if untuned(error.error_code_string, str(error)):
             raise Untuned(str(error), lowered) from error
         raise
-    if held is not None and key is not None:
-        held.keep(key, compiled)
-    return compiled
 
 
 class CompiledOnce:
     """The executables XLA compiled within `compiled_once`, each by the program it runs
-    (`options.program_key`: its text, its arguments' and results' trees and types, its host callbacks), the
-    options it compiled under (as JAX's persistent cache keys them, `Said`) and its target's devices (their
-    platform, kind and client, which the executable holds alive, so no other client takes its identity),
-    released with Dew's programs (`options.release`). A lowering holding constants it closed over (JAX
-    hoists them as arguments its executable keeps, which its text does not state: two of one text computed
-    with the first's) is kept by none."""
+    (`options.program_key`: its text, its arguments' and results' trees and types, its host callbacks and
+    the constants JAX hoisted out of it, the objects themselves), the options it compiled under (as JAX's
+    persistent cache keys them, `Said`) and its target's devices (their platform, kind and client, which
+    the executable holds alive, so no other client takes its identity), released with Dew's programs
+    (`options.release`). A program another worker is compiling is that compile's (`compiled`): the parallel
+    workers of a compile (`attempts`) share the one holder, and each program compiles once among them."""
 
     def __init__(self) -> None:
-        self.held: dict[Hashable, jax.stages.Compiled] = {}
+        self.held: dict[Hashable, Future[jax.stages.Compiled]] = {}
         self.lock = threading.Lock()
 
     @staticmethod
-    def key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> Hashable | None:
-        """`lowered`'s program under `options` for its target, None where it holds constants (its own)."""
+    def key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> Hashable:
+        """`lowered`'s program under `options` for its target."""
         from dew.nn.kernels.options import program_key
 
-        if lowered._lowering.const_args:
-            return None
         placed = tuple((device.platform, device.device_kind, device.id, id(device.client))
                        for device in target_devices(lowered) or ())
         return program_key(lowered), str(Said(options)), placed
 
-    def get(self, key: Hashable) -> jax.stages.Compiled | None:
+    def compiled(self, key: Hashable, compile: Callable[[], jax.stages.Compiled]) -> jax.stages.Compiled:
+        """The executable of the program `key` names: the one compiled or compiling already, its result or
+        its exception, or `compile`'s, reserved before it runs so no other worker compiles it beside; a
+        compile refused is not held, so a later call compiles it afresh."""
         with self.lock:
-            return self.held.get(key)
-
-    def keep(self, key: Hashable, compiled: jax.stages.Compiled) -> None:
-        with self.lock:
-            self.held.setdefault(key, compiled)
+            pending = self.held.get(key)
+            mine = pending is None
+            if mine:
+                pending = self.held[key] = Future()
+        if not mine:
+            return pending.result()
+        try:
+            compiled = compile()
+        except BaseException as refused:
+            with self.lock:
+                self.held.pop(key, None)
+            pending.set_exception(refused)
+            raise
+        pending.set_result(compiled)
+        return compiled
 
     def released(self) -> None:
         with self.lock:
