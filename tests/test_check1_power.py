@@ -48,9 +48,9 @@ PLACEMENTS = 3
 """The draws each fault is planted on, each a fixed generator's (a site's index and the placement), so the
 counts are the same every run."""
 
-TWO_STAGES = {(10.0, 0.1): 29, (3.0, 0.2): 39}
+TWO_STAGES = {(10.0, 0.1): 29, (3.0, 0.2): 37}
 """The faulted sites check 1's two stages passed of this fixture's, each fault at its PLACEMENTS placements
-(by placement 11, 9, 9 and 10, 15, 14): every leaf passing at the declared seeds (`parity._judgement` at
+(by placement 11, 9, 9 and 10, 15, 12): every leaf passing at the declared seeds (`parity._judgement` at
 check 1's tails), or else over (1 + REDRAW) times as many, the typical-draw rule allowed there, as the gate's
 `_staged` judged before sequential check 1. Recorded, not judged again: the two stages' bootstrap took 1,250
 of the test's 1,650 s, past the fifteen-minute rule."""
