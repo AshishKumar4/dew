@@ -562,7 +562,9 @@ class StackWatch:
     def __init__(self, processes: Sequence[Process]):
         self.processes = processes
         self.readers: dict[int, int] = {}
-        self.asked = threading.Event()
+        self.stuck = False
+        """Whether a rank's line said the pool may be stuck, its readers asked: under `lock` with `readers`,
+        so each reader is asked once, by the stuck line where it was ready before it, else as it says so."""
         self.lock = threading.Lock()
 
     def line(self, rank: int, text: str) -> None:
@@ -572,18 +574,20 @@ class StackWatch:
             if reader.isdigit():
                 with self.lock:
                     self.readers[rank] = int(reader)
+                    late = self.stuck
                 # A reader ready only after the pool's stuck line (a rank's own, its reader still starting)
                 # is asked as it says so.
-                if self.asked.is_set():
+                if late:
                     threading.Thread(target=self.ask, args=(self.processes[rank], int(reader)),
                                      daemon=True).start()
             return
-        if STUCK in text and not self.asked.is_set():
-            self.asked.set()
+        if STUCK in text:
+            with self.lock:
+                if self.stuck:
+                    return
+                self.stuck, readers = True, dict(self.readers)
             emit(f"rank {rank}'s XLA waits on a device thread and may be stuck: asking every rank for its "
                  "stacks")
-            with self.lock:
-                readers = dict(self.readers)
             silent = [process.rank for process in self.processes if process.rank not in readers]
             if silent:
                 emit(f"ranks {silent} have said no reader of their stacks yet; each is asked as it says one")
