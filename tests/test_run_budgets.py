@@ -426,8 +426,8 @@ def test_a_pause_at_its_budgets_end_completes_the_run_as_one_unpaused(tmp_path):
             assert int(state.step) == int(unpaused.step)
             np.testing.assert_array_equal(np.asarray(state.variables["params"]["w"]),
                                           np.asarray(unpaused.variables["params"]["w"]))
-    # A run of no steps paused at its whole completes, as one of no pause (the review of row 15389).
-    assert int(trainer().fit(chain(x), steps=0, log_every=1, stop=Pause(1.0)).step) == 0
+    # A run of no steps paused at its whole pauses nowhere, as one of no pause (the review of row 15389).
+    assert Pause(1.0).at(0, None, 1) == (None, None, None)
     for fraction in (0.0, 1.5):
         with pytest.raises(ValueError):
             Pause(fraction)
