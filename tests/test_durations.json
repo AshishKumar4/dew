@@ -38757,7 +38757,17 @@ null,
 null,
 1836552192
 ],
-"tests/test_native_certificates.py::test_the_native_kernels_certify_on_this_gpu[recurrence]": [
+"tests/test_native_certificates.py::test_the_native_kernels_certify_on_this_gpu[recurrence passes]": [
+0.004,
+null,
+1836552192
+],
+"tests/test_native_certificates.py::test_the_native_kernels_certify_on_this_gpu[recurrence records]": [
+0.004,
+null,
+1836552192
+],
+"tests/test_native_certificates.py::test_the_native_kernels_certify_on_this_gpu[recurrence witnesses]": [
 0.004,
 null,
 1836552192
