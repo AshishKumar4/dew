@@ -326,6 +326,9 @@ class DecisionRunConfig(DecoderRunConfig):
         among them (`SourceReference.pinned`), so its record names the commit it read."""
         from dew.interop.sources import SourceReference
 
+        if (own := self.resumed_own()) is not None:
+            # A resume rebuilds from its own step, its source read nowhere, pinned as its record names it.
+            return super().pinned().pinned_as_resumed(own, "source.step", "revision")
         run = super().pinned().with_pinned_run(self.pretrained)
         revision = SourceReference(self.pretrained, self.revision, self.subfolder).pinned().revision
         return run if revision == self.revision else dataclasses.replace(run, revision=revision)
@@ -380,6 +383,13 @@ class DecisionRunConfig(DecoderRunConfig):
         dtype = self.compute_dtype()
         budgets = self._row_fields()
         self._refuse_unread_context()
+        own = self.resumed_own()
+        if own is not None:
+            # Resumed, the run trains the model and task its own step declares, its tokenizer the copy it
+            # holds: its source neither read nor exported (row 15383).
+            return self._prepared(self.objective.build(
+                backbone=Decide.resumed(own, dtype), **self.exit_settings(),
+                context_trained=self.context_text_trained), release=False, assumed=frozenset())
         derived: dict[str, object] = dict(self._context_derived(dtype))
         from dew.decision.slot_source import reads_blocks
         from dew.decision.sources import PretrainedDecision
@@ -429,6 +439,11 @@ class DecisionRunConfig(DecoderRunConfig):
         else:
             derived.update(self._fresh_head(start, blocked, budgets))
         objective = self.objective.build(backbone=start, **derived, **self.exit_settings())
+        return self._prepared(objective, release=release, assumed=assumed)
+
+    def _prepared(self, objective, *, release: bool, assumed: frozenset[str]) -> Prepared:
+        """The run over `objective`, its data compiled and summarized, scored on its held-out rows, which
+        calibrate it after it trains (`build_run`): `release` and `assumed` as its capacities read them."""
         assert isinstance(objective, DecisionObjective), "a decision run's objective is a DecisionObjective"
         summary: dict[str, object] = {"pretrained": self.pretrained,
                                       "capacities": self._capacities(objective, release, assumed)}
