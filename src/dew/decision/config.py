@@ -324,9 +324,9 @@ class DecisionRunConfig(DecoderRunConfig):
         among them (`SourceReference.pinned`), so its record names the commit it read."""
         from dew.interop.sources import SourceReference
 
-        if self.resumed_own() is not None:
-            # A resume rebuilds from its own step, its source read nowhere, as its record names it.
-            return super().pinned()
+        if (own := self.resumed_own()) is not None:
+            # A resume rebuilds from its own step, its source read nowhere, pinned as its record names it.
+            return super().pinned().pinned_as_resumed(own, "source.step", "revision")
         run = super().pinned().with_pinned_run(self.pretrained)
         revision = SourceReference(self.pretrained, self.revision, self.subfolder).pinned().revision
         return run if revision == self.revision else dataclasses.replace(run, revision=revision)
