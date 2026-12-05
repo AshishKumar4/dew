@@ -848,9 +848,12 @@ FLOWS = {
           for g in GENERATIONS),
         *(cell(subnormal_operands_certify_natively_at_their_formats_least_normal, d, k, g)
           for d, k, g in SUBNORMAL_CELLS)],
-    "recurrence": lambda: [
-        *(cell(the_recurrence_templates_records_certify_natively_a_step_at_a_time, g, r)
-          for g in GENERATIONS for r in rw.REGIMES),
+    # The recurrence's cells three flows: together they outlasted a prepare's group cap on sm90 (564 to 667 s
+    # a train, then past the cap's 794 s at main 44d36fe6a06, its task 1524 interrupted with no report).
+    "recurrence records": lambda: [
+        cell(the_recurrence_templates_records_certify_natively_a_step_at_a_time, g, r)
+        for g in GENERATIONS for r in rw.REGIMES],
+    "recurrence witnesses": lambda: [
         *(cell(the_recurrence_step_witness_refuses_a_dropped_carry_and_a_state_rounded_to_bf16_natively, g)
           for g in GENERATIONS),
         *(cell(the_recurrence_witness_refuses_rounded_cumulative_sums_and_an_off_by_one_boundary, g)
@@ -858,7 +861,8 @@ FLOWS = {
         *(cell(the_recurrence_witness_holds_a_decay_a_key_dimension_natively, g, w) for g in GENERATIONS
           for w in (64, 128)),
         *(cell(the_recurrence_witness_holds_a_write_gate_on_the_keys_side_natively, g) for g in GENERATIONS),
-        *(cell(the_recurrence_witness_holds_values_passed_in_parts_natively, g) for g in GENERATIONS),
+        *(cell(the_recurrence_witness_holds_values_passed_in_parts_natively, g) for g in GENERATIONS)],
+    "recurrence passes": lambda: [
         *(cell(the_recurrence_witness_holds_the_inference_forward_natively, g) for g in GENERATIONS),
         *(cell(the_recurrence_witness_holds_the_delta_rules_fast_backward_natively, g) for g in GENERATIONS),
         *(cell(the_recurrence_witness_holds_a_decay_a_key_dimensions_fast_backward_natively, g, heads)
