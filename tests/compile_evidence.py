@@ -12,15 +12,12 @@ or one that cannot reach it, assembles.
 """
 
 import base64
-import contextlib
 import functools
 import hashlib
 import json
 import os
 import re
 import subprocess
-import sys
-import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -41,47 +38,31 @@ WRITE_TOKEN, READ_TOKEN = "DEW_XLA_CACHE_TOKEN", "DEW_XLA_CACHE_READ_TOKEN"
 """The test cache's tokens: a run that may write keeps what it makes; one that may only read reads."""
 
 
-# Only compile artifacts use this spool. Result epochs, verdicts, and required evidence keep their own
-# publication rules. Within a task an immutable key can be sealed by any compiler thread or child.
-class Publications:
-    def __init__(self):
-        self.queued = 0
-        self.skipped = 0
+# Optional compile artifacts are performance hints. A down store must not apply the authoritative
+# result writer's per-key backoff to hundreds of kernels. Bound waits across the entire pytest process.
+class WriteBudget:
+    def __init__(self, seconds: float):
+        self.remaining = seconds
         self.lock = threading.Lock()
 
     def put(self, key: str, token: str, body: bytes) -> None:
+        # Do not wait for an optional publication by another compiler thread.
+        if not self.lock.acquire(blocking=False):
+            return
         try:
-            artifacts = os.environ.get("ARMADA_ARTIFACTS")
-            owned_store = os.environ.get("DEW_COMPILE_OUTBOX_STORE")
-            if artifacts and owned_store and owned_store == os.environ.get("DEW_XLA_CACHE_URL"):
-                target = Path(artifacts, "compile-cache-outbox", key)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".new-", delete=False) as tmp:
-                    staged = Path(tmp.name)
-                    try:
-                        tmp.write(body)
-                        tmp.flush()
-                        os.fsync(tmp.fileno())
-                        # The identical content key may already have a sealed publication.
-                        with contextlib.suppress(FileExistsError):
-                            os.link(staged, target)
-                    finally:
-                        staged.unlink(missing_ok=True)
-            else:
-                # A non-fleet tool has no agent/outbox. One bounded request, never a cross-kernel circuit.
-                ok = records.written(key, token, body, tries=1, until=time.monotonic() + 1)
-                if not ok:
-                    raise OSError("optional store unavailable")
-        except (OSError, ValueError, records.Unread) as error:
-            with self.lock:
-                self.skipped += 1
-            print(f"optional compile evidence not queued: {error}", file=sys.stderr)
-        else:
-            with self.lock:
-                self.queued += 1
+            if self.remaining <= 0:
+                return
+            start = time.monotonic()
+            try:
+                kept = records.written(key, token, body, tries=1, until=start + min(1.0, self.remaining))
+            except (OSError, ValueError, records.Unread):
+                kept = False
+            self.remaining = max(0.0, self.remaining - (time.monotonic() - start)) if kept else 0.0
+        finally:
+            self.lock.release()
 
 
-WRITES = Publications()
+WRITES = WriteBudget(5.0)
 
 
 class Evidence(NamedTuple):

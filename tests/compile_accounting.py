@@ -137,9 +137,6 @@ class CompileAccounting:
         hits, misses, unstorable = (stored.get(k, 0) for k in ("hit", "miss", "unstorable"))
         result.update(derivation_hits=hits, derivation_misses=misses, derivation_unstorable=unstorable)
         print(f"derivation store: {hits} hits, {misses} misses, {unstorable} unstorable", flush=True)
-        writer = sys.modules.get("compile_evidence")
-        result.update(optional_compile_writes_queued=writer.WRITES.queued if writer else 0,
-                      optional_compile_writes_skipped=writer.WRITES.skipped if writer else 0)
         pending = self.path.with_suffix(".tmp")
         pending.write_text(json.dumps(result))
         pending.replace(self.path)
