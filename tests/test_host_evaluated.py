@@ -115,3 +115,28 @@ def test_an_arrays_constants_evaluate_on_the_host_as_jax_computes_them_compiling
             assert not [program for program in compiles.programs if program.kind == "compiled"], primitive
             assert np.asarray(made).dtype == np.asarray(expected).dtype, (primitive, dtype)
             np.testing.assert_array_equal(made, expected, err_msg=f"{primitive} {dtype}")
+
+
+REFUSED_UNREAD = """
+import jax, jax.numpy as jnp
+from jax import lax
+from dew.nn import programs
+# A float operand, and an integer one past the fold's entries, on the only device: each the fold refuses.
+for operand in (jnp.ones(8, jnp.float32), jnp.ones(programs.FOLDED_ELEMENTS + 1, jnp.int32)):
+    with jax.transfer_guard_device_to_host("disallow"):
+        (made,) = programs.host_evaluated(lax.add_p, (operand, operand), {})
+    assert made.devices() == operand.devices(), made.devices()
+"""
+
+
+def an_operand_the_fold_refuses_is_never_read_to_the_host():
+    """On a host whose one device is a GPU (`JAX_PLATFORMS=cuda`, `on_host`'s device the GPU), an
+    operand the array fold refuses (a float, an integer array past FOLDED_ELEMENTS) is bound on the GPU as
+    it lies, never read back to the host (the fold decides from its types first; the 06:00 audit's #14:
+    each was copied and synchronized, then refused): no device-to-host transfer, which JAX's guard refuses."""
+    import os
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-c", REFUSED_UNREAD], env={**os.environ, "JAX_PLATFORMS": "cuda"},
+                   check=True, timeout=600)

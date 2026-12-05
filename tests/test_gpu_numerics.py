@@ -30,6 +30,7 @@ import test_chunked_cross_entropy as chunked_cross_entropy
 import test_float64_terms as float64_terms_tests
 import test_fp8_base as fp8_base
 import test_guidance as guidance_tests
+import test_host_evaluated as host_evaluated
 import test_lowering as lowering
 import test_moe_precision as moe_precision
 import test_no_contract as no_contract
@@ -95,6 +96,9 @@ def numerics_cells(tmp_path_factory) -> list[Cell]:
                lambda kind=kind: audio.encoder_compiles_on_gpu_with_the_mask_built_in_the_same_jit(
                    audio.audio_on_host(kind)), native={"compile": f"the {kind} encoder's mask in its jit"})
           for kind in ("gemma3n", "gemma4")),
+        Cell("an operand the host's constant fold refuses is never read back from its GPU",
+             host_evaluated.an_operand_the_fold_refuses_is_never_read_to_the_host, fault=OWN,
+             at_run="a fresh process whose one device is its GPU"),
         Cell("a GPU reports its block and multiprocessors whether or not a row names it",
              lowering.a_gpu_reports_its_block_and_multiprocessors_whether_or_not_a_row_names_it, fault=OWN,
              at_run="its GPU's own facts, which a compile-only device does not report"),

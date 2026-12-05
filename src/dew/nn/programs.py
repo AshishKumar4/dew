@@ -819,8 +819,10 @@ def _array_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Arra
     (`_cast`). The output is placed as the bind places it, an uncommitted array on that device, so a program
     reading it reads what the bind gave (an attention mask's constants the algebra's normal form folds, row
     15369); a kernel's scalar fold keeps its own table (`SCALAR_FOLDED`, `emission`). None for a primitive
-    or dtype outside the rules, a weak output, a larger array
-    or an operand of another device, which `host_evaluated` binds."""
+    or dtype outside the rules, a weak output, a larger array or an operand of another device, which
+    `host_evaluated` binds: decided from the operands' types and the output's before any operand is read,
+    so an array the fold refuses is never copied to the host (the 06:00 audit's #14: on a GPU-only host,
+    `on_host`'s device a GPU, a float or oversized operand was read back and synchronized, then refused)."""
     host = _host_device()
     if any(isinstance(value, Tracer) or (isinstance(value, jax.Array) and value.devices() != {host})
            for value in operands):
@@ -828,16 +830,16 @@ def _array_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Arra
     if primitive is jax.lax.iota_p:
         with meshless():
             out = jax.lax.iota_p.abstract_eval(**params)[0]
-        held = []
     elif primitive in SCALAR_FOLDED or (primitive is jax.lax.select_n_p and types[0].dtype == np.bool_):
-        held = [np.asarray(value, kind.dtype) for value, kind in zip(operands, types, strict=True)]
         with meshless():
             out, _ = primitive.abstract_eval(*types, **params)
     else:
         return None
     if (not _integral(out.dtype) or out.weak_type or math.prod(out.shape) > FOLDED_ELEMENTS
-            or not all(_integral(value.dtype) for value in held)):
+            or not all(_integral(kind.dtype) for kind in types)):
         return None
+    held = [] if primitive is jax.lax.iota_p else [np.asarray(value, kind.dtype)
+                                                    for value, kind in zip(operands, types, strict=True)]
     if primitive is jax.lax.iota_p:
         dimension = params["dimension"]
         made = np.broadcast_to(_cast(np.arange(out.shape[dimension]).reshape(
