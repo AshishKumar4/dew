@@ -366,7 +366,8 @@ def site_records(python: str, name: str, test: str) -> list[dict]:
 
 def site_costs(python: str, name: str, test: str) -> dict[str, float]:
     """A judge's timings of its site's map tasks (`costs.timed`), from their records (`site_records`), an
-    earlier run's told rate kept (`costs.kept_told`); nothing where its inputs hold none of the site's."""
+    earlier run's told rate and cold rate kept (`costs.kept_told`, `costs.kept_cold`); nothing where its
+    inputs hold none of the site's."""
     held = ci.run_keys.sites(name)
     if test not in held:
         return {}
@@ -374,8 +375,9 @@ def site_costs(python: str, name: str, test: str) -> dict[str, float]:
     records = [ci.costs.Drawn(**{word: record[word] for word in ci.costs.Drawn.__annotations__
                                  if word in record}) for record in site_records(python, name, test)]
     task = ci.run_keys.site_task(python, name, test)
-    files = ci.run_keys.armada_dir("ARMADA_FILES", ci.costs.FILES)
-    return ci.costs.kept_told(task, ci.costs.timed(task, records, held[test].units), ci.costs.planned(files))
+    before = ci.costs.planned(ci.run_keys.armada_dir("ARMADA_FILES", ci.costs.FILES))
+    found = ci.costs.timed(task, records, held[test].units)
+    return ci.costs.kept_cold(task, ci.costs.kept_told(task, found, before), before)
 
 
 def site_classes(python: str, name: str, test: str) -> list[str]:
