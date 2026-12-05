@@ -23,6 +23,8 @@ SCRIPT = textwrap.dedent('''
     handler = logging.StreamHandler(io.StringIO())
     logging.getLogger("jax._src.pallas.mosaic_gpu").addHandler(handler)
     logging.getLogger("jax._src.pallas.mosaic_gpu").setLevel(logging.DEBUG)
+    from dew import _cache
+    _cache.persist_compilations()
     profile = cProfile.Profile()
     profile.enable()
     started = time.time()
