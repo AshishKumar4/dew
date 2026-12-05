@@ -1830,7 +1830,7 @@ def attempted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions |
               background: bool = False) -> Attempt:
     """`lowered` compiled once under `options`: XLA's compile alone, which reads and writes nothing of this
     process's but the executable it makes and the persistent compilation cache, so a thread of its own
-    runs it (`compiled_at_once`), `background` where no step waits on it (`compile_slots`); its kernels'
+    runs it (`compiled_at_once`), `background` where no step waits on it (`CompileSlots`); its kernels'
     binaries are read where it is kept (`settled`), in its caller's thread, as reading them walks the
     executable's MLIR (`binaries`), which two threads at once failed in (a Qwen3.5-4B step and its sampled
     step for a compile-only H100: `MLIRError: Failure while executing pass pipeline`)."""
