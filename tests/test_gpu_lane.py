@@ -112,7 +112,7 @@ def test_a_dry_prepares_row_is_red_for_each_cell_it_left_unprepared_that_mains_r
         greens = [graded(before, reused=reused)["exitCode"] for before in (set(cells), ci.prepares.BOOTSTRAP)]
         assert greens == [0, 0]
         unread = graded(ci.prepares.UNREAD, reused=reused)
-        assert (unread["exitCode"], unread["kind"]) == (1, ci.grading.STALE)
+        assert (unread["exitCode"], unread["kind"], unread["baseline_unread"]) == (1, ci.grading.STALE, True)
         assert graded(ci.prepares.UNREAD, reused=reused, records=[])["exitCode"] == 0
     assert graded(set(cells), code=1)["exitCode"] == 1
     assert graded(set(cells), code=1, kind=ci.grading.STALE)["kind"] == ci.grading.STALE
