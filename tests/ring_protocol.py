@@ -58,7 +58,7 @@ configuration."""
 import dataclasses
 import itertools
 from collections.abc import Callable, Iterator
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -1197,10 +1197,11 @@ def _trace_list(trace) -> list:
     return out
 
 
-@dataclasses.dataclass(frozen=True)
-class _Barrier:
+class _Barrier(NamedTuple):
     """A barrier slot's state: its completed phases, the arrivals and transactions its current phase still
-    awaits, and the threads that arrived in it."""
+    awaits, and the threads that arrived in it. A tuple, which hashes, compares and builds in C: every
+    explored state's key holds each slot's (`_State.key`), where generated dataclass methods and the key's
+    sort took a third of the explorer's sampled time."""
 
     phases: int
     pending: int
@@ -1296,7 +1297,7 @@ class _State:
         self.tracked: tuple = tuple(frozenset() for _ in range(threads))
 
     def key(self):
-        return self.positions, tuple(sorted(self.barriers.items())), self.flight, self.tracked
+        return self.positions, frozenset(self.barriers.items()), self.flight, self.tracked
 
     def copy(self) -> "_State":
         made = _State.__new__(_State)
