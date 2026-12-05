@@ -698,21 +698,18 @@ def persist_compilations() -> None:
         keep_lowerings(jax.config.jax_compilation_cache_dir)
         return
     directory = default_compilation_cache_dir()
-    if (refused := _implicit_refused(directory)) is not None:
-        _log.warning("compiling with no persistent cache, so a restart compiles again: the cache at %s %s; "
-                     "name a directory every process writes (JAX_COMPILATION_CACHE_DIR, "
-                     "--trainer.compilation-cache-dir)", directory, refused)
-        return
-    enable_compilation_cache(directory)
+    if not _implicit_refused(directory):
+        enable_compilation_cache(directory)
 
 
 @functools.cache
-def _implicit_refused(directory: str) -> str | None:
-    """Why the pool keeps no executables in the cache it was named none (`directory`, `persist_compilations`),
-    None where it does, asked once a process and agreed by the pool: a process that cannot keep a file there
-    (a read-only home, row 15388: its error stopped a run's load and a task's), each probing apart before any
-    of JAX's settings move, or processes reading it as directories of their own (`seen_by_every_process`).
-    A directory a run or a caller names is theirs, and its error stops them (`enable_compilation_cache`)."""
+def _implicit_refused(directory: str) -> bool:
+    """Whether the pool keeps no executables in the cache it was named none (`directory`,
+    `persist_compilations`), asked once a process, agreed by the pool and said once where it keeps none: a
+    process that cannot keep a file where the cache keeps them (a read-only home, row 15388: its error stopped
+    a run's load and a task's; `_unwritable`), each probing apart before any of JAX's settings move, or
+    processes reading it as directories of their own (`seen_by_every_process`). A directory a run or a caller
+    names is theirs, and its error stops them (`enable_compilation_cache`)."""
     from dew._coordination import from_every_process, pool_size, seen_by_every_process
 
     # A process alone probes for itself, its backend unopened: XLA reads the flags `enable_compilation_cache`
@@ -722,20 +719,27 @@ def _implicit_refused(directory: str) -> str | None:
     failed = next(((rank, reason) for rank, reason in enumerate(reasons) if reason is not None), None)
     if failed is not None:
         rank, reason = failed
-        where = "" if alone else f" on process {rank}"
-        return f"is not writable{where} ({reason})"
-    if not alone and not all(seen_by_every_process(directory)):
-        return "is a directory of each process's own, which would compile a step on some and wait on others"
-    return None
+        refused = f"is not writable{'' if alone else f' on process {rank}'} ({reason})"
+    elif not alone and not all(seen_by_every_process(directory)):
+        refused = "is each process's own, which would compile a step on some and wait on others"
+    else:
+        return False
+    _log.warning("compiling with no persistent cache, so a restart compiles again: the cache at %s %s; "
+                 "name a directory every process writes (JAX_COMPILATION_CACHE_DIR, "
+                 "--trainer.compilation-cache-dir)", directory, refused)
+    return True
 
 
 def _unwritable(directory: str) -> str | None:
-    """Why this process cannot keep a file in `directory`, made where absent, None where it can: a file
-    written there and removed."""
+    """Why this process cannot keep a file in the cache at `directory` and the GPU picks beside it where it
+    keeps them (`autotune_dir`, as `enable_compilation_cache` makes it), each made where absent, None where it
+    can: a file written in each and removed."""
+    kept = (directory, *((autotune_dir(directory),) if keeps_picks() else ()))
     try:
-        os.makedirs(directory, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=directory, prefix=".dew-writable-"):
-            pass
+        for each in kept:
+            os.makedirs(each, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=each, prefix=".dew-writable-"):
+                pass
     except OSError as refused:
         return f"{type(refused).__name__}: {refused}"
     return None

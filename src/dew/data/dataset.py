@@ -387,11 +387,11 @@ class Host:
         cpus = cgroups.allowed_cpus() / share.processes if share.cpus is None else share.cpus
         for level in cgroups.levels(group, root):
             if (quota := cgroups.cpus(level)) is not None:
-                cpus = min(cpus, quota / share.bound.get(str(level), 1))
+                cpus = min(cpus, quota / share.bound.get(_pool.level_identity(level), 1))
         memory = psutil.virtual_memory().available / share.processes
         for level, limit in cgroups.memory_limits(root, membership):
             left = max(0, limit - (cgroups.memory_held(level) or 0))
-            memory = min(memory, left / share.bound.get(str(level), 1))
+            memory = min(memory, left / share.bound.get(_pool.level_identity(level), 1))
         return cls(max(1, int(cpus)), int(memory))
 
 

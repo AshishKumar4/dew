@@ -386,6 +386,22 @@ def _chain_label(chain: Dataset | None) -> str:
 
 
 
+def _launched_apart(record: dict[str, JSON]) -> dict[str, JSON]:
+    """A run's class record (`RunConfig.record`) as it is saved: its trainer's fields but those its launch
+    alone states (`TrainerConfig.LAUNCHED`), so a resume of it compiles its own step and finds the run where
+    it lies (rows 15382, 15386)."""
+    fields = record["fields"]
+    assert isinstance(fields, dict)
+    trainer = fields["trainer"]
+    assert isinstance(trainer, dict)
+    named = _records.class_record(trainer) is not None
+    inner = trainer.get("fields", {}) if named else trainer
+    assert isinstance(inner, dict)
+    held: dict[str, JSON] = {key: value for key, value in inner.items() if key not in TrainerConfig.LAUNCHED}
+    saved: dict[str, JSON] = {**trainer, "fields": held} if named else held
+    return {**record, "fields": {**fields, "trainer": saved}}
+
+
 def _chain_record(value: Dataset | Mapping[str, Dataset] | None) -> JSON:
     """The record of a chain field: a chain's record (`dew.data.records.encode`), `{"unrecorded":
     reason}` where the codec cannot describe it, `{"splits": [[name, record], ...]}` for named splits
@@ -866,19 +882,15 @@ class RunConfig:
 
         The file is the run's class record, its class's import path and its
         fields (`to_dict`), so `load` rebuilds the run as the class it is, but
-        for what its launch alone states (`TrainerConfig.saved`). The
+        for what its launch alone states (`TrainerConfig.LAUNCHED`). The
         path goes through `epath`, the same filesystem layer Orbax writes the
         checkpoints with, so a `gs://` run directory gets the record too.
         """
         path = epath.Path(directory)
         path.mkdir(parents=True, exist_ok=True)
         target = path / RUN_FILE
-        # What its launch alone states is not the run's (`TrainerConfig.saved`): a step compiled ahead, where
-        # the run was found.
-        trainer = self.trainer.saved()
-        saved = self if trainer == self.trainer else dataclasses.replace(self, trainer=trainer)
         # Whole or not at all: `load` reads it while a run is resumed.
-        write_atomically(target, json.dumps(saved.record(), indent=2, sort_keys=True))
+        write_atomically(target, json.dumps(_launched_apart(self.record()), indent=2, sort_keys=True))
         # The record written is the run's whole account from here on: an intermediate Dew's mark beside
         # it, read where this run was loaded (`load`), is decided and read no more.
         (path / MASKED_DECAY_MARK).unlink(missing_ok=True)
@@ -1088,14 +1100,13 @@ class RunConfig:
         which resumes and writes there (`TrainerConfig.location`, row 15382: it resumed from the directory
         its record named, or started afresh where that was gone); else as it is, a record saved apart from
         its run (a recipe's) writing where it names. A run loaded in Python writes where its trainer names,
-        a fork's own destination among them. Its steps are read by name alone (Orbax's step directories), no
-        checkpoint opened: a run is read before its pool of processes is joined."""
-        trainer, held = self.trainer, epath.Path(directory)
-        if trainer.name is None or not held.is_dir():
+        a fork's own destination among them. Its steps are its committed ones (`Checkpoints.committed`), read
+        without opening a checkpoint: a run is read before its pool of processes is joined."""
+        trainer = self.trainer
+        if trainer.name is None or not epath.Path(directory).is_dir():
             return self
         here = str(location(directory))
-        if here == str(location(trainer.directory(trainer.name))) or not any(
-                entry.name.isdigit() for entry in held.iterdir()):
+        if here == str(location(trainer.directory(trainer.name))) or not Checkpoints(here).committed():
             return self
         return dataclasses.replace(self, trainer=dataclasses.replace(
             trainer, location=Located(trainer.name, trainer.checkpoint_dir, here)))
