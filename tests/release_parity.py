@@ -123,8 +123,10 @@ def assert_answers_as_its_engine(parity: ReleaseParity, scratch: Path) -> None:
                                        task.processor.image_text()))
             rows.extend(task.layout.rows(task.tokenizer, task.specials, request["state"], questions,
                                          media=shown[-1].tokens if shown else ()))
+        # Laid at the engine's padded width, as every token field below reads it: a release served over one
+        # state (`shared_for`) lays its rows' documents per token too, which the backbone reads beside them.
         laid = DecisionInputs.collate(rows, task.specials.pad, questions=options.shape[1],
-                                      options=options.shape[2])
+                                      options=options.shape[2], width=held["tokens"].shape[1])
         mask = np.arange(held["tokens"].shape[1])[None] < held["lengths"][:, None]
         # A release read in blocks numbers them as its engine did; one read whole leaves its engine's
         # numbering unread.
