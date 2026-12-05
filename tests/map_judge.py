@@ -107,7 +107,10 @@ def record_units(label: str, payload: Callable[[int, int], object], upto: int | 
     process's start to its units (`before`: its imports, collection, the site's setup and compiles) and those
     its units took (`draws`), so a run's map tasks say what each paid
     before any draw (Main, 2026-11-02: the map task's fixed cost measured before it is cut), the CPU class
-    it ran on (`host`: the plan reports how much longer a slower class takes, `costs.slowest`), and the
+    it ran on (`host`: the plan reports how much longer a slower class takes, `costs.slowest`), the
+    algebra's stored derivations its units read and derived afresh (`stored_hits`, `stored_misses`,
+    `_stored`: the plan cuts a site whose draws read the store past its declared count only by what they
+    cost cold, `costs.Cost.cold`), and the
     seconds of each named phase within its units' (`phases`, read once they are done): what a task pays
     once inside its draws, whatever it draws, which the plan counts with its setup (a check-1 site's
     `first` draw with the compiles within it, and its `weighing`; tools/armada/costs.py's `timed`). Each
@@ -130,20 +133,31 @@ def record_units(label: str, payload: Callable[[int, int], object], upto: int | 
     site = site_id(label)
     # The process's start is on the wall clock; the draws' seconds on one that only moves forward.
     began, drawing = time.time(), time.perf_counter()
+    looked = _stored()
     found = payload(start, stop)
+    hits, misses = (after - before for after, before in zip(_stored(), looked, strict=True))
     # Beside its own units, the plan's span its task draws (DRAWS), which a weighed check's units sit past.
     task_start, task_stop = (int(part) for part in span.split(":"))
     # The CPU class its units were drawn on (`host`), which its judge says of the draws it pooled (ci.py's
     # `site_classes`): a check-1 verdict is its draws' class's, never its judge's own host's.
     seconds = {"site": site, "start": start, "stop": stop, "task_start": task_start, "task_stop": task_stop,
                "draws": time.perf_counter() - drawing, "before": began - psutil.Process().create_time(),
-               "host": HOST.cpu_class(), **(phases() if phases else {})}
+               "host": HOST.cpu_class(), "stored_hits": hits, "stored_misses": misses,
+               **(phases() if phases else {})}
     path = Path(records) / f"{_file(site)}.{start}-{stop}.pkl"
     path.parent.mkdir(parents=True, exist_ok=True)
     _published(path.with_suffix(".seconds.json"), json.dumps(seconds).encode())
     _published(path, pickle.dumps({"site": site, "start": start, "stop": stop, "commit": commit(),
                                    "payload": found}))
     return True
+
+
+def _stored() -> tuple[int, int]:
+    """The algebra's stored derivations this process read and derived afresh so far
+    (`dew.algebra.records.stored`'s hits and misses); none where it looked up none (the algebra unloaded)."""
+    algebra = sys.modules.get("dew.algebra.records")
+    counted = algebra.stored() if algebra is not None else {}
+    return counted.get("hit", 0), counted.get("miss", 0)
 
 
 def sharded[P](label: str, payload: Callable[[int, int], P], units: int | None = None, *,
