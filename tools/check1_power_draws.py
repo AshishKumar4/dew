@@ -36,7 +36,7 @@ def recorded(records: Path, tasks: list) -> tuple[int, int, np.ndarray, np.ndarr
     """The first site its tasks' manifests name (`manifested`: its test, then its label): its verdict's
     declared seeds and its first reference's power, and that reference's Dew and reference log squared errors
     (`_Draws.mine`, `.theirs`, seed by leaf) joined from seed 0 over that site's own records (`record_units`:
-    its test and label its record's site); None where its tasks kept none."""
+    its test and label its record's site); None where its tasks kept none from seed 0."""
     verdicts, parts = {}, {}
     for _, _, index in sorted(tasks):
         for path in sorted(glob.glob(str(records / str(index) / "*.pkl"))):
@@ -58,6 +58,9 @@ def recorded(records: Path, tasks: list) -> tuple[int, int, np.ndarray, np.ndarr
             break
         joined = draws if joined is None else joined.joined(draws)
         reach = stop
+    if joined is None:
+        # Its records draw none from seed 0.
+        return None
     return int(verdict.seeds), int(verdict.powers[0]), np.asarray(joined.mine), np.asarray(joined.theirs)
 
 
