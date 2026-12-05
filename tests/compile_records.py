@@ -5,7 +5,8 @@ XLA's compile, certification's of each launch alone 48 s of it).
 A compile record is what a compile-only client's compile of one lowered program yields that a gate reads, as
 the compiler states it: its executable's thunks (each kernel's binary in its custom call's state, which
 every reader decodes afresh each run, `assembled.carried_entries`), the PTX Mosaic printed as it compiled
-them, and for a program its route. Each is a function of exactly what `key` digests, so it is kept
+them, and for a routed program its compiled module, which its route is read from (`kernel_compile._route`)
+each run. Each is a function of exactly what `key` digests, so it is kept
 in the shared test cache (tools/armada/records.py's store, beside compile_evidence's) by that digest:
 
 - the lowered program's text (`jax.stages.Lowered.as_text`), which holds every kernel's Mosaic module (its
@@ -36,7 +37,7 @@ import compile_evidence
 import jax
 import jaxlib
 
-SCHEMA = 2
+SCHEMA = 3
 """The form of a kept record's body: a change to it takes the next, so no reader reads another's."""
 PREFIX = f"{compile_evidence.records.CACHE_PREFIX}/compile-records/"
 """Where the test cache keeps compile records, beside compile evidence's."""
