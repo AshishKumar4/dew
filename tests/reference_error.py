@@ -1368,8 +1368,9 @@ def assert_as_exact(dew_fn, reference_fn, draw, label: str, *, seeds: int, truth
     ratio's bootstrap interval over them (widened to hold the ratio) lying wholly at or under PARITY, or
     no wider than PARITY. Check 1 judges a site at pre-declared looks (`parity_stages.looks`,
     `parity.staged_site`). Where `seeds` is 64 or fewer, they are its two stages: where every leaf passes
-    at the declared seeds the site passes, and where any does not (over PARITY, inconclusive, failing a row
-    or a value) it draws REDRAW times as many further seeds and every leaf is judged again over all of them.
+    at the declared seeds the site passes, and where any does not (over PARITY, inconclusive, failing a row)
+    it draws REDRAW times as many further seeds and every leaf is judged again over all of them; a value not
+    finite fails the site at whichever stage it is drawn, which no further seed undoes.
     Where `seeds` is larger, they run from 64 seeds, doubling, beside each multiple of `seeds` to (1 + REDRAW)
     times it, each spending an equal share of its budgets: the site stops where every leaf passes, its
     ratio over the look's seeds (before its last look by its interval wholly at or under PARITY) and its
