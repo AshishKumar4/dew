@@ -101,3 +101,14 @@ def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Calla
         return answer
 
     return read
+
+
+@traced_fact
+def configured(name: str) -> Hashable:
+    """JAX's setting `name` as the process holds it now (`jax.config`): the matmul precision a product
+    stating none multiplies at, whether arrays default to 64 bits. A fact a trace reads where what it makes
+    depends on the setting (a launch's derived config, `dew.nn.kernels.templates.base`), so a value made under
+    one holds under it alone."""
+    import jax
+
+    return getattr(jax.config, name)

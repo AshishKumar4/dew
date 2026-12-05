@@ -32,10 +32,23 @@ _DERIVED: collections.OrderedDict[Hashable, Held[Hashable]] = collections.Ordere
 `_cache.holding`), the least recently read first."""
 
 
+SETTINGS = ("jax_default_matmul_precision", "jax_enable_x64")
+"""JAX's settings a derivation reads (`dew._facts.configured`), which its key states (`derivation_contexts`):
+the precision an fp32 attention call's parts sum at, which refuses the Mosaic mainloop above the default,
+and x64, which refuses the GEMM kernels."""
+
+
+def derivation_contexts() -> tuple:
+    """The contexts a launch's derivation reads beside the launch (`_derived_once`): the run's numerics, its
+    algebra pass and its kernel choices (`dew._cache`), and JAX's settings it reads (`SETTINGS`)."""
+    return (_cache.NUMERICS.value, _cache.ALGEBRA.value, _cache.KERNEL_CHOICES.value,
+            *(_facts.configured(name) for name in SETTINGS))
+
+
 def _derived_once(derive: Callable) -> Callable:
     """A launch's `derived`, run once for what it reads: the call, the target and the configs its compiles
-    refused (`report.derivation_inputs`), and the run's numerics, its algebra pass and its kernel choices,
-    the contexts a derivation's forms and costs read (`dew._cache`); held through `_cache.holding`, the
+    refused (`report.derivation_inputs`), and the contexts its forms and costs read (`derivation_contexts`:
+    the run's numerics, algebra pass and kernel choices, JAX's settings); held through `_cache.holding`, the
     latest `DERIVATIONS_HELD`; every eligibility check
     and planner candidate after reads that once (row 4259: the GEMM's tile, derived at every check, took 36
     s of a Qwen3.5-4B step's compile_ahead). A start after reads it from the tuning store
@@ -43,7 +56,7 @@ def _derived_once(derive: Callable) -> Callable:
     @functools.wraps(derive)
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget):
         inputs = report.derivation_inputs(self, ba, target)
-        contexts = (_cache.NUMERICS.value, _cache.ALGEBRA.value, _cache.KERNEL_CHOICES.value)
+        contexts = derivation_contexts()
         return _cache.holding(_DERIVED, (derive, inputs, *contexts),
                               lambda: _kept_derivation(derive, self, ba, target, inputs, contexts),
                               DERIVATIONS_HELD)
@@ -62,21 +75,25 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
         return stored[0]
     with _facts.recording() as reads:
         config = derive(op, ba, target)
-    # Kept only where its key states every fact it read: none, or its own launch's refusals
-    # (`report.refusals_of`, keyed); another fact's answer (another launch's refusals, a wheel's presence)
-    # would hold it where that answer no longer does.
-    own = (f"{report.refusals_of.__module__}.{report.refusals_of.__qualname__}",
-           _facts.stated(((inputs[0],), {})))
-    if key is not None and all(read == own for read in reads):
+    # Kept only where its key states every fact it read: none, its own launch's refusals
+    # (`report.refusals_of`) or JAX's settings its contexts hold (`SETTINGS`); another fact's answer (another
+    # launch's refusals, a wheel's presence, another setting) would hold it where that answer no longer does.
+    stated = {_fact(report.refusals_of, inputs[0]), *(_fact(_facts.configured, name) for name in SETTINGS)}
+    if key is not None and all(read in stated for read in reads):
         tuning.store_choice(target.generation, key, (config,))
     return config
+
+
+def _fact(fact: Callable, *question) -> tuple[str, Hashable]:
+    """A declared fact's read of `question`, as a recording holds it (`dew._facts.traced_fact`)."""
+    return f"{fact.__module__}.{fact.__qualname__}", _facts.stated((question, {}))
 
 
 def _derivation_key(derive: Callable, op, ba: tokamax.BoundArguments, inputs: tuple, contexts: tuple
                     ) -> str | None:
     """What decides `derive`'s config for a stored derivation (`report.stored_key`): what its in-process
     holding keys on (`_derived_once`: the launch's identity, the whole target, the configs its compiles
-    refused, deterministic ops, the run's numerics, algebra pass and kernel choices) beside the template's
+    refused, deterministic ops and its contexts, `derivation_contexts`) beside the template's
     code and its hooks' (`op_provenance`) and the installation's seal. None where one of them has no JSON
     form (`tuning.encoded`) or the installation no seal."""
     identity, target, refusals, deterministic = inputs

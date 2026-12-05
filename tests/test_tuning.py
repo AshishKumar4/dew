@@ -752,10 +752,9 @@ def _derivation_call():
     from attention_matrix import _backward_op
     from kernel_matrix import covered
 
-    from dew import _cache
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import base, report
 
-    contexts = (_cache.NUMERICS.value, _cache.ALGEBRA.value, _cache.KERNEL_CHOICES.value)
+    contexts = base.derivation_contexts()
     for _, case in covered("attention"):
         with generation.assumed(case["generation"]):
             op, ba, target = _backward_op(case)
@@ -796,7 +795,7 @@ def test_a_launchs_derived_config_is_read_from_the_store_a_start_before_kept(tmp
         tuning._CHOICES.clear()
         again = base._kept_derivation(counted, op, ba, target, inputs, contexts)
         assert first is not None and again == first and len(calls) == 1, (first, again, calls)
-        chosen = (*contexts[:2], (("attention", "xla"),))
+        chosen = (*contexts[:2], (("attention", "xla"),), *contexts[3:])
         base._kept_derivation(counted, op, ba, target, inputs, chosen)
     assert len(calls) == 2, calls
 
@@ -814,3 +813,29 @@ def test_a_derivation_reading_a_fact_its_key_omits_is_derived_each_start(tmp_pat
         tuning._CHOICES.clear()
         base._kept_derivation(counted, op, ba, target, inputs, contexts)
     assert len(calls) == 2, calls
+
+
+def test_a_derivation_kept_under_one_matmul_precision_answers_no_start_under_another(tmp_path):
+    """A launch's derivation reads JAX's matmul precision (an fp32 attention call's parts sum in the tensor
+    cores' accumulator, which refuses the Mosaic mainloop above the default), so a start under another
+    precision derives its own config, never the one kept under the first: a B200's fp32 forward kept under
+    the default answered a call under HIGHEST with a tcgen05 config its derivation refuses (row 15468)."""
+    from dew.nn.kernels.templates import attention as template, attention_mosaic, base
+
+    spans = template.spans(512, 512, 1, causal=True)
+    arrays = [jnp.zeros((1, 512, heads, 128), jnp.float32) for heads in (4, 2, 2)]
+    with generation.assumed("sm100"), tuning.verdicts_kept_in(str(tmp_path)):
+        op, args = attention_mosaic._forward_call(*arrays, spans, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL)
+        ba, target = op.bind(*args, residuals=template.Kept.NONE, interpret=False), generation.gpu_target()
+        with jax.default_matmul_precision("highest"):
+            exact = type(op).derived.__wrapped__(op, ba, target)
+        with jax.default_matmul_precision("default"):
+            kept = op.derived(ba, target)
+        # A start after: nothing this process holds of the store or its derivations.
+        base._DERIVED.clear()
+        tuning._CHOICES.clear()
+        with jax.default_matmul_precision("highest"):
+            again = op.derived(ba, target)
+    assert kept != exact, "the precision decides nothing here: the premise fails"
+    assert again == exact, (again, exact)
