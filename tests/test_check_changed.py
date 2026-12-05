@@ -38,7 +38,8 @@ def checkout(tmp_path: Path) -> Path:
     (root / ".python-version").write_text(version + "\n")
     (root / f".venv-{version}").symlink_to(sys.prefix, target_is_directory=True)
     # The scratch checkout exercises these gates independently; its ruff settings are intentionally default.
-    (root / "pyproject.toml").write_text('[tool.pyright]\nstubPath="stubs"\nextraPaths=["src", "tests", "tools"]\n')
+    pyright = '[tool.pyright]\nstubPath="stubs"\nextraPaths=["src", "tests", "tools"]\n'
+    (root / "pyproject.toml").write_text(pyright)
     (root / "tests/test_close.py").write_text(CLOSE)
     (root / "tools/tolerance_inventory.json").write_text(inventory(HELD))
     git(root, "init", "-q", "-b", "main")
