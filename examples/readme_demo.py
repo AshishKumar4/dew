@@ -28,6 +28,7 @@ from dew.objectives.lm import LMObjective, Perplexity
 from dew.objectives.rl import DPOObjective
 from dew.optim import Adam, OptimConfig
 from dew.sampling import Euler, Sampling, generate
+from dew.training import prepare_process
 
 
 @dataclass
@@ -145,5 +146,7 @@ def main(config: Config):
 
 
 if __name__ == "__main__":
+    # Before the first JAX computation, so the run holds 95% of each GPU (`dew.training.prepare_process`).
+    prepare_process()
     with kernels.use(attention="xla"):
         main(tyro.cli(Config))

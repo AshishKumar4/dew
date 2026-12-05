@@ -21,7 +21,7 @@ from dew.nn.backbones import SimpleDiT
 from dew.objectives.diffusion import DiffusionObjective
 from dew.optim import OptimConfig
 from dew.sampling import CFG, Heun
-from dew.training import Checkpoints, MeshSpec, Trainer
+from dew.training import Checkpoints, MeshSpec, Trainer, prepare_process
 
 
 @dataclass
@@ -88,4 +88,6 @@ def main(config: Config, data=None, inputs=None):
 
 
 if __name__ == "__main__":
+    # Before the first JAX computation, so the run holds 95% of each GPU (`dew.training.prepare_process`).
+    prepare_process()
     main(tyro.cli(Config))
