@@ -65,6 +65,31 @@ def dry_checkout(root: Path) -> None:
     (root / "tests/test_gpu_vae.py").write_text(VAE_FILE)
 
 
+def test_required_prepare_seals_its_baseline_and_pointer_locally_before_a_result_can_publish(
+        ci, tmp_path, monkeypatch, cache_worker):
+    from armada_support import commit
+
+    url, stored, requests = cache_worker
+    name, held = "3.12:tests/test_gpu_attention.py#11/14@prepare-sm90", "GenuineIntel-6-106"
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({name: 313.4}))
+    sha = commit(tmp_path, "required prepare source")
+    ci.run_keys.head_commit.cache_clear()
+    ran = {"exitCode": 0, "unprepared": ["a"], "unprepared_cells": [["test", "where", "why"]]}
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir(exist_ok=True)
+    monkeypatch.setenv("ARMADA_ARTIFACTS", str(artifacts))
+    monkeypatch.setenv("DEW_XLA_CACHE_URL", url)
+    monkeypatch.delenv("DEW_REQUIRED_OUTBOX_STORE", raising=False)
+    assert not ci.run_keys.baselined("3.12", name, held, ran)
+    monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", url)
+    assert ci.run_keys.baselined("3.12", name, held, ran, green="a" * 64)
+    sealed, = (artifacts / "required-baselines").glob("*.json")
+    request = json.loads(sealed.read_bytes())
+    assert request == {"key": ci.baseline_key(sha, "3.12", name, held),
+                       "baseline": {k: ran[k] for k in ("unprepared", "unprepared_cells")}, "green": "a" * 64}
+    assert not stored and not requests
+
+
 def test_a_dry_prepares_row_is_red_for_each_cell_it_left_unprepared_that_mains_run_did_not(ci):
     """A dry prepare's row (prepares.py's `graded`) is red where it left a cell unprepared that main's run of
     the row did not (its test and where in it: one deferred cell of a test is no mask for a sibling), its
