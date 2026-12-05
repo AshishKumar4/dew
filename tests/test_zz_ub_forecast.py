@@ -60,6 +60,37 @@ def test_forecast(caplog):
                             f"{time.perf_counter() - start:.1f}s")
         return run
 
+    from collections import Counter
+
+    from dew.training import live_buffers, memory
+
+    of = memory.LiveSet.of
+
+    def traced_of(executable, rows, *, profiled=False):
+        found = of(executable, rows, profiled=profiled)
+        read = live_buffers.assignment_of(executable)
+        if read is not None and len(said) < 400:
+            groups: Counter = Counter()
+            samples: dict = {}
+            for buffer in read.live():
+                if buffer.kind == "parameter":
+                    continue
+                scaled = any(dimension is not None and dimension & rows for dimension in buffer.dims)
+                unknown = any(dimension is None for dimension in buffer.dims)
+                key = (buffer.kind, "unknown" if unknown else "scaled" if scaled else "fixed",
+                       "stack" if buffer.stack is not None else "-", buffer.role or "-")
+                groups[key] += buffer.bytes
+                if key[2] == "fixed" or not scaled:
+                    samples.setdefault(key, []).append(buffer)
+            said.append(f"{at()} LIVE rows {sorted(rows)}: " + "; ".join(
+                f"{key} {size / GIB:.2f} GiB" for key, size in groups.most_common()))
+            for key, buffers in samples.items():
+                for buffer in sorted(buffers, key=lambda each: -each.bytes)[:4]:
+                    said.append(f"   {key} {buffer.bytes / GIB:.3f} {buffer.dtype}{list(buffer.shape)} "
+                                f"dims {buffer.dims} instr {buffer.instruction[:40]} op {buffer.op_name[-110:]}")
+        return found
+
+    memory.LiveSet.of = staticmethod(traced_of)
     planning.FitSearch.forecast = traced_forecast
     planning.FitSearch.lowering = timed("LOWERING", lowering)
     planning.FitSearch.measured = timed("MEASURED", measured)
@@ -91,5 +122,6 @@ def test_forecast(caplog):
     finally:
         planning.FitSearch.forecast, planning.FitSearch.lowering, planning.FitSearch.measured = (
             forecast, lowering, measured)
+        memory.LiveSet.of = staticmethod(of)
     searched = [f"SEARCHED {record.getMessage()[:300]}" for record in caplog.records if record.msg is planning.SEARCHED]
     raise AssertionError("\n".join([*said, *searched, f"SPENT {spent}"[:1500], f"ENDED {at()} {ended}"]))
