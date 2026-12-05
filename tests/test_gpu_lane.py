@@ -169,29 +169,40 @@ def test_a_dry_prepares_groups_are_its_tests_by_count_in_its_task_and_its_key(
     assert (found, row["seconds"], set(row["timings"].values())) == ([], 0.0, {0.0})
 
 
-def test_a_dry_prepare_is_cut_so_no_group_passes_its_cap_by_the_walls_its_groups_took(ci):
-    """A dry prepare's groups hold their measured work within its cap, the owner's 15-minute wall less the
-    process's end (prepares.py's `budget`): a file's groups cut by count read each measured group's work as
-    spread over its tests, so a heavy group is cut as finely as it needs (train 1640: test_gpu_flows' eighth
-    group of 19, weighed 960 s, ran into a prepare clamped to 600 s and stopped at 519 s). A row near the
-    cap counts twice, as one stopped at it."""
-    cap = ci.prepares.budget(ci)
-    files = [("tests/test_gpu_flows_x.py", False, 19)]
-    walls = [300.0] * 7 + [960.0] + [300.0] * 11
+def test_collected_prepare_groups_run_each_real_variant_node_exactly_once(ci, tmp_path, monkeypatch):
+    import os
+    import subprocess
 
-    def planned(rows: list[float]) -> int:
-        found = ci.prepares.planned(files, lambda name, variant: rows, ci.VARIED, cap)
-        return len({group.partition(ci.VARIED)[0] for _, group in found})
+    interpreter(tmp_path, "3.12")
+    file = "tests/test_cpu_prepare_selection.py"
+    Path(file).write_text("import pytest\n"
+                          "@pytest.mark.gpu\n@pytest.mark.parametrize('i', range(3))\n"
+                          "def test_lane(i):\n    open('ran', 'a').write(f'normal{i}\\n')\n"
+                          "@pytest.mark.gpu\n@pytest.mark.users_process\ndef test_users():\n"
+                          "    open('ran', 'a').write('users\\n')\n"
+                          "def test_cpu():\n    raise AssertionError('not a GPU prepare')\n")
+    selected = ci.prepares.collected_variants("3.12", [file])
+    assert len(selected[file]["lane"]) == 3 and selected[file]["users"] == [file + "::test_users"]
+    env = {**os.environ, "DEW_SPLIT_EVENLY": "1", "PYTHONPATH": str(Path(ci.prepares.__file__).parent)}
+    for _, group, _ in ci.prepares.planned(selected, {}, "3.12", "@", 750):
+        cut, process = group.split("@")
+        subprocess.run([".venv-3.12/bin/python", "-m", "pytest", "-q", "-p", "split", "--ci-group=" + cut, file],
+                       env={**env, "DEW_TEST_USERS_ARITHMETIC": "1" if process.endswith("-users") else ""}, check=True)
+    assert sorted(Path("ran").read_text().splitlines()) == ["normal0", "normal1", "normal2", "users"]
 
-    count = planned(walls)
-    # Each group of `count` holds its share of each measured group's tests, its work spread over them.
-    shares = [sum(seconds * 19 * max(0.0, min((index + 1) / count, (each + 1) / 19)
-                                     - max(index / count, each / 19))
-                  for each, seconds in enumerate(walls)) for index in range(count)]
-    assert max(shares) <= cap
-    # Stopped past the cap's three quarters, the eighth group counts twice: cut finer still.
-    near, short = ([300.0] * 7 + [share * cap] + [300.0] * 11 for share in (0.8, 0.7))
-    assert planned(near) > planned(short)
+
+def test_prepare_packs_actual_nodes_per_variant_and_never_splits_an_overbound_node(ci):
+    file = "tests/test_gpu_flows_x.py"
+    lane = [f"{file}::test_v[{v}]" for v in (1, 2, 3, 4)]
+    user = [file + "::test_user"]
+    costs = {f"3.12:{file}#@prepare-sm90": dict(zip(lane[:3], (30, 900, 20), strict=True))}
+    found = ci.prepares.planned({file: {"lane": lane, "users": user}}, costs, "3.12", "@", 750)
+    selected = [(variant, ci.prepares.members_of(cut, user if variant.endswith("-users") else lane), weight)
+                for _, group, weight in found for cut, variant in [group.split("@")]]
+    assert selected == [("prepare-sm90", lane[:1], 30), ("prepare-sm90", lane[1:2], 900),
+                        ("prepare-sm90", lane[2:], 620), ("prepare-sm90-users", user, 600)]
+    with pytest.raises(ValueError, match="collection differs"):
+        ci.prepares.members_of(found[0][1].partition("@")[0], lane + [file + "::test_new"])
 
 
 def test_a_file_that_does_not_collect_is_its_own_red_row_and_the_lanes_other_files_run(
