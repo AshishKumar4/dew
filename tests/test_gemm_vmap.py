@@ -7,8 +7,10 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
+from jax.experimental.pallas import fuser
 
-from dew.nn.kernels import gemm, generation
+from dew.nn.kernels import fused_gemm, gemm, generation
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 
@@ -71,3 +73,35 @@ def test_a_vmap_over_rows_and_one_over_a_bias_call_the_hook_at_its_own_rows():
         nested = jax.vmap(jax.vmap(hooked, in_axes=(None, 0)), in_axes=(0, None))(x, bias)
         each = jnp.stack([jnp.stack([hooked(x[i], bias[j]) for j in range(3)]) for i in range(2)])
     np.testing.assert_array_equal(np.asarray(nested), np.asarray(each))
+
+
+@jax.custom_vjp
+def _reverse_only(acc):
+    """An identity epilogue that defines reverse mode alone: its pullback `acc * dy`, no forward mode."""
+    return acc
+
+
+_reverse_only.defvjp(lambda acc: (acc, acc), lambda acc, dy: (acc * dy,))
+
+
+@pytest.mark.parametrize(("route", "fused"), [("xla", False), ("mosaic", True)], ids=["portable", "fused"])
+def test_a_vmapped_products_reverse_only_epilogue_takes_its_own_pullback(route, fused):
+    """A batch of dense products whose epilogue defines reverse mode alone (a custom_vjp identity, its
+    pullback `acc * dy`), the gradient of their sum: each row's `(x w) w^T`, exactly (small integers), on
+    XLA's route and fused into the template's epilogue (`fuser.fuse`), where the batch traced its forward
+    derivative for its output's type and refused the hook (row 15230)."""
+    rng = np.random.default_rng(15230)
+    x = jnp.asarray(rng.integers(-2, 3, size=(3, 128, 64)), jnp.float32)
+    w = jnp.asarray(rng.integers(-2, 3, size=(64, 128)), jnp.float32)
+
+    def one(rows):
+        if fused:
+            return _reverse_only(fused_gemm.fusible_gemm(rows, w, interpret_on_cpu=True))
+        return gemm.gemm(rows, w, epilogue=Hook(_reverse_only), out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    mapped = jax.vmap(fuser.fuse(one) if fused else one)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul=route):
+        got = jax.grad(lambda x: jnp.sum(mapped(x)))(x)
+    weights = np.asarray(w, np.float64)
+    want = np.asarray(x, np.float64) @ weights @ weights.T
+    np.testing.assert_array_equal(np.asarray(got, np.float64), want)
