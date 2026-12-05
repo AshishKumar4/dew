@@ -2355,8 +2355,8 @@ def compile_pools(module: Module) -> Iterator[Finding]:
                                         if keyword.arg == "max_workers")]
             if any(compiles(work) for work in works) and not any(capped(width) for width in widths):
                 yield Finding(module.relative, pool.lineno, pool.col_offset + 1, "SLOP032",
-                              "a pool of compiles at a width of its own; take report.compile_threads() as "
-                              "its width, or compile through report.xla_compiled, which waits for a slot")
+                              "a pool of compiles at a width of its own; take compiling.compile_threads() as "
+                              "its width, or compile through compiling.xla_compiled, which waits for a slot")
 
 
 CONTRACT_RULES = (contracts, probes, names, imports, calls, authorities, waits, detections, compile_points,

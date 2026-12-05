@@ -1,8 +1,8 @@
 """What keys a program in JAX's persistent cache, as two processes compile it: a build where no GPU is visible
 and the run on the GPU it built for (rows 8372, 8299). Each process records every compile's key parts, as
-JAX's cache logs them, with the options Dew compiled it under (`report.xla_compiled`) and the file JAX dumped
-its text to (`JAX_DUMP_IR_TO`), each read on the thread that compiled it; a program the run missed the cache
-for is named with the parts no compile of its name in the build shares, and where it is the text or the
+JAX's cache logs them, with the options Dew compiled it under (`compiling.xla_compiled`) and the file JAX
+dumped its text to (`JAX_DUMP_IR_TO`), each read on the thread that compiled it; a program the run missed the
+cache for is named with the parts no compile of its name in the build shares, and where it is the text or the
 options, how they differ."""
 
 import logging
