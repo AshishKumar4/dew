@@ -446,9 +446,11 @@ class Decide(SavedRunTask, InItsForm):
     which a release of it names again; None for a task read from none."""
     derives_sharing: bool = field(default=True, repr=False, compare=False)
     """Whether the task states how a request's questions share a state where its layout states none
-    (`SegmentLayout.shared_for`), as a task built in code and one served from a release do (`of`); one a run
-    trains from a release, or read from a run, lays its rows out as they were declared (`released`,
-    `_recorded`), a layout that states none a question a row."""
+    (`SegmentLayout.shared_for`), as every task that serves does: one built in code, one served from a
+    release (`of`) and one read from a run (`_recorded`), so a run's task and its export answer alike; the
+    task a run trains from a release lays its rows out as the release declared them (`released`), a layout
+    that states none a question a row, and a run trained from any task reads its declared layout
+    (`declared`)."""
 
     sharing: tuple[int | None, int | None] | None = field(default=None, repr=False, compare=False)
     """The sharing (`SegmentLayout.shared_state`) the layout the task was given states, and the sharing the
@@ -577,17 +579,18 @@ class Decide(SavedRunTask, InItsForm):
         processor = None if settings.processor is None else load_processor(settings.processor, backbone)
         # Its passes pad to the options the run trained at, so a server compiles their programs up front.
         budget = Budget(options=settings.options)
-        # Its rows laid out as the run recorded them: a layout that states no sharing, from a run saved
-        # before rows shared a state (data plan version 12), a question a row as it trained. One
-        # that states its sharing, saved under such a plan, trained its rows in streams
-        # (`SegmentLayout.streamed`, which the plan's version states and no record holds) and is laid
-        # here as documents continuing the shared part: the same tokens at the same positions, each
-        # question reading the shared part and itself (with siblings, the questions before it), so the
-        # same function, each held to its questions' own rows.
+        # Its rows laid out as the run recorded them, served as any task serves (`derives_sharing`): a layout
+        # that states no sharing, from a run saved before rows shared a state (data plan version 12), trained
+        # a question a row and serves its questions over one copy of its state where its backbone and head
+        # read each as its own row (`shared_for`), as its export loaded serves them (`of`), the same function;
+        # its declared layout stays the run's (`declared`). One that states its sharing, saved under such a
+        # plan, trained its rows in streams (`SegmentLayout.streamed`, which the plan's version states and no
+        # record holds) and is laid here as documents continuing the shared part: the same tokens at the same
+        # positions, each question reading the shared part and itself (with siblings, the questions before
+        # it), so the same function, each held to its questions' own rows.
         tokenizer = tokenizer_for(settings.tokenizer, files=settings.tokenizer_files, held=directory)
         return cls(model, variables, settings.layout, tokenizer, settings.specials,
-                   name=str(epath.Path(directory).name), weights=weights, processor=processor, budget=budget,
-                   derives_sharing=False)
+                   name=str(epath.Path(directory).name), weights=weights, processor=processor, budget=budget)
 
     @classmethod
     def default_step(cls, directory: str) -> int | None:
