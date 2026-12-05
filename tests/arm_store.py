@@ -6,10 +6,9 @@ apart."""
 import contextlib
 import dataclasses
 import functools
-import itertools
 import os
 import warnings
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
 import jax
 import numpy as np
@@ -111,14 +110,14 @@ def _first_draws(draw, seeds: Iterable[int], label: str) -> list:
 
 
 def _compile_arms(store: CompiledTruths, arms: Mapping[str, tuple[Callable, bool]], draw, label: str, *,
-                  seeds: int, orders, compile: Callable, sizing: range = range(0),
-                  written: bool = False) -> None:
+                  firsts: Sequence, orders, compile: Callable, written: bool = False) -> None:
     """A site's `arms` (each a role's function and whether it is a reference, unrewritten) compiled ahead into
-    `store` at the shapes of every draw of its stages and each of its `orders`, and of every seed of `sizing`
-    where a qualification run sizes the site (`reference_error._qualified`, `reference_error._sizing_seeds`),
-    each traced as its run traces it, for the store's devices (`CompiledTruths.tracing`, in the arithmetic
-    arms run in, `summed_as_run`), and compiled as the gate compiles it (`_arm_compile`, by `compile`; as
-    written where `written`, its references' twins, held apart, `armed`): its run calls each draw's executable
+    `store` at the shapes of every draw of its stages and each of its `orders`, and of every sizing seed where
+    a qualification run sizes the site (`reference_error._qualified`, `reference_error._sizing_seeds`): their
+    first draws (`firsts`, `_first_draws`: its site's one walk of its draws), each traced as its run traces
+    it, for the store's devices (`CompiledTruths.tracing`, in the arithmetic arms run in, `summed_as_run`),
+    and compiled as the gate compiles it (`_arm_compile`, by `compile`; as written where `written`, its
+    references' twins, held apart, `armed`): its run calls each draw's executable
     (`_ahead_arm`), tracing, lowering and compiling none, its sizing too. An arm the gate runs as given, or
     one running Dew's own programs (`dew_programs`, a host loop), holds no program. A site its target's
     compile refuses (`report.CompiledOnDevice`: a convolution's algorithm, which its GPU picks) is written at
@@ -137,8 +136,7 @@ def _compile_arms(store: CompiledTruths, arms: Mapping[str, tuple[Callable, bool
         # prepare computes nothing on its host (bible §8), and its trace refuses an arm that cannot trace.
         _refuse_numpy_arms(draw, *(fn for _, fn, _ in named_arms.values()))
     inputs: dict[str, tuple] = {}
-    staged = itertools.chain(range(staged_units(seeds)), sizing)
-    for drawn in _first_draws(draw, staged, armed(label, written)):
+    for drawn in firsts:
         for ordered in (drawn,) if orders is None else orders(drawn):
             inputs.setdefault(named("arms", ordered), ordered)
     from dew.nn.kernels.selection import Unlowerable
@@ -490,9 +488,13 @@ def compile_site(store: CompiledTruths, dew_fn, reference_fn, draw, label: str, 
         truth = truth_fn if truth_fn is not None else reference_fn
         # One draw of each shapes' (`_first_draws`), widened to name its truth's program: widening is its
         # draw's shapes' alone, so the programs are the ones every draw widened would name, each the first
-        # draw of its shapes', with no float64 copy of every staged draw made.
+        # draw of its shapes', with no float64 copy of every staged draw made. The site's one walk of its
+        # stages' draws, its arms' too (`_compile_arms`): a draw's shapes are learned by making it on the host
+        # (NumPy's work runs whole under `jax.eval_shape`), so a walk an arm's pass made again drew every seed
+        # again (a Qwen3.5-4B MLP cell's three walks of forty draws, 348 of its prepare's 455 s).
+        firsts = _first_draws(draw, range(staged_units(seeds)), label)
         shaped = {}
-        for inputs in _first_draws(draw, range(staged_units(seeds)), label):
+        for inputs in firsts:
             shaped.setdefault(named("truth", widened(inputs)), inputs)
 
         # The algebra's switch and the kernels' report read where a site prepares, never at load: a test of
@@ -521,19 +523,20 @@ def compile_site(store: CompiledTruths, dew_fn, reference_fn, draw, label: str, 
                 # (`truths_ahead.running`); the choice moves a float64 truth by float64's rounding alone
                 # (row 8576).
                 store.compile_site(label, programs, held, at_run=str(refused))
-        # A qualification run sizes a plain site first (`_qualified`), on its sizing draws through its arms.
+        # A qualification run sizes a plain site first (`_qualified`), on its sizing draws through its arms,
+        # beside its stages' (an arm's program named once a shape, `_compile_arms`).
         sizing = _sizing_seeds(dew_fn, reference_fn) if os.environ.get(QUALIFY) and plain else range(0)
+        firsts = [*firsts, *(_first_draws(draw, sizing, label) if sizing else ())]
         compile = _compile_for(dew_fn, reference_fn)
         # A library arm (`library_fn`) one of them, run on Dew's own inputs as a further reference is (row
         # 8468).
         _compile_arms(store, {"dew": (dew_fn, False), "reference": (reference_fn, True),
                               **({} if library_fn is None else {"library": (library_fn, True)}),
                               **{f"further {name}": (fn, True) for name, fn in also.items()}},
-                      draw, label, seeds=seeds, orders=orders, sizing=sizing, compile=compile)
+                      draw, label, firsts=firsts, orders=orders, compile=compile)
         # Each reference its accuracy claim holds Dew's arm against as written, compiled so (`_written_twin`).
         twins = {_written_role(name): (fn, True) for name, fn in _written_references(reference_fn, also)}
-        _compile_arms(store, twins, draw, label, seeds=seeds, orders=orders, compile=compile, sizing=sizing,
-                      written=True)
+        _compile_arms(store, twins, draw, label, firsts=firsts, orders=orders, compile=compile, written=True)
 
 
 def stored_call(fn: Callable, label: str, inputs, *, host: bool, unprepared: Callable):
