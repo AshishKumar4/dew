@@ -14,16 +14,7 @@ from collections.abc import Callable
 from check1_wire import DRAWS, STAGES
 from map_judge import PoolRefused, ask_later, manifests, pooled_units
 
-from dew.parity import (
-    NARROW_FACTORS,
-    GateFailure,
-    Inconclusive,
-    _Draws,
-    _exact,
-    _staged,
-    _verdict,
-    needs_second_stage,
-)
+from dew.parity import NARROW_FACTORS, GateFailure, Inconclusive, _Draws, _exact, _verdict, staged_site
 
 SWITCHED: list[dict] = []
 """The sites decided onto YNNPACK's fusions (`_ynn_decided`) since the last test's report took them: each its
@@ -31,23 +22,25 @@ label and XLA:CPU's refusal, which tests/conftest.py reports as the test's JUnit
 
 
 STAGES_LOG = STAGES
-"""The environment variable (`check1_wire.STAGES`) naming a file each check-1 judgement appends its stage, its
+"""The environment variable (`check1_wire.STAGES`) naming a file each check-1 judgement appends its stage (1
+where it stopped within its declared seeds, else 2), its look (the seeds it stopped at, `parity.looks`), its
 verdict, its leaves of narrow rows (NARROW_FACTORS) and whether its reference equalled the truth on every
-first-stage seed (`exact`: a site that measures no rounding, or a truth that is its reference run again) to,
-one JSON line (`_logged`): what a train reads every site's stage-two rate from, every attempt counted, and
-which sites' local errors rest on check 2."""
+seed it evaluated (`exact`: a site that measures no rounding, or a truth that is its reference run again) to,
+one JSON line (`_logged`): what a train reads every site's stage-two rate and stopping look from, every
+attempt counted (a plan draws a site's first wave to its last stop), and which sites' local errors rest on
+check 2."""
 
 
 logger = logging.getLogger(__name__)
 
 
 def _logged(label: str, stage: int, verdict: str, narrow_leaves: list[str], ynn: str | None = None,
-            exact: bool | None = None) -> None:
+            exact: bool | None = None, look: int | None = None) -> None:
     path = os.environ.get(STAGES_LOG)
     if path:
         with open(path, "a", encoding="utf-8") as log:
             log.write(json.dumps({"site": os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" (", 1)[0],
-                                  "label": label, "stage": stage, "verdict": verdict,
+                                  "label": label, "stage": stage, "look": look, "verdict": verdict,
                                   "narrow_leaves": narrow_leaves, "ynn": ynn, "exact": exact}) + "\n")
 
 
@@ -66,7 +59,7 @@ class Verdict:
     """What a check-1 site's verdict reads beside its draws (`_verdicts`): its declared `seeds`, its
     `labels` (the site's own, then one against each further reference, `also`, then one against each of
     those its accuracy claim holds as written, in its draws' order), the `powers` of check 1's factors each
-    is judged at (`_staged`'s: one, or WRITTEN as written), whether a `library` arm stands in for the
+    is judged at (`staged_site`'s: one, or WRITTEN as written), whether a `library` arm stands in for the
     reference on some leaves, and the site's weighed check (`_deferred`) it `defers_to` where it stays
     undecided. A map task records it with its draws (`_recorded`), and the judge reads that record
     (`judged_from_records`): one object, whichever process judges."""
@@ -83,25 +76,26 @@ def _narrow(draws: _Draws) -> list[str]:
     return [name for name, width in zip(draws.names, draws.widths, strict=True) if width in NARROW_FACTORS]
 
 
-def _verdicts(drawn_for, verdict: Verdict, narrow_leaves: list[str], mode: Callable[[], str | None]) -> None:
-    """Each reference's check 1 over its draws (`_staged`, `drawn_for(index)` the draws against reference
-    `index`, judged under `verdict.labels[index]` over its declared seeds, its factors to
-    `verdict.powers[index]`), each logged (STAGES_LOG) with
-    whether its reference equalled the truth on every first-stage seed, unknown (None) for the first where a
-    `library` arm's error stands in for its reference's on some leaves, and the arms' YNNPACK mode (`mode`,
-    read once they have run); a GateFailure where any leaf is over, else an Inconclusive where any is left
-    unresolved. The second stage is the site's: where any reference's first-stage draws draw it, every
-    reference is judged on its full range (`parity.needs_second_stage`), so a comparison that passed at the
-    first stage beside one drawing the second has its added rows judged too (spec alignment, 9006)."""
-    overs, unresolveds, seeds = [], [], verdict.seeds
-    further = any(needs_second_stage(drawn_for(index)(0, seeds), named, power=verdict.powers[index])
-                  for index, named in enumerate(verdict.labels))
-    for index, named in enumerate(verdict.labels):
-        over, unresolved, stage = _staged(drawn_for(index), seeds, named, power=verdict.powers[index],
-                                          further=further, deferring=verdict.defers_to is not None)
-        exact = (None if verdict.library and not index
-                 else _exact(drawn_for(index)(0, seeds).theirs))
-        _logged(named, stage, _verdict(over, unresolved), narrow_leaves, mode(), exact)
+def _verdicts(drawn_for, verdict: Verdict, narrow_leaves: list[str], mode: Callable[[], str | None], *,
+              evaluated: int | None = None, at: tuple[int, ...] | None = None) -> None:
+    """The site's check 1 over its references' draws (`parity.staged_site`, `drawn_for(index)` the draws
+    against reference `index`, judged under `verdict.labels[index]` from its declared seeds' looks, its
+    factors to `verdict.powers[index]`), the site stopping at one look for every reference, so a comparison
+    that would pass at an earlier look beside one needing a later has its added rows judged too (spec
+    alignment, 9006); each reference's verdict logged (STAGES_LOG) with whether its reference equalled the
+    truth on every seed evaluated, unknown (None) for the first where a `library` arm's error stands in for
+    its reference's on some leaves, and the arms' YNNPACK mode (`mode`, read once they have run); a
+    GateFailure where any leaf is over, else an Inconclusive where any is left unresolved. `evaluated`, the
+    draws a judge's pool holds, every rule but the ratio's read over them all; `at`, the looks in place of
+    the site's (`_passes_alone`)."""
+    overs, unresolveds = [], []
+    found, look, draws = staged_site([drawn_for(index) for index in range(len(verdict.labels))],
+                                     verdict.seeds, verdict.labels, verdict.powers,
+                                     deferring=verdict.defers_to is not None, evaluated=evaluated, at=at)
+    stage = 2 if look > verdict.seeds else 1
+    for index, (named, (over, unresolved)) in enumerate(zip(verdict.labels, found, strict=True)):
+        exact = None if verdict.library and not index else _exact(draws[index].theirs)
+        _logged(named, stage, _verdict(over, unresolved), narrow_leaves, mode(), exact, look)
         overs += over
         unresolveds += unresolved
     if overs:
@@ -142,11 +136,10 @@ def _pooled_draws(label: str, references: int, pieces: list | None = None):
 
     def drawn_for(index: int):
         def drawn(start, stop):
-            if stop > held and start == held:
-                # The second stage's seeds, drawn by later map tasks a judge asks for (`ask_later`).
-                ask_later(label, held, stop)
             if stop > held:
-                raise PoolRefused(f"{label}: its stage draws seeds {start} to {stop}; the map tasks drew 0 "
+                # A later look's seeds, drawn by later map tasks a judge asks for (`ask_later`).
+                ask_later(label, held, stop)
+                raise PoolRefused(f"{label}: its look draws seeds {start} to {stop}; the map tasks drew 0 "
                                   f"to {held} ({DRAWS} covers 0 to (1 + REDRAW) times the declared seeds)",
                                   held)
             return pooled[index].between(start, stop)
@@ -167,7 +160,8 @@ def _judged_pooled(label: str, verdict: Verdict) -> None:
     pieces = pooled_units(label)
     drawn_for, refused = _pooled_draws(label, len(verdict.labels), pieces)
     try:
-        _verdicts(drawn_for, verdict, _narrow(drawn_for(0)(0, 1)), lambda: refused)
+        # Every draw its map tasks evaluated read by every rule but the ratio's, which reads its looks'.
+        _verdicts(drawn_for, verdict, _narrow(drawn_for(0)(0, 1)), lambda: refused, evaluated=pieces[-1][1])
     except Inconclusive:
         classes = _by_class(label, len(verdict.labels), pieces)
         if len(classes) < 2 or not all(_passes_alone(host, drawn, held, verdict, refused)
@@ -203,16 +197,16 @@ def _by_class(label: str, references: int, pieces: list) -> dict[str, tuple[Call
 
 def _passes_alone(host: str, drawn_for: Callable, held: int, verdict: Verdict, refused) -> bool:
     """Whether one host class's draws (`_by_class`, `held` of them) pass `verdict`'s check on their own,
-    every draw the class holds judged at once (its verdict's seeds `held`), its labels named with the class
-    (its findings and its stage lines, `_logged`): a class holding fewer than the site's first stage
+    every draw the class holds judged at one look (`staged_site`'s `at`), its labels named with the class
+    (its findings and its stage lines, `_logged`): a class holding fewer than the site's declared seeds
     (`verdict.seeds`), or any draw left undecided past them, does not (row 15169: judged on its first
     stage's prefix, a class passed with a fault on a later draw of its own unread)."""
     if held < verdict.seeds:
         return False
-    named = dataclasses.replace(verdict, seeds=held,
-                                labels=tuple(f"{label} on {host}" for label in verdict.labels))
+    named = dataclasses.replace(verdict, labels=tuple(f"{label} on {host}" for label in verdict.labels))
     try:
-        _verdicts(drawn_for, named, _narrow(drawn_for(0)(0, 1)), lambda: refused)
+        # One look at every draw the class holds, its whole budget there.
+        _verdicts(drawn_for, named, _narrow(drawn_for(0)(0, 1)), lambda: refused, at=(held,))
     except (GateFailure, Inconclusive, PoolRefused):
         return False
     return True
