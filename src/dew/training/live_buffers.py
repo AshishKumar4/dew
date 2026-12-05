@@ -486,12 +486,6 @@ class Assignment:
         # check (train 1533's review).
         aliased = tuple(position for position in self.aliases.get(buffer.id, ())
                         if (position.instruction_id, tuple(position.shape_index)) != (instruction.id, index))
-        # The buffer holds, over its life, each value its alias set states, so a dimension descends from
-        # what any of them descends from: a scan's stack, assigned at the zeros its broadcast makes before the
-        # loop, which descend from none, is its rows' (row 15374: a looped step's 44.69 GiB of stacks read
-        # as scaling with no batch row, its next split forecast too fine by half).
-        for position in aliased:
-            dims = _union_dims(dims, _at(self.descended.get(position.instruction_id), position.shape_index))
         row = self.loops.row(instruction, index, aliased)
         named = own or (None if row is None else row.name)
         scoped = None if own else row
@@ -1170,24 +1164,6 @@ def _filled(shape, dimension: frozenset[tuple[int, int]] | None):
     if shape.tuple_shapes:
         return [_filled(element, dimension) for element in shape.tuple_shapes]
     return tuple(dimension for _ in shape.dimensions)
-
-
-def _at(dims, index: Sequence[int]):
-    """The provenance of the element at `index` of a value whose provenance is `dims` (a tuple's a list of its
-    elements'), None where the value holds no such element."""
-    for position in index:
-        if not isinstance(dims, list) or position >= len(dims):
-            return None
-        dims = dims[position]
-    return dims
-
-
-def _union_dims(own, other):
-    """An array's provenance `own` with another value of its buffer's, `other`, dimension by dimension; `own`
-    as it is where `other` is no array of its rank (a view of another shape, a value not read)."""
-    if not isinstance(own, tuple) or not isinstance(other, tuple) or len(own) != len(other):
-        return own
-    return tuple(_union(mine, theirs) for mine, theirs in zip(own, other, strict=True))
 
 
 def _union(left: frozenset[tuple[int, int]] | None, right: frozenset[tuple[int, int]] | None

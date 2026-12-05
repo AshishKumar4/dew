@@ -743,3 +743,72 @@ def test_a_verdicts_records_are_written_once_by_concurrent_writers(tmp_path):
         assert tuning.stored_verdict("sm90", "launch key") == _certified(64)
     # A refusing writer reads its refusal back, the one record of its kind whichever wrote it.
     assert len(returned) == 8 and all(returned[index] == _certified(64) for index in (1, 3, 5, 7)), returned
+
+
+def _derivation_call():
+    """A declared attention cell's Mosaic backward (the first `kernel_matrix.covered`), its bound arguments,
+    its target, the contexts a derivation reads and its own derivation (`Template.derived` unheld), under
+    the cell's generation: what `base._kept_derivation` takes."""
+    from attention_matrix import _backward_op
+    from kernel_matrix import covered
+
+    from dew import _cache
+    from dew.nn.kernels.templates import report
+
+    case = covered("attention")[0][1]
+    with generation.assumed(case["generation"]):
+        op, ba, target = _backward_op(case)
+        inputs = report.derivation_inputs(op, ba, target)
+    contexts = (_cache.NUMERICS.value, _cache.ALGEBRA.value, _cache.KERNEL_CHOICES.value)
+    return op, ba, target, inputs, contexts, type(op).derived.__wrapped__
+
+
+def _counted(derive, calls: list, *, reading: str | None = None):
+    """`derive` counting its calls into `calls`, named as it is (its stored key the same), reading the
+    refusals of the launch `reading` names first where given."""
+    from dew.nn.kernels.templates import report
+
+    @functools.wraps(derive)
+    def counted(op, ba, target):
+        calls.append(1)
+        if reading is not None:
+            report.refusals_of(reading)
+        return derive(op, ba, target)
+
+    return counted
+
+
+def test_a_launchs_derived_config_is_read_from_the_store_a_start_before_kept(tmp_path):
+    """A template's derivation of a launch's config (`base._kept_derivation`), run once and kept in the tuning
+    store by what decides it, is read by a start after, its derivation unrun, the config the same: a
+    Qwen3.5-9B scoring program's pricing took 10 s of its 19 s lowering on every start, an attention census
+    108 s warm where 18.5 s with it (row 15392). Another context (a kernel choice held) derives it again."""
+    from dew.nn.kernels.templates import base
+
+    op, ba, target, inputs, contexts, derive = _derivation_call()
+    calls: list = []
+    counted = _counted(derive, calls)
+    with tuning.verdicts_kept_in(str(tmp_path)):
+        first = base._kept_derivation(counted, op, ba, target, inputs, contexts)
+        # A start after: nothing this process holds of the store.
+        tuning._CHOICES.clear()
+        again = base._kept_derivation(counted, op, ba, target, inputs, contexts)
+        assert first is not None and again == first and len(calls) == 1, (first, again, calls)
+        chosen = (*contexts[:2], (("attention", "xla"),))
+        base._kept_derivation(counted, op, ba, target, inputs, chosen)
+    assert len(calls) == 2, calls
+
+
+def test_a_derivation_reading_a_fact_its_key_omits_is_derived_each_start(tmp_path):
+    """A derivation that read a fact its stored key does not state (another launch's refusals) is kept by no
+    start: a start after derives it again, its answer then possibly another."""
+    from dew.nn.kernels.templates import base
+
+    op, ba, target, inputs, contexts, derive = _derivation_call()
+    calls: list = []
+    counted = _counted(derive, calls, reading="another launch")
+    with tuning.verdicts_kept_in(str(tmp_path)):
+        base._kept_derivation(counted, op, ba, target, inputs, contexts)
+        tuning._CHOICES.clear()
+        base._kept_derivation(counted, op, ba, target, inputs, contexts)
+    assert len(calls) == 2, calls

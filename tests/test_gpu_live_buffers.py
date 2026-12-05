@@ -27,9 +27,7 @@ from jax.sharding import PartitionSpec
 from live_buffers_support import counted, scanned_hidden, temporaries
 
 from dew._cache import uncached
-from dew.telemetry.instrumentation import compiled_memory
 from dew.training.live_buffers import live_intervals, peak_live
-from dew.training.memory import LIMIT_EXIT
 
 pytestmark = [pytest.mark.gpu(reason="XLA:GPU's buffer assignment: its heap simulation and early exit"),
               # Its subject a GPU compile's own statement of its buffers, which an executable the prepare's
@@ -91,11 +89,9 @@ def test_a_probe_on_the_devices_twin_states_the_devices_own_compile():
 
     attached = jax.sharding.NamedSharding(jax.sharding.Mesh(devices, ("x",)), PartitionSpec())
     with uncached():
+        probe = jax.jit(_step).lower(*tiles(twin)).compile(
+            {"xla_gpu_experimental_early_exit": "EARLY_EXIT_POINT_AFTER_BUFFER_ASSIGNMENT"})
         whole = jax.jit(_step).lower(*tiles(attached)).compile()
-        # A byte short of the whole step's sum: past its arguments, so stopped after buffer assignment.
-        probe = jax.jit(_step).lower(*tiles(twin)).compile({LIMIT_EXIT: compiled_memory(whole).summed - 1})
-    stopped = compiled_memory(probe)
-    assert stopped is not None and stopped.stopped
-    assert stopped.temp == whole.memory_analysis().temp_size_in_bytes
+    assert probe.memory_analysis().temp_size_in_bytes == whole.memory_analysis().temp_size_in_bytes
     assert peak_live(whole) is not None
     assert peak_live(probe) == peak_live(whole)

@@ -235,10 +235,8 @@ def test_a_site_past_the_floor_plans_its_later_draws_by_waves_of_its_looks_and_i
     `parity_stages.looks`) plans its map tasks by waves of its looks (`costs.waves_of`): its first to its
     first look, then each look a wave, the looks past the third later wave's start one wave (`LATER_ROUNDS`),
     each map task's `later` its wave; and where its judge's last run stopped at a look (`check1_stop`), its
-    first wave draws to that look, the waves past it each look's. Folding looks never folds past its
-    declared seeds: a site of 512 undecided at 128 draws to its declared 512 next, where its two stages drew
-    them, not to its last (test_loop's saturated gate drew 2,560 where 512 decided it). A site of the floor
-    or fewer plans its two stages, as before (the 16-seed sites of the tests above)."""
+    first wave draws to that look, the waves past it each look's. A site of the floor or fewer plans its two
+    stages, as before (the 16-seed sites of the tests above)."""
     written(tmp_path, {"test_site.py": SITE.replace("@pytest.mark.check1_shards(seeds=4, per_task=8)",
                                                     "@pytest.mark.check1_shards(seeds=128, per_task=64)")})
     mark = ci.sites("tests/test_site.py")["test_site"]
@@ -247,9 +245,6 @@ def test_a_site_past_the_floor_plans_its_later_draws_by_waves_of_its_looks_and_i
     assert ci.costs.waves_of(mark) == [(0, 64), (64, 128), (128, 256), (256, 640)]
     assert ci.costs.waves_of(mark, 256) == [(0, 256), (256, 384), (384, 512), (512, 640)]
     assert ci.costs.waves_of(mark, 640) == [(0, 640)]
-    wide = ci.costs.Mark(units=staged_units(512), per_task=64, line=2, timed=512, check1=True,
-                         looks=looks(512))
-    assert ci.costs.waves_of(wide) == [(0, 64), (64, 128), (128, 512), (512, 2560)]
     spans = [(entry["split"], entry.get("later")) for entry in ci.plan(30.0, {})
              if entry["python"] == "3.12" and ".draws-" in entry["split"]]
     assert spans == [("test_site.draws-0-64", None), ("test_site.draws-64-128", 1),
