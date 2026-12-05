@@ -4,9 +4,12 @@ faults in and judge as check 1 does.
 
 Read from a train's map-task records (`tests/map_judge.py`'s `record_units`), one directory a task as
 `dewops.trainci.armada_cli artifacts` fetches them, and the train's plan of its sites: every `EVERY`th site in
-the order of their keys, its first reference's Dew and reference log squared errors (`_Draws.mine`,
-`.theirs`, seed by leaf) over its records from seed 0 on, cut at (1 + REDRAW) times its declared seeds, its
-declared seeds and its factors' power, written with `fetched_fixtures.save`.
+the order of their keys, the first site its manifests name (by its test, then its label), its first
+reference's Dew and reference log squared errors (`_Draws.mine`, `.theirs`, seed by leaf) over that site's
+own records from seed 0 on, cut at (1 + REDRAW) times its declared seeds, its declared seeds and its
+factors' power, written with `fetched_fixtures.save`. A plan's site may hold several tests' (a
+parametrized test's cases) and a test several sites (a weighed check's beside its plain one), each its own
+draws from seed 0: a verdict is read with its own site's draws alone.
 
 Usage, from the checkout:
   python tools/check1_power_draws.py RECORDS PLAN [--every N] [--train ID] [--commit SHA]
@@ -30,19 +33,25 @@ judge each under every fault in minutes."""
 
 
 def recorded(records: Path, tasks: list) -> tuple[object, object] | tuple[None, None]:
-    """A site's verdict and its first reference's draws joined from seed 0 over its tasks' records, None where
-    its tasks kept none."""
-    verdict, parts = None, []
+    """The first site its tasks' manifests name (`manifested`: its test, then its label), its verdict and its
+    first reference's draws joined from seed 0 over that site's own records (`record_units`: its test and
+    label its record's site); None where its tasks kept none."""
+    verdicts, parts = {}, {}
     for _, _, index in sorted(tasks):
         for path in sorted(glob.glob(str(records / str(index) / "*.pkl"))):
             with open(path, "rb") as file:
                 record = pickle.load(file)
             if ".manifest." in path:
-                verdict = verdict or record["sites"][0][1]
+                for label, verdict in record["sites"]:
+                    verdicts.setdefault(f"{record['test']}::{label}", verdict)
             elif isinstance(record.get("payload"), dict) and "draws" in record["payload"]:
-                parts.append((record["start"], record["stop"], record["payload"]["draws"][0]))
-    if verdict is None or not parts:
+                parts.setdefault(record["site"], []).append(
+                    (record["start"], record["stop"], record["payload"]["draws"][0]))
+    site = min((name for name in verdicts if name in parts), default=None)
+    if site is None:
         return None, None
+    verdict = verdicts[site]
+    parts = parts[site]
     joined, reach = None, 0
     for start, stop, draws in sorted(parts, key=lambda part: part[0]):
         if start != reach:
