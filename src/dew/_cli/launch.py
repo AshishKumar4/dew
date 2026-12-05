@@ -51,6 +51,7 @@ from dew._pool import (
     local_gpu_count,
     refuse_idle_gpus,
     runs_on_gpu,
+    slurm_node_cpus,
     slurm_node_gpus,
     slurm_tasks_here,
     verified_visible,
@@ -117,7 +118,9 @@ class Launch:
     Without --hosts, --hostfile or --tpu it runs the program in place where a
     cluster already started several ranks (a Slurm step, mpirun, a TPU pod
     worker, a Kubernetes job); starts it with srun inside a Slurm
-    allocation; and otherwise runs one process per GPU on this machine.
+    allocation; and otherwise runs one process on this machine. A host's one
+    process drives every GPU it has, as JAX's multi-controller runs do;
+    --processes-per-host gives each GPU a process of its own.
     """
 
     command: Positional[tuple[str, ...]]
@@ -131,7 +134,7 @@ class Launch:
     zone: Zone = None
     """Zone of the --tpu VMs; found from the dew tpu config when unset."""
     processes_per_host: Count = None
-    """Processes on each host; unset is one per GPU, or one when a host has no more than one GPU."""
+    """Processes on each host; unset is one, driving every GPU of its host (a host's GPU count: one each)."""
     devices_per_process: Count = None
     """GPUs each process takes; unset splits a host's GPUs evenly between its processes."""
     port: Count = None
@@ -215,8 +218,9 @@ class Launch:
 
     def in_place(self, cluster: Scheduler) -> int:
         """Run the program as this process: whatever started it on every
-        node already set what jax reads. A Slurm step with fewer tasks on
-        this node than the GPUs its task sees is refused, as srun is."""
+        node already set what jax reads. A Slurm step of more than one and
+        fewer tasks on this node than the GPUs its task sees is refused, as
+        srun is; a node's one task drives every GPU it sees."""
         refused = self.pool_flags()
         if refused:
             raise ValueError(f"{cluster.name} already placed this process; jax reads the pool "
@@ -233,18 +237,19 @@ class Launch:
         return self.execute(self.command)
 
     def srun(self) -> int:
-        """Start the program with srun in this Slurm allocation. jax gives
-        each Slurm task the one GPU at its SLURM_LOCALID, so a node runs a
-        task per GPU: `--processes-per-host`, else the allocation's own
-        tasks per node, else its GPUs per node, else the GPUs this node
-        sees, which in a batch step are the ones Slurm gave it. Fewer tasks
-        a node than GPUs is refused: the rest would sit idle."""
+        """Start the program with srun in this Slurm allocation: `--processes-per-host` tasks a node, else
+        the allocation's own tasks per node, else one, which drives every GPU of its node
+        (`prepare_process`) and takes every CPU the allocation gives its node, where srun would give it
+        one. Each of several tasks on a node takes the one GPU at its SLURM_LOCALID, as JAX places them,
+        so more than one and fewer than the node's GPUs is refused, the rest sitting idle; the GPUs are the
+        allocation's per node, else those this node sees, which in a batch step are the ones Slurm gave
+        it."""
         if self.devices_per_process is not None or self.port is not None \
                 or self.coordinator is not None:
             raise ValueError(
-                "under Slurm jax gives each task the GPU at its SLURM_LOCALID and picks the "
-                "coordinator; use --processes-per-host for the GPUs a node has, and drop "
-                "--devices-per-process, --port and --coordinator")
+                "under Slurm a task alone on its node drives every GPU there and each of several takes the "
+                "one at its SLURM_LOCALID, and jax picks the coordinator; use --processes-per-host for a "
+                "task a GPU, and drop --devices-per-process, --port and --coordinator")
         allocation = f"slurm allocation {os.environ['SLURM_JOB_ID']}"
         gpus: int | None = 0
         if runs_on_gpu({**os.environ, **self.extra_env()}):
@@ -254,14 +259,16 @@ class Launch:
                     if per_node else local_gpu_count())
         tasks = self.processes_per_host
         if tasks is None and "SLURM_NTASKS_PER_NODE" in os.environ:
+            # The allocation's own count, which srun takes as it is.
             refuse_idle_gpus(int(os.environ["SLURM_NTASKS_PER_NODE"]), gpus, allocation, node=gpus)
-        elif tasks is not None:
-            refuse_idle_gpus(tasks, gpus, allocation, node=gpus)
         else:
-            tasks = gpus or None
+            tasks = 1 if tasks is None else tasks
+            refuse_idle_gpus(tasks, gpus, allocation, node=gpus)
         argv = ["srun", "--kill-on-bad-exit=1", "--export=ALL", "--label"]
         if tasks is not None:
             argv.append(f"--ntasks-per-node={tasks}")
+        if tasks == 1 and "SLURM_CPUS_PER_TASK" not in os.environ and (cpus := slurm_node_cpus()):
+            argv.append(f"--cpus-per-task={cpus}")
         emit(f"{allocation}: starting the program with srun")
         return self.execute((*argv, *self.command))
 
@@ -296,20 +303,17 @@ class Launch:
         return f"{host}:{self.port if self.port is not None else free_port(hosts[0])}"
 
     def layout(self, first_host: str) -> tuple[int, int | None]:
-        """Processes per host and GPUs per process. A host's GPUs are
-        counted on the first host, when the flags leave them to decide or
-        name some, and not at all when JAX_PLATFORMS keeps the pool off GPUs,
-        as a CPU rehearsal on a GPU machine does. A pool that names more GPUs
-        than the host shows is refused before any rank starts. GPUs are named
-        only where several processes split a host's: one process holds every
-        GPU and names none, and prepare_process keeps a cluster's detection
-        from narrowing a pool the launcher placed. A pool on GPUs takes at least one a process, whether
-        or not it names how many: several processes on fewer GPUs than they are would each open every
-        one (row 15384); a rehearsal of programs that use none keeps the pool off them
-        (JAX_PLATFORMS=cpu)."""
+        """Processes per host and GPUs per process: one process, holding every GPU of its host and naming
+        none, where the flags name no split, so nothing counts them; else the host's GPUs counted on the
+        first host, and not at all when JAX_PLATFORMS keeps the pool off GPUs, as a CPU rehearsal on a GPU
+        machine does. A pool that names more GPUs than the host shows is refused before any rank starts.
+        GPUs are named only where several processes split a host's, and prepare_process keeps a cluster's
+        detection from narrowing a pool the launcher placed. A pool on GPUs takes at least one a process:
+        several processes on fewer GPUs than they are would each open every one (row 15384); a rehearsal
+        of programs that use none keeps the pool off them (JAX_PLATFORMS=cpu)."""
         processes, devices = self.processes_per_host, self.devices_per_process
-        if processes == 1 and devices is None:
-            return processes, devices
+        if processes in (None, 1) and devices is None:
+            return 1, None
         env = self.host_env(first_host)
         on_gpu = runs_on_gpu(env)
         # None where the GPUs could not be counted, which is not zero of them.
@@ -321,8 +325,7 @@ class Launch:
                 raise ValueError(f"{processes} processes do not split {first_host}'s {gpus} "
                                  "GPUs evenly; set --devices-per-process")
             devices = gpus // processes
-        if not on_gpu or (self.processes_per_host is None and self.devices_per_process is None):
-            # Off GPUs, or a layout the host's count chose: a process a GPU, or one alone on a host of none.
+        if not on_gpu:
             return processes, devices
         each = 1 if devices is None else devices
         if gpus is None:
