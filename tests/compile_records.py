@@ -23,12 +23,14 @@ so a change to a reader judges kept records again without compiling. A record th
 that cannot be reached, or a run with no cache configured is a miss, compiled as before, never a failure.
 """
 
+import base64
 import contextlib
 import functools
 import hashlib
 import importlib.metadata
 import json
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -36,12 +38,16 @@ import compile_evidence
 import jax
 import jaxlib
 
+from dew.nn.kernels.templates import assembled
+
 SCHEMA = 2
 """The form of a kept record's body: a change to it takes the next, so no reader reads another's."""
 PREFIX = f"{compile_evidence.records.CACHE_PREFIX}/compile-records/"
 """Where the test cache keeps compile records, beside compile evidence's."""
 DUMPS = "MOSAIC_GPU_DUMP_TO"
 """Where Mosaic GPU prints a module's PTX as it compiles it, which a gate reads (`kernel_compile._dumped`)."""
+PTX_ENTRY = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
+"""A PTX module's kernel function, `<kernel>_mosaic_gpu_kernel` (`assembled.KERNEL_FUNCTION`)."""
 STORE: list[Callable] = []
 """A store in place of the test cache's, `[read, write]` (a witness's own); the test cache's where empty."""
 
@@ -76,10 +82,11 @@ def key(lowered: jax.stages.Lowered, options: object, devices: object, ptxas: Pa
         arch: str) -> str:
     """The test cache's key of the record of `lowered`'s compile under `options` for `devices` (their kinds),
     its kernels assembled by `ptxas` for `arch`: the digest of the schema, the builds (`builds`), the
-    process's compile settings (`settings`), ptxas's version, the target, the options and the program's text
-    (the module's docstring)."""
+    process's compile settings (`settings`), ptxas's version, the target, the options, whether its reader
+    prints Mosaic GPU's PTX (`DUMPS`: a record whose compile printed it holds it, `printed_for`) and the
+    program's text (the module's docstring)."""
     stated = json.dumps([SCHEMA, builds(), settings(), compile_evidence.version(ptxas), arch, repr(options),
-                         repr(devices)])
+                         repr(devices), DUMPS in os.environ])
     return PREFIX + hashlib.sha256(stated.encode() + b"\0" + lowered.as_text().encode()).hexdigest()
 
 
@@ -92,14 +99,17 @@ def printed(directory: str | None) -> dict[str, tuple[int, int]]:
             for path in Path(directory).glob("*.ptx")}
 
 
-def kept(stated_key: str, made: Callable[[], dict]) -> dict:
+def kept(stated_key: str, made: Callable[[], dict], *, printing: bool = False) -> dict:
     """The record `stated_key` names (a JSON object, its `dumps` the PTX files the compile printed by name),
     read where it is kept, its PTX printed again where Mosaic GPU prints now (`DUMPS`), as the compile would
     have printed it; else `made`, its printing read off the dumps' directory, and kept where this run may
-    write."""
+    write. A `printing` compile's record (a launch compiled alone, whose compile prints its kernels' PTX) is
+    read and kept only where it holds that PTX where the process prints (`printed_for`); a program's, whose
+    kernels its launches' compiles printed first, holds none of it."""
     found = _read(stated_key)
     directory = os.environ.get(DUMPS)
-    if isinstance(found, dict) and found.get("schema") == SCHEMA and isinstance(found.get("dumps"), dict):
+    if (isinstance(found, dict) and found.get("schema") == SCHEMA and isinstance(found.get("dumps"), dict)
+            and (not printing or printed_for(found, directory))):
         if directory is not None:
             for name, text in found["dumps"].items():
                 Path(directory, name).write_text(text)
@@ -110,8 +120,25 @@ def kept(stated_key: str, made: Callable[[], dict]) -> dict:
     fresh["dumps"] = {name: Path(directory, name).read_text() for name, stamp in after.items()
                       if before.get(name) != stamp}
     fresh["schema"] = SCHEMA
-    _write(stated_key, fresh)
+    if not printing or printed_for(fresh, directory):
+        _write(stated_key, fresh)
     return fresh
+
+
+def printed_for(body: dict, directory: str | None) -> bool:
+    """Whether the record `body` holds the PTX its reader needs: any where it prints none (`directory`, its
+    `DUMPS`, None), else a module of each Mosaic GPU kernel its thunks run (`assembled.carried_entries`,
+    each kernel by its name and launch). A compile in a process whose Mosaic GPU compiled a module before,
+    outside the gate, prints none of it (Mosaic compiles a module once a process); kept, it served every
+    later reader no PTX to judge (the kernels audit of 2026-12-05, row 15492)."""
+    if directory is None:
+        return True
+    thunks = [(name, base64.b64decode(proto)) for name, proto in body.get("thunks", ())]
+    wanted = {(binary.kernel, binary.launch) for binary, _ in assembled.carried_entries(thunks)
+              if binary.kind == "mosaic_gpu"}
+    entries = {assembled.kernel_of(entry)[:2] for text in body["dumps"].values()
+               for entry in PTX_ENTRY.findall(text)}
+    return wanted <= entries
 
 
 def _read(stated_key: str) -> object:
