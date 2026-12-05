@@ -797,7 +797,7 @@ def collect(python: str, tests: list[str], out: Path, deadline: float) -> int:
         errors[header.group(1)] = header.group(2)[-4000:]
     for name, reason in re.findall(r"SKIPPED \[\d+\] (tests/\S+\.py):\d+: (could not import[^\n]*)", output):
         errors.setdefault(name, f"SKIPPED on a missing import: {reason}")
-    if done.returncode not in (0, 2, 5) and not errors:
+    if done.returncode not in (0, 5) and not errors:
         errors = dict.fromkeys(tests, f"pytest --collect-only exited {done.returncode}\n{output[-4000:]}")
     seconds = (time.monotonic() - began) / len(tests)
     # A collection runs no test, so it moved no site onto YNNPACK's fusions: counted, not unknown.
