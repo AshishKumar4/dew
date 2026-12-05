@@ -17,8 +17,7 @@ its own file's property:
   decode kernel's attention differentiates as the folded attention (test_decode_attention).
 
 Its parts are tests of their own (`KERNEL_PARTS`), so a GPU tier's prepare cuts the file into them before any
-run of it is timed, a test a group (tools/armada/prepares.py's `gpu_tests`, which counts a file's marked test
-functions where no record names its tests).
+run of it is timed: the prepare planner collects the actual parametrized tests of each process variant.
 """
 
 import functools

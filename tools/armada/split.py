@@ -38,6 +38,15 @@ def pytest_collection_modifyitems(config, items):
     group = config.getoption("ci_group")
     if group is None:
         return
+    if group.startswith("p") and os.environ.get(invocation.SPLIT_EVENLY) == "1":
+        # The saved collection is this process variant, not all tests in the source file.
+        users = os.environ.get("DEW_TEST_USERS_ARITHMETIC") == "1"
+        applicable = [item.nodeid for item in items if item.get_closest_marker("gpu")
+                      and bool(item.get_closest_marker("users_process")) == users]
+        selected = set(prepares.members_of(group, applicable))
+        config.hook.pytest_deselected(items=[item for item in items if item.nodeid not in selected])
+        items[:] = [item for item in items if item.nodeid in selected]
+        return
     index, count = (int(part) for part in group.split("/"))
     recorded = session.costs(session.cut_record())
     nodes = sorted(item.nodeid for item in items)
