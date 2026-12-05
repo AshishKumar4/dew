@@ -111,9 +111,9 @@ and packed documents where `packed` (starting on and off the chunks' grid, one s
 
 
 INTERPRETED_LENGTH = 140
-"""Off a GPU of a family a bundle claims, each case's draws are one row of at most this many tokens (three
-chunks, the last ragged, the packed documents' starts still on and off the chunks' grid): the same structure
-in Mosaic GPU's interpreter within a test's ten minutes, which the full geometry is not."""
+"""Where Mosaic GPU's interpreter runs a case's launches (`narrowed`), its draws are one row of at most this
+many tokens (three chunks, the last ragged, the packed documents' starts still on and off the chunks' grid):
+the same structure in the interpreter within a test's ten minutes, which the full geometry is not."""
 
 
 DTYPES = {'bf16': jnp.bfloat16, 'fp32': jnp.float32}
@@ -161,24 +161,48 @@ SEEDED_SITES = ({'route': 'sm80', 'case': 'a decay a key dimension', 'dtype': 'b
 delta attention gradients wrong unseen off a GPU while wgmma's alone was interpreted (row 5194), and an fp32
 call's output under a decay a key dimension non-finite on every seed under the fast forms (audit A6)."""
 
+ROWS_WITNESSES = (
+    {'route': 'sm80', 'case': 'one sequence', 'dtype': 'fp32', 'pass': 'forward'},
+    {'route': 'sm100', 'case': 'one sequence', 'dtype': 'fp32', 'pass': 'forward'},
+    {'route': 'sm80', 'case': 'a decay a key dimension, packed', 'dtype': 'bf16', 'pass': 'forward'},
+    {'route': 'sm100', 'case': 'a decay a key dimension, packed', 'dtype': 'fp32', 'pass': 'forward'})
+"""The interpreted sites that keep their GPU geometry on each routed bundle (`narrowed`), which every covering
+keeps: what only two rows show, one site each on mma.sync's and tcgen05's routes, whose interpreted cells are
+tcgen05's only routine check (no native tier runs a B200's). One sequence's fp32 forward: programs over
+rows by heads, a row past the first (its launches' value tiles the GPU's too, which its narrowed values would
+not reach, tmp/Recurrence REC-routes-launches-2-8e15ec8b). A decay a key dimension's packed forward: a packed
+row continuing its entering memory (`draw`'s second row, its first document from token 9)."""
+
+
+def narrowed(case: str) -> bool:
+    """Whether case `case`'s draws are shortened and narrowed here: off a GPU of a family a bundle claims, and
+    on a route the CPU checks (`on_route`, Mosaic GPU's interpreter running the route's bundle,
+    `mainloop.issued`) but at a case that keeps its GPU geometry there (`ROWS_WITNESSES`). A narrowed case's
+    launches run at the configs its GPU geometry's do, their grids alone smaller, on every route
+    (tmp/Recurrence REC-routes-launches-2-8e15ec8b); a routed draw at the GPU's geometry took 5 to 7 times
+    the interpreter's own route's (REC-inv-a-routes-ce0905de)."""
+    if mainloop.family_of() is None:
+        return True
+    return mainloop.issued()[1] and case not in {site['case'] for site in ROWS_WITNESSES}
+
 
 def covering(routes: tuple) -> dict[tuple, frozenset]:
     """Each interpreted site's routes, `(case, dtype, pass)` (a pass 'forward', or the gradient's remat
     rung) to those of `routes` it runs on: a covering set over route, case, dtype and pass chosen pairwise
-    (testing.md: every pair of settings meets once; `kernel_matrix.pairwise`), `SEEDED_SITES` first, so each
-    case's launches run on every route's bundle in some arithmetic and pass. An fp32 call's gradient runs on
-    every route: it trains on the interpreter's route alone and is checked refused on the others (the fast
-    backward's 264 to 328 registers a thread), which no pair may count as covered. The whole cross took
-    52.3 task-hours of the suite at cd98dda014e, its covering 29.1 (jsf-forks6's draws). Each site is priced
-    by the seeds it draws (`recorded_seeds`), so the pairs a route must meet are met where they cost least:
-    priced alike, the covering put tcgen05's route, whose interpreted gradient took 9 s a draw against the
-    interpreter's own 1 to 2.3 (jsf-sitecost at 6a79aacd569), on two 256-seed gradients whose pairs a
-    128-seed gradient and the forward sites hold."""
+    (testing.md: every pair of settings meets once; `kernel_matrix.pairwise`), `SEEDED_SITES` and
+    `ROWS_WITNESSES` first, so each case's launches run on every route's bundle in some arithmetic and pass.
+    An fp32 call's gradient runs on every route: it trains on the interpreter's route alone and is checked
+    refused on the others (the fast backward's 264 to 328 registers a thread), which no pair may count as
+    covered. The whole cross took 52.3 task-hours of the suite at cd98dda014e, its covering 29.1 (jsf-forks6's
+    draws). Each site is priced by the seeds it draws (`recorded_seeds`), so the pairs a route must meet are
+    met where they cost least: priced alike, the covering put tcgen05's route, whose interpreted gradient
+    took 9 s a draw against the interpreter's own 1 to 2.3 (jsf-sitecost at 6a79aacd569), on two 256-seed
+    gradients whose pairs a 128-seed gradient and the forward sites hold."""
     sites = sorted([(case, dtype, 'forward') for case, dtype in FORWARD_SITES]
                    + [site for site in INTERPRETED_GRADIENT if site[1] != 'fp32'])
     served = [{'route': route, 'case': case, 'dtype': dtype, 'pass': passed}
               for case, dtype, passed in sites for route in routes]
-    seeded = [site for site in SEEDED_SITES if site['route'] in routes]
+    seeded = [site for site in (*SEEDED_SITES, *ROWS_WITNESSES) if site['route'] in routes]
     covered = {site: frozenset(routes) for site in INTERPRETED_GRADIENT if site[1] == 'fp32'}
     # The recording's seeds read once: the covering prices every combination each choice.
     seeds = declared_seeds(RECORDED)
@@ -189,9 +213,10 @@ def covering(routes: tuple) -> dict[tuple, frozenset]:
 
 
 def recorded_site(case: str, dtype) -> str:
-    """Case `case`'s site of recorded fla-core in `dtype` at this machine's geometry (`fla_sites`)."""
+    """Case `case`'s site of recorded fla-core in `dtype` at the geometry its draws take here (`narrowed`,
+    `fla_sites`)."""
     label = {jnp.dtype(value): name for name, value in DTYPES.items()}[jnp.dtype(dtype)]
-    return f"mosaic/{case}/{label}/{'cpu' if mainloop.family_of() is None else 'gpu'}"
+    return f"mosaic/{case}/{label}/{'cpu' if narrowed(case) else 'gpu'}"
 
 
 def recorded_seeds(site: dict, seeds: dict[str, int]) -> int:
@@ -221,11 +246,11 @@ def native(grid: list[tuple], chosen: set[tuple]) -> list[tuple[str, tuple]]:
 
 INTERPRETED_HEADS = {'one sequence': {'key_heads': 1, 'value_heads': 2, 'value_width': 64},
                      'packed documents': {'value_heads': 2}}
-"""Off a GPU, the cases' heads and values narrowed to what each still checks (one sequence two key blocks and
-a key head's group of value heads, packed documents their starts on and off the chunks' grid): the
-interpreted gradient of one sequence took 300 to 390 s and of packed documents 535 to 688, past the suite's
-240 a test (row 1850); narrowed, 131 s and 336 s: one value head, or two chunks, left the packed log decay
-unresolved within 40 seeds, its extra seeds taking 784 and 934 s."""
+"""Where a case is narrowed (`narrowed`), its heads and values narrowed to what each still checks (one
+sequence two key blocks and a key head's group of value heads, packed documents their starts on and off the
+chunks' grid): the interpreted gradient of one sequence took 300 to 390 s and of packed documents 535 to 688,
+past the suite's 240 a test (row 1850); narrowed, 131 s and 336 s: one value head, or two chunks, left the
+packed log decay unresolved within 40 seeds, its extra seeds taking 784 and 934 s."""
 
 
 def case_hooks(case: str) -> recurrence.Hooks:
@@ -237,9 +262,10 @@ def case_hooks(case: str) -> recurrence.Hooks:
 
 
 def geometry(case: str) -> dict:
-    """Case `case`'s operands as `SHAPES` gives them, shortened and narrowed off a GPU of a family a bundle
-    claims (`geometry_on`)."""
-    return geometry_on(case, interpreted=mainloop.family_of() is None)
+    """Case `case`'s operands as `SHAPES` gives them, shortened and narrowed where `narrowed`
+    (`geometry_on`)."""
+    return geometry_on(case, interpreted=narrowed(case))
+
 
 
 def geometry_on(case: str, interpreted: bool) -> dict:
@@ -393,9 +419,10 @@ def drawn_forward(case: str, dtype: str) -> Callable:
 @drawn_forward('one sequence', 'fp32')
 def test_the_mosaic_forward_over_one_fp32_sequence_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at an fp32 call over one sequence, under either
-    forms: four draws a task, an fp32 draw over its three routes (None, sm80, sm100) its two arms interpreted
-    each, 7.5 s a draw and 57 s of compiles a task on an armada probe and 78 s a draw at CI's rate (eight took
-    623 s, past a train's bound, train de27b8e32's CI, row 7459)."""
+    forms. On sm80's and sm100's routes the witness of programs over rows by heads, a row past the first, at
+    the GPU's geometry (`ROWS_WITNESSES`): four draws a task, an fp32 draw over its three routes (None, sm80,
+    sm100) its two arms interpreted each, 7.5 s a draw and 57 s of compiles a task on an armada probe and 78 s
+    a draw at CI's rate (eight took 623 s, past a train's bound, train de27b8e32's CI, row 7459)."""
 
 
 @pytest.mark.check1_shards(seeds=256, per_task=6)
@@ -410,7 +437,8 @@ def test_the_mosaic_forward_over_packed_documents_is_as_exact_as_its_reference()
 @drawn_forward('a decay a key dimension, packed', 'bf16')
 def test_the_packed_mosaic_forward_over_a_decay_a_key_dimension_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at a 16-bit call of packed documents under a decay a
-    key dimension."""
+    key dimension. On sm80's route the witness of a packed row continuing its entering memory, at the GPU's
+    geometry (`ROWS_WITNESSES`)."""
 
 
 @pytest.mark.check1_shards(seeds=128, per_task=8)
@@ -426,7 +454,8 @@ def test_the_mosaic_forward_over_an_fp32_decay_a_key_dimension_is_as_exact_as_it
 def test_the_packed_mosaic_forward_over_an_fp32_decay_a_key_dimension_is_as_exact_as_its_reference():
     """`the_mosaic_forward_is_as_exact_as_its_reference` at an fp32 call of packed documents under a decay a
     key dimension, as `test_the_mosaic_forward_over_an_fp32_decay_a_key_dimension_is_as_exact_as_its_
-    reference`, recorded fla-core's at its 128 seeds."""
+    reference`, recorded fla-core's at its 128 seeds. On sm100's route the witness of a packed row continuing
+    its entering memory, at the GPU's geometry (`ROWS_WITNESSES`)."""
 
 
 def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
