@@ -2012,9 +2012,12 @@ GATE = frozenset({"tests/reference_error.py", "src/dew/parity.py", "tests/op_cer
                   "tests/sampling_gate.py", "tests/test_sampling_gate.py",
                   "tests/learning_gate.py", "tests/test_learning_gate.py", "tests/one_draw.py",
                   "tests/float64_terms.py",
-                  "tests/rounding_bound.py", "tests/test_weighed_check.py", "tests/arm_arithmetic.py"})
+                  "tests/rounding_bound.py", "tests/test_weighed_check.py", "tests/arm_arithmetic.py",
+                  "tests/ties.py", "tests/test_no_ties.py"})
 """The gate's modules and the tests of the gate itself, the one place a float is compared within a
-bound: every other comparison goes through its assertion; the sampling gate (tests/sampling_gate.py)
+bound: every other comparison goes through its assertion; the ties check (tests/ties.py), the accurate
+form's claim over check 1's draws, compares a group's spread with the reference's error and an ulp, its
+verdict; the sampling gate (tests/sampling_gate.py)
 compares a statistic's rarity with its level, and the learning gate (tests/learning_gate.py) a claim's t
 over its runs with its threshold, each its verdict. The selection margins
 (tests/selection_margins.py) are the gate's preconditions for check 1 on a model that selects: their
