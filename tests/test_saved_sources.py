@@ -404,11 +404,11 @@ def test_a_media_decision_runs_native_release_carries_its_processor(tmp_path, mo
     """A decision run whose head's format holds no backbone of its family (a fresh head over Qwen 3.5's chat
     backbone, which ships an image processor) exports as its native release, which carries the copy of the
     processor's files the run holds as it carries its tokenizer's: with the release the run started from
-    gone, the export loads with its processor (row 15512: the export carried the tokenizer's copy alone,
-    and its processor was read from the gone release)."""
+    gone, the export loads as its task with its processor (`dew.pipeline`; row 15512: the export carried
+    the tokenizer's copy alone, and its processor was read from the gone release)."""
     from run_kinds import QWEN_TINY
 
-    from dew.interop import Pretrained
+    from dew.inference.loading import pipeline
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     release = tmp_path / "release"
@@ -420,7 +420,7 @@ def test_a_media_decision_runs_native_release_carries_its_processor(tmp_path, mo
     trained(run, tmp_path, "media", trainer={"checkpoint_final": True})
     shutil.move(release, tmp_path / "moved")
     export_run(SavedRun.pinned(str(tmp_path / "runs" / "media")), tmp_path / "exported")
-    assert Pretrained.load(str(tmp_path / "exported")).processor is not None
+    assert pipeline(str(tmp_path / "exported")).processor is not None
 
 
 @attending("xla")
