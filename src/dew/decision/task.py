@@ -1025,40 +1025,63 @@ class Decide(SavedRunTask, InItsForm):
     def compile_scoring(self, variables: Variables | None = None, rows: Sequence[Encoded] | None = None
                         ) -> tuple[PassShape, ...]:
         """Compile every text pass's program (`pass_shapes`) over `variables` (the task's own by
-        default), or with `rows`, those the passes over them take, as a server takes them in that order
-        (`planned_shapes`), so a scorer compiles none while it serves; returns the shapes compiled. A
-        call over rows compiles the shapes its passes take as each first comes (`logits`), each in turn;
-        one compiled here first, over the same rows shortest first, compiles them at once. Each
-        is a pass of the layout's shortest row at its shape, traced and lowered on the calling thread,
-        under every context its caller holds (a mesh, JAX's and Dew's own thread-local settings), which
-        the program its serving calls read is keyed by, and compiled by XLA at once with the others
-        (`dew.nn.kernels.options.compiled_together`). Where the budget declares no options (`Budget`), a
-        pass's own decide its program, which it compiles as it comes, and none is compiled here."""
-        return self._compiled(variables, self.pass_shapes if rows is None else self.planned_shapes(rows))
-
-    def _compiled(self, variables: Variables | None, shapes: Sequence[PassShape]) -> tuple[PassShape, ...]:
-        """`compile_scoring` of `shapes`: each text pass's program at them, compiled together, those the
-        probe fits; the shapes compiled, none where the budget declares no options."""
+        default), or with `rows`, the programs the passes over them run, as a server takes them in that
+        order (`planned_passes`), so a scorer compiles none while it serves; returns the shapes compiled. A
+        call over rows compiles the programs its passes take as each first comes (`logits`), each in turn;
+        one compiled here first, over the same rows shortest first, compiles them at once. Each is a pass
+        traced and lowered on the calling thread, under every context its caller holds (a mesh, JAX's and
+        Dew's own thread-local settings), which the program its serving calls read is keyed by, and compiled
+        by XLA at once with the others (`dew.nn.kernels.options.compiled_together`): over `rows`, each pass's
+        own rows, its options and question slots theirs, a pass widening them a program of its own
+        (`_widths`); with none, the layout's shortest row at each shape, its options the budget's, where it
+        declares them (`Budget`). Unknown traffic over a budget declaring none has no program to know: a
+        pass's own options decide its program, which it compiles as it comes."""
+        if rows is not None:
+            return self._compiled(variables, self.planned_passes(rows))
         if self.budget.options is None:
             return ()
-        mesh = mesh_of(self.variables if variables is None else variables)
         # A layout that keeps a schema whole lays the probe out past a window, or its schema past the
         # context, too small for it, and those shapes compile on their first pass.
         fits_context = self.context_length is None or all(
             len(row.context or ()) <= self.context_length for row in self._probe)
-        held = tuple(shape for shape in shapes
-                     if fits_context and shape.length >= max(len(row.tokens) for row in self._probe))
+        return self._compiled(variables, [(shape, self._probe) for shape in self.pass_shapes if fits_context
+                                          and shape.length >= max(len(row.tokens) for row in self._probe)])
+
+    def _compiled(self, variables: Variables | None, passes: Sequence[tuple[PassShape, Sequence[Encoded]]]
+                  ) -> tuple[PassShape, ...]:
+        """`compile_scoring` of `passes`, each a shape and the rows a pass of it holds: each program they
+        run (`_widths`) compiled together, once; the shapes compiled, in `pass_shapes`' order."""
+        mesh = mesh_of(self.variables if variables is None else variables)
+        programs = {}
+        for shape, rows in passes:
+            programs.setdefault((shape, *self._widths(shape, rows)), (shape, rows))
         with contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh), compiled_together():
-            for shape in held:
-                self._forwarded(self._probe, variables, shape)
-        return held
+            for shape, rows in programs.values():
+                self._forwarded(rows, variables, shape)
+        taken = {shape for shape, _ in programs.values()}
+        return tuple(shape for shape in self.pass_shapes if shape in taken)
+
+    def _widths(self, shape: PassShape, rows: Sequence[Encoded]) -> tuple[int, int | None]:
+        """The options a pass of `shape` over `rows` pads its questions to and the question slots it widens
+        its windows to (None: the shape's own), which with its shape are its program (`_forwarded`): the
+        budget's options where it declares them, unless a row asks more, else its rows' widest rounded up
+        to a power of two; and the most questions a row asks, past the shape's slots (`packing`)."""
+        offered = max(len(laid.options) for row in rows for laid in row.questions)
+        options = shape_bucket(offered, 1) if shape.options is None else max(shape.options, offered)
+        questions = max(len(row.questions) for row in rows)
+        return options, questions if questions > (shape.questions or 0) else None
 
     def planned_shapes(self, rows: Sequence[Encoded]) -> tuple[PassShape, ...]:
-        """The shapes the passes over `rows` take, in a server's order (`dew.inference.scoring.
-        ScoringServer`): each pass growing over them while its plan holds them (`planned`), running as
-        many as it takes (`PassPlan.taken`), the rest opening the next, and a row no plan holds a pass of
-        its own; each shape once, in `pass_shapes`' order."""
-        taken: set[PassShape] = set()
+        """The shapes the passes over `rows` take (`planned_passes`), each once, in `pass_shapes`' order."""
+        taken = {shape for shape, _ in self.planned_passes(rows)}
+        return tuple(shape for shape in self.pass_shapes if shape in taken)
+
+    def planned_passes(self, rows: Sequence[Encoded]) -> list[tuple[PassShape, Sequence[Encoded]]]:
+        """The passes over `rows`, each its shape and its rows, in a server's order (`dew.inference.scoring.
+        ScoringServer`): each pass growing over them while its plan holds them (`planned`), running as many
+        as it takes (`PassPlan.taken`), the rest opening the next, and a row no plan holds a pass of its
+        own."""
+        passes = []
         start = 0
         while start < len(rows):
             plan, end = self.planned(), start
@@ -1066,9 +1089,10 @@ class Decide(SavedRunTask, InItsForm):
                 end += 1
             # Those the plan runs now (`PassPlan.taken`), the first always, the rest first in the next.
             run = max(plan.taken(), 1)
-            taken.add(self._shape(rows[start:start + run]))
+            held = rows[start:start + run]
+            passes.append((self._shape(held), held))
             start += run
-        return tuple(shape for shape in self.pass_shapes if shape in taken)
+        return passes
 
     @functools.cached_property
     def _probe(self) -> list[Encoded]:
@@ -1198,10 +1222,9 @@ class Decide(SavedRunTask, InItsForm):
         from dew.decision.rows import PackedRows, forked_documents, model_row
 
         shape = self._shape(rows) if shape is None else shape
-        offered = max(len(laid.options) for row in rows for laid in row.questions)
         # A declared width holds a pass unless a row asks more, which widens it (a program of its own).
-        options = shape_bucket(offered, 1) if shape.options is None else max(shape.options, offered)
-        pack = self.packing(shape, max(len(row.questions) for row in rows))
+        options, questions = self._widths(shape, rows)
+        pack = self.packing(shape, questions)
         windows = first_fit_windows([model_row(row, options, self.context_length) for row in rows], pack)
         if len(windows) > shape.rows:
             raise ValueError(f"{len(rows)} rows pack into {len(windows)} windows of {shape.length} "
@@ -1532,9 +1555,8 @@ class Decide(SavedRunTask, InItsForm):
                 runs.append([])
             else:
                 runs[-1].extend(row.encoded for row in admitted)
-        taken = {shape for rows in runs if rows for shape in self.planned_shapes(rows)}
-        shapes = tuple(shape for shape in self.pass_shapes if shape in taken)
-        fresh = WireScoring(self._weightless, details=details, strict=strict, whole=whole, known=shapes)
+        passes = tuple(each for rows in runs if rows for each in self.planned_passes(rows))
+        fresh = WireScoring(self._weightless, details=details, strict=strict, whole=whole, known=passes)
         return fresh, self.variables
 
     def _read_wire(self, request: Mapping[str, object], *, strict: bool
@@ -1813,9 +1835,10 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
     decide: Decide
     passes: PassTokens = field(default_factory=PassTokens, compare=False)
     """The tokens each pass shape's text passes computed and their rows held (`PassTokens.metrics`)."""
-    known: tuple[PassShape, ...] | None = field(default=None, compare=False, repr=False)
-    """The shapes a known workload's text passes take (`Decide.scoring`'s `known`), which alone `compile`
-    compiles; None for unknown traffic, every shape (`Decide.pass_shapes`)."""
+    known: tuple[tuple[PassShape, Sequence[Encoded]], ...] | None = field(default=None, compare=False,
+                                                                           repr=False)
+    """A known workload's text passes (`Decide.scoring`'s `known`), each its shape and rows, whose programs
+    alone `compile` compiles; None for unknown traffic, every shape's (`Decide.pass_shapes`)."""
 
     @property
     def model(self) -> DecisionModel:
@@ -1839,9 +1862,11 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                                       variables)
 
     def compile(self, variables: Variables) -> tuple[PassShape, ...]:
-        # The text passes' programs (`Decide.pass_shapes`), those a known workload's passes take where it
+        # The text passes' programs (`Decide.pass_shapes`), those a known workload's passes run where it
         # holds them (`known`); a pass of images compiles on its first.
-        return self.decide._compiled(variables, self.decide.pass_shapes if self.known is None else self.known)
+        if self.known is None:
+            return self.decide.compile_scoring(variables)
+        return self.decide._compiled(variables, self.known)
 
 
 @dataclass(frozen=True)

@@ -212,3 +212,25 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
         server.run()
     for each, again in zip(*futures, strict=True):
         assert each.result() == again.result()
+
+
+@attending("xla")
+def test_a_server_of_a_known_workload_compiles_every_program_its_passes_run_whatever_its_budget(decide):
+    """A scoring server of a known offline workload (`Decide.scoring`'s `known`) compiles each program its
+    bodies' passes run, by their own rows (`planned_passes`): over a budget declaring no options, a
+    release's default, each pass's own width (its rows' widest, rounded up to a power of two), so serving
+    them compiles nothing; one that compiled one-option probes of the declared width alone, or none where
+    none is declared, compiled its passes as each first came (row 15411)."""
+    from dataclasses import replace
+
+    from dew.telemetry.compiles import Compiles
+
+    bodies = [REQUEST, {**REQUEST, "state": "Is the site down?"}]
+    task = replace(decide, budget=replace(decide.budget, options=None))
+    known = ScoringServer.from_task(*task.scoring(known=bodies))
+    assert known.programs
+    futures = [known.submit(body) for body in bodies]
+    with Compiles(None) as compiles:
+        known.run()
+    assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
+    assert all(future.result() for future in futures)
