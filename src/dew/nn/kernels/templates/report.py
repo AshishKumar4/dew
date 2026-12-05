@@ -1997,23 +1997,18 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     # Its options as JAX's persistent cache keys its compile by them (tests/cache_keys.py reads them),
     # written only where the log is read.
     _log.debug("a compile's options: %s", Said(compiled_with))
+
+    def compile() -> jax.stages.Compiled:
+        try:
+            with compile_slots().held(background=background):
+                return lowered.compile(compiled_with)
+        except jax.errors.JaxRuntimeError as error:
+            if untuned(error.error_code_string, str(error)):
+                raise Untuned(str(error), lowered) from error
+            raise
+
     held = _COMPILED_ONCE.get()
-    if held is None:
-        return _compiled(lowered, compiled_with, background=background)
-    return held.compiled(held.key(lowered, compiled_with),
-                         lambda: _compiled(lowered, compiled_with, background=background))
-
-
-def _compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions, *,
-              background: bool) -> jax.stages.Compiled:
-    """`lowered` compiled by XLA under `options` in one of this process's compile slots (`xla_compiled`)."""
-    try:
-        with compile_slots().held(background=background):
-            return lowered.compile(options)
-    except jax.errors.JaxRuntimeError as error:
-        if untuned(error.error_code_string, str(error)):
-            raise Untuned(str(error), lowered) from error
-        raise
+    return compile() if held is None else held.compiled(held.key(lowered, compiled_with), compile)
 
 
 class CompiledOnce:
@@ -2022,8 +2017,8 @@ class CompiledOnce:
     the constants JAX hoisted out of it, the objects themselves), the options it compiled under (as JAX's
     persistent cache keys them, `Said`) and its target's devices (their platform, kind and client, which
     the executable holds alive, so no other client takes its identity), released with Dew's programs
-    (`options.release`). A program another worker is compiling is that compile's (`compiled`): the parallel
-    workers of a compile (`attempts`) share the one holder, and each program compiles once among them."""
+    (`options.release`). The workers of a parallel compile (`attempts`) share it, each program compiled
+    once among them (`compiled`)."""
 
     def __init__(self) -> None:
         self.held: dict[Hashable, Future[jax.stages.Compiled]] = {}
@@ -2039,13 +2034,11 @@ class CompiledOnce:
         return program_key(lowered), str(Said(options)), placed
 
     def compiled(self, key: Hashable, compile: Callable[[], jax.stages.Compiled]) -> jax.stages.Compiled:
-        """The executable of the program `key` names: the one compiled or compiling already, its result or
-        its exception, or `compile`'s, reserved before it runs so no other worker compiles it beside; a
-        compile refused is not held, so a later call compiles it afresh."""
+        """The executable of the program `key` names: the one compiled or compiling already (its result or
+        its exception), or `compile`'s, reserved before it runs; a refused compile is not held."""
         with self.lock:
             pending = self.held.get(key)
-            mine = pending is None
-            if mine:
+            if mine := pending is None:
                 pending = self.held[key] = Future()
         if not mine:
             return pending.result()

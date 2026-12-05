@@ -7,6 +7,7 @@ import itertools
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from arm_forms import without_ynn
 from reference_error import ahead_arm, as_given, assert_as_exact
 from truths_ahead import UNPREPARED, compiled_truths
@@ -203,38 +204,42 @@ def test_compiled_once_shares_no_program_another_structure_or_its_constants_tell
         assert report.xla_compiled(scaled(first), None) is one
 
 
-def test_compiled_once_compiles_a_program_two_workers_ask_for_at_once_once(monkeypatch):
-    """Two workers of a parallel compile (`report.attempts`, the one holder in each's context) asking
-    for one program while the first compiles it: the second takes the first's executable, compiled once,
-    where each missed the holder and compiled its own (the 06:00 audit's #4)."""
-    import contextvars
+def test_compiled_once_compiles_a_program_two_workers_ask_for_at_once_once():
+    """Two workers of a parallel compile (`report.attempts`, the one holder in each's context) asking for
+    one program while the first compiles it: the second takes the first's executable, compiled once, where
+    each missed the holder and compiled its own (the 06:00 audit's #4); a refused compile is not held, so the
+    next ask compiles it afresh."""
     import threading
-    import time
     from concurrent.futures import ThreadPoolExecutor
 
     from dew.nn.kernels.templates import report
 
-    x = jnp.arange(8, dtype=jnp.float32)
-    compiled, asked = [], threading.Event()
-    real = report._compiled
+    holder, compiled, asked, done = report.CompiledOnce(), [], threading.Event(), object()
 
-    def held(lowered, options, *, background):
-        compiled.append(lowered)
-        # The first compile holds until the second worker asks, and a moment past it.
+    def compile():
+        compiled.append(None)
+        # Holding until the second worker asks, and a moment past it, while it reaches the holder.
         asked.wait(timeout=30)
-        time.sleep(0.2)
-        return real(lowered, options, background=background)
+        threading.Event().wait(0.2)
+        return done
 
-    monkeypatch.setattr(report, "_compiled", held)
-
-    def ask(lowered):
+    def ask():
         asked.set()
-        return report.xla_compiled(lowered, None)
+        return holder.compiled("a program", compile)
 
-    with report.compiled_once(), ThreadPoolExecutor(2) as pool:
-        lowered = [jax.jit(lambda x: x + 1).lower(x) for _ in range(2)]
-        first = pool.submit(contextvars.copy_context().run, report.xla_compiled, lowered[0], None)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(holder.compiled, "a program", compile)
         while not compiled:
-            time.sleep(0.01)
-        second = pool.submit(contextvars.copy_context().run, ask, lowered[1])
-        assert first.result() is second.result() and len(compiled) == 1
+            threading.Event().wait(0.01)
+        second = pool.submit(ask)
+        assert first.result() is second.result() is done and len(compiled) == 1
+
+    class Refused(Exception):
+        """A compile XLA refused."""
+
+    def refused():
+        raise Refused
+
+    with pytest.raises(Refused):
+        holder.compiled("another", refused)
+    assert holder.compiled("another", lambda: done) is done
