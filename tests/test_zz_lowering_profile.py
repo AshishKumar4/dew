@@ -16,6 +16,13 @@ SCRIPT = textwrap.dedent('''
     from dew.nn.kernels import generation
     from dew.registry import models
     mode, path = sys.argv[1], sys.argv[2]
+    import collections, logging
+    events = collections.Counter()
+    jax.monitoring.register_event_listener(
+        lambda event, **_: events.update([event]) if "lowering_cache" in event else None)
+    handler = logging.StreamHandler(io.StringIO())
+    logging.getLogger("jax._src.pallas.mosaic_gpu").addHandler(handler)
+    logging.getLogger("jax._src.pallas.mosaic_gpu").setLevel(logging.DEBUG)
     profile = cProfile.Profile()
     profile.enable()
     started = time.time()
@@ -33,7 +40,10 @@ SCRIPT = textwrap.dedent('''
         lowered = logits.lower(params, tokens)
         done = time.time()
     profile.disable()
-    out = {"mode": mode, "build_seconds": round(built - started, 1), "lower_seconds": round(done - built, 1)}
+    out = {"mode": mode, "build_seconds": round(built - started, 1), "lower_seconds": round(done - built, 1),
+           "events": dict(events), "lowering_cache_dir": jax.config.jax_pallas_lowering_cache_dir,
+           "sources": __import__("os").environ.get("JAX_PALLAS_LOWERING_CACHE_SOURCES"),
+           "log": handler.stream.getvalue()[-3000:]}
     if True:
         stream = io.StringIO()
         pstats.Stats(profile, stream=stream).sort_stats("cumulative").print_stats("dew/|lowering|mosaic|compiler.py|pxla", 90)
