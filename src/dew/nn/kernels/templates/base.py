@@ -75,13 +75,21 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
         return stored[0]
     with _facts.recording() as reads:
         config = derive(op, ba, target)
-    # Kept only where its key states every fact it read: none, its own launch's refusals
-    # (`report.refusals_of`) or JAX's settings its contexts hold (`SETTINGS`); another fact's answer (another
-    # launch's refusals, a wheel's presence, another setting) would hold it where that answer no longer does.
-    stated = {_fact(report.refusals_of, inputs[0]), *(_fact(setting) for setting in SETTINGS)}
-    if key is not None and all(read in stated for read in reads):
+    # Kept only where its key states every fact it read, each answering as the key holds it: its own
+    # launch's refusals as its snapshot (`report.refusals_of`; a refusal another compile recorded meanwhile
+    # stepped it to a config the key does not state, row 15491) and JAX's settings as its contexts
+    # (`SETTINGS`); another fact's answer (another launch's refusals, a wheel's presence) would hold it where
+    # that answer no longer does.
+    keyed = {_fact(report.refusals_of, inputs[0]): _facts.stated(inputs[2]),
+             **{_fact(setting): _facts.stated(value)
+                for setting, value in zip(SETTINGS, contexts[-len(SETTINGS):], strict=True)}}
+    if key is not None and all(keyed.get(read, _UNKEYED) == answer for read, (_, answer) in reads.items()):
         tuning.store_choice(target.generation, key, (config,))
     return config
+
+
+_UNKEYED = object()
+"""A fact's answer a stored derivation's key does not state (`_kept_derivation`): equal to no answer."""
 
 
 def _fact(fact: Callable, *question) -> tuple[str, Hashable]:
