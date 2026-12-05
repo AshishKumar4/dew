@@ -33,24 +33,100 @@ def test_an_equally_exact_arm_passes_at_its_declared_seeds_and_one_three_times_o
 def test_a_value_not_finite_on_the_last_draw_a_site_evaluates_fails_it():
     """A site whose every leaf passes at its first look (64 of its 256 declared seeds, `parity_stages.looks`)
     stops there, and a NaN on the last draw it evaluated fails it, not finite: the hard rules read every
-    draw a site evaluates, whatever look its ratio decides at (owner, 2026-12-04). Clean, the same draws pass
-    at that look, drawing no seed past it."""
+    draw a site evaluates, whatever look its ratio decides at (owner, 2026-12-04), its own draws or a pool
+    past the look a judge holds (seed 100 of 128 pooled). Clean, the same draws pass at that look, drawing no
+    seed past it."""
     from dew.parity_stages import looks
 
     declared = 256
     first = looks(declared)[0]
     drawn = []
 
-    def draw(seed: int, planted: bool):
+    def draw(seed: int, planted: int | None):
         drawn.append(seed)
         ours, theirs, truth = rounded()(seed)
-        if planted and seed == first - 1:
+        if seed == planted:
             ours = {"x": ours["x"].copy()}
             ours["x"][3] = np.nan
         return ours, theirs, truth
 
-    parity.judge(lambda seed: draw(seed, planted=False), declared, "clean")
+    parity.judge(lambda seed: draw(seed, None), declared, "clean")
     assert max(drawn) == first - 1
     with pytest.raises(parity.GateFailure) as failed:
-        parity.judge(lambda seed: draw(seed, planted=True), declared, "planted")
+        parity.judge(lambda seed: draw(seed, first - 1), declared, "planted")
     assert {finding.rule for finding in failed.value.findings} == {"not finite"}
+    for planted, rules in ((None, set()), (100, {"not finite"})):
+        pool = parity._drawn_over(lambda seed, planted=planted: draw(seed, planted), examples=False)(0, 128)
+        ((over, unresolved),), look, _ = parity.staged_site([pool.between], declared, ["pooled"], [1],
+                                                            evaluated=128)
+        assert (look, {finding.rule for finding in over}, unresolved) == (first, rules, [])
+
+
+def _scalars(mine, theirs, worst=None, finite=None) -> parity._Draws:
+    """A site's draws of one scalar leaf: Dew's and the reference's log squared errors a seed, each seed's
+    worst rows' (`worst`, `[seed, 1, 2]`) and whether its value is finite, none failing where not given."""
+    mine, theirs = np.asarray(mine, float)[:, None], np.asarray(theirs, float)[:, None]
+    count = len(mine)
+    return parity._Draws(["/x"], mine, theirs, np.zeros((count, 1, 2)) if worst is None else worst,
+                         [[parity.NO_ZERO_ROWS] for _ in range(count)],
+                         np.ones((count, 1), bool) if finite is None else finite, (1,))
+
+
+def _stopped(draws: parity._Draws, seeds: int, **options) -> tuple[int, set[str], set[str]]:
+    """Where check 1 stops a site of `seeds` declared seeds over `draws`, its over findings' rules and its
+    unresolved ones'."""
+    ((over, unresolved),), look, _ = parity.staged_site([draws.between], seeds, ["site"], [1], **options)
+    return look, {finding.rule for finding in over}, {finding.rule for finding in unresolved}
+
+
+def test_no_seed_past_a_look_passes_a_look_its_own_seeds_refuse():
+    """A judge's pool holds seeds past a look (`evaluated`), every rule but the ratio's reading them all: a
+    look its own seeds refuse never passes by them. A site of 64 seeds whose worst row fails over its 64, and
+    whose later seeds raise the reference's worst row past it while Dew's error grows ten times, is judged at
+    its second stage over all 320, over, as the two stages judged it; and a site of 128 whose reference is
+    exact on its first look's 64 seeds alone, Dew's error three times the reference's past them, has no
+    ratio at that look and is over at the next (review of the sequential check, P1: each passed at its first
+    look)."""
+    rng = np.random.default_rng(15409)
+    errors = rng.standard_normal(320)
+    worst = np.zeros((320, 1, 2))
+    worst[:64, 0, 0], worst[64:, 0, 1] = np.log(1e3), np.log(1e6)
+    grown = np.concatenate([errors[:64], errors[64:] + 2 * np.log(10)])
+    assert _stopped(_scalars(grown, errors, worst), 64, evaluated=320) == (320, {"pooled"}, set())
+    exact_first = np.concatenate([np.full(64, -np.inf), np.zeros(576)])
+    assert _stopped(_scalars(np.full(640, np.log(9)), exact_first), 128, evaluated=128) == (
+        128, {"pooled"}, set())
+
+
+def test_a_looks_interval_holds_errors_float64_scales_into_its_subnormals():
+    """A look's resampled sums (`_look_intervals`) of errors spanning more of a log than float64 holds once
+    scaled by their largest are summed by their logs: one seed's error 1.4 times the reference's and every
+    other's 744 below it (2.35 times the reference's), the resamples without that seed read 2.35, where
+    rounded to float64's least subnormal they read 1, and the first look of a site of 128 seeds passed a
+    site it does not decide (review of the sequential check, P1)."""
+    mine, theirs = np.full(640, -744.06), np.full(640, -2 * np.log(1.4) - 745.10)
+    mine[0], theirs[0] = 0.0, -2 * np.log(1.4)
+    from dew.parity_stages import looks
+
+    look, over, unresolved = _stopped(_scalars(mine, theirs), 128)
+    assert look > looks(128)[0], (look, over, unresolved)
+
+
+def test_an_infinite_value_fails_a_look_not_finite_with_no_ratio_read():
+    """An infinite value at a site of 128 seeds fails its first look not finite, its leaf left out of the
+    look's resampled intervals, whose infinity less the largest was NaN, NumPy's warning raised before any
+    finding (review of the sequential check, P1)."""
+    errors = np.random.default_rng(10).standard_normal(640)
+    mine, finite = errors.copy(), np.ones((640, 1), bool)
+    mine[10], finite[10] = np.inf, False
+    assert _stopped(_scalars(mine, errors, finite=finite), 128) == (64, {"not finite"}, set())
+
+
+def test_a_host_class_judged_alone_takes_no_typical_draws_pass():
+    """A host class judged alone over every draw it holds (`staged_site`'s `at`, check1_judge's
+    `_passes_alone`) is judged as a first stage was, no typical draw passing a leaf its pooled ratio leaves
+    undecided: one seed six times off among sixty-three equal ones stays inconclusive (review of the
+    sequential check: at its last look, the typical draw passed it)."""
+    mine, theirs = np.zeros(64), np.zeros(64)
+    theirs[0], mine[0] = 30.0, 30.0 + 2 * np.log(6)
+    assert _stopped(_scalars(mine, theirs), 64, at=(64,)) == (64, set(), {"inconclusive"})

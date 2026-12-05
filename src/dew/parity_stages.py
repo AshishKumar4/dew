@@ -23,11 +23,12 @@ the count a site declares is fixed by draws its verdict never sees; a recording'
 
 
 def looks(seeds: int) -> tuple[int, ...]:
-    """The counts check 1 judges a site of `seeds` declared seeds at, in order (`dew.parity._staged`): a site
-    of FLOOR seeds or fewer at `seeds` and at its last look, `staged_units(seeds)`, check 1's two stages; a
-    larger one from FLOOR, doubling, beside each multiple of `seeds` to its last look. Fixed before any
-    draw, so a site spends its error budget over them equally; a plan cuts its later map tasks at them
-    (tools/armada)."""
+    """The counts check 1 judges a site of `seeds` declared seeds at, in order (`dew.parity.staged_site`): a
+    site of FLOOR seeds or fewer at `seeds` and at its last look, `staged_units(seeds)`, check 1's two stages;
+    a larger one from FLOOR, doubling, beside each multiple of `seeds` to its last look, fixed before any
+    draw, so it spends its error budget over them equally. A judge's ask for its next look's seeds
+    (tests/map_judge.py's `ask_later`) releases every later map task its plan cut past its declared seeds
+    (tools/armada), which it judges a look at a time."""
     most, count = staged_units(seeds), FLOOR
     if seeds <= FLOOR:
         return (seeds, most)
