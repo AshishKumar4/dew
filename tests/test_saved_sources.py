@@ -414,7 +414,10 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     Qwen 3.5's chat backbone, its image processor with it) holds that processor's files as it holds its
     tokenizer's, so with the release gone it resumes and trains its second step, and its task loads, its
     processor read from the run's copy (row 15383: the processor was read from the release it recorded,
-    which a resume and a load needed in place)."""
+    which a resume and a load needed in place). Its weights average with a copy of it saved as runs were
+    before they recorded the processor's files (`processor_files` absent): one processor, its files read from
+    the source the copy records (row 15501: the two records differed, the soup refused them as two models).
+    """
     from run_kinds import QWEN_TINY
 
     from dew.decision import Decide
@@ -429,6 +432,14 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
                                 default=decision(tmp_path, drawn=False))
     trained(run, tmp_path, "media", trainer={"name": "media", "checkpoint_final": True})
     assert Decide.from_run(str(tmp_path / "runs" / "media")).processor is not None
+    earlier = tmp_path / "runs" / "earlier"
+    shutil.copytree(tmp_path / "runs" / "media", earlier)
+    [metadata] = earlier.glob("*/_CHECKPOINT_METADATA")
+    stated = json.loads(metadata.read_text())
+    settings = stated["custom_metadata"]["artifact"]["settings"]
+    assert settings.pop("processor_files")
+    metadata.write_text(json.dumps(stated))
+    assert Decide.averaged([str(tmp_path / "runs" / "media"), str(earlier)]).processor is not None
     shutil.move(release, tmp_path / "moved")
     trained(run, tmp_path, "media", trainer={"name": "media", "steps": 2, "checkpoint_final": True})
     task = Decide.from_run(str(tmp_path / "runs" / "media"))

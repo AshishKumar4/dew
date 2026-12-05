@@ -297,6 +297,18 @@ def _tokenizer_held(settings: "DecideSettings", run: str) -> "Tokenizer | str | 
     return found if isinstance(found, HFTokenizer) else settings.tokenizer
 
 
+def _processor_identity(settings: "DecideSettings") -> Mapping[str, str] | None:
+    """What the media processor of a run is, which runs compare by: its source's files by their hashes,
+    as its record states them (`processor_files`) or, a run saved before records did, as its source holds
+    them (`dew.interop.processors.source_files`); None for a run with no processor."""
+    from dew.interop.processors import source_files
+
+    if settings.processor is None:
+        return None
+    recorded = settings.processor_files
+    return recorded if recorded is not None else source_files(settings.processor)
+
+
 def _same_tokenizer(one: "Tokenizer | str | None", other: "Tokenizer | str | None") -> bool:
     """Whether two runs read one tokenizer, by Dew's one rule of it (`dew.data.text.same_tokenizer`): a run
     continued from a release reads the release's tokenizer, which an export wrote through transformers,
@@ -714,15 +726,19 @@ class Decide(SavedRunTask, InItsForm):
         settings = [saved_settings(saved, DecideSettings) for saved in recorded]
         # A setting its data derives (its padding, `metadata["derived"]`) may differ between the runs, and
         # their heads by how they run or train alone (`_head_changes`).
-        # Their tokenizers by what they are (`_same_tokenizer`), wherever each found it (`_tokenizer_held`).
+        # Their tokenizers by what they are (`_same_tokenizer`), wherever each found it (`_tokenizer_held`),
+        # and their processors' files alike (`_processor_identity`), a run saved before records stated them
+        # by its source's.
         tokenizers = [_tokenizer_held(own, run.directory) for own, run in zip(settings, pinned, strict=True)]
-        for directory, own, held in zip(runs, settings, tokenizers, strict=True):
+        processors = [_processor_identity(own) for own in settings]
+        for directory, own, held, files in zip(runs, settings, tokenizers, processors, strict=True):
             differing = [entry.name for entry in fields(DecideSettings)
                          if entry.metadata.get("derived") != "data"
-                         and entry.name not in ("head", "tokenizer", "tokenizer_files")
+                         and entry.name not in ("head", "tokenizer", "tokenizer_files", "processor_files")
                          and getattr(own, entry.name) != getattr(settings[0], entry.name)]
             differing += _head_changes(settings[0].head, own.head)
             differing += [] if _same_tokenizer(held, tokenizers[0]) else ["tokenizer"]
+            differing += [] if files == processors[0] else ["processor_files"]
             if differing:
                 raise NotOneModel(f"the run in {directory} differs from {runs[0]} in its "
                                   f"{', '.join(differing)}, so their weights are not one task's to average")
