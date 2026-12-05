@@ -16900,21 +16900,6 @@ null,
 1.434,
 3367571456
 ],
-"tests/test_contracts_norms.py::test_a_scheduled_call_holds_every_order_of_its_own_derivative[near the largest]": [
-0.592,
-null,
-3367571456
-],
-"tests/test_contracts_norms.py::test_a_scheduled_call_holds_every_order_of_its_own_derivative[near the least normal]": [
-0.606,
-null,
-3367571456
-],
-"tests/test_contracts_norms.py::test_a_scheduled_call_holds_every_order_of_its_own_derivative[normal]": [
-0.735,
-null,
-3367571456
-],
 "tests/test_contracts_norms.py::test_a_straight_through_rounding_holds_every_order[near the largest]": [
 0.406,
 null,
