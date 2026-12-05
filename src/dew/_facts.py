@@ -101,3 +101,22 @@ def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Calla
         return answer
 
     return read
+
+
+@traced_fact
+def matmul_precision() -> str | None:
+    """JAX's matmul precision as the process holds it now (`jax_default_matmul_precision`), the one a product
+    stating none multiplies at: a fact a trace reads where what it makes depends on it (a launch's derived
+    config, `dew.nn.kernels.templates.base`), so a value made under one precision holds under it alone."""
+    import jax
+
+    return jax.config.jax_default_matmul_precision
+
+
+@traced_fact
+def x64() -> bool:
+    """Whether JAX makes arrays 64 bits wide as the process holds it now (`jax_enable_x64`): a fact a trace
+    reads, as `matmul_precision` is."""
+    import jax
+
+    return bool(jax.config.jax_enable_x64)
