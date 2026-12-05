@@ -210,30 +210,17 @@ def members_of(cut: str, nodes: Sequence[str]) -> list[str]:
     return ordered[int(low):int(high)]
 
 
-def collected_variants(python: str, files: Sequence[str]) -> dict[str, dict[str, list[str]]]:
-    """Collect the actual parametrized node IDs and their marks once; never import tests into the planner."""
-    if not files:
-        return {}
-    with tempfile.TemporaryDirectory(prefix="prepare-nodes-") as tmp:
-        result = Path(tmp, "nodes.json")
-        env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(Path(__file__).parent),
-               os.environ.get("PYTHONPATH", ""))), "DEW_PREPARE_COLLECTION": str(result)}
-        proc = subprocess.run([f".venv-{python}/bin/python", "-m", "pytest", "--collect-only", "-q", "-p", "prepares",
-                        "-m", "gpu and not network and not check1_shards and not shards", *files],
-                       env=env, capture_output=True, text=True)
-        if proc.returncode not in (0, 5):
-            raise RuntimeError(f"GPU prepare collection failed:\n{proc.stdout[-6000:]}\n{proc.stderr[-2000:]}")
-        return json.loads(result.read_text())
+PREPARE_MARKS = "gpu and not network and not check1_shards and not shards"
 
 
-def pytest_collection_finish(session):
-    """The collect-only subprocess installs this plugin, after every marker and selection has run."""
-    groups: dict[str, dict[str, list[str]]] = {}
-    for item in session.items:
-        file = item.nodeid.partition("::")[0]
-        mode = "users" if item.get_closest_marker("users_process") else "lane"
-        groups.setdefault(file, {}).setdefault(mode, []).append(item.nodeid)
-    Path(os.environ["DEW_PREPARE_COLLECTION"]).write_text(json.dumps(groups))
+def collected_plan(ci, python: str, timings: dict, stamped: dict):
+    names = [file for file in ci.test_files() if marked(Path(file).read_text(), "gpu")]
+    selection = ci.collection.selected(python, PREPARE_MARKS, names, tolerant=True)
+    # A failed module has no trustworthy node membership. Run its real collection as its own red row.
+    broken = [{"name": f"{python}-prepare-collect-{i}", "python": python, "tests": name, "split": ci.COLLECT,
+               "rows": [ci.row(python, name, ci.COLLECT)], "weight": ci.COLLECT_SECONDS, **stamped, "cache": "off"}
+              for i, name in enumerate(selection.errors)]
+    return broken, planned(selection.nodes, timings.get("prepare_nodes", {}), python, ci.VARIED, budget(ci))
 
 
 def planned(collected: Mapping[str, Mapping[str, list[str]]], samples: Mapping[str, Mapping[str, float]],
@@ -475,7 +462,7 @@ def graded(rows: list[dict], unprepared: Mapping[str, list[dict]], before: Abstr
             red = ({"exitCode": 1, "output": "\n".join([*said, found.get("output") or ""]),
                     "new_unprepared": sorted(record["identity"] for record in new)} if new else {})
         elif before == UNREAD and judged_ and not found.get("exitCode"):
-            red = {"exitCode": 1, "kind": stale, "failed": [], "output": (
+            red = {"exitCode": 1, "kind": stale, "failed": [], "baseline_unread": True, "output": (
                 f"not graded: it left {len(judged_)} cells unprepared in its {generation} prepare, and "
                 "main's runs of it were not read whole; it runs again")}
         else:
@@ -512,13 +499,11 @@ def entries(ci, python: str, timings: dict, target: float, cache: str, stamped: 
     `reusable`, over its `prepare_shared`) read by a kept task of such rows, as any row is; every other its
     own task, weighed by its last seconds or `PREPARE_SECONDS`, a cold one's more. Its tests begin `TOKEN`,
     so its task runs it as a prepare (`run`)."""
-    names = [file for file in ci.test_files() if marked(Path(file).read_text(), "gpu")]
-    scheduled = planned(collected_variants(python, names), timings.get("prepare_nodes", {}), python,
-                        ci.VARIED, budget(ci))
+    broken, scheduled = collected_plan(ci, python, timings, stamped)
     costs = {(name, group): weight for name, group, weight in scheduled}
     rows_ = list(costs)
     if not rows_:
-        return []
+        return broken
     missed: dict[str, int] = {}
     found = ci.reusable(python, rows_, ci.prepare_shared(python), missed) if cache != "off" else {}
     print(f"plan: {python}: dry prepares kept {len(found)} of {len(rows_)}; not kept: {missed}",
@@ -529,7 +514,7 @@ def entries(ci, python: str, timings: dict, target: float, cache: str, stamped: 
                 "rows": [ci.row(python, name, group) for name, group in held], "weight": float(len(held)),
                 **stamped}
                for index, held in enumerate(ci.kept_tasks(python, found, target), start=1)]
-    return entries + [
+    return broken + entries + [
         {"name": f"{python}-prepare-{index}", "python": python, "tests": TOKEN + name, "split": group,
          "rows": [ci.row(python, name, group)], **stamped,
          "weight": costs[name, group]}

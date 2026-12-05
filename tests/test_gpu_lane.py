@@ -65,6 +65,26 @@ def dry_checkout(root: Path) -> None:
     (root / "tests/test_gpu_vae.py").write_text(VAE_FILE)
 
 
+def test_required_prepare_seals_its_baseline_and_pointer_locally_before_a_result_can_publish(
+        ci, tmp_path, monkeypatch, cache_worker):
+    from armada_support import commit
+
+    url, stored, requests = cache_worker
+    name, held = "3.12:tests/test_gpu_attention.py#11/14@prepare-sm90", "GenuineIntel-6-106"
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({name: 313.4}))
+    sha = commit(tmp_path, "required prepare source")
+    ci.run_keys.head_commit.cache_clear()
+    ran = {"exitCode": 0, "unprepared": ["a"], "unprepared_cells": [["test", "where", "why"]]}
+    monkeypatch.setenv("DEW_XLA_CACHE_URL", url)
+    monkeypatch.delenv("DEW_REQUIRED_OUTBOX_STORE", raising=False)
+    assert not ci.run_keys.baselined("3.12", name, held, ran)
+    monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", url)
+    assert ci.run_keys.baselined("3.12", name, held, ran, green="a" * 64)
+    assert ran["prepare_publication"] == {"key": ci.baseline_key(sha, "3.12", name, held), "green": "a" * 64}
+    assert ran["unprepared_cells"] == [["test", "where", "why"]]
+    assert not stored and not requests
+
+
 def test_a_dry_prepares_row_is_red_for_each_cell_it_left_unprepared_that_mains_run_did_not(ci):
     """A dry prepare's row (prepares.py's `graded`) is red where it left a cell unprepared that main's run of
     the row did not (its test and where in it: one deferred cell of a test is no mask for a sibling), its
@@ -92,7 +112,7 @@ def test_a_dry_prepares_row_is_red_for_each_cell_it_left_unprepared_that_mains_r
         greens = [graded(before, reused=reused)["exitCode"] for before in (set(cells), ci.prepares.BOOTSTRAP)]
         assert greens == [0, 0]
         unread = graded(ci.prepares.UNREAD, reused=reused)
-        assert (unread["exitCode"], unread["kind"]) == (1, ci.grading.STALE)
+        assert (unread["exitCode"], unread["kind"], unread["baseline_unread"]) == (1, ci.grading.STALE, True)
         assert graded(ci.prepares.UNREAD, reused=reused, records=[])["exitCode"] == 0
     assert graded(set(cells), code=1)["exitCode"] == 1
     assert graded(set(cells), code=1, kind=ci.grading.STALE)["kind"] == ci.grading.STALE
@@ -181,7 +201,17 @@ def test_collected_prepare_groups_run_each_real_variant_node_exactly_once(ci, tm
                           "@pytest.mark.gpu\n@pytest.mark.users_process\ndef test_users():\n"
                           "    open('ran', 'a').write('users\\n')\n"
                           "def test_cpu():\n    raise AssertionError('not a GPU prepare')\n")
-    selected = ci.prepares.collected_variants("3.12", [file])
+    broken = "tests/test_broken_gpu.py"
+    Path(broken).write_text("import pytest\npytestmark = pytest.mark.gpu\n"
+                            "import a_module_that_does_not_exist\n")
+    mixed = ci.prepares.entries(ci, "3.12", {}, 750, "off", {})
+    failed, = [e for e in mixed if e["tests"] == broken]
+    out = tmp_path / "collection-red.json"
+    ci.collect("3.12", [broken], out, 120)
+    bad, = json.loads(out.read_bytes())["rows"]
+    assert failed["rows"] == [bad["name"]] and bad["exitCode"] == 1
+    assert "a_module_that_does_not_exist" in bad["output"]
+    selected = ci.collection.selected("3.12", ci.prepares.PREPARE_MARKS, [broken, file], tolerant=True).nodes
     assert len(selected[file]["lane"]) == 3 and selected[file]["users"] == [file + "::test_users"]
     env = {**os.environ, "DEW_SPLIT_EVENLY": "1", "PYTHONPATH": str(Path(ci.prepares.__file__).parent)}
     for _, group, _ in ci.prepares.planned(selected, {}, "3.12", "@", 750):
