@@ -7,7 +7,6 @@ import collections
 import contextlib
 import functools
 import json
-import weakref
 from collections.abc import Callable, Iterator, Sequence
 
 import jax
@@ -336,19 +335,28 @@ def shared(fn):
     return held
 
 
-_ONCE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_ONCE: collections.OrderedDict[int, tuple[Callable, dict]] = collections.OrderedDict()
+"""Each function `once` made its forms of, by its identity, with them: the last `SHARED`, as `_SHARED` keeps
+the functions it hands out. A form holds its function (`Truth.fn`, `Written.fn`), so the function and its
+forms are released together, the oldest first, never kept by its own forms."""
 
 
 def once(make: Callable, fn, *options):
-    """`make(fn, *options)` (a jit of `fn`, its twin as written, its truth), made once a process for each
-    function and hashable `options`, so a reference `shared` hands every label is traced and lowered by one
-    jit, never by one made again a label (JAX keys a trace by the jit that runs it); made afresh for a
-    function no weak reference holds."""
+    """`make(fn, *options)` (a jit of `fn`, its twin as written, its truth), made once for each of the last
+    `SHARED` functions a process made forms of and hashable `options`, so a reference `shared` hands every
+    label is traced and lowered by one jit, never by one made again a label (JAX keys a trace by the jit that
+    runs it)."""
     key = (make, *options)
+    entry = _ONCE.get(id(fn))
+    if entry is None or entry[0] is not fn:
+        entry = _ONCE[id(fn)] = (fn, {})
+    _ONCE.move_to_end(id(fn))
+    while len(_ONCE) > SHARED:
+        _ONCE.popitem(last=False)
+    made = entry[1]
     try:
-        made = _ONCE.setdefault(fn, {})
         held = made.get(key)
-    except TypeError:  # no weak reference to `fn`, or an option no hash keys
+    except TypeError:  # an option no hash keys
         return make(fn, *options)
     if held is None:
         held = made[key] = make(fn, *options)

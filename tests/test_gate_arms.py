@@ -243,3 +243,27 @@ def test_compiled_once_compiles_a_program_two_workers_ask_for_at_once_once():
     with pytest.raises(Refused):
         holder.compiled("another", refused)
     assert holder.compiled("another", lambda: done) is done
+
+
+def test_a_function_check_1_made_forms_of_is_released_with_them():
+    """A function whose forms check 1 made (`arm_arithmetic.once`: its truth, its twin as written) is released
+    with them once `SHARED` later functions had forms made, as `shared` releases the functions it hands out:
+    its forms hold it (`Truth.fn`), so a cache weakly keyed by it and strongly holding them kept it, its
+    closed-over arrays and its compiled programs for the rest of the process."""
+    import gc
+    import weakref
+
+    from arm_arithmetic import SHARED, Truth, once
+
+    def scaled(factor):
+        weights = jnp.full((256,), factor)
+        return lambda x: x * weights
+
+    first = scaled(2.0)
+    np.testing.assert_array_equal(once(Truth, first, None)(jnp.ones(256)), np.full(256, 2.0))
+    held = weakref.ref(first)
+    del first
+    for factor in range(SHARED):
+        once(Truth, scaled(float(factor)), None)
+    gc.collect()
+    assert held() is None
