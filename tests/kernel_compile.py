@@ -507,9 +507,13 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
 
     def compiled() -> dict:
         executable = lowered.compile()
+        # Its compiled module, the facts its route is read from by each run's readers (`_route`).
+        (module,) = executable.runtime_executable().hlo_modules()
+        serialized = None if mesh is None else module.as_serialized_hlo_module_proto()
         return {"thunks": [[name, base64.b64encode(proto).decode()]
                            for name, proto in assembled.executable_thunks(executable)],
-                "route": None if mesh is None else _route(lowered, executable, mesh), "program": True}
+                "module": None if serialized is None else base64.b64encode(serialized).decode(),
+                "program": True}
 
     try:
         with printing:
@@ -527,8 +531,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     thunks = [(name, base64.b64decode(proto)) for name, proto in made["thunks"]]
     if directory is not None:
         record["binaries"] = _executable_binaries(thunks, modules, judge, decoded=decoded)
-    if expected is not None:
-        record["route"] = made["route"]
+    if expected is not None and mesh is not None:
+        record["route"] = _route(lowered, base64.b64decode(made["module"]), mesh)
     record["thunks"] = [name for name, _ in thunks]
     if directory is not None:
         return None
@@ -627,11 +631,13 @@ ESTIMATES: dict[str, str] = {}
 """Each Mosaic GPU kernel's resource estimate this process read, by its module (its kernel hash)."""
 
 
-def _route(lowered, executable, mesh: Mesh) -> dict:
+def _route(lowered, module: bytes, mesh: Mesh) -> dict:
     """What a compiled route shows (`Expected`): its launches by name, the operands each of their calls
-    reads, and its collectives over `mesh`, JSON's types (a record a process of its own writes back). Its
-    launches are those a run of it reaches (`kernel_calls`), not a loop's of no trips, which the resource
-    compile reads all the same (`unrun`): a route whose launch never runs does not take it."""
+    reads, and its collectives over `mesh` in its compiled `module` (its serialized `HloModuleProto`), JSON's
+    types (a record a process of its own writes back). Read afresh each run from the lowered program and the
+    module its compile record keeps (`compile_records`), so an edit to a reader judges kept compiles again
+    (row 15516). Its launches are those a run of it reaches (`kernel_calls`), not a loop's of no trips, which
+    the resource compile reads all the same (`unrun`): a route whose launch never runs does not take it."""
     calls = kernel_calls(lowered)
     shards: dict[str, list] = {}
     for call in calls:
@@ -640,7 +646,7 @@ def _route(lowered, executable, mesh: Mesh) -> dict:
         shards.setdefault(kernel, []).append([list(shape) for shape in call.operands])
     return {"launches": sorted(shards), "shards": shards,
             "collectives": sorted([op, sorted(axes)]
-                                  for op, axes in collective_axes(executable, mesh))}
+                                  for op, axes in collective_axes(module, mesh))}
 
 
 def route_failures(cases, found: list[dict]) -> list[str]:

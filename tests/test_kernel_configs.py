@@ -981,6 +981,49 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     assert compiles == [False, True] and written[stated]["dumps"] == body["dumps"], compiles
 
 
+ROUTED_KEPT = """
+import functools, json, os, sys
+import compile_records
+import kernel_compile as kc
+import test_kernel_configs as configs
+
+mode, path = sys.argv[1], sys.argv[2]
+store = json.load(open(path)) if os.path.exists(path) else {}
+compile_records.STORE[:] = [store.get, store.__setitem__]
+if mode == "reread":
+    kc.collective_axes = lambda module, mesh: {("all-reduce", frozenset({"data"}))}
+expected = kc.Expected(axes=(("data", 1),), specs=(None,), launches=frozenset({"dew_gmm"}))
+case = configs.support.KernelCase("nvfp4 16 rows", functools.partial(configs._nvfp4_projected, 16, None),
+                                  expected=expected)
+[found] = kc.compile_mosaic_kernels([case], "sm80")
+json.dump(store, open(path, "w"))
+print(json.dumps(found["route"]))
+"""
+"""A routed case (an NVFP4 projection on a compile-only A100) compiled in a fresh process over a compile
+record store held in the file argv[2]: `fill` as it is, `reread` with its collectives' reader replaced
+(`kernel_compile.collective_axes`, as an edit of it would): its route."""
+
+
+@COMPILES_ON_CPU
+def test_a_kept_compiles_route_is_read_by_the_readers_of_its_run(tmp_path):
+    """A routed case's compile kept (`compile_records`) keeps its compiled module, and each run reads its
+    route from it by the run's own readers (`kernel_compile._route`): a run whose collectives' reader changed
+    reads the change from the kept compile, where a route kept whole answered with the reader that compiled
+    it (row 15516), the compile gate judging stale evidence."""
+    store = tmp_path / "store.json"
+
+    def ran(mode: str) -> dict:
+        environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+        run = subprocess.run([sys.executable, "-c", ROUTED_KEPT, mode, str(store)], capture_output=True,
+                             text=True, env=environment, timeout=1500)
+        assert run.returncode == 0, run.stderr[-3000:]
+        return json.loads(run.stdout.splitlines()[-1])
+
+    filled, reread = ran("fill"), ran("reread")
+    assert filled["collectives"] == [] and filled["launches"] == ["dew_gmm"], filled
+    assert reread["collectives"] == [["all-reduce", ["data"]]], reread
+
+
 PAIRED_BUILDS = """
 import dataclasses, json, sys
 import kernel_compile as kc
