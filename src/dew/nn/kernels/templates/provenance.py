@@ -8,7 +8,7 @@ import collections
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, MutableMapping, Sequence
 
 import jax.numpy as jnp
 import numpy as np
@@ -119,6 +119,11 @@ class _Facts[Fact]:
 
     def carried(self, trip: Callable[[list], list], entering: list) -> list:
         raise NotImplementedError
+
+    @functools.cached_property
+    def converged(self) -> dict[Hashable, list]:
+        """Each loop's carries its trips agree on, by the loop and its entering carries (`_looped`)."""
+        return {}
 
 
 class _Layouts(_Facts[fragments.FragmentedLayout]):
@@ -300,7 +305,7 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
         body_consts = given[params["cond_nconsts"]:consts]
         body = params["body_jaxpr"].jaxpr
         return _looped(lambda carried, into: _propagated(body, [*body_consts, *carried], into, facts),
-                       list(given[consts:]), found, facts, None)
+                       list(given[consts:]), found, facts, None, (body, tuple(body_consts)))
     if primitive is lax.scan_p:
         consts, carried, xs = map(list, params["ft_in"].update(given).unpack())
         body = params["jaxpr"].jaxpr
@@ -318,7 +323,8 @@ def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -
             return carried + [None] * (len(outs) - len(carried))
         kept = _looped(lambda held, into: _propagated(body, [*consts, *held, *([None] * len(xs))], into,
                                                       facts)[:len(held)],
-                       carried, found, facts, params["length"] if whole else None)
+                       carried, found, facts, params["length"] if whole else None,
+                       (body, tuple(consts), len(xs)))
         return kept + [None] * (len(outs) - len(kept))
     if inner is not None:
         # A call (a jit's, a custom rule's, a custom batching's): its program on its operands one for one.
@@ -339,19 +345,27 @@ def unrolled(params: Mapping) -> bool:
 
 
 def _looped(trip: Callable[[list, MutableMapping], list], entering: list, found: MutableMapping,
-            facts: _Facts, trips: int | None) -> list:
+            facts: _Facts, trips: int | None, loop: Hashable) -> list:
     """A loop's carries' facts, `trip` one trip's yields given its carries' and where it notes its values':
     over `trips` trips one after another where its lowering unrolls it whole, each noted in `found`; else at
     the carries its trips agree on (`facts.carried`), searched over trips noting into a scratch layer over
-    `found`, then the body noted once at them, so no value of a trial's carries stands."""
+    `found`, then the body noted once at them, so no value of a trial's carries stands. The carries a `loop`
+    (its body and what its constants hold) agrees on from given entering ones are searched once an analysis
+    (`_Facts.converged`): a trip's yields read its carries and constants alone, so a loop nested in another's
+    trips, entered alike each trip of the outer search, is searched again for nothing; and a loop in a scratch
+    layer (another loop's search, `collections.ChainMap`) notes nothing, its layer dropped."""
     if trips is not None:
         carried = entering
         for _ in range(trips):
             carried = trip(carried, found)
         return carried
-    converged = facts.carried(lambda carried: trip(carried, collections.ChainMap({}, found)), entering)
-    trip(converged, found)
-    return converged
+    searched = (loop, tuple(entering))
+    if (converged := facts.converged.get(searched)) is None:
+        converged = facts.converged[searched] = facts.carried(
+            lambda carried: trip(carried, collections.ChainMap({}, found)), entering)
+    if not isinstance(found, collections.ChainMap):
+        trip(converged, found)
+    return list(converged)
 
 
 def _carried(trip: Callable[[list], list], entering: list) -> list:
