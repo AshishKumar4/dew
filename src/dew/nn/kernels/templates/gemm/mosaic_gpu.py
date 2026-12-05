@@ -57,7 +57,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import axes, bodies, mosaic, outputs, rings, stores, swizzling, tail as tail_of
+from dew.nn.kernels.templates import (
+    after_walk, axes, bodies, mosaic, outputs, rings, stores, swizzling, tail as tail_of,
+)
 from dew.nn.kernels.templates.gemm import (
     no_depth,
     packed as packing,
@@ -904,7 +906,8 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
         flagged_column = ni // (1 if bounded is None else bounded.narrowed)
         flagged = (when_gmem[flag_row(mi, pair, member), flagged_column, share] for member in range(pair)
                    for share in range(tiles.sharing))
-        active = active & (functools.reduce(jnp.maximum, flagged) > 0)
+        # A flag is rare (a running sum gone non-finite): the launch states its common walk's work, no tile.
+        active = active & after_walk.rare(functools.reduce(jnp.maximum, flagged) > 0)
     return active, count, views, (group, row_start, ni, start, gathered, index[-1], split, mi)
 
 
