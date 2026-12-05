@@ -139,17 +139,17 @@ def test_an_fp32_call_stating_highest_multiplies_every_product_at_highest(implem
 def test_a_program_holding_an_ieee_fp32_dot_compiles_its_gemm_on_cublas(operand, stated, run, cublas,
                                                                         monkeypatch):
     """A program holding a dot XLA's Triton GEMM computes wrong on an A100 compiles it on cuBLAS
-    (`report.targeted` reads the program's own dots and its device's target, `report.triton_wrong`): fp32
-    operands at IEEE fp32 products, whose cuBLAS sum is nearer float64 (rows 5026/5028/5029: a Wan walk
+    (`compiling.targeted` reads the program's own dots and its device's target, `compiling.triton_wrong`):
+    fp32 operands at IEEE fp32 products, whose cuBLAS sum is nearer float64 (rows 5026/5028/5029: a Wan walk
     1.59 times the reference's distance where 1.5 holds), one an operation states 'highest' in a run at
     the default as one the run states; and an int8 product, which Triton computes as two or four times
     it (openxla/xla#51016), whoever made it. At the default precision, or of bf16 operands, the dot stays
     XLA's own, a Triton GEMM. Compiled through Dew's one compile for a compile-only
-    A100 (`report.xla_compiled`), its instructions read as XLA's schema states them."""
+    A100 (`compiling.xla_compiled`), its instructions read as XLA's schema states them."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.templates.report import xla_compiled
+    from dew.nn.kernels.templates.compiling import xla_compiled
     from dew.telemetry.instrumentation import custom_call_kind, hlo_instructions
 
     monkeypatch.setenv("XLA_FLAGS", "")

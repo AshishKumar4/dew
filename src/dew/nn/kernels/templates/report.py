@@ -25,16 +25,14 @@ from typing import TYPE_CHECKING, Protocol, overload
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.extend.mlir import ir
-from jax.extend.mlir.dialects import stablehlo
 
 from dew import _cache, _facts, communicators
 from dew._code import op_provenance, provenance_code
-from dew._devices import deterministic_ops_requested, deviceless, xla_flag
+from dew._devices import deterministic_ops_requested
 from dew.algebra import records
 from dew.algebra.records import RECORDS_HELD
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import assemblers, lowerings
+from dew.nn.kernels.templates import assemblers, compiling, lowerings
 from dew.nn.kernels.templates.assembled import (
     SERIALIZED,
     Binary,
@@ -748,7 +746,8 @@ class Aside:
                 # Every Pallas backend imported before its threads trace beside this one
                 # (`pallas_backends_imported`).
                 pallas_backends_imported()
-                self.opened = ThreadPoolExecutor(compile_threads(), thread_name_prefix="dew-certify")
+                self.opened = ThreadPoolExecutor(compiling.compile_threads(),
+                                                 thread_name_prefix="dew-certify")
             return self.opened
 
 
@@ -1525,12 +1524,12 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict) -> dict[str, tu
     # for devices no run has tuned (`for_devices`) certifies as any compile does, its fusions untuned, and an
     # attached GPU's certification is the compile a deviceless build of its generation made (row 8372).
     def compiled(lowered: jax.stages.Lowered) -> list[tuple[str, bytes]]:
-        return executable_thunks(xla_compiled(lowered, None))
+        return executable_thunks(compiling.xla_compiled(lowered, None))
 
     with _GUARD:
         alone = _COMPILING_ALONE[-1] if _COMPILING_ALONE else None
     try:
-        with kernels_read():
+        with compiling.kernels_read():
             thunks = compiled(lowered) if alone is None else alone(lowered, compiled)
     except jax.errors.JaxRuntimeError as error:
         if (asked := shared_asked(error)) is None:
@@ -1574,7 +1573,7 @@ def _unit_cotangent(out: jax.Array) -> jax.Array | np.ndarray:
 
 def price_settings() -> tuple[contextvars.ContextVar, ...]:
     """Named certification options a price can state. Individual launch refusals are facts instead."""
-    return _CERTIFYING, _TARGETED, _PULLED, _FORM, _FOR_DEVICES, _KERNELS_READ
+    return _CERTIFYING, _TARGETED, _PULLED, _FORM, *compiling.price_settings()
 
 
 def refusal_snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
@@ -1765,7 +1764,7 @@ def _entered(refusal: tuple[str, Hashable] | None, miss: "Miss | None",
 
 
 def compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None, *,
-             relower: Callable[[], jax.stages.Lowered], first: "Attempt | None" = None,
+             relower: Callable[[], jax.stages.Lowered], first: "compiling.Attempt | None" = None,
              kept_from: list[jax.stages.Lowered] | None = None) -> jax.stages.Compiled:
     """`lowered` compiled (`kept`), its communicators admitted against the room the process's pool left
     them before it runs (`dew.communicators.admit`): every program Dew compiles passes here. `first` is
@@ -1790,7 +1789,7 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
     turn keep: a program lowered before an earlier one's refusals committed is lowered again past them and
     compiled in turn, as it would have been lowered after them. At most `compile_threads()` compile at
     once. `kept_from` given, each program's kept lowering is appended to its own list (`compiled`'s)."""
-    firsts = attempts([(lowered, options) for lowered, options, _ in programs])
+    firsts = compiling.attempts([(lowered, options) for lowered, options, _ in programs])
     held = refusal_snapshot()
     kept_programs = []
     lists = [None] * len(programs) if kept_from is None else kept_from
@@ -1801,458 +1800,6 @@ def compiled_at_once(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.Com
             lowered, first = relower(), None
         kept_programs.append(compiled(lowered, options, relower=relower, first=first, kept_from=keeping))
     return kept_programs
-
-
-def compile_threads() -> int:
-    """The most programs `compiled_at_once` compiles at once, and launches `certifying_aside` compiles: half
-    the CPUs this process may use (`cgroups.usable_cpus`, its affinity and container quota), a compile
-    threading its LLVM passes over about two (four on an 8-core host took 2.2 times the programs a second of
-    one, each 1.8 times slower than alone, where two took 1.94 times, FS-2440-CONCURRENT2): a 4-vCPU
-    container's two, a 72-core Grace's 36."""
-    from dew import _cgroups as cgroups
-    return max(1, cgroups.usable_cpus() // 2)
-
-
-@dataclasses.dataclass(frozen=True)
-class Attempt:
-    """A program's first compile (`attempted`): its executable, or the error XLA raised of it, which its
-    settlement raises in its caller's turn (`settled`) where it is no refusal of a Triton kernel asking
-    shared bytes past a block (`shared_asked`)."""
-
-    executable: jax.stages.Compiled | None
-    error: Exception | None = None
-    """A `jax.errors.JaxRuntimeError` (which JAX names as a value, no type), or an `Untuned` or a
-    `CompiledOnDevice` refusal of a compile for a device to run: each its own program's, so a caller of
-    several (`attempts`) knows which raised it."""
-
-
-def attempted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, *,
-              background: bool = False) -> Attempt:
-    """`lowered` compiled once under `options`: XLA's compile alone, which reads and writes nothing of this
-    process's but the executable it makes and the persistent compilation cache, so a thread of its own
-    runs it (`compiled_at_once`), `background` where no step waits on it (`compile_slots`); its kernels'
-    binaries are read where it is kept (`settled`), in its caller's thread, as reading them walks the
-    executable's MLIR (`binaries`), which two threads at once failed in (a Qwen3.5-4B step and its sampled
-    step for a compile-only H100: `MLIRError: Failure while executing pass pipeline`)."""
-    try:
-        return Attempt(xla_compiled(lowered, options, background=background))
-    # `Untuned` and its `CompiledOnDevice`, the latter raised before XLA compiles, held as XLA's own errors
-    # are (the review of 3606, F3: one escaped several compiles unnamed).
-    except (jax.errors.JaxRuntimeError, Untuned) as error:
-        return Attempt(None, error)
-
-
-UNTUNED = ("No cached config found for HLO instr:", "Failed to get configs for:",
-           "Missing deviceless CUB scratch size data")
-"""What XLA says where a compile without a device, every tuned choice required from the autotune cache, meets
-an instruction no device run has tuned yet (config_assigner.cc's NotFound, sort_rewriter.cc's CUB scratch)."""
-
-
-class Untuned(RuntimeError):
-    """A compile without a device for a device to run (`for_devices`: a job's prepare,
-    `dew.training.targets.AheadTarget`) met an instruction no device run has tuned yet (`UNTUNED`): the
-    program (`lowered`) is not preparable until one has, and its run compiles it on the device,
-    which tunes it for the next. No memory refusal: the plan's search stops at it."""
-
-    def __init__(self, said: str, lowered: jax.stages.Lowered):
-        super().__init__(said)
-        self.lowered = lowered
-
-
-class CompiledOnDevice(Untuned):
-    """A compile without a device for a device to run met a choice only the device makes (`at_run_time`):
-    the programs it names (`programs`; the compile's own where it names none) are not preparable at all, and
-    their run compiles each on its GPU, which picks every choice itself. Refused before XLA compiles, so no
-    executable leaving the choice to run time reaches the persistent cache under the key the run's own
-    compile reads. An `Untuned` by intent: each says a choice the device's own compile makes, where a
-    handler of either compiles the program on its device; one naming how to tune it catches this first."""
-
-    def __init__(self, lowered: jax.stages.Lowered, programs: Sequence[str] = ()):
-        super().__init__("a cuDNN convolution compiled without its GPU leaves its algorithm to run time "
-                         "(DEVICELESS_CONVOLUTION_PICKS): compiled on its GPU"
-                         + (f" ({', '.join(programs)})" if programs else ""), lowered)
-        self.programs = tuple(programs)
-
-
-DEVICELESS_CONVOLUTION_PICKS = False
-"""Whether this jaxlib's compile without a device (`deviceless`) can carry a cuDNN convolution's algorithm.
-It cannot: a compile-only GPU has no cuDNN to ask, so the convolution keeps algorithm -1, which cuDNN picks
-at run time, and on an A100 not the same each run (row 7941's UNet fp32 cell, two runs of one executable
-apart). XLA records no convolution's pick to read instead: on the A100 a device compile measuring among
-deterministic algorithms (deterministic ops off, autotuner at level 4) wrote nothing to its per-fusion
-autotune cache in UPDATE mode, and an empty autotune results dump, while every device compile, level 0 to 4,
-picked the same algorithms and ran bit for bit (jaxlib 0.12, UB-PICKS2-a100, 11-19). A jaxlib that stores
-them (row 8527) retires `at_run_time`'s refusal."""
-
-
-def at_run_time(lowered: jax.stages.Lowered) -> bool:
-    """Whether `lowered`, compiled for its target, leaves a choice to run time that its device's own compile
-    makes: a convolution, which XLA's GPU compiles to a cuDNN call, compiled for compile-only GPUs
-    (`DEVICELESS_CONVOLUTION_PICKS`). Read from its StableHLO before XLA compiles it."""
-    devices = target_devices(lowered)
-    if DEVICELESS_CONVOLUTION_PICKS or not devices or not deviceless(next(iter(devices))):
-        return False
-    return any_op(lowered, lambda op: op.name == "stablehlo.convolution")
-
-
-def any_op(lowered: jax.stages.Lowered, holds: Callable[[ir.Operation], bool]) -> bool:
-    """Whether an operation of `lowered`'s StableHLO `holds`, its walk stopped at the first."""
-    found = False
-
-    def visit(op: ir.Operation) -> ir.WalkResult:
-        nonlocal found
-        found = holds(op)
-        return ir.WalkResult.INTERRUPT if found else ir.WalkResult.ADVANCE
-
-    module = lowered.compiler_ir("stablehlo")
-    assert module is not None, "a lowered program states its StableHLO module"
-    module.operation.walk(visit)
-    return found
-
-
-def left_at_run(compiled: jax.stages.Compiled) -> bool:
-    """Whether `compiled` holds a cuDNN convolution whose algorithm its compile left to run time (its backend
-    config's `algo_id` -1), as every compile without the GPU leaves it (`DEVICELESS_CONVOLUTION_PICKS`):
-    an executable compiled ahead that its load must not take (`dew.training.ahead.AheadOfTime.at_run`),
-    each module's instructions read through XLA's own schema (`dew.telemetry.hlo.instructions`) and a call's
-    kind by the one table of custom call targets (`instrumentation.custom_call_kind`)."""
-    from dew.telemetry import hlo
-    from dew.telemetry.instrumentation import custom_call_kind
-
-    executable = compiled.runtime_executable()
-    for module in [] if executable is None else executable.hlo_modules():
-        for read in hlo.instructions(module):
-            proto = read.proto
-            if read.opcode != "custom-call" or custom_call_kind(proto.custom_call_target) != "convolution":
-                continue
-            config = json.loads(proto.backend_config or "{}")
-            if config.get("cudnn_conv_backend_config", {}).get("algorithm", {}).get("algo_id") == "-1":
-                return True
-    return False
-
-
-def target_devices(lowered: jax.stages.Lowered) -> Sequence | None:
-    """The GPUs `lowered` compiles for, None where it compiles for none."""
-    from jax._src.interpreters import pxla
-
-    lowering = lowered._lowering
-    devices = lowering._device_list if isinstance(lowering, pxla.MeshComputation) else None
-    return None if devices is None or next(iter(devices)).platform != "gpu" else devices
-
-
-def untuned(code: str, message: str) -> bool:
-    """Whether XLA refused a deviceless compile for want of a tuned result (`UNTUNED`)."""
-    return code == "NOT_FOUND" and any(said in message for said in UNTUNED)
-
-
-class CompileSlots:
-    """The compiles this process runs at once (`compile_threads`), shared by every thread that compiles
-    (`xla_compiled`): one a step waits on takes any free slot; one no step waits on (`background`: a
-    start's program compiled beside its work, `options.compiling`) takes one only while one is free and no
-    other waits, so on a host of one slot a step's compile never queues behind it."""
-
-    def __init__(self, count: int):
-        self._free, self._waiting = count, 0
-        self._changed = threading.Condition()
-
-    @contextlib.contextmanager
-    def held(self, *, background: bool) -> Iterator[None]:
-        """A slot held for the block, taken as its priority allows."""
-        with self._changed:
-            if background:
-                self._changed.wait_for(lambda: self._free > 0 and self._waiting == 0)
-            else:
-                self._waiting += 1
-                try:
-                    self._changed.wait_for(lambda: self._free > 0)
-                finally:
-                    self._waiting -= 1
-            self._free -= 1
-            self._changed.notify_all()
-        try:
-            yield
-        finally:
-            with self._changed:
-                self._free += 1
-                self._changed.notify_all()
-
-
-@functools.cache
-def compile_slots() -> CompileSlots:
-    """This process's compile slots (`CompileSlots`), counted once at first use (`compile_threads`)."""
-    return CompileSlots(compile_threads())
-
-
-def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, *,
-                 background: bool = False) -> jax.stages.Compiled:
-    """`lowered` compiled by XLA under `options` for its target (`targeted`), in one of this process's
-    compile slots (`compile_slots`, `background` where no step waits on it): Dew's one call of XLA's
-    compile, where an instruction no device run has tuned yet is said so (`Untuned`), and a choice only the
-    device makes, for a device to run, is refused before XLA compiles (`CompiledOnDevice`). Within
-    `compiled_once`, a program it compiled there already is its executable then."""
-    devices = target_devices(lowered)
-    if devices is not None and not offline(devices) and at_run_time(lowered):
-        raise CompiledOnDevice(lowered)
-    compiled_with = targeted(lowered, options)
-    # Its options as JAX's persistent cache keys its compile by them (tests/cache_keys.py reads them),
-    # written only where the log is read.
-    _log.debug("a compile's options: %s", Said(compiled_with))
-    held = _COMPILED_ONCE.get()
-    key = None if held is None else held.key(lowered, compiled_with)
-    if held is not None and key is not None and (found := held.get(key)) is not None:
-        return found
-    try:
-        with compile_slots().held(background=background):
-            compiled = lowered.compile(compiled_with)
-    except jax.errors.JaxRuntimeError as error:
-        if untuned(error.error_code_string, str(error)):
-            raise Untuned(str(error), lowered) from error
-        raise
-    if held is not None and key is not None:
-        held.keep(key, compiled)
-    return compiled
-
-
-class CompiledOnce:
-    """The executables XLA compiled within `compiled_once`, each by the program it runs
-    (`options.program_key`: its text, its arguments' and results' trees and types, its host callbacks), the
-    options it compiled under (as JAX's persistent cache keys them, `Said`) and its target's devices (their
-    platform, kind and client, which the executable holds alive, so no other client takes its identity),
-    released with Dew's programs (`options.release`). A lowering holding constants it closed over (JAX
-    hoists them as arguments its executable keeps, which its text does not state: two of one text computed
-    with the first's) is kept by none."""
-
-    def __init__(self) -> None:
-        self.held: dict[Hashable, jax.stages.Compiled] = {}
-        self.lock = threading.Lock()
-
-    @staticmethod
-    def key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> Hashable | None:
-        """`lowered`'s program under `options` for its target, None where it holds constants (its own)."""
-        from dew.nn.kernels.options import program_key
-
-        if lowered._lowering.const_args:
-            return None
-        placed = tuple((device.platform, device.device_kind, device.id, id(device.client))
-                       for device in target_devices(lowered) or ())
-        return program_key(lowered), str(Said(options)), placed
-
-    def get(self, key: Hashable) -> jax.stages.Compiled | None:
-        with self.lock:
-            return self.held.get(key)
-
-    def keep(self, key: Hashable, compiled: jax.stages.Compiled) -> None:
-        with self.lock:
-            self.held.setdefault(key, compiled)
-
-    def released(self) -> None:
-        with self.lock:
-            self.held.clear()
-
-
-_COMPILED_ONCE: contextvars.ContextVar[CompiledOnce | None] = contextvars.ContextVar("dew_compiled_once",
-                                                                                     default=None)
-
-
-@contextlib.contextmanager
-def compiled_once() -> Iterator[None]:
-    """Within the block, each program XLA compiles (`xla_compiled`) is compiled once: another lowering of
-    it, under the same options for the same target's devices, takes the executable the first compiled
-    (`CompiledOnce`), its trees and types alike, so it runs and serializes as its own would. JAX keys its
-    compiles by its jitted function, so a program lowered from another function, as a GPU tier part's
-    prepare lowers each check-1 site's, compiled again (a recurrence family's regimes sharing their arms at
-    one shape: six of each nine programs alike, about 800 of its 1,300 compile-CPU-s). The executables are
-    held until the block ends, or until Dew's programs are released within it (`options.release`, a
-    family's end): opted into where a process compiles programs alike, never by a run, whose programs are
-    held by their owners alone."""
-    from dew.nn.kernels.options import held_until_release
-
-    held = CompiledOnce()
-    held_until_release(held)
-    token = _COMPILED_ONCE.set(held)
-    try:
-        yield
-    finally:
-        _COMPILED_ONCE.reset(token)
-        held.released()
-
-
-class Said:
-    """A compile's options as a log line writes them, made only where the line is written (`str`)."""
-
-    def __init__(self, options: jax.stages.CompilerOptions | None):
-        self.options = options
-
-    def __str__(self) -> str:
-        return json.dumps(sorted((self.options or {}).items()), default=str)
-
-
-CUB_NO_FALLBACK = 3
-"""`xla_gpu_deviceless_cub_mode`'s DEVICELESS_CUB_NO_FALLBACK: a deviceless compile's CUB sort reads its
-scratch from XLA's table or fails (NOT_FOUND), never keeping another sort under the device compile's key; a
-device compile returns before it reads the mode (sort_rewriter.cc), so every GPU compile takes it and the
-keys stay equal."""
-AUTOTUNE_CACHE_READ = 2
-"""`xla_gpu_experimental_autotune_cache_mode`'s READ: a deviceless compile takes each tuned choice from the
-autotune cache beside the persistent cache (`--xla_gpu_per_fusion_autotune_cache_dir`), which device compiles
-write (the mode's default, UPDATE)."""
-
-_FOR_DEVICES: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_for_devices", default=False)
-
-
-@contextlib.contextmanager
-def for_devices() -> Iterator[None]:
-    """Within the block, a deviceless GPU compile makes a program a device will run (a step compiled
-    ahead, into a file or the persistent cache a run reads, `dew.training.ahead`): it takes every tuned
-    choice from the autotune cache a device run wrote and fails where one is missing (`targeted`), so no
-    untuned program reaches a device under a tuned key (row 6046)."""
-    held = _FOR_DEVICES.set(True)
-    try:
-        yield
-    finally:
-        _FOR_DEVICES.reset(held)
-
-
-@contextlib.contextmanager
-def read_offline() -> Iterator[None]:
-    """Within the block, a deviceless GPU compile is one only read for its memory or text, whatever
-    `for_devices` holds around it (a call's plan judging a program no device runs, inside a prepare that
-    compiles a step ahead): it skips the autotuner and keeps XLA's sorts as they fall back (`offline`,
-    `targeted`'s offline compile), so it needs no device run's tuning."""
-    held = _FOR_DEVICES.set(False)
-    try:
-        yield
-    finally:
-        _FOR_DEVICES.reset(held)
-
-
-_KERNELS_READ: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_kernels_read", default=False)
-
-
-@contextlib.contextmanager
-def kernels_read() -> Iterator[None]:
-    """Within the block, a GPU compile is one read for its kernels' binaries alone and run nowhere (a
-    certification's, `_launch_binaries`): read offline on an attached GPU as on a compile-only one
-    (`offline`), so a run's certifications and a deviceless build's are one compile under one key."""
-    held = _KERNELS_READ.set(True)
-    try:
-        yield
-    finally:
-        _KERNELS_READ.reset(held)
-
-
-def offline(devices: Sequence) -> bool:
-    """Whether a program compiled for `devices` is read offline, for its memory or text alone, no device to
-    run it (`targeted`): compile-only GPUs outside `for_devices` (or within `read_offline`), and any GPU's
-    compile read for its kernels alone (`kernels_read`)."""
-    device = next(iter(devices), None)
-    return device is not None and device.platform == "gpu" and (
-        _KERNELS_READ.get() or (deviceless(device) and not _FOR_DEVICES.get()))
-
-
-def compiled_as_here(devices: Sequence, *, tuned: bool, at_run: bool) -> bool:
-    """Whether a program compiled ahead runs as `devices`' own compile of it would: none of its choices left
-    to run time (`at_run`, `at_run_time`) and, where `devices`' compile tunes (`autotuned`), tuned. A
-    program that does not is compiled on `devices` in its place."""
-    return not at_run and (tuned or not autotuned(devices))
-
-
-def autotuned(devices: Sequence) -> bool:
-    """Whether a program compiled for `devices` takes XLA's tuned choices, as `targeted` compiles it: for a
-    device to run (not `offline`), where the run's XLA_FLAGS leaves the autotuner on. One read offline skips
-    it, its workspaces XLA's defaults, which a tuned convolution's on the device may exceed."""
-    return not offline(devices) and xla_flag("xla_gpu_autotune_level") != "0"
-
-
-def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
-             ) -> jax.stages.CompilerOptions | None:
-    """`options` for the target `lowered` compiles for. A program a device runs, compiled on it or for it,
-    keeps a CUB sort's choice off its key (`CUB_NO_FALLBACK`), the same on both sides. On compile-only GPUs
-    (`deviceless`) nothing runs to autotune a product on: a program a device will run (`for_devices`) takes
-    each tuned choice the device's runs left in the autotune cache, every one required
-    (`xla_gpu_require_complete_aot_autotune_results`; a miss fails as `Untuned`), the executable a device
-    compile makes under the same key; one only read for its memory or text (a plan offline, a validation,
-    a step compiled into a file, a probe) skips the autotuner (`xla_gpu_autotune_level` 0, its own key,
-    which no device's run reads) and keeps XLA's sorts as they fall back, its memory the same (a frontier
-    search's every probe and rung, 142 s to 99 s on armada, 11-02). A program holding a dot XLA's Triton
-    GEMM computes wrong on the compile's own target (`triton_wrong`) compiles its GEMMs on cuBLAS, on a
-    device or for one alike, read from the program and its device alone, opening no backend. A run's own
-    XLA_FLAGS setting keeps `options` as given. Every program compiled here takes it, a run's step and
-    every program it compiles ahead alike."""
-    devices = target_devices(lowered)
-    if devices is None:
-        return options
-    device = next(iter(devices))
-    if (xla_flag("xla_gpu_enable_triton_gemm") is None
-            and triton_wrong(lowered, generation.device_target(device))):
-        options = {**(options or {}), "xla_gpu_enable_triton_gemm": False}
-    if offline(devices):
-        return options if xla_flag("xla_gpu_autotune_level") is not None else {
-            **(options or {}), "xla_gpu_autotune_level": 0}
-    if xla_flag("xla_gpu_deviceless_cub_mode") is None:
-        options = {**(options or {}), "xla_gpu_deviceless_cub_mode": CUB_NO_FALLBACK}
-    if deviceless(device) and xla_flag("xla_gpu_autotune_level") is None:
-        return {**(options or {}), "xla_gpu_experimental_autotune_cache_mode": AUTOTUNE_CACHE_READ,
-                "xla_gpu_require_complete_aot_autotune_results": True}
-    return options
-
-
-def triton_wrong(lowered: jax.stages.Lowered, target: targets.GpuTarget) -> bool:
-    """Whether XLA's Triton GEMM computes one of `lowered`'s own dots (a kernel's products are its custom
-    call's) wrong on `target`, as the program states each dot, whatever stated it:
-    a product of an int8 operand, which it computes as two or four times the product (openxla/xla#51016)
-    on every GPU measured (`GpuTarget.int8_triton_gemm`); with CUDA 13 cuBLAS refuses some int8 shapes
-    (on an A100 a contraction of 16 or 48), and then the program does not compile rather than compute
-    wrong;
-    or fp32 operands at IEEE fp32 products (a precision of `HIGHEST` on either operand, XLA's GPU taking the
-    higher of a pair, or an algorithm of fp32 operands one product a term, the F32_F32_F32 preset), which it
-    sums farther from float64 than cuBLAS, whose sum a float32 reference is
-    (`dew.nn.precision.FP32_PRODUCTS`), as JAX lowers each dot at the precision it resolved: the run's
-    default, a model's, an operation's own."""
-    from dew.nn.precision import FP32_PRODUCTS, declares_fp32_products
-    from dew.nn.programs import algorithm_arithmetic, dot_arithmetic
-
-    def wrong(op: ir.Operation) -> bool:
-        if op.name != "stablehlo.dot_general":
-            return False
-        types = [ir.RankedTensorType(operand.type).element_type for operand in list(op.operands)[:2]]
-        if any(isinstance(each, ir.IntegerType) and ir.IntegerType(each).width == 8 for each in types):
-            return not target.int8_triton_gemm
-        if not all(isinstance(each, ir.F32Type) for each in types):
-            return False
-        attributes = op.attributes
-        if "precision_config" in attributes:
-            # Each operand's precision as JAX's enum names it, the pair read as a run's precision is.
-            lhs, rhs = (jax.lax.Precision[stablehlo.PrecisionAttr(each).value]
-                        for each in ir.ArrayAttr(attributes["precision_config"]))
-            if declares_fp32_products((lhs, rhs)):
-                return True
-        if "algorithm" in attributes:
-            # The names that are a preset's, the ones stating an algorithm to compare ('HIGHEST' names a
-            # `Precision`, which JAX's conversion reads by no such name).
-            stated = algorithm_arithmetic(stablehlo.DotAlgorithm(attributes["algorithm"]))
-            presets = jax.lax.DotAlgorithmPreset.__members__
-            return any(stated == dot_arithmetic(presets[name], jnp.float32, jnp.float32)
-                       for name in FP32_PRODUCTS if name in presets)
-        return False
-
-    return any_op(lowered, wrong)
-
-
-def attempts(programs: Sequence[tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]]
-             ) -> list[Attempt]:
-    """Each of `programs` compiled once (`attempted`), in order, all at once, at most `compile_threads()`
-    at a time; one alone in this thread. JAX's cache key reads a module's context without writing it from
-    0.12.0.1.post54 (pyproject's pin), so programs one thread lowered in one context compile together."""
-    if len(programs) < 2:
-        return [attempted(*program) for program in programs]
-    from dew.nn.kernels.options import pallas_backends_imported
-
-    pallas_backends_imported()
-    with ThreadPoolExecutor(min(len(programs), compile_threads()), thread_name_prefix="dew-compile") as pool:
-        # Each in the submitting thread's context: the compile's target reads it (`for_devices`).
-        return [each.result() for each in [pool.submit(contextvars.copy_context().run, attempted, *program)
-                                           for program in programs]]
 
 
 def reads_binaries(lowered: jax.stages.Lowered) -> bool:
@@ -2267,16 +1814,17 @@ def reads_binaries(lowered: jax.stages.Lowered) -> bool:
 
 
 def kept(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None, *,
-         relower: Callable[[], jax.stages.Lowered], first: Attempt | None = None,
+         relower: Callable[[], jax.stages.Lowered], first: compiling.Attempt | None = None,
          read: Callable[[jax.stages.Compiled], list["Binary"]] | None = None,
          kept_from: list[jax.stages.Lowered] | None = None) -> jax.stages.Compiled:
     """`lowered` compiled and kept (`settled`), its first compile `first` or one in this thread."""
-    return settled(lowered, options, relower, attempted(lowered, options) if first is None else first,
-                   read=read, kept_from=kept_from)
+    return settled(lowered, options, relower,
+                   compiling.attempted(lowered, options) if first is None else first, read=read,
+                   kept_from=kept_from)
 
 
 def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
-            relower: Callable[[], jax.stages.Lowered], first: Attempt, *,
+            relower: Callable[[], jax.stages.Lowered], first: compiling.Attempt, *,
             read: Callable[[jax.stages.Compiled], list["Binary"]] | None = None,
             kept_from: list[jax.stages.Lowered] | None = None) -> jax.stages.Compiled:
     """The program kept of `lowered`'s first compile (`first`), read through its kernels' binaries
@@ -2479,7 +2027,7 @@ def _recorded(found: list, *, stepped: bool) -> None:
 def _compiled_reported(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
                        read: Callable[[jax.stages.Compiled], list["Binary"]] | None = None
                        ) -> tuple[jax.stages.Compiled, list["Binary"]]:
-    executable = xla_compiled(lowered, options)
+    executable = compiling.xla_compiled(lowered, options)
     return executable, _refused_binaries(lowered, executable, read)
 
 

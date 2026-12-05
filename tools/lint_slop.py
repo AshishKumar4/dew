@@ -101,7 +101,7 @@ Scope is per rule, because the rules are not all about the same thing:
 - SLOP032 is about every file: no thread pool compiles programs by their own
   `compile` at a width of its own: a `concurrent.futures.ThreadPoolExecutor`
   handed such work takes one worker or a width `compile_threads()` of
-  `dew.nn.kernels.templates.report` caps (its module excepted), the process's
+  `dew.nn.kernels.templates.compiling` caps (its module excepted), the process's
   compile width, which every compile pool shares (owner, 2026-11-22: a test's
   own pool of compiles oversubscribed a task's CPUs). A compile through
   `xla_compiled` waits for a compile slot, whatever its pool's width.
@@ -2292,7 +2292,7 @@ def derivative_contracts(module: Module) -> Iterator[Finding]:
         yield Finding(module.relative, line, col, "SLOP028", message)
 
 
-COMPILE_WIDTH_OWNER = "nn/kernels/templates/report.py"
+COMPILE_WIDTH_OWNER = "nn/kernels/templates/compiling.py"
 """The module of the process's compile width, `compile_threads()` (SLOP032)."""
 POOL_WORK = frozenset({"submit", "map"})
 """An executor's methods that hand it work (SLOP032): their first argument."""
@@ -2357,8 +2357,8 @@ def compile_pools(module: Module) -> Iterator[Finding]:
                                         if keyword.arg == "max_workers")]
             if any(compiles(work) for work in works) and not any(capped(width) for width in widths):
                 yield Finding(module.relative, pool.lineno, pool.col_offset + 1, "SLOP032",
-                              "a pool of compiles at a width of its own; take report.compile_threads() as "
-                              "its width, or compile through report.xla_compiled, which waits for a slot")
+                              "a pool of compiles at a width of its own; take compiling.compile_threads() as "
+                              "its width, or compile through compiling.xla_compiled, which waits for a slot")
 
 
 CONTRACT_RULES = (contracts, probes, names, imports, calls, authorities, waits, detections, compile_points,

@@ -842,7 +842,7 @@ def test_compiling_ahead_on_gpus_its_plan_needs_microbatches_for_admits_it(admit
     plan, the fewest microbatches that fit, which fits (`at_its_plan`), and saves it, the run left at its
     plan; the plan states the limit it was made against, its GPUs' stated memory at the share their loading
     run takes (`pool_record`). Compiled on compile-only GPUs outside a prepare into the cache, it is XLA's
-    untuned program, which its record says (`AheadOfTime.tuned`, `report.autotuned`)."""
+    untuned program, which its record says (`AheadOfTime.tuned`, `compiling.autotuned`)."""
     from dew._devices import pool_share
     from dew.training.memory import recompute_record
 

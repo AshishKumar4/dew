@@ -170,7 +170,7 @@ COMPILE_WIDTH_LINTS = {
             "def through_the_compile_point(lowered):\n"
             "    with Pool(8) as pool:\n"
             "        return pool.submit(xla_compiled, lowered, None).result()\n"),
-        "src/sparx/nn/kernels/templates/report.py": (
+        "src/sparx/nn/kernels/templates/compiling.py": (
             "from concurrent.futures import ThreadPoolExecutor\n"
             "def compiled_at_once(programs):\n"
             "    with ThreadPoolExecutor(8) as pool:\n"

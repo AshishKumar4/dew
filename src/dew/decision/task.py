@@ -1255,7 +1255,7 @@ class Decide(SavedRunTask, InItsForm):
     def _forward(self, variables: Variables, inputs: DecisionInputs, *,
                  media: ModelInputs | None = None) -> tuple[jax.Array, jax.Array | None]:
         """`model.logits`, compiled through Dew's compile point (`program`), each GEMM's backend chosen from
-        the program's own dots (`dew.nn.kernels.templates.report.targeted`): a configured context
+        the program's own dots (`dew.nn.kernels.templates.compiling.targeted`): a configured context
         encoder's int8 products among them, whatever tower makes them; and each question's exit pass
         `[B, Q]` where the model reports them (`DecisionModel.reports_exits`, its one program then
         `exit_logits`, which a warm start or `compile_scoring` compiles as it compiles the plain one), else
