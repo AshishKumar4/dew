@@ -68,7 +68,8 @@ def marked(python: str) -> tuple[dict[str, int], dict[str, list[str]]]:
     collects it on the CPU: what a batch's GPU run holds, whatever the records say; and each such file's
     GPU generations, those its marked tests are pinned to (the mark `generations`, pins.py), none where a
     test of it runs on every one."""
-    return ci.collection.collected(python, " or ".join(ci.invocation.MARKS), ci.test_files(), pinned=True)
+    found = ci.collection.selected(python, " or ".join(ci.invocation.MARKS), ci.test_files())
+    return found.counts(), found.generations
 
 
 def test_files() -> list[str]:
@@ -87,8 +88,8 @@ def collected(python: str, marks: str, files: list[str] | None = None,
     """Each test file of this checkout (of `files`, where given) with tests pytest's `-m marks` selects, and
     how many, as pytest collects it on the CPU (collection.py): of `files`, one that does not collect has
     none and stops no other's reading, within `within` seconds where a lane has a deadline."""
-    return ci.collection.collected(python, marks, ci.test_files() if files is None else files, within,
-                                   tolerant=files is not None)[0]
+    return ci.collection.selected(python, marks, ci.test_files() if files is None else files, within,
+                                  tolerant=files is not None).counts()
 
 
 def largest_records(python: str, token: str, measures, under: str = "", strict: bool = False) -> dict:
