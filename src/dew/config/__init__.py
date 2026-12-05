@@ -20,6 +20,7 @@ building what it built.
 """
 
 import contextlib
+import copy
 import dataclasses
 import functools
 import json
@@ -596,11 +597,12 @@ def _holds(config: "RunConfig", path: str) -> bool:
     return True
 
 
-def _recorded_at(config: "RunConfig", path: str) -> JSON:
-    """The value `config`'s record holds at the dotted `path` (`_placed`), as `override` writes it."""
+def _recorded_at(config: "RunConfig", path: str, record: dict[str, JSON] | None = None) -> JSON:
+    """The value `config`'s record holds at the dotted `path` (`_placed`), as `override` writes it; or the
+    value `record`, a record of a run of `config`'s class (its `fields`), holds there."""
     keys, unset = _placed(config, path)
     *groups, field = keys
-    node = config._fields_record()
+    node = config._fields_record() if record is None else record
     for group in groups:
         node = _within(node, group, unset.get(group))
     return node.get(field)
@@ -1389,10 +1391,15 @@ class RunConfig:
         refuse (`check_resume`)."""
         from dew.interop.sources import SourceReference
 
-        recorded = type(self).load(own.directory)
+        # The pins as its record holds them, read off the record alone: a run its record does not rebuild
+        # whole (a validation built in Python) resumes all the same, or is refused by its resume as it is
+        # (`PlanOrderChanged`, row 15434).
+        recorded = earlier_run(json.loads((epath.Path(own.directory) / RUN_FILE).read_text()))["fields"]
+        if not isinstance(recorded, dict):
+            raise ValueError(f"{own.directory}'s {RUN_FILE} records no run's fields, which its resume reads")
         resolved = {}
         for path in paths:
-            given, held = _recorded_at(self, path), _recorded_at(recorded, path)
+            given, held = _recorded_at(self, path), _recorded_at(self, path, copy.deepcopy(recorded))
             if (given is None or (path.endswith("step") and not isinstance(given, int)) or (
                     isinstance(given, str) and isinstance(held, str)
                     and SourceReference.parse(given) == dataclasses.replace(
