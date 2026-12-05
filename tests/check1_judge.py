@@ -14,7 +14,16 @@ from collections.abc import Callable
 from check1_wire import DRAWS, STAGES
 from map_judge import PoolRefused, ask_later, manifests, pooled_units
 
-from dew.parity import NARROW_FACTORS, GateFailure, Inconclusive, _Draws, _exact, _verdict, staged_site
+from dew.parity import (
+    NARROW_FACTORS,
+    Finding,
+    GateFailure,
+    Inconclusive,
+    _Draws,
+    _exact,
+    _verdict,
+    staged_site,
+)
 
 SWITCHED: list[dict] = []
 """The sites decided onto YNNPACK's fusions (`_ynn_decided`) since the last test's report took them: each its
@@ -35,13 +44,20 @@ logger = logging.getLogger(__name__)
 
 
 def _logged(label: str, stage: int, verdict: str, narrow_leaves: list[str], ynn: str | None = None,
-            exact: bool | None = None, look: int | None = None) -> None:
+            exact: bool | None = None, look: int | None = None,
+            looks: list[tuple[int, list[Finding]]] = ()) -> None:
     path = os.environ.get(STAGES_LOG)
     if path:
+        # Each look judged and what it left undecided (`staged_site`'s `looked`): a site's ratio and bound
+        # look by look, which says why it stopped where it did.
+        undecided = [{"look": at, "findings": [{"leaf": each.leaf, "rule": each.rule, "measure": each.measure,
+                                                "message": each.message} for each in findings]}
+                     for at, findings in looks]
         with open(path, "a", encoding="utf-8") as log:
             log.write(json.dumps({"site": os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" (", 1)[0],
                                   "label": label, "stage": stage, "look": look, "verdict": verdict,
-                                  "narrow_leaves": narrow_leaves, "ynn": ynn, "exact": exact}) + "\n")
+                                  "narrow_leaves": narrow_leaves, "ynn": ynn, "exact": exact,
+                                  "looks": undecided}) + "\n")
 
 
 def _with_mode(findings: list, refused: str | None) -> list:
@@ -89,13 +105,16 @@ def _verdicts(drawn_for, verdict: Verdict, narrow_leaves: list[str], mode: Calla
     draws a judge's pool holds, every rule but the ratio's read over them all; `at`, the looks in place of
     the site's (`_passes_alone`)."""
     overs, unresolveds = [], []
+    looked: list[tuple[int, list[list[Finding]]]] = []
     found, look, draws = staged_site([drawn_for(index) for index in range(len(verdict.labels))],
                                      verdict.seeds, verdict.labels, verdict.powers,
-                                     deferring=verdict.defers_to is not None, evaluated=evaluated, at=at)
+                                     deferring=verdict.defers_to is not None, evaluated=evaluated, at=at,
+                                     looked=looked)
     stage = 2 if look > verdict.seeds else 1
     for index, (named, (over, unresolved)) in enumerate(zip(verdict.labels, found, strict=True)):
         exact = None if verdict.library and not index else _exact(draws[index].theirs)
-        _logged(named, stage, _verdict(over, unresolved), narrow_leaves, mode(), exact, look)
+        _logged(named, stage, _verdict(over, unresolved), narrow_leaves, mode(), exact, look,
+                [(at, findings[index]) for at, findings in looked])
         overs += over
         unresolveds += unresolved
     if overs:

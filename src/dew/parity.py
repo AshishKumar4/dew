@@ -1753,7 +1753,8 @@ def _staged(drawn, seeds: int, label: str, *, two_stage: bool = True, ratio_rule
 
 def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int, labels: Sequence[str],
                 powers: Sequence[int], *, ratio_rule=None, deferring: bool = False,
-                evaluated: int | None = None, at: Sequence[int] | None = None
+                evaluated: int | None = None, at: Sequence[int] | None = None,
+                looked: list[tuple[int, list[list[Finding]]]] | None = None
                 ) -> tuple[list[tuple[list[Finding], list[Finding]]], int, list["_Draws"]]:
     """Check 1 over a site's references, `drawn_for[index](start, stop)` reference `index`'s draws of seeds
     start to stop, judged under `labels[index]` with every factor to `powers[index]`, at the site's looks
@@ -1774,7 +1775,9 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
     reference's draws it evaluated. `deferring`, a site that declares its weighed check: a worst row one
     element of Dew's rules is left to that check. `at`, looks of the caller's in place of the site's (a host
     class judged alone on every draw it holds, check1_judge's `_passes_alone`), its last no final verdict's:
-    no typical draw passes a leaf there, as no first stage's did.
+    no typical draw passes a leaf there, as no first stage's did. `looked`, where given, gains each look the
+    site judges and each reference's findings there, over and unresolved, its own seeds' and the pool's
+    once each: what each look left undecided, a stages log's (check1_judge's `_logged`).
 
     A site of FLOOR seeds or fewer, and a caller's looks, are judged as check 1's two stages judged them
     (`two_stages`): at their tails, a resolved interval deciding at either, an over decided at its last look
@@ -1804,6 +1807,10 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
         # where both pass, and fails where either decides.
         found = judged(draws)
         own = judged([part.between(0, look) for part in draws]) if held > look else found
+        if looked is not None:
+            looked.append((look, [list({(each.leaf, each.rule, each.message): each
+                                        for each in (*pooled[0], *pooled[1], *alone[0], *alone[1])}.values())
+                                  for pooled, alone in zip(found, own, strict=True)]))
         deciding = {"not finite"} if two_stages else DECIDING
         if any(finding.rule in deciding for each in (own, found) for over, _ in each for finding in over):
             return ([(over if last else [finding for finding in over if finding.rule in deciding],
