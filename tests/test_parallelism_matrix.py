@@ -85,6 +85,13 @@ SEEDS: dict[str, int] = {
 """Each model's declared check-1 seeds whose cells run whole in one task: the largest of its layouts'
 `seeds_for` paired (armada vq-layout-size, 11-06). The sharded models' seeds are their marks'."""
 
+WINDOWS: dict[str, int] = {"jepa": 2}
+"""The models whose check-1 draws are each a window of consecutive draws judged as one (`over_windows`, the
+gate's remedy for a heavy-tailed site): JEPA's predictor attention's key bias, whose gradient softmax's shift
+invariance makes zero, its float64 truth a rounding residue that moves draw to draw, so a worst row over its
+own size is rounding noise over a residue near zero on some draws; over a window its size is its residues'
+RMS (row 15435)."""
+
 
 @pytest.fixture(scope="session")
 def references(tmp_path_factory):
@@ -146,7 +153,7 @@ compilation cache deadlocked (`READ_BACK`, row 10128)."""
 def test_each_layout_of_a_model_matches_one_device_or_is_refused(model, layout, devices, references):
     """Each layout's first step on par with one device's over its model's SEEDS draws (check 1), its FLOPs
     an even split, or refused for the reason REFUSED gives."""
-    assert_matches_one_device(model, layout, devices, references, SEEDS[model])
+    assert_matches_one_device(model, layout, devices, references, SEEDS[model], WINDOWS.get(model, 1))
 
 
 READ_BACK = "test_each_layout_of_a_model_matches_one_device_or_is_refused and mamba1_packed-fsdp2_explicit"
