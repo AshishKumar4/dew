@@ -722,7 +722,8 @@ def _parameter_key_other(value, kind: type, seen: set[int]) -> Hashable:
         _, arguments = value.__reduce__()
         return "named sharding", _parameter_key(arguments, seen)
     if isinstance(value, jax.sharding.PartitionSpec):
-        return ("partitions", _parameter_key(tuple(value), seen), _parameter_key(value.unreduced, seen),
+        # Its partitions as it states them: unpacking a spec with unreduced or reduced axes is refused.
+        return ("partitions", _parameter_key(value.partitions, seen), _parameter_key(value.unreduced, seen),
                 _parameter_key(value.reduced, seen), _parameter_key(value.unreduced_kind, seen))
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         if kind.__eq__ is object.__eq__:
