@@ -267,7 +267,9 @@ class DecisionRunConfig(DecoderRunConfig):
     remat: str | None = None
     """A `REMAT_POLICIES` name for the loaded backbone's layers, applied before
     looping and LoRA. The trainer's fitting ladder starts here; a policy
-    outside `DECODER_REMAT` cannot climb. None keeps the checkpoint's policy."""
+    outside `DECODER_REMAT` cannot climb. `none` clears the checkpoint's policy: the backbone states no
+    recomputation, which the trainer's remat then decides alone (`TrainerConfig.remat`: its `none` recomputes
+    nothing, its `auto` plans a rung where the step does not fit). None keeps the checkpoint's policy."""
     head: JointShape | Letters | None = None
     """The head drawn over the backbone: the joint schema head, which then reads the joint layout, or
     the letter readout of the backbone's own logits (`Letters`), over lettered rows; None draws
@@ -407,7 +409,8 @@ class DecisionRunConfig(DecoderRunConfig):
             if not isinstance(start.model, RematChoosing):
                 raise ValueError(f"--remat chooses a decoder's layer policy (RematChoosing), which "
                                  f"{type(start.model).__name__} does not support")
-            start = dataclasses.replace(start, model=start.model.with_remat(remat_policy(self.remat)))
+            policy = None if self.remat == "none" else remat_policy(self.remat)
+            start = dataclasses.replace(start, model=start.model.with_remat(policy))
         start = self.looped(start)
         if self.context is not None:
             # Drawn from a key of their own, apart from the adapter's and the head's.
