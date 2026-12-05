@@ -338,7 +338,7 @@ def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16,
 
 
 @pytest.mark.parametrize("layout", list(FORKED))
-@pytest.mark.check1_shards(seeds=8, per_task=2)
+@pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_the_template_is_as_exact_over_a_forked_call_interpreted(layout):
     """`the_template_is_as_exact_over_a_forked_call` off a GPU, over one forward program's block of 128
     channels: its backward interprets a program a row's channel, and at the shape's 256 a draw took 621 s
@@ -552,7 +552,8 @@ def the_layer_is_as_exact_under_the_template(packed: bool, held: str | None, *, 
                     seeds=FEWEST_SEEDS, truth_fn=jax.jit(with_gradients(run(truth, template=False))))
 
 
-@pytest.mark.check1_shards(seeds=8, per_task=2)
+# Every draw in one task: its setup and compiles 97 cold CPU-s, a draw 9 (REC-inv-a-pertask-*-0a991055).
+@pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_a_mamba_layer_is_as_exact_under_the_template_interpreted():
     """`the_layer_is_as_exact_under_the_template` over one row."""
     the_layer_is_as_exact_under_the_template(packed=False, held=None)

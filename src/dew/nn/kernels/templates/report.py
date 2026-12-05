@@ -1988,7 +1988,8 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     """`lowered` compiled by XLA under `options` for its target (`targeted`), in one of this process's
     compile slots (`compile_slots`, `background` where no step waits on it): Dew's one call of XLA's
     compile, where an instruction no device run has tuned yet is said so (`Untuned`), and a choice only the
-    device makes, for a device to run, is refused before XLA compiles (`CompiledOnDevice`)."""
+    device makes, for a device to run, is refused before XLA compiles (`CompiledOnDevice`). Within
+    `compiled_once`, a program it compiled there already is its executable then."""
     devices = target_devices(lowered)
     if devices is not None and not offline(devices) and at_run_time(lowered):
         raise CompiledOnDevice(lowered)
@@ -1996,13 +1997,84 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     # Its options as JAX's persistent cache keys its compile by them (tests/cache_keys.py reads them),
     # written only where the log is read.
     _log.debug("a compile's options: %s", Said(compiled_with))
+    held = _COMPILED_ONCE.get()
+    key = None if held is None else held.key(lowered, compiled_with)
+    if held is not None and key is not None and (found := held.get(key)) is not None:
+        return found
     try:
         with compile_slots().held(background=background):
-            return lowered.compile(compiled_with)
+            compiled = lowered.compile(compiled_with)
     except jax.errors.JaxRuntimeError as error:
         if untuned(error.error_code_string, str(error)):
             raise Untuned(str(error), lowered) from error
         raise
+    if held is not None and key is not None:
+        held.keep(key, compiled)
+    return compiled
+
+
+class CompiledOnce:
+    """The executables XLA compiled within `compiled_once`, each by the program it runs
+    (`options.program_key`: its text, its arguments' and results' trees and types, its host callbacks), the
+    options it compiled under (as JAX's persistent cache keys them, `Said`) and its target's devices (their
+    platform, kind and client, which the executable holds alive, so no other client takes its identity),
+    released with Dew's programs (`options.release`). A lowering holding constants it closed over (JAX
+    hoists them as arguments its executable keeps, which its text does not state: two of one text computed
+    with the first's) is kept by none."""
+
+    def __init__(self) -> None:
+        self.held: dict[Hashable, jax.stages.Compiled] = {}
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> Hashable | None:
+        """`lowered`'s program under `options` for its target, None where it holds constants (its own)."""
+        from dew.nn.kernels.options import program_key
+
+        if lowered._lowering.const_args:
+            return None
+        placed = tuple((device.platform, device.device_kind, device.id, id(device.client))
+                       for device in target_devices(lowered) or ())
+        return program_key(lowered), str(Said(options)), placed
+
+    def get(self, key: Hashable) -> jax.stages.Compiled | None:
+        with self.lock:
+            return self.held.get(key)
+
+    def keep(self, key: Hashable, compiled: jax.stages.Compiled) -> None:
+        with self.lock:
+            self.held.setdefault(key, compiled)
+
+    def released(self) -> None:
+        with self.lock:
+            self.held.clear()
+
+
+_COMPILED_ONCE: contextvars.ContextVar[CompiledOnce | None] = contextvars.ContextVar("dew_compiled_once",
+                                                                                     default=None)
+
+
+@contextlib.contextmanager
+def compiled_once() -> Iterator[None]:
+    """Within the block, each program XLA compiles (`xla_compiled`) is compiled once: another lowering of
+    it, under the same options for the same target's devices, takes the executable the first compiled
+    (`CompiledOnce`), its trees and types alike, so it runs and serializes as its own would. JAX keys its
+    compiles by its jitted function, so a program lowered from another function, as a GPU tier part's
+    prepare lowers each check-1 site's, compiled again (a recurrence family's regimes sharing their arms at
+    one shape: six of each nine programs alike, about 800 of its 1,300 compile-CPU-s). The executables are
+    held until the block ends, or until Dew's programs are released within it (`options.release`, a
+    family's end): opted into where a process compiles programs alike, never by a run, whose programs are
+    held by their owners alone."""
+    from dew.nn.kernels.options import held_until_release
+
+    held = CompiledOnce()
+    held_until_release(held)
+    token = _COMPILED_ONCE.set(held)
+    try:
+        yield
+    finally:
+        _COMPILED_ONCE.reset(token)
+        held.released()
 
 
 class Said:

@@ -86,16 +86,18 @@ def the_template_carried_across_a_split_is_the_whole_recurrence(hooks):
                     truth_fn=functools.partial(token_by_token, hooks))
 
 
-# The template's split interpreted, a form a check-1 site of its own over map tasks of two draws: at two
-# drawn splits a form, Kimi delta attention's took 371 s, the gated delta net's 145 (props2 at e9406e7d8).
-@pytest.mark.check1_shards(seeds=8, per_task=2)
+# The template's split interpreted, a form a check-1 site of its own, its draws in one map task: a task's
+# setup and compiles 116 cold CPU-s for the gated delta net and 133 for Kimi delta attention, a draw 27
+# (REC-inv-a-pertask-*-0a991055; at two drawn splits a form, Kimi's took 371 s and the gated delta net's
+# 145, props2 at e9406e7d8).
+@pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_the_gated_delta_nets_split_on_the_template_is_its_whole_call_interpreted():
     """`the_template_carried_across_a_split_is_the_whole_recurrence`: the gated delta net's gates and l2
     norm."""
     the_template_carried_across_a_split_is_the_whole_recurrence(FORMED[0])
 
 
-@pytest.mark.check1_shards(seeds=8, per_task=2)
+@pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_kimi_delta_attentions_split_on_the_template_is_its_whole_call_interpreted():
     """`the_template_carried_across_a_split_is_the_whole_recurrence`: the delta rule with a decay a key
     dimension."""
