@@ -517,6 +517,28 @@ def assert_fp32_reduction_bound(dew, reference, magnitudes, terms: int) -> None:
     assert within(error, bound), (float(error.max()), float(bound.max()))
 
 
+def assert_within_roundings(ours, truth, *, roundings: int, dtype) -> None:
+    """`ours`, an elementwise chain without cancellation of `roundings` correctly rounded `dtype` operations
+    (an operation that does not round correctly, an XLA exp's polynomial, counted at its measured ulp bound),
+    within gamma_k of its float64 `truth` entry by entry: |ours - truth| <= k u / (1 - k u) |truth|, u the
+    dtype's unit roundoff, each rounding's relative error compounding on the product or quotient it rounds.
+    One chain against its float64 truth, so no factor of two (`assert_fp32_reduction_bound` bounds two
+    reductions of one sum against each other). Every truth finite and, away from zero, a normal of `dtype`
+    (a subnormal's rounding is absolute, which no relative bound holds), refused otherwise: a chain at its
+    extremes (2^100 and past) is held where its plain formula overflows or cancels and check 1 has no finite
+    reference."""
+    truth = np.asarray(truth, np.float64)
+    info = np.finfo(dtype)
+    held = truth[truth != 0]
+    assert np.all(np.isfinite(truth)) and np.all(np.abs(held) >= float(info.tiny)), (
+        "a truth past the dtype's normals, which no count of roundings bounds relatively",
+        truth[~np.isfinite(truth) | ((truth != 0) & (np.abs(truth) < float(info.tiny)))][:4])
+    unit = roundings * float(info.eps) / 2
+    bound = unit / (1 - unit) * np.abs(truth)
+    error = np.abs(np.asarray(ours, np.float64) - truth)
+    assert within(error, bound), (float(np.max(error / np.maximum(bound, float(info.tiny)))), roundings)
+
+
 class UnpairedDraw(AssertionError):
     """A check's draw or arm that depends on more than its seed or its inputs (`_of_its_seed`,
     `_of_its_inputs`): randomness of its own, or state a call left, so its arms compare draws no seed
