@@ -18,7 +18,6 @@ from typing import Any, Concatenate, Protocol
 
 import jax
 import numpy as np
-from flax import linen as nn
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P, Sharding
 
 from dew import _facts
@@ -38,7 +37,7 @@ from dew.data.dataset import (
 from dew.data.ramp import RampedStream
 from dew.distributed.batches import Signature
 from dew.distributed.placement import Layout, Placement, link_topology, placed_shapes
-from dew.mesh import STAGE_AXIS, LayoutRefused, batch_axes
+from dew.mesh import STAGE_AXIS, LayoutRefused, batch_axes, bound_rules
 from dew.nn.kernels.options import Compiling, OuterProgram, Placements, compiling, owned_program
 from dew.nn.numerics import Numerics
 from dew.nn.sharding import microbatched
@@ -75,7 +74,7 @@ def ruled[Owner: Ruled, **Arguments, Result](
     its trace constrains."""
     @functools.wraps(method)
     def run(owner: Owner, *args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
-        with nn.logical_axis_rules(owner.layout.axis_rules):
+        with bound_rules(owner.layout.axis_rules):
             return method(owner, *args, **kwargs)
     return run
 

@@ -22,7 +22,6 @@ from typing import overload
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import linen as nn
 from jax.experimental import multihost_utils
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
@@ -41,7 +40,7 @@ from dew.data.dataset import (
     typed,
 )
 from dew.distributed.placement import Placement, allocated_bytes, placeable, placed_shapes
-from dew.mesh import SEQUENCE_AXIS, batch_axes
+from dew.mesh import SEQUENCE_AXIS, batch_axes, bound_rules, held_rules
 from dew.nn.inputs import filled_validity
 from dew.telemetry.profile import region
 
@@ -419,7 +418,7 @@ class DevicePrefetchIterator:
         self._prepare = prepare
         # The worker places batches by the rules its creator reads, which flax
         # keeps per thread (`batch_shardings`).
-        self._rules = nn.get_logical_axis_rules()
+        self._rules = held_rules()
         self._reads = reads
         # The first batch, read and prepared and held on the host while `_placing` is unset, which the
         # first `next` sets (`peek`).
@@ -517,7 +516,7 @@ class DevicePrefetchIterator:
                 state = (read if read is None or isinstance(read, (bytes, _position.Global, _position.Ramped))
                          else json.dumps(read).encode())
                 if self._prepare is not None:
-                    with region("data.place"), nn.logical_axis_rules(self._rules):
+                    with region("data.place"), bound_rules(self._rules):
                         batch = self._prepare(batch)
                 if not self._placing:
                     with self._ready:
@@ -533,7 +532,7 @@ class DevicePrefetchIterator:
                         break
                     self._placing_now = True
                 try:
-                    with region("data.place"), nn.logical_axis_rules(self._rules):
+                    with region("data.place"), bound_rules(self._rules):
                         placed = shard_batch(mesh, batch, self._reads)
                 finally:
                     with self._ready:
