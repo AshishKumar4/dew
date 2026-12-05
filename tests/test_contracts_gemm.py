@@ -570,6 +570,25 @@ def test_a_native_symmetric_products_second_derivative_moves_its_losss_cotangent
     assert float(jax.grad(jax.grad(loss))(jnp.bfloat16(1.0))) == 12 * width
 
 
+def test_a_native_gram_derivatives_cancelling_halves_sum_wide():
+    """The native Mosaic SYRK's float16 Gram under a linear loss whose cotangent is skew-symmetric (entries
+    of 128): its pullback `(C + C^T) x` is zero, and so is that pullback's derivative along `1024 I`, its
+    two halves of 131072 each, past float16's range, cancelling (the review of row 15563's fix: a
+    derivative of the Gram's 16-bit formula formed each half in float16 and read NaN)."""
+    width = 64
+    upper = jnp.triu(jnp.full((width, width), 128.0, jnp.float16), 1)
+    skew = (upper - upper.T)[None]
+    eye = jnp.eye(width, dtype=jnp.float16)[None]
+
+    def loss(operand):
+        with generation.assumed("sm90"), generation.chosen(syrk="mosaic"):
+            gram = symmetric_gram(operand, out_dtype=jnp.float16, interpret_on_cpu=True)
+        return jnp.sum(skew.astype(jnp.float32) * gram.astype(jnp.float32))
+
+    _, moved = jax.jvp(jax.grad(loss), (eye,), (1024 * eye,))
+    np.testing.assert_array_equal(np.asarray(moved, np.float32), np.zeros((1, width, width), np.float32))
+
+
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     """`symmetric_gram` (`X @ X^T` and `X^T @ X`) and `symmetric_polynomial`

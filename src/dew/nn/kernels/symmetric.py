@@ -241,8 +241,11 @@ def _symmetric_gram_rule(transpose: bool, conjugate: bool, precision: PrecisionL
         return (_symmetric_gram_bwd(transpose, conjugate, precision, x, cotangent),)
 
     def portable(x):
-        return _syrk_portable(x, None, transpose=transpose, conjugate=conjugate, precision=precision,
-                              out_dtype=out_dtype)
+        # Over the operand widened, so a derivative sums its two products' contributions wide and narrows
+        # once, as the pullback does: a 16-bit product's transpose formed each in 16 bits, whose cancelling
+        # halves overflowed apart.
+        return _syrk_portable(x.astype(at_least_fp32(x.dtype)), None, transpose=transpose,
+                              conjugate=conjugate, precision=precision, out_dtype=out_dtype)
 
     return contracted("test_a_symmetric_gram_and_polynomial_hold_every_reverse_order")(
         generation.linear_tangent(forward, backward, portable, kind=KernelGlue()))
@@ -297,8 +300,9 @@ def _symmetric_poly_rule(precision: PrecisionLike, out_dtype, interpret_on_cpu: 
         return _symmetric_poly_bwd(precision, *operands, cotangent)
 
     def portable(a, coeffs):
-        return _syrk_portable(a, coeffs, transpose=False, conjugate=False, precision=precision,
-                              out_dtype=out_dtype)
+        # Over the matrix widened, its derivative's contributions summed wide, as the Gram's are.
+        return _syrk_portable(a.astype(at_least_fp32(a.dtype)), coeffs, transpose=False, conjugate=False,
+                              precision=precision, out_dtype=out_dtype)
 
     return contracted("test_a_symmetric_gram_and_polynomial_hold_every_reverse_order")(
         generation.linear_tangent(forward, backward, portable, kind=KernelGlue()))
