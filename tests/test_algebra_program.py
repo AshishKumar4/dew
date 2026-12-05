@@ -817,3 +817,12 @@ def test_a_checkpoints_body_holding_a_span_of_a_constant_lowers_as_written():
                     "a checkpoint's span of a constant beside joined sums", seeds=8)
 
 
+def test_a_partition_spec_with_unreduced_axes_keys_apart_from_one_without():
+    """A parameter's partition spec keyed by its partitions as it states them and by its unreduced and reduced
+    axes beside them (`terms.parameter_key`): a spec with unreduced axes (an Explicit mesh's partial sums, a
+    gathered gradient's) keys, where unpacking it was refused, and apart from the same partitions without."""
+    plain = jax.sharding.PartitionSpec("data", None)
+    partial = jax.sharding.PartitionSpec("data", None, unreduced={"model"})
+    assert terms.parameter_key(partial) != terms.parameter_key(plain)
+    assert terms.parameter_key(partial) == terms.parameter_key(jax.sharding.PartitionSpec("data", None,
+                                                                                          unreduced={"model"}))
