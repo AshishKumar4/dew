@@ -197,8 +197,23 @@ def test_a_kinds_run_resumes_from_its_record_with_its_step_compiled_ahead_gone(k
     resumed = RunConfig.load(str(run))
     handed = dataclasses.replace(resumed, trainer=dataclasses.replace(resumed.trainer, ahead=gone, steps=3))
     handed.save(str(run))
+    assert not {"ahead", "location"} & set(json.loads((run / "run.json").read_text())["fields"]["trainer"])
     assert main(["train", str(run / "run.json")]) == 0
     assert saved(run)[-1] == 3
+
+
+@attending("xla")
+@pytest.mark.parametrize("kind", ["jepa"])
+def test_a_kinds_record_saved_beside_a_numbered_entry_trains_where_it_names(kind, tmp_path):
+    """A run's record saved apart from its run, beside an entry named by a number that is no checkpoint (a
+    file of a recipe's own), trains where the record names (`dew train record/run.json`): no committed
+    step there makes it a run found moved (the review of row 15382: the numbered entry did)."""
+    from dew._cli.main import main
+
+    record = set_record(*train_record(kind, tmp_path, "named", **{"trainer.steps": 1}))
+    (record / "7").write_text("a recipe's own")
+    assert main(["train", str(record / "run.json")]) == 0
+    assert saved(tmp_path / "runs" / "named") == [1]
 
 
 def an_lm_run_measures_its_kernel_launches_as_set(tmp_path):

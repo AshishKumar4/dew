@@ -13,7 +13,7 @@ import operator
 import os
 import re
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
 import tyro
 
@@ -144,13 +144,17 @@ class Located:
 class TrainerConfig:
     """Holds the run length, checkpointing, sharding and run tracking."""
 
+    LAUNCHED: ClassVar[tuple[str, ...]] = ("ahead", "location")
+    """The fields its launch alone states, which no saved record of its run carries (`RunConfig.save`): the
+    step it hands the run compiled ahead (row 15386) and where it found the run (row 15382)."""
+
     name: str | None = None
     checkpoint_dir: str = "./checkpoints"
     location: Annotated[Located | None, tyro.conf.Suppress] = None
     """Where the run lives, its checkpoints and record, in place of `name` under `checkpoint_dir` (`Located`):
     `dew train`'s the directory its record was read from where that holds a step of the run
     (`RunConfig.found`), so a run moved or copied whole resumes there (row 15382). Where its launch found
-    it, never its saved record's (`saved`)."""
+    it, never its saved record's (`LAUNCHED`)."""
     keep: Keep = dataclasses.field(default_factory=Keep)
     """Which checkpoints the run keeps besides its best (`Keep`): its latest, `--trainer.keep.latest 2`, every
     so many steps, `--trainer.keep.every 1000`, or at a wall-time spacing, `--trainer.keep.interval 1h`."""
@@ -403,11 +407,6 @@ class TrainerConfig:
             return found.directory
         return os.path.join(self.checkpoint_dir, name)
 
-    def saved(self) -> Self:
-        """This trainer as its run's saved record states it (`RunConfig.save`): without what its launch alone
-        states, the step it hands the run compiled ahead (`ahead`, row 15386) and where it found the run
-        (`location`), so a resume of the record compiles its own step and finds the run where it lies."""
-        return dataclasses.replace(self, ahead=None, location=None)
 
     def window(self, directory: str, name: str) -> ProfileWindow | None:
         """The profile window the run `name` under `directory` traces: `profile` as it names it, or else its

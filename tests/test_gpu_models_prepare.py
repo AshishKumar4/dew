@@ -25,7 +25,7 @@ import test_causal_transformer as causal
 import test_hf_modernbert as modernbert
 import tier_wire
 from arm_arithmetic import drawn_on_the_host, widened
-from arm_store import _Ahead, _compile_arms, _stored_arm, _unlowered_arm, armed
+from arm_store import _Ahead, _compile_arms, _first_draws, _stored_arm, _unlowered_arm, armed
 from generation_support import node_target, node_topology
 from gpu_flow import Cell, run_cells
 from truths_ahead import (
@@ -38,6 +38,7 @@ from truths_ahead import (
     prepared,
 )
 
+from dew.parity_stages import staged_units
 from dew.training.ahead import AheadPrograms
 
 base, part = Path(sys.argv[1]), sys.argv[2]
@@ -148,9 +149,11 @@ cpu_store = base / "cpu_store"
 os.environ[tier_wire.PREPARE] = "1"
 with jax.default_device(cpus[0]), compiled_truths(cpu_store, prepare=True, stamp="cpu") as store:
     _compile_arms(store, {"reference": (prep_causal[1], True)}, prep_causal[2], c_label,
-                  seeds=1, orders=None, compile=jax.jit)
+                  firsts=_first_draws(prep_causal[2], range(staged_units(1)), c_label), orders=None,
+                  compile=jax.jit)
     _compile_arms(store, {"dew": (prep_mb[0], False)}, prep_mb[2], m_label,
-                  seeds=1, orders=None, compile=jax.jit)
+                  firsts=_first_draws(prep_mb[2], range(staged_units(1)), m_label), orders=None,
+                  compile=jax.jit)
 
 os.environ.pop(tier_wire.PREPARE, None)
 with jax.default_device(cpus[1]), compiled_truths(cpu_store, prepare=False, stamp="cpu") as store:
