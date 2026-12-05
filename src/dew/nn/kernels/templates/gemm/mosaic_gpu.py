@@ -906,8 +906,9 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
         flagged_column = ni // (1 if bounded is None else bounded.narrowed)
         flagged = (when_gmem[flag_row(mi, pair, member), flagged_column, share] for member in range(pair)
                    for share in range(tiles.sharing))
-        # A flag is rare (a running sum gone non-finite): the launch states its common walk's work, no tile.
-        active = active & after_walk.rare(functools.reduce(jnp.maximum, flagged) > 0)
+        # A flagged tile is rare (a running sum gone non-finite), so the launch states its common walk's work:
+        # no tile walked (row 15428: a 20 us replay stated a chained product's 3.09 TFLOP).
+        active = after_walk.rare(active & (functools.reduce(jnp.maximum, flagged) > 0))
     return active, count, views, (group, row_start, ni, start, gathered, index[-1], split, mi)
 
 
