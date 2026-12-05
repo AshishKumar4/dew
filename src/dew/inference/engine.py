@@ -16,7 +16,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from typing import Protocol
 
@@ -77,6 +77,12 @@ def normalized(variables: Variables, source: list) -> Variables:
                              for (_, new), (_, old) in zip(incoming, source, strict=True)])
 
 
+def _plain(tree: object) -> object:
+    """`tree` with each mapping a plain dict, a frozen one's and a plain one's nodes alike, every other node
+    and leaf as it is (`reloaded`)."""
+    return {key: _plain(value) for key, value in tree.items()} if isinstance(tree, Mapping) else tree
+
+
 def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False) -> Variables:
     """`incoming`, a tree of `served`'s leaves (`normalized`), copied onto `served`'s placement and
     dtypes, so the caller may donate its buffers right after: `served` its arrays, or their shapes, dtypes
@@ -87,9 +93,7 @@ def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False) 
     alike: a node's static fields hold what its leaves are (a packed matrix's `form`, the encoder that
     packed its words, `dew.nn.kernels.formats.NvFp4`), so leaves rebuilt into `served`'s nodes would be
     read by another node's fields."""
-    from flax.core import unfreeze
-
-    if jax.tree.structure(unfreeze(incoming)) != jax.tree.structure(unfreeze(served)):
+    if jax.tree.structure(_plain(incoming)) != jax.tree.structure(_plain(served)):
         raise ValueError("reloaded variables must have the served tree's nodes, their static fields (a "
                          "packed matrix's form) among them")
     leaves = []
