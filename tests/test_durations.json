@@ -38752,7 +38752,12 @@ null,
 null,
 1836552192
 ],
-"tests/test_native_certificates.py::test_the_native_kernels_certify_on_this_gpu[gemm products]": [
+"tests/test_native_certificates.py::test_the_native_kernels_certify_on_this_gpu[gemm products sm80]": [
+0.001,
+null,
+1836552192
+],
+"tests/test_native_certificates.py::test_the_native_kernels_certify_on_this_gpu[gemm products sm90]": [
 0.001,
 null,
 1836552192

@@ -820,12 +820,19 @@ def signed_cells(check, kernel: str, generation_name: str) -> list[Cell]:
     return [cell(check, kernel, generation_name, signed) for signed in SIGNED]
 
 
+def products_cells(generation_name: str) -> list[Cell]:
+    """The products' cells of the launches on `generation_name`: the template's and CUTLASS's 16-bit products,
+    then Triton's fp32 operands' as their TF32 values', each a draw's signs (SIGNED)."""
+    return [*(cell(the_grouped_gemm_templates_products_certify_natively, k, g, s)
+              for k, g in (*PLAIN, *CUTLASS) if g == generation_name for s in SIGNED),
+            *(cell(fp32_operands_certify_natively_as_products_of_their_tf32_values, k, g, s)
+              for k, g in TRITON if g == generation_name for s in SIGNED)]
+
+
 FLOWS = {
-    "gemm products": lambda: [
-        *(cell(the_grouped_gemm_templates_products_certify_natively, k, g, s)
-          for k, g in (*PLAIN, *CUTLASS) for s in SIGNED),
-        *(cell(fp32_operands_certify_natively_as_products_of_their_tf32_values, k, g, s)
-          for k, g in TRITON for s in SIGNED)],
+    # The products a flow a generation: together 619 s of a prepare's 794 s group cap on sm90, near the
+    # recurrence's flow's creep past it (main 44d36fe6a06's task 1524).
+    **{f"gemm products {name}": functools.partial(products_cells, name) for name in GENERATIONS},
     "gemm exact zeros": lambda: [
         cell(a_depth_step_of_exact_zeros_leaves_the_native_accumulator_bit_identical, k, g)
         for k, g in EXACT],
