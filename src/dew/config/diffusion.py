@@ -354,7 +354,8 @@ class DiffusionRunConfig(RunConfig):
             model, conditions, autoencoder = self._scratch(variables)
             sample, convention = self.sample_field(), None
         elif own is not None:
-            from dew.inference.images import TextToImage
+            from dew.inference.images import ImageSettings, TextToImage
+            from dew.inference.tasks import saved_settings
             from dew.objectives.diffusion.end_to_end import TunedAutoEncoder
             from dew.training.memory import unclimbed
 
@@ -368,7 +369,8 @@ class DiffusionRunConfig(RunConfig):
             task = TextToImage.from_saved(own.run, variables=variables)
             task = dataclasses.replace(task, model=unclimbed(task.model))
             autoencoder = task.autoencoder
-            tuned = self.objective.fields.get("end_to_end") is not None
+            # The step's own end-to-end tuning, which bound the wrapper (`from_saved`), not a parent's.
+            tuned = saved_settings(own.run.record, ImageSettings).end_to_end is not None
             if tuned and isinstance(autoencoder, TunedAutoEncoder):
                 autoencoder = autoencoder.autoencoder
             model, conditions = task, dict(task.inputs.conditions)

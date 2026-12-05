@@ -648,9 +648,17 @@ class ResumedStep:
         step trains, naming the end-of-sequence ids its objective took from the source it started from
         (`Ending`), as the step's training record states them (`training`), so a resume's task stops as its
         start's did, whatever its preview's sampling states (row 15505: an LM resume built over the model
-        alone stopped at no id)."""
+        alone stopped at no id); a step written before its training record held them, as its masked or
+        block task recorded them, its objective's own (a causal preview's sampling may state its own)."""
         stops = self.training.get("eos_token_ids") if isinstance(self.training, dict) else None
-        eos = tuple(integer(stop, "eos_token_ids") for stop in stops) if isinstance(stops, list) else ()
+        kind = self.run.objective.settings
+        match stops, None if kind is None else saved_settings(self.run.record, kind):
+            case list() as listed, _:
+                eos = tuple(integer(stop, "eos_token_ids") for stop in listed)
+            case _, MaskedSettings(eos_token_ids=held) | BlockSettings(eos_token_ids=held):
+                eos = tuple(held)
+            case _:
+                eos = ()
         return ResumedSource(model, self.shapes, eos)
 
 

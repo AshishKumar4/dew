@@ -532,7 +532,7 @@ def gaps(device_kind: str) -> list[Gap]:
     """The launches stored for GPUs of `device_kind` under this jax whose derived config lost
     (`Gap`), each named once."""
     found = []
-    ours, _ = _partitioned(_cache.kernel_picks_path(device_kind))
+    ours, _ = _looked_up(_cache.kernel_picks_path(device_kind))
     for _, entry, (ba, timings) in ours:
         derived, fastest = _key(decoded(entry["derived"])), timings.fastest_config
         if fastest == derived:
@@ -1626,8 +1626,19 @@ def _read(path: str) -> tuple[Keyed, list]:
     its kernel's parameters. Each launch is read alone, so one launch this
     checkout cannot read leaves the others readable. A missing file, or one
     that is not JSON, holds nothing."""
-    ours, foreign = _partitioned(path)
+    ours, foreign = _looked_up(path)
     return {key: launch for key, _, launch in ours}, foreign
+
+
+def _looked_up(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
+    """The store at `path` as a lookup reads it (`_partitioned`): none where this process cannot read it (a
+    bucket cache's local records on a host that can keep none, `dew._cache.records_root`), its launches then
+    measured anew. A writer's read under its lock (`_store`) raises instead, replacing nothing."""
+    try:
+        return _partitioned(path)
+    except OSError as unread:
+        _log.warning("the kernel picks at %s cannot be read, so they are measured anew: %s", path, unread)
+        return [], []
 
 
 def _partitioned(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
@@ -1649,16 +1660,11 @@ def _partitioned(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.Bound
 
 
 def _stored(path: str) -> list:
-    """The entries of the store at `path`, as JSON; none where it is missing, this process cannot read it (a
-    bucket cache's local records on a host that can keep none, `dew._cache.records_root`), or it is no
-    store."""
+    """The entries of the store at `path`, as JSON; none where it is missing or no store."""
     try:
         with open(path) as file:
             return list(json.load(file)["data"])
     except FileNotFoundError:
-        return []
-    except OSError as unread:
-        _log.warning("the kernel picks at %s cannot be read, so they are measured anew: %s", path, unread)
         return []
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         _log.warning("the kernel picks at %s are not a store, so they are measured anew: %s", path, error)
