@@ -326,6 +326,33 @@ TEAM = {"billing": "payments", "technical": "outages", "sales": "pricing"}
 
 
 @attending("xla")
+def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path, monkeypatch):
+    """A decision run started from a release whose backbone ships a media processor (a joint head beside
+    Qwen 3.5's chat backbone, its image processor with it) holds that processor's files as it holds its
+    tokenizer's, so with the release gone it resumes and trains its second step, and its task loads, its
+    processor read from the run's copy (row 15383: the processor was read from the release it recorded,
+    which a resume and a load needed in place)."""
+    from run_kinds import QWEN_TINY
+
+    from dew.decision import Decide
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    release = tmp_path / "release"
+    release.mkdir()
+    joint = Path(__file__).parent / "fixtures" / "joint_checkpoint" / "tiny"
+    for part in [*QWEN_TINY.iterdir(), joint / "joint_head_config.json", joint / "joint_head.safetensors"]:
+        (release / part.name).symlink_to(part.resolve())
+    run = DecisionRunConfig.cli(["--pretrained", str(release), "--rows.max-len", "768"],
+                                default=decision(tmp_path, drawn=False))
+    trained(run, tmp_path, "media", trainer={"name": "media", "checkpoint_final": True})
+    assert Decide.from_run(str(tmp_path / "runs" / "media")).processor is not None
+    shutil.move(release, tmp_path / "moved")
+    trained(run, tmp_path, "media", trainer={"name": "media", "steps": 2, "checkpoint_final": True})
+    task = Decide.from_run(str(tmp_path / "runs" / "media"))
+    assert task.weights.step == 2 and task.processor is not None
+
+
+@attending("xla")
 @pytest.mark.shared_setup("chat_decision_run")
 def test_a_saved_chat_format_decision_runs_release_answers_as_its_run(chat_decision_run, tmp_path,
                                                                       monkeypatch):
