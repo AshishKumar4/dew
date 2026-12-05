@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import threading
 from collections.abc import Callable, Hashable, Iterator
 from pathlib import Path
@@ -676,7 +677,8 @@ def persist_compilations() -> None:
     `dew.pipeline` or a saved run's record (`dew.inference.tasks.SavedRun.pinned`). JAX's own switch,
     JAX_ENABLE_COMPILATION_CACHE=false (`jax_enable_compilation_cache`), turns it off. JAX writes
     entries from process 0 alone, so a pool takes the directory only where every process reads it
-    as one (`_shared_by_pool`): caches apart would find a step on one process and compile it on
+    as one, and only where every process can write it (`_implicit_refused`, said once where it cannot,
+    the run going on uncached): caches apart would find a step on one process and compile it on
     another, which waits for ever for its peers. Each process keys a step by its own topology, so a
     CPU pool's other processes, whose topologies are their own devices, compile what process 0
     loads (docs/guides/multi-node.md). Reading the settings is what makes it idempotent and what
@@ -695,20 +697,45 @@ def persist_compilations() -> None:
         # again, 35 to 50 s a program on a 4B decoder's step (FS-TRACE-REAL).
         keep_lowerings(jax.config.jax_compilation_cache_dir)
         return
-    from dew._coordination import pool_size
-
     directory = default_compilation_cache_dir()
-    if pool_size() > 1 and not _shared_by_pool(directory):
+    if (refused := _implicit_refused(directory)) is not None:
+        _log.warning("compiling with no persistent cache, so a restart compiles again: the cache at %s %s; "
+                     "name a directory every process writes (JAX_COMPILATION_CACHE_DIR, "
+                     "--trainer.compilation-cache-dir)", directory, refused)
         return
     enable_compilation_cache(directory)
 
 
 @functools.cache
-def _shared_by_pool(directory: str) -> bool:
-    """Whether every process of the pool reads `directory` as one (`seen_by_every_process`)."""
-    from dew._coordination import seen_by_every_process
+def _implicit_refused(directory: str) -> str | None:
+    """Why the pool keeps no executables in the cache it was named none (`directory`, `persist_compilations`),
+    None where it does, asked once a process and agreed by the pool: a process that cannot keep a file there
+    (a read-only home, row 15388: its error stopped a run's load and a task's), each probing apart before any
+    of JAX's settings move, or processes reading it as directories of their own (`seen_by_every_process`).
+    A directory a run or a caller names is theirs, and its error stops them (`enable_compilation_cache`)."""
+    from dew._coordination import from_every_process, seen_by_every_process
 
-    return all(seen_by_every_process(directory))
+    reasons = from_every_process(_unwritable(directory))
+    failed = next(((rank, reason) for rank, reason in enumerate(reasons) if reason is not None), None)
+    if failed is not None:
+        rank, reason = failed
+        where = "" if len(reasons) == 1 else f" on process {rank}"
+        return f"is not writable{where} ({reason})"
+    if len(reasons) > 1 and not all(seen_by_every_process(directory)):
+        return "is a directory of each process's own, which would compile a step on some and wait on others"
+    return None
+
+
+def _unwritable(directory: str) -> str | None:
+    """Why this process cannot keep a file in `directory`, made where absent, None where it can: a file
+    written there and removed."""
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".dew-writable-"):
+            pass
+    except OSError as refused:
+        return f"{type(refused).__name__}: {refused}"
+    return None
 
 
 def hub_storage(repo: str, *, repo_type: str = "model") -> Path:
