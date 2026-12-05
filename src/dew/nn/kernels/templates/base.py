@@ -9,7 +9,6 @@ it (`staged_bytes`). The launch takes that config, the same on every run.
 import collections
 import dataclasses
 import functools
-import json
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import ClassVar, TypeGuard
 
@@ -79,12 +78,8 @@ def _derivation_key(derive: Callable, op, ba: tokamax.BoundArguments, inputs: tu
     form (`tuning.encoded`) or the installation no seal."""
     identity, target, refusals, deterministic = inputs
     try:
-        refused = sorted((json.dumps([tuning.encoded(config), sorted(json.dumps(tuning.encoded(kernel),
-                                                                                  sort_keys=True)
-                                                                       for kernel in kernels)],
-                                     sort_keys=True) for config, kernels in refusals))
-        fields = (f"{derive.__module__}.{derive.__qualname__}", identity, tuning.encoded(target), refused,
-                  deterministic, *(tuning.encoded(context) for context in contexts))
+        fields = (f"{derive.__module__}.{derive.__qualname__}", identity, tuning.encoded(target),
+                  tuning.encoded(refusals), deterministic, *(tuning.encoded(context) for context in contexts))
     except TypeError:
         return None
     return report.stored_key(_code.op_provenance(op, ba.arguments), *fields)
