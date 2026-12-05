@@ -685,6 +685,20 @@ def _certified(spilled: int) -> dict:
     return {"kernel": ("module", assembled.Binary("kernel", "launch", 168, 0, "mosaic_gpu", spilled=spilled))}
 
 
+def test_a_trees_refusal_is_never_published_as_its_kernels_own(tmp_path):
+    """A launch compiled alone and accepted, where another process's program compile published a refusal
+    under the launch's tree key first (`report._published`): its kernels' IR key keeps the acceptance its
+    own compile measured, so another tree of that IR is not refused a working config unassembled, and the
+    launch takes its tree's refusal (the kernels audit of 2026-12-05, row 15489)."""
+    from dew.nn.kernels.templates import report
+
+    with tuning.verdicts_kept_in(str(tmp_path)):
+        tuning.store_verdict("sm90", "tree key", _certified(64))
+        taken = report._published("sm90", ("tree key", "lowered key"), _certified(0))
+        assert tuning.stored_verdict("sm90", "lowered key") == _certified(0)
+    assert taken == _certified(64)
+
+
 @pytest.mark.parametrize("first", ["accepted", "refused"])
 def test_a_verdicts_refusal_wins_over_its_acceptance_whichever_arrives_first(tmp_path, first):
     """A launch's certification stored as accepted and as refused, by two writers in either order

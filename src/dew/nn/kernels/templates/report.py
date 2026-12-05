@@ -1171,16 +1171,12 @@ def _kept_certification(key: tuple, op, config: Hashable, reverse: bool, kernels
                         stored: tuple[str | None, ...], device, *, read: bool = False) -> "Certification":
     """A launch's certification recorded once a process (`certifications`): its kernels `read` back from the
     picks' store, else compiled here (as the build judging them assembles them, `judging`), their verdict
-    stored for the GPU model by each of `stored`'s keys that found none (None where no key states the
-    installation's code), each in its keeper's store before the process reads it. One lowering kept by
-    two (a settle and a certification in turn that read it, `lowerings`) is the first's."""
-    from dew.nn.kernels import tuning
-
+    stored for the GPU model by each of `stored`'s keys (`_published`), each in its keeper's store before
+    the process reads it. One lowering kept by two (a settle and a certification in turn that read it,
+    `lowerings`) is the first's."""
     if not read and (judged := _cache.KERNEL_JUDGED.value) is not None:
         kernels = judged[1](kernels)
-    for each in stored:
-        if each is not None:
-            kernels = tuning.store_verdict(verdict_target(device), each, kernels)
+    kernels = _published(verdict_target(device), stored, kernels)
     found = Certification(type(op).__name__, config, reverse, kernels, read, device)
     with _GUARD:
         if found.refused:
@@ -1191,6 +1187,21 @@ def _kept_certification(key: tuple, op, config: Hashable, reverse: bool, kernels
     if not found.refused:
         _progressed(key)
     return found
+
+
+def _published(target: str, keys: tuple[str | None, ...], measured: dict) -> dict:
+    """`measured`, a launch's kernels as this certification compiled or read them, stored for `target` under
+    each of `keys` that states the installation's code (`tuning.store_verdict`: its tree's, then its
+    kernels' IR's where compiled here), each key keeping what was measured, never another key's held
+    verdict: a refusal another process's program compile published under the tree's key is that tree's, and
+    written under the IR's key it refused a working config to every tree of that IR unassembled (the kernels
+    audit of 2026-12-05, row 15489). The launch takes a refusal any key holds, else its first key's
+    verdict."""
+    from dew.nn.kernels import tuning
+
+    held = [tuning.store_verdict(target, key, measured) for key in keys if key is not None]
+    refusing = [each for each in held if any(binary.refused for _, binary in each.values())]
+    return (refusing or held or [measured])[0]
 
 
 def _progressed(key: tuple) -> None:
