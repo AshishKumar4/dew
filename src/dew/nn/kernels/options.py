@@ -170,8 +170,7 @@ def program_key(lowered: jax.stages.Lowered) -> Hashable:
         if (known := _PROGRAM_KEYS.get(lowered)) is not None:
             return known
     types = tuple((aval.shape, str(aval.dtype), aval.weak_type) for aval in jax.tree.leaves(lowered.in_avals))
-    key = (_text_digest(lowered), lowered.in_tree, lowered.out_tree, types, host_callbacks(lowered),
-           tuple(_cache.Same(constant) for constant in constants(lowered)))
+    key = (_text_digest(lowered), lowered.in_tree, lowered.out_tree, types, host_callbacks(lowered))
     with _KEYING:
         _PROGRAM_KEYS[lowered] = key
     return key
