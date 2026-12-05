@@ -218,28 +218,22 @@ def _cancelling_columns(depth: int, width: int) -> formats.NvFp4:
                             jnp.asarray(scale))
 
 
-@pytest.mark.parametrize("gathered", [False, True], ids=["dense", "gathered-bank"])
 @pytest.mark.parametrize("kernel", ["packed", "xla"])
-def test_an_nvfp4_rows_gradient_cancels_across_column_scales(kernel, gathered):
+def test_an_nvfp4_banks_gathered_rows_gradient_cancels_across_column_scales(kernel):
     """Codes +1, -1, +1 at one depth of three columns whose tensor scales are 4, 8 and 1 (`NvFp4.columned`),
     unit block scales, and the output's cotangents 2^126, 2^125 and 1 there, through `kernel` on an H100
-    (interpreted; the decoded arm's inner product XLA's), dense and as a bank of one expert read by duplicate
-    gather routes: the rows' gradient at that depth is 2^128 - 2^128 + 1 = 1 a route (a token's its routes'
-    sum), each product scaled apart overflowing (train 1390's review of row 13743: the column factor's
-    transpose bypassed `factored`'s range-safe one)."""
+    (interpreted; the decoded arm's inner product XLA's), as a bank of one expert read by duplicate gather
+    routes: the rows' gradient at that depth is 2^128 - 2^128 + 1 = 1 a route, a token's its routes' sum,
+    each product scaled apart overflowing (train 1390's review of row 13743: the column factor's transpose
+    bypassed `factored`'s range-safe one; its dense case is `RESCUED`'s)."""
     depth, width = 256, 128
-    matrix = _cancelling_columns(depth, width)
-    routes = 8
+    matrix = jax.tree.map(lambda leaf: leaf[None], _cancelling_columns(depth, width))
+    routes, tokens = 8, 3
     cotangent = np.zeros((routes, width), np.float32)
     cotangent[:, :3] = (2.0 ** 126, 2.0 ** 125, 1.0)
-    if gathered:
-        matrix = jax.tree.map(lambda leaf: leaf[None], matrix)
-        tokens, gather = 3, jnp.asarray([0, 0, 2, 2, 2, 0, 1, 2], jnp.int32)
-        sizes = jnp.asarray([routes], jnp.int32)
-        expected = np.bincount(np.asarray(gather), minlength=tokens).astype(np.float32)
-    else:
-        tokens, gather, sizes = routes, None, None
-        expected = np.ones((routes,), np.float32)
+    gather = jnp.asarray([0, 0, 2, 2, 2, 0, 1, 2], jnp.int32)
+    sizes = jnp.asarray([routes], jnp.int32)
+    expected = np.bincount(np.asarray(gather), minlength=tokens).astype(np.float32)
     rows = jnp.ones((tokens, depth), jnp.float32)
     inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
     with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
@@ -307,32 +301,6 @@ def test_an_nvfp4_column_scale_of_2_122_keeps_its_product_and_gradient_finite(ke
     np.testing.assert_array_equal(np.asarray(out, np.float64), product)
     np.testing.assert_array_equal(np.asarray(grad), gradient.astype(np.float32))
     assert np.all(np.isfinite(product)) and np.all(np.isfinite(gradient.astype(np.float32)))
-
-
-@pytest.mark.parametrize("kernel", ["packed", "xla"])
-def test_an_nvfp4_rows_gradient_keeps_a_cancelling_pairs_rounding_residual(kernel):
-    """Codes +1 and -1 at depth 0 of two columns whose tensor scales are 4 (1 - 2^-23) and 4, unit block
-    scales, under cotangents 2^126 (1 + 2^-23) and 2^126 there, through `kernel` on an H100 (interpreted;
-    the decoded arm's inner product XLA's): each scaled cotangent overflows, so the exact transpose sums
-    them, and the depth's gradient is their exact difference, 2^128 ((1 - 2^-46) - 1) = -2^82, bit for bit
-    (train 1426's review: their significands' product rounded in fp32, both read 2^129, summed 0)."""
-    depth, width = 256, 128
-    codes = np.zeros((depth, width), np.float32)
-    codes[0, :2] = (1.0, -1.0)
-    scale = np.ones((width,), np.float32)
-    scale[:2] = (4 * (1 - 2.0 ** -23), 4.0)
-    matrix = formats.NvFp4.of(jnp.asarray(codes), jnp.ones((depth // 16, width), jnp.float8_e4m3fn),
-                              jnp.asarray(scale))
-    cotangent = np.zeros((8, width), np.float32)
-    cotangent[:, :2] = (2.0 ** 126 * (1 + 2.0 ** -23), 2.0 ** 126)
-    inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
-    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
-        _, pull = jax.vjp(lambda rows: gemm.nvfp4_product(rows, matrix, out_dtype=jnp.float32,
-                                                          interpret_on_cpu=True), jnp.zeros((8, depth)))
-        (grad,) = pull(jnp.asarray(cotangent))
-    want = np.zeros((8, depth), np.float32)
-    want[:, 0] = -(2.0 ** 82)
-    np.testing.assert_array_equal(np.asarray(grad).view(np.uint32), want.view(np.uint32))
 
 
 @pytest.mark.parametrize("left_dtype", [jnp.float32, jnp.bfloat16])
@@ -458,38 +426,52 @@ def test_an_nvfp4_products_owed_power_of_two_keeps_its_subnormals(kernel, scale,
                                   np.full((8, width), value, np.float32).view(np.uint32))
 
 
-@pytest.mark.parametrize(("case", "code", "block", "scale", "cotangent", "want"), [
-    ("tiny routes", (4.0,) * 128, 256.0, 2.0 ** -142, (1.0,) * 128, 2.0 ** -125),
-    ("a cancelling pair's residual", (0.5, -0.5), 2.0 ** -9, 1.0, (2.0 ** -116 + 2.0 ** -131, 2.0 ** -116),
-     2.0 ** -141),
-    ("a product rounding to zero", (4.0,), 448.0, 2.0 ** -50, (2.0 ** -108,), 2.0 ** -147),
-], ids=lambda value: value if isinstance(value, str) else None)
+RESCUED = (
+    ("cancelling column scales", (1.0, -1.0, 1.0), 1.0, (4.0, 8.0, 1.0), (2.0 ** 126, 2.0 ** 125, 1.0), 1.0),
+    ("a cancelling pair's rounding residual", (1.0, -1.0), 1.0, (4 * (1 - 2.0 ** -23), 4.0),
+     (2.0 ** 126 * (1 + 2.0 ** -23), 2.0 ** 126), -(2.0 ** 82)),
+    ("tiny routes", (4.0,) * 128, 256.0, (2.0 ** -142,) * 128, (1.0,) * 128, 2.0 ** -125),
+    ("a cancelling pair's subnormal residual", (0.5, -0.5), 2.0 ** -9, (1.0, 1.0),
+     (2.0 ** -116 + 2.0 ** -131, 2.0 ** -116), 2.0 ** -141),
+    ("a product rounding to zero", (4.0,), 448.0, (2.0 ** -50,), (2.0 ** -108,), 2.0 ** -147),
+)
+"""The exact rescue's cases of an NVFP4 product's rows gradient (`factored`'s range-safe transpose): a case's
+codes at block scale `block` in columns of its own, those columns' tensor scales (`NvFp4.columned`), its
+output cotangents there and the rows' gradient it reads, each a defect a review found: a column factor's
+transpose that overflowed where its sum is 1 (train 1390's review of row 13743); a cancelling pair whose
+significands' product rounded in fp32, reading 0 for -2^82 (train 1426's review); and products the plain
+transpose lost below its range (train 1409's review): 128 routes' 2^-134 summing to the normal 2^-125, a
+cancelling pair's subnormal residual 2^-141, and 2^-150, which rounds to zero alone, times 7, 2^-147."""
+
+
 @pytest.mark.parametrize("kernel", ["packed", "xla"])
-def test_an_nvfp4_rows_gradient_keeps_tiny_scaled_products(kernel, case, code, block, scale, cotangent, want):
-    """An NVFP4 matrix whose depth 0 holds `code` at block scale `block` in its first columns, every column's
-    tensor scale `scale` (`NvFp4.columned`), its rows' gradient at depth 0 under output cotangents
-    `cotangent` there, through `kernel` on an H100 (interpreted; the decoded arm's inner product XLA's),
-    jitted on this CPU, which flushes subnormal float32 arithmetic: the exact transpose's `want`, bit for
-    bit, where the plain one lost it below its range (train 1409's review): 128 routes' 2^-134, each below
-    its bf16 parts, sum to the normal 2^-125; a cancelling pair's residual 2^-123 times 2^-18 is the
-    subnormal 2^-141; and 2^-108 times 2^-50 owed 2^8, 2^-150, rounds to zero alone yet times 7 is
-    2^-147."""
-    del case
-    depth, width = 256, 128
+def test_an_nvfp4_rows_gradient_is_its_exact_transpose_in_every_rescued_case(kernel):
+    """Every `RESCUED` case side by side in one NVFP4 matrix, each its own row of the output's cotangent, its
+    own columns and its own depth, through `kernel` on an H100 (interpreted; the decoded arm's inner product
+    XLA's), jitted on this CPU, which flushes subnormal float32 arithmetic: the rows' gradient holds each
+    case's value at its row and depth, exactly, and zero elsewhere, as each case reads alone."""
+    depth, width = 256, 256
     codes = np.zeros((depth, width), np.float32)
-    codes[0, :len(code)] = code
-    matrix = formats.NvFp4.of(jnp.asarray(codes), jnp.full((depth // 16, width), block, jnp.float8_e4m3fn),
-                              jnp.full((width,), scale, jnp.float32))
+    blocks = np.ones((depth // 16, width), np.float32)
+    scale = np.ones((width,), np.float32)
     dy = np.zeros((8, width), np.float32)
-    dy[:, :len(cotangent)] = cotangent
+    want = np.zeros((8, depth), np.float32)
+    first = 0
+    for row, (_, code, block, scales, cotangent, value) in enumerate(RESCUED):
+        columns = slice(first, first + len(code))
+        codes[16 * row, columns] = code
+        blocks[:, columns] = block
+        scale[columns] = scales
+        dy[row, columns] = cotangent
+        want[row, 16 * row] = value
+        first += len(code)
+    matrix = formats.NvFp4.of(jnp.asarray(codes), jnp.asarray(blocks, jnp.float8_e4m3fn), jnp.asarray(scale))
     inner = {} if kernel == "packed" else {"grouped_matmul": "xla"}
     with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
         pull = jax.jit(lambda dy: jax.vjp(lambda rows: gemm.nvfp4_product(
             rows, matrix, out_dtype=jnp.float32, interpret_on_cpu=True), jnp.zeros((8, depth)))[1](dy)[0])
         grad = pull(jnp.asarray(dy))
-    expected = np.zeros((8, depth), np.float32)
-    expected[:, 0] = want
-    np.testing.assert_array_equal(np.asarray(grad).view(np.uint32), expected.view(np.uint32))
+    np.testing.assert_array_equal(np.asarray(grad), want)
 
 
 @pytest.mark.parametrize("kernel", ["packed", "xla"])
