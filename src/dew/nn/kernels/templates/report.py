@@ -1951,14 +1951,19 @@ class CompileSlots:
     start's program compiled beside its work, `options.compiling`) takes one only while one is free and no
     other waits, so on a host of one slot a step's compile never queues behind it."""
 
-    def __init__(self, count: int):
-        self._free, self._waiting = count, 0
+    def __init__(self):
+        self._free, self._waiting = 1, 0
+        self._sized = False
         self._changed = threading.Condition()
 
     @contextlib.contextmanager
     def held(self, *, background: bool) -> Iterator[None]:
         """A slot held for the block, taken as its priority allows."""
         with self._changed:
+            # One compile fits on every host. Read the quota only when another compile wants its slot.
+            if self._free == 0 and not self._sized:
+                self._free = compile_threads() - 1
+                self._sized = True
             if background:
                 self._changed.wait_for(lambda: self._free > 0 and self._waiting == 0)
             else:
@@ -1977,16 +1982,13 @@ class CompileSlots:
                 self._changed.notify_all()
 
 
-@functools.cache
-def compile_slots() -> CompileSlots:
-    """This process's compile slots (`CompileSlots`), counted once at first use (`compile_threads`)."""
-    return CompileSlots(compile_threads())
+_COMPILE_SLOTS = CompileSlots()
 
 
 def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, *,
                  background: bool = False) -> jax.stages.Compiled:
     """`lowered` compiled by XLA under `options` for its target (`targeted`), in one of this process's
-    compile slots (`compile_slots`, `background` where no step waits on it): Dew's one call of XLA's
+    compile slots (`CompileSlots`, `background` where no step waits on it): Dew's one call of XLA's
     compile, where an instruction no device run has tuned yet is said so (`Untuned`), and a choice only the
     device makes, for a device to run, is refused before XLA compiles (`CompiledOnDevice`). Within
     `compiled_once`, a program it compiled there already is its executable then."""
@@ -2002,7 +2004,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     if held is not None and key is not None and (found := held.get(key)) is not None:
         return found
     try:
-        with compile_slots().held(background=background):
+        with _COMPILE_SLOTS.held(background=background):
             compiled = lowered.compile(compiled_with)
     except jax.errors.JaxRuntimeError as error:
         if untuned(error.error_code_string, str(error)):
