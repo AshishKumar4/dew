@@ -57,7 +57,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import axes, bodies, mosaic, outputs, rings, stores, swizzling, tail as tail_of
+from dew.nn.kernels.templates import (
+    after_walk, axes, bodies, cost as unit_cost, mosaic, outputs, rings, stores, swizzling, tail as tail_of,
+)
 from dew.nn.kernels.templates.gemm import (
     no_depth,
     packed as packing,
@@ -498,12 +500,18 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                              beside_matrices, (chained_operands, when, into))
     called = (*(operands if dense else (table, *operands)), *prologue_operands, *epilogue_operands,
               *_workspace(tail, (tiles, family, pair * pairs), interpret))
+    stated = walk.stated(*called, *out_type)
+    if when is not None:
+        # A bounded walk's flags are rare (`_gmm_tile`): its common walk walks no tile, reading its flags and
+        # its groups' table alone, the bytes it moves (row 15428).
+        read = (when,) if dense else (when, table)
+        stated = dataclasses.replace(stated, bytes_accessed=unit_cost.stored(*read))
     kernel = family.kernel(body, out_type=out_type, grid=(multiprocessors // pair,), grid_names=("programs",),
                            consumers=consumers + rewriting, producer=producer, resident=tiles.programs,
                            interpret=interpret, approx_math=APPROX_MATH, cluster=pair, registers=registers,
                            name=GMM if when is None else GUARDED_GMM, scalars=0 if dense else 1,
                            model_flops=0 if when is not None else 2 * (rows or m) * n * k * len(matrices),
-                           cost=walk.stated(*called, *out_type), shared=shared, moves=MOVES,
+                           cost=stated, shared=shared, moves=MOVES,
                            **_prefetched(tiles, walk.grid, k, transpose_rhs, interpret, dense=dense,
                                          parts=(tail, scales if scales is not None else packed_format,
                                                 mx_scales, gather, chained, when), beside=beside))
@@ -904,7 +912,9 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
         flagged_column = ni // (1 if bounded is None else bounded.narrowed)
         flagged = (when_gmem[flag_row(mi, pair, member), flagged_column, share] for member in range(pair)
                    for share in range(tiles.sharing))
-        active = active & (functools.reduce(jnp.maximum, flagged) > 0)
+        # A flagged tile is rare (a running sum gone non-finite), so the launch states its common walk's work:
+        # no tile walked (row 15428: a 20 us replay stated a chained product's 3.09 TFLOP).
+        active = after_walk.rare(active & (functools.reduce(jnp.maximum, flagged) > 0))
     return active, count, views, (group, row_start, ni, start, gathered, index[-1], split, mi)
 
 
