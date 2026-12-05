@@ -223,7 +223,8 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
                 return kept, each
         # A direct-main gate has no result of its own yet. Its last graded ancestor is the lookup hint;
         # the epoch, executed inputs and key still decide the hit. Prepare baselines keep their own mainline.
-        base = os.environ.get("DEW_GRADED_RESULT_BASE") or ci.mainline()
+        graded_base = None if ci.prepared_row(place) else os.environ.get("DEW_GRADED_RESULT_BASE")
+        base = graded_base or ci.mainline()
         named = {} if base is None else ci.recorded(ci.main_key(base, python, place, each), token) or {}
         main_run = None if not named else ci.recorded(ci.green_key(python, place, each, named["key"]), token)
         if (main_run is not None and main_run["depends"] is not None and main_run["key"] == named["key"]

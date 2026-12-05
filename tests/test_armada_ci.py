@@ -268,6 +268,15 @@ def test_a_direct_main_reuses_the_prior_graded_lineage_hidden_by_a_lane(
     monkeypatch.setenv("DEW_GRADED_RESULT_BASE", base)
     hit = ci.reused("3.12", name, "", common)
     assert hit and hit["cached"] == pointer["key"] and ci.mainline() == tip
+    _, _, requests = cache_worker
+    split = "1/2@prepare-sm90"
+    prepare = ci.row("3.12", name, split)
+    held = ci.run_keys.device_class()
+    ci.begun("3.12", prepare, held, common, "token")
+    requests.clear()
+    assert ci.green_record("3.12", name, split, common, "token", [held], None, []) is None
+    assert "/" + ci.main_key(tip, "3.12", prepare, held) in requests
+    assert "/" + ci.main_key(base, "3.12", prepare, held) not in requests
     (fixtures / "main").write_text("real change")
     assert ci.reused("3.12", name, "", common) is None
 
