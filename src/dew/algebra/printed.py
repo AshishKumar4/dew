@@ -145,8 +145,8 @@ class Binding:
             names += ","
         head = f"    {names} = " if names else "    "
         if isinstance(self.value, Call):
-            callee = _callee(self.value.callee) + "("
-            arguments = _arguments(self.value)
+            callee, arguments = _called(self.value)
+            callee += "("
             if len(self.targets) > 1 and len(head + callee) > WIDTH:
                 lhs = wrapped("    (", list(self.targets), ",")
                 return [*lhs, *wrapped("    ) = " + callee, arguments, ")")]
@@ -187,6 +187,15 @@ def _callee(callee: str | Ref | Primitive) -> str:
     return callee if isinstance(callee, str) else expression(callee) + (".bind")
 
 
+def _called(call: Call) -> tuple[str, list[str]]:
+    """`call`'s callee and its arguments as written: a primitive of several operands bound through
+    `_generated.bound`, its operands cast to vary alike first as JAX's own operations cast them; any other
+    called as it is."""
+    if isinstance(call.callee, Primitive) and len(call.operands) > 1:
+        return "_generated.bound", [expression(call.callee), *_arguments(call)]
+    return _callee(call.callee), _arguments(call)
+
+
 def _arguments(call: Call) -> list[str]:
     return [*map(expression, call.operands),
             *(f"{name}={expression(value)}" for name, value in call.keywords)]
@@ -202,10 +211,8 @@ def expression(value: Operand) -> str:
     if isinstance(value, Primitive):
         return f"lax.{value.value.name}_p"
     if isinstance(value, Call):
-        if isinstance(value.callee, Primitive) and len(value.operands) > 1:
-            # Its operands cast to vary alike before it binds, as JAX's own operation casts them.
-            return f"_generated.bound({', '.join([expression(value.callee), *_arguments(value)])})"
-        return f"{_callee(value.callee)}({', '.join(_arguments(value))})"
+        callee, arguments = _called(value)
+        return f"{callee}({', '.join(arguments)})"
     if isinstance(value, Layout):
         return _tuple(map(expression, value.dimensions))
     if isinstance(value, StaticTuple):
