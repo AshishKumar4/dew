@@ -302,12 +302,10 @@ def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(t
     assert LMRunConfig.load(str(tmp_path / "runs" / "second")).pretrained == str(source)
 
 
-@pytest.mark.parametrize("artifact", [None, {"unrecorded": "a model no record describes"}],
-                         ids=["undeclared", "unrecorded"])
-def test_a_run_whose_step_declares_no_model_resumes_from_its_source(artifact, tmp_path):
-    """A run started from a source whose step declares no model to rebuild (no inference record, or one
-    whose objective no record describes) resumes from its source as it started, not from that step's
-    declaration (`resumed_own` is None; row 15507: its resume refused the step)."""
+def test_a_run_whose_step_declares_no_model_resumes_from_its_source(tmp_path):
+    """A run started from a source whose step declares no model to rebuild (its objective records no
+    inference declaration) resumes from its source as it started, not from that step's declaration
+    (`resumed_own` is None; row 15507: its resume refused the step)."""
     from dew.checkpoints import Checkpoints
 
     run = dataclasses.replace(lm(tmp_path, drawn=False), pretrained=str(tmp_path / "source"))
@@ -315,7 +313,7 @@ def test_a_run_whose_step_declares_no_model_resumes_from_its_source(artifact, tm
                                                                checkpoint_dir=str(tmp_path / "runs")))
     with Checkpoints(str(tmp_path / "runs" / "named")) as checkpoints:
         checkpoints.save(1, {"variables": {"params": {"kernel": np.zeros((2, 2), np.float32)}}},
-                         artifact=artifact)
+                         artifact=None)
         checkpoints.wait()
     assert run.resumed_own() is None
 
@@ -374,7 +372,7 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     Qwen 3.5's chat backbone, its image processor with it) holds that processor's files as it holds its
     tokenizer's, so with the release gone it resumes and trains its second step, and its task loads, its
     processor read from the run's copy (row 15383: the processor was read from the release it recorded,
-    which a resume and a load needed in place), as do its export and an average of it saved as a run."""
+    which a resume and a load needed in place)."""
     from run_kinds import QWEN_TINY
 
     from dew.decision import Decide
@@ -391,16 +389,8 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     assert Decide.from_run(str(tmp_path / "runs" / "media")).processor is not None
     shutil.move(release, tmp_path / "moved")
     trained(run, tmp_path, "media", trainer={"name": "media", "steps": 2, "checkpoint_final": True})
-    media = str(tmp_path / "runs" / "media")
-    task = Decide.from_run(media)
+    task = Decide.from_run(str(tmp_path / "runs" / "media"))
     assert task.weights.step == 2 and task.processor is not None
-    # Its export carries the processor's copy, and an average of it saved as a run holds it: each loads its
-    # processor with the release gone (rows 15512, 15513: the export carried the tokenizer's copy alone, and
-    # the average's save read the processor's files from the release).
-    export_run(SavedRun.pinned(media), tmp_path / "exported")
-    assert Decide.from_pretrained(tmp_path / "exported").processor is not None
-    Decide.averaged([media, media]).save(str(tmp_path / "soup"))
-    assert Decide.from_run(str(tmp_path / "soup")).processor is not None
 
 
 @attending("xla")

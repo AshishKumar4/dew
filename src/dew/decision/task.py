@@ -836,7 +836,7 @@ class Decide(SavedRunTask, InItsForm):
                 # trainer's checkpoint carries them (`with_release_sources`).
                 record = with_release_sources(DecisionObjective(self).inference_record())
             checkpoints.save(self.weights.step, state, artifact=record, weights_only=True,
-                             tokenizer=self.tokenizer, processor=self.processor)
+                             tokenizer=self.tokenizer)
             checkpoints.wait()
 
     @overload
@@ -1998,8 +1998,7 @@ def _held_processor(directory: str, settings: DecideSettings, backbone) -> Proce
     if source.remote_code and trusts_source(source.name):
         trust_sources((copied,))
     loaded = load_processor(replace(source, name=copied, revision=None), backbone)
-    return None if loaded is None else replace(loaded, source=source, files=settings.processor_files,
-                                               held=Path(copied))
+    return None if loaded is None else replace(loaded, source=source, files=settings.processor_files)
 
 
 def trained_tree(model: DecisionModel, variables: Variables) -> Variables:

@@ -283,14 +283,13 @@ class LMRunConfig(DecoderRunConfig):
             from dew.training.memory import unclimbed
 
             built = saved_model(own.run.record, None)
-            source = own.source(unclimbed(built.build()))
-            model, fields = source.model, dict(built.fields)
+            model, fields = unclimbed(built.build()), dict(built.fields)
         else:
             source = self.pretrained_source(written, vocab_size, context)
             source = self.looped(source)
             # Its fields name the mask id a masked objective reads, which a loop leaves as loaded.
             model, fields = source.model, dict(source.model_config)
-        variables = None if source is None else source.variables
+        variables = own.shapes if own is not None else None if source is None else source.variables
         if self.lora is not None and own is None:
             if source is None:
                 key = jax.random.key(self.trainer.key)
@@ -302,14 +301,16 @@ class LMRunConfig(DecoderRunConfig):
             else:
                 source = source.adapt(self.lora, key=self.trainer.key)
                 model, variables = source.model, source.variables
+        # A resume binds its step's model as the source its task took settings from (`ResumedStep.source`).
+        start = own.source(model) if own is not None else source
         if kind == "masked_diffusion":
-            objective = self.masked_objective(model, fields, variables, source)
+            objective = self.masked_objective(model, fields, variables, start)
         elif kind == "block_diffusion":
-            objective = self.block_objective(model, variables, source)
+            objective = self.block_objective(model, variables, start)
         else:
             # A rollout's method fixes the objective settings it names (`PromptRollout.method`).
             objective = self.objective.build(
-                model=model if source is None else source, seq_len=tokens.seq_len, variables=variables,
+                model=model if start is None else start, seq_len=tokens.seq_len, variables=variables,
                 samples=samples, processor=self.processor(), **self.exit_settings(),
                 **({} if self.rollout is None else self.rollout.objective_settings()))
         # Compiled once: the run's length and its cadences are read off this loader, which `train` trains on.

@@ -597,7 +597,7 @@ def _holds(config: "RunConfig", path: str) -> bool:
     return True
 
 
-def _resolves_to(path: str, given: object, held: object) -> bool:
+def _resolves_to(path: str, given: JSON, held: JSON) -> bool:
     """Whether the source pin `given` at `path` is one the record's `held` resolved at the run's start (a
     `revision`'s, or a source's whole reference): a revision that names no commit (a branch or a tag,
     `names_commit`), or the reference `held` names under such a revision or none."""

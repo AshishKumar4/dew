@@ -116,7 +116,6 @@ if TYPE_CHECKING:
     from dew.distributed.host import HostPlacement
     from dew.distributed.placement import Layout, MeshSpec
     from dew.interop.decoder_parts import MaskedWalk
-    from dew.interop.processors import Processor as MediaProcessor
     from dew.objectives.base import Objective
     from dew.quantization import Quantization
     from dew.registry import ModelConfig
@@ -661,10 +660,11 @@ class ResumedStep:
                 eos = tuple(stops)
             case _:
                 eos = ()
-        walk = None
-        if isinstance(settings, MaskedSettings):
-            walk = MaskedWalk(settings.solver, settings.sampling_steps, settings.block,
-                              settings.process.endpoint)
+        match settings:
+            case MaskedSettings(solver=Unmask() | Confident() as solver):
+                walk = MaskedWalk(solver, settings.sampling_steps, settings.block, settings.process.endpoint)
+            case _:
+                walk = None
         return ResumedSource(model, self.shapes, eos, walk)
 
 
@@ -766,16 +766,13 @@ def declared_tokenizer(artifact: JSON,
             return None
 
 
-def hold_sources(artifact: JSON, run: str, tokenizer: Tokenizer | None,
-                 processor: MediaProcessor | None = None) -> None:
+def hold_sources(artifact: JSON, run: str, tokenizer: Tokenizer | None) -> None:
     """Hold in the run in `run` (`held_place`), once, each source `artifact`, the step's inference declaration
     a checkpoint of the run carries, records the files of, as the one writer of such a checkpoint does
     before it writes the step (`Checkpoints.save`): `tokenizer`, the objective's own, where it records its
     files (`tokenizer_files`) and a run hands it; and a media processor's source, where it records its files
-    (`processor_files`, `dew.interop.processors.Processor.source_files`), read from the copy `processor`, the
-    objective's, was loaded from where it was loaded from a run's (`Processor.held`: a task loaded from a run,
-    its source gone, saving again, row 15513), else from its source where this process reads it
-    (`sources.snapshot`). Each copied by the first process (`dew.data.text.copy_checked`),
+    (`processor_files`, `dew.interop.processors.Processor.source_files`), read from its source where this
+    process reads it (`sources.snapshot`). Each copied by the first process (`dew.data.text.copy_checked`),
     `HELD_FILES` written last, a local run's directory published whole (`dew._files.staged`), and never
     resolved by its name again: the record keeps each source's name and files as they are, and a load finds
     the held copy by them (`dew.data.text.held_copy`) on any host, the source a run started from gone
@@ -790,9 +787,8 @@ def hold_sources(artifact: JSON, run: str, tokenizer: Tokenizer | None,
         _hold(run, lambda: epath.Path(held.pinned.directory), hashed)
     match artifact:
         case {"processor": dict(source), "processor_files": dict(files)}:
-            hashed = {str(path): str(digest) for path, digest in files.items()}
-            held = None if processor is None or processor.source_files() != hashed else processor.held
-            _hold(run, lambda: epath.Path(processor_root(source) if held is None else held), hashed)
+            _hold(run, lambda: epath.Path(processor_root(source)),
+                  {str(path): str(digest) for path, digest in files.items()})
 
 
 def processor_root(source: Mapping[str, object]) -> Path:
