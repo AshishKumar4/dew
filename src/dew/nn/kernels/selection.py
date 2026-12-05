@@ -198,16 +198,20 @@ class Op[C]:
 
     def bound[**P, R](self, call: Callable[P, R]) -> Callable[P, R]:
         """Keep this op's named choice when `call` runs later, such as a pullback outside its forward's
-        scope. With no named choice, the later call keeps deciding in the scope where it runs."""
+        scope. With no named choice, the later call keeps deciding in the scope where it runs. The call
+        holds the choice and its kernel's name alone, what it reads, never the op: a statement of it (a
+        marked span's key, `dew._stated`) walked the op's every declared cell at each span (the grouped
+        GEMM's, 0.26 s a span, 29 of a ternary product's 53 s)."""
         requested = _named(self, None)
         if requested is None:
             return call
+        choice = self.choice
 
         @functools.wraps(call)
         def scoped(*args: P.args, **kwargs: P.kwargs) -> R:
             from . import generation
 
-            with generation.chosen(**{self.choice: requested}):
+            with generation.chosen(**{choice: requested}):
                 return call(*args, **kwargs)
 
         return scoped
