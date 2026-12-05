@@ -16,13 +16,14 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Protocol
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax.core import FrozenDict
 
 from dew._coordination import stop_at_exit
 from dew.batch import Variables
@@ -53,17 +54,31 @@ def settled[T](future: Future[T], outcome: T | BaseException) -> None:
         future.set_result(outcome)
 
 
-def normalized(variables: Variables, source: list) -> Variables:
-    """`variables` checked against the served tree's leaves `source` (`tree_flatten_with_path` of
-    their shapes): the tree must match leaf for leaf in path and shape, and a leaf that is not floating
-    point must match its dtype too, so the compiled programs keep running without a recompile. Each leaf
-    is cast to the served dtype where it is, a host leaf on the host and a device array on its devices:
-    nothing is placed here, `reloaded` placing each leaf once, on the served placement (row 10799)."""
-    # A frozen and a plain mapping flatten to different tree structures but
-    # the same leaf paths, so the paths are what must match.
+def _thawed(tree: Variables) -> Variables:
+    """`tree` with each frozen mapping a plain one, every other node, its static fields among them, as it
+    is (`normalized`)."""
+    def thawed(node):
+        if isinstance(node, FrozenDict):
+            return {key: _thawed(value) for key, value in node.items()}
+        return node
+
+    return jax.tree.map(thawed, tree, is_leaf=lambda node: isinstance(node, FrozenDict))
+
+
+def normalized(variables: Variables, served: Variables) -> Variables:
+    """`variables` checked against the served tree `served` (its leaves' shapes and dtypes): its nodes must
+    be the served tree's, a frozen and a plain mapping alike, so must every static field of a node (a packed
+    matrix's form, the encoder that packed its words, `dew.nn.kernels.formats.NvFp4`, which leaves rebuilt
+    into the served node would be read by), and its leaves the served leaves' shapes, a leaf that is not
+    floating point their dtype too, so the compiled programs keep running without a recompile; refused
+    before any leaf is cast or copied. Each leaf is cast to the served dtype where it is, a host leaf on the
+    host and a device array on its devices: nothing is placed here, `reloaded` placing each leaf once, on
+    the served placement (row 10799)."""
+    if jax.tree.structure(_thawed(variables)) != jax.tree.structure(_thawed(served)):
+        raise ValueError("reloaded variables must have the served tree's nodes, their static fields (a "
+                         "packed matrix's form) among them")
     incoming, incoming_structure = jax.tree_util.tree_flatten_with_path(variables)
-    if [path for path, _ in incoming] != [path for path, _ in source]:
-        raise ValueError("reloaded variables must have the served tree structure")
+    source = jax.tree_util.tree_flatten_with_path(served)[0]
     for (_, new), (_, old) in zip(incoming, source, strict=True):
         kind, served_kind = jnp.result_type(new), old.dtype
         if np.shape(new) != np.shape(old) or (kind != served_kind and not (
@@ -77,25 +92,12 @@ def normalized(variables: Variables, source: list) -> Variables:
                              for (_, new), (_, old) in zip(incoming, source, strict=True)])
 
 
-def _plain(tree: Mapping[str, object]) -> Mapping[str, object]:
-    """`tree` with each mapping a plain dict, a frozen one's and a plain one's nodes alike, every other node
-    and leaf as it is (`reloaded`)."""
-    return {key: _plain(value) if isinstance(value, Mapping) else value for key, value in tree.items()}
-
-
 def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False) -> Variables:
     """`incoming`, a tree of `served`'s leaves (`normalized`), copied onto `served`'s placement and
     dtypes, so the caller may donate its buffers right after: `served` its arrays, or their shapes, dtypes
     and placements alone (`jax.ShapeDtypeStruct`, a released server's, `Server.release`). `borrowed`, each
     leaf is placed and cast with no copy of its own, an array already on that placement and in that dtype
-    taken as it is: the caller holds the tree unchanged while it is served (`Server.reload`). Refused,
-    before any leaf is copied, where `incoming`'s nodes are not `served`'s, a frozen and a plain mapping
-    alike: a node's static fields hold what its leaves are (a packed matrix's `form`, the encoder that
-    packed its words, `dew.nn.kernels.formats.NvFp4`), so leaves rebuilt into `served`'s nodes would be
-    read by another node's fields."""
-    if jax.tree.structure(_plain(incoming)) != jax.tree.structure(_plain(served)):
-        raise ValueError("reloaded variables must have the served tree's nodes, their static fields (a "
-                         "packed matrix's form) among them")
+    taken as it is: the caller holds the tree unchanged while it is served (`Server.reload`)."""
     leaves = []
     incoming_leaves, _ = jax.tree_util.tree_flatten_with_path(incoming)
     served_leaves, structure = jax.tree_util.tree_flatten_with_path(served)
