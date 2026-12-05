@@ -549,6 +549,27 @@ XLA_FORMS = {"dense": ((4, 32, 64), (64, 48), (4, 32, 48), (((2,), (0,)), ((), (
              "batched": ((4, 32, 64), (4, 64, 48), (4, 32, 48), (((2,), (1,)), ((0,), (0,))))}
 
 
+@pytest.mark.parametrize("form", ["gram", "polynomial"])
+def test_a_native_symmetric_products_second_derivative_moves_its_losss_cotangent(form):
+    """The native Mosaic SYRK's Gram (`symmetric_gram`) and polynomial (`symmetric_polynomial`, its square's
+    coefficient alone) under a loss nonlinear in its output: `sum(f(s I)**2)`, `f(s I) = s**2 I`, has the
+    second derivative `12 * width` at `s = 1`, as the formula's (row 15563: the forward held its operand
+    still, so the loss's cotangent `2 f` moved with nothing and the second derivative read `4 * width`)."""
+    width = 64
+    eye = jnp.eye(width, dtype=jnp.bfloat16)[None]
+
+    def loss(scale):
+        with generation.assumed("sm90"), generation.chosen(syrk="mosaic"):
+            if form == "gram":
+                out = symmetric_gram(scale * eye, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
+            else:
+                out = symmetric_polynomial(scale * eye, jnp.asarray([0.0, 0.0, 1.0]), out_dtype=jnp.bfloat16,
+                                           interpret_on_cpu=True, symmetric=True)
+        return jnp.sum(out.astype(jnp.float32) ** 2)
+
+    assert float(jax.grad(jax.grad(loss))(jnp.bfloat16(1.0))) == 12 * width
+
+
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     """`symmetric_gram` (`X @ X^T` and `X^T @ X`) and `symmetric_polynomial`
