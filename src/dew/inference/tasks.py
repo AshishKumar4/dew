@@ -115,6 +115,7 @@ if TYPE_CHECKING:
     from dew.data.text import HFTokenizer, Tokenizer
     from dew.distributed.host import HostPlacement
     from dew.distributed.placement import Layout, MeshSpec
+    from dew.interop.decoder_parts import MaskedWalk
     from dew.objectives.base import Objective
     from dew.quantization import Quantization
     from dew.registry import ModelConfig
@@ -649,28 +650,40 @@ class ResumedStep:
         (`Ending`), as the step's training record states them (`training`), so a resume's task stops as its
         start's did, whatever its preview's sampling states (row 15505: an LM resume built over the model
         alone stopped at no id); a step written before its training record held them, as its masked or
-        block task recorded them, its objective's own (a causal preview's sampling may state its own)."""
+        block task recorded them, its objective's own (a causal preview's sampling may state its own). A
+        masked task's walk too (`Walking`: its solver, steps, block and the end of its grid), as its step
+        recorded it, which a resume whose run names no walk of its own walks by, as its start walked its
+        source's (row 15505: a release's walk was replaced by MDLM's)."""
+        from dew.interop.decoder_parts import MaskedWalk
+
         stops = self.training.get("eos_token_ids") if isinstance(self.training, dict) else None
         kind = self.run.objective.settings
-        match stops, None if kind is None else saved_settings(self.run.record, kind):
+        settings = None if kind is None else saved_settings(self.run.record, kind)
+        match stops, settings:
             case list() as listed, _:
                 eos = tuple(integer(stop, "eos_token_ids") for stop in listed)
             case _, MaskedSettings(eos_token_ids=held) | BlockSettings(eos_token_ids=held):
                 eos = tuple(held)
             case _:
                 eos = ()
-        return ResumedSource(model, self.shapes, eos)
+        match settings:
+            case MaskedSettings(solver=Unmask() | Confident() as solver):
+                walk = MaskedWalk(solver, settings.sampling_steps, settings.block, settings.process.endpoint)
+            case _:
+                walk = None
+        return ResumedSource(model, self.shapes, eos, walk)
 
 
 @dataclass(frozen=True)
 class ResumedSource:
     """A run's own step's model as its resume trains it (`ResumedStep.source`): a loaded source
     (`dew.objectives.base.Source`) over the step's shapes, which its restore fills, naming the
-    end-of-sequence ids (`Ending`) the run's start took from its source."""
+    end-of-sequence ids (`Ending`) and masked walk (`Walking`) the run's start took from its source."""
 
     model: nn.Module
     variables: Variables
     eos_token_ids: tuple[int, ...]
+    masked_walk: MaskedWalk | None
     text_processor: None = None
 
 

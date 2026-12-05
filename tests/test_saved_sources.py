@@ -400,6 +400,30 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
 
 
 @attending("xla")
+def test_a_media_decision_runs_native_release_carries_its_processor(tmp_path, monkeypatch):
+    """A decision run whose head's format holds no backbone of its family (a fresh head over Qwen 3.5's chat
+    backbone, which ships an image processor) exports as its native release, which carries the copy of the
+    processor's files the run holds as it carries its tokenizer's: with the release the run started from
+    gone, the export loads with its processor (row 15512: the export carried the tokenizer's copy alone,
+    and its processor was read from the gone release)."""
+    from run_kinds import QWEN_TINY
+
+    from dew.interop import Pretrained
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    release = tmp_path / "release"
+    release.mkdir()
+    for part in QWEN_TINY.iterdir():
+        (release / part.name).symlink_to(part.resolve())
+    run = DecisionRunConfig.cli(["--pretrained", str(release), "--rows.max-len", "768"],
+                                default=decision(tmp_path, drawn=False))
+    trained(run, tmp_path, "media", trainer={"checkpoint_final": True})
+    shutil.move(release, tmp_path / "moved")
+    export_run(SavedRun.pinned(str(tmp_path / "runs" / "media")), tmp_path / "exported")
+    assert Pretrained.load(str(tmp_path / "exported")).processor is not None
+
+
+@attending("xla")
 @pytest.mark.shared_setup("chat_decision_run")
 def test_a_saved_chat_format_decision_runs_release_answers_as_its_run(chat_decision_run, tmp_path,
                                                                       monkeypatch):
