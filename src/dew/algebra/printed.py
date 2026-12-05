@@ -74,6 +74,12 @@ class Ref:
 
 
 @dataclasses.dataclass(frozen=True)
+class PrimitiveRef(Ref):
+    """A helper's argument standing for the primitive each of its copies binds (a shift's direction,
+    `_component_sharing`): bound as a primitive is (`_called`)."""
+
+
+@dataclasses.dataclass(frozen=True)
 class Extent:
     operand: Ref
     axis: int
@@ -191,7 +197,7 @@ def _called(call: Call) -> tuple[str, list[str]]:
     """`call`'s callee and its arguments as written: a primitive of several operands bound through
     `_generated.bound`, its operands cast to vary alike first as JAX's own operations cast them; any other
     called as it is."""
-    if isinstance(call.callee, Primitive) and len(call.operands) > 1:
+    if isinstance(call.callee, Primitive | PrimitiveRef) and len(call.operands) > 1:
         return "_generated.bound", [expression(call.callee), *_arguments(call)]
     return _callee(call.callee), _arguments(call)
 
