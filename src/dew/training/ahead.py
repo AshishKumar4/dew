@@ -96,7 +96,7 @@ from dew.nn.kernels.options import (
 )
 from dew.nn.kernels.selection import Unlowerable
 from dew.nn.kernels.targets import GpuTarget, capability, tpu
-from dew.nn.kernels.templates import assembled, report
+from dew.nn.kernels.templates import assembled, compiling, report
 from dew.nn.sharding import Link
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory, step_flops
 from dew.training.memory import unlimited
@@ -128,7 +128,7 @@ UNTUNED = ("this step was compiled ahead into a file for %s GPUs without their t
 is saved and where a run is handed it (`dew.training.trainer.Trainer`)."""
 
 AT_RUN = ("this step was compiled ahead into a file for %s GPUs without them, leaving a convolution's "
-          "algorithm to run time (dew.nn.kernels.templates.report.DEVICELESS_CONVOLUTION_PICKS): a run "
+          "algorithm to run time (dew.nn.kernels.templates.compiling.DEVICELESS_CONVOLUTION_PICKS): a run "
           "handed it compiles its step on its GPUs as a run without a file does")
 """What a step file leaving a choice to run time (`AheadOfTime.at_run`) is said as, where a run takes it."""
 
@@ -405,7 +405,7 @@ class AheadOfTime:
     lowers (`FitSearch`), so its derivations step down as the compile's did and it lowers this program."""
     at_run: bool = False
     """Whether any executable it holds, its step's, its sampled step's or its starts', leaves a
-    choice to run time its device's own compile makes (`report.left_at_run`: a convolution compiled for
+    choice to run time its device's own compile makes (`compiling.left_at_run`: a convolution compiled for
     compile-only GPUs): a run handed it compiles its step and starts on its devices in their place
     (`runnable`), whatever it tunes."""
     starts: dict[str, Executable] = dataclasses.field(default_factory=dict)
@@ -452,20 +452,20 @@ class AheadOfTime:
     @property
     def tuned(self) -> bool:
         """Whether its compile took the GPU kind's tuned choices, as the device's own compile makes them, as
-        its plan records it (`autotuned`, `report.autotuned`): a step compiled on compile-only GPUs outside
+        its plan records it (`autotuned`, `compiling.autotuned`): a step compiled on compile-only GPUs outside
         a prepare is XLA's untuned program there, which its save says, and a run handed it compiles its
         step on its devices in its place (`runnable`); a TPU's is the device's own."""
         return boolean(record(self.plan, "plan")["autotuned"], "autotuned")
 
     def runnable(self, devices: Sequence) -> AheadOfTime | None:
         """The step a run on `devices` handed it runs: this one where it is tuned, or where the run's own
-        compile would take no tuned choice either (`report.autotuned`: XLA_FLAGS setting the autotuner's
+        compile would take no tuned choice either (`compiling.autotuned`: XLA_FLAGS setting the autotuner's
         level 0, as a repeatable lane's do), its products then the run's own; None where its XLA products
         are untuned (`tuned`) and the run's would be tuned, which the run then compiles on its devices as
         without a file, said once (`UNTUNED`). A step of another target is refused first, tuned or not
         (`held`): no run takes it."""
         self.held(devices)
-        if report.compiled_as_here(devices, tuned=self.tuned, at_run=self.at_run):
+        if compiling.compiled_as_here(devices, tuned=self.tuned, at_run=self.at_run):
             return self
         _log.warning(UNTUNED if not self.at_run else AT_RUN, self.generation)
         return None
@@ -493,12 +493,12 @@ class AheadOfTime:
         """The executable, loaded onto this process's devices, which must be `devices` GPUs or TPUs of
         `generation`: called with the state and batch the step was compiled for, it runs the step. It is
         admitted as a compiled one is (`dew.communicators.admit`). Refused where it would not run as its
-        devices' own compile of it (`report.compiled_as_here`: untuned where they tune, or a choice left to
+        devices' own compile of it (`compiling.compiled_as_here`: untuned where they tune, or a choice left to
         run time, `at_run`): a load direct or through `taken` admits it as a run handed it does (`runnable`;
         rows 8957, 8986)."""
         found = jax.devices() if self.built is None else self.built.own_devices()
         self.held(found)
-        if not report.compiled_as_here(found, tuned=self.tuned, at_run=self.at_run):
+        if not compiling.compiled_as_here(found, tuned=self.tuned, at_run=self.at_run):
             raise ValueError((AT_RUN if self.at_run else UNTUNED) % self.generation)
         return self.executable.loaded(found)
 
@@ -755,13 +755,13 @@ class AheadPrograms:
     programs: dict[str, Executable]
     tuned: bool
     """Whether their compile took the GPU kind's tuned choices, as the device's own compile makes them
-    (`report.autotuned`): one on a device, or for a node's topology within `report.for_devices`; a compile
-    for a generation's canonical GPUs is XLA's untuned program (`compile_programs`), which `loaded`
+    (`compiling.autotuned`): one on a device, or for a node's topology within `compiling.for_devices`; a
+    compile for a generation's canonical GPUs is XLA's untuned program (`compile_programs`), which `loaded`
     refuses where the process's own compile would tune (row 8422: untuned convolutions left cuDNN's runtime
     heuristic to pick a non-deterministic algorithm). Stated by every constructor, and a file saved
     without it refused at its load (row 8459)."""
     at_run: tuple[str, ...]
-    """The programs leaving a choice to run time their device's own compile makes (`report.left_at_run`: a
+    """The programs leaving a choice to run time their device's own compile makes (`compiling.left_at_run`: a
     convolution compiled without its GPU, as `compile_programs` reads one for its memory alone), which
     `loaded` refuses on any GPU (row 8688)."""
     kept: dict[str, KeptProgram] | None = None
@@ -787,15 +787,15 @@ class AheadPrograms:
         platform (`BuildTarget.own_devices`), the ones it was compiled for: each called with the arguments it
         was compiled for runs it. Refused, naming what differs, where those devices, this JAX, its XLA flags
         or its host are not the target they were built for, and where they would not run as this process's
-        own compile of them (`report.compiled_as_here`: untuned where it tunes, or a choice left to run time,
-        `at_run`); each is admitted as a compiled program is (`dew.communicators.admit`)."""
+        own compile of them (`compiling.compiled_as_here`: untuned where it tunes, or a choice left to run
+        time, `at_run`); each is admitted as a compiled program is (`dew.communicators.admit`)."""
         devices = self.target.own_devices()[:self.target.devices]
         self.target.held(devices)
-        if not report.compiled_as_here(devices, tuned=self.tuned, at_run=bool(self.at_run)):
+        if not compiling.compiled_as_here(devices, tuned=self.tuned, at_run=bool(self.at_run)):
             raise ValueError(
                 f"programs {', '.join(self.at_run)} were compiled without their GPU and leave a "
-                "convolution's algorithm to run time (report.DEVICELESS_CONVOLUTION_PICKS): compile them on "
-                "this GPU"
+                "convolution's algorithm to run time (compiling.DEVICELESS_CONVOLUTION_PICKS): compile them "
+                "on this GPU"
                 if self.at_run else
                 f"these programs were compiled for {self.target.generation}'s canonical GPUs, untuned (XLA's "
                 "defaults where a device's compile tunes its convolutions and GEMMs): compile them for this "
@@ -1066,11 +1066,11 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
     lowered: Dew's compile point (`owned_program`), or the compile the program's run takes where that is
     another (check 1's arms, `jax.jit`). Over a node's own `topology` (`host_gpus`, a job's prepare) the
     compile takes every tuned choice the GPU kind's runs left beside the compilation cache
-    (`report.for_devices`), a choice none has tuned refused, named; over the generation's canonical GPUs
+    (`compiling.for_devices`), a choice none has tuned refused, named; over the generation's canonical GPUs
     it is XLA's untuned program, which its file says (`AheadPrograms.tuned`) and a tuning process refuses
-    to load (row 8422). A program holding a choice only its GPU makes (`report.at_run_time`: a convolution)
-    is refused before any compiles (`report.CompiledOnDevice`, naming each): no GPU's load would take it.
-    With `memory_only` every program compiles read offline (`report.read_offline`), refused for none, for
+    to load (row 8422). A program holding a choice only its GPU makes (`compiling.at_run_time`: a convolution)
+    is refused before any compiles (`compiling.CompiledOnDevice`, naming each): no GPU's load would take it.
+    With `memory_only` every program compiles read offline (`compiling.read_offline`), refused for none, for
     its memory alone (`Executable.memory`, a convolution's workspace XLA's default where its device's
     compile may pick another): programs no process loads, which a prepare sizes a run by."""
     gpus = (compile_only_gpus(generation, multiprocessors=multiprocessors) if topology is None
@@ -1098,16 +1098,16 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
     # Through Dew's compile point, as a run compiles them, at once (`report.compiled_at_once`): a launch
     # whose kernel spills there is derived again at its next config; for a node, tuned or refused.
     at_run = tuple(name for name, (lowered, _, _) in zip(programs, lowerings, strict=True)
-                   if report.at_run_time(lowered))
+                   if compiling.at_run_time(lowered))
     if at_run and not memory_only:
         # Their run compiles them on its GPU, whose choices they would leave to run time here.
-        raise report.CompiledOnDevice(lowerings[0][0], at_run)
-    with (report.read_offline() if memory_only else report.for_devices() if topology is not None
+        raise compiling.CompiledOnDevice(lowerings[0][0], at_run)
+    with (compiling.read_offline() if memory_only else compiling.for_devices() if topology is not None
           else contextlib.nullcontext()):
-        tuned = report.autotuned(gpus[:1])
+        tuned = compiling.autotuned(gpus[:1])
         try:
             executables = report.compiled_at_once(lowerings)
-        except report.Untuned as untuned:
+        except compiling.Untuned as untuned:
             raise ValueError("a program is not preparable for this node until a run on its GPU has tuned "
                              f"it, leaving its choices beside the compilation cache: {untuned}") from untuned
     built = {}
@@ -1120,7 +1120,7 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
                              f"argument): {refused}") from refused
     need = programs_need(gpus[0], [(executable.memory, 0, 0) for executable in built.values()])
     left = tuple(name for name, compiled in zip(programs, executables, strict=True)
-                 if report.left_at_run(compiled))
+                 if compiling.left_at_run(compiled))
     return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind), built, tuned=tuned,
                          at_run=left)
 
@@ -1231,7 +1231,7 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
         # has tuned is counted, its run compiling it on its GPU, never a traceback (row 9693).
         try:
             return CompiledAhead(None, None, startup=prepare_host_step(trainer, batch))
-        except report.Untuned as refused:
+        except compiling.Untuned as refused:
             # Named as every untuned program is (`program_name`), a host step's VJP results stating no
             # form.
             _log.warning("a host step is not preparable here: %s", refused)
@@ -1239,16 +1239,16 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
     topology = None if target.topology is None else Path(target.topology).read_bytes()
     if target.path is not None and not target.phases:
         # Over a host's own GPUs (`topology`), as its run compiles it: every tuned choice the GPU kind's
-        # runs left beside the compilation cache, all or none (`report.for_devices`), so its run takes
+        # runs left beside the compilation cache, all or none (`compiling.for_devices`), so its run takes
         # it. Over a generation's canonical GPUs, XLA's untuned program, read for its plan and its
         # kernels, which its record and its save say and a run compiles in its place (`runnable`).
-        with report.for_devices() if target.topology is not None else contextlib.nullcontext():
+        with compiling.for_devices() if target.topology is not None else contextlib.nullcontext():
             try:
                 ahead = _compiled_ahead(trainer, batch, frontier=target.frontier, plan=plan,
                                         topology=topology)
-            except report.CompiledOnDevice as refused:
+            except compiling.CompiledOnDevice as refused:
                 raise ValueError(f"this step is compiled on its GPU, not ahead: {refused}") from refused
-            except report.Untuned as untuned:
+            except compiling.Untuned as untuned:
                 raise ValueError(
                     "this step is not preparable on this host until a run on such a GPU has tuned it, "
                     "leaving its choices beside the compilation cache: run it there once, then compile "
@@ -1281,12 +1281,12 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
             trainer._planned_afresh()
         try:
             # Into a cache a device run reads as tuned: every choice the GPU kind's runs tuned, or none.
-            with report.for_devices():
+            with compiling.for_devices():
                 ahead = _compiled_ahead(trainer, stepped, frontier=False, plan=plan if first else None,
                                         topology=topology)
-        except report.Untuned as refused:
+        except compiling.Untuned as refused:
             # Its run compiles it on the device, which tunes it (and the next prepare finds it), or makes
-            # the choice a compile without it cannot (`report.CompiledOnDevice`).
+            # the choice a compile without it cannot (`compiling.CompiledOnDevice`).
             _log.warning("a step is not preparable here: %s", refused)
             untuned.append(program_name(refused.lowered))
             continue
@@ -1372,7 +1372,7 @@ class CompiledAhead(SystemExit):
     Compiling was the whole run, so uncaught it ends the program with status 0 and no traceback, the
     step's cost logged; `ahead` is the step (the last phase's) and `path` where it was saved, if it was;
     `untuned` the digests (`program_digest`) of the programs no device run has tuned yet, each of a step not
-    preparable (`report.Untuned`); `startup` what a host step's programs compiled into the cache
+    preparable (`compiling.Untuned`); `startup` what a host step's programs compiled into the cache
     (`prepare_host_step`), its step none."""
 
     def __init__(self, path: str | None, ahead: AheadOfTime | None, untuned: tuple[str, ...] = (), *,
@@ -1832,7 +1832,7 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
         built=BuildTarget.built(target, len(devices), need, topology=topology, chips=tpu_chips(devices),
                                 device_kind=kind),
         refusals=report.refused_launches(), sampled=sampled,
-        at_run=any(report.left_at_run(executable) for executable, _, _ in programs),
+        at_run=any(compiling.left_at_run(executable) for executable, _, _ in programs),
         starts={digest: Executable.of(executable) for digest, (executable, _) in starts.items()})
 
 
@@ -1840,7 +1840,7 @@ def _step_programs(planned: Planned, starts: Started, placed: TrainState
                    ) -> list[tuple[jax.stages.Compiled, int, int]]:
     """Every program a run of a step compiled ahead runs, each with the bytes its run holds beside it and
     those of them its first call builds (`memory.admission`'s `held` and `built`): the one list the build's
-    need (`programs_need`) and its choices left to run time (`report.left_at_run`) read (row 8713). Its
+    need (`programs_need`) and its choices left to run time (`compiling.left_at_run`) read (row 8713). Its
     step and sampled step beside what their loop keeps (`Candidate.held`); its fresh state's build beside
     none, run before any state is placed; every other program it runs (`started`) beside what the run holds
     between its steps (the step's arguments, its first call's builds charged once, and what its loop
@@ -1897,16 +1897,16 @@ def prepare_host_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch:
     companion this process's CPUs: JAX's persistent cache, keyed by what each program lowers to under its
     options and target, then holds each, and the run's startup on those GPUs reads them, compiling none
     (training.md's warm start; Main's choice for row 7908: no file, the shared cache). Its GPU programs are
-    compiled for the devices to run (`report.for_devices`), each taking the tuned choices a run of the GPU
-    left, `report.Untuned` where none has and the run tunes. What the pass compiled, by backend
+    compiled for the devices to run (`compiling.for_devices`), each taking the tuned choices a run of the GPU
+    left, `compiling.Untuned` where none has and the run tunes. What the pass compiled, by backend
     (`HostStartup`)."""
     if not trainer.host_master:
         raise ValueError("prepare_host_step prepares a step that keeps its variables on the host "
                          "(Layout(host=('variables',))); compile a device step ahead with compile_ahead")
-    # For a device to run, as its run compiles them there (`report.for_devices`): every option a device's
+    # For a device to run, as its run compiles them there (`compiling.for_devices`): every option a device's
     # compile takes, so each program keys the persistent cache alike (rows 8372, 8446: compiled as read
     # offline, its programs took no CUB sort mode, which the run's took, and the run missed them).
-    with report.for_devices(), _targeted(trainer, batch, what="prepare_host_step",
+    with compiling.for_devices(), _targeted(trainer, batch, what="prepare_host_step",
                                          platforms=(frozenset({"gpu"}),)) as targeted:
         return trainer._compiler.prepared_host(trainer._stepping(), targeted.start.abstract,
                                                step_batch(trainer, batch))
