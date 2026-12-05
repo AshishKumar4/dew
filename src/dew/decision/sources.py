@@ -167,7 +167,10 @@ class PretrainedDecision(Pretrained):
         # The task's numerics and kernel pins, which a decoder bundle built of its model states none of.
         held = {**{field.name: getattr(decoder, field.name) for field in dataclasses.fields(Pretrained)},
                 "numerics": task.precision, "kernels": task.kernels}
-        return cls(**held, head=head, head_variables=thaw(part(task.variables, "head")), layout=task.layout,
+        # The layout as the task was given it (`Decide.declared`): a sharing a task derives to serve over its
+        # backbone (`shared_for`), a cap at its window, is no statement of the release's, which each reader
+        # derives again over its own window (a run trained from it, a server of it).
+        return cls(**held, head=head, head_variables=thaw(part(task.variables, "head")), layout=task.declared,
                    specials=task.specials, calibration=task.calibration, decision_tokenizer=task.tokenizer,
                    context_encoder=task.model.context_encoder, named_encoder=task.named_encoder,
                    context=_trained_context(task))
