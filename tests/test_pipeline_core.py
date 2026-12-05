@@ -489,3 +489,32 @@ def test_a_raising_step_raises_its_own_error_naming_the_step_and_its_record(read
     with pytest.raises(KeyError) as raised:
         list(iterate(Pipeline(Memory(rows)).map(unsized), read=read))
     assert any(unsized.__qualname__ in note for note in raised.value.__notes__)
+
+
+def test_a_window_shuffle_gives_grains_order_and_resumes_grains_saved_position():
+    """A window shuffle over a streamed read (`dew.data.ordering.WindowShuffle`) gives its records in the
+    order Grain's own window shuffle gives them (`grain.experimental.WindowShuffleIterDataset`), windows of 4
+    over 11 records, the last short; and a position Grain's saves part way through a window resumes in it to
+    the same records, as one it saves resumes in Grain's (row 15461: it subclassed Grain's private
+    iterator, now Grain's public one)."""
+    from grain import experimental
+
+    from dew.data.ordering import WindowShuffle
+
+    def stream() -> grain.IterDataset:
+        return grain.MapDataset.range(11).to_iter_dataset()
+
+    ours = WindowShuffle(stream(), window=4, seed=7)
+    theirs = experimental.WindowShuffleIterDataset(stream(), window_size=4, seed=7)
+    assert list(ours) == list(theirs) and sorted(ours) == list(range(11))
+    # Six records in, two into the second window: both save the same position, field for field.
+    reading = {"ours": iter(ours), "theirs": iter(theirs)}
+    given = {name: [next(each) for _ in range(6)] for name, each in reading.items()}
+    held = {name: dict(each.get_state()) for name, each in reading.items()}
+    assert given["ours"] == given["theirs"] and held["ours"] == held["theirs"], held
+    for saved, resumed in (("theirs", ours), ("ours", theirs)):
+        # Into an iterator part way already, Dew's holding a window read ahead that the restore drops.
+        rest = iter(resumed)
+        next(rest)
+        rest.set_state(held[saved])
+        assert given[saved] + list(rest) == list(theirs), saved
