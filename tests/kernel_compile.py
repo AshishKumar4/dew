@@ -49,7 +49,7 @@ from dew.nn.kernels import grouped_matmul, tuning
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import kernel_calls, triton_kernels, unsynced_commits
 from dew.nn.kernels.targets import TARGETS, capability
-from dew.nn.kernels.templates import assembled, report, resources, sass
+from dew.nn.kernels.templates import assembled, compiling, report, resources, sass
 
 MOSAIC_REFUSED = re.compile(r"smem_bytes=(\d+) > max_smem_bytes=\d+")
 """Mosaic GPU's refusal, as it lowers, of a kernel whose shared memory a block of the GPU does not hold."""
@@ -550,7 +550,7 @@ def _record_key(lowered, generation: str, mesh: Mesh | None, options: object = N
     """`compile_records.key` of `lowered`'s compile under `options` for the compile-only devices it targets
     (their kinds) and, for a route, the mesh it is read over, its kernels assembled for `generation` by the
     ptxas this process's Mosaic GPU compiles with (`_native_ptxas`)."""
-    devices = report.target_devices(lowered)
+    devices = compiling.target_devices(lowered)
     kinds = None if devices is None else [device.device_kind for device in devices]
     shape = None if mesh is None else dict(mesh.shape)
     return compile_records.key(lowered, options, (kinds, shape), _native_ptxas(generation), _arch(generation))
@@ -567,7 +567,7 @@ def _certifications_kept(generation: str) -> Iterator[None]:
         def made() -> dict:
             return {"thunks": [[name, base64.b64encode(proto).decode()] for name, proto in compiled(lowered)]}
 
-        stated = _record_key(lowered, generation, None, report.targeted(lowered, None))
+        stated = _record_key(lowered, generation, None, compiling.targeted(lowered, None))
         kept = compile_records.kept(stated, made)
         return [(name, base64.b64decode(proto)) for name, proto in kept["thunks"]]
 

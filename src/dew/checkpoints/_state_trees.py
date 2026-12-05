@@ -184,7 +184,7 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
 
     def compiled(attempt: concurrent.futures.Future) -> None:
         # XLA's refusal of the compile (its memory, its device), which the attempt holds as its error
-        # (`report.Attempt`): the resume compiles it as it would.
+        # (`compiling.Attempt`): the resume compiles it as it would.
         refused = attempt.exception() or attempt.result().error
         if refused is not None:
             logger.warning("%s %s did not compile ahead; a resume compiles it", what, key, exc_info=refused)

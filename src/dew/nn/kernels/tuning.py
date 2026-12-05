@@ -85,7 +85,7 @@ from dew.nn.kernels import options
 from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
 
 from . import generation, targets, tuning_evidence
-from .templates import assembled, report
+from .templates import assembled, compiling, report
 from .templates.hooks import FieldHook
 
 _log = logging.getLogger(__name__)
@@ -1447,7 +1447,7 @@ def _candidate_compiles[Compiled](op: KernelOp, ba: tokamax.BoundArguments, call
                                   compiled: Callable[[Hashable], Compiled]
                                   ) -> dict[Hashable, concurrent.futures.Future[Compiled]]:
     """`compiled` of each config of `ba`'s launch (`_measurable`), each on a thread of the process's compile
-    slots (`report.compile_threads`) at the first call's placement (the context's where none), the caller's
+    slots (`compiling.compile_threads`) at the first call's placement (the context's where none), the caller's
     trace context carried in (`_cache.carried`: a pool's thread starts with none), every compile done as
     this returns."""
     configs = _measurable(op, ba, calls)
@@ -1459,7 +1459,7 @@ def _candidate_compiles[Compiled](op: KernelOp, ba: tokamax.BoundArguments, call
         with entered(), _placed_in(placed):
             return compiled(config)
 
-    with concurrent.futures.ThreadPoolExecutor(report.compile_threads()) as pool:
+    with concurrent.futures.ThreadPoolExecutor(compiling.compile_threads()) as pool:
         return {config: pool.submit(at, config) for config in configs}
 
 
@@ -1521,10 +1521,10 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
         # (`benchmark.Ungraphed`); a TPU runs none.
         ungraphed = UNGRAPHED_OPTIONS if jax.default_backend() == "gpu" else None
         lowered = owned_program(behind(launched), step=ungraphed).lower(flush, (arrays,))
-        # Through Dew's one call of XLA's compile (`report.xla_compiled`): in one of this process's compile
+        # Through Dew's one call of XLA's compile (`compiling.xla_compiled`): in one of this process's compile
         # slots, a step's launch waiting on its measurement, under the options its target takes (`targeted`).
         middle = time.perf_counter()
-        executable = report.xla_compiled(lowered, None)
+        executable = compiling.xla_compiled(lowered, None)
         return executable, (middle - start) * 1e3, (time.perf_counter() - middle) * 1e3
 
     timings: dict[Hashable, tokamax.BenchmarkData | Exception] = {}

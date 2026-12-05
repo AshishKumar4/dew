@@ -720,8 +720,8 @@ def held_reference(flow: ModelFlow, found: list) -> None:
 def _compiled(flow: ModelFlow, named: Mapping[str, tuple[Callable, list]], arm: str, target, kind: str):
     """The arm's program `kind` of `named` (`programs_of`) compiled for `target` (`compile_programs`), its
     routes by its kind (`ModelFlow.kinds`), and its name where its compile refuses to prepare it, with the
-    refusal's reason (`report.CompiledOnDevice`: a convolution, whose algorithm only its GPU picks), which its
-    run compiles on its GPU (`loaded`): its routes traced all the same, and None for its programs."""
+    refusal's reason (`compiling.CompiledOnDevice`: a convolution, whose algorithm only its GPU picks), which
+    its run compiles on its GPU (`loaded`): its routes traced all the same, and None for its programs."""
     from dew.nn.kernels.templates.report import CompiledOnDevice
     from dew.training.ahead import compile_programs
 
@@ -739,8 +739,9 @@ def _compiled(flow: ModelFlow, named: Mapping[str, tuple[Callable, list]], arm: 
 
 
 ON_DEVICE = "on_device.json"
-"""A flow's file in its store naming the programs its prepare could not prepare (`report.CompiledOnDevice`),
-each arm's, by the refusal's reason, which its run compiles on its GPU and names (`loaded`)."""
+"""A flow's file in its store naming the programs its prepare could not prepare
+(`compiling.CompiledOnDevice`), each arm's, by the refusal's reason, which its run compiles on its GPU and
+names (`loaded`)."""
 
 
 def prepare(flow: ModelFlow, kind: str) -> bool:

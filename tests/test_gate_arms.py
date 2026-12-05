@@ -148,7 +148,7 @@ def test_a_sites_prepare_draws_each_of_its_seeds_once(tmp_path):
 def test_sites_sharing_their_programs_compile_each_once_in_a_gpu_parts_prepare(tmp_path, monkeypatch):
     """Two check-1 sites of a GPU tier part's prepare whose arms and truth lower to one program each (a
     family's regimes sharing their arms at one shape, each regime's site its own functions) compile each
-    program once (`report.compiled_once`): the second site compiles nothing, its programs the first's
+    program once (`compiling.compiled_once`): the second site compiles nothing, its programs the first's
     executables. JAX keys a compile by its jitted function, so each site compiled every program again (a
     recurrence family's prepare: six of each nine programs alike, about 800 of its 1,300 compile-CPU-s)."""
     import model_flows
@@ -178,11 +178,11 @@ def test_sites_sharing_their_programs_compile_each_once_in_a_gpu_parts_prepare(t
 
 
 def test_compiled_once_shares_no_program_another_structure_or_its_constants_tell_apart():
-    """Within `report.compiled_once`, a lowering of one text whose arguments' structure differs (a pair
+    """Within `compiling.compiled_once`, a lowering of one text whose arguments' structure differs (a pair
     of arrays, or the arrays apart) is compiled again, and so is one closing over other constants, which
     JAX hoists as arguments its executable keeps and its text does not state: each computes its own
     constant, as compiled alone (the first's executable would compute with the first's)."""
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import compiling
 
     # Constants past the size JAX prints in a program's text, which it hoists as arguments instead.
     x = jnp.arange(4096, dtype=jnp.float32)
@@ -191,11 +191,11 @@ def test_compiled_once_shares_no_program_another_structure_or_its_constants_tell
     def scaled(constant):
         return jax.jit(lambda x: x * constant).lower(x)
 
-    with report.compiled_once():
-        apart = report.xla_compiled(jax.jit(lambda x, w: x * w).lower(x, x), None)
-        paired = report.xla_compiled(jax.jit(lambda pair: pair[0] * pair[1]).lower((x, x)), None)
+    with compiling.compiled_once():
+        apart = compiling.xla_compiled(jax.jit(lambda x, w: x * w).lower(x, x), None)
+        paired = compiling.xla_compiled(jax.jit(lambda pair: pair[0] * pair[1]).lower((x, x)), None)
         assert paired is not apart
         np.testing.assert_array_equal(apart(x, x), paired((x, x)))
-        one, other = report.xla_compiled(scaled(first), None), report.xla_compiled(scaled(second), None)
+        one, other = compiling.xla_compiled(scaled(first), None), compiling.xla_compiled(scaled(second), None)
         np.testing.assert_array_equal(one(x), np.asarray(x) * first)
         np.testing.assert_array_equal(other(x), np.asarray(x) * second)

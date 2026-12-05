@@ -354,7 +354,7 @@ def _format(side) -> tuple[int, float]:
     if isinstance(side, ir.FloatTF32Type):
         return 11, float(np.ldexp(2 - 2.0 ** -10, jnp.finfo(jnp.float32).maxexp - 1))
     # In the type's own context: a compile's checks read a program's dots outside any of theirs
-    # (`report.triton_wrong`, a GPU target's compile).
+    # (`compiling.triton_wrong`, a GPU target's compile).
     with side.context:
         for dtype in map(np.dtype, dtypes._float_types):
             if mlir.dtype_to_ir_type(dtype) == side:

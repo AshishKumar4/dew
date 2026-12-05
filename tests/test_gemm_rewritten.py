@@ -120,7 +120,7 @@ def call(x, w, ms, g):
 
 
 with generation.assumed("sm90"), report.refusals():
-    compiled = report.xla_compiled(lowered_for(jax.jit(call), specs, "sm90"), None)
+    compiled = compiling.xla_compiled(lowered_for(jax.jit(call), specs, "sm90"), None)
 found = []
 for binary, elf in assembled.carried_entries(assembled.executable_thunks(compiled)):
     listing = sass.sass_listing(elf) or ""

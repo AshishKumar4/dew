@@ -117,12 +117,12 @@ def _compile_arms(store: CompiledTruths, arms: Mapping[str, tuple[Callable, bool
     first draws (`firsts`, `_first_draws`: its site's one walk of its draws), each traced as its run traces
     it, for the store's devices (`CompiledTruths.tracing`, in the arithmetic arms run in, `summed_as_run`),
     and compiled as the gate compiles it (`_arm_compile`, by `compile`; as written where `written`, its
-    references' twins, held apart, `armed`): its run calls each draw's executable
-    (`_ahead_arm`), tracing, lowering and compiling none, its sizing too. An arm the gate runs as given, or
-    one running Dew's own programs (`dew_programs`, a host loop), holds no program. A site its target's
-    compile refuses (`report.CompiledOnDevice`: a convolution's algorithm, which its GPU picks) is written at
-    run (`compile_site`'s `at_run`): its run compiles every arm on its GPU, as given (`_stored_arm`). An arm
-    whose trace this host refuses (`selection.Unlowerable`) is written at run alone, its refusal its reason
+    references' twins, held apart, `armed`): its run calls each draw's executable (`_ahead_arm`), tracing,
+    lowering and compiling none, its sizing too. An arm the gate runs as given, or one running Dew's own
+    programs (`dew_programs`, a host loop), holds no program. A site its target's compile refuses
+    (`compiling.CompiledOnDevice`: a convolution's algorithm, which its GPU picks) is written at run
+    (`compile_site`'s `at_run`): its run compiles every arm on its GPU, as given (`_stored_arm`). An arm whose
+    trace this host refuses (`selection.Unlowerable`) is written at run alone, its refusal its reason
     (`_unlowered_arm`), the site's other arms compiled ahead."""
     # Each arm named as each process first finds it, before any call of it here (`arm_role`); one no
     # statement holds runs unprepared in its run.
@@ -164,7 +164,7 @@ def _compile_arms(store: CompiledTruths, arms: Mapping[str, tuple[Callable, bool
             by_role[role] = (set(arm_programs), set(arm_held))
     compiled = _arm_compile(compile, as_written(store.device().platform) if written else None)
     if programs:
-        from dew.nn.kernels.templates import report
+        from dew.nn.kernels.templates import compiling
 
         with summed_as_run():
             at_run = None
@@ -172,7 +172,7 @@ def _compile_arms(store: CompiledTruths, arms: Mapping[str, tuple[Callable, bool
                 try:
                     store.compile_site(armed(label, written), programs, held, compiled=compiled, arms=True,
                                        at_run=at_run)
-                except report.CompiledOnDevice as refused:
+                except compiling.CompiledOnDevice as refused:
                     # Check 1 measures the arms as their GPU compiles them, a choice no compile without it
                     # holds: every arm of the site compiles in its run, as the prepare states (`_stored_arm`),
                     # their memory read offline as they lower, a refused one's dropped as below.
@@ -500,7 +500,7 @@ def compile_site(store: CompiledTruths, dew_fn, reference_fn, draw, label: str, 
         # The algebra's switch and the kernels' report read where a site prepares, never at load: a test of
         # the gate imports no kernel (the test cache keys a row on every module it loads).
         from dew.algebra import passes
-        from dew.nn.kernels.templates import report
+        from dew.nn.kernels.templates import compiling
 
         programs, held = {}, {}
         with (jax.enable_x64(new_val=True), passes(on=False), jax.default_device(store.device()),
@@ -516,12 +516,12 @@ def compile_site(store: CompiledTruths, dew_fn, reference_fn, draw, label: str, 
                 _ahead(programs, held, label, truth, terms_fn, terms=terms, wide=wide)
             try:
                 store.compile_site(label, programs, held)
-            except report.CompiledOnDevice as refused:
+            except compiling.CompiledOnDevice as refused:
                 # A truth its target's GPU would leave a choice of to run time (a convolution's algorithm,
-                # `report.at_run_time`), which no compile without that GPU holds: its run compiles its truths
-                # on the GPU, their float64 on its FP64 units, as its arms (`_compile_arms`), named
-                # (`truths_ahead.running`); the choice moves a float64 truth by float64's rounding alone
-                # (row 8576).
+                # `compiling.at_run_time`), which no compile without that GPU holds: its run compiles its
+                # truths on the GPU, their float64 on its FP64 units, as its arms (`_compile_arms`), named
+                # (`truths_ahead.running`); the choice moves a float64 truth by float64's rounding alone (row
+                # 8576).
                 store.compile_site(label, programs, held, at_run=str(refused))
         # A qualification run sizes a plain site first (`_qualified`), on its sizing draws through its arms,
         # beside its stages' (an arm's program named once a shape, `_compile_arms`).

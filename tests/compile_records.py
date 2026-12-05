@@ -10,7 +10,7 @@ in the shared test cache (tools/armada/records.py's store, beside compile_eviden
 
 - the lowered program's text (`jax.stages.Lowered.as_text`), which holds every kernel's Mosaic module (its
   launch bounds, register caps and shared bytes among them) and Triton call, its shardings and devices;
-- the compile's options as XLA takes them (`report.targeted`), and the process's XLA flags and Mosaic GPU
+- the compile's options as XLA takes them (`compiling.targeted`), and the process's XLA flags and Mosaic GPU
   settings (`XLA_FLAGS`, `MOSAIC_GPU_*` but its dump settings, which name where it prints alone);
 - the jax and jaxlib builds and the CUDA plugins', which hold XLA, its GPU compiler, Mosaic GPU's compiler
   and Triton's (`builds`);

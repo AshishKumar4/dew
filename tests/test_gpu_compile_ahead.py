@@ -52,18 +52,18 @@ with open(sys.argv[4], "wb") as file:
 compiles them, and running them on the arguments at argv[3], their outputs written to argv[4]."""
 UNTUNED = 3
 """The status the build exits with where its compile is refused for a choice no run of the GPU tuned
-(`report.Untuned`), apart from any other failure's."""
+(`compiling.Untuned`), apart from any other failure's."""
 BUILD = f"""
 import sys
 
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import compiling, report
 from dew.training.ahead import compile_programs
 from ahead_programs import programs
 
 try:
     built = compile_programs(programs(sys.argv[1]), sys.argv[1], int(sys.argv[3]), topology=sys.argv[4])
 except ValueError as refused:
-    if isinstance(refused.__cause__, report.Untuned):
+    if isinstance(refused.__cause__, compiling.Untuned):
         sys.exit({UNTUNED})
     raise
 built.save(sys.argv[2])
@@ -511,7 +511,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn.kernels.generation import compile_only_gpus, device_generation
-from dew.nn.kernels.templates import attention as template, attention_mosaic, report
+from dew.nn.kernels.templates import attention as template, attention_mosaic, compiling, report
 
 stated = []
 compile_ = jax.stages.Lowered.compile
@@ -568,7 +568,7 @@ def test_a_program_compiled_ahead_for_compile_only_gpus_of_no_stated_memory_comp
     """Dew's portable recurrence gradient (test_recurrence_stability's scalar delta at aligned keys), compiled
     ahead for a compile-only GPU of this one's generation and size that states no memory, as a tier's
     prepare compiles (`compile_programs`), loaded here, computes bit for bit what its compile on this GPU
-    computes, one program under one set of options (`report.targeted`): XLA's memory-driven passes compiled
+    computes, one program under one set of options (`compiling.targeted`): XLA's memory-driven passes compiled
     it for a GPU of 0 bytes to values O(1) off, a key's gradient 5.44 off where it is 41.8 (row 8768,
     DC-p15-ahead-ab-gh200)."""
     import functools
@@ -580,7 +580,7 @@ def test_a_program_compiled_ahead_for_compile_only_gpus_of_no_stated_memory_comp
     from truths_ahead import named
 
     from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import compiling, report
     from dew.training.ahead import Executable
 
     hooks = stability.PORTABLE_SITES["scalar delta"]
@@ -594,7 +594,7 @@ def test_a_program_compiled_ahead_for_compile_only_gpus_of_no_stated_memory_comp
         _arm_program(programs, held, "dew", dew, inputs, reference=False)
         function, shapes = programs[named("dew", inputs)]
         here = jax.jit(function).lower(*leaves)
-        expected = jax.device_get(here.compile(compiler_options=report.targeted(here, None))(*leaves))
+        expected = jax.device_get(here.compile(compiler_options=compiling.targeted(here, None))(*leaves))
         target = generation.built_target(generation.gpu_target().generation,
                                          generation.gpu_target().multiprocessors)
         (gpu,) = generation.compile_only_gpus(target.generation, 1, multiprocessors=target.multiprocessors)
@@ -604,7 +604,7 @@ def test_a_program_compiled_ahead_for_compile_only_gpus_of_no_stated_memory_comp
               report.certifying(gpu)):
             lowered = jax.jit(function, out_shardings=placed).lower(
                 *(jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=placed) for shape in shapes))
-            ahead = lowered.compile(compiler_options=report.targeted(lowered, None))
+            ahead = lowered.compile(compiler_options=compiling.targeted(lowered, None))
         got = jax.device_get(Executable.of(ahead).loaded(jax.devices()[:1])(*leaves))
     for value, wanted in zip(jax.tree.leaves(got), jax.tree.leaves(expected), strict=True):
         np.testing.assert_array_equal(np.asarray(value), np.asarray(wanted))
