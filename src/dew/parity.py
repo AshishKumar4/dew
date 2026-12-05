@@ -277,8 +277,9 @@ def _look_intervals(draws: "_Draws", tails: tuple[float, float]) -> list[tuple[f
         counts = np.bincount(picks.ravel(), minlength=rows * count).reshape(rows, count).astype(np.float64)
         ratios.append(_ratio_of_logs(_resampled_logs(counts, mine), _resampled_logs(counts, theirs)))
     held = np.concatenate(ratios)
-    return [(float("nan"),) * 3 if unread[leaf] else (_pooled(mine[:, leaf], theirs[:, leaf]),
-                                                      *_quantiles(held[:, leaf], tails))
+    nothing = (float("nan"), float("nan"), float("nan"))
+    return [nothing if unread[leaf] else (_pooled(mine[:, leaf], theirs[:, leaf]),
+                                          *_quantiles(held[:, leaf], tails))
             for leaf in range(mine.shape[1])]
 
 
