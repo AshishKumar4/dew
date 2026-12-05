@@ -1,5 +1,6 @@
 """Scratch: one Qwen3.5-9B scoring program's lowering for an A100, unprofiled wall and then by phase (cProfile),
 each in a fresh process. Prints LOWERING; fails."""
+import os
 import subprocess
 import sys
 import textwrap
@@ -15,6 +16,8 @@ SCRIPT = textwrap.dedent('''
     from dew.nn.kernels import generation
     from dew.registry import models
     mode, path = sys.argv[1], sys.argv[2]
+    profile = cProfile.Profile()
+    profile.enable()
     started = time.time()
     translated = translate_config(decoder_config(json.load(open(path))))
     model = models.build("causal_transformer", **{**translated, "max_seq_len": 4096}, dtype="bfloat16")
@@ -27,17 +30,13 @@ SCRIPT = textwrap.dedent('''
         tokens = jax.ShapeDtypeStruct((1, 2048), jnp.int32, sharding=replicated)
         logits = jax.jit(lambda params, tokens: model.apply({"params": params}, tokens))
         built = time.time()
-        profile = cProfile.Profile() if mode == "profile" else None
-        if profile is not None:
-            profile.enable()
         lowered = logits.lower(params, tokens)
-        if profile is not None:
-            profile.disable()
         done = time.time()
+    profile.disable()
     out = {"mode": mode, "build_seconds": round(built - started, 1), "lower_seconds": round(done - built, 1)}
-    if profile is not None:
+    if True:
         stream = io.StringIO()
-        pstats.Stats(profile, stream=stream).sort_stats("cumulative").print_stats(70)
+        pstats.Stats(profile, stream=stream).sort_stats("cumulative").print_stats("dew/|lowering|mosaic|compiler.py|pxla", 90)
         out["cumulative"] = stream.getvalue()[-14000:]
         stream = io.StringIO()
         pstats.Stats(profile, stream=stream).sort_stats("tottime").print_stats(30)
@@ -46,11 +45,13 @@ SCRIPT = textwrap.dedent('''
 ''')
 
 
-def test_probe():
+def test_probe(tmp_path):
     results = []
-    for mode in ("wall", "profile"):
+    cache = tmp_path / "cache"
+    for mode in ("cold", "warm"):
+        environment = {**os.environ, "JAX_COMPILATION_CACHE_DIR": str(cache)}
         done = subprocess.run([sys.executable, "-c", SCRIPT, mode, str(CONFIG)], capture_output=True, text=True,
-                              timeout=5400)
+                              timeout=5400, env=environment)
         line = next((each for each in done.stdout.splitlines() if each.startswith("LOWERING ")), None)
         results.append(line or done.stderr[-3000:])
     for each in results:
