@@ -126,16 +126,16 @@ def test_a_phased_runs_later_phase_compiles_ahead_as_the_run_lowers_it_at_its_bo
     batch), over its host's GPUs (here a serialized topology of eight compile-only H100s, as many as the
     run's row shards, so each reads its phases' rows as the run reads them), ending with status 0 and
     training nothing. Into the run's persistent cache, which a device's run reads as tuned, a step compiles
-    only with every choice the GPU kind's runs tuned (`report.for_devices`): a host none ran on prepares
+    only with every choice the GPU kind's runs tuned (`compiling.for_devices`): a host none ran on prepares
     none, its run compiling them on the device (row 6046), each said by its program (`CompiledAhead.untuned`).
     Into a file over the host's own topology, which a run takes, the step its resume would take is refused
-    alike, not preparable until such a run has tuned it (`report.Untuned`): the program the prepare compiled
+    alike, not preparable until such a run has tuned it (`compiling.Untuned`): the program the prepare compiled
     for its phase."""
     from jax.experimental import topologies
 
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.options import program_digest
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import compiling
     from dew.training.ahead import CompiledAhead
     from dew.training.targets import AheadTarget
 
@@ -167,6 +167,6 @@ def test_a_phased_runs_later_phase_compiles_ahead_as_the_run_lowers_it_at_its_bo
         trained(run(tmp_path, STEPS, data), tmp_path, "stopped", lowering=resumed_target,
                 trainer={"steps": 4})
     refused = resumed.value.__cause__
-    assert isinstance(refused, report.Untuned)
+    assert isinstance(refused, compiling.Untuned)
     assert untuned["ahead"] == (program_digest(refused.lowered),)
     assert untuned["ahead"][0] in untuned["prepared"]

@@ -281,11 +281,11 @@ class CompiledTruths:
         `at_run` why none is compiled ahead, their run compiling each on its GPU (`at_run`), the site written
         with no programs and each one's memory read offline (`compile_programs`' `memory_only`), by which
         the lane sizes its worker (`compiled_memory`). A site its target's compile refuses
-        (`report.CompiledOnDevice`: a choice its GPU makes at run time) is left unbegun, its refusal raised
+        (`compiling.CompiledOnDevice`: a choice its GPU makes at run time) is left unbegun, its refusal raised
         for its caller to place it otherwise."""
         from dew._cache import uncached
         from dew.nn.kernels.selection import Unlowerable
-        from dew.nn.kernels.templates import report
+        from dew.nn.kernels.templates import compiling
 
         if label in self.begun:
             raise SiteCollision(f"{label}: two sites of one label in one store of compiled truths, where the "
@@ -325,7 +325,7 @@ class CompiledTruths:
         try:
             with uncached():
                 built = self._compiled(programs, compiled, host)
-        except (report.CompiledOnDevice, Unlowerable):
+        except (compiling.CompiledOnDevice, Unlowerable):
             # The site undone, its label free for the compile its caller retries (the site's arms at run,
             # or its others ahead, `arm_store._compile_arms`).
             self.begun.discard(label)
@@ -550,14 +550,14 @@ def prepared(directory: Path, *, stamp: str, target) -> Iterator[CompiledTruths]
     process as on that GPU (`CompiledTruths.on_its_gpu`), and their programs' needs (`admitted_needs`) filed
     under the part's unit as it closes, whatever its test ended in (`tier_wire.unit_needs`, as a flow's are,
     row 7900), by which the lane sizes the unit's worker. Each program its sites compile is compiled once
-    (`report.compiled_once`): sites sharing their arms lower one program again, each regime's."""
+    (`compiling.compiled_once`): sites sharing their arms lower one program again, each regime's."""
     import tier_wire
 
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import compiling
 
     try:
         with (compiled_truths(directory, prepare=True, stamp=stamp, target=target) as store,
-              store.on_its_gpu(), report.compiled_once()):
+              store.on_its_gpu(), compiling.compiled_once()):
             yield store
     finally:
         arms, truths = compiled_memory(directory, arms=True), compiled_memory(directory)

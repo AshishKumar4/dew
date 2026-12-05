@@ -504,17 +504,17 @@ def _on_float64():
 
 def _compiled_ahead(runs: list[_Run]) -> None:
     """Each program a case runs (`runs`, `_Run`) lowered in turn in its context and compiled side by side
-    by Dew's compile of several (`report.attempts`), which its run's lowering finds: a convex mean's
+    by Dew's compile of several (`compiling.attempts`), which its run's lowering finds: a convex mean's
     narrow, float64 and mesh programs of one order, 141,776 operations each, compiled one after another took
     its cell 140 s cold (row 11720). A compile's error is raised named by its site and order (`running`)."""
     from store_wire import COMPILED
 
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import compiling
 
     if COMPILED.get() is not None:
         # A GPU tier part's store compiles each in its prepare and its run reads them (`_Run.at`).
         return
-    for run, attempt in zip(runs, report.attempts([(run.lowered(), None) for run in runs]), strict=True):
+    for run, attempt in zip(runs, compiling.attempts([(run.lowered(), None) for run in runs]), strict=True):
         if attempt.error is not None:
             with running(run.site, run.name):
                 raise attempt.error

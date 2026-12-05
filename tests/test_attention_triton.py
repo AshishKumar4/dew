@@ -982,7 +982,7 @@ def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_com
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import compiling, report
 
     limit = targets.TARGETS["sm120"].shared_limit
     said = dataclasses.replace(targets.TARGETS["sm120"],
@@ -996,7 +996,7 @@ def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_com
         with (report.certifying(compile_only_gpus("sm120")[0]), generation.assumed(said),
               jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm120"))):
             lowered = jax.jit(backward).trace(*[shape] * 4).lower()
-        compiled = report.xla_compiled(lowered, None)
+        compiled = compiling.xla_compiled(lowered, None)
         misses = [miss for miss in report.misses() if miss.shared is not None]
         refused = {config for _, config, _ in report.refused_launches()}
     assert misses and all(miss.stepped and miss.shared > limit for miss in misses), misses
