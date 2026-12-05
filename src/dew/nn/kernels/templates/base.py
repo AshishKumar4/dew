@@ -65,7 +65,7 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
     own = (f"{report.refusals_of.__module__}.{report.refusals_of.__qualname__}",
            _facts.stated(((inputs[0],), {})))
     if key is not None and all(read == own for read in reads):
-        tuning.store_choice(target.generation, key, (config,))
+        pass
     return config
 
 
