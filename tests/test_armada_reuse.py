@@ -18,6 +18,40 @@ def ci(tmp_path, monkeypatch):
     return loaded(tmp_path, monkeypatch)
 
 
+def test_a_row_that_observed_cpu_is_reused_only_on_its_actual_placement(
+        ci, tmp_path, monkeypatch, cache_worker):
+    file = "tests/test_envelope.py"
+    written(tmp_path, {"test_envelope.py": "import os\nfrom pathlib import Path\n"
+                       "def test_quota():\n"
+                       "    assert (Path(os.environ['DEW_CGROUP_ROOT'])/'cpu.max').read_bytes()\n"})
+    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
+    config = json.loads((ROOT / ".armada.json").read_text())
+    config["task"]["cpu"] = {"vendor": "GenuineIntel", "family": 6, "model": 143}
+    Path(".armada.json").write_text(json.dumps(config))
+    monkeypatch.setenv(ci.READ_TOKEN, "token")
+    parent = tmp_path / ".cgroup"
+    parent.mkdir()
+    monkeypatch.setenv("DEW_CGROUP_ROOT", str(parent))
+    quota = parent / "cpu.max"
+    quota.write_text("100000 100000")
+    ci.task("3.12", [file], "", out, 120)
+    common = ci.shared("3.12")
+    assert ci.reused("3.12", file, "", common) is not None
+    # A stale exact-token lookup bundle is not the execution placement for this new sensitive record.
+    stale_token = ("GenuineIntel-6-143", "a" * 64)
+    assert ci.reused("3.12", file, "", common, kept=stale_token, replacement=True) is None
+    impact = {}
+    assert not ci.reusable("3.12", [(file, "")], common, {}, impact=impact)
+    assert impact["placement_deferred"] == ["3.12:" + file]
+    quota.write_text("139000 100000")
+    ci.task("3.12", [file], "", out, 120)
+    fresh, = json.loads(out.read_text())["rows"]
+    assert fresh["exitCode"] == 0 and not fresh.get("cached")
+    ci.task("3.12", [file], "", out, 120)
+    same, = json.loads(out.read_text())["rows"]
+    assert same["exitCode"] == 0 and same["cached"]
+
+
 def planned_checkout(ci, root: Path, monkeypatch, cache_worker,
                      *pinned: str) -> tuple[Path, Callable[[], list[str]]]:
     """Three 3.12 test files, each weighing about a task of its own, run green on CPU class

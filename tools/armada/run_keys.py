@@ -301,26 +301,6 @@ def kept_of(tests: list[str]) -> tuple[list[str], dict[tuple[str, str], tuple[st
     return names, kept
 
 
-LIMIT_ONLY = "limit-only"
-"""What a plan's lookup candidate's kept token names as its key (`limit_candidates`, `kept_token`): no key,
-as the task's own execution limits are not the planner's; the task recomputes the row's whole key on its own
-reading (ci.py's `reused`), and a candidate it does not find is stale, never run in the lookup task (ci.py's
-`afforded`), so it runs again as a row of its own, at its own size and deadline."""
-
-
-def limit_candidates(rows_: Sequence[tuple[str, str]], changes: Mapping[tuple[str, str], list[list[str]]],
-                     held: str) -> dict[tuple[str, str], str]:
-    """Of `rows_` a plan did not keep, those whose last run on these shared inputs on its first class `held`
-    was green on inputs whose only changed parts are execution limits (`followed.LIMITS`: "limit:cpu",
-    "limit:memory"), which the planner reads of its own host and a task of its own (`digests.contents`):
-    each with its kept token's place (`LIMIT_ONLY`), looked up in a kept task rather than run in one of its
-    own. A green run's parts are its provenance whole (a red run keeps none, `changed_parts`'
-    `UNRECORDED`); its row, its group's membership and its isolation are its key's other parts, unchanged;
-    a check-1 site's row is none (its map tasks are never reused)."""
-    limits = set(followed.LIMITS.values())
-    return {each: f"{held}:{LIMIT_ONLY}" for each in rows_
-            if changes.get(each) and changes[each][0] and set(changes[each][0]) <= limits
-            and not invocation.SITE.fullmatch(each[1])}
 
 
 SHARED_PARTS: dict[str, dict[str, str]] = {}
