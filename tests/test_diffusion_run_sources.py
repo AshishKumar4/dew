@@ -61,11 +61,14 @@ def precision() -> ModelConfig:
 
 
 @attending("xla")
-def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, tmp_path, monkeypatch):
+@pytest.mark.parametrize("tuned", [False, True], ids=["denoiser", "end_to_end"])
+def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(tuned, pipelines, tmp_path, monkeypatch):
     """A run that fine-tunes a published pipeline and resumes from its own checkpoint reads the pipeline's
     weights' shapes alone, which its restore fills (docs/design/training.md, resume; row 6148): no tensor
     of the pipeline's files is read (`safetensors_io.read_file`, which every read of their bytes goes
-    through), and it trains on from the step its checkpoint holds."""
+    through), and it trains on from the step its checkpoint holds; a REPA-E run among them, which trains
+    the pipeline's KL autoencoder end to end (row 15527: its resume handed the objective the
+    autoencoder its task serves through, which has no posterior to train, and stopped)."""
     from run_kinds import pictures, read
 
     from dew.data import images as image_steps, presets
@@ -73,12 +76,18 @@ def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, t
     from dew.training import MeshSpec
 
     train, _ = pictures()
+    tuning = {}
+    if tuned:
+        extract_fixture(FIXTURES / "rae.tar.xz", tmp_path / "representation")
+        tuning = {"alignment": Alignment("proj_out", source=str(tmp_path / "representation" / "dinov2_plain"),
+                                         resolution=56, width=8),
+                  "end_to_end": EndToEnd(perceptual_weight=0., discriminator_weight=0.)}
     config = DiffusionRunConfig(
         pretrained=str(pipelines / "sd3" / "pipeline"), preset=None, model=precision(),
         data=read(train.pipe(presets.images, 16, batch=8, caption=image_steps.caption())), val_metrics=(),
         objective=ObjectiveConfig(functools.partial(DiffusionObjective, solver=Euler(),
                                                     guidance=None, steps=2, unconditional_prob=0.0,
-                                                    ema_decay=None)))
+                                                    ema_decay=None, **tuning)))
 
     def trained(steps: int):
         # Named in its config, as the command line names it, so its build knows the run it resumes.

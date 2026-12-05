@@ -171,14 +171,21 @@ CACHED = """
 import sys
 import jax
 from dew._cache import enable_compilation_cache
+from dew.nn.kernels import tuning
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 5.0)
 jax.config.update("jax_persistent_cache_enable_xla_caches", "all")
 enable_compilation_cache(sys.argv[1])
 print(jax.config.jax_compilation_cache_dir, jax.config.jax_persistent_cache_min_compile_time_secs,
       jax.config.jax_persistent_cache_min_entry_size_bytes, jax.config.jax_persistent_cache_enable_xla_caches)
+# Dew's own records of the cache: a derived choice, a certification verdict and a GPU's measured picks.
+tuning.store_choice("sm90", "a launch", (64, 128))
+tuning.store_verdict("sm90", "a launch", {})
+tuning._store("NVIDIA H100", {})
+print(tuning.stored_choice("sm90", "a launch") == (64, 128))
 """
 """A process that set two of JAX's cache settings naming its cache (`enable_compilation_cache`), printing
-JAX's cache directory and its settings after."""
+JAX's cache directory and its settings after, then keeping Dew's own records of the cache and printing
+whether its derived choice reads back."""
 
 
 def _uncached_environment(tmp_path) -> dict[str, str]:
@@ -199,7 +206,9 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     the working directory (row 15452: a `gs:` tree was made, or the run stopped where it could make none),
     and the settings its caller made of JAX's are kept, a compile-time threshold and a kernel cache asked
     of JAX, where a named cache's set every program cached and took JAX's kernel caches off (row 15453);
-    a named cache sets no threshold of its own: JAX's size threshold stays its default."""
+    a named cache sets no threshold of its own: JAX's size threshold stays its default. Dew's own records of
+    the cache, its kernels' derived choices, verdicts and measured picks, are kept on this host's disk and
+    read back, none under the bucket's URL in the working directory (row 15528: they were)."""
     import subprocess
     import sys
 
@@ -208,5 +217,5 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     ran = subprocess.run([sys.executable, "-c", CACHED, "gs://a-bucket/cache"], cwd=work,
                          env=_uncached_environment(tmp_path), capture_output=True, text=True, timeout=120)
     assert ran.returncode == 0, ran.stderr
-    assert ran.stdout.split() == ["gs://a-bucket/cache", "5.0", "0", "all"]
+    assert ran.stdout.split() == ["gs://a-bucket/cache", "5.0", "0", "all", "True"]
     assert not any(work.iterdir())

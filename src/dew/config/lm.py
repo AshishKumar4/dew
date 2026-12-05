@@ -276,17 +276,21 @@ class LMRunConfig(DecoderRunConfig):
                                                                          vocab_size=table))
         elif (own := self.resumed_own()) is not None:
             # Resumed, the run trains the model its own step built, as it recorded it, its loop and adapter
-            # among it, over that step's shapes: its source neither read nor exported (row 15383).
+            # among it, at the remat the run configures (`unclimbed`, its plan's rung restored from the step's
+            # rung record), over that step's shapes, with what its task took from its source (row 15505):
+            # its source neither read nor exported (row 15383).
             from dew.inference.tasks import saved_model
+            from dew.training.memory import unclimbed
 
-            built = saved_model(own.record, None)
-            model, fields = built.build(), dict(built.fields)
+            built = saved_model(own.run.record, None)
+            source = own.source(unclimbed(built.build()))
+            model, fields = source.model, dict(built.fields)
         else:
             source = self.pretrained_source(written, vocab_size, context)
             source = self.looped(source)
             # Its fields name the mask id a masked objective reads, which a loop leaves as loaded.
             model, fields = source.model, dict(source.model_config)
-        variables = own.stored_shapes() if own is not None else None if source is None else source.variables
+        variables = None if source is None else source.variables
         if self.lora is not None and own is None:
             if source is None:
                 key = jax.random.key(self.trainer.key)

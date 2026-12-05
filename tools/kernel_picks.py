@@ -86,10 +86,10 @@ def main() -> None:
     if tuned.reached is None:
         raise SystemExit("this process's device runs no kernel the tuner times")
     launches = tuned.reached.launches
-    path = Path(_cache.kernel_picks_path(jax.devices()[0].device_kind))
+    path = _cache.kernel_picks_path(jax.devices()[0].device_kind)
     # A store exists once a launch has been measured on this GPU model: a step with no Pallas launch
-    # there (the dense 1.1B on an RTX PRO 6000 Blackwell) leaves none.
-    stored = [] if not path.is_file() else list(tuning._read(str(path))[0].values())
+    # there (the dense 1.1B on an RTX PRO 6000 Blackwell) leaves none, and a cache that keeps no records none.
+    stored = [] if path is None or not Path(path).is_file() else list(tuning._read(path)[0].values())
     for ba, timings in stored:
         fastest = timings.prune()
         print(json.dumps({"kernel": type(ba.op).__name__, "key": str(dict(ba.autotuning_cache_key)),

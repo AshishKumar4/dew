@@ -299,31 +299,44 @@ def test_importing_dew_leaves_the_gpu_pool_and_abseils_flags_as_the_process_had_
 
 WORKERS = """
 import json
+import sys
 import grain._src.core.profiler as profiler
+import grain.python as grain
 from absl import flags
 from dew.data import Loading, Memory
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
+from dew.data.handed import native_loader
 from dew.data.pipeline import Pipeline
 
 # As a jaxlib whose profiler has subprocess hooks loads Grain's profiler (grain 0.2.18 core/profiler.py).
 profiler._framework, profiler._subprocess_hooks_loaded = "jax", True
-pipeline = Pipeline(Memory([{"x": index} for index in range(8)])).workers(2).batch(4)
-reader = compile(pipeline, read="memory", loading=Loading(workers=0)).train(DataPartition())
+rows = [{"x": index} for index in range(8)]
+if sys.argv[1] == "chain":
+    pipeline = Pipeline(Memory(rows)).workers(2).batch(4)
+    reader = compile(pipeline, read="memory", loading=Loading(workers=0)).train(DataPartition())
+else:
+    handed = grain.MapDataset.source(rows).batch(4).to_iter_dataset().mp_prefetch(
+        grain.MultiprocessingOptions(num_workers=2))
+    reader = native_loader(handed).train(DataPartition())
 print(json.dumps([sorted(next(reader)["x"].tolist()), flags.FLAGS.is_parsed()]))
 """
-"""A program that never parsed Abseil's flags reading through a loader that starts Grain's worker processes,
-Grain's profiler loaded with JAX's subprocess hooks, printing its first batch and whether the flags read as
-parsed after."""
+"""A program that never parsed Abseil's flags reading Grain's worker processes' batches, Grain's profiler
+loaded with JAX's subprocess hooks: a Dew chain's loader that starts them (`chain`), or a Grain dataset of the
+caller's own that starts its own (`mp_prefetch`), handed to a run as it is (`native_loader`); printing its
+first batch and whether the flags read as parsed after."""
 
 
-def test_a_loader_starts_grains_workers_in_a_program_that_never_parsed_abseils_flags():
-    """A loader that starts Grain's worker processes reads its batches in a program that never parsed
+@pytest.mark.parametrize("started", ["chain", "handed"])
+def test_a_loader_starts_grains_workers_in_a_program_that_never_parsed_abseils_flags(started):
+    """A loader that reads Grain's worker processes' batches reads them in a program that never parsed
     Abseil's flags, where JAX's profiler has subprocess hooks and Grain reads its worker-profiling flag as it
-    starts them: the loader marks the flags parsed as it starts its workers (row 15457's review: a four-host
-    gang's every rank stopped at UnparsedFlagAccessError once `import dew` no longer parsed them)."""
+    starts them: a Dew chain's loader that starts them, and a run's reader of a Grain dataset handed to it as
+    it is that starts its own, mark the flags parsed first (row 15457's review: a four-host gang's every
+    rank stopped at UnparsedFlagAccessError once `import dew` no longer parsed them; row 15509: a handed
+    dataset's still did)."""
     env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)}
-    ran = subprocess.run([sys.executable, "-c", WORKERS], env=env, capture_output=True, text=True,
+    ran = subprocess.run([sys.executable, "-c", WORKERS, started], env=env, capture_output=True, text=True,
                          timeout=300)
     assert ran.returncode == 0, ran.stderr[-3000:]
     batch, parsed = json.loads(ran.stdout.splitlines()[-1])

@@ -355,13 +355,21 @@ class DiffusionRunConfig(RunConfig):
             sample, convention = self.sample_field(), None
         elif own is not None:
             from dew.inference.images import TextToImage
+            from dew.objectives.diffusion.end_to_end import TunedAutoEncoder
+            from dew.training.memory import unclimbed
 
             # Resumed, the run trains the pipeline its own step declares (`TextToImage.from_saved`), as it
-            # recorded it, its adapter among it, over that step's shapes, which its restore fills: its source
-            # neither read nor exported (row 15383).
-            variables = own.stored_shapes() if variables is None else variables
-            task = TextToImage.from_saved(own, variables=variables)
-            model, conditions, autoencoder = task, dict(task.inputs.conditions), task.autoencoder
+            # recorded it, its adapter among it, its denoiser at the remat the run configures (`unclimbed`),
+            # over that step's shapes, which its restore fills: its source neither read nor exported (row
+            # 15383). A REPA-E run trains the KL autoencoder its task serves through the tuned statistics
+            # (`TunedAutoEncoder`), as its start trained it.
+            variables = own.shapes if variables is None else variables
+            task = TextToImage.from_saved(own.run, variables=variables)
+            task = dataclasses.replace(task, model=unclimbed(task.model))
+            autoencoder = task.autoencoder
+            if isinstance(autoencoder, TunedAutoEncoder):
+                autoencoder = autoencoder.autoencoder
+            model, conditions = task, dict(task.inputs.conditions)
             sample, convention = task.inputs.sample, task.process
             mask = None if task.inputs.mask is None else self.mask_field(sample, task.inputs.mask)
         else:

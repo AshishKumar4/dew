@@ -154,6 +154,7 @@ if TYPE_CHECKING:
     from dew.data.dataset import DataPartition
     from dew.data.text import Tokenizer
     from dew.distributed.host import HostPlacement
+    from dew.interop.processors import Processor
     from dew.interop.weights import Storage
     from dew.state import Accumulation, TrainState
 
@@ -1377,12 +1378,13 @@ class Checkpoints:
             return f"{holder} (a replica)"
         return self.local_path
 
-    def _hold(self, artifact: JSON, tokenizer: Tokenizer | None) -> None:
+    def _hold(self, artifact: JSON, tokenizer: Tokenizer | None, processor: Processor | None) -> None:
         """The run holding `tokenizer`, where given, as `artifact`, a step's inference declaration, states
-        it, and each other source it records the files of (`dew.inference.tasks.hold_sources`)."""
+        it, and each other source it records the files of, a media processor's from the copy `processor` was
+        loaded from where given (`dew.inference.tasks.hold_sources`)."""
         from dew.inference.tasks import hold_sources
 
-        hold_sources(artifact, self.directory, tokenizer)
+        hold_sources(artifact, self.directory, tokenizer, processor)
 
     def save(
         self,
@@ -1399,12 +1401,14 @@ class Checkpoints:
         artifact: JSON = None,
         rollout: Mapping[str, object] | None = None,
         tokenizer: Tokenizer | None = None,
+        processor: Processor | None = None,
         _laid: _Laid = NOT_LAID,
     ) -> None:
         """Write `state` under `step`, asynchronously, a train state with its rollout's tree of arrays where
         it holds one (`rollout`), which `rollout_state` reads back, and the run holding `tokenizer`, where
         given, the one the step's inference declaration (`artifact`) states the files of, before the step is
-        written (`dew.inference.tasks.hold_sources`): a committed step's tokenizer is in its run. A run's
+        written (`dew.inference.tasks.hold_sources`), and its media processor's files, from the copy
+        `processor` was loaded from where given: a committed step's sources are in its run. A run's
         trainer states how it laid the state out (`_Laid`): a pipeline's rows held apart are written each
         array on part of the pool by the processes holding it, each leaf one global array placed alike on
         every process, never a value each process holds of its own under one name, which Orbax refuses as
@@ -1460,7 +1464,7 @@ class Checkpoints:
         else:
             self._identify_run()
             # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
-            self._hold(artifact, tokenizer)
+            self._hold(artifact, tokenizer, processor)
             profiles, state_tree, frozen, deltas, payloads = self._state_items(state, saved, share, rollout,
                                                                                weights_only, _laid)
         profile_metadata = None if profiles is None else {**_profile_record(profiles[1]),

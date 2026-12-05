@@ -378,6 +378,10 @@ class Processor:
     files: Mapping[str, str] | None = None
     """What its source is, as a run holds it: each of its snapshot's metadata files' hash (`source_files`),
     stated where its load read them from a run's held copy of them (`dew.decision.task.Decide`)."""
+    held: Path | None = None
+    """The run's held copy of its source's files it was loaded from (`dew.data.text.held_copy`), which a save
+    of a task over it copies into its own run (`dew.inference.tasks.hold_sources`), its source perhaps gone;
+    None for a processor read from its source."""
 
     def source_files(self) -> Mapping[str, str] | None:
         """What its source is: each file of its snapshot's root a load reads but weights (`METADATA_PATTERNS`,

@@ -1617,7 +1617,7 @@ def _kernel_launches(launches: Keyed):
             yield op, key, timings.prune_errors()
 
 
-def _read(path: str) -> tuple[Keyed, list]:
+def _read(path: str | None) -> tuple[Keyed, list]:
     """The launches stored at `path` that this checkout's kernels read
     (`_keyed`), and the stored entries they do not, as JSON: another
     checkout's launches (a kernel another branch adds, another branch's
@@ -1630,7 +1630,8 @@ def _read(path: str) -> tuple[Keyed, list]:
     return {key: launch for key, _, launch in ours}, foreign
 
 
-def _partitioned(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
+def _partitioned(path: str | None
+                 ) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
     """The entries of the store at `path` this checkout reads, each with its key (`_launch_key`), as written
     and its launch and timings, and the entries it does not (`_read`), another checkout's."""
     ours, foreign = [], []
@@ -1648,8 +1649,11 @@ def _partitioned(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.Bound
     return ours, foreign
 
 
-def _stored(path: str) -> list:
-    """The entries of the store at `path`, as JSON; none where it is missing or no store."""
+def _stored(path: str | None) -> list:
+    """The entries of the store at `path`, as JSON; none where it is missing or no store, or where the cache
+    keeps no picks (None, `dew._cache.kernel_picks_path`)."""
+    if path is None:
+        return []
     try:
         with open(path) as file:
             return list(json.load(file)["data"])
@@ -1681,8 +1685,11 @@ def _store(device_kind: str, fresh: Mapping[tuple[tokamax.Op, Hashable], tuple[d
     read. Every other entry is kept as it was written: one this checkout does not read (`_read`), and one it
     reads, whose derived config is the one its timings were measured beside and whose hooks are their traced
     keys, which no derivation takes (M-FS-106). The file is replaced whole (`write_atomically`), so no reader
-    on the shared filesystem sees a part of it."""
+    on the shared filesystem sees a part of it. None are stored where the cache keeps no records
+    (`dew._cache.records_root`)."""
     path = _cache.kernel_picks_path(device_kind)
+    if path is None:
+        return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with filelock.FileLock(path + '.lock'):
         ours, foreign = _partitioned(path)
@@ -1723,13 +1730,14 @@ def verdicts_kept_in(directory: str) -> Iterator[None]:
         _KEPT_IN.reset(token)
 
 
-def _records_dir(target: str) -> str:
+def _records_dir(target: str) -> str | None:
     """The directory of the per-key records of kernels assembled for `target` (a generation,
     `report.verdict_target`): certification's verdicts, each by what decides its compile
-    (`report._verdict_key`), and the derived choices beside them, under the compilation cache's picks for
-    this jaxlib and its plugins (`dew._cache.autotune_dir`), a directory a jax (whose Pallas lowers each
+    (`report._verdict_key`), and the derived choices beside them, among the compilation cache's records for
+    this jaxlib and its plugins (`dew._cache.records_root`), a directory a jax (whose Pallas lowers each
     kernel) of their own, apart from the GPU models' measured picks (`kernel_picks_path`, which a host may
-    keep on its own disk), or in a directory a block names (`verdicts_kept_in`). An H100's, a GH200's and a
+    keep on its own disk), or in a directory a block names (`verdicts_kept_in`); None where the cache keeps
+    no records, none stored or read. An H100's, a GH200's and a
     compile-only H100's alike (row 6717). Read and written under deterministic ops too, which keep no picks
     (`dew._cache.keeps_picks`): a verdict is what the assembler said of a compile, the same in every process
     alike in what its key states, the run's XLA flags among them (row 7308: the cuda lane's warm start
@@ -1741,9 +1749,11 @@ def _records_dir(target: str) -> str:
     replaced file failed (ESTALE, the suite at 165d03f2b)."""
     if (kept := _KEPT_IN.get()) is not None:
         return os.path.join(kept, f"certified {target}")
+    root = _cache.records_root()
+    if root is None:
+        return None
     name = target.lower().replace(" ", "_").replace("/", "_")
-    return os.path.join(_cache.autotune_dir(_cache.default_compilation_cache_dir()), "certified",
-                        f"jax-{jax.__version__}", name)
+    return os.path.join(root, "certified", f"jax-{jax.__version__}", name)
 
 
 def _record_path(directory: str, kind: str, key: str) -> str:
@@ -1818,8 +1828,11 @@ def stored_verdict(target: str, key: str) -> Rebuilt | None:
     """Certification's verdict of the launch `key` names, its kernels assembled for `target`
     (`report.certified`), an accepted config's or a refused one's, as stored (`_verdict`) and rebuilt
     (`decoded`); none where none is stored, or this checkout cannot rebuild it."""
+    directory = _records_dir(target)
+    if directory is None:
+        return None
     try:
-        found = _verdict(_records_dir(target), key)
+        found = _verdict(directory, key)
         return None if found is None else decoded(found)
     except (OSError, Unreadable, RecursionError) as unread:
         _log.warning("a certification verdict stored for %s is not this checkout's, so its launch runs "
@@ -1834,6 +1847,8 @@ def store_verdict(target: str, key: str, verdict: dict[str, tuple[str, assembled
     record of a kind. A store that cannot be written or read keeps this one's."""
     payload = encoded(verdict)
     directory = _records_dir(target)
+    if directory is None:
+        return verdict
     try:
         _write_record(directory, REFUSED if _refuses(payload) else ACCEPTED, key, "certified", "verdict",
                       payload)
@@ -1898,6 +1913,8 @@ def stored_choice(target: str, key: str) -> Rebuilt | None:
     """A derived choice stored for `key` on `target` (`store_choice`), beside its certification verdicts
     (`_records_dir`), read once a process; none where none is stored or this checkout cannot rebuild it."""
     directory = _records_dir(target)
+    if directory is None:
+        return None
     batch = _CHOICE_BATCH.get()
     queued = None if batch is None else batch.get((target, directory))
     try:
@@ -1927,6 +1944,8 @@ def store_choice(target: str, key: str, choice: Hashable) -> None:
     payload = encoded(choice)
     envelope: _records.JSON = [_choice_checksum(target, key, payload), payload]
     directory = _records_dir(target)
+    if directory is None:
+        return
     if (batch := _CHOICE_BATCH.get()) is not None:
         batch.setdefault((target, directory), {})[key] = envelope
     else:

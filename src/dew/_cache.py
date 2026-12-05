@@ -420,15 +420,27 @@ def _jaxlib() -> str:
     return importlib.metadata.version('jaxlib')
 
 
-def kernel_picks_path(device_kind: str) -> str:
+def records_root() -> str | None:
+    """Where Dew's own records of the executable cache this process compiles to are kept, files of this
+    host's as XLA's picks are (`autotune_dir` of its `_sidecars`): its kernels' measured picks
+    (`kernel_picks_path`), certification's verdicts and derived choices (`dew.nn.kernels.tuning`); None
+    where it keeps none, a bucket's cache on a host that can keep no file of its own. A bucket's URI is
+    JAX's alone to read and write (row 15528: these were made under a `gs:` tree in the working
+    directory)."""
+    local = _sidecars(default_compilation_cache_dir())
+    return None if local is None else autotune_dir(local)
+
+
+def kernel_picks_path(device_kind: str) -> str | None:
     """The file of Dew's kernel configs measured on GPUs of `device_kind`
-    (`dew.nn.kernels.tuning`), beside XLA's picks in the cache this process
-    compiles to, one file a jax: Pallas lowers a kernel in jax, which a
-    release moves without jaxlib, so a store shared by every jax kept each
-    fork's copy of a GPU's picks that every other jax's read parsed (row 3837)."""
+    (`dew.nn.kernels.tuning`), beside XLA's picks (`records_root`), one file a jax: Pallas lowers a kernel
+    in jax, which a release moves without jaxlib, so a store shared by every jax kept each fork's copy of a
+    GPU's picks that every other jax's read parsed (row 3837); None where the cache keeps no records."""
+    root = records_root()
+    if root is None:
+        return None
     name = device_kind.lower().replace(' ', '_').replace('/', '_')
-    return os.path.join(autotune_dir(default_compilation_cache_dir()), 'kernels', f"jax-{jax.__version__}",
-                        f"{name}.json")
+    return os.path.join(root, 'kernels', f"jax-{jax.__version__}", f"{name}.json")
 
 
 _CONTEXTS: list = []
@@ -486,6 +498,12 @@ on one path is never run on the other."""
 WHOLE = _context(default_value=False)
 """Whether a model runs its layer stack and sequences whole (`dew.nn.sharding.whole`), keyed on as `ALGEBRA`
 is: a trace reads it, so JAX's trace context holds it, and a program traced whole is never run staged."""
+
+RULES_BOUND = _context(default_value=False)
+"""Whether the layout rules in context are a layout's (`dew.mesh.bound_rules`), an empty table among them,
+which Flax's context alone cannot tell from none, keyed on as `WHOLE` is: a trace reads it
+(`dew.mesh.held_rules`), so a program traced under a layout's empty table, placing nothing, is never run
+where the default table places its rows, nor the other way (row 15511)."""
 
 PLACING = _context(None)
 """What places the traced program's parameters (`dew.nn.sharding.placing`: a trainer's layout, or

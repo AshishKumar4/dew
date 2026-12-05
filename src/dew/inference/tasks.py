@@ -115,6 +115,8 @@ if TYPE_CHECKING:
     from dew.data.text import HFTokenizer, Tokenizer
     from dew.distributed.host import HostPlacement
     from dew.distributed.placement import Layout, MeshSpec
+    from dew.interop.decoder_parts import MaskedWalk
+    from dew.interop.processors import Processor as MediaProcessor
     from dew.objectives.base import Objective
     from dew.quantization import Quantization
     from dew.registry import ModelConfig
@@ -535,15 +537,6 @@ class SavedRun:
             resolved = checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)
         return resolved.projected(self.objective.model_tree)
 
-    def stored_shapes(self) -> Variables:
-        """The model's variables at this step as their shapes and dtypes alone (`Checkpoints.stored`), its
-        frozen collections among them: the tree a run resuming from the step builds its state around, whose
-        restore then fills it (row 15383)."""
-        from dew.checkpoints import Checkpoints
-
-        with Checkpoints(self.directory) as checkpoints:
-            return self.objective.model_tree(checkpoints.stored(self.step)["variables"])
-
     def variables(self, *, ema: bool | None, mesh: MeshSpec | Mesh | None = None,
                   layout: Layout | None = None, param_dtype: DTypeLike | Storage | None = None,
                   parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS,
@@ -619,6 +612,73 @@ def traced_in_its_form[TaskT: InItsForm, **P, R](
         with task.traced():
             return call(task, *arguments, **keywords)
     return traced
+
+
+@dataclass(frozen=True)
+class ResumedStep:
+    """A run's own step its resume rebuilds its objective from (`dew.config.RunConfig.resumed_own`): the step
+    its trainer restores (`Checkpoints.latest`, of its local tier or its persistent one), its declaration read
+    as a saved run's (`run`) and its variables' shapes and dtypes (`shapes`), its frozen collections among
+    them, both through the trainer's own checkpointer at that one step (row 15504: a persistent tier's latest
+    model read alone found none before a run's first persistent save, or another step than it restores)."""
+
+    run: SavedRun
+    shapes: Variables
+
+    @classmethod
+    def of(cls, checkpoints: Checkpoints, directory: str) -> ResumedStep | None:
+        """The step `checkpoints`, a run's in `directory` as its trainer opens them, restores; None where it
+        restores none, or where its step declares no model (no inference record, or one its objective could
+        not record): such a run resumes from its source as it started (row 15507)."""
+        from dew.registry import import_trusted
+
+        step = checkpoints.latest
+        if step is None:
+            return None
+        import_trusted(scanned_artifact(checkpoints.artifact(step)), ())
+        record = saved_artifact(checkpoints, step)
+        if record is None or 'unrecorded' in record:
+            return None
+        run = SavedRun.declared(directory, record, step)
+        return cls(run, run.objective.model_tree(checkpoints.stored(step)["variables"]))
+
+    def source(self, model: nn.Module) -> ResumedSource:
+        """`model`, the one this step declares as a resume builds it, as the source a run resuming from the
+        step trains, with what the source it started from gave its task where the run left it unstated,
+        as the step's task recorded it: the end-of-sequence ids its responses stop at (`Ending`, a causal
+        decoder's in its sampling policy) and a masked model's walk (`Walking`), so a resume's task stops
+        and walks as its start's did (row 15505: an LM resume built over the model alone stopped at no id
+        and walked MDLM's default)."""
+        from dew.interop.decoder_parts import MaskedWalk
+
+        kind = self.run.objective.settings
+        settings = None if kind is None else saved_settings(self.run.record, kind)
+        match settings:
+            case TextSettings(sampling=Sampling(eos_token_ids=int(stop))):
+                eos: tuple[int, ...] = (stop,)
+            case TextSettings(sampling=Sampling(eos_token_ids=tuple(stops))) | MaskedSettings(
+                    eos_token_ids=stops) | BlockSettings(eos_token_ids=stops):
+                eos = tuple(stops)
+            case _:
+                eos = ()
+        walk = None
+        if isinstance(settings, MaskedSettings):
+            walk = MaskedWalk(settings.solver, settings.sampling_steps, settings.block,
+                              settings.process.endpoint)
+        return ResumedSource(model, self.shapes, eos, walk)
+
+
+@dataclass(frozen=True)
+class ResumedSource:
+    """A run's own step's model as its resume trains it (`ResumedStep.source`): a loaded source
+    (`dew.objectives.base.Source`) over the step's shapes, which its restore fills, naming the
+    end-of-sequence ids (`Ending`) and masked walk (`Walking`) the run's start took from its source."""
+
+    model: nn.Module
+    variables: Variables
+    eos_token_ids: tuple[int, ...]
+    masked_walk: MaskedWalk | None
+    text_processor: None = None
 
 
 class SavedRunTask:
@@ -706,13 +766,16 @@ def declared_tokenizer(artifact: JSON,
             return None
 
 
-def hold_sources(artifact: JSON, run: str, tokenizer: Tokenizer | None) -> None:
+def hold_sources(artifact: JSON, run: str, tokenizer: Tokenizer | None,
+                 processor: MediaProcessor | None = None) -> None:
     """Hold in the run in `run` (`held_place`), once, each source `artifact`, the step's inference declaration
     a checkpoint of the run carries, records the files of, as the one writer of such a checkpoint does
     before it writes the step (`Checkpoints.save`): `tokenizer`, the objective's own, where it records its
     files (`tokenizer_files`) and a run hands it; and a media processor's source, where it records its files
-    (`processor_files`, `dew.interop.processors.Processor.source_files`), read from its source where this
-    process reads it (`sources.snapshot`). Each copied by the first process (`dew.data.text.copy_checked`),
+    (`processor_files`, `dew.interop.processors.Processor.source_files`), read from the copy `processor`, the
+    objective's, was loaded from where it was loaded from a run's (`Processor.held`: a task loaded from a run,
+    its source gone, saving again, row 15513), else from its source where this process reads it
+    (`sources.snapshot`). Each copied by the first process (`dew.data.text.copy_checked`),
     `HELD_FILES` written last, a local run's directory published whole (`dew._files.staged`), and never
     resolved by its name again: the record keeps each source's name and files as they are, and a load finds
     the held copy by them (`dew.data.text.held_copy`) on any host, the source a run started from gone
@@ -727,8 +790,9 @@ def hold_sources(artifact: JSON, run: str, tokenizer: Tokenizer | None) -> None:
         _hold(run, lambda: epath.Path(held.pinned.directory), hashed)
     match artifact:
         case {"processor": dict(source), "processor_files": dict(files)}:
-            _hold(run, lambda: epath.Path(processor_root(source)),
-                  {str(path): str(digest) for path, digest in files.items()})
+            hashed = {str(path): str(digest) for path, digest in files.items()}
+            held = None if processor is None or processor.source_files() != hashed else processor.held
+            _hold(run, lambda: epath.Path(processor_root(source) if held is None else held), hashed)
 
 
 def processor_root(source: Mapping[str, object]) -> Path:

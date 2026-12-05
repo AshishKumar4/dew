@@ -115,11 +115,17 @@ def test_a_pretrained_runs_record_trains_again(tmp_path, lora):
     and LoRA each train a step, then the recorded run resumes to two steps
     through its record set to them (`set_record`). The restored parameters
     move again, so the replay reaches training rather than only parsing.
+    Resumed, its task stops at the end-of-sequence id its source's generation
+    config names, as its first step's did (row 15505: built over its own step's
+    model alone, it stopped at none).
     """
     from dew.checkpoints import Checkpoints
+    from dew.inference.tasks import SavedRun, TextSettings, saved_settings
 
     tokens = write_token_files(tmp_path / "tokens", 40 * SEQ, 8 * SEQ, eos_id=0)
     checkpoint = export_tiny_decoder(tmp_path / "checkpoint")
+    generation = checkpoint / "generation_config.json"
+    generation.write_text(json.dumps({**json.loads(generation.read_text()), "eos_token_id": 0}))
     adapter = ("--lora.rank", "4", "--lora.modules", "q_proj") if lora else ()
     config = pretrained_config(tokens, checkpoint, "--trainer.steps", "1", "--max-new-tokens", "0",
                                "--trainer.name", "replayed", *adapter)
@@ -132,6 +138,9 @@ def test_a_pretrained_runs_record_trains_again(tmp_path, lora):
 
     saved = Checkpoints(str(run))
     assert saved.latest == 2
+    stops = [saved_settings(SavedRun.at(str(run), step).record, TextSettings).sampling.eos_token_ids
+             for step in (1, 2)]
+    assert stops[0] in (0, (0,)) and stops[1] == stops[0], stops
     after = saved.variables(step=2)["params"]
     assert any(not np.array_equal(np.asarray(before), np.asarray(again))
                for before, again in zip(jax.tree.leaves(state.variables["params"]),
