@@ -236,11 +236,13 @@ def test_a_pools_rollout_drawing_further_on_the_examples_clock_ends_at_its_bound
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize("deal", ["order", "records", "shards"])
+@pytest.mark.parametrize("deal", ["order", "shards"])
 def test_a_pool_bounded_in_examples_trains_its_bound_once_however_its_read_deals_it(tmp_path, deal):
-    """Two processes bounded to CLOCKED examples of ten records, read in one global order, as records each
-    share reads its own of (an objective making one to three rows of each), or as physical shards of 3,
-    3, 3 and 1 rows each share reads its own, where a pool once refused a bound in examples (row 2538).
+    """Two processes bounded to CLOCKED examples of ten records, read in one global order, or as physical
+    shards of 3, 3, 3 and 1 rows each share reads its own (records each share reads its own of, an
+    objective making one to three rows of each: the run that never paused of
+    `test_a_pool_paused_inside_its_uneven_tail_resumes_to_the_run_that_never_paused`), where a pool once
+    refused a bound in examples (row 2538).
     Dealt, the shares run out at steps apart, each reading on with a batch of the pool's emptied until
     both have, on the examples clock; in one order, the pool plans its steps as one process of two devices
     does and trains its batches, to its parameters. Either way it trains its bound once
@@ -269,9 +271,11 @@ def test_a_pool_paused_inside_its_uneven_tail_resumes_to_the_run_that_never_paus
     """A pool on the examples clock, its shares dealt records of their own, paused at 90% of its examples,
     where one share's stream ends steps before the other's, and resumed: a share that ran out reads none
     from its first read on, and steps with a batch of the pool's emptied, so the resumed run trains its
-    bound once (`assert_trained_once`), to the parameters of the run that never paused, bit for bit."""
+    bound once (`assert_trained_once`), to the parameters of the run that never paused, bit for bit, which
+    trains its bound once too, its shares dealt records each reads its own of."""
     paused, whole = run_pools(clocked(tmp_path / "paused", 2, deal="records", pause=0.9),
                               clocked(tmp_path / "whole", 2, deal="records"))
+    assert_trained_once(whole)
     assert_trained_once(paused)
     assert [report["step"] for report in paused] == [report["step"] for report in whole]
     assert paused[0]["counts"] == whole[0]["counts"]
