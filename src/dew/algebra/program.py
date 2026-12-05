@@ -381,10 +381,11 @@ def _deriving(accurate: bool, saturation: engine.Saturation) -> Hashable:
     (`_derived`, `_closed`): the numerics' forms, the saturation, the device it is priced for
     (`setting.target`, resolved: a named target, an assumed generation or the process's own), the matmul
     precision a product of none stated is priced at (`product_modes.product_mode`) and the rule sets the
-    registry admits for those numerics (`rules.admitted`, by name), so a target assumed, a precision set or a
-    set registered later derives afresh."""
+    registry admits for those numerics (`rules.admitted`, by name), and the options an exact extraction's
+    solves run under (`Passes.oracle`: a window whose rules shared a node extracts exactly), so a target
+    assumed, a precision set, a solver's option or a set registered later derives afresh."""
     return (accurate, saturation, cost.pricing_key(setting.target()),
-            str(jax.config.jax_default_matmul_precision),
+            str(jax.config.jax_default_matmul_precision), ALGEBRA.value.oracle,
             rules.admitted_names(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get()))
 
 
