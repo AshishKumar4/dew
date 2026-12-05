@@ -436,8 +436,7 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     shutil.copytree(tmp_path / "runs" / "media", earlier)
     [metadata] = earlier.glob("*/_CHECKPOINT_METADATA")
     stated = json.loads(metadata.read_text())
-    settings = stated["custom_metadata"]["artifact"]["settings"]
-    assert settings.pop("processor_files")
+    assert stated["custom_metadata"]["artifact"].pop("processor_files")
     metadata.write_text(json.dumps(stated))
     assert Decide.averaged([str(tmp_path / "runs" / "media"), str(earlier)]).processor is not None
     shutil.move(release, tmp_path / "moved")
