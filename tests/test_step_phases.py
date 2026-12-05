@@ -542,6 +542,28 @@ def test_a_run_over_phases_of_other_batches_lays_each_update_out_in_its_own_phas
     assert not (tmp_path / "indivisible").exists() or not any((tmp_path / "indivisible").iterdir())
 
 
+def test_a_phase_of_the_same_batch_beginning_inside_an_update_keeps_the_update_whole():
+    """Two phases of reads cut per share, of one batch and no device step, the second beginning one step
+    in, inside an update of two steps: nothing the step lays out changes there, so the update pools both
+    phases' batches, the first's gradients among them, as a run handed those two batches does."""
+    import grain.python as grain
+
+    data = compile(phases(DataPhase(source(1), Steps(1)), DataPhase(source(2))), read="indexed", loading=READ)
+    stream = data.train(DataPartition())
+    batches = [{name: np.asarray(batch[name]) for name in ("tokens", VALID_ROWS) if name in batch}
+               for batch in itertools.islice(stream, 2)]
+    assert isinstance(stream, Closeable)
+    stream.close()
+
+    def accumulating() -> Trainer:
+        return Trainer(Counted(), optax.sgd(0.1), key=jax.random.key(0), accumulation=2,
+                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+
+    phased = accumulating().fit(data, steps=2, log_every=100)
+    handed = accumulating().fit(grain.MapDataset.source(batches), steps=2, log_every=100)
+    assert_same(parameters(phased), parameters(handed), "the update across the phases' boundary lost a batch")
+
+
 def _budget(tag: int, tokens: int):
     """`source(tag)`'s rows batched by a budget of `tokens` tokens."""
     rows = [{"id": np.int32(1000 * tag + index), "length": np.int32(3 + index % 11)} for index in range(48)]
@@ -635,6 +657,27 @@ def test_a_position_main_saved_under_plan_14_resumes_as_it_was_read(saved):
     stopped, restored = resumed_as_read(loader, steps, (SAVED_BY_MAIN / f"{saved}.position").read_bytes(),
                                         _ids, 8)
     assert restored == stopped and stopped
+
+
+def test_a_position_main_saved_under_plan_14_resumed_and_saved_again_resumes_again():
+    """A position main saved under plan 14 past its first phase, resumed, read a step on and saved again:
+    the position it writes names its finished phase as this Dew describes it, the rule its phase's reader
+    writes its plan by, so a second resume from it reads what the read never stopped reads."""
+    from saved_positions_support import SAVED
+
+    loader, steps = SAVED["step_phases_later"]
+    unstopped = loader().train(DataPartition())
+    whole = [_ids(batch) for batch in itertools.islice(unstopped, steps + 4)]
+    first, second = loader().train(DataPartition()), loader().train(DataPartition())
+    assert isinstance(first, Checkpointable) and isinstance(second, Checkpointable)
+    first.set_state((SAVED_BY_MAIN / "step_phases_later.position").read_bytes())
+    assert _ids(next(first)) == whole[steps]
+    second.set_state(first.get_state())
+    rest = [_ids(batch) for batch in itertools.islice(second, 3)]
+    for stream in (unstopped, first, second):
+        assert isinstance(stream, Closeable)
+        stream.close()
+    assert rest == whole[steps + 1:]
 
 
 def test_a_profile_window_in_a_phase_that_reads_an_earlier_phases_batches_names_that_program(tmp_path):

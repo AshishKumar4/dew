@@ -2093,15 +2093,18 @@ class StepPhases(Forwarding):
             raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, so "
                              "it has no end in steps until the run reaches it")
         self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
-        # Each phase's statement, read once where first asked.
-        self._stated = [functools.cache(statement) for statement in stated]
+        # Each phase's statement, read once a field rule (`_statement`).
+        self._statements = list(stated)
+        self._stated: dict[tuple[int, int], tuple[str, Ends]] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
-        steps = (0, *(end for end in self._ends if end is not None))
+        # The step each phase begins at, apart from the device steps each reads through (`steps`), which
+        # decide with its batch whether it begins a stage.
+        begins = (0, *(end for end in self._ends if end is not None))
         # A step's records as `stages` count them: a phase's steps of its own batch.
         starts = tuple(itertools.accumulate(
             ((after - before) * batch
-             for before, after, batch in zip(steps, steps[1:], batches, strict=False)), initial=0))
+             for before, after, batch in zip(begins, begins[1:], batches, strict=False)), initial=0))
         self.stages = () if tokens is not None else phase_stages(self.batches[:len(starts)], starts,
                                                                   tuple(steps)[:len(starts)])
         self._readers: dict[int, Iterator[Batch]] = {}
@@ -2264,9 +2267,15 @@ class StepPhases(Forwarding):
                   if any(self._shared) else {})
         # The committed tokens the phases it finished on the token clock ended by, beside the steps they did.
         tokens = {} if self._tokens is None else {"tokens": list(self._tokens[:phase])}
+        from dew.data.plan import PLAN_VERSIONS, described_under
+
+        # Its phases named by this Dew's rule, which its phase's reader writes its plan under (`Plan.record`)
+        # and a restore compares them by (`set_state`), whatever rule a restore read them by before.
+        with described_under(PLAN_VERSIONS[-1]):
+            identities = [self._identity(index) for index in range(phase + (not unread))]
         return json.dumps({_position.STEP_PHASES: {
             "steps": self._steps, "phase": phase, "ends": self._ends[:phase], **shared, **tokens,
-            "identities": [self._identity(index) for index in range(phase + (not unread))],
+            "identities": identities,
             "position": None if own is None else base64.b64encode(
                 own if isinstance(own, bytes) else json.dumps(own).encode()).decode(),
             "encoded": isinstance(own, bytes),
@@ -2393,7 +2402,18 @@ class StepPhases(Forwarding):
     def _identity(self, phase: int) -> str:
         """What phase `phase`'s reader reads, as the pool agrees it (`Identified.identity`): its plan as this
         share reads it, its topology among it, as its loader states it before it opens (`Loader.stated`)."""
-        return self._stated[phase]()[0]
+        return self._statement(phase)[0]
+
+    def _statement(self, phase: int) -> tuple[str, Ends]:
+        """Phase `phase`'s statement (`Loader.stated`), read once a field rule: its identity describes its
+        steps by the rule in force (`dew.data.plan.rule_in_force`), a restore's comparison by the rule of the
+        position it reads (`_read_alike`) and a position this Dew writes by this Dew's (`get_state`)."""
+        from dew.data.plan import rule_in_force
+
+        key = (phase, rule_in_force())
+        if key not in self._stated:
+            self._stated[key] = self._statements[phase]()
+        return self._stated[key]
 
     def identity(self) -> str:
         # A phase on the token clock ends where the run reaches it: the pool agrees on where every phase does.
@@ -2420,7 +2440,7 @@ class StepPhases(Forwarding):
     def ends(self) -> Ends:
         # Any phase's reader may run out before its end, as the last may: the run ends where the first
         # one does, on every share together only where each phase's does.
-        stated = {statement()[1] for statement in self._stated}
+        stated = {self._statement(phase)[1] for phase in range(len(self._statements))}
         return "apart" if "apart" in stated else "together" if "together" in stated else "never"
 
     def close(self) -> None:
