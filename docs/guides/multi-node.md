@@ -1,6 +1,6 @@
 # Multi-node training
 
-A multi-node run starts the same training script on every machine, one process per GPU (or per TPU worker), and joins the processes into one `jax.distributed` pool. `Trainer` then treats the pool's devices as one set. `dew launch` starts the pool on one machine, over ssh on plain hosts, under Slurm or Open MPI, or on Cloud TPU VMs. `MeshSpec(replicas=N)` lays out the mesh so that only one gradient all-reduce per step crosses the slow network between nodes. [Distributed training](../concepts/distributed.md) explains meshes and layouts.
+A multi-node run starts the same training script on every machine, one process per machine driving all of its GPUs (or one per TPU worker), and joins the processes into one `jax.distributed` pool. `Trainer` then treats the pool's devices as one set. `dew launch` starts the pool on one machine, over ssh on plain hosts, under Slurm or Open MPI, or on Cloud TPU VMs. `MeshSpec(replicas=N)` lays out the mesh so that only one gradient all-reduce per step crosses the slow network between nodes. [Distributed training](../concepts/distributed.md) explains meshes and layouts.
 
 ## Process pools
 
@@ -10,12 +10,12 @@ Every node runs the same script, and each copy is one process of a `jax.distribu
 
 | Where you run `dew launch -- python train.py` | What it does | Who provides the three facts |
 |---|---|---|
-| A machine with GPUs | One process per GPU, each holding its own GPU | `dew launch`, through `JAX_COORDINATOR_ADDRESS`, `DEW_PROCESS_COUNT` and `DEW_PROCESS_ID` |
+| A machine with GPUs | One process driving every GPU, or with `--processes-per-host` one process per GPU, each holding its own | `dew launch`, through `JAX_COORDINATOR_ADDRESS`, `DEW_PROCESS_COUNT` and `DEW_PROCESS_ID` |
 | A machine with one GPU, or none | One process | `dew launch` |
 | Plain machines, with `--hosts` or `--hostfile` | The same on every host, over ssh | `dew launch` |
-| A Slurm allocation, such as an sbatch script | `srun`, one task per GPU | Slurm's `SLURM_*` variables, read by JAX |
+| A Slurm allocation, such as an sbatch script | `srun`, one task per node driving its GPUs | Slurm's `SLURM_*` variables, read by JAX |
 | A Slurm step of several tasks, or an `mpirun` rank, `mpirun` inside a one-task allocation included | The program itself, in place | Slurm's or Open MPI's variables, read by JAX, Open MPI's first |
-| A Slurm step of one task | One process per GPU of the step | `dew launch` |
+| A Slurm step of one task | One process driving every GPU of the step | `dew launch` |
 | A Cloud TPU VM worker | The program itself, in place | The TPU metadata server, read by JAX |
 | Anywhere, with `--tpu NAME` | One process on every worker of the TPU, through gcloud | The TPU metadata server, read by JAX |
 
@@ -105,11 +105,11 @@ Run `dew launch` inside the allocation. It starts `srun`, and JAX reads the rank
 sbatch --nodes=2 --gpus-per-node=8 --wrap "dew launch -- /opt/dew/.venv/bin/python recipes/lm/train.py"
 ```
 
-This runs `srun --kill-on-bad-exit=1 --export=ALL --label --ntasks-per-node=8 ...`, with the `--env` variables in srun's environment. Each output line starts with its task number, and when a task fails, srun names it and stops the others.
+This runs `srun --kill-on-bad-exit=1 --export=ALL --label --ntasks-per-node=1 --cpus-per-task=N ...`, one task per node with every CPU the allocation gives the node, with the `--env` variables in srun's environment. Each output line starts with its task number, and when a task fails, srun names it and stops the others.
 
-JAX gives each Slurm task the one GPU at its `SLURM_LOCALID`, so a node runs one task per GPU. The launcher takes the number of tasks per node from `--processes-per-host` when you give it, else from the allocation's own `--ntasks-per-node`, else from its `--gpus-per-node`, else from the GPUs that the node running `dew launch` sees. So on a cluster whose login node has no GPUs, ask for `--gpus-per-node` rather than `--gpus`, or pass `--processes-per-host`. Every task needs a CPU of its own in the allocation, which `--ntasks-per-node` or `--cpus-per-gpu` in the sbatch request provides; with neither, srun refuses to start more tasks than the allocation has CPUs.
+A node's one task drives every GPU of the node: `prepare_process` joins it with all of them, where JAX's own Slurm detection would give it only the GPU at its `SLURM_LOCALID`. The launcher takes the number of tasks per node from `--processes-per-host` when you give it, else from the allocation's own `--ntasks-per-node`, else runs one. Several tasks on a node each take the one GPU at their `SLURM_LOCALID`, as JAX places them, so `--processes-per-host 8` on nodes of eight GPUs runs a task per GPU. Every task needs a CPU of its own in the allocation, which `--ntasks-per-node` or `--cpus-per-gpu` in the sbatch request provides; with neither, srun refuses to start more tasks than the allocation has CPUs.
 
-Because each task sees a single GPU, the launcher refuses `--devices-per-process` under Slurm. Fewer tasks per node than GPUs per node would leave the remaining GPUs idle with nothing reporting it, so the launcher refuses such an allocation, or such a `--processes-per-host`, and its message names `--ntasks-per-node`. Inside a step of several tasks that `srun` already started, `dew launch` runs the program in place, and `prepare_process` refuses a step with fewer tasks on a node than the GPUs its task sees, for the same reason. Inside a step of one task, such as a GPU wrapper script that runs its command under `srun`, `dew launch` starts one process per GPU of the step, as on a plain machine, and each process gets its placement from the launcher, not from Slurm's variables. A program that such a step runs without `dew launch` runs as one process, unless it asks for a pool with `multi_host=True`.
+Because a task holds either every GPU of its node or one, the launcher refuses `--devices-per-process` under Slurm. More than one and fewer tasks per node than GPUs per node would leave the remaining GPUs idle with nothing reporting it, so the launcher refuses such an allocation, or such a `--processes-per-host`, and its message names `--ntasks-per-node`. Inside a step that `srun` already started on several nodes or with several tasks, `dew launch` runs the program in place, and `prepare_process` refuses a step of more than one and fewer tasks on a node than the GPUs its task sees, for the same reason. Inside a step of one task, such as a GPU wrapper script that runs its command under `srun`, `dew launch` starts one process driving every GPU of the step, as on a plain machine, and each process gets its placement from the launcher, not from Slurm's variables. A program that such a step runs without `dew launch` runs as one process, unless it asks for a pool with `multi_host=True`.
 
 ## Open MPI
 
@@ -120,7 +120,7 @@ mpirun -np 8 --hostfile hosts python train.py
 mpirun -np 8 --hostfile hosts dew launch -- python train.py
 ```
 
-Each rank takes the GPU at its local rank, as under Slurm.
+Each rank takes the GPU at its local rank, as each of several Slurm tasks on a node does.
 
 ## Cloud TPU VMs
 
@@ -225,10 +225,10 @@ Keep the sequence axis on the fastest links, because both exchanges run once per
 
 ## Single-machine rehearsal
 
-Before you book nodes, run the same launch on one machine. On a machine with four GPUs, the default of one process per GPU, with NCCL on its socket transport (no NVLink, PCIe peer access or shared memory between processes), exercises the same paths that run between hosts:
+Before you book nodes, run the same launch on one machine. On a machine with four GPUs, one process per GPU (`--processes-per-host 4`), with NCCL on its socket transport (no NVLink, PCIe peer access or shared memory between processes), exercises the same paths that run between hosts:
 
 ```bash
-dew launch --env NCCL_P2P_DISABLE=1 --env NCCL_SHM_DISABLE=1 \
+dew launch --processes-per-host 4 --env NCCL_P2P_DISABLE=1 --env NCCL_SHM_DISABLE=1 \
     -- python tests/distribution_worker.py --out /tmp/pool.json --mesh '{"fsdp": 2, "replicas": 2}'
 ```
 
