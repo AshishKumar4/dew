@@ -77,6 +77,29 @@ def test_a_deferring_forward_is_on_par_interpreted(tokens, persistent, multiproc
                     seeds=SEEDS)
 
 
+@INTERPRETS
+def test_a_packed_forward_whose_tile_walks_no_key_is_on_par_interpreted():
+    """An H100's forward over packed documents whose last query tile is all padding (ids 0: its walk reaches
+    no key tile), pinned at two consumers of 64 x 64 on three stages and its deferral its derivation's
+    (`MosaicForward._deferring`), under the interpreter: its output on par with the reference's (check 1),
+    its padding rows zero. A deferring walk took no step there and drained a values slot none had loaded:
+    every seed read NaN in that tile (row 13687, row 3171's call on an H100)."""
+    tokens = 256
+    ids = jnp.concatenate([jnp.repeat(jnp.arange(1, 3, dtype=jnp.int32), 96), jnp.zeros(64, jnp.int32)])[None]
+    spans = template.spans(tokens, tokens, ROWS, causal=True, segment_ids=ids)
+    tiles = attention_mosaic.Tiles(64, 64, 3, 2, family=WGMMA)
+
+    def ours(query, key, value):
+        with _device(interpret=True), _pinned(tiles):
+            return attention_mosaic.forward(query, key, value, spans, interpret=True)
+
+    def reference(query, key, value):
+        return template.reference(query, key, value, spans)
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), drawing(tokens, 128),
+                    "a packed forward whose last tile walks no key", seeds=SEEDS)
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("width, persistent", [(64, None), (128, None), (128, False)],
                          ids=["64", "128", "128-per-tile"])
