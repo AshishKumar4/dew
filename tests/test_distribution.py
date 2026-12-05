@@ -209,23 +209,23 @@ def test_hybrid_sharding_groups_hosts_into_replicas_and_trains_like_fsdp(tmp_pat
 
 @pytest.mark.parametrize("mesh", [{"fsdp": 2, "stage": 2}, {"fsdp": 2, "sequence": 2}],
                          ids=["stage", "sequence"])
-def test_processes_that_hold_the_same_rows_read_the_same_share(tmp_path, mesh):
+def test_processes_that_hold_the_same_rows_read_the_same_share(tmp_path, truth, mesh):
     """Four processes of one device, with the pipeline's stage axis or a split
     sequence between them: each pair holds one row shard, so the pair reads
     one share of the batch and the pool trains losses as exact as one
-    process of four devices trains (check 1, from the same runs in float64).
+    process of four devices trains (check 1, held to the runs in float64,
+    whose losses no mesh lays out otherwise: the module's `truth`).
     Every process reading its own quarter of the rows, as the loaders once
     did, trained this stage mesh to 4.42, 4.03, 3.91 against 4.60, 3.47,
     2.87, and fed the sequence mesh a batch of half its rows. A leaf the
     sequence axis splits is placed from the share whole."""
     alone = Draws(tmp_path, mesh, processes=1, devices=4)
     pool = Draws(tmp_path, mesh, processes=4, devices=4)
-    wide = Draws(tmp_path, mesh, processes=1, devices=4, float64=True)
 
     assert pool.record["partition"] == {"count": 2, "readers": 2}
     assert alone.record["partition"] == {"count": 1, "readers": 1}
     assert pool.record["placed_whole"] and alone.record["placed_whole"]
-    launches_as_exact(f"four processes that share rows over {sorted(mesh)}", pool, alone, wide, seeds=SEEDS)
+    launches_as_exact(f"four processes that share rows over {sorted(mesh)}", pool, alone, truth, seeds=SEEDS)
 
 
 def stepping_pool(rank_one: str, *, execution_timeout: str | None = None) -> str:
