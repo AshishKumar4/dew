@@ -117,15 +117,17 @@ SLICES = 64
 
 def reference_codes(words: np.ndarray, minifloat: bits.Minifloat, dtype) -> np.ndarray:
     """ml_dtypes' round-to-nearest-even cast of fp32 `words` (uint32 bits) saturated first to the largest
-    finite value (the satfinite cvt's semantics), as uint32 codes; a NaN the minifloat's NaN code (whose
-    payload ml_dtypes chooses otherwise: e5m2's quiet 0x7E) with its sign, e2m1's its largest."""
+    finite value (the satfinite cvt's semantics), as uint8 codes, a minifloat's one byte; a NaN the
+    minifloat's NaN code (whose payload ml_dtypes chooses otherwise: e5m2's quiet 0x7E) with its sign, e2m1's
+    its largest, set where the words are NaNs alone (a slice of finite words holds none)."""
     x = words.view(np.float32)
     largest = np.uint32(minifloat.largest_float32).view(np.float32)
-    codes = np.clip(x, -largest, largest).astype(dtype).view(np.uint8).astype(np.uint32)
-    codes &= np.uint32((1 << minifloat.width) - 1)
+    codes = np.clip(x, -largest, largest).astype(dtype).view(np.uint8)
+    codes &= np.uint8((1 << minifloat.width) - 1)
+    nans = np.flatnonzero(np.isnan(x))
     nan = minifloat.largest if minifloat.nan is None else minifloat.nan
-    signed = np.uint32(nan) | (words >> np.uint32(31)) << np.uint32(minifloat.width - 1)
-    return np.where(np.isnan(x), signed, codes)
+    codes[nans] = np.uint32(nan) | (words[nans] >> np.uint32(31)) << np.uint32(minifloat.width - 1)
+    return codes
 
 
 @functools.cache
@@ -158,10 +160,10 @@ def test_each_encode_is_the_reference_cast_on_every_fp32_word():
     def checked(start: int, stop: int) -> int:
         for name, index in cases[start:stop]:
             minifloat, dtype = MINIFLOATS[name]
-            words = np.arange(index << 26, (index + 1) << 26, dtype=np.uint64).astype(np.uint32)
+            words = np.arange(1 << 26, dtype=np.uint32) + np.uint32(index << 26)
             codes, apart, first = _encodes(name)(words)
             assert not apart, (name, "form", hex(int(first)))
-            got = np.asarray(codes).astype(np.uint32)
+            got = np.asarray(codes)
             differ = np.flatnonzero(got != reference_codes(words, minifloat, dtype))
             assert differ.size == 0, (name, [(hex(int(words[i])), int(got[i])) for i in differ[:4]])
         return stop - start

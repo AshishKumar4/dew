@@ -165,6 +165,21 @@ def test_a_kinds_run_moved_whole_resumes_where_it_lies(kind, tmp_path):
 
 @attending("xla")
 @pytest.mark.parametrize("kind", ["jepa"])
+def test_a_fork_of_a_run_found_where_it_was_moved_trains_under_its_own_name(kind, tmp_path):
+    """A run found where it was moved whole (`dew train moved/run.json`, `RunConfig.found`), forked under
+    another name, trains in that name's directory under its root, the found run's left as it was (the review
+    of row 15382: the found directory followed the record into the renamed run, which resumed there)."""
+    run = trained(kind, tmp_path, "first", **{"trainer.steps": 1})
+    moved = tmp_path / "elsewhere" / "copied"
+    moved.parent.mkdir()
+    shutil.move(run, moved)
+    found = RunConfig.load(str(moved / "run.json")).found(str(moved))
+    found.override({"trainer.name": "fork"}).run()
+    assert saved(tmp_path / "runs" / "fork") == [1] and saved(moved) == [1]
+
+
+@attending("xla")
+@pytest.mark.parametrize("kind", ["jepa"])
 def test_a_kinds_run_resumes_from_its_record_with_its_step_compiled_ahead_gone(kind, tmp_path):
     """A run whose launch handed it a step compiled ahead resumes from its saved record once that file is
     gone, compiling its own step: a record an earlier Dew saved naming the file, and the record of a run
