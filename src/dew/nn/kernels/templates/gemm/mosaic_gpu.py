@@ -532,7 +532,7 @@ def _stated(walk: Walk, arrays: tuple, when, table) -> unit_cost.Stated:
     if when is None:
         return stated
     read = (when,) if table is None else (when, table)
-    return dataclasses.replace(stated, bytes_accessed=unit_cost.stored(*read))
+    return stated if read else stated
 
 
 def _gmm_forms_refused(tiles: Tiles, family: mosaic.Family, k: int, n: int, mx_scales, step_scales, *,
