@@ -25,8 +25,37 @@ SCRIPT = textwrap.dedent('''
     logging.getLogger("jax._src.pallas.mosaic_gpu").setLevel(logging.DEBUG)
     from dew import _cache
     _cache.persist_compilations()
-    profile = cProfile.Profile()
-    profile.enable()
+    import threading
+    CATEGORIES = {
+        "mosaic_lowering": ("pallas/mosaic_gpu/lowering.py", "experimental/mosaic/gpu/"),
+        "xla_compile": ("jax/_src/compiler.py",),
+        "certify_lowering": ("templates/report.py:_lowered_launch",),
+        "certify": ("templates/report.py:certified",),
+        "settle_trace": ("templates/report.py:settled_trace",),
+        "derive": ("templates/base.py:derived",),
+        "eligible": ("templates/base.py:eligible",),
+        "selection": ("kernels/selection.py",),
+    }
+    samples = collections.Counter()
+    total = collections.Counter()
+    phase = ["build"]
+    main = threading.main_thread().ident
+    sampling = [True]
+    def sample():
+        while sampling[0]:
+            frame = sys._current_frames().get(main)
+            names = set()
+            while frame is not None:
+                code = frame.f_code
+                names.add(f"{code.co_filename}:{code.co_name}")
+                frame = frame.f_back
+            total[phase[0]] += 1
+            for category, marks in CATEGORIES.items():
+                if any(mark in name for name in names for mark in marks):
+                    samples[(phase[0], category)] += 1
+            time.sleep(0.01)
+    sampler = threading.Thread(target=sample, daemon=True)
+    sampler.start()
     started = time.time()
     translated = translate_config(decoder_config(json.load(open(path))))
     model = models.build("causal_transformer", **{**translated, "max_seq_len": 4096}, dtype="bfloat16")
@@ -39,14 +68,18 @@ SCRIPT = textwrap.dedent('''
         tokens = jax.ShapeDtypeStruct((1, 2048), jnp.int32, sharding=replicated)
         logits = jax.jit(lambda params, tokens: model.apply({"params": params}, tokens))
         built = time.time()
+        phase[0] = "lower"
         lowered = logits.lower(params, tokens)
         done = time.time()
-    profile.disable()
+    sampling[0] = False
     out = {"mode": mode, "build_seconds": round(built - started, 1), "lower_seconds": round(done - built, 1),
            "events": dict(events), "lowering_cache_dir": jax.config.jax_pallas_lowering_cache_dir,
            "sources": __import__("os").environ.get("JAX_PALLAS_LOWERING_CACHE_SOURCES"),
-           "log": handler.stream.getvalue()[-3000:]}
-    if True:
+           "log": handler.stream.getvalue()[-3000:],
+           "samples": {f"{stage}:{category}": round(count / max(total[stage], 1)
+                                                     * ((built - started) if stage == "build" else (done - built)), 1)
+                       for (stage, category), count in sorted(samples.items())}, "sampled": dict(total)}
+    if False:
         stream = io.StringIO()
         pstats.Stats(profile, stream=stream).sort_stats("cumulative").print_stats("dew/|lowering|mosaic|compiler.py|pxla", 90)
         out["cumulative"] = stream.getvalue()[-14000:]
