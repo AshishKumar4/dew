@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import sys
 import types
 from collections.abc import Sequence
@@ -203,11 +204,13 @@ def run_named(named: str, trust: tuple[str, ...]) -> RunConfig:
     # What the caller trusts holds before the run is read or its file runs, a source a run loads there
     # included (`dew.registry.trusts_source`), whether or not the run's record holds every part of it.
     import_trusted(None, trust)
-    path = Path(named)
-    if path.suffix == ".json":
-        return RunConfig.load(str(path), trust=trust)
+    # A record is read where its name says, a bucket's URL whole (`RunConfig.load` opens it as a URI), and the
+    # run lives where it was found beside its steps, moved or copied whole (`RunConfig.found`).
+    if named.endswith(".json"):
+        return RunConfig.load(named, trust=trust).found(os.path.dirname(named) or ".")
     # The file imports as the module its name names, so a record names what it defines by that
     # module, which the run trusts: `dew train run.json --trust <name>`.
+    path = Path(named)
     built = user_module(path).run
     built = built() if callable(built) else built
     if not isinstance(built, RunConfig):
@@ -236,9 +239,15 @@ class Train:
     """A Python file whose `run` is a run config or a function returning one, or a `run.json`."""
     trust: tuple[str, ...] = ()
     """Packages outside Dew whose modules a `run.json` may import."""
+    ahead: str | None = None
+    """The step `dew lower` saved at this path, run as the run's first step (`TrainerConfig.ahead`): a
+    launch's own, which no run record carries."""
 
     def run_command(self) -> int:
-        run_held(self.run, self.trust).run()
+        run = run_held(self.run, self.trust)
+        if self.ahead is not None:
+            run = dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, ahead=self.ahead))
+        run.run()
         return 0
 
 
