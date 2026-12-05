@@ -57,7 +57,7 @@ from dew.objectives.rl.scheduler import task_ids
 from dew.objectives.rl.sessions import Task
 from dew.optim import AdamW, OptimConfig
 from dew.sampling import Sampling
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import Trainer, TrainerAdvanced, prepare_process
 
 FIXTURES = Path(__file__).resolve().parents[1] / "tests/fixtures/hf"
 
@@ -289,4 +289,6 @@ def smoke_setup(config: Config, source) -> tuple[SmokeGateway, Path, tuple[Path,
 
 
 if __name__ == "__main__":
+    # Before the first JAX computation, so the run holds 95% of each GPU (`dew.training.prepare_process`).
+    prepare_process()
     main(tyro.cli(Config))
