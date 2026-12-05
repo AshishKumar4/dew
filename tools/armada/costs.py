@@ -32,7 +32,7 @@ its row's name also times."""
 INLINE = "inline"
 """The word a site's run inline reports its seconds under (`costed`, running.py's `judging`): what the whole
 of its draws and its judgement took in one task, which can only show a site too long to run so
-(`inline_seconds` qualifies one); a run that decided at its first stage drew neither its later seeds nor its
+(`inline_seconds` qualifies one); a run that decided at its first look drew neither its later seeds nor its
 weighed check."""
 
 
@@ -349,12 +349,43 @@ class Mark:
     check1: bool = False
     """Whether it is a check-1 site's (`check1_shards`), whose draws hold a seed's errors each, rather than a
     `shards` test's units of its own work, which a run of every unit in one process might hold all at once."""
+    looks: tuple[int, ...] = ()
+    """A check-1 site's looks (src/dew/parity_stages.py's `looks` of its declared seeds): the counts its judge
+    judges it at in turn, stopping at the first that decides, its last `units` (`waves_of`)."""
+
+
+LATER_ROUNDS = 3
+"""The most later waves a check-1 site's map tasks are cut into past its first (`waves_of`): each a round of
+map tasks and a judgement again that a train's longest chain waits for, so the looks past the third later
+wave's start are one wave, its judge judging each in turn over it."""
+
+
+def waves_of(mark: Mark, stop: int = 0) -> list[tuple[int, int]]:
+    """A site's unweighted units by wave, each wave's map tasks drawn only where its judge asks for them past
+    the waves before (armada's `later`, `wave_of`): a check-1 site's first to its first look, or to the look
+    its judge last stopped at (`stop`, planning.py's `stopped_sites`), then each later look a wave, the looks
+    past the `LATER_ROUNDS`'s start one wave to its last; a `shards` test's units one wave. A wave ends at a
+    look, so a judge's ask past its pool (`map_judge.ask_later`, to its next look) is the next wave's."""
+    if not mark.looks:
+        return [(0, mark.units)]
+    first = next((look for look in mark.looks if look >= stop), mark.units)
+    later = [look for look in mark.looks if look > first]
+    ends = [first, *(later if len(later) <= LATER_ROUNDS else [*later[:LATER_ROUNDS - 1], mark.units])]
+    return list(zip([0, *ends[:-1]], ends, strict=True))
+
+
+def wave_of(mark: Mark, start: int, stop: int = 0) -> int:
+    """The wave (`waves_of`, `stop` its first's) of a map task drawing a site's units from `start`: 0 its
+    first, which the plan draws at once; a weighed check's units the last wave's, which they join, as the
+    check weighs only a site its last look leaves undecided."""
+    waves = waves_of(mark, stop)
+    return next((index for index, (first, end) in enumerate(waves) if first <= start < end), len(waves) - 1)
 
 
 def inline_seconds(mark: Mark, rates: Mapping[bool, Cost | None], judged: float | None,
                    pace: float = 1.0) -> float | None:
     """The slow side of a check-1 site's whole run in one task, drawing and judging inline (planning.py's
-    `site_entries`): its setup, once for each check it runs, and every unit of check 1's two stages and of its
+    `site_entries`): its setup, once for each check it runs, and every unit of check 1's looks and of its
     weighed check, each at its measured seconds (`rates` by whether weighed, `Cost.unit_at`), on the slowest
     class serving the sites' tasks, `pace` times slower (`slowest`); and its judgement, as its judge measured
     it (`judged`). None where any of that is unknown: a rate a needed check has not told (`Cost.told`), its
@@ -372,21 +403,15 @@ def inline_seconds(mark: Mark, rates: Mapping[bool, Cost | None], judged: float 
     return seconds * pace + judged
 
 
-def stages_of(mark: Mark) -> list[tuple[int, int]]:
-    """A site's unweighted units by stage (`draws_of`): a check-1 site's first (0 to its declared seeds,
-    `timed`) and its second apart, a `shards` test's units as one."""
-    return [(0, mark.timed), (mark.timed, mark.units)] if mark.units > mark.timed else [(0, mark.units)]
-
-
 def draws_of(mark: Mark, per_task: int | None = None, weighed_per_task: int | None = None
              ) -> list[tuple[int, int]]:
     """The units each map task of a site marked `mark` takes, at most its per_task each (`per_task` where
-    given, as `cut_draws` cuts finer): together 0 to its units, every seed both of check 1's stages draw, or
-    every unit of a `shards` test's work; a check-1 site's first stage (0 to its declared seeds, `timed`) and
-    its second each in tasks of their own, the second's `later` (`site_entries`); and its weighed check's
-    units past them (`Mark.weighed`), at most `weighed_per_task` a task, every one later."""
+    given, as `cut_draws` cuts finer): together 0 to its units, every seed check 1's looks draw, or every unit
+    of a `shards` test's work; each of a check-1 site's waves (`waves_of`, its first to its first look, the
+    finest) in tasks of its own, every one past the first `later` (`site_entries`); and its weighed check's
+    units past them (`Mark.weighed`), at most `weighed_per_task` a task, its last wave's."""
     each = per_task or mark.per_task
-    spans = [(start, min(start + each, stop)) for first, stop in stages_of(mark)
+    spans = [(start, min(start + each, stop)) for first, stop in waves_of(mark)
              for start in range(first, stop, each)]
     if not mark.weighed:
         return spans
@@ -395,8 +420,9 @@ def draws_of(mark: Mark, per_task: int | None = None, weighed_per_task: int | No
 
 
 def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace: float = 1.0,
-              ceiling: float | None = None) -> list[tuple[int, int]]:
-    """The spans of a site's map tasks (`draws_of`'s stages): its declared per_task each until its measured
+              ceiling: float | None = None, stop: int = 0) -> list[tuple[int, int]]:
+    """The spans of a site's map tasks, each within one of its waves (`waves_of`, `stop` its first's end):
+    its declared per_task each until its measured
     cost (`site_rate`, the unweighted check's and the weighed check's apart, `rates` by whether weighed) is
     told, then as many units as fit `SITE_TARGETS` of `target` past its setup by each unit's own measured
     seconds (`Cost.cut`), at least one, more or fewer than declared, those past it fitting on the slowest
@@ -409,16 +435,16 @@ def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace
     two kinds' tasks together) keeps the finest within it, its tasks at least so many units each. No task
     fills more than `ceiling` seconds, where given (the wall cap's budget, planning.py's `wall_budget`)."""
     most = target * SITE_TARGETS if ceiling is None else min(target * SITE_TARGETS, ceiling)
-    stages = [(start, stop, False) for start, stop in stages_of(mark)]
+    stages = [(start, end, False) for start, end in waves_of(mark, stop)]
     stages += [(mark.units, mark.units + mark.weighed, True)] if mark.weighed else []
 
     def spans(least: int) -> list[tuple[int, int]]:
         found = []
-        for first, stop, weighed in stages:
+        for first, end, weighed in stages:
             declared = mark.weighed_per_task if weighed else mark.per_task
             cost = rates[weighed]
-            found += (cost.cut(first, stop, declared, most, min(least, declared), pace) if cost is not None
-                      else evenly(first, stop, declared))
+            found += (cost.cut(first, end, declared, most, min(least, declared), pace) if cost is not None
+                      else evenly(first, end, declared))
         return found
 
     least = 1

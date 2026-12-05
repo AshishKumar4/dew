@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from armada_support import cached, interpreter, loaded, written
 
-from dew.parity_stages import staged_units
+from dew.parity_stages import looks, staged_units
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -228,6 +228,28 @@ def test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_wai
     monkeypatch.setenv("DEW_TEST_CACHE", "off")
     cold = {entry["name"]: entry["weight"] for entry in ci.plan(30.0, {}) if entry["python"] == "3.12"}
     assert [cold[name] for name in names] == [30.0] * len(spans)
+
+
+def test_a_site_past_the_floor_plans_its_later_draws_by_waves_of_its_looks_and_its_last_stop(ci, tmp_path):
+    """A site declaring more seeds than check 1's floor (128: looks 64, 128, 256, 384, 512 and 640,
+    `parity_stages.looks`) plans its map tasks by waves of its looks (`costs.waves_of`): its first to its
+    first look, then each look a wave, the looks past the third later wave's start one wave (`LATER_ROUNDS`),
+    each map task's `later` its wave; and where its judge's last run stopped at a look (`check1_stop`), its
+    first wave draws to that look, the waves past it each look's. A site of the floor or fewer plans its two
+    stages, as before (the 16-seed sites of the tests above)."""
+    written(tmp_path, {"test_site.py": SITE.replace("@pytest.mark.check1_shards(seeds=4, per_task=8)",
+                                                    "@pytest.mark.check1_shards(seeds=128, per_task=64)")})
+    mark = ci.sites("tests/test_site.py")["test_site"]
+    assert mark.looks == looks(128) == (64, 128, 256, 384, 512, 640)
+
+    assert ci.costs.waves_of(mark) == [(0, 64), (64, 128), (128, 256), (256, 640)]
+    assert ci.costs.waves_of(mark, 256) == [(0, 256), (256, 384), (384, 512), (512, 640)]
+    assert ci.costs.waves_of(mark, 640) == [(0, 640)]
+    spans = [(entry["split"], entry.get("later")) for entry in ci.plan(30.0, {})
+             if entry["python"] == "3.12" and ".draws-" in entry["split"]]
+    assert spans == [("test_site.draws-0-64", None), ("test_site.draws-64-128", 1),
+                     ("test_site.draws-128-192", 2), ("test_site.draws-192-256", 2),
+                     *((f"test_site.draws-{start}-{start + 64}", 3) for start in range(256, 640, 64))]
 
 
 def test_a_sites_unmeasured_map_tasks_weigh_its_measured_ones_rate_not_a_record_of_its_judge(ci, tmp_path):
@@ -703,7 +725,7 @@ def test_a_generated_cell_is_a_site_its_files_check1_shards_literal_declares(ci,
     written(tmp_path, {"test_site.py": GENERATED})
     assert ci.sites("tests/test_site.py") == {
         "test_form[heavy-one]": ci.costs.Mark(units=staged_units(128), per_task=16, line=2, timed=128,
-                                              check1=True)}
+                                              check1=True, looks=looks(128))}
     judges = [entry for entry in ci.plan(30.0, {}) if entry["python"] == "3.12" and "after" in entry]
     assert [entry["split"] for entry in judges] == ["test_form[heavy-one]"]
     for entry in ('"test_form[heavy one]": {"seeds": 128, "per_task": 16}',
@@ -1044,10 +1066,11 @@ def test_a_check1_site_run_inline_judges_as_its_map_tasks_and_judge_do(ci, tmp_p
 def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_first_wave(
         ci, tmp_path, monkeypatch, cache_worker):
     """Check 1 as armada runs a site with the test cache on, each task recording its row on its class: a
-    judge that needed its later map tasks (it asked for them, then judged them all) says so in its row, and
-    the next plan of its file, its inputs changed, draws them in the first wave beside its first stage's, the
-    judge then asking for nothing; a site its first stage decided keeps them later. The halved site's judge is
-    red, its record keyed by nothing, and the plan reads it all the same."""
+    judge's row names the look its judgement stopped at (`check1_stop`, its stages log's), one that asked for
+    its later map tasks none until it judged them all, and the next plan of its file, its inputs changed,
+    draws its first wave to that look (`stopped_sites`), the halved site's every seed beside its first
+    stage's, the judge then asking for nothing; a site its first look decided keeps its later ones later. The
+    halved site's judge is red, its record keyed by nothing, and the plan reads it all the same."""
     out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker, GATED)
 
     def judged(test: str, drawn: list[dict], entries: dict[str, dict], run: str) -> dict:
@@ -1064,26 +1087,25 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
         return [entries[name] for name in entries[ci.site_task("3.12", "tests/test_site.py", test)]["after"]]
 
     def waves(entries: dict[str, dict], test: str) -> list[bool]:
-        return [entry.get("later", False) for entry in maps(entries, test)]
+        return [bool(entry.get("later")) for entry in maps(entries, test)]
 
     entries = planned(ci)
     assert waves(entries, "test_on_par") == waves(entries, "test_halved") == [False, True, True]
     first = judged("test_on_par", maps(entries, "test_on_par")[:1], entries, "first")
-    assert (first["exitCode"], first.get("check1_later")) == (0, False)
+    assert (first["exitCode"], first.get(ci.STOPPED)) == (0, 16)
     halved = maps(entries, "test_halved")
     asked = judged("test_halved", halved[:1], entries, "first")
-    assert (asked["exitCode"], asked.get("more"), asked.get("check1_later")) == (1, True, True)
+    assert (asked["exitCode"], asked.get("more"), asked.get(ci.STOPPED)) == (1, True, None)
     whole = judged("test_halved", halved, entries, "first")
-    assert (whole["exitCode"], whole.get("more"), whole.get("check1_later")) == (1, None, True)
+    assert (whole["exitCode"], whole.get("more"), whole.get(ci.STOPPED)) == (1, None, staged_units(16))
     # The file changed, so both sites run again: the halved site's later draws are in the first wave.
     source = tmp_path / "tests/test_site.py"
     source.write_text(source.read_text() + "\nCHANGED = 1\n")
     again = planned(ci)
-    assert (waves(again, "test_on_par"), waves(again, "test_halved")) == ([False, True, True],
-                                                                          [False, False, False])
+    assert waves(again, "test_on_par") == [False, True, True] and not any(waves(again, "test_halved"))
     # Its judge over them all asks for nothing, and judges as the one that asked did.
     eager = judged("test_halved", maps(again, "test_halved"), again, "again")
-    assert (eager["exitCode"], eager.get("more"), eager.get("check1_later")) == (1, None, True)
+    assert (eager["exitCode"], eager.get("more"), eager.get(ci.STOPPED)) == (1, None, staged_units(16))
     assert eager["first_failure"].partition(":")[0] == whole["first_failure"].partition(":")[0]
 
 

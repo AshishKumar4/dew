@@ -30,7 +30,7 @@ from dew._builds import dew_cache_dir
 from dew._code import whole_digest
 from dew._coordination import agreed_same, from_every_process, seen_by_every_process
 from dew._files import staged, write_atomically
-from dew._records import JSON, json_value, mapped_strings, strings_of
+from dew._records import JSON, class_record, json_value, mapped_strings, strings_of
 from dew.checkpoints import RUN_FILE
 from dew.collective import agreed_reading, reading_home
 from dew.registry import from_record, to_record, trust_sources, trusts_source
@@ -393,26 +393,30 @@ def _write_held(release: Path, run: SavedRun, ema: bool | None) -> None:
     write_atomically(release / HELD_FILE, json.dumps(Held.of(run, ema).record()))
 
 
-def held_names(record: Mapping[str, object]) -> frozenset[str]:
-    """The paths `record`, a step's inference declaration, names that its run holds a copy of: its tokenizer,
-    named beside its files' hashes (`tokenizer_files`), which each save of the run copies into it
-    (`dew.inference.tasks.hold_tokenizer`) and every load reads from there by those hashes, on any host
-    (`dew.data.text.HFTokenizer.held`). A release such a path lies within serves the run nothing it does not
-    hold (row 15377)."""
-    tokenizer, files = record.get("tokenizer"), record.get("tokenizer_files")
-    if isinstance(tokenizer, str) and isinstance(files, Mapping):
-        return frozenset({tokenizer})
-    return frozenset()
-
-
-def _holds(run: str, record: Mapping[str, object]) -> bool:
-    """Whether the run in `run` holds the copy of every path `record` names that it holds
-    (`held_names`): its tokenizer's, whole (`held_place`, its `HELD_FILES` written last)."""
+def held_names(record: Mapping[str, object], run: str | None = None) -> frozenset[str]:
+    """The paths `record`, a step's inference declaration, names that its run holds a copy of: each source it
+    names beside its files' hashes (`held_sources`: its tokenizer, its media processor's source), which each
+    save of the run copies into it (`dew.inference.tasks.hold_sources`) and every load reads from there by
+    those hashes, on any host (`dew.data.text.held_copy`); where `run` is given, those the run in `run` holds
+    whole (`held_place`, its `HELD_FILES` written last). A release such a path lies within serves the run
+    nothing it does not hold (rows 15377, 15383)."""
     from dew.data.text import HELD_FILES, held_place
 
-    files = record.get("tokenizer_files")
-    return isinstance(files, Mapping) and (held_place(run, {str(path): str(digest) for path, digest in
-                                                            files.items()}) / HELD_FILES).exists()
+    return frozenset(name for name, files in held_sources(record)
+                     if run is None or (held_place(run, files) / HELD_FILES).exists())
+
+
+def held_sources(record: Mapping[str, object]) -> list[tuple[str, dict[str, str]]]:
+    """Each source `record`, a step's inference declaration, names beside its files' hashes, by the name it
+    records and those hashes: its tokenizer (`tokenizer`, `tokenizer_files`) and its media processor's
+    source (`processor`'s name, `processor_files`)."""
+    processor = record.get("processor")
+    tagged = class_record(processor) if isinstance(processor, Mapping) else None
+    fields = tagged[1] if tagged is not None else processor
+    named = ((record.get("tokenizer"), record.get("tokenizer_files")),
+             (fields.get("name") if isinstance(fields, Mapping) else None, record.get("processor_files")))
+    return [(name, {str(path): str(digest) for path, digest in files.items()}) for name, files in named
+            if isinstance(name, str) and isinstance(files, Mapping)]
 
 
 def release_sources(record: Mapping[str, object]) -> dict[str, JSON]:
@@ -470,7 +474,7 @@ def releases_here(record: Mapping[str, object], *, mesh: MeshSpec | Mesh | None 
         return record
     named = list(strings_of({key: json_value(field, key) for key, field in record.items()
                              if key != RELEASE_SOURCES}))
-    held = held_names(record) if run is not None and _holds(run, record) else frozenset()
+    held = frozenset() if run is None else held_names(record, run)
 
     def served(root: str) -> bool:
         return all(name in held for name in named if Path(name).is_relative_to(root))
