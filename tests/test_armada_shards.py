@@ -621,13 +621,11 @@ def test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_coun
     # The same rate where the draws read no stored derivation: train 1633's cut, as before.
     assert cut(timed(40.0, 0, 0)) == [(0, 50), (50, 60)]
     # Drawn cold, most lookups derived afresh (a task beside it on the node wrote some it read): cut by that
-    # rate, past the declared count, each task within the budget at it.
+    # rate, past the declared count, 23 units a task at 28 s each within the budget's 675 s.
     cold = timed(84.0, 10, 110)
-    spans = cut(cold)
-    assert max(stop - start for start, stop in spans) > 3
-    assert all(7.4 + 28.0 * (stop - start) <= 675.0 for start, stop in spans)
+    assert cut(cold) == [(0, 23), (23, 46), (46, 60)]
     # A warm run after it keeps the cold rate its plan's timings held, and is cut as the cold run was.
-    assert cut(ci.costs.kept_cold("site", warm, cold)) == spans
+    assert cut(ci.costs.kept_cold("site", warm, cold)) == [(0, 23), (23, 46), (46, 60)]
 
 
 def test_a_sites_cost_counts_what_its_draws_paid_once_with_its_setup(ci):
