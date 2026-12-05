@@ -305,17 +305,24 @@ def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(t
 def test_a_run_whose_step_declares_no_model_resumes_from_its_source(tmp_path):
     """A run started from a source whose step declares no model to rebuild (its objective records no
     inference declaration) resumes from its source as it started, not from that step's declaration
-    (`resumed_own` is None; row 15507: its resume refused the step)."""
+    (`resumed_own` is None; row 15507: its resume refused the step), its source pinned as its record pinned
+    it, a branch it names resolved to the commit its start read and no Hub asked (row 15536: resolved
+    afresh, a moved branch's commit refused the resume)."""
     from dew.checkpoints import Checkpoints
+    from dew.config.lm import LMRunConfig
 
-    run = dataclasses.replace(lm(tmp_path, drawn=False), pretrained=str(tmp_path / "source"))
+    pinned = "a" * 40
+    run = dataclasses.replace(lm(tmp_path, drawn=False), pretrained=f"org/decoder@{pinned}")
     run = dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, name="named",
                                                                checkpoint_dir=str(tmp_path / "runs")))
+    run.save(str(tmp_path / "runs" / "named"))
     with Checkpoints(str(tmp_path / "runs" / "named")) as checkpoints:
         checkpoints.save(1, {"variables": {"params": {"kernel": np.zeros((2, 2), np.float32)}}},
                          artifact=None)
         checkpoints.wait()
     assert run.resumed_own() is None
+    resumed = run.override({"pretrained": "org/decoder@main"}).pinned()
+    assert isinstance(resumed, LMRunConfig) and resumed.pretrained == f"org/decoder@{pinned}"
 
 
 def test_a_resumes_source_named_by_a_branch_resolves_to_the_commit_its_record_pinned(tmp_path):
@@ -324,7 +331,6 @@ def test_a_resumes_source_named_by_a_branch_resolves_to_the_commit_its_record_pi
     with the recorded commit, `main` was refused); one naming another commit keeps it, for its resume to
     refuse, as does a directory's source named at a revision, which no commit pinned."""
     from dew.config.lm import LMRunConfig
-    from dew.inference.tasks import ResumedStep
 
     pinned, other = "a" * 40, "b" * 40
     lm_run = dataclasses.replace(lm(tmp_path, drawn=False), pretrained=f"org/decoder@{pinned}")
@@ -333,14 +339,13 @@ def test_a_resumes_source_named_by_a_branch_resolves_to_the_commit_its_record_pi
     for run, path, spelled in ((lm_run, "pretrained", "org/decoder@{}"), (decision_run, "revision", "{}")):
         directory = tmp_path / path
         run.save(str(directory))
-        own = ResumedStep(SavedRun(str(directory), {}, 1), {}, None)
         for asked, resolved in (("main", pinned), (pinned, pinned), (other, other)):
-            resumed = run.override({path: spelled.format(asked)}).pinned_as_resumed(own, path)
+            resumed = run.override({path: spelled.format(asked)}).pinned_as_resumed(str(directory), path)
             assert getattr(resumed, path) == spelled.format(resolved), (path, asked)
     source = tmp_path / "source"
     dataclasses.replace(lm_run, pretrained=str(source)).save(str(tmp_path / "local"))
-    resumed = lm_run.override({"pretrained": f"{source}@main"}).pinned_as_resumed(
-        ResumedStep(SavedRun(str(tmp_path / "local"), {}, 1), {}, None), "pretrained")
+    resumed = lm_run.override({"pretrained": f"{source}@main"}).pinned_as_resumed(str(tmp_path / "local"),
+                                                                                  "pretrained")
     assert isinstance(resumed, LMRunConfig) and resumed.pretrained == f"{source}@main"
 
 

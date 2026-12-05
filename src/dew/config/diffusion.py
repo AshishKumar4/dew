@@ -472,10 +472,10 @@ class DiffusionRunConfig(RunConfig):
             if alignment.source is not None:
                 objective = objective.with_fields(
                     alignment=dataclasses.replace(alignment, source=pinned_source(alignment.source)))
-        if self.pretrained is not None and (own := self.resumed_own()) is not None:
-            # A resume rebuilds from its own step, its source read nowhere, pinned as its record names it.
+        if self.pretrained is not None and (resumed := self.resumed_run()) is not None:
+            # A resume's source pinned as its record names it, its source read nowhere.
             return dataclasses.replace(super().pinned(), objective=objective).pinned_as_resumed(
-                own, "source.step", "pretrained")
+                resumed, "source.step", "pretrained")
         pretrained = None if self.pretrained is None else pinned_source(self.pretrained)
         return dataclasses.replace(super().pinned().with_pinned_run(self.pretrained), objective=objective,
                                    pretrained=pretrained)
