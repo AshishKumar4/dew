@@ -84,6 +84,7 @@ from dew.data import TFDS, presets
 from dew.diffusion.presets import EDM
 from dew.objectives.diffusion import DiffusionObjective
 from dew.nn.backbones import SimpleDiT
+from dew.training import prepare_process
 
 
 def train():
@@ -116,10 +117,11 @@ def train():
 
 
 if __name__ == "__main__":
+    prepare_process()
     state = train()
 ```
 
-The `__main__` guard lets Grain start its data-loading worker processes. The `images` preset decodes and resizes each image, augments the batch on the accelerator, and batches 16 at a time; `Field` describes one image. The objective adds noise and builds the denoising targets. The trainer runs the optimizer and writes checkpoints, and `state.averaged` holds the EMA weights you sample from.
+The `__main__` guard lets Grain start its data-loading worker processes. `prepare_process()` comes before the first JAX computation, so the run's GPU pool holds 95% of each GPU rather than JAX's 75%. The `images` preset decodes and resizes each image, augments the batch on the accelerator, and batches 16 at a time; `Field` describes one image. The objective adds noise and builds the denoising targets. The trainer runs the optimizer and writes checkpoints, and `state.averaged` holds the EMA weights you sample from.
 
 Run the full script. It also saves a sample grid to `runs/flowers64/samples.png`:
 
@@ -447,7 +449,9 @@ from dew.data.sources import TokenFiles
 from dew.nn.backbones import CausalTransformer
 from dew.objectives.lm import LMObjective, Perplexity
 from dew.sampling import Sampling, generate
+from dew.training import prepare_process
 
+prepare_process()
 tokenizer = HFTokenizer("gpt2")
 train, val = TokenFiles("data/tinystories/train"), TokenFiles("data/tinystories/val")
 data = train.shuffle(seed=0).repeat().pipe(presets.token_windows, seq_len=256, batch=32)

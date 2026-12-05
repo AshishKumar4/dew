@@ -37,7 +37,7 @@ from dew.interop import PretrainedBlockDecoder
 from dew.lora import LoRA
 from dew.objectives.diffusion.block import BlockDiffusionObjective
 from dew.optim import OptimConfig
-from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced, prepare_process
 
 FIXTURES = Path(__file__).resolve().parents[1] / "tests/fixtures"
 SMOKE_SOURCE = FIXTURES / "hf/diffusion-gemma-workflow"
@@ -140,6 +140,8 @@ def main(config: Config) -> Path:
 
 
 if __name__ == "__main__":
+    # Before the first JAX computation, so the run holds 95% of each GPU (`dew.training.prepare_process`).
+    prepare_process()
     # A host layout streams the stack one layer per scan iteration, so the decoder runs as a scan
     # (`dew.kernels.use(layer_scan="scanned")`); a plain loop's fetches would all be hoisted and the whole
     # base would land on the device this is keeping it off.
