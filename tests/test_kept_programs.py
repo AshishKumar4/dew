@@ -187,3 +187,25 @@ def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
         answer = owned_program(lambda held: held * 3)(jax.device_put(values, second))
     assert answer.devices() == {second}
     np.testing.assert_array_equal(np.asarray(answer), np.asarray(values) * 3)
+
+
+def test_two_lowerings_of_one_text_over_other_constants_are_two_programs():
+    """A program closing over an array lowers it as a constant JAX hoists to an argument
+    (`options.constants`), its text the same over any array of that shape and dtype: two such lowerings are
+    two programs to every match within a process (`program_key`: a begun compile's lowering, the executables
+    held across trainers), else one's executable runs with the other's constants, and a lowering over the
+    same array keys as it does. No file holds such a program (`program_digest` refuses it): its text takes
+    the constants by place alone."""
+    from dew._stated import Unestablished
+    from dew.nn.kernels.options import program_digest, program_key
+
+    first, second = jnp.arange(4096.0), jnp.arange(4096.0) + 1.0
+    lowered = [jax.jit(lambda values, held=held: values + held).lower(jnp.ones(4096))
+               for held in (first, second)]
+    assert lowered[0].as_text() == lowered[1].as_text(), "the two lowerings' texts differ: the premise fails"
+    assert program_key(lowered[0]) != program_key(lowered[1])
+    again = jax.jit(lambda values: values + first).lower(jnp.ones(4096))
+    assert program_key(again) == program_key(lowered[0])
+    with pytest.raises(Unestablished):
+        program_digest(lowered[0])
+

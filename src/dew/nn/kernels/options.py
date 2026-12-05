@@ -156,19 +156,22 @@ _TAKEN: contextvars.ContextVar[Taken | None] = _cache.untraced(
 
 def program_key(lowered: jax.stages.Lowered) -> Hashable:
     """A program as `lowered` holds it, within this process: its text's digest, its arguments' and results'
-    trees as JAX holds them (a node's type the class itself, its data by equality), its arguments' types and
-    the host callbacks it calls, the objects themselves (`host_callbacks`). Two lowerings of one program
-    agree, whichever devices of one target they were lowered over, and two whose texts agree only as JAX
-    prunes an argument neither reads do not, nor two that call other callbacks from one text (an Optax
-    update's `jax.pure_callback` over another closure); any tree has one, a class made inside a function
-    among its nodes. The key of every match within a process (the executables it holds across trainers, a
-    begun compile's lowering); `program_digest` is the one a file of programs holds. Rendered once a
-    lowering, which holds one program for as long as it lives (`known_program_key`)."""
+    trees as JAX holds them (a node's type the class itself, its data by equality), its arguments' types, the
+    host callbacks it calls and the constants JAX hoisted out of it (`constants`), the objects themselves. Two
+    lowerings of one program agree, whichever devices of one target they were lowered over, and two whose
+    texts agree only as JAX prunes an argument neither reads do not, nor two that call other callbacks from
+    one text (an Optax update's `jax.pure_callback` over another closure), nor two closing over other arrays
+    that one text takes as arguments (an executable of one runs with its own constants); any tree has one, a
+    class made inside a function among its nodes. The key of every match within a process (the executables
+    it holds across trainers, a begun compile's lowering); `program_digest` is the one a file of programs
+    holds. Rendered once a lowering, which holds one program for as long as it lives
+    (`known_program_key`)."""
     with _KEYING:
         if (known := _PROGRAM_KEYS.get(lowered)) is not None:
             return known
     types = tuple((aval.shape, str(aval.dtype), aval.weak_type) for aval in jax.tree.leaves(lowered.in_avals))
-    key = _text_digest(lowered), lowered.in_tree, lowered.out_tree, types, host_callbacks(lowered)
+    key = (_text_digest(lowered), lowered.in_tree, lowered.out_tree, types, host_callbacks(lowered),
+           tuple(_cache.Same(constant) for constant in constants(lowered)))
     with _KEYING:
         _PROGRAM_KEYS[lowered] = key
     return key
@@ -183,6 +186,13 @@ def known_program_key(lowered: jax.stages.Lowered) -> Hashable | None:
 
 _PROGRAM_KEYS: weakref.WeakKeyDictionary[jax.stages.Lowered, Hashable] = weakref.WeakKeyDictionary()
 _KEYING = threading.Lock()
+
+
+def constants(lowered: jax.stages.Lowered) -> tuple:
+    """The arrays JAX hoisted out of `lowered`'s program as arguments ahead of its own (a closed-over array:
+    `const_args`, docs.jax.dev's internals/constants), the objects its executable runs with: its text takes
+    them by place alone, so two programs of one text may run over other constants."""
+    return tuple(getattr(lowered._lowering, "const_args", ()))
 
 
 def host_callbacks(lowered: jax.stages.Lowered) -> tuple:
@@ -223,11 +233,15 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     where a tree holds a node no process names (a class made inside a function), or the program calls a host
     callback (`host_callbacks`), an object of this process its text names by place alone: no file can hold
     that program, and each reader of a file's programs takes it as one the file holds none of (`taken`), or
-    refuses it, naming why, where it must keep it (a step compiled ahead)."""
+    refuses it, naming why, where it must keep it (a step compiled ahead); a program holding hoisted constants
+    (`constants`) too, which its text takes by place alone."""
     if called := host_callbacks(lowered):
         raise Unestablished(f"the program calls {len(called)} host callbacks (`jax.pure_callback`, "
                             "`jax.debug.callback`), which no executable serializes, as JAX's persistent "
                             "cache keeps no program that calls one")
+    if held := constants(lowered):
+        raise Unestablished(f"the program runs over {len(held)} constants JAX hoisted out of it, which its "
+                            "text takes by place alone and no serialized executable holds")
     # Its trees node by node, each node's data by value as an identity states it (`dew._stated.stated`), never
     # as JAX prints them, which holds a node's data by its printed form: a checkified program's error tree
     # holds a traceback printed by its address, another in every process. A handed executable gives its
