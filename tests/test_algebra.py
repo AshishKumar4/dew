@@ -3,6 +3,10 @@ its rules applied, and the cheapest form under the cost model extracted, which c
 The rewritten programs are held to the accuracy gate against the unrewritten ones (check 1), every rule to its
 own left side, and the rewrite to one output for one input in any process."""
 
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import jax
@@ -91,3 +95,59 @@ def filled(*given):
     """Float32 operands, each a shape and its fill or its rows."""
     return tuple(jnp.full(shape, value, jnp.float32) if np.ndim(value) == 0
                  else jnp.broadcast_to(jnp.asarray(value, jnp.float32), shape) for shape, value in given)
+
+
+EXTRACTED_IN_A_PROCESS = """import dataclasses, hashlib, json
+import scipy.optimize
+from egglog import DagCostModel, EGraph, Expr, StringLike, union
+from dew.algebra import extract
+
+@dataclasses.dataclass(frozen=True, order=True)
+class Price:
+    value: float
+    def __add__(self, other):
+        return Price(self.value + other.value)
+    def levels(self):
+        return (extract.Level(added=self.value),)
+
+class Value(Expr):
+    def __init__(self, name: StringLike) -> None: ...
+    def joined(self, a: "Value", b: "Value", c: "Value") -> "Value": ...
+
+programs = []
+solve = scipy.optimize.milp
+
+def milp(cost, *, constraints, integrality, bounds, options):
+    matrix, lower, upper = constraints
+    digest = hashlib.sha256()
+    for array in (cost, matrix.data, matrix.indices, matrix.indptr, lower, upper, integrality, *bounds):
+        digest.update(memoryview(array.astype(float, copy=False).tobytes()))
+    programs.append(digest.hexdigest())
+    return solve(cost, constraints=constraints, integrality=integrality, bounds=bounds, options=options)
+
+scipy.optimize.milp = milp
+graph = EGraph()
+leaves = [Value(name) for name in "abcd"]
+for name, leaf in zip("abcd", leaves):
+    graph.register(union(leaf).with_(Value(name + "'")))
+root = leaves[0].joined(leaves[1], leaves[2], leaves[3])
+graph.register(root, union(root).with_(leaves[3].joined(leaves[2], leaves[1], leaves[0])))
+model = DagCostModel(marginal_cost=lambda _, node: Price(1.0), identity=Price(0.0))
+form, price = extract.extracted(graph, root, model)
+print(json.dumps([programs, str(form), price.value]))
+"""
+
+
+def test_an_exact_extraction_is_one_program_and_one_choice_in_every_process():
+    """The exact extractor (`extract.extracted`, the oracle's solver) states one integer program for one
+    e-graph in every process, and so takes one of its equal-priced forms in every one: its rows read each
+    node's child classes in the order the node reads them, where a set's order, its members' hashes', moved
+    with the process's (`PYTHONHASHSEED`) and HiGHS's choice among a tie with it."""
+    found = []
+    for seed in ("1", "2", "3"):
+        done = subprocess.run([sys.executable, "-c", EXTRACTED_IN_A_PROCESS], capture_output=True, text=True,
+                              check=False, env={**os.environ, "PYTHONHASHSEED": seed, "JAX_PLATFORMS": "cpu"})
+        assert done.returncode == 0, done.stderr[-3000:]
+        found.append(json.loads(done.stdout.strip().splitlines()[-1]))
+    assert found[0][0], "the extraction solved no program"
+    assert found[1] == found[0] and found[2] == found[0], found
