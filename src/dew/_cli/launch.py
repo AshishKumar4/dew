@@ -321,7 +321,8 @@ class Launch:
                 raise ValueError(f"{processes} processes do not split {first_host}'s {gpus} "
                                  "GPUs evenly; set --devices-per-process")
             devices = gpus // processes
-        if not on_gpu:
+        if not on_gpu or (self.processes_per_host is None and self.devices_per_process is None):
+            # Off GPUs, or a layout the host's count chose: a process a GPU, or one alone on a host of none.
             return processes, devices
         each = 1 if devices is None else devices
         if gpus is None:
