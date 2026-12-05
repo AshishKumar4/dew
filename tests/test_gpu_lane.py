@@ -202,7 +202,8 @@ def test_collected_prepare_groups_run_each_real_variant_node_exactly_once(ci, tm
                           "    open('ran', 'a').write('users\\n')\n"
                           "def test_cpu():\n    raise AssertionError('not a GPU prepare')\n")
     broken = "tests/test_broken_gpu.py"
-    Path(broken).write_text("import pytest\npytestmark = pytest.mark.gpu\nimport a_module_that_does_not_exist\n")
+    Path(broken).write_text("import pytest\npytestmark = pytest.mark.gpu\n"
+                            "import a_module_that_does_not_exist\n")
     mixed = ci.prepares.entries(ci, "3.12", {}, 750, "off", {})
     failed, = [e for e in mixed if e["tests"] == broken]
     out = tmp_path / "collection-red.json"
