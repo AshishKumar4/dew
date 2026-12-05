@@ -14,7 +14,7 @@ import pytest
 from certified import lane
 from generation_support import INTERPRETS, here, lowers, on_the_host
 from jax.sharding import Mesh
-from native_certificates import forward_products, kernel_gradient_products, native_dot_holds
+from native_certificates import forward_products, kernel_gradient_products, native_dot_ends
 from op_certificates import BFLOAT16, FLOAT16, FLOAT32
 from reference_error import assert_as_exact, equations, with_gradients
 
@@ -83,8 +83,10 @@ def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(sizes
     sizes = SIZES[sizes]
     x, w, dy, group = operands(sizes, dtype)
     fmt = FORMAT[dtype]
-    forward = forward_products(x[:sum(sizes)], w, sizes, fmt)
-    kernel_gradient = kernel_gradient_products(x, dy, sizes, fmt)
+    # Each product set's admitted values once (`ends`), every tile held to them: their exact sums, computed
+    # again per tile, were a fifth of the cell's sampled time.
+    forward = ends(forward_products(x[:sum(sizes)], w, sizes, fmt), fmt)
+    kernel_gradient = [ends(products, FLOAT32) for products in kernel_gradient_products(x, dy, sizes, fmt)]
     arrays = [jnp.asarray(value, dtype) for value in (x, w, dy)]
     group_sizes = jnp.asarray(sizes, jnp.int32)
     # One warpgroup a tile at two row blocks, and two (CUTLASS's cooperative schedule; a pair of
@@ -98,7 +100,7 @@ def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(sizes
         matrix = jnp.swapaxes(arrays[1], 1, 2) if transpose else arrays[1]
         got = mosaic_gpu.gmm(arrays[0], matrix, group_sizes, tiles=tiles, transpose_rhs=transpose,
                              out_dtype=dtype, multiprocessors=1, interpret=grouped_launch.INTERPRETED)
-        routed(got, group, forward, fmt, f"forward {tiles} transpose={transpose}")
+        routed(got, group, forward, f"forward {tiles} transpose={transpose}")
     gradient_tiled = (tiling.Tiles(64, 64, 64, 2, 1, family='wgmma'),
                       tiling.Tiles(64, 64, 128, 2, 1, family='wgmma'),
                       tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma'),
@@ -106,25 +108,34 @@ def test_the_hopper_grouped_matmuls_sum_each_groups_rows_as_exactly_as_xla(sizes
     for tiles in gradient_tiled[turn::2]:
         got = mosaic_gpu.tgmm(arrays[0], arrays[2], group_sizes, tiles=tiles, out_dtype=jnp.float32,
                               multiprocessors=1, interpret=grouped_launch.INTERPRETED)
-        for index, products in enumerate(kernel_gradient):
-            held(got[index], products, FLOAT32, f"kernel gradient {tiles} of group {index}")
+        for index, admitted in enumerate(kernel_gradient):
+            held(got[index], admitted, f"kernel gradient {tiles} of group {index}")
 
 
 FORMAT = {jnp.bfloat16: BFLOAT16, jnp.float16: FLOAT16, jnp.float32: FLOAT32}
 
 
-def held(got, products, out, label):
-    """Every element of `got` a value its exact `products` admit, in `out` (`native_dot_holds`), at the
-    lane's flushing (an interpreted kernel's sums are XLA's on the CPU)."""
-    found = native_dot_holds(np.asarray(got, np.float64), products, out, lane().flushes)
+def ends(products, out) -> tuple[np.ndarray, np.ndarray]:
+    """The least and greatest value in `out` each element's exact `products` admit (`native_dot_ends`), at
+    the lane's flushing (an interpreted kernel's sums are XLA's on the CPU)."""
+    return native_dot_ends(products, out, lane().flushes)
+
+
+def held(got, admitted, label):
+    """Every element of `got` a finite value within its products' `admitted` ends (`ends`), as
+    `native_dot_holds` holds a native GEMM's output."""
+    got = np.asarray(got, np.float64)
+    low, high = admitted
+    found = np.isfinite(got) & (got >= low) & (got <= high)
     assert np.all(found), f"{label}: {np.size(found) - np.count_nonzero(found)} elements past their products"
 
 
-def routed(got, group, products, out, label):
-    """A grouped product's routed rows held to their exact `products` (`held`), its unrouted rows zero."""
+def routed(got, group, admitted, label):
+    """A grouped product's routed rows held to their products' `admitted` ends (`held`), its unrouted rows
+    zero."""
     got = np.asarray(got, np.float64)
     assert not np.any(got[group < 0]), f"{label}: an unrouted row is not zero"
-    held(got[group >= 0], products, out, label)
+    held(got[group >= 0], admitted, label)
 
 
 @lowers("sm90")
@@ -477,13 +488,13 @@ def test_a_tile_of_192_columns_stages_every_column_it_writes():
     sizes = SIZES["ragged"]
     x, w, _, group = operands(sizes, jnp.bfloat16)
     wide = np.tile(w, (1, 1, 2))[..., :192]
-    forward = forward_products(x[:sum(sizes)], wide, sizes)
+    forward = ends(forward_products(x[:sum(sizes)], wide, sizes), BFLOAT16)
     for warpgroups in (1, 2):
         tiles = tiling.Tiles(128, 192, 64, 2, 1, warpgroups=warpgroups, family='wgmma')
         got = mosaic_gpu.gmm(jnp.asarray(x, jnp.bfloat16), jnp.asarray(wide, jnp.bfloat16),
                              jnp.asarray(sizes, jnp.int32), tiles=tiles, transpose_rhs=False,
                              out_dtype=jnp.bfloat16, multiprocessors=1, interpret=grouped_launch.INTERPRETED)
-        routed(got, group, forward, BFLOAT16, f"forward {tiles}")
+        routed(got, group, forward, f"forward {tiles}")
 
 
 HERE = here()
