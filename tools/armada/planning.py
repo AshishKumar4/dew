@@ -362,7 +362,7 @@ def site_classes(python: str, name: str, test: str) -> list[str]:
 
 
 def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
-                 kept: Mapping[tuple[str, str], str], timings: dict, target: float,
+                 timings: dict, target: float,
                  stops: Mapping[tuple[str, str], int] = {}, ceiling: float | None = None,
                  heavy: Container[str] = ()) -> list[dict]:
     """The plan's entries for each site of `marked` (`sites`, by its file) under `python`: a map task each
@@ -370,8 +370,8 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     `costs.slowest`), which runs its test over them alone, records their draws among its artifacts and judges
     nothing; and its judge, which runs once they all passed (armada's `after`), pools
     their draws from its inputs and reports the site's row as a run that drew every unit itself would. A site
-    whose judge's row ran green on exactly these inputs (`kept`, `reusable`) has none: a kept task reads its
-    row, and no draw runs. A map task weighs what armada measured it at, under its task's name
+    needs its map artifacts as well as its row; the row cache does not retain those artifacts, so its whole
+    graph is planned. A map task weighs what armada measured it at, under its task's name
     (`site_task`), else its setup and units as the site's map tasks of its kind that armada measured cost
     (`rate`: its first wave runs every time, so a later task its judge has not asked for since weighs what
     its seeds take), else the target: armada keeps the measures of the tasks a run named, so a site the last
@@ -392,8 +392,6 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     entries = []
     for name, held in sorted(marked.items()):
         for test in sorted(held):
-            if (name, test) in kept:
-                continue
             mark = held[test]
             rates = {weighed: ci.site_rate(python, name, test, mark, timings, weighed=weighed)
                      for weighed in (False, True)}
@@ -509,8 +507,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         # Each check-1 site its file's marks shard is a row of its own, its judge's.
         marked = {name: shards[name] for name in files if name in shards}
         rows_of = [(name, "") for name in timed if name not in groups] + [
-            (name, group) for name, cut in groups.items() for group, _ in cut] + [
-            (name, test) for name, held in marked.items() for test in held]
+            (name, group) for name, cut in groups.items() for group, _ in cut]
         missed: dict[str, int] = {}
         changed: dict[str, float] = {}
         sole: dict[str, float] = {}
@@ -524,7 +521,8 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         if impact is not None and key_impact is not None and common is not None:
             key_impact[python] = {**impact, "declared": ci.run_keys.SHARED_PARTS[common]}
         if reach is not None:  # reach.py's: the rows and those kept (None off "on")
-            reach[python] = (rows_of, found if cache == "on" else None)
+            sites = [(name, test) for name, held in marked.items() for test in held]
+            reach[python] = (rows_of + sites, found if cache == "on" else None)
         print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}; of those, looked up "
               f"in kept tasks as an execution limit alone changed: {len(candidates)}", file=sys.stderr)
         # Those candidates are kept tasks' lookups (`run_keys.limit_candidates`), keyed on their tasks' own.
@@ -537,15 +535,9 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                 ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
                 print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
                       + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
-        # A lookup a row, in seconds: a kept task's weight is its container's start and those lookups. A
-        # check-1 site's kept rows are packed apart from the rest, each such task marked `site`: on a lookup's
-        # miss it runs its site's judge, which only the executor holding the site's maps may run (the train
-        # CI's split).
-        sited = {(name, test) for name, held in marked.items() for test in held}
+        # A kept task reads ordinary rows only. A judge's verdict alone never replaces its map results.
         tasks: list[tuple[list[tuple[str, str]], float]] = [
-            (held, float(len(held))) for kept in ({row: at for row, at in found.items() if row not in sited},
-                                                  {row: at for row, at in found.items() if row in sited})
-            for held in ci.kept_tasks(python, kept, target)]
+            (held, float(len(held))) for held in ci.kept_tasks(python, found, target)]
         tasks += [([(name, "")], target) for name, seconds in timed.items()
                   if seconds is None and (name, "") not in found]
         tasks += [([(name, group)], weight) for name, cut in groups.items() for group, weight in cut
@@ -561,14 +553,12 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                             "split": alone,
                             "rows": [ci.row(python, name, group) for name, group in held_rows],
                             "weight": weight,
-                            **({"site": True} if any(each in sited for each in held_rows) else {}),
                             **stamped})
         # The sites to run whose judge last stopped past its first look draw to that look at once
         # (`stopped_sites`).
-        stops = ci.stopped_sites(python, [(name, test) for name, held in marked.items() for test in held
-                                          if (name, test) not in found])
+        stops = ci.stopped_sites(python, [(name, test) for name, held in marked.items() for test in held])
         entries += [{**entry, **stamped}
-                    for entry in ci.site_entries(python, marked, found, timings, target, stops, budget,
+                    for entry in ci.site_entries(python, marked, timings, target, stops, budget,
                                                  heavy)]
         # The GPU tier's files prepared dry on the floor Python's CPU (`prepare_entries`), beside its rows,
         # apart from what reach and the census read, each task on a `PREPARE_SIZE` container.

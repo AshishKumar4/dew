@@ -410,8 +410,10 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
     grade leaves it green, its writes within `publish_by` where one is given (`tested`)."""
     began = time.monotonic()
     named: dict[str, tuple[str, str]] = {}
-    rows = ([] if cache == "off" or (site is not None and site["start"] is not None)
+    rows = ([] if cache == "off" or site is not None and not site["inline"]
             else ci.reused_rows(python, tests, group, common, network, kept, named, reading))
+    if site is not None and site["inline"]:
+        rows = [row for row in rows if row.get("inline")]  # an inline observation owns its draws too
     tests = [name for name in tests if ci.row(python, name, group) not in {found["name"] for found in rows}]
     if kept and afford:
         tests, stale_rows = ci.afforded(python, tests, group, kept, deadline - (time.monotonic() - began))

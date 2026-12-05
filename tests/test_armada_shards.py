@@ -1147,38 +1147,24 @@ def run_cached(ci, tmp_path: Path, monkeypatch, cache_worker, site: str, later: 
             assert entry_task(ci, monkeypatch, entry, out, inputs=inputs) == 0
 
 
-def replanned_once_its_draws_change(ci, tmp_path: Path) -> list[dict]:
-    """The site's file kept whole by the plan after its cached run, its site among it, none of its tasks
-    run; then, a module only its draws ran (src/draws.py) changed, its site planned again and the file's
-    own row kept: the entries the plan then runs."""
-    kept, ran = planned_now(ci)
-    assert kept == {("tests/test_site.py", ""), ("tests/test_site.py", "test_site")} and ran == []
-    (tmp_path / "src/draws.py").write_text(DRAWS.replace("' '", "','"))
-    kept, ran = planned_now(ci)
-    assert kept == {("tests/test_site.py", "")}
-    return ran
-
-
-def planned_now(ci) -> tuple[set[tuple[str, str]], list[dict]]:
-    """The rows the plan keeps, and the entries it runs, each holding a row no kept task reads."""
-    entries = list(planned(ci).values())
-    kept = {held for entry in entries for held in ci.kept_of(entry["tests"].split())[1]}
-    return kept, [entry for entry in entries if ci.session.KEPT_AT not in entry["tests"]]
-
-
-def test_a_judge_after_a_cut_finer_than_declared_is_kept_on_what_its_map_tasks_drew(
-        ci, tmp_path, monkeypatch, cache_worker):
-    """A site cut finer than its mark declares (its measured rate past two targets, `cut_draws`) is judged
-    over the map tasks that ran, and its judge keys on their inputs whatever their spans, so it is kept whole
-    as a judge after its declared cut is, and a module only its draws ran, changed, plans it again (the review
-    of row 4376: a judge read its declared cut's map tasks alone, found none, and kept no key)."""
+def test_a_cached_judge_cannot_replace_or_hide_its_current_map_graph(ci, tmp_path, monkeypatch, cache_worker):
     first = ci.site_task("3.12", "tests/test_site.py", "test_site", (0, 4))
-    run_cached(ci, tmp_path, monkeypatch, cache_worker, SITE, later=True, target=30.0,
+    run_cached(ci, tmp_path, monkeypatch, cache_worker, SITE, later=True, target=30,
                timings={"rows": {first: 160.0}})
-    # 40 s a seed: 1 a task within two targets' 60 s, 20 map tasks where the declared cut makes 3.
     assert runs(tmp_path) == [1, 20, 1]
-    ran = replanned_once_its_draws_change(ci, tmp_path)
-    assert {ci.invocation.SITE.fullmatch(entry["split"])["test"] for entry in ran} == {"test_site"}
+    entries = list(planned(ci).values())
+    kept = {key for entry in entries for key in ci.kept_of(entry["tests"].split())[1]}
+    assert kept == {("tests/test_site.py", "")}
+    judge, = [entry for entry in entries if entry.get("after")]
+    maps = {entry["name"] for entry in entries if ".draws-" in entry["split"]}
+    assert maps and set(judge["after"]) == maps
+    # A green from the earlier maps may not satisfy a judge whose current input set is empty.
+    empty = tmp_path / ".verdict/empty"
+    empty.mkdir()
+    out = tmp_path / ".verdict/verdict.json"
+    assert entry_task(ci, monkeypatch, judge, out, inputs=empty) != 0
+    failed, = json.loads(out.read_bytes())["rows"]
+    assert failed["exitCode"] != 0 and not failed.get("cached")
 
 
 def test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorded(ci):
