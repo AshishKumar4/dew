@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Callable, Collection, Container, Mapping, Sequence
 from pathlib import Path
@@ -397,42 +398,57 @@ def baselines_asked() -> bool:
     return (given := os.environ.get(BASELINES)) is not None and given == head_commit()
 
 
-def baselines(python: str, rows: list[dict], held: str, until: float | None = None, *,
-              asked: bool = False) -> set[str]:
-    """Each green dry prepare's row of `rows` on class `held` given its baseline at this commit (`baselined`),
-    within `until` where one is given: the rows whose baseline the store did not take, which stand stale
-    (`ci.unbaselined`). Without the store, none where a run's records are its own (they write no baseline
-    either); every one due where its baselines were `asked` of it (`BASELINES`): a pass told to write them
-    that cannot leaves no row green without its baseline."""
-    token = os.environ.get("DEW_XLA_CACHE_TOKEN")
-    if not token or "DEW_XLA_CACHE_URL" not in os.environ:
-        return {row_["name"] for row_ in rows if due(row_)} if asked else set()
-    return {row_["name"] for row_ in rows if not baselined(python, row_["name"], held, token, row_, until)}
+def baselines(python: str, rows: list[dict], held: str) -> set[str]:
+    """Rows whose required baseline could not be sealed into the task's durable result outbox."""
+    return {r["name"] for r in rows if not baselined(python, r["name"], held, r)}
 
 
 def due(ran: Mapping) -> bool:
-    """Whether a row owes its commit a baseline: a green dry prepare's (`baselined`)."""
+    """Whether this green dry prepare owes its commit a baseline."""
     return ran.get("exitCode") == 0 and "unprepared" in ran
 
 
-def baselined(python: str, place: str, held: str, token: str, ran: Mapping,
-              until: float | None = None) -> bool:
-    """Whether a dry prepare's green row (`ran`) on class `held` has this commit's baseline (`baseline_key`)
-    written now, tried once within `until` where one is given, or none is due; a green row with none stands
-    stale (`unbaselined`)."""
-    if (commit := head_commit()) is None or not due(ran):
+def baselined(python: str, place: str, held: str, ran: Mapping, *, green: str | None = None) -> bool:
+    """Seal a prepare's exact baseline; the agent must publish and read it back before grading this task."""
+    if not due(ran) or (commit := head_commit()) is None:
         return True
-    # Its cells by their fields too where the row keeps them (`prepares.cells_of` reads them so).
-    kept = {"unprepared": ran["unprepared"],
-            **({"unprepared_cells": ran["unprepared_cells"]} if "unprepared_cells" in ran else {})}
-    return written(baseline_key(commit, python, place, held), token, json.dumps(kept).encode(), tries=1,
-                   until=until)
+    artifacts = os.environ.get("ARMADA_ARTIFACTS")
+    owned = os.environ.get("DEW_REQUIRED_OUTBOX_STORE")
+    if not artifacts or not owned or owned != os.environ.get("DEW_XLA_CACHE_URL"):
+        return False
+    key = baseline_key(commit, python, place, held)
+    baseline = {"unprepared": ran["unprepared"],
+                **({"unprepared_cells": ran["unprepared_cells"]} if "unprepared_cells" in ran else {})}
+    request = {"key": key, "baseline": baseline, **({"green": green} if green is not None else {})}
+    directory = Path(artifacts) / "required-baselines"
+    try:
+        directory.mkdir(exist_ok=True)
+        target = directory / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".new-", delete=False) as tmp:
+            staged = Path(tmp.name)
+            try:
+                tmp.write(json.dumps(request, separators=(",", ":")).encode())
+                tmp.flush()
+                os.fchmod(tmp.fileno(), 0o644)
+                os.fsync(tmp.fileno())
+                os.replace(staged, target)
+            finally:
+                staged.unlink(missing_ok=True)
+        for parent in (directory, directory.parent):
+            fd = os.open(parent, os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except OSError as error:
+        print(f"could not seal required baseline for {place}: {error}", file=sys.stderr)
+        return False
+    return True
 
 
 def named_at_commit(python: str, place: str, held: str, key: str, token: str,
                     until: float | None = None) -> None:
-    """Row `place`'s green run of `key` on class `held` named this commit's own (`main_key`), tried once; a
-    dry prepare's only once its baseline is written (`baselined`), so a name alone is a baseline lost."""
+    """Name an ordinary green result. A prepare's pointer is published by its required outbox instead."""
     if (commit := head_commit()) is not None:
         written(main_key(commit, python, place, held), token, json.dumps({"key": key}).encode(), tries=1,
                 until=until)
@@ -688,7 +704,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     # Each green dry prepare's baseline first, whatever of its admission to reuse below (record, key,
     # epoch): a row is named the commit's own only once its baseline is written (`named_at_commit`).
     held = device_class(network)
-    unnamed = baselines(python, rows, held, until)
+    unnamed = baselines(python, rows, held)
     # Each file's record in the process's log (followed.py's `recorded`): none for a file it never reached.
     executed = followed.recorded(log)
     if opened is not None:
@@ -778,7 +794,11 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
             if ran_on is not None:
                 written(green_key(python, row_["name"], held, ran_on), token, body, until=until)
             if key is not None and row_["name"] not in unnamed:
-                named_at_commit(python, row_["name"], held, key, token, until)
+                if due(row_):
+                    if not baselined(python, row_["name"], held, row_, green=key):
+                        unnamed.add(row_["name"])
+                else:
+                    named_at_commit(python, row_["name"], held, key, token, until)
     return unnamed
 
 
