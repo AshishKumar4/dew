@@ -15,7 +15,7 @@ from typing import ClassVar, TypeGuard
 
 import tokamax
 
-from dew import _cache, _code
+from dew import _cache, _code, _facts
 from dew._facts import Held
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import report, resources
@@ -58,8 +58,14 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
     key = _derivation_key(derive, op, ba, inputs, contexts)
     if key is not None and (stored := tuning.stored_choice(target.generation, key)) is not None:
         return stored[0]
-    config = derive(op, ba, target)
-    if key is not None:
+    with _facts.recording() as reads:
+        config = derive(op, ba, target)
+    # Kept only where its key states every fact it read: none, or its own launch's refusals
+    # (`report.refusals_of`, keyed); another fact's answer (another launch's refusals, a wheel's presence)
+    # would hold it where that answer no longer does.
+    own = (f"{report.refusals_of.__module__}.{report.refusals_of.__qualname__}",
+           _facts.stated(((inputs[0],), {})))
+    if key is not None and all(read == own for read in reads):
         tuning.store_choice(target.generation, key, (config,))
     return config
 
