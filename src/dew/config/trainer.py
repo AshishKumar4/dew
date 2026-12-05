@@ -130,16 +130,27 @@ class Diagnostics:
 
 
 @dataclasses.dataclass(frozen=True)
+class Located:
+    """Where `dew train` found the run `name` under `checkpoint_dir` as its record names them: `directory`,
+    which its record was read from (`RunConfig.found`). A trainer renamed or rooted elsewhere since, a fork,
+    is not there (`TrainerConfig.directory`)."""
+
+    name: str
+    checkpoint_dir: str
+    directory: str
+
+
+@dataclasses.dataclass(frozen=True)
 class TrainerConfig:
     """Holds the run length, checkpointing, sharding and run tracking."""
 
     name: str | None = None
     checkpoint_dir: str = "./checkpoints"
-    location: str | None = None
-    """The directory the run lives in, its checkpoints and record, in place of `name` under `checkpoint_dir`:
-    `dew train`'s the one its record was read from where that holds a step of the run (`RunConfig.found`),
-    so a run moved or copied whole resumes there (row 15382). Where its launch found it, never its saved
-    record's (`saved`)."""
+    location: Annotated[Located | None, tyro.conf.Suppress] = None
+    """Where the run lives, its checkpoints and record, in place of `name` under `checkpoint_dir` (`Located`):
+    `dew train`'s the directory its record was read from where that holds a step of the run
+    (`RunConfig.found`), so a run moved or copied whole resumes there (row 15382). Where its launch found
+    it, never its saved record's (`saved`)."""
     keep: Keep = dataclasses.field(default_factory=Keep)
     """Which checkpoints the run keeps besides its best (`Keep`): its latest, `--trainer.keep.latest 2`, every
     so many steps, `--trainer.keep.every 1000`, or at a wall-time spacing, `--trainer.keep.interval 1h`."""
@@ -387,8 +398,9 @@ class TrainerConfig:
     def directory(self, name: str) -> str:
         """The directory of the run `name`'s checkpoints and record: where this run lives (`location`) for its
         own name, else in `checkpoint_dir`."""
-        if self.location is not None and name == self.name:
-            return self.location
+        found = self.location
+        if found is not None and (name, self.checkpoint_dir) == (found.name, found.checkpoint_dir):
+            return found.directory
         return os.path.join(self.checkpoint_dir, name)
 
     def saved(self) -> Self:
