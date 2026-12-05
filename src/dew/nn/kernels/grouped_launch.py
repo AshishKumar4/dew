@@ -91,11 +91,25 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
     __call__ = tuning.one_call(base.Template.__call__)
 
     def bind(self, *args, **kwargs):
-        """tokamax's binding, its hooks stating the dtypes a kernel traces them at where the call left them
-        unstated (a launch called itself): the prologue's at the tokens' and its side operands' dtypes, the
-        epilogue's at the fp32 accumulator's and its side operands', as `templates.gemm` states them, so
-        every bound launch's hooks key alike (`traced`)."""
-        ba = super().bind(*args, **kwargs)
+        """tokamax's binding, its hooks stating the dtypes a kernel traces them at (`_hooks_stated`), and the
+        sums a call leaves to its launch (`exact_sums` None, `grouped_matmul.gmm_call`) its launch's
+        (`sums_exactly`), so every bound launch keys, derives and runs one statement of them."""
+        ba = self._hooks_stated(super().bind(*args, **kwargs))
+        if 'exact_sums' in ba.arguments and ba.arguments['exact_sums'] is None:
+            return type(ba)(ba.op, {**ba.arguments, 'exact_sums': self.sums_exactly(ba)})
+        return ba
+
+    def sums_exactly(self, ba) -> bool:
+        """Whether the launch sums exactly a call that leaves its sums to it: never, unless it states
+        otherwise (`grouped_mosaic._Mosaic`)."""
+        del ba
+        return False
+
+    def _hooks_stated(self, ba):
+        """`ba`, its hooks stating the dtypes a kernel traces them at where the call left them unstated (a
+        launch called itself): the prologue's at the tokens' and its side operands' dtypes, the epilogue's at
+        the fp32 accumulator's and its side operands', as `templates.gemm` states them, so every bound
+        launch's hooks key alike (`traced`)."""
         hooks = ba.arguments.get('hooks', NO_HOOKS)
         if not isinstance(hooks, Hooks):  # a stored launch's, already keyed (`traced`)
             return ba

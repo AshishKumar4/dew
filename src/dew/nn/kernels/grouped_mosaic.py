@@ -531,6 +531,26 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         walk = self._priced(ba, tile, target)
         return math.inf if walk is None else walk.seconds(tile.splits)
 
+    def sums_exactly(self, ba) -> bool:
+        """Whether a call that leaves its sums to the launch (an fp32 output at the default precision,
+        `grouped_matmul.gmm_call`) sums exactly: on a part where a paired A/B measured its exactly summed
+        walks (`GpuTarget.summed_walks`), wherever its exactly summed walk at its derived tile prices no
+        slower than its tensor-core sums' walk at theirs (`_walk_seconds`, each step as its family issues it,
+        `mosaic.Issuer.serial_sums`). Exact sums cost such a call nothing and bring its fp32 sums within
+        check 1 of XLA's, whose ragged product sums each group apart (row 15359: a GH200's six-group
+        forward at 128 x 128, 1.945x XLA's error at tensor-core sums). A call given its tile (a config, a
+        pin) sums so where that tile runs its exact sums, as given."""
+        target = self.launch_target()
+        if not target.summed_walks:
+            return False
+        exact, plain = (type(ba)(ba.op, {**ba.arguments, 'exact_sums': summed}) for summed in (True, False))
+        summed, tensor = self.derived(exact, target), self.derived(plain, target)
+        if (summed is None or tensor is None
+                or self._walk_seconds(exact, summed, target) > self._walk_seconds(plain, tensor, target)):
+            return False
+        given = self.pinned(exact) if self.config is None else self.completed(exact, self.config)
+        return given is None or (isinstance(given, tiling.Tiles) and self.legal(exact, given, target))
+
     def completed(self, ba, config):
         from .templates.gemm import producers
         if not isinstance(config, tiling.Tiles):
@@ -1365,7 +1385,9 @@ class MosaicGmm(_Mosaic):
                            step_seconds=pricing.step_seconds(unswapped, target, itemsizes, decoded,
                                                              issued=ba.arguments['tokens'].dtype),
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
-                           partial_bytes=self._slice_bytes(ba, tile, target))
+                           partial_bytes=self._slice_bytes(ba, tile, target),
+                           serial=pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums')
+                           else 0.0)
 
     def _slice_bytes(self, ba, config: tiling.Tiles, target) -> int:
         """One depth slice's fp32 partials as a split launch at `config` declares them
@@ -1840,7 +1862,9 @@ class MosaicTgmm(_Mosaic):
                            itemsizes=itemsizes, multiprocessors=_multiprocessors(target),
                            step_seconds=pricing.step_seconds(tile, target, itemsizes, issued=tokens.dtype),
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
-                           partial_bytes=self._slice_bytes(ba, tile, target))
+                           partial_bytes=self._slice_bytes(ba, tile, target),
+                           serial=pricing.summed_seconds(tile, target) if ba.arguments.get('exact_sums')
+                           else 0.0)
 
     def _partials(self, ba):
         """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_gpu.tgmm`): each slice a group
