@@ -108,3 +108,29 @@ assert int(jax.jit(lambda x: x + 1)(1)) == 2
                          timeout=120)
     assert ran.returncode == 0, ran.stderr
     assert sum(str(home) in line for line in ran.stderr.splitlines()) == 1, ran.stderr
+
+
+def test_a_lone_process_admits_its_cache_with_its_backend_unopened(tmp_path):
+    """A process alone, named no cache directory, admits the default one without opening its backend, so
+    XLA reads the autotuner's flags the cache sets as the backend opens (the review of row 15388: its
+    admission's pool round opened the backend first, and every restart measured its picks again)."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    program = """import jax
+from jax._src import xla_bridge
+from dew._cache import persist_compilations
+persist_compilations()
+assert jax.config.jax_compilation_cache_dir is not None
+assert not xla_bridge.backends_are_initialized()
+"""
+    paths = (Path(__file__).parents[1] / "src", Path(__file__).parent)
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "JAX_ENABLE_COMPILATION_CACHE": "true",
+           "XDG_CACHE_HOME": str(tmp_path / "home"), "PYTHONPATH": os.pathsep.join(map(str, paths))}
+    for variable in ("JAX_COMPILATION_CACHE_DIR", "DEW_XLA_CACHE_ROOT"):
+        env.pop(variable, None)
+    ran = subprocess.run([sys.executable, "-c", program], env=env, capture_output=True, text=True,
+                         timeout=120)
+    assert ran.returncode == 0, ran.stderr
