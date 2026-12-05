@@ -9,6 +9,7 @@ import sys
 import types
 from pathlib import Path
 
+import psutil
 import pytest
 
 from dew import _pool
@@ -61,7 +62,7 @@ def test_processes_pinned_to_overlapping_cpus_size_for_their_share_of_each(tmp_p
     assert int(ran.stdout.split()[-1]) == 2
 
 
-def test_processes_under_one_limited_parent_share_it(tmp_path):
+def test_processes_under_one_limited_parent_share_it(tmp_path, monkeypatch):
     """Two processes in cgroups of their own under one parent of four CPUs and 8 GiB each size for half the
     parent's, though each child's own limits are looser, three CPUs and 6 GiB (row 15385: each sized for the
     whole of what they shared, together overcommitting it)."""
@@ -73,12 +74,31 @@ def test_processes_under_one_limited_parent_share_it(tmp_path):
         (group / "memory.current").write_text("0\n")
     membership = tmp_path / "cgroup"
     membership.write_text("0::/pod/a\n")
-    mine = _pool.sharing_key(tmp_path, membership)
-    theirs = {**mine, "levels": sorted([str(parent), str(parent / "b")])}
+    # Eight CPUs allowed and 64 GiB free, past both limits, so each bound is the parent's half.
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: types.SimpleNamespace(available=64 * 2**30))
+    mine = {**_pool.sharing_key(tmp_path, membership), "allowed": list(range(8))}
+    theirs = {**mine, "levels": sorted([_pool.level_identity(parent), _pool.level_identity(parent / "b")])}
     share = _pool.shared_by(mine, [mine, theirs])
-    assert share.bound == {str(parent): 2, str(parent / "a"): 1}
+    assert share.bound == {_pool.level_identity(parent): 2, _pool.level_identity(parent / "a"): 1}
     host = Host.current(tmp_path, membership, share=share)
-    assert host.cpus <= 2 and host.memory <= 4 * 2**30
+    assert (host.cpus, host.memory) == (2, 4 * 2**30)
+
+
+def test_processes_seeing_one_limited_level_at_paths_of_their_own_share_it(tmp_path, monkeypatch):
+    """Two processes that see one limited cgroup level at paths of their own (a container's namespace seeing
+    its pod's at its root, the host at the pod's path) share it, each sized for half its four CPUs (the
+    review of row 15385: levels named by path counted one cgroup as two, each process sized for all four)."""
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: types.SimpleNamespace(available=64 * 2**30))
+    pod = tmp_path / "host" / "pod"
+    pod.mkdir(parents=True)
+    (pod / "cpu.max").write_text("400000 100000\n")
+    (tmp_path / "container").symlink_to(pod)
+    membership = tmp_path / "cgroup"
+    membership.write_text("0::/\n")
+    host = {**_pool.sharing_key(pod, membership), "allowed": list(range(8))}
+    container = {**_pool.sharing_key(tmp_path / "container", membership), "allowed": list(range(8, 16))}
+    share = _pool.shared_by(host, [host, container])
+    assert Host.current(pod, membership, share=share).cpus == 2
 
 
 @pytest.fixture

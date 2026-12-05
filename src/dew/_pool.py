@@ -258,15 +258,15 @@ pid and its reader's after it, which its launcher asks for them (`dew._cli.launc
 @dataclasses.dataclass(frozen=True)
 class HostShare:
     """This process's share of its host among its pool's processes there (its kernel's boot), as they stood
-    when it joined (`share_host`): `cpus`, its share of the CPUs it is allowed, each over the processes on
-    its host allowed that CPU (None where it joined no pool, or its OS keeps no affinity: the CPUs it is
-    allowed over `processes`); `processes`, its pool's processes on its host, among which the host's memory
-    is shared; and `bound`, each cgroup level that bounds it (a CPU quota's or a memory limit's, by its
-    path) and how many of those processes it bounds, among which its quota or its limit is shared. A host
-    is sized for this share (`dew.data.dataset.Host.current`): eight processes of a node each sized its
-    loading workers for the whole node, about 1,670 workers, and the node ran 1.7 TB out of memory
-    (2026-12-02); processes pinned to overlapping CPUs, or under one limited parent through cgroups of their
-    own, each sized for the whole of what they share (row 15385)."""
+    when it joined (`share_host`): `cpus`, its share of the CPUs it is allowed, each over the processes on its
+    host allowed that CPU (None where it joined no pool, or its OS keeps no affinity: the CPUs it is allowed
+    over `processes`); `processes`, its pool's processes on its host, among which the host's memory is shared;
+    and `bound`, each cgroup level that bounds it (a CPU quota's or a memory limit's, by its `level_identity`)
+    and how many of those processes it bounds, among which its quota or its limit is shared. A host is sized
+    for this share (`dew.data.dataset.Host.current`): eight processes of a node each sized its loading workers
+    for the whole node, about 1,670 workers, and the node ran 1.7 TB out of memory (2026-12-02); processes
+    pinned to overlapping CPUs, or under one limited parent through cgroups of their own, each sized for the
+    whole of what they share (row 15385)."""
 
     cpus: float | None = None
     processes: int = 1
@@ -286,9 +286,18 @@ def sharing_key(root: Path = cgroups.ROOT, membership: Path = cgroups.MEMBERSHIP
     host = boot.read_text().strip() if boot.is_file() else socket.gethostname()
     allowed = sorted(os.sched_getaffinity(0)) if sys.platform.startswith("linux") else None
     group = cgroups.own(root, membership)
-    quotas = [str(level) for level in cgroups.levels(group, root) if cgroups.cpus(level) is not None]
-    limits = [str(level) for level, _ in cgroups.memory_limits(root, membership)]
+    quotas = [level_identity(level) for level in cgroups.levels(group, root)
+              if cgroups.cpus(level) is not None]
+    limits = [level_identity(level) for level, _ in cgroups.memory_limits(root, membership)]
     return {"host": host, "allowed": allowed, "levels": sorted({*quotas, *limits})}
+
+
+def level_identity(level: Path) -> str:
+    """A cgroup level as every process on its host names it: its directory's device and inode, which a
+    process in a cgroup namespace of its own, seeing its level at another path (/sys/fs/cgroup), shares with
+    the others (the review of row 15385: two namespaces' own quotas at one path were counted as one)."""
+    held = os.stat(level)
+    return f"{held.st_dev}:{held.st_ino}"
 
 
 def shared_by(mine: Mapping, every: Sequence[Mapping]) -> HostShare:

@@ -5,11 +5,13 @@ import dataclasses
 import itertools
 import json
 import threading
+import time
 
 from dew.data import Files, Loading, Memory, mix
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import Configured, Pipeline
+from dew.data.sources.concatenate import Concatenate
 
 SCHEMAS_READ: list[str] = []
 """Each store whose files' schema a `SchemaCounted` read, by its URL."""
@@ -153,3 +155,34 @@ def test_a_position_saved_under_plan_16_of_a_store_stating_lengths_resumes_under
         assert read(resumed, 2) == [4, 5, 6, 7]
     finally:
         resumed.close()
+
+
+@dataclasses.dataclass(frozen=True)
+class Counted(Memory):
+    """Records whose memory reads count how many run at once (`reading`), the most in `most`."""
+
+    reading: list = dataclasses.field(default_factory=lambda: [0], compare=False)
+    most: list = dataclasses.field(default_factory=lambda: [0], compare=False)
+
+    def records(self, read):
+        if read != "memory":
+            return super().records(read)
+        self.reading[0] += 1
+        self.most[0] = max(self.most[0], self.reading[0])
+        try:
+            time.sleep(0.5)
+            return super().records(read)
+        finally:
+            self.reading[0] -= 1
+
+
+def test_two_concatenations_sharing_a_store_measured_whole_read_it_one_at_a_time():
+    """A memory read compiling a mix of the held-out parts of two concatenations sharing a store (A + B and
+    A + C) measures each whole, reading the shared store one read at a time, where reads of other stores run
+    beside each other (the review of row 15391: grouped by each concatenation, the two read A at once)."""
+    shared = Counted([{"x": index} for index in range(6)], identity="a")
+    parts = [Pipeline(Concatenate((shared, Memory([{"x": 10 + index} for index in range(6)], identity=name))))
+             .holdout(records=2)[0] for name in ("b", "c")]
+    pipeline = mix(parts, seed=0).map(Configured(shifted, needs=("widest",), measures=Widest())).batch(2)
+    compile(pipeline, read="memory", loading=Loading(workers=0))
+    assert shared.most[0] == 1
