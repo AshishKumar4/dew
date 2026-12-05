@@ -323,7 +323,8 @@ def test_a_loader_starts_grains_workers_in_a_program_that_never_parsed_abseils_f
     starts them: the loader marks the flags parsed as it starts its workers (row 15457's review: a four-host
     gang's every rank stopped at UnparsedFlagAccessError once `import dew` no longer parsed them)."""
     env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)}
-    ran = subprocess.run([sys.executable, "-c", WORKERS], env=env, capture_output=True, text=True, timeout=300)
+    ran = subprocess.run([sys.executable, "-c", WORKERS], env=env, capture_output=True, text=True,
+                         timeout=300)
     assert ran.returncode == 0, ran.stderr[-3000:]
     batch, parsed = json.loads(ran.stdout.splitlines()[-1])
     assert len(batch) == 4 and parsed
