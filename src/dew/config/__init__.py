@@ -597,14 +597,12 @@ def _holds(config: "RunConfig", path: str) -> bool:
     return True
 
 
-def _resolves_to(path: str, given: JSON, held: JSON) -> bool:
+def _resolves_to(path: str, given: str, held: str) -> bool:
     """Whether the source pin `given` at `path` is one the record's `held` resolved at the run's start (a
     `revision`'s, or a source's whole reference): a revision that names no commit (a branch or a tag,
     `names_commit`), or the reference `held` names under such a revision or none."""
     from dew.interop.sources import SourceReference, names_commit
 
-    if not isinstance(given, str) or not isinstance(held, str):
-        return False
     if path.endswith("revision"):
         return not names_commit(given)
     asked, pinned = SourceReference.parse(given), SourceReference.parse(held)
@@ -1417,8 +1415,8 @@ class RunConfig:
         resolved = {}
         for path in paths:
             given, held = _recorded_at(self, path), _recorded_at(self, path, copy.deepcopy(recorded))
-            if (given is None or (path.endswith("step") and not isinstance(given, int))
-                    or _resolves_to(path, given, held)):
+            named = isinstance(given, str) and isinstance(held, str) and _resolves_to(path, given, held)
+            if given is None or (path.endswith("step") and not isinstance(given, int)) or named:
                 resolved[path] = held
         return self.override(resolved) if resolved else self
 
