@@ -1216,8 +1216,8 @@ def _attention_taken(attend: Callable, operands: Sequence[jcore.Var], options: H
     (`attention_kernels.keeps_reference_rows` of the call's `rows`: whether it hides keys, fills a wholly
     hidden row, or adds a bias; a row of no mass NaN, row 14116), asked once by what it reads (`_TAKEN`): its
     operands' shapes and dtypes, the call's `options` and the context its kernels are chosen in
-    (`fusion.choice_context`), each operand's type its placement too, under which its call is traced (`meshed`).
-    """
+    (`fusion.choice_context`), each operand's type its placement too, under which its call is traced
+    (`meshed`)."""
     key = (tuple(typed(var) for var in operands), options, fusion.choice_context())
     return _cache.holding(_TAKEN, key, lambda: _traced_taken(attend, operands, rows), fusion.DECISIONS_HELD)
 
