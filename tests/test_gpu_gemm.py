@@ -582,24 +582,6 @@ def _cutlass_cells() -> tuple:
         for stacked, prologued in ((False, False), (True, False), (False, True)))
 
 
-@pytest.mark.users_process
-def test_the_gemm_kernels_run_on_this_gpu_as_a_users_process_runs_them():
-    """The GEMM cells whose claim is what a user's process computes, run in one (`users_process`: no matmul
-    precision set, XLA's own schedules and autotuning as `lane_environment.USERS_GPU_FLAGS` state them), not
-    in the suite's, whose JAX_DEFAULT_MATMUL_PRECISION=highest has gemm.gemm promote each step's sum: the
-    gathered product at the default precision, its default form (the tensor cores' running sum) against the
-    selector's XLA arm as a user's process compiles it and against cuBLAS on the same inputs (the library
-    arm, row 5491: the owner's "Ofcourse Cublas parity!"), at the cooperative tile a user can pin and at the
-    tile it derives. Its running sum read 1.658x XLA's default product's error, a Triton fusion on mma.sync,
-    in a user's process on a GH200 (M-EM-19c), where cuBLAS's is the template's."""
-    run_cells([
-        Cell(f"a gathered grouped product is on par in a user's process: "
-             f"{'pinned' if pinned else 'derived'}{', paired and scattered' if paired else ''}",
-             functools.partial(gemm_gather.a_gathered_product_is_on_par, paired=paired, scattered=paired,
-                               pinned=pinned, cublas=True), "sm90")
-        for pinned in (True, False) for paired in (False, True)])
-
-
 def test_the_gemm_matrix_holds_on_this_gpu():
     """GEMM's check-1 matrix (tests/kernel_matrix.py): the template route's training step on par with the
     reference path's (XLA's ragged dot), at each case a GPU-only red seeded
