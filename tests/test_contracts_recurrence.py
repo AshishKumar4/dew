@@ -295,9 +295,10 @@ def assert_template_contract(edge: str, taken: str, seeds: int | None = None) ->
 SIZED_SEEDS = 8
 """The draws each normal-edge drawn contract here declares for its orders' check 1 on the training mesh
 (`contract_support._on_a_mesh`), the count `seeds_for` sized for every one of its orders under a
-qualification (DEW_CHECK1_QUALIFY at b7bffc581a0), one sequence's second jvps of the chunked delta rule
-twice it: undeclared, each run sized them again, the pilot draws and their confirming block two thirds of
-the draws its interpreted kernels evaluated."""
+qualification (DEW_CHECK1_QUALIFY at b7bffc581a0, the delta rule ports' two heads at 2145e67b957), one
+sequence's second jvps of the chunked delta rule twice it, the wkv4 scan's by order set (`WKV4_SEEDS`):
+undeclared, each run sized them again, the pilot draws and their confirming block two thirds of the draws
+its interpreted kernels evaluated."""
 
 
 EDGES_BEYOND = [edge for edge in EDGES if edge != "normal"]
@@ -931,7 +932,7 @@ def test_the_delta_rule_ports_hold_their_orders(per_key, edge, taken):
 
     assert_drawn_contract(jax.jit(ported), draw, EDGES[edge],
                           f"the {'kda' if per_key else 'gdn'} port {edge}", truth_fn=jax.jit(recurrent),
-                          plain_fn=jax.jit(recurrent), taking=ORDER_SETS[taken])
+                          plain_fn=jax.jit(recurrent), taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
 @pytest.mark.parametrize("edge", EDGES)
