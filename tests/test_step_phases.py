@@ -658,18 +658,20 @@ def test_a_position_main_saved_under_plan_14_resumes_as_it_was_read(saved):
     assert restored == stopped and stopped
 
 
-def test_a_position_main_saved_under_plan_14_resumed_and_saved_again_resumes_again():
-    """A position main saved under plan 14 past its first phase, resumed, read a step on and saved again:
-    the position it writes names its finished phase as this Dew describes it, the rule its phase's reader
-    writes its plan by, so a second resume from it reads what the read never stopped reads."""
+def test_a_position_main_saved_under_plan_15_resumed_and_saved_again_resumes_again():
+    """A position main saved under plan 15 past the first of two phases, that phase's rows through a step
+    whose field no repr shows (`hidden_step.Hidden`), which plan 15 did not describe and this Dew does:
+    resumed, read a step on and saved again, the position names the finished phase as this Dew describes it,
+    the rule its phase's reader writes its plan by, so a second resume from it reads what the read never
+    stopped reads (it named the phase as plan 15 did, which the second resume refused)."""
     from saved_positions_support import SAVED
 
-    loader, steps = SAVED["step_phases_later"]
+    loader, steps = SAVED["hidden_phases"]
     unstopped = loader().train(DataPartition())
     whole = [_ids(batch) for batch in itertools.islice(unstopped, steps + 4)]
     first, second = loader().train(DataPartition()), loader().train(DataPartition())
     assert isinstance(first, Checkpointable) and isinstance(second, Checkpointable)
-    first.set_state((SAVED_BY_MAIN / "step_phases_later.position").read_bytes())
+    first.set_state((SAVED_BY_MAIN.with_name("main-ecb9577e7") / "hidden_phases.position").read_bytes())
     assert _ids(next(first)) == whole[steps]
     second.set_state(first.get_state())
     rest = [_ids(batch) for batch in itertools.islice(second, 3)]
