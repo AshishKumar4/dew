@@ -203,7 +203,8 @@ def encoded(value: object) -> JSON:
     """`value`, an op's field, a launch's argument or a config, as JSON `decoded` rebuilds equal: a scalar,
     None or string as itself, a list element by element, and every other kind its `_KINDS` entry writes, by
     its parts: a shape and dtype, a dtype, bytes (as hex), an enum member, a class and a module-level function
-    (a template's hook) by its module and name, a dataclass, a tuple and a mapping. Anything else, a lambda, a
+    (a template's hook) by its module and name, a dataclass, a tuple, a frozenset and a mapping. Anything
+    else, a lambda, a
     closure or a local function among them, has no JSON form here, and raises: a measured pick for a launch
     with a hook needs a module-level hook."""
     if value is None or (isinstance(value, (bool, int, float, str)) and not isinstance(value, enum.Enum)):
@@ -266,11 +267,16 @@ def _dataclass(stored: dict) -> Rebuilt:
     return cls(**{name: decoded(field) for name, field in fields.items()})
 
 
-def _tuple(stored: dict) -> tuple:
-    elements = stored.get("tuple")
-    if not isinstance(elements, list):
-        raise Unreadable(f"a stored tuple is no list: {elements!r}")
-    return tuple(decoded(element) for element in elements)
+def _collected(tag: str, made: Callable[[Iterable], Rebuilt]) -> Callable[[dict], Rebuilt]:
+    """A stored collection of `tag` rebuilt by `made` from its elements, each decoded (a tuple's, a
+    frozenset's)."""
+    def rebuilt(stored: dict) -> Rebuilt:
+        elements = stored.get(tag)
+        if not isinstance(elements, list):
+            raise Unreadable(f"a stored {tag} is no list: {elements!r}")
+        return made(decoded(element) for element in elements)
+
+    return rebuilt
 
 
 def _mapping(stored: dict) -> dict:
@@ -386,7 +392,12 @@ _KINDS = (
     _Kind("dataclass", dataclasses.is_dataclass, lambda value: _named(type(value)), _dataclass,
          beside=lambda value: {"fields": {field.name: encoded(getattr(value, field.name))
                                           for field in dataclasses.fields(value) if field.init}}),
-    _Kind("tuple", lambda value: isinstance(value, tuple), lambda value: [encoded(e) for e in value], _tuple),
+    _Kind("tuple", lambda value: isinstance(value, tuple), lambda value: [encoded(e) for e in value],
+          _collected("tuple", tuple)),
+    # A frozenset by its members in one order (their JSON's), so equal sets write equal JSON.
+    _Kind("frozenset", lambda value: isinstance(value, frozenset),
+         lambda value: sorted((encoded(member) for member in value), key=lambda member: json.dumps(
+             member, sort_keys=True)), _collected("frozenset", frozenset)),
     _Kind("mapping", lambda value: isinstance(value, Mapping),
          lambda value: [[encoded(key), encoded(entry)] for key, entry in value.items()], _mapping),
 )

@@ -45,7 +45,9 @@ def test_a_forked_walk_is_the_same_whatever_its_documents_bound(hooks):
         np.testing.assert_array_equal(np.asarray(found), np.asarray(expected), strict=True)
 
 
-@pytest.mark.check1_shards(seeds=8, per_task=1)
+# Every draw in one task: its setup and compiles 45 cold CPU-s, its draws next to none
+# (REC-inv-a-pertask-*-0a991055).
+@pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.parametrize('hooks', [FORMED[10]], ids=str)
 def test_a_forked_read_before_through_the_template_is_as_exact_as_each_document_alone(hooks):
     """A forked call whose readout reaches each document's entering memory at its first token, the delta
