@@ -812,7 +812,8 @@ def _array_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Arra
     """An integer or boolean array of at most FOLDED_ELEMENTS entries as its bind on this host makes it, no
     program compiled: an `iota`'s counts along its dimension, a selection's cases by a predicate, or an
     elementwise primitive's (`SCALAR_FOLDED`) entries each by the scalars' exact rule (`scalar_folded`)
-    over its operands' broadcast entries, each operand a host value or an array on the device
+    over its operands' broadcast entries, at once where NumPy's ufunc computes that rule (`_whole`), each
+    operand a host value or an array on the device
     `host_evaluated` binds on (`on_host`, read back where it is a GPU's), canonicalized as the bind takes it
     (`types`, its canonical avals), cast to a stated output dtype first as JAX folds a constant's conversion
     (`_cast`). The output is placed as the bind places it, an uncommitted array on that device, so a program
@@ -848,14 +849,39 @@ def _array_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Arra
     else:
         if params.get("out_dtype") is not None:
             held = [_cast(value, out.dtype) for value in held]
-        entries = []
-        for scalars in zip(*(np.broadcast_to(value, out.shape).ravel() for value in held), strict=True):
-            if (folded := scalar_folded(primitive, scalars, params, out.dtype)) is None:
-                return None
-            entries.append(folded)
-        made = np.asarray(entries, out.dtype).reshape(out.shape)
+        if (made := _whole(primitive, held, params, out.dtype)) is not None:
+            made = np.broadcast_to(made, out.shape)
+        else:
+            entries = []
+            for scalars in zip(*(np.broadcast_to(value, out.shape).ravel() for value in held), strict=True):
+                if (folded := scalar_folded(primitive, scalars, params, out.dtype)) is None:
+                    return None
+                entries.append(folded)
+            made = np.asarray(entries, out.dtype).reshape(out.shape)
     with on_host():
         return jax.device_put(made)
+
+
+def _whole(primitive: jcore.Primitive, held: Sequence[np.ndarray], params: Mapping[str, object],
+           dtype: jax.typing.DTypeLike) -> np.ndarray | None:
+    """`primitive` over its operands' arrays at once, `dtype` its output's, each entry what `scalar_folded`
+    computes of it: a conversion as JAX folds a constant's (`_cast`), and a primitive of `_WHOLE` over
+    operands of one dtype it takes so; None for any other, a parameter `scalar_folded` does not read among
+    them, which `_array_folded` folds entry by entry (an attention mask's plane by its scalars was 93 of
+    test_algebra_recognize's 588 s)."""
+    if any(value is not None for name, value in params.items() if name not in _READ):
+        return None
+    if primitive is jax.lax.convert_element_type_p:
+        return _cast(held[0], dtype)
+    kinds = {value.dtype for value in held}
+    if primitive not in _WHOLE or len(kinds) != 1:
+        return None
+    (kind,) = kinds
+    if (primitive in (jax.lax.sub_p, jax.lax.neg_p)) if kind == np.bool_ else jnp.iinfo(kind).bits < 8:
+        return None
+    # A width's wrap is the rule's: NumPy's warning of it, a scalar's, is none of the fold's.
+    with np.errstate(over="ignore"):
+        return np.asarray(_WHOLE[primitive](*held)).astype(dtype)
 
 
 def _cast(array: np.ndarray, dtype: jax.typing.DTypeLike) -> np.ndarray:
@@ -991,6 +1017,21 @@ _SCALAR: dict[jcore.Primitive, Callable[..., int | bool]] = {
 }
 """Each of `SCALAR_FOLDED`'s primitives over its operands as Python's integers (a boolean's 0 or 1), the
 dtype they are held at first: its result before `scalar_folded` wraps it to the output's dtype."""
+
+_WHOLE: dict[jcore.Primitive, Callable[..., np.ndarray]] = {
+    jax.lax.add_p: np.add, jax.lax.sub_p: np.subtract, jax.lax.mul_p: np.multiply, jax.lax.neg_p: np.negative,
+    jax.lax.max_p: np.maximum, jax.lax.min_p: np.minimum,
+    jax.lax.clamp_p: lambda low, a, high: np.minimum(np.maximum(a, low), high),
+    jax.lax.lt_p: np.less, jax.lax.le_p: np.less_equal, jax.lax.gt_p: np.greater,
+    jax.lax.ge_p: np.greater_equal, jax.lax.eq_p: np.equal, jax.lax.ne_p: np.not_equal,
+    jax.lax.and_p: np.bitwise_and, jax.lax.or_p: np.bitwise_or, jax.lax.xor_p: np.bitwise_xor,
+    jax.lax.not_p: np.invert,
+}
+"""The primitives of `_SCALAR` whose NumPy ufunc, over arrays of one integer dtype of 8 bits or more or of
+booleans, computes `_SCALAR`'s rule wrapped as `scalar_folded` wraps it, at every entry: an integer's sum,
+difference, product and negation wrapped at its width, a boolean's sum its or, its product its and. A
+quotient, a remainder and a shift (XLA's own rules by zero, by -1 and past the width), a boolean's
+difference or negation, which NumPy refuses, and a 4-bit width fold entry by entry (`_whole`)."""
 
 SCALAR_FOLDED = frozenset({*_SCALAR, jax.lax.convert_element_type_p})
 """The elementwise primitives `scalar_folded` computes over concrete integer and boolean scalars: a
