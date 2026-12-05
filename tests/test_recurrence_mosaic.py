@@ -174,18 +174,30 @@ not reach, tmp/Recurrence REC-routes-launches-2-8e15ec8b). A decay a key dimensi
 row continuing its entering memory (`draw`'s second row, its first document from token 9)."""
 
 
+def narrowed(case: str) -> bool:
+    """Whether case `case`'s draws are shortened and narrowed here: off a GPU of a family a bundle claims, and
+    on a route the CPU checks (`on_route`, Mosaic GPU's interpreter running the route's bundle,
+    `mainloop.issued`) but at a case that keeps its GPU geometry there (`ROWS_WITNESSES`). A narrowed case's
+    launches run at the configs its GPU geometry's do, their grids alone smaller, on every route
+    (tmp/Recurrence REC-routes-launches-2-8e15ec8b); a routed draw at the GPU's geometry took 5 to 7 times
+    the interpreter's own route's (REC-inv-a-routes-ce0905de)."""
+    if mainloop.family_of() is None:
+        return True
+    return mainloop.issued()[1] and case not in {site['case'] for site in ROWS_WITNESSES}
+
+
 def covering(routes: tuple) -> dict[tuple, frozenset]:
     """Each interpreted site's routes, `(case, dtype, pass)` (a pass 'forward', or the gradient's remat
     rung) to those of `routes` it runs on: a covering set over route, case, dtype and pass chosen pairwise
-    (testing.md: every pair of settings meets once; `kernel_matrix.pairwise`), `SEEDED_SITES` first, so each
-    case's launches run on every route's bundle in some arithmetic and pass. An fp32 call's gradient runs on
-    every route: it trains on the interpreter's route alone and is checked refused on the others (the fast
-    backward's 264 to 328 registers a thread), which no pair may count as covered. The whole cross took
-    52.3 task-hours of the suite at cd98dda014e, its covering 29.1 (jsf-forks6's draws). Each site is priced
-    by the seeds it draws (`recorded_seeds`), so the pairs a route must meet are met where they cost least:
-    priced alike, the covering put tcgen05's route, whose interpreted gradient took 9 s a draw against the
-    interpreter's own 1 to 2.3 (jsf-sitecost at 6a79aacd569), on two 256-seed gradients whose pairs a
-    128-seed gradient and the forward sites hold."""
+    (testing.md: every pair of settings meets once; `kernel_matrix.pairwise`), `SEEDED_SITES` and
+    `ROWS_WITNESSES` first, so each case's launches run on every route's bundle in some arithmetic and pass.
+    An fp32 call's gradient runs on every route: it trains on the interpreter's route alone and is checked
+    refused on the others (the fast backward's 264 to 328 registers a thread), which no pair may count as
+    covered. The whole cross took 52.3 task-hours of the suite at cd98dda014e, its covering 29.1 (jsf-forks6's
+    draws). Each site is priced by the seeds it draws (`recorded_seeds`), so the pairs a route must meet are
+    met where they cost least: priced alike, the covering put tcgen05's route, whose interpreted gradient
+    took 9 s a draw against the interpreter's own 1 to 2.3 (jsf-sitecost at 6a79aacd569), on two 256-seed
+    gradients whose pairs a 128-seed gradient and the forward sites hold."""
     sites = sorted([(case, dtype, 'forward') for case, dtype in FORWARD_SITES]
                    + [site for site in INTERPRETED_GRADIENT if site[1] != 'fp32'])
     served = [{'route': route, 'case': case, 'dtype': dtype, 'pass': passed}
@@ -254,17 +266,6 @@ def geometry(case: str) -> dict:
     (`geometry_on`)."""
     return geometry_on(case, interpreted=narrowed(case))
 
-
-def narrowed(case: str) -> bool:
-    """Whether case `case`'s draws are shortened and narrowed here: off a GPU of a family a bundle claims, and
-    on a route the CPU checks (`on_route`, Mosaic GPU's interpreter running the route's bundle,
-    `mainloop.issued`) but at a case that keeps its GPU geometry there (`ROWS_WITNESSES`). A narrowed case's
-    launches run at the configs its GPU geometry's do, their grids alone smaller, on every route
-    (tmp/Recurrence REC-routes-launches-2-8e15ec8b); a routed draw at the GPU's geometry took 5 to 7 times
-    the interpreter's own route's (REC-inv-a-routes-ce0905de)."""
-    if mainloop.family_of() is None:
-        return True
-    return mainloop.issued()[1] and case not in {site['case'] for site in ROWS_WITNESSES}
 
 
 def geometry_on(case: str, interpreted: bool) -> dict:
