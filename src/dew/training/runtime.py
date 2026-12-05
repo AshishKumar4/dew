@@ -9,6 +9,7 @@ variables that wandb and the tokenizers read. So the library does it in
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 import os
 import select
@@ -57,7 +58,7 @@ from dew._pool import (
     slurm_node_gpus,
     slurm_tasks_here,
 )
-from dew.clusters import ClusterEnvironment, Joining, Scheduler, detected_environment
+from dew.clusters import LOCAL_DEVICES, ClusterEnvironment, Joining, Scheduler, detected_environment
 from dew.training import faults
 
 _log = logging.getLogger(__name__)
@@ -276,9 +277,11 @@ def _join_process_pool(environment: ClusterEnvironment | None, joins: bool) -> N
     one host. A Slurm step of one task forms no pool unless the run asks for
     one (`dew._pool.joins_pool`): JAX would still start a pool of that one
     task, at a coordinator named after the node, which a container on the
-    node need not resolve. A Slurm step of several tasks with fewer on this
-    node than the GPUs its task sees is refused: JAX gives each task the GPU
-    at its SLURM_LOCALID, and the others would sit idle.
+    node need not resolve. A Slurm step's one task on a node drives every GPU
+    it sees, where JAX's detection would give it the one at its SLURM_LOCALID
+    alone; one of several tasks on a node takes that one, so a step of more
+    than one and fewer than the GPUs its task sees is refused, the others
+    sitting idle.
     """
     tasks = slurm_tasks_here()
     slurm = isinstance(environment, Scheduler) and environment.name == "slurm"
@@ -291,13 +294,27 @@ def _join_process_pool(environment: ClusterEnvironment | None, joins: bool) -> N
                          node=slurm_node_gpus())
     if not joins:
         return
-    joining = Joining() if environment is None else environment.joining()
+    joining = joining_of(environment)
     jax.distributed.initialize(
         coordinator_address=joining.coordinator_address, num_processes=joining.process_count,
         process_id=joining.process_id,
         local_device_ids=None if joining.local_device_ids is None else list(joining.local_device_ids),
         cluster_detection_method=joining.detection)
     _joined()
+
+
+def joining_of(environment: ClusterEnvironment | None) -> Joining:
+    """What this process passes `jax.distributed.initialize` to join the pool `environment` describes
+    (`Joining`), its environment's own facts: a Slurm task alone on its node with every GPU it opens, by
+    JAX's own ordinals, where JAX's detection would pin it to the one at its SLURM_LOCALID (a task a node,
+    `dew launch`'s default under Slurm, row 15334), unless JAX_LOCAL_DEVICE_IDS names them."""
+    joining = Joining() if environment is None else environment.joining()
+    slurm = isinstance(environment, Scheduler) and environment.name == "slurm"
+    if slurm and slurm_tasks_here() == 1 and joining.local_device_ids is None \
+            and LOCAL_DEVICES not in os.environ and runs_on_gpu(os.environ) \
+            and (gpus := communicators.local_gpus()):
+        return dataclasses.replace(joining, local_device_ids=gpus)
+    return joining
 
 
 def _joined() -> None:

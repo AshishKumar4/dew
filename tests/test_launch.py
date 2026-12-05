@@ -190,6 +190,68 @@ def test_a_slurm_step_of_a_task_a_gpu_each_bound_to_its_own_runs_in_place(tmp_pa
     assert placed.returncode == 0 and marker.read_text() == "x", said
 
 
+GPU_HOST = {**{name: value for name, value in ENV.items() if name != "JAX_PLATFORMS"},
+            "CUDA_VISIBLE_DEVICES": "0,1,2,3"}
+"""A machine of four GPUs, as a launch reads it: CUDA_VISIBLE_DEVICES lists them, and nothing keeps the pool
+off them."""
+
+PLACED = ("import json, os; print('PLACED', json.dumps({name: os.environ.get(name) for name in ("
+          "'DEW_PROCESS_COUNT', 'CUDA_VISIBLE_DEVICES', 'JAX_LOCAL_DEVICE_IDS')}))")
+"""A rank that reports the placement its launcher gave it, without opening any GPU."""
+
+
+def test_a_launch_on_a_gpu_host_starts_one_process_that_drives_every_gpu(tmp_path):
+    """On a host of four GPUs, which `nvidia-smi -L` lists, `dew launch` with no split named starts one
+    process, which sees all four and is pinned to none of them, as JAX's multi-controller runs are (row 15334:
+    it started one a GPU, each shown its own)."""
+    listing = "".join(f"GPU {index}: NVIDIA H100 (UUID: GPU-{index:08d}-0000-0000-0000-{index:012d})\\n"
+                      for index in range(4))
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "nvidia-smi").write_text(f"#!/bin/sh\nprintf '{listing}'\n")
+    (tools / "nvidia-smi").chmod(0o755)
+    host = {**GPU_HOST, "PATH": os.pathsep.join((str(tools), GPU_HOST.get("PATH", os.defpath)))}
+    started = launcher("--", sys.executable, "-c", PLACED, env=host)
+    said = output(started, timeout=120)
+    placed = [line.partition("PLACED ")[2] for line in said.splitlines() if "PLACED " in line]
+    assert started.returncode == 0 and placed == [
+        '{"DEW_PROCESS_COUNT": "1", "CUDA_VISIBLE_DEVICES": "0,1,2,3", "JAX_LOCAL_DEVICE_IDS": null}'], said
+
+
+def test_a_slurm_allocation_starts_one_task_a_node_with_the_nodes_cpus():
+    """A Slurm allocation of four GPUs and 64 CPUs a node, which states no tasks per node, starts one task a
+    node, which drives the node's GPUs, with every CPU the allocation gives each node, where srun would give
+    it one (row 15334: it started a task per GPU)."""
+    allocation = {**GPU_HOST, "SLURM_JOB_ID": "1", "SLURM_GPUS_PER_NODE": "4",
+                  "SLURM_JOB_CPUS_PER_NODE": "64(x2)"}
+    started = launcher("--dry-run", "--", sys.executable, "-c", "pass", env=allocation)
+    said = output(started, timeout=120)
+    assert started.returncode == 0 and "--ntasks-per-node=1 --cpus-per-task=64 " in said, said
+
+
+def test_a_slurm_step_of_one_task_a_node_runs_in_place_and_joins_with_every_gpu(tmp_path, monkeypatch):
+    """A Slurm step of one task on each of two nodes of four GPUs runs its program in place, and the task
+    joins its pool with all four of its node's GPUs (`prepare_process`), where JAX's own detection would give
+    it the one at its SLURM_LOCALID; such a step was refused as leaving three GPUs idle (row 15334)."""
+    from dew.clusters import Slurm
+    from dew.training import runtime
+
+    step = {"SLURM_JOB_ID": "1", "SLURM_STEP_NODELIST": "node[0-1]", "SLURM_NTASKS": "2", "SLURM_PROCID": "0",
+            "SLURM_LOCALID": "0", "SLURM_NODEID": "0", "SLURM_STEP_TASKS_PER_NODE": "1(x2)",
+            "SLURM_GPUS_ON_NODE": "4"}
+    marker = tmp_path / "ran"
+    placed = launcher("--", sys.executable, "-c", f"open({str(marker)!r}, 'a').write('x')",
+                      env={**GPU_HOST, **step})
+    said = output(placed, timeout=120)
+    assert placed.returncode == 0 and marker.read_text() == "x", said
+    for name in ("JAX_PLATFORMS", "JAX_LOCAL_DEVICE_IDS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in {**step, "CUDA_VISIBLE_DEVICES": GPU_HOST["CUDA_VISIBLE_DEVICES"]}.items():
+        monkeypatch.setenv(name, value)
+    joining = runtime.joining_of(Slurm())
+    assert (joining.local_device_ids, joining.detection) == ((0, 1, 2, 3), "slurm")
+
+
 def test_a_slurm_allocation_kept_off_gpus_starts_its_tasks_with_srun():
     """A Slurm allocation's launch kept off GPUs (JAX_PLATFORMS=cpu) of four tasks a node starts them with
     srun, refusing no task count against GPUs it does not use (the review of row 15384: every count was

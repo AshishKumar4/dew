@@ -7,6 +7,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- `dew launch` starts one process per host, driving every GPU the host has, where it started one per GPU;
+  `--processes-per-host` with the host's GPU count still starts a process per GPU. Inside a Slurm allocation
+  it runs one task per node with the node's CPUs, and a node's one task joins its pool with every GPU of
+  the node, where JAX's own detection gives it the GPU at its `SLURM_LOCALID` alone. A process driving
+  several GPUs keeps XLA's commands out of CUDA graphs, as before.
+
 - Mounted test workers share JAX's native, per-key compilation cache. Starting a process no longer
   fetches or republishes its entire test group's executable bundles. JAX 0.12.2.post10 preserves
   the first concurrent writer of a key and passes NumPy inputs directly to TPU interpreter callbacks.
