@@ -344,6 +344,33 @@ def test_a_resumes_source_named_by_a_branch_resolves_to_the_commit_its_record_pi
     assert isinstance(resumed, LMRunConfig) and resumed.pretrained == f"{source}@main"
 
 
+def test_a_steps_release_carries_each_source_its_run_holds_a_copy_of(tmp_path):
+    """The files a native release of a step carries (`step_records`) hold the run's copy of each source its
+    declaration names the files of, a media processor's whose files are not its tokenizer's (one that runs
+    its source's own code holds those modules too) as its tokenizer's, so its release reloads the processor
+    with its source gone (row 15512: they held the tokenizer's copy alone)."""
+    from dew._records import JSON, record
+    from dew.data.text import held_place, pin_files
+    from dew.inference.tasks import hold_sources
+    from dew.interop.saved_sources import step_records
+    from dew.interop.sources import SourceReference
+    from dew.registry import to_record
+
+    source = tmp_path / "processor"
+    source.mkdir()
+    (source / "preprocessor_config.json").write_text(json.dumps({"image_processor_type": "Custom"}))
+    (source / "processing_custom.py").write_text("PROCESSED = True\n")
+    pinned, _ = pin_files(str(source), ("*.json", "*.py"))
+    files = {str(name): str(digest) for name, digest in record(pinned["files"], "files").items()}
+    artifact: dict[str, JSON] = {
+        "objective": "decision", "processor_files": dict(files),
+        "processor": to_record(SourceReference(str(source), remote_code=True), SourceReference)}
+    run = str(tmp_path / "run")
+    hold_sources(artifact, run, None)
+    carried = {str(path) for path in step_records(artifact, run, 1)}
+    assert {str(held_place(run, files) / name) for name in files} <= carried
+
+
 def joint_flags() -> list[str]:
     """A chat-format decision run's flags: a joint head over Qwen 3.5's chat backbone, its rows framed as a
     conversation by the backbone's chat template."""
@@ -378,14 +405,10 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     Qwen 3.5's chat backbone, its image processor with it) holds that processor's files as it holds its
     tokenizer's, so with the release gone it resumes and trains its second step, and its task loads, its
     processor read from the run's copy (row 15383: the processor was read from the release it recorded,
-    which a resume and a load needed in place). The files a native release of its step carries hold the
-    processor's copy, as they hold the tokenizer's (row 15512: they held the tokenizer's alone)."""
+    which a resume and a load needed in place)."""
     from run_kinds import QWEN_TINY
 
-    from dew._records import json_value, record
-    from dew.data.text import held_place
     from dew.decision import Decide
-    from dew.interop.saved_sources import step_records
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     release = tmp_path / "release"
@@ -399,15 +422,8 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     assert Decide.from_run(str(tmp_path / "runs" / "media")).processor is not None
     shutil.move(release, tmp_path / "moved")
     trained(run, tmp_path, "media", trainer={"name": "media", "steps": 2, "checkpoint_final": True})
-    media = str(tmp_path / "runs" / "media")
-    task = Decide.from_run(media)
+    task = Decide.from_run(str(tmp_path / "runs" / "media"))
     assert task.weights.step == 2 and task.processor is not None
-    # A native release of the step carries the processor's copy beside the tokenizer's (row 15512).
-    saved = SavedRun.at(media)
-    files = {str(name): str(digest) for name, digest in record(saved.record["processor_files"],
-                                                               "processor_files").items()}
-    carried = {str(path) for path in step_records(json_value(saved.record, "record"), media, saved.step)}
-    assert {str(held_place(media, files) / name) for name in files} <= carried
 
 
 @attending("xla")
