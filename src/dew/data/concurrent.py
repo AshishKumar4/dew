@@ -127,6 +127,26 @@ def _installed_step[Element](element: Element):
     return _INSTALLED["step"](element)
 
 
+def absl_flags_parsed() -> None:
+    """Mark Abseil's flags parsed where nothing has parsed them, as `absl.app` would, in a process that starts
+    Grain's worker processes (`Workers`, `MapDataset.mp_prefetch`) and in each worker it starts: Grain reads
+    its own flags there unguarded, its worker profiling's (`grain_enable_multiprocess_worker_profiling`, grain
+    0.2.18's core/profiler.py, wherever JAX's profiler has subprocess hooks), which a program that never ran
+    `absl.app` would stop at (row 15457's review: a four-host gang's every rank did). `import dew` parses
+    none: only a loader that starts workers needs them."""
+    from absl import flags
+
+    if not flags.FLAGS.is_parsed():
+        flags.FLAGS.mark_as_parsed()
+
+
+def started_worker(*index: int) -> None:
+    """A Grain worker's start (`worker_init_fn`): Abseil's flags parsed (`absl_flags_parsed`), and its end
+    tied to its parent's (`dies_with_parent`)."""
+    absl_flags_parsed()
+    dies_with_parent(*index)
+
+
 def dies_with_parent(*_: int) -> None:
     """Ends this process, a Grain worker or a stage's (`_Processes`), once the process that started it has
     ended, however it ended.

@@ -295,3 +295,35 @@ def test_importing_dew_leaves_the_gpu_pool_and_abseils_flags_as_the_process_had_
     plugged, imported, prepared, parsed = json.loads(ran.stdout.splitlines()[-1])
     assert plugged and imported == [None, None] and not parsed
     assert sorted(prepared, key=str) == ["0.95", None]
+
+
+WORKERS = """
+import json
+import grain._src.core.profiler as profiler
+from absl import flags
+from dew.data import Loading, Memory
+from dew.data.compile import compile
+from dew.data.dataset import DataPartition
+from dew.data.pipeline import Pipeline
+
+# As a jaxlib whose profiler has subprocess hooks loads Grain's profiler (grain 0.2.18 core/profiler.py).
+profiler._framework, profiler._subprocess_hooks_loaded = "jax", True
+pipeline = Pipeline(Memory([{"x": index} for index in range(8)])).workers(2).batch(4)
+reader = compile(pipeline, read="memory", loading=Loading(workers=0)).train(DataPartition())
+print(json.dumps([sorted(next(reader)["x"].tolist()), flags.FLAGS.is_parsed()]))
+"""
+"""A program that never parsed Abseil's flags reading through a loader that starts Grain's worker processes,
+Grain's profiler loaded with JAX's subprocess hooks, printing its first batch and whether the flags read as
+parsed after."""
+
+
+def test_a_loader_starts_grains_workers_in_a_program_that_never_parsed_abseils_flags():
+    """A loader that starts Grain's worker processes reads its batches in a program that never parsed
+    Abseil's flags, where JAX's profiler has subprocess hooks and Grain reads its worker-profiling flag as it
+    starts them: the loader marks the flags parsed as it starts its workers (row 15457's review: a four-host
+    gang's every rank stopped at UnparsedFlagAccessError once `import dew` no longer parsed them)."""
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(SOURCE)}
+    ran = subprocess.run([sys.executable, "-c", WORKERS], env=env, capture_output=True, text=True, timeout=300)
+    assert ran.returncode == 0, ran.stderr[-3000:]
+    batch, parsed = json.loads(ran.stdout.splitlines()[-1])
+    assert len(batch) == 4 and parsed
