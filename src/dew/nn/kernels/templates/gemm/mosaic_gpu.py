@@ -500,12 +500,17 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                              beside_matrices, (chained_operands, when, into))
     called = (*(operands if dense else (table, *operands)), *prologue_operands, *epilogue_operands,
               *_workspace(tail, (tiles, family, pair * pairs), interpret))
+    stated = walk.stated(*called, *out_type)
+    if when is not None:
+        # A bounded walk's common walk walks no tile (`_gmm_tile`: its flags rare), so the bytes it moves are
+        # the buffers its count finds it touching, not its operands'.
+        stated = dataclasses.replace(stated, bytes_accessed=None)
     kernel = family.kernel(body, out_type=out_type, grid=(multiprocessors // pair,), grid_names=("programs",),
                            consumers=consumers + rewriting, producer=producer, resident=tiles.programs,
                            interpret=interpret, approx_math=APPROX_MATH, cluster=pair, registers=registers,
                            name=GMM if when is None else GUARDED_GMM, scalars=0 if dense else 1,
                            model_flops=0 if when is not None else 2 * (rows or m) * n * k * len(matrices),
-                           cost=walk.stated(*called, *out_type), shared=shared, moves=MOVES,
+                           cost=stated, shared=shared, moves=MOVES,
                            **_prefetched(tiles, walk.grid, k, transpose_rhs, interpret, dense=dense,
                                          parts=(tail, scales if scales is not None else packed_format,
                                                 mx_scales, gather, chained, when), beside=beside))
