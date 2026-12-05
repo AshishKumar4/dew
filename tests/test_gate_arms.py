@@ -175,3 +175,26 @@ def test_sites_sharing_their_programs_compile_each_once_in_a_gpu_parts_prepare(t
     with prepared(tmp_path / "store", stamp="a", target=node_target()):
         first, second = site("a product, one regime"), site("a product, another regime")
     assert first and not second, (first, second)
+
+
+def test_compiled_once_shares_no_program_another_structure_or_its_constants_tell_apart():
+    """Within `report.compiled_once`, a lowering of one text whose arguments' structure differs (a pair
+    of arrays, or the arrays apart) is compiled again, and so is one closing over other constants, which
+    JAX hoists as arguments its executable keeps and its text does not state: each computes its own
+    constant, as compiled alone (the first's executable would compute with the first's)."""
+    from dew.nn.kernels.templates import report
+
+    x = jnp.arange(8, dtype=jnp.float32)
+    first, second = np.arange(8, dtype=np.float32), np.arange(8, dtype=np.float32) + 3
+
+    def scaled(constant):
+        return jax.jit(lambda x: x * constant).lower(x)
+
+    with report.compiled_once():
+        apart = report.xla_compiled(jax.jit(lambda x, w: x * w).lower(x, x), None)
+        paired = report.xla_compiled(jax.jit(lambda pair: pair[0] * pair[1]).lower((x, x)), None)
+        assert paired is not apart
+        np.testing.assert_array_equal(apart(x, x), paired((x, x)))
+        one, other = report.xla_compiled(scaled(first), None), report.xla_compiled(scaled(second), None)
+        np.testing.assert_array_equal(one(x), np.asarray(x) * first)
+        np.testing.assert_array_equal(other(x), np.asarray(x) * second)
