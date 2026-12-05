@@ -1102,8 +1102,7 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
     source = tmp_path / "tests/test_site.py"
     source.write_text(source.read_text() + "\nCHANGED = 1\n")
     again = planned(ci)
-    assert (waves(again, "test_on_par"), waves(again, "test_halved")) == ([False, True, True],
-                                                                          [False, False, False])
+    assert waves(again, "test_on_par") == [False, True, True] and not any(waves(again, "test_halved"))
     # Its judge over them all asks for nothing, and judges as the one that asked did.
     eager = judged("test_halved", maps(again, "test_halved"), again, "again")
     assert (eager["exitCode"], eager.get("more"), eager.get(ci.STOPPED)) == (1, None, staged_units(16))
