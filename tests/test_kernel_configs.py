@@ -844,6 +844,7 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
 
     monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path))
     monkeypatch.setenv("DEW_XLA_CACHE_URL", "http://unreached.invalid")
+    monkeypatch.setenv("DEW_COMPILE_OUTBOX_STORE", "http://unreached.invalid")
     monkeypatch.setenv("DEW_XLA_CACHE_TOKEN", "test")
     writer = compile_evidence.Publications()
     monkeypatch.setattr(compile_evidence, "WRITES", writer)
