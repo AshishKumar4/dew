@@ -38,15 +38,17 @@ def source(tag: int):
             .filter(fits, reason="too_long", identity="saved-fits@1").repeat().batch(tokens=128))
 
 
-def step_phases():
-    """Two sources read in two phases on the step clock, the first's to step 3."""
-    return compile(phases(Phase(source(1), Steps(3)), Phase(source(2))), read="indexed", loading=READ)
+def step_phases(*steps):
+    """Two sources read in two phases on the step clock, the first's to step 3, its rows through `steps`."""
+    first = source(1)
+    for step in steps:
+        first = first.map(step)
+    return compile(phases(Phase(first, Steps(3)), Phase(source(2))), read="indexed", loading=READ)
 
 
 def hidden_phases():
     """`step_phases` with the first phase's rows through a step whose field no repr shows (`Hidden`)."""
-    return compile(phases(Phase(source(1).map(Hidden()), Steps(3)), Phase(source(2))), read="indexed",
-                   loading=READ)
+    return step_phases(Hidden())
 
 
 def bounded_mixture(layout: str):
@@ -93,8 +95,7 @@ def mixture():
 
 def conditioned_phases():
     """`step_phases` with the first phase's rows through a step that depends on an encoder."""
-    return compile(phases(Phase(source(1).map(Conditioned()), Steps(3)), Phase(source(2))), read="indexed",
-                   loading=READ)
+    return step_phases(Conditioned())
 
 
 def conditioned_mixture():
