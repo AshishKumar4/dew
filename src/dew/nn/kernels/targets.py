@@ -903,14 +903,15 @@ TARGETS = {target.generation: target for target in (
               # HGX B200's PCIe Gen5 x16 a GPU (its datasheet's 128 GB/s both ways); GB200's NVLink-C2C to
               # its Grace (the GB200 NVL72 datasheet's 900 GB/s both ways).
               host_links={'NVIDIA B200': 64e9, 'NVIDIA GB200': 450e9}),
-    # Blackwell Ultra, datasheet alone and unmeasured, a compile-only sm103 device's facts: 160 SMs and
-    # 8 TB/s (NVIDIA, "Inside NVIDIA Blackwell Ultra"), HGX B300's 2.25/4.5 PF dense bf16/fp8 a GPU (the
-    # HGX table's sparse figures halved over 8 GPUs). No source states its clock: B200's, which steers
-    # only XLA's own fusions in a compile-only target; a B300 run reads its own (`runtime_facts`).
+    # Blackwell Ultra, a compile-only sm103 device's facts as the shipping part states them: an HGX B300's
+    # "NVIDIA B300 SXM6 AC", CC 10.3, 148 SMs at 2.032 GHz, 7.672 TB/s and 287.4 GB, each of its 8 GPUs'
+    # device attributes alike as its CUDA driver states them (a profile of 2026-12-04), where the full die's
+    # 160 SMs and 8 TB/s ("Inside NVIDIA Blackwell Ultra") overstate it; HGX B300's 2.25/4.5 PF dense
+    # bf16/fp8 a GPU (the HGX table's sparse figures halved over 8 GPUs). A B300 run reads its own
+    # (`runtime_facts`).
     GpuTarget('sm103', 'NVIDIA B300', 227 * 1024,
-              dense_peaks={'NVIDIA B300': {'bf16': 2.25e15, 'fp8': 4.5e15}}, multiprocessors=160,
-              # HGX B300's 2.3 TB of HBM3e over its 8 GPUs, 288 GB each (NVIDIA's HGX table).
-              clock_hz=1965e6, memory_bandwidth=8e12, memory=288 * 10 ** 9,
+              dense_peaks={'NVIDIA B300': {'bf16': 2.25e15, 'fp8': 4.5e15}}, multiprocessors=148,
+              clock_hz=2032e6, memory_bandwidth=7.67232e12, memory=287428640768,
               # PCIe Gen5 x16 a GPU: "Eight Gen5 x16 links ... per NVIDIA HGX B300 baseboard" (NVIDIA's
               # Enterprise Reference Architecture, HGX AI Factory, Components).
               host_links={'NVIDIA B300': 64e9}),

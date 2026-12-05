@@ -36,14 +36,8 @@ import pytest
 from arm_arithmetic import Truth, ahead_on_the_host
 from attention_oracle import anchored_softmax, exact_attention
 from generation_support import here, interprets
-from reference_error import (
-    FEWEST_SEEDS,
-    as_given,
-    assert_as_exact,
-    assert_merges_no_ties,
-    widened,
-    with_gradients,
-)
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, widened, with_gradients
+from ties import assert_merges_no_ties
 
 from dew.nn.documents import CrossDocuments
 from dew.nn.kernels import decode_attention, decode_launch, generation, tuning

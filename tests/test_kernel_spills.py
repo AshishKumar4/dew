@@ -700,6 +700,26 @@ def test_an_objectives_draw_of_its_variables_selects_no_kernel(kind):
     assert applied_routes, "the decoder selects no kernel, so its draw's selecting none says nothing"
 
 
+@attending("template")
+def test_a_models_abstract_draw_selects_no_kernel():
+    """A model's draw of its variables traced for their shapes alone (`dew.interop.drawn.initialized` under
+    `jax.eval_shape`: a source's layout, `layouts.source_layout`, and a loop's new parameters,
+    `Pretrained.with_model`) runs its forward over a batch no program runs, within a fresh draw: every
+    selector takes its op's generic program, so no launch is derived, traced or certified at the draw's
+    shapes (row 15392: a Qwen3.5-9B's abstract draw certified its launches for an A100, 326 s of a cold
+    start), where the model's forward over the drawn variables selects its kernels."""
+    from dew.interop.drawn import initialized
+    from dew.nn.kernels.generation import routes
+
+    model = _templated()
+    with routes() as drawn_routes:
+        drawn = jax.eval_shape(functools.partial(initialized, model), jax.random.key(0))
+    with routes() as applied_routes:
+        jax.eval_shape(model.apply, drawn, jax.ShapeDtypeStruct((2, 32), jnp.int32))
+    assert not drawn_routes, drawn_routes
+    assert applied_routes, "the decoder selects no kernel, so its draw's selecting none says nothing"
+
+
 @ALIKE_ON_EVERY_BACKEND
 def test_a_draw_within_a_draw_takes_the_draws_program():
     """A draw traced within another (`generation.drawing` nested: `drawn.traced_draw` around an objective's
