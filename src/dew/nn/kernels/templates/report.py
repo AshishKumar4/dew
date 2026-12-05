@@ -1946,10 +1946,8 @@ def untuned(code: str, message: str) -> bool:
 
 
 class CompileSlots:
-    """The compiles this process runs at once (`compile_threads`), shared by every thread that compiles
-    (`xla_compiled`): one a step waits on takes any free slot; one no step waits on (`background`: a
-    start's program compiled beside its work, `options.compiling`) takes one only while one is free and no
-    other waits, so on a host of one slot a step's compile never queues behind it."""
+    """Share the process's compile capacity. Foreground callers get the next free slot before queued
+    background callers; an already running compile is never preempted."""
 
     def __init__(self, capacity: Callable[[], int]):
         self._free, self._waiting = 1, 0
