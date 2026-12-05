@@ -843,6 +843,30 @@ def test_a_launchs_derived_config_is_read_from_the_store_a_start_before_kept(tmp
     assert len(calls) == 2, calls
 
 
+def test_a_derivation_reading_the_wide_cpu_arithmetic_is_kept_by_a_start_after(tmp_path, monkeypatch):
+    """A derivation that read the tests' wide CPU arithmetic (`dew.nn.precision.wide_cpu_arithmetic`), a
+    setting its key states (`base.SETTINGS`), is kept: a start after reads it, its derivation unrun, and a
+    start under the other setting derives its own (row 15490: 13 of 78 attention derivations read it, kept
+    by no start, which the attention's own store of its priced choices stood in for)."""
+    from dew.nn.kernels.templates import base
+    from dew.nn.precision import WIDE_CPU_ARITHMETIC, wide_cpu_arithmetic
+
+    op, ba, target, inputs, _, derive = _derivation_call()
+    calls: list = []
+
+    @functools.wraps(derive)
+    def reading(op, ba, target):
+        calls.append(wide_cpu_arithmetic())
+        return derive(op, ba, target)
+
+    with tuning.verdicts_kept_in(str(tmp_path)):
+        for setting in ("1", "1", "0"):
+            monkeypatch.setenv(WIDE_CPU_ARITHMETIC, setting)
+            tuning._CHOICES.clear()
+            base._kept_derivation(reading, op, ba, target, inputs, base.derivation_contexts())
+    assert calls == [True, False], calls
+
+
 def test_a_derivation_reading_a_fact_its_key_omits_is_derived_each_start(tmp_path):
     """A derivation that read a fact its stored key does not state (another launch's refusals) is kept by no
     start: a start after derives it again, its answer then possibly another."""
