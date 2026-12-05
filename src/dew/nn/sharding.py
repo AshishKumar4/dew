@@ -64,6 +64,7 @@ from dew.mesh import (
     LogicalAxisRules,
     MeshAxes,
     axis_rules,
+    bound_rules,
     kept_axes,
     logical_spec,
     mesh_axes,
@@ -373,7 +374,7 @@ def tracing(layout: ParameterLayout, rules: LogicalAxisRules, microbatches: int 
     the model constrains (`constrain`) as they place the parameters, the links of the axes the run measured
     (`measured_links`), and the layout itself (`placing`), where a projection mapped per shard reads its
     weight's placement. A program cached by what it traced under keys on these (`trace_context`)."""
-    with (pipeline_microbatches(microbatches) as schedule, declared, nn.logical_axis_rules(rules),
+    with (pipeline_microbatches(microbatches) as schedule, declared, bound_rules(rules),
           measured_links(links), placing(layout)):
         yield schedule
 
@@ -1286,7 +1287,7 @@ def abstract[TreeT](fn: Callable[..., TreeT], *args) -> TreeT:
     run's base) among `args`, never closed over in `fn`, where it was handed to the draw as the structs
     themselves, which have no array's methods (a head's start reading the base's vocabulary table took
     `.T` of one; `Objective.drawn_shapes`)."""
-    with nn.logical_axis_rules(()):
+    with bound_rules(None):
         return jax.eval_shape(fn, *args)
 
 

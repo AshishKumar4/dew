@@ -195,3 +195,32 @@ def a_gpu_window_past_cuptis_cap_reports_no_device_figure_its_kernels_cannot_est
         manifest = json.loads((Path(report["capture"]) / "manifest.json").read_text())
         assert (manifest["capture_status"] == "partial") == partial, manifest
         assert (report["device_window_ms"] is None) == partial and report["step_ms"] > 0
+
+
+def test_a_capture_jax_opened_holds_the_regions_dew_marks(tmp_path):
+    """A capture JAX opened around Dew's work (`jax.profiler.trace`, no Dew profiler) holds the spans Dew
+    marks (`dew.telemetry.profile.region`), as a Dew capture does (row 15459: only a Dew capture's were
+    marked, so a native one showed the device's work and none of Dew's steps or reads)."""
+    with jax.profiler.trace(str(tmp_path), create_perfetto_trace=True), profile.region("input.wait"):
+        jax.block_until_ready(work())
+    assert "input.wait" in event_names(tmp_path)
+
+
+def test_a_runs_window_without_reports_exports_no_executables_hlo(tmp_path):
+    """A run's window written without reports, its trace and manifest alone (`RunProfile`'s), exports no
+    live executable's HLO beside its trace, which nothing it writes reads (row 15450: every live
+    executable's was exported, 15 s and 75 MB for a CPU capture beside 400 programs); a capture a
+    profile-guided compile reads (`dew.Profiler`'s own options) still holds it, the program's source
+    location among its ops' metadata."""
+    from dew.training.profiling import ProfileWindow, owned_capture
+
+    def held(profiler):
+        with profiler:
+            jax.block_until_ready(work())
+        (capture,) = profiler.captures
+        (plane,) = capture.glob("plugins/profile/*/*.xplane.pb")
+        return Path(__file__).name.encode() in plane.read_bytes()
+
+    assert held(dew.Profiler(tmp_path / "guided", reports=False))
+    window = owned_capture(ProfileWindow(str(tmp_path / "window"), steps=1, reports=False))
+    assert window is not None and not held(window)

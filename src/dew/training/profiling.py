@@ -141,8 +141,9 @@ def owned_capture(window: ProfileWindow | None) -> "Profiler | None":
             raise ValueError(PGLE_CAPTURE)
         if window.reports:
             telemetry_profile.require_profile_support()
-        return telemetry_profile.Profiler(window.directory, options=window.capture.profile_options(),
-                                          reports=window.reports)
+        # A window written without reports reads its trace alone: no live executable's HLO beside it.
+        return telemetry_profile.Profiler(window.directory, options=window.capture.profile_options(
+            hlo=window.reports), reports=window.reports)
 
     return agreed("profiling window setup", own_window)
 

@@ -8,7 +8,6 @@ import itertools
 
 import grain.python as grain
 import numpy as np
-from absl import flags
 
 from dew.data import Memory, images
 
@@ -23,13 +22,6 @@ class Logged(Memory):
         self.reads.append(read)
         return super().records(read)
 
-
-def parse_grain_flags() -> None:
-    """Mark absl's flags parsed, as Grain's worker processes read them: a suite that never ran
-    absl.app would trip UnparsedFlagAccessError at any worker_count > 0. A suite whose loading
-    workers import it calls this as it is imported, in its own process and in each worker."""
-    if not flags.FLAGS.is_parsed():
-        flags.FLAGS.mark_as_parsed()
 
 CAPTION_TEMPLATES = ("a photo of a {}", "a photo of a {} flower", "This is a photo of a {}")
 """More than one, so a test can see which the record's rng drew."""
