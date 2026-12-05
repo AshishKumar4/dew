@@ -194,18 +194,18 @@ def test_two_lowerings_of_one_text_over_other_constants_are_two_programs():
     (`options.constants`), its text the same over any array of that shape and dtype: two such lowerings are
     two programs to every match within a process (`program_key`: a begun compile's lowering, the executables
     held across trainers), else one's executable runs with the other's constants, and a lowering over the
-    same array keys as it does. No file holds such a program (`program_digest` refuses it): its text takes
-    the constants by place alone."""
-    from dew._stated import Unestablished
+    same array keys as it does. A file holds such a program by its constants' content (`program_digest`), as
+    its serialized executable holds them: a copy of the array digests alike, another array apart (rows 15469
+    and 15470: a JEPA step and a diffusion sample over hoisted constants compile ahead)."""
     from dew.nn.kernels.options import constants, program_digest, program_key
 
     first, second = jnp.arange(4096.0), jnp.arange(4096.0) + 1.0
     lowered = [jax.jit(lambda values, held=held: values + held).lower(jnp.ones(4096))
-               for held in (first, second)]
-    assert [len(constants(each)) for each in lowered] == [1, 1], "no constant hoisted: the premise fails"
+               for held in (first, second, jnp.array(first, copy=True))]
+    assert [len(constants(each)) for each in lowered] == [1, 1, 1], "no constant hoisted: the premise fails"
     assert program_key(lowered[0]) != program_key(lowered[1])
     again = jax.jit(lambda values: values + first).lower(jnp.ones(4096))
     assert program_key(again) == program_key(lowered[0])
-    with pytest.raises(Unestablished):
-        program_digest(lowered[0])
+    digests = [program_digest(each) for each in lowered]
+    assert digests[0] != digests[1] and digests[0] == digests[2]
 
