@@ -443,12 +443,10 @@ class SavedRun:
         that opens the record's paths (a processor's, a tokenizer's) names them where this host holds them
         (`here`)."""
         from dew.checkpoints import Checkpoints
-        from dew.registry import import_trusted
         persist_compilations()
         with Checkpoints(directory) as checkpoints:
             step = checkpoints.pinned(step)
-            import_trusted(scanned_artifact(checkpoints.artifact(step)), trust)
-            record = saved_artifact(checkpoints, step)
+            record = saved_artifact(checkpoints, step, trust)
         if record is None:
             raise ValueError("this checkpoint's objective declares no inference record; declare "
                              "Objective.inference_record, or call objective.pipeline(state)")
@@ -631,12 +629,9 @@ class ResumedStep:
         """The step `checkpoints`, a run's in `directory` as its trainer opens them, restores; None where it
         restores none, or where its step declares no model (no inference record, or one its objective could
         not record): such a run resumes from its source as it started (row 15507)."""
-        from dew.registry import import_trusted
-
         step = checkpoints.latest
         if step is None:
             return None
-        import_trusted(scanned_artifact(checkpoints.artifact(step)), ())
         record = saved_artifact(checkpoints, step)
         if record is None or 'unrecorded' in record:
             return None
@@ -741,13 +736,19 @@ _EARLIER_AUTOENCODERS = {
 """The built-in autoencoders an earlier run recorded by name, each the wrapper's and its module's
 import paths the record names now (`earlier_shapes`)."""
 
-def saved_artifact(checkpoints: Checkpoints, step: int) -> Mapping[str, object] | None:
-    """The inference declaration `step` of `checkpoints` records, in the shapes Dew writes now
-    (`earlier_shapes`); None where its objective declares none. The one reader of a step's declaration:
-    a saved run's (`SavedRun.at`) and the option writing its run record reads from it
-    (`dew.decision.DecisionRunConfig.earlier_checkpointed`). The packages it trusts are imported first, by its
-    reader."""
+def saved_artifact(checkpoints: Checkpoints, step: int, trust: Sequence[str] = ()
+                   ) -> Mapping[str, object] | None:
+    """The inference declaration `step` of `checkpoints`, open as its reader opened them, records, read once,
+    in the shapes Dew writes now (`earlier_shapes`), the packages `trust` names and the modules of theirs it
+    names imported first (`dew.registry.import_trusted` over its eager scan, `scanned_artifact`); None where
+    its objective declares none. The one reader of a step's declaration: a saved run's (`SavedRun.at`), a
+    resume's (`ResumedStep.of`) and the option writing its run record reads from it
+    (`dew.decision.DecisionRunConfig.earlier_checkpointed`); row 15553: a resume read it twice beside its own
+    copy of the scan."""
+    from dew.registry import import_trusted
+
     record = checkpoints.artifact(step)
+    import_trusted(scanned_artifact(record), trust)
     return None if record is None else earlier_shapes(named_fields(record, 'checkpoint artifact'))
 
 
