@@ -1381,6 +1381,25 @@ class RunConfig:
             return None
         return SavedRun.at(trainer.directory(trainer.name))
 
+    def pinned_as_resumed(self, own: "SavedRun", *paths: str) -> Self:
+        """This run resuming its own step (`own`, `resumed_own`) with each source pin at `paths` it leaves to
+        resolve as the run's record resolved it at its start, which no read of its source repeats (row
+        15383): a step it names by a selection (`latest`, `best`), a revision it leaves unset, a source it
+        names by what its record names at a commit. A pin it states otherwise stays, for its resume to
+        refuse (`check_resume`)."""
+        from dew.interop.sources import SourceReference
+
+        recorded = type(self).load(own.directory)
+        resolved = {}
+        for path in paths:
+            given, held = _recorded_at(self, path), _recorded_at(recorded, path)
+            if (given is None or (path.endswith("step") and not isinstance(given, int)) or (
+                    isinstance(given, str) and isinstance(held, str)
+                    and SourceReference.parse(given) == dataclasses.replace(
+                        SourceReference.parse(held), revision=None))):
+                resolved[path] = held
+        return self.override(resolved) if resolved else self
+
     def with_pinned_run(self, pretrained: str | None) -> Self:
         """This run with the checkpoint it reads of the saved Dew run it starts from (`pretrained`, a
         run's directory) pinned to the step its selection resolves to now (`SourceOptions.step`:

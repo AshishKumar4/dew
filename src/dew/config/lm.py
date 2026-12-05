@@ -375,9 +375,11 @@ class LMRunConfig(DecoderRunConfig):
         (`SourceReference.pinned`)."""
         from dew.interop.sources import pinned_source
 
-        if self.pretrained is None or self.resumed_own() is not None:
-            # A resume rebuilds from its own step, its source read nowhere, as its record names it.
+        if self.pretrained is None:
             return super().pinned()
+        if (own := self.resumed_own()) is not None:
+            # A resume rebuilds from its own step, its source read nowhere, pinned as its record names it.
+            return super().pinned().pinned_as_resumed(own, "source.step", "pretrained")
         run = super().pinned().with_pinned_run(self.pretrained)
         pretrained = pinned_source(self.pretrained)
         return run if pretrained == self.pretrained else dataclasses.replace(run, pretrained=pretrained)
