@@ -149,6 +149,13 @@ def a_fused_projection_trains_its_producer_and_epilogue():
                         "fused projection producer and epilogue update", seeds=8, truth_fn=reference)
 
 
+def _bf16_normal(rng: np.random.Generator, shape: tuple[int, ...], scale: float = 1.0) -> np.ndarray:
+    """A production-width draw of `shape`, normal at `scale`, in bf16: drawn in float32 and rounded once to
+    bf16, where a float64 draw and its rounding took a quarter of a GPU tier part's prepare at the Qwen3.5-4B
+    outlier's extents (its sampled frames)."""
+    return (rng.standard_normal(shape, dtype=np.float32) * np.float32(scale)).astype(jnp.bfloat16)
+
+
 def native_hopper_cluster2_balanced_tail_holds_check_1():
     """Native Hopper `cluster=2` dense forward with a verified nonempty balanced `Tail` holds check 1
     against XLA dot_general from float64 truth at Qwen3.5-4B q dX outlier shape (row 10151), its tail's
@@ -163,8 +170,7 @@ def native_hopper_cluster2_balanced_tail_holds_check_1():
     assert launch.legal(ba, tile, target) and launch._tail(ba, tile, target)[1] is not None
     def draw(seed):
         rng = np.random.default_rng(10151 + seed)
-        return ((rng.normal(size=(2048, 8192)) / np.sqrt(8192)).astype(jnp.bfloat16),
-                (rng.normal(size=(8192, 2560)) / np.sqrt(8192)).astype(jnp.bfloat16))
+        return _bf16_normal(rng, (2048, 8192), 8192 ** -0.5), _bf16_normal(rng, (8192, 2560), 8192 ** -0.5)
 
     def dew_fn(x, w):
         with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
@@ -192,8 +198,7 @@ def native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1():
 
     def draw(seed):
         rng = np.random.default_rng(29 + seed)
-        return ((rng.normal(size=(8192, 2560)) / np.sqrt(8192)).astype(jnp.bfloat16),
-                rng.normal(size=(8192, 2048)).astype(jnp.bfloat16))
+        return _bf16_normal(rng, (8192, 2560), 8192 ** -0.5), _bf16_normal(rng, (8192, 2048))
 
     def dew_fn(x, dy):
         with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicTgmm: tile}):
