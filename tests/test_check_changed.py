@@ -34,9 +34,11 @@ def checkout(tmp_path: Path) -> Path:
         (root / name).mkdir(parents=True)
     for name in GATE:
         shutil.copy(TOOLS / name, root / "tools" / name)
-    (root / ".python-version").write_text(f"{sys.version_info.major}.{sys.version_info.minor}\n")
-    (root / f".venv-{sys.version_info.major}.{sys.version_info.minor}").symlink_to(sys.prefix, target_is_directory=True)
-    shutil.copy(TOOLS.parent / "pyproject.toml", root / "pyproject.toml")
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    (root / ".python-version").write_text(version + "\n")
+    (root / f".venv-{version}").symlink_to(sys.prefix, target_is_directory=True)
+    # The scratch checkout exercises these gates independently; its ruff settings are intentionally default.
+    (root / "pyproject.toml").write_text('[tool.pyright]\nstubPath="stubs"\nextraPaths=["src", "tests", "tools"]\n')
     (root / "tests/test_close.py").write_text(CLOSE)
     (root / "tools/tolerance_inventory.json").write_text(inventory(HELD))
     git(root, "init", "-q", "-b", "main")
