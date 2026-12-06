@@ -1938,22 +1938,14 @@ def heavy_masks(runs) -> list:
     whose rows hold one value (a scalar, a last axis of one) has none, whatever its draws: where every leaf
     is such, the first draw's shapes decide it and no further draw is read (a scalar loss's site read its
     weighed check's every draw, reference and truth, in each of its map tasks, for no class)."""
-    totals = None
-    for ran, true in runs:
-        structure = jax.tree.structure(true)
-        squares = [np.square(np.abs(np.asarray(arm, _wide(arm)) - np.asarray(truth, _wide(truth))))
-                   if float_leaf(truth) and np.ndim(truth) and np.shape(truth)[-1] > 1 else None
+    def squared():
+        for ran, true in runs:
+            structure = jax.tree.structure(true)
+            yield [np.square(np.abs(np.asarray(arm, _wide(arm)) - np.asarray(truth, _wide(truth))))
+                   if _classed(truth) else None
                    for arm, truth in zip(structure.flatten_up_to(ran), structure.flatten_up_to(true),
                                          strict=True)]
-        totals = squares if totals is None else [None if total is None else total + square
-                                                 for total, square in zip(totals, squares, strict=True)]
-        if all(square is None for square in squares):
-            break
-    masks = []
-    for total in totals or []:
-        heavy = None if total is None else total * total.shape[-1] > np.sum(total, axis=-1, keepdims=True)
-        masks.append(heavy if heavy is not None and heavy.any() else None)
-    return masks
+    return _heavy(squared())
 
 
 def modelled_heavy_masks(draws) -> list:
@@ -1964,16 +1956,42 @@ def modelled_heavy_masks(draws) -> list:
     classing of a live site's weighing (tests/reference_error.py) and a recorded reference's
     (tools/recorded_references.py), the same in every process on every host: read off the reference's
     measured errors, it was its host's arithmetic (train 1597: an EPYC 7713's map task classed apart from
-    9684Xs'), and a recording classed what its live site would not (row 15168)."""
-    def paired(truth, scales):
-        leaves = jax.tree.leaves(truth)
-        modelled = [np.zeros(np.shape(leaf), np.float64) if scale is None
-                    else np.asarray(scale, np.float32).astype(np.float64)
-                    for leaf, scale in zip(leaves, scales, strict=True)]
-        zeros = [np.zeros(np.shape(leaf), np.float64) if float_leaf(leaf) else leaf for leaf in leaves]
-        structure = jax.tree.structure(truth)
-        return structure.unflatten(modelled), structure.unflatten(zeros)
-    return heavy_masks(paired(truth, scales) for truth, scales in draws)
+    9684Xs'), and a recording classed what its live site would not (row 15168). Each scale is squared at its
+    leaf's shape, laid out as a measured error is (C order, so its rows sum alike), none where it is stated
+    none, and nothing is made for a leaf the rule does not class."""
+    def square(leaf, scale) -> np.ndarray:
+        # The scale against the leaf's zeros, broadcast as their difference was, squared in float64.
+        rounded = np.asarray(0.0 if scale is None else scale, np.float32)
+        shape = np.broadcast_shapes(np.shape(rounded), np.shape(leaf))
+        return np.square(np.broadcast_to(rounded, shape), dtype=np.float64, order="C")
+
+    def squared():
+        for truth, scales in draws:
+            yield [square(leaf, scale) if _classed(leaf) else None
+                   for leaf, scale in zip(jax.tree.leaves(truth), scales, strict=True)]
+    return _heavy(squared())
+
+
+def _classed(leaf) -> bool:
+    """Whether `leaf`, a truth's, has heavy elements to find: a floating leaf whose rows hold more than one
+    value (`heavy_masks`)."""
+    return bool(float_leaf(leaf) and np.ndim(leaf) and np.shape(leaf)[-1] > 1)
+
+
+def _heavy(squared) -> list:
+    """`heavy_masks`' masks of the squared errors each draw of `squared` gives, by leaf (None for a leaf
+    no draw classes), summed over the draws until one classes no leaf."""
+    totals = None
+    for squares in squared:
+        totals = squares if totals is None else [None if total is None else total + square
+                                                 for total, square in zip(totals, squares, strict=True)]
+        if all(square is None for square in squares):
+            break
+    masks = []
+    for total in totals or []:
+        heavy = None if total is None else total * total.shape[-1] > np.sum(total, axis=-1, keepdims=True)
+        masks.append(heavy if heavy is not None and heavy.any() else None)
+    return masks
 
 
 @dataclasses.dataclass(frozen=True)
