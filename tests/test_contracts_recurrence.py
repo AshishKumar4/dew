@@ -716,6 +716,72 @@ def test_the_squash_holds_every_order(edge):
                     plain_fn=plain)
 
 
+def _squash_emitted(primals: jax.Array, along: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """ATK's squash's emitted tangent at `primals` along `along` and that form's transpose of `along`, as its
+    binding dispatches it (`tangents.tangent`, its generated form at the operands' width, under the
+    numerics in force)."""
+    from dew.algebra import tangents
+
+    value = preconditioned._squash(primals)
+
+    def emitted(moving):
+        found = tangents.tangent("squash", "elementwise", (primals,), (moving,), value)
+        return jax.tree.leaves(found)[0]
+
+    (transposed,) = jax.linear_transpose(emitted, along)(along)
+    return emitted(along), transposed
+
+
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+@pytest.mark.parametrize(("dtype", "r", "direction", "slope"), [
+    (jnp.float32, 2.0 ** 80, 2.0 ** 100, 2.0 ** -60), (jnp.float64, 2.0 ** 60, 1.0, 2.0 ** -120)],
+    ids=["float32", "float64"])
+def test_the_squashs_derivative_divides_its_direction_where_it_saturates(forms, dtype, r, direction, slope):
+    """ATK's squash (`preconditioned._squash`) where `1 + |r|` rounds to `|r|`, under either policy: its
+    tangent and its cotangent the direction divided by `1 + |r|` twice, exactly `slope` here, through its
+    binding and as its emitted form computes them (`tangents.tangent`, its generated tangent and that form's
+    transpose at the declaration's own width). A float32 `r` of 2^80 with a direction and a cotangent of 2^100
+    gives 2^-60, which a coefficient `1 / (1 + |r|)^2` rounded before the direction meets it (2^-160) loses
+    to zero; a float64 `r` of 2^60 with a unit direction gives 2^-120, which float64's own quotient rule
+    `((1 + |r|) - |r|) dr / (1 + |r|)^2` cancels to zero."""
+    import dataclasses
+
+    from dew.nn.kernels import generation
+
+    with (jax.enable_x64(new_val=jnp.dtype(dtype) == jnp.float64),
+          generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms))):
+        primals, along = jnp.full((4,), r, dtype), jnp.full((4,), direction, dtype)
+        _, tangent = jax.jvp(preconditioned._squash, (primals,), (along,))
+        (pulled,) = jax.vjp(preconditioned._squash, primals)[1](along)
+        formed, transposed = _squash_emitted(primals, along)
+    for found in (tangent, pulled, formed, transposed):
+        np.testing.assert_array_equal(np.asarray(found), np.full((4,), slope, dtype))
+
+
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+@pytest.mark.parametrize("scale", [4.0, 2.0 ** 60], ids=["ordinary", "saturated"])
+def test_the_squashs_float64_tangent_holds_its_derivative_as_dispatched(forms, scale):
+    """ATK's squash's float64 tangent and its transpose as dispatched (`tangents.tangent`, its generated
+    float64 form), under either policy, within the roundings of its chain and its truth's of the derivative
+    `dr / (1 + |r|)^2` computed apart in NumPy's float64 (three each), on ordinary draws and on draws where
+    `1 + |r|` rounds to `|r|`: a finite, nonzero wrong magnitude that range alone admits fails here."""
+    import dataclasses
+
+    from reference_error import assert_within_roundings
+
+    from dew.nn.kernels import generation
+
+    rng = np.random.default_rng(6731)
+    r = rng.uniform(-scale, scale, 256)
+    direction = rng.standard_normal(256)
+    truth = direction / (1.0 + np.abs(r)) ** 2
+    with (jax.enable_x64(new_val=True),
+          generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms))):
+        emitted = _squash_emitted(jnp.asarray(r, jnp.float64), jnp.asarray(direction, jnp.float64))
+    for found in emitted:
+        assert_within_roundings(found, truth, roundings=6, dtype=np.float64)
+
+
 @pytest.mark.parametrize("seam", ("prefix", "momentum walk", "scaled ratio", "layer norm"))
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):

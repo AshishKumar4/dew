@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from contract_support import EDGES, ORDER_SETS, assert_contract, normal_draw
+from reference_error import assert_as_exact, seeds_for
 
 from dew.algebra import _generated, format_cases, means, scan, windows
 
@@ -285,10 +286,10 @@ def test_a_narrow_floats_derived_tangent_works_in_float32_and_rounds_once(dtype)
 
 
 @pytest.mark.parametrize("forms", ["fast", "accurate"])
-def test_a_float64_derived_tangent_is_its_truth_by_policy(forms):
-    """A float64 derived tangent is the truth's own (`tangent_meanings`), by policy as the kernels' slope is
-    (`precision.logistic_and_slope`): the logistic's at 40 under the accurate forms `s(40) s(-40)`, about
-    4.25e-18, and under the fast ones `s (1 - s)`, which rounds it to zero."""
+def test_a_float64_derived_tangent_takes_its_float64_form_by_policy(forms):
+    """A float64 derived tangent is its generated float64 form (`tangent_cases.WIDE`), by policy as the
+    kernels' slope is (`precision.logistic_and_slope`): the logistic's at 40 under the accurate forms
+    `s(40) s(-40)`, about 4.25e-18, and under the fast ones `s (1 - s)`, which rounds it to zero."""
     from dew.nn import activations, precision
     from dew.nn.kernels import generation
 
@@ -299,6 +300,86 @@ def test_a_float64_derived_tangent_is_its_truth_by_policy(forms):
         _, kernels = precision.logistic_and_slope(x)
     np.testing.assert_array_equal(np.asarray(slope), np.asarray(kernels))
     assert (float(slope) > 0) == (forms == "accurate")
+
+
+def _launch():
+    """A launch bound to its eager twin's meaning (`dew.nn.derivatives.bind`, `Realization.launch`): a normed
+    product over its parameters `(gain, weight)`, its value the launch's (here the twin's plus a term of its
+    rows, so a rule taking the twin's value or the launch's derivatives fails); the bound launch, the twin
+    and the launch."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    def eager(x, parameters):
+        gain, weight = parameters
+        normed = x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + 1e-6) * gain
+        return normed @ weight
+
+    def launched(x, parameters):
+        return eager(x, parameters) + jnp.sum(x * x, axis=-1, keepdims=True)
+
+    bound = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=eager),
+                 Realization(launched, launch=True))
+    return bound, eager, launched
+
+
+@pytest.mark.parametrize("edge", list(EDGES))
+def test_a_launch_bound_to_its_twin_holds_every_order(edge):
+    """A launch bound to its eager twin's meaning (`_launch`): its value the launch's, its tangent the twin's
+    own, and every order finite wherever float64 is."""
+    bound, eager, launched = _launch()
+    x, gain, weight = normal_draw(6501, (4, 8), (8,), (8, 6), scale=EDGES[edge])
+    dx, dgain, dweight = normal_draw(6502, (4, 8), (8,), (8, 6))
+    (cotangent,) = normal_draw(6503, (4, 6))
+    parameters, along = (gain, weight), (dx, (dgain, dweight))
+    np.testing.assert_array_equal(bound(x, parameters), launched(x, parameters))
+    # Its tangent JAX's of the twin, the same program.
+    np.testing.assert_array_equal(jax.jvp(bound, (x, parameters), along)[1],
+                                  jax.jvp(eager, (x, parameters), along)[1])
+    # Its operands flat, as the contract's orders take them.
+    assert_contract(lambda x, gain, weight: bound(x, (gain, weight)), (x, gain, weight),
+                    (dx, dgain, dweight), cotangent, f"a launch bound to its twin {edge}",
+                    plain_fn=lambda x, gain, weight: launched(x, (gain, weight)))
+
+
+def test_a_launchs_second_order_is_as_exact_as_its_twins():
+    """A launch bound to its twin (`_launch`): its second order and its pullback with the gain frozen (one
+    parameter leaf live) as exact as its eager twin's (check 1), its own sums, cancelling ones among them,
+    rounded apart from the twin's."""
+    bound, eager, _ = _launch()
+
+    def orders(site):
+        def run(x, gain, weight, dx, dgain, dweight, cotangent):
+            def pulled(x, parameters):
+                return jax.vjp(site, x, parameters)[1](cotangent)
+            second = jax.jvp(pulled, (x, (gain, weight)), (dx, (dgain, dweight)))[1]
+            frozen = jax.vjp(lambda x, weight: site(x, (gain, weight)), x, weight)[1](cotangent)
+            return second, frozen
+        return run
+
+    def draw(seed):
+        return (*normal_draw(6510 + 3 * seed, (4, 8), (8,), (8, 6)),
+                *normal_draw(6511 + 3 * seed, (4, 8), (8,), (8, 6)), *normal_draw(6512 + 3 * seed, (4, 6)))
+
+    label = "a launch bound to its twin's second order and frozen pullback"
+    assert_as_exact(orders(bound), orders(eager), draw, label,
+                    seeds=seeds_for(orders(eager), draw, label, dew_fn=orders(bound)))
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64], ids=["float32", "float64"])
+def test_a_generated_body_takes_its_float_literal_at_its_operands_width(dtype):
+    """One emitted body run at float32 and at float64 (the logistic's tangent, `s (1 - s) dx`, whose literal
+    one is written over its operand's dtype): its output in the operands' dtype, and its value exact on
+    operands its arithmetic holds exactly at either width. A literal fixed at float32 meets a float64
+    operand in a primitive that takes one dtype, and the body refuses it."""
+    from dew.algebra import tangent_cases_derived
+
+    with jax.enable_x64(new_val=dtype == jnp.float64):
+        x = jnp.zeros((4,), dtype)
+        direction = jnp.asarray([1.0, -2.0, 4.0, 0.5], dtype)
+        value = jnp.asarray([0.5, 0.25, 0.75, 0.125], dtype)
+        (found,) = tangent_cases_derived._logistic_0(x, direction, value)
+    assert found.dtype == dtype
+    np.testing.assert_array_equal(np.asarray(found, np.float64), [0.25, -0.375, 0.75, 0.0546875])
 
 
 def test_a_decayed_pair_holds_its_derivatives():

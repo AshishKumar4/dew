@@ -315,8 +315,8 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     with `axes` (every axis where None) moved last, the form over the last kept axis (one of extent one
     where none is kept) and the reduced ones, however many (a rows form is printed over its operands' rank,
     `_generated.reduced`), each value of the primals' shape laid alike and each other
-    one (the reduction's, its reduced dims kept or not) at the kept axes. Float64's tangent, the precision
-    truths are taken in, is the truth's own (`_truth`); a narrower float's is worked in float32 by its rule
+    one (the reduction's, its reduced dims kept or not) at the kept axes. A float64 call with no form of its
+    own, its meaning's own JAX derivative (`_derivative`); a narrower float's is worked in float32 by its rule
     (`derived_rule`). The form is `chosen`'s, the policy its primal was called under, else the run's."""
     values, structure = jax.tree.flatten(value)
     forms = _forms(name)
@@ -328,7 +328,7 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
         if (entry := forms.cases.get((chosen, TARGET, _generated.key(forms, operands)))) is not None:
             return tuple(entry(*operands))
         if any(jnp.dtype(operand.dtype) == jnp.float64 for operand in operands):
-            return _truth(name, operands, len(values), chosen)
+            return _derivative(name, operands, len(values))
         raise KeyError(f"no generated form of {name} for operands of {_generated.dtypes_of(operands)}")
 
     if layout == "elementwise":
@@ -368,20 +368,16 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     return jax.tree.unflatten(structure, [back(leaf, of) for leaf, of in zip(found, values, strict=True)])
 
 
-def _truth(name: str, operands: Sequence, values: int, chosen: str) -> tuple:
+def _derivative(name: str, operands: Sequence, values: int) -> tuple:
     """The derived tangent `name`'s float64 tangent at `(*primals, *directions, *values)` laid as its form
-    reads them: its meaning's own JAX derivative, or under the accurate policy (`chosen`) its stated truth
-    where that rounds the tangent away (`dew.algebra.tangent_meanings`)."""
+    reads them, where its declaration generates none for float64: its meaning's own JAX derivative
+    (`dew.algebra.tangent_meanings`), a declaration whose meaning's derivative rounds its tangent away or has
+    a pole generating its float64 form (`tangent_cases.WIDE`)."""
     from dew.algebra import tangent_meanings
 
     count = (len(operands) - values) // 2
     primals, directions = tuple(operands[:count]), tuple(operands[count:2 * count])
-    # The stated truth under the accurate policy; the meaning's own derivative under the fast one, as its
-    # float32 forms are (a logistic's `s (1 - s)`, BIBLE §6).
-    if chosen == "accurate" and (stated := tangent_meanings.TRUTHS.get(name)) is not None:
-        found = stated(*primals, *directions)
-    else:
-        found = jax.jvp(tangent_meanings.MEANINGS[name], primals, directions)[1]
+    _, found = jax.jvp(tangent_meanings.MEANINGS[name], primals, directions)
     return tuple(jax.tree.leaves(found))
 
 

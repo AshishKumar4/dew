@@ -60,6 +60,13 @@ class _Fragment:
         self.statics.add(len(self.arguments))
         return self.argument(value)
 
+    def anchor(self, value: Ref) -> Ref:
+        """A literal's dtype anchor (`DtypeOf`): a value the span binds where it does, else an input at a
+        static slot of its own whatever other slot holds it, so two copies match whether or not the anchor
+        is also an operand they compute with (a mask's selected value), and `shared` joins the slots every
+        copy fills alike (`_coalesced`)."""
+        return self.bound.get(value.name) or self.static(value)
+
     def integer(self, value: int) -> Ref:
         """A call's integer argument at a static slot of its own, baked into the helper where every copy
         passes it alike (`_shared_integer_arguments`)."""
@@ -80,10 +87,8 @@ class _Fragment:
         if isinstance(value, StaticTuple) and all(type(n) is int for n in value.values):
             return self.static(value)
         if isinstance(value, Literal) and isinstance(value.dtype, DtypeOf):
-            # Its dtype an input's: the helper reads it off the operand it binds there.
-            dtype = self.operand(value.dtype.operand)
-            assert isinstance(dtype, Ref)
-            return dataclasses.replace(value, dtype=DtypeOf(dtype))
+            # Its dtype an input's: the helper reads it off the operand it binds there (`anchor`).
+            return dataclasses.replace(value, dtype=DtypeOf(self.anchor(value.dtype.operand)))
         if isinstance(value, Literal) and value.integer is not None:
             original = value.integer
             integer = self.operand(original) if isinstance(original, Ref) else self.static(original)
@@ -314,18 +319,19 @@ def _shared_integer_arguments(copies: tuple[_Copy, ...]) -> dict[str, int]:
 
 
 def _coalesced(copies: tuple[_Copy, ...], fixed: dict[str, int]) -> dict[str, Ref]:
-    """Each static slot every copy fills with the value another, earlier slot holds, by the parameter it
-    joins: one parameter where the copies give the slots one value (a mask and a shift alike in each), two
-    where any copy gives them two."""
+    """Each static slot every copy fills with the value an earlier slot holds, a static's or an operand's, by
+    the parameter it joins: one parameter where the copies give the slots one value (a mask and a shift alike
+    in each; a literal's dtype anchor and the value it selects, `_ShareScope.anchor`), two where any copy
+    gives them two."""
     first = copies[0]
-    slots = [i for i in sorted(first.statics) if f"p{i}" not in fixed]
+    slots = [i for i in range(len(first.arguments)) if f"p{i}" not in fixed]
     merged: dict[int, int] = {}
-    for at, i in enumerate(slots):
-        if i in merged:
-            continue
-        for j in slots[at + 1:]:
-            if j not in merged and all(_same(copy.arguments[i], copy.arguments[j]) for copy in copies):
-                merged[j] = i
+    for at, j in enumerate(slots):
+        if j in first.statics:
+            joined = next((i for i in slots[:at] if i not in merged
+                           and all(_same(copy.arguments[i], copy.arguments[j]) for copy in copies)), None)
+            if joined is not None:
+                merged[j] = joined
     return {f"p{j}": Ref(f"p{i}") for j, i in merged.items()}
 
 
@@ -398,7 +404,21 @@ def shared(source: dict[str, Body], *, reserved: Collection[str] = ()) -> dict[s
             invoke = Binding(outputs, Call(name, tuple(found.arguments[i] for i in order)), unpack=True)
             statements = (*body.statements[:found.first], invoke, *body.statements[found.first + width:])
             forms[found.name] = dataclasses.replace(body, statements=statements)
-    return _forwarded(forms, set(source))
+    return {name: _unread_named(body) for name, body in _forwarded(forms, set(source)).items()}
+
+
+def _unread_named(body: Body) -> Body:
+    """`body` with each output of a helper's call it never reads after it named `_`: a helper factored again
+    within another keeps the outputs its first copies read, which the enclosing helper's own may leave
+    unread."""
+    statements = list(body.statements)
+    for place, statement in enumerate(statements):
+        if isinstance(statement, Binding) and statement.unpack:
+            live = _live(body, place + 1)
+            targets = tuple(name if name in live else "_" for name in statement.targets)
+            if targets != statement.targets:
+                statements[place] = dataclasses.replace(statement, targets=targets)
+    return dataclasses.replace(body, statements=tuple(statements))
 
 
 def _forwarded(forms: dict[str, Body], kept: set[str]) -> dict[str, Body]:
