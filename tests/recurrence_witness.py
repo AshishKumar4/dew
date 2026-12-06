@@ -1050,7 +1050,7 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
     carries += [unknown] * (chunks - len(carries)) + [np.asarray(kept_final, np.float64)[0]]
     hosted_operands = _hosted_laid(operands, starts, table, chunk, given=given, delta=delta, aligned=aligned)
     output = _laid(np.asarray(kept_o, np.float64)[0], table, chunk).reshape(chunks, chunk, heads, value_width)
-    begins = _begins(table, starts, aligned=aligned)
+    begins = _begins(table, starts)
     return Run(**hosted_operands, a=chunked(a, chunk), w=chunked(w, key_width), h=memories, read=read,
                scale=scale, write=write, held=held, limbs=limbs, rounded=bool(rounded), given=given,
                wide=bool(wide),
@@ -1077,12 +1077,14 @@ def _hosted_laid(operands: tuple, starts, table, chunk: int, *, given, delta: bo
     return {name: _laid(value, table, chunk) for name, value in found.items()}
 
 
-def _begins(table, starts, *, aligned: bool) -> np.ndarray:
-    """Whether each laid chunk begins a document on the zero memory (`chunked_launch.Sequences`): a document
-    past the row's first laid from a chunk's edge; on a row's own chunks (`aligned`) none, a start's reset
-    zeroing the memory within its chunk."""
-    return np.asarray([first > 0 and not aligned and starts is not None
-                       and bool(np.asarray(starts)[0, first]) for first, _ in table])
+def _begins(table, starts) -> np.ndarray:
+    """Whether each laid chunk begins a document on the zero memory (`chunked_launch.Sequences`): its first
+    token a document's start past the row's first, a document laid from a chunk's edge, or on a row's own
+    chunks one starting on its chunk's first token, whose run starts from none
+    (`chunk_forward._aligned_runs`); one starting inside a row's own chunk is laid on the memory the run
+    before it leaves, its reset zeroing that within the chunk."""
+    return np.asarray([first > 0 and starts is not None and bool(np.asarray(starts)[0, first])
+                       for first, _ in table])
 
 
 def _summed_parts(x, parts: int, rows: int, taken: int | None = None) -> np.ndarray:
