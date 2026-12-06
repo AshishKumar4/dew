@@ -222,21 +222,25 @@ def test_a_server_of_a_known_workload_compiles_every_program_its_passes_run_what
     over a budget declaring no options, a release's default, each pass's own width (its rows' widest,
     rounded up to a power of two) (row 15411), and under a server's bound on the requests a step looks at
     (`rows`), the passes that bound makes, which a warm-up planning the workload apart from the server's
-    steps did not compile (the 06:00 audit's #9). Every executable an earlier test compiled is released
-    first, so none of them serves a pass the warm-up left out."""
+    steps did not compile (the 06:00 audit's #9). Two bodies of four and two options: one pass and one
+    program of four unbounded, a pass each of its own width bounded to one request, each warmed by its
+    own width. Every executable an earlier test compiled is released first, so none of them serves a pass
+    the warm-up left out."""
     from dataclasses import replace
 
     from dew.nn.kernels.options import release
     from dew.telemetry.compiles import Compiles
 
-    bodies = [REQUEST, {**REQUEST, "state": "Is the site down?"}]
+    billing = {"type": "choice", "instructions": "Is this about billing?",
+               "criteria": {"yes": "a charge or a refund", "no": "anything else"}}
+    bodies = [REQUEST, {"state": "Is the site down?", "questions": {"billing": billing}}]
     task = replace(decide, budget=replace(decide.budget, options=None))
     release()
     jax.clear_caches()
     known = ScoringServer(*task.scoring(), rows=rows)
     futures = [known.submit(body) for body in bodies]
     known.compile_waiting()
-    assert known.programs
+    assert sorted(program.options for program in known.programs) == ([4] if rows is None else [2, 4])
     with Compiles(None) as compiles:
         known.run()
     assert [program.name for program in compiles.programs if program.kind == "compiled"] == []

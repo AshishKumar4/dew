@@ -415,8 +415,9 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     tokenizer's, so with the release gone it resumes and trains its second step, and its task loads, its
     processor read from the run's copy (row 15383: the processor was read from the release it recorded,
     which a resume and a load needed in place). Its weights average with a copy of it saved as runs were
-    before they recorded the processor's files (`processor_files` absent): one processor, its files read from
-    the source the copy records (row 15501: the two records differed, the soup refused them as two models).
+    before they recorded the processor's files (`processor_files` absent), and with a copy recording the
+    processor at another path holding the same files: one processor, its files read from the source the copy
+    records, wherever that is (row 15501: the records differed, the soup refused them as two models).
     """
     from run_kinds import QWEN_TINY
 
@@ -438,7 +439,17 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     stated = json.loads(metadata.read_text())
     assert stated["custom_metadata"]["artifact"].pop("processor_files")
     metadata.write_text(json.dumps(stated))
-    assert Decide.averaged([str(tmp_path / "runs" / "media"), str(earlier)]).processor is not None
+    # And with a copy whose processor is the same files at another path, as a run started from a copy of
+    # the release records it: one processor, wherever its source is.
+    elsewhere = tmp_path / "runs" / "elsewhere"
+    shutil.copytree(tmp_path / "runs" / "media", elsewhere)
+    copied = shutil.copytree(release, tmp_path / "copied-release")
+    [metadata] = elsewhere.glob("*/_CHECKPOINT_METADATA")
+    stated = json.loads(metadata.read_text())
+    stated["custom_metadata"]["artifact"]["processor"]["name"] = str(copied)
+    metadata.write_text(json.dumps(stated))
+    soup = Decide.averaged([str(tmp_path / "runs" / "media"), str(earlier), str(elsewhere)])
+    assert soup.processor is not None
     shutil.move(release, tmp_path / "moved")
     trained(run, tmp_path, "media", trainer={"name": "media", "steps": 2, "checkpoint_final": True})
     task = Decide.from_run(str(tmp_path / "runs" / "media"))

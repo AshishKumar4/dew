@@ -297,16 +297,19 @@ def _tokenizer_held(settings: "DecideSettings", run: str) -> "Tokenizer | str | 
     return found if isinstance(found, HFTokenizer) else settings.tokenizer
 
 
-def _processor_identity(settings: "DecideSettings") -> Mapping[str, str] | None:
+def _processor_identity(settings: "DecideSettings") -> tuple[Mapping[str, str], bool] | None:
     """What the media processor of a run is, which runs compare by: its source's files by their hashes,
     as its record states them (`processor_files`) or, a run saved before records did, as its source holds
-    them (`dew.interop.processors.source_files`); None for a run with no processor."""
+    them (`dew.interop.processors.source_files`), and whether it runs its source's own code
+    (`SourceReference.remote_code`); where its source is (its name, revision and folder) aside, so runs
+    of byte-identical processors at other paths or commits average. None for a run with no processor."""
     from dew.interop.processors import source_files
 
     if settings.processor is None:
         return None
     recorded = settings.processor_files
-    return recorded if recorded is not None else source_files(settings.processor)
+    return (recorded if recorded is not None else source_files(settings.processor),
+            settings.processor.remote_code)
 
 
 def _same_tokenizer(one: "Tokenizer | str | None", other: "Tokenizer | str | None") -> bool:
@@ -731,14 +734,14 @@ class Decide(SavedRunTask, InItsForm):
         # by its source's.
         tokenizers = [_tokenizer_held(own, run.directory) for own, run in zip(settings, pinned, strict=True)]
         processors = [_processor_identity(own) for own in settings]
-        for directory, own, held, files in zip(runs, settings, tokenizers, processors, strict=True):
+        compared_apart = ("head", "tokenizer", "tokenizer_files", "processor", "processor_files")
+        for directory, own, held, processor in zip(runs, settings, tokenizers, processors, strict=True):
             differing = [entry.name for entry in fields(DecideSettings)
-                         if entry.metadata.get("derived") != "data"
-                         and entry.name not in ("head", "tokenizer", "tokenizer_files", "processor_files")
+                         if entry.metadata.get("derived") != "data" and entry.name not in compared_apart
                          and getattr(own, entry.name) != getattr(settings[0], entry.name)]
             differing += _head_changes(settings[0].head, own.head)
             differing += [] if _same_tokenizer(held, tokenizers[0]) else ["tokenizer"]
-            differing += [] if files == processors[0] else ["processor_files"]
+            differing += [] if processor == processors[0] else ["processor"]
             if differing:
                 raise NotOneModel(f"the run in {directory} differs from {runs[0]} in its "
                                   f"{', '.join(differing)}, so their weights are not one task's to average")
@@ -1074,7 +1077,8 @@ class Decide(SavedRunTask, InItsForm):
     def _compiled(self, variables: Variables | None, passes: Sequence[tuple[PassShape, Sequence[Encoded]]]
                   ) -> tuple[PassShape, ...]:
         """`passes`, each a shape and the rows a pass of it holds: each program they run (`_widths`)
-        compiled together, once; the shapes compiled, in `pass_shapes`' order."""
+        compiled together, once; each program's shape, its options and question slots its own (two passes
+        of one shape and other widths are two programs), in `pass_shapes`' order."""
         mesh = mesh_of(self.variables if variables is None else variables)
         programs = {}
         for shape, rows in passes:
@@ -1082,8 +1086,12 @@ class Decide(SavedRunTask, InItsForm):
         with contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh), compiled_together():
             for shape, rows in programs.values():
                 self._forwarded(rows, variables, shape)
-        taken = {shape for shape, _ in programs.values()}
-        return tuple(shape for shape in self.pass_shapes if shape in taken)
+        at = {shape: index for index, shape in enumerate(self.pass_shapes)}
+        held = sorted((key for key in programs if key[0] in at),
+                      key=lambda key: (at[key[0]], key[1], key[2] or 0))
+        return tuple(replace(shape, options=options,
+                             questions=shape.questions if questions is None else questions)
+                     for shape, options, questions in held)
 
     def _widths(self, shape: PassShape, rows: Sequence[Encoded]) -> tuple[int, int | None]:
         """The options a pass of `shape` over `rows` pads its questions to and the question slots it widens
