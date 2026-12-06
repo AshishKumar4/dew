@@ -23,6 +23,7 @@ ValueError naming it.
 """
 
 import dataclasses
+import fnmatch
 import functools
 import json
 import operator
@@ -38,7 +39,7 @@ from typing import TYPE_CHECKING, Protocol
 import numpy as np
 from flax import linen as nn
 
-from dew import _records
+from dew import _lineage, _records
 from dew._files import write_atomically
 from dew._model_types import WRAPPERS, config_wrapper, wrapper
 from dew.batch import Variables
@@ -680,6 +681,8 @@ _WRAPPERS: Mapping[str, Callable[[Mapping[str, object], set[str]], WrapperFields
     **dict.fromkeys(_TEXT_VLMS, _text_vlm_wrapper)}
 
 
+
+
 def translate_wrapper_config(hf_config: Mapping[str, object]) -> WrapperFields:
     """Translate a multimodal wrapper into its decoder, tower and projector records.
 
@@ -690,14 +693,18 @@ def translate_wrapper_config(hf_config: Mapping[str, object]) -> WrapperFields:
     embedders project vision patches and raw audio frames, either optional. Gemma 3n's
     embedders also embed their hard vocabulary ranges.
     """
+    # A release verified to be a registered wrapper's code under a new type reads as that wrapper reads its
+    # own (`_lineage.read_as`), its structure one lineage.json verified (`_lineage.admitted` refuses others).
+    hf_config = _lineage.read_as(hf_config)
     model_type = hf_config.get("model_type")
     read = None
     if isinstance(model_type, str):
         bundled = _bundled(model_type)
         read = _WRAPPERS.get(model_type, None if bundled is None else bundled.wrapper)
     if read is None:
-        refuse(f"model_type {model_type!r}",
-                "no supported multimodal wrapper is registered for this model")
+        found = structural_candidates(hf_config)
+        refuse(f"model_type {model_type!r}", "no supported multimodal wrapper is registered for this model"
+                + (f"; {_lineage.unverified(str(model_type), found[0][0], None)}" if found else ""))
     used = {"model_type"}
     record = read(hf_config, used)
     modeling_overrides(hf_config, record["text"], used)
@@ -707,6 +714,107 @@ def translate_wrapper_config(hf_config: Mapping[str, object]) -> WrapperFields:
                 "the wrapper has no counterpart, so translating them would "
                 "silently change the model")
     return record
+
+
+def structural_candidates(hf_config: Mapping[str, object]) -> list[tuple[str, str, tuple[str, ...]]]:
+    """The registered wrappers whose reader takes an unregistered wrapper's config under their own types,
+    each with its text type and the fields it leaves unread, its text config's among them: candidates of
+    a lineage (`dew._lineage`), which tools/lineage_reference.py verifies against the release's own code,
+    and which a refusal names. Never a load: a match of fields and names says nothing of the code."""
+    from dew.interop.decoder_parts import translate_family_config
+
+    readers = {**_WRAPPERS, **{name: family.wrapper for name, family in families().items()
+                               if family.wrapper is not None}}
+    found = []
+    for kind, read in readers.items():
+        layout = WRAPPER_LAYOUTS.get(kind)
+        text_kind = layout.text_type if layout is not None and layout.text_type else f"{kind}_text"
+        text = hf_config.get("text_config")
+        unread: set[str] = set()
+        renamed = {**hf_config, "model_type": kind,
+                   **{key: {**hf_config[key], "model_type": model_type}
+                      for key, model_type in section_types(hf_config, kind).items()}}
+        if isinstance(text, Mapping):
+            if text_kind not in families():
+                continue
+            text = {**text, "model_type": text_kind}
+            try:
+                _, unread = translate_family_config(text, families()[text_kind])
+            except (ValueError, KeyError, TypeError):
+                continue
+            renamed["text_config"] = {key: value for key, value in text.items() if key not in unread}
+        try:
+            used = {"model_type"}
+            read(renamed, used)
+        except (ValueError, KeyError, TypeError):
+            continue
+        found.append((kind, text_kind, tuple(sorted({*unread, *_unread(renamed, used)}))))
+    return found
+
+
+def section_types(hf_config: Mapping[str, object], kind: str) -> dict[str, str]:
+    """Each section of a release's wrapper config but its text config (`vision_config`) whose own type the
+    release states otherwise than the wrapper `kind`'s config class declares that section's
+    (`sub_configs`: Qwen4-MoE's `qwen4_moe_vision` where Qwen4-Exp's is `qwen4_exp_vision`), by the
+    declared type: the type a candidate reads it under (`structural_candidates`, `dew._lineage.read_as`)."""
+    from transformers import CONFIG_MAPPING
+
+    wrapper_class = CONFIG_MAPPING[kind] if kind in CONFIG_MAPPING else None
+    # A section declared by `AutoConfig` (any type) has no type of its own to read it under.
+    declared = {key: getattr(sub, "model_type", None)
+                for key, sub in getattr(wrapper_class, "sub_configs", {}).items()}
+    return {key: model_type for key, model_type in declared.items()
+            if model_type and key != "text_config" and isinstance(section := hf_config.get(key), Mapping)
+            and section.get("model_type") not in (None, model_type)}
+
+
+def release_view(config: Mapping[str, object]) -> Mapping[str, object]:
+    """A release's config as the family that reads it reads its own (`dew._lineage.read_as`): a verified
+    lineage's release under its candidate's types, its fields admitted unread left out; any other as it
+    is."""
+    return _lineage.read_as(config)
+
+
+class ReleaseRecord:
+    """A loaded source's record of how its release was read (`dew.interop.Pretrained.lineage`)."""
+
+    config: Mapping[str, object]
+
+    @property
+    def lineage(self) -> Mapping[str, object]:
+        """How the release was read beside its family's own reading of its own releases
+        (`release_record`)."""
+        return release_record(self.config)
+
+
+def release_record(config: Mapping[str, object]) -> Mapping[str, object]:
+    """How a release was read beside its family's own reading of its own releases (`Pretrained.lineage`):
+    the fields it states that its reference reads nowhere, admitted unread (`release_unread`), and where it
+    is a release of an unregistered type read through a registered family whose reading of it was verified
+    against its own code (`dew._lineage`), tier 2, that family, the reference's transformers commit and the
+    probe's evidence."""
+    held = _lineage.admitted(config)
+    return {**({} if held is None else held.record()), "unread": list(release_unread(config))}
+
+
+def release_unread(config: Mapping[str, object]) -> tuple[str, ...]:
+    """The fields a release states that its reference reads nowhere, admitted unread: its verified
+    lineage's (`dew._lineage`) and its family's (`DecoderFamily.unread`), each it states, by its dotted
+    path in its text config or its own."""
+    text = config.get("text_config")
+    held = text if isinstance(text, Mapping) else config
+
+    def stated(path: str) -> bool:
+        section: object = held
+        for key in path.split("."):
+            if not isinstance(section, Mapping) or key not in section:
+                return False
+            section = section[key]
+        return True
+
+    family = families().get(str(held.get("model_type")))
+    named = {*_lineage.unread(config), *(family.unread if family is not None else ())}
+    return tuple(sorted(path for path in named if stated(path) or path in config))
 
 
 def language_model_name(name: str) -> str | None:
@@ -878,10 +986,11 @@ def language_model_quantization(hf_config: Mapping[str, object], record: Wrapper
     (`quantized_layers`, by its keys) and compressed-tensors' groups' `targets`. A name is renamed as its
     `.weight` routes; a pattern (`re:`, matched as compressed-tensors matches it, from a module name's
     start) is resolved over the wrapper's own modules, those of `inventory`'s tensor names, into the
-    text names of the language model's it matches; an entry no wrapper module is named by (a class, as
-    `Linear`) applies to either checkpoint alike and stays. ModelOpt's table is read per weight of the
-    wrapper's inventory, each taking the longest key naming its module or a container of it, as the
-    codec reads it (`_modelopt_algo`), and keyed by the text name of the language model's. The record
+    text names of the language model's it matches, as is a glob (`*`, `?`, `[`); an entry no wrapper
+    module is named by (a class, as `Linear`) applies to either checkpoint alike and stays. ModelOpt's
+    table is read per weight of the wrapper's inventory, each taking the longest key naming its module or
+    a container of it, as the codec reads it (`_modelopt_algo`), and keyed by the text name of the
+    language model's. The record
     is the wrapper's or its text_config's (`codecs.quantization_record`); None where it is ModelOpt's
     and no layer of the language model survives, which is a dense text checkpoint."""
     from dew.interop.codecs import quantization_record
@@ -914,6 +1023,12 @@ def language_model_quantization(hf_config: Mapping[str, object], record: Wrapper
             if entry.startswith("re:"):
                 pattern = re.compile(entry[3:])
                 out.extend(name for module in wrapper_modules() if pattern.match(module)
+                           and (name := renamed(module)) is not None)
+                continue
+            if any(mark in entry for mark in "*?["):
+                # A glob over module names (Inkling-2-Small-MXFP8's `model.llm.layers.*.attn.*`), matched
+                # whole, `*` across dots, as the release's quantizer matches its modules_to_not_convert.
+                out.extend(name for module in wrapper_modules() if fnmatch.fnmatchcase(module, entry)
                            and (name := renamed(module)) is not None)
                 continue
             try:
@@ -1667,8 +1782,12 @@ def bundle_text_config(config: Mapping[str, object]) -> Mapping[str, object]:
 
 @functools.cache
 def families() -> dict[str, DecoderFamily]:
-    """The single mutable name table, also used for registered source aliases."""
-    return {name: family for family in ENTRIES for name in family.model_types}
+    """The single mutable name table, also used for registered source aliases, and the types of releases
+    verified to be a registered family's code under a new name (`dew._lineage`), each by its
+    family's entry."""
+    held = {name: family for family in ENTRIES for name in family.model_types}
+    return {**held, **{alias: held[candidate] for alias, candidate in _lineage.aliases().items()
+                       if candidate in held}}
 
 
 def family_entry(family: str | DecoderFamily) -> DecoderFamily:

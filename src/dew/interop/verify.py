@@ -38,7 +38,7 @@ import math
 import multiprocessing.spawn
 import tempfile
 import warnings
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -376,6 +376,10 @@ def shrink(hf_config: Mapping[str, object], source: ModelSource | None = None) -
               if key not in _PROBE_DROPPED and key != 'model_type' and key not in aliases}
     fields.update({key('hidden_size'): small_hidden, key('num_attention_heads'): small_heads,
                    key('intermediate_size'): 2 * small_hidden, key('vocab_size'): _VOCAB})
+    if isinstance(unpadded := hf_config.get('unpadded_vocab_size'), int):
+        # The rows a padded table's head computes (Inkling 2's) stay short of the table where they are: the
+        # source pads its stored rows up to `vocab_size` as it loads them.
+        fields['unpadded_vocab_size'] = _VOCAB - 2 if unpadded < sizes.stated('vocab_size') else _VOCAB
     if (depth := sizes.given('num_hidden_layers')) is not None:
         # The depth stays as stated, under the config's own key for it.
         fields[key('num_hidden_layers')] = depth
@@ -1150,15 +1154,18 @@ def _record(key: str, verified: VerifiedMapping) -> None:
         (staging / 'mapping.json').write_text(json.dumps(record_fields(verified, VerifiedMapping)))
 
 
-def _verified(hf_config: Mapping[str, object], source: ModelSource) -> VerifiedMapping | Unmapped:
-    """The probe itself (`verify_mapping`)."""
+def _verified(hf_config: Mapping[str, object], source: ModelSource,
+              conventions: Sequence[tuple[str, decoder_parts.DecoderFamily]] = CONVENTIONS
+              ) -> VerifiedMapping | Unmapped:
+    """The probe itself (`verify_mapping`), over `conventions` (a lineage's one candidate family where
+    tools/lineage_reference.py verifies a release against it)."""
     model_type = source.model_type
     reasons: dict[str, str] = {}
     candidates = []
     # Remote code is admitted by its code alone (`parts`): a whole family's convention is checked on the
     # probe's eval forward, which another training forward, gradient or rotary past the probe's sizes
     # would pass.
-    for convention, family in () if source.remote is not None else CONVENTIONS:
+    for convention, family in () if source.remote is not None else conventions:
         try:
             _translate(hf_config, convention, family)
             candidates.append((convention, family))
@@ -1213,7 +1220,8 @@ def _verified(hf_config: Mapping[str, object], source: ModelSource) -> VerifiedM
             except Exception as error:
                 raise _unavailable(model_type, f"{name} does not run its shrunken config "
                                    f"({type(error).__name__}: {error})") from error
-            return _candidates(model_type, name, reasons, sized, probed, fields)
+            return _candidates(model_type, name, reasons, sized, probed, fields,
+                               assembled=conventions is CONVENTIONS)
 
 
 def _registered(source: ModelSource, config: PretrainedConfig) -> tuple[type, object] | None:
@@ -1228,9 +1236,10 @@ def _registered(source: ModelSource, config: PretrainedConfig) -> tuple[type, ob
 
 
 def _candidates(model_type: str, name: str, reasons: dict[str, str], sized: list, probed: _Source,
-                fields: Mapping[str, object]) -> VerifiedMapping | Unmapped:
-    """The probe's candidates against its reference and twin (`_verified`), parts first: the first whose
-    mapping tier 2's verdict holds, or `Unmapped` with every candidate's reason."""
+                fields: Mapping[str, object], *, assembled: bool = True) -> VerifiedMapping | Unmapped:
+    """The probe's candidates against its reference and twin (`_verified`), parts first where `assembled`
+    (not for a lineage's one family): the first whose mapping tier 2's verdict holds, or `Unmapped` with
+    every candidate's reason."""
     reference = probed.reference
     # The row the source's table pads, nn.Embedding's notion (Gemma's scaled table is one); a lookup
     # of another kind has no padding_idx to pad by. The reference ran, so torch is installed.
@@ -1244,6 +1253,8 @@ def _candidates(model_type: str, name: str, reasons: dict[str, str], sized: list
         reference.save_pretrained(scratch)
         assembly = None
         try:
+            if not assembled:
+                raise parts.Ambiguous("a lineage verifies its one candidate family alone")
             assembly = parts.assemble(reference, _saved_names(Path(scratch)))
         except parts.Ambiguous as ambiguous:
             reasons[PARTS] = str(ambiguous)

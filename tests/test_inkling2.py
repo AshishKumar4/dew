@@ -123,3 +123,60 @@ def test_a_source_whose_loop_changed_is_refused_its_save():
         dataclasses.replace(loaded, model=loaded.model.clone(loop=passes)).export()
 
 
+def test_a_release_and_its_vision_tower_load_without_their_weights_at_their_shapes():
+    """A load without its weights (`Pretrained.load(..., weights=False)`, how tools/lineage_reference.py
+    reads a release) builds the model the full load builds, every variable at its shape and dtype: the
+    vision tower's patch map and class position laid out by their shapes alone, no value asked."""
+    full = load('inkling2-vision-tiny')
+    shapes = Pretrained.load(FIXTURES / 'inkling2-vision-tiny', weights=False, dtype='float32')
+    assert shapes.model == full.model
+    assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), shapes.variables) == jax.tree.map(
+        lambda leaf: (leaf.shape, leaf.dtype), full.variables)
+
+
+def test_its_expert_banks_are_read_by_their_layout_whatever_type_or_format_states_them():
+    """Inkling 2's expert banks are read by their tensor layout, fused `w13_weight` and `w2_weight` beside
+    their scales (`codecs.with_expert_banks`), not by the release's model_type: a release of another type
+    storing them under ModelOpt NVFP4 (Inkling-2-Small), or its MXFP8 banks alone under fp8 `[1, 32]` ue8m0
+    blocks (Inkling-2-Small-MXFP8), names and decodes each bank as Inkling 2's own codec does."""
+    from dew.interop import codecs
+    from dew.interop.sources import load_shards
+
+    tensors = load_shards(FIXTURES / 'inkling2-tiny-nvfp4')
+    own = codecs.inkling2_experts()
+    banks = own.names(tensors)
+    nvfp4 = [name for name in banks if name + '_amax' in tensors]
+    mxfp8 = [name for name in banks if name not in nvfp4]
+    assert nvfp4 and mxfp8
+    mxfp8_only = {name: tensor for name, tensor in tensors.items()
+                  if not any(name.startswith(bank) for bank in nvfp4)}
+    stated = ((tensors, banks, {'quant_method': 'modelopt', 'quant_algo': 'NVFP4'}),
+              (mxfp8_only, mxfp8, {'quant_method': 'fp8', 'activation_scheme': 'dynamic',
+                                   'weight_block_size': [1, 32], 'scale_fmt': 'ue8m0',
+                                   'modules_to_not_convert': ['model.llm.unembed',
+                                                              'model.llm.layers.*.attn.*']}))
+    for held, named, quantization in stated:
+        codec = codecs.source_quantization({'model_type': 'inkling2', 'quantization_config': quantization})
+        assert codec is not None and codec.names(held) == tuple(named)
+        for name in named:
+            np.testing.assert_array_equal(codec.decode(held, name), own.decode(held, name))
+
+
+def test_a_release_stating_a_variable_pass_count_loads_as_its_reference_computes(tmp_path):
+    """A release stating fields its reference reads nowhere (TML-d24-varloop-research's
+    `tool_call_author_name_mode`, and `loop_config.is_varloop`, a pass count chosen at inference) loads as
+    transformers computes it: its loop at the fixed passes, the model and every variable the release's
+    without them, and both named unread in its record (`Pretrained.lineage`)."""
+    import shutil
+
+    directory = Path(shutil.copytree(FIXTURES / 'inkling2-tiny', tmp_path / 'varloop'))
+    config = json.loads((directory / 'config.json').read_text())
+    text = config['text_config']
+    config['text_config'] = {**text, 'tool_call_author_name_mode': 'tool',
+                             'loop_config': {**text['loop_config'], 'is_varloop': True}}
+    (directory / 'config.json').write_text(json.dumps(config))
+    stated, own = Pretrained.load(directory, dtype='float32'), load('inkling2-tiny')
+    assert stated.model == own.model
+    jax.tree.map(np.testing.assert_array_equal, stated.variables, own.variables)
+    assert stated.lineage['unread'] == ['loop_config.is_varloop', 'tool_call_author_name_mode']
+

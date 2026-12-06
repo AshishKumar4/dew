@@ -54,13 +54,18 @@ _PLAIN = Wrapper()
 
 
 def wrapper(model_type: str | None) -> Wrapper:
-    """The kind of wrapper `model_type` is (`WRAPPERS`), a plain one where it names none."""
-    return WRAPPERS.get(model_type or '', _PLAIN)
+    """The kind of wrapper `model_type` is (`WRAPPERS`), a verified lineage's its candidate's
+    (`dew._lineage`), a plain one where it names none."""
+    from dew import _lineage
+
+    name = model_type or ''
+    return WRAPPERS.get(name, WRAPPERS.get(_lineage.aliases().get(name, ''), _PLAIN))
 
 
 def config_wrapper(config: Mapping[str, object]) -> Wrapper:
     """The kind of wrapper a config's `model_type` names (`wrapper`), as the config holds it."""
-    return next((kind for name, kind in WRAPPERS.items() if name == config.get('model_type')), _PLAIN)
+    model_type = config.get('model_type')
+    return wrapper(model_type) if isinstance(model_type, str) else _PLAIN
 
 SANDWICH_NORMS = {
     'input_layernorm': 'input_layernorm',

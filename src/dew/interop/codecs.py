@@ -59,7 +59,7 @@ import math
 import re
 import threading
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache, partial
 from types import MappingProxyType
 from typing import Literal, overload
@@ -1914,7 +1914,7 @@ weights they name and refuses a format it cannot, before a family translator see
 
 
 # --------------------------------------------------------------------------
-# Inkling 2's experts (quant_method modelopt under model_type inkling2_loop)
+# Inkling 2's experts (fused banks under modelopt NVFP4 or fp8 [1, 32] ue8m0, read by their layout)
 # --------------------------------------------------------------------------
 #
 # thinkingmachines/Inkling-2-Mini states `{quant_method: modelopt, quant_algo: NVFP4}` and stores its
@@ -1926,10 +1926,42 @@ weights they name and refuses a format it cannot, before a family translator see
 # (core_model_loading.py `Inkling2LoopDequantizeExperts` at 3a96649): every product in float32, the
 # group's scale first and the expert's factor after.
 
-INKLING2_TYPES = ("inkling2_loop", "inkling2_loop_text")
-"""The model types whose `modelopt` quantization is Inkling 2's own expert storage."""
-
 _INKLING2_PARTS = ("_scale", "_amax", "_outer_scale_denominator")
+
+_INKLING2_BANKS = (".w13_weight", ".w2_weight")
+"""An Inkling 2 expert bank's name ends so (`_inkling2_names`): its fused gate and up, or its down, banks
+`[experts, rows, columns]`, a tensor layout no other format stores under these names."""
+
+
+def _inkling2_bank(name: str) -> bool:
+    return name.endswith(_INKLING2_BANKS)
+
+
+def with_expert_banks(banks: SourceQuantization, rest: SourceQuantization) -> SourceQuantization:
+    """`rest`, a checkpoint's format as its quantization_config states it, beside Inkling 2's expert banks
+    (`inkling2_experts`) wherever the checkpoint stores them (`_inkling2_bank`): the codec is chosen by the
+    tensors' layout, not the release's model_type, so a release of another type that stores its experts
+    so (Inkling-2-Small's NVFP4 under modelopt, its MXFP8 under fp8 `[1, 32]` ue8m0 blocks) reads them as
+    Inkling 2's do, and every other weight as `rest` reads it."""
+
+    def names(tensors: Mapping[str, Stored]) -> tuple[str, ...]:
+        held = _inkling2_names(tensors)
+        parted = {name + part for name in held for part in ("", *_INKLING2_PARTS)}
+        return (*held, *rest.names({name: tensor for name, tensor in tensors.items() if name not in parted}))
+
+    def chosen(name: str) -> SourceQuantization:
+        return banks if _inkling2_bank(name) else rest
+
+    return replace(rest, names=names, partners=lambda name: chosen(name).partners(name),
+                   decode=lambda tensors, name: chosen(name).decode(tensors, name),
+                   encode=lambda name, weight: chosen(name).encode(name, weight),
+                   grid=lambda name: chosen(name).grid(name),
+                   decode_kept=None if rest.decode_kept is None else (
+                       lambda tensors, name, dtype: (banks.decode(tensors, name).astype(dtype)
+                                                     if _inkling2_bank(name)
+                                                     else rest.decode_kept(tensors, name, dtype))),
+                   as_nvfp4=lambda tensors, name: (banks.as_nvfp4(tensors, name) if _inkling2_bank(name)
+                                                   else rest.as_nvfp4(tensors, name)))
 
 
 def _inkling2_names(tensors: Mapping[str, Stored]) -> tuple[str, ...]:
@@ -2114,6 +2146,10 @@ def source_quantization(config: Mapping[str, object], *, scale_dtype: str | None
         return mxfp4_store(side, None if heads is None else _records.integer(heads, "num_key_value_heads"))
     if method == "fp8":
         block, ue8m0 = fp8_format(quantization)
+        if block == (1, 32) and ue8m0:
+            # MXFP8: E4M3 values under one power-of-two exponent per 32 inputs, Inkling 2's MXFP8 banks among
+            # them (Inkling-2-Small-MXFP8), read by their layout.
+            return with_expert_banks(inkling2_experts(grid, loaded), fp8_blocks(block, ue8m0=ue8m0))
         return fp8_blocks(block, ue8m0=ue8m0)
     if method == "mxfp4":
         return MXFP4
@@ -2132,13 +2168,9 @@ def source_quantization(config: Mapping[str, object], *, scale_dtype: str | None
     if method == "gptq":
         return gptq(_integer_bits(quantization, "gptq"),
                     v1=quantization.get("checkpoint_format", "gptq") == "gptq", grid=grid)
-    if method == "modelopt" and config.get("model_type") in INKLING2_TYPES:
-        if quantization.get("quant_algo") != "NVFP4":
-            raise ValueError(f"Inkling 2's release states quant_algo 'NVFP4' over its experts, got "
-                             f"{quantization.get('quant_algo')!r}")
-        return inkling2_experts(grid, loaded)
     if method == "modelopt":
-        return modelopt_nvfp4(config, quantization, grid)
+        # Inkling 2's expert banks wherever a checkpoint stores them, by their layout (`with_expert_banks`).
+        return with_expert_banks(inkling2_experts(grid, loaded), modelopt_nvfp4(config, quantization, grid))
     raise ValueError(
         f"quantization_config names quant_method {method!r}; this loader reads fp8 (DeepSeek's "
         f"blocks and V4 `.scale` storage), mxfp4 (GPT OSS), compressed-tensors "
