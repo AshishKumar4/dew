@@ -13,10 +13,13 @@ instruction a kernel emits."""
 
 import collections
 import concurrent.futures
+import contextlib
 import contextvars
 import dataclasses
 import functools
+import hashlib
 import itertools
+import logging
 import math
 import operator
 import threading
@@ -79,6 +82,8 @@ from dew.nn.kernels.templates.operation_work import (
     operation_work,
 )
 from dew.telemetry.instrumentation import BOUNDED
+
+_log = logging.getLogger(__name__)
 
 
 class Unpriced(ValueError):
@@ -1903,7 +1908,7 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
     settled: Launched | None = None
     token = _COUNTING_HERE.set(True)
     try:
-        return (settled := _launched(kernel, stated, forms, buffers))
+        return (settled := _kept(kernel, stated, key, forms, buffers))
     finally:
         _COUNTING_HERE.reset(token)
         with _COUNTING:
@@ -1915,7 +1920,7 @@ def _counted_once(kernel, stated: Stated) -> "Launched":
         counting.set_result(settled)
 
 
-def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> Hashable | None:
+def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) -> tuple | None:
     """What a kernel equation's count reads (`_launched`): its kernel by the name `report.named` gave it in
     this process (`report.named_here`: its launch's identity, the config its emission reads and its form,
     the one name a kernel's module goes by, which the lowering cache and Mosaic's compile key it by too and
@@ -1943,6 +1948,69 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
             generation.lowering_platform(), generation.lowering_capability(),
             generation.gpu_target().generation, generation.interpreted_target().generation,
             launches.interpreting(), stated)
+
+
+def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Mapping) -> "Launched":
+    """A named kernel's count (`_launched`) as a start before kept it in the tuning store for what decides it
+    (`_kept_key`, `tuning.stored_choice`), else counted and kept there: a GEMM-heavy model's start counted
+    each of its kernels afresh, 1.8-9.0 s of a cold process's 32-43 s, and a second start all of it again
+    (row 15557, FS-COUNTTIMES). Kept only where the count read no declared fact (`dew._facts.recording`),
+    whose answer no key states; counted each start where no key states what decides it."""
+    from dew import _facts
+    from dew.nn.kernels import tuning
+
+    stored_key, bucket = _kept_key(kernel, key), generation.gpu_target().generation
+    if stored_key is not None and isinstance(found := tuning.stored_choice(bucket, stored_key), tuple):
+        return Launched(*found)
+    with _facts.recording() as reads:
+        launched = _launched(kernel, stated, forms, buffers)
+    if stored_key is not None and not reads:
+        # A count holding a value no JSON states (a NumPy scalar of its own type, a NaN) is kept by none.
+        with contextlib.suppress(TypeError, ValueError):
+            tuning.store_choice(bucket, stored_key, tuple(launched))
+    return launched
+
+
+def _kept_key(kernel, key: tuple) -> str | None:
+    """What decides a named kernel's count across starts (`report.stored_key`): what a process keys it on
+    (`_count_key`), each aval by its type's text, the whole targets it counts for and interprets
+    (`generation.gpu_target`, `interpreted_target`), its body by the lowering cache's structural encoding of
+    it (`_encoded_body`), which identifies every callable the count runs (an inlined Mosaic GPU body's
+    function, `inline_work.body_work`) by its code, state and package, and the counting code (this module's,
+    which imports every part of the count). None where a part has no JSON form (`tuning.encoded`), the
+    body none (`_encoded_body`), or the installation no seal."""
+    from dew.nn.kernels import tuning
+
+    name, primitive, avals, buffers, grid, cluster, threads, forms, platform, capability, *_, interpreting, \
+        stated = key
+    if (body := _encoded_body(kernel)) is None:
+        return None
+    try:
+        fields = (name, primitive, [str(aval) for aval in avals],
+                  [[at, given, str(aval)] for at, (given, aval) in buffers], [*grid],
+                  [[axis, size] for axis, size in cluster], tuning.encoded(threads), forms, platform,
+                  tuning.encoded(capability), tuning.encoded(generation.gpu_target()),
+                  tuning.encoded(generation.interpreted_target()), interpreting, tuning.encoded(stated), body)
+    except TypeError as unencoded:
+        _log.debug("%s's count is kept by no start: %s", name, unencoded)
+        return None
+    return report.stored_key(frozenset({__name__}), *fields)
+
+
+def _encoded_body(kernel) -> str | None:
+    """The digest of a kernel's body as the Pallas lowering cache encodes it to key the module it lowers
+    (`lowering_cache._jaxpr_encoded`, its placement kept): each equation, operand, constant and parameter by
+    its structure, every callable the body holds by its code, what its cells and defaults hold and its
+    package's tree (a declared source's, Dew's, whose globals its code reads; JAX's by the sealed
+    installation), and a body holding what it cannot identify none (`Uncacheable`): a function of a user's,
+    an array a callable holds, a class with no encoding. None for such a body, whose count no start keeps."""
+    from jax._src.pallas.mosaic_gpu import lowering_cache, lowering_cache_encoding
+
+    try:
+        return hashlib.sha256(lowering_cache._jaxpr_encoded(_body(kernel), placed=True)[1]).hexdigest()
+    except lowering_cache_encoding.Uncacheable as uncacheable:
+        _log.debug("%s's count is kept by no start: %s", kernel.primitive.name, uncacheable)
+        return None
 
 
 def _effective_forms(kernel) -> Mapping | None:
