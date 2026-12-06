@@ -32,7 +32,8 @@ def test_a_shared_modules_comments_and_docstrings_rekey_no_row_and_its_code_does
 def test_only_executable_changes_to_shared_python_inputs_force_a_cold_plan(ci, tmp_path, name):
     module = tmp_path / name
     module.parent.mkdir(parents=True)
-    (tmp_path / ".armada.json").write_text(json.dumps({"environment": {"key": ["tools/fetched_fixtures.py"]}}))
+    config = {"environment": {"key": ["tools/fetched_fixtures.py"]}}
+    (tmp_path / ".armada.json").write_text(json.dumps(config))
     module.write_text('LIMIT = 1\n"Old description."\n')
     git(tmp_path, "init", "-q")
     git(tmp_path, "add", ".")
