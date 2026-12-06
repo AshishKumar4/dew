@@ -195,8 +195,8 @@ class Tiles:
     call's."""
     split_keys: bool = dataclasses.field(default=False, kw_only=True)
     """Whether the states walk takes a key block a program of a write gated on its keys (`Call.gated_keys`,
-    `states._split_keys`): derived where the walk's whole-head grid runs in one wave, at its value block
-    (`template.Mosaic._split`), never with its value blocks regrouped."""
+    `states._split_keys`): derived at the walk's value block and walkers where the split runs in one wave or
+    on a family without a producer (`template.Mosaic._split`)."""
 
     @property
     def output_block(self) -> int:

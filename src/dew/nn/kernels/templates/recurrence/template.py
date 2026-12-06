@@ -1079,7 +1079,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
             # REC-m2-fwd-prof-gh200).
             programs = self._programs(ba, chosen, target, training=training)
             waves = -(-programs // (target.multiprocessors * held))
-            return self._walked(ba, chosen, target, waves, training=training, refused=refused)
+            walked = self._walked(ba, chosen, target, waves, training=training, refused=refused)
+            return self._split(ba, walked, target, training=training)
         # Narrower only while the fast backward holds where it held at the block given way from, and only
         # while the block's states ring holds one stage: of one wave, the widest whose ring holds two.
         held = trains(trained)
@@ -1094,14 +1095,15 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
     def _split(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
                training: bool) -> mainloop.Tiles:
-        """`tiles` of one wave with a keys-gated write's key head split across programs (`Tiles.split_keys`,
-        `states._split_keys`) at the same value block and walkers, where the split's programs are more than
-        the whole head's (a call the split takes) and either still run in one wave or run on a family whose
-        consumers hide their latency by resident warps (mma.sync, no producer: `resources.hidden`); `tiles`
-        else. In one wave, Nemotron-H 30B's SSD forward ran 0.920x split on a GH200
-        (REC-15695-ab-gh200-abbd1d32); past it 0.895x on an A100, but 4B's 1.310x on a GH200, whose producer
-        holds its loads in flight across its whole-head walk (REC-15695-ab2-{a100,gh200}-7d4361ad; row
-        15695)."""
+        """`tiles`, from either of `_derive`'s branches, with a keys-gated write's key head split across
+        programs (`Tiles.split_keys`, `states._split_keys`) at the same value block and walkers, where the
+        split's programs are more than the whole head's (a call the split takes) and either still run in one
+        wave or run on a family whose consumers hide their latency by resident warps (mma.sync, no producer:
+        `resources.hidden`); `tiles` else. Measured: Nemotron-H 30B's SSD forward 0.920x split in one wave on
+        a GH200 (REC-15695-ab-gh200-abbd1d32) and 0.895x past it on an A100; 4B's 0.908x past it on an A100,
+        its walk's multi-wave branch (REC-15695-ab3-a100-a8acfd35), but 1.216x and 1.310x past it on a
+        GH200, whose producer holds its loads in flight across its whole-head walk (REC-m2-ab6-gh200-7e264358,
+        REC-15695-ab2-gh200-7d4361ad; row 15695)."""
         split = dataclasses.replace(tiles, split_keys=True)
         more = (self._programs(ba, split, target, training=training)
                 > self._programs(ba, tiles, target, training=training))
