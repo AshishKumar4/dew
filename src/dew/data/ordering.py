@@ -337,12 +337,23 @@ class Places:
     def __len__(self) -> int:
         return self._counted[1][-1]
 
+    @functools.cached_property
+    def _end(self) -> int:
+        """The place past the last of these, 0 where there are none."""
+        if not self.rows:
+            return 0
+        _, stop, spans = self.rows[-1]
+        return spans[-1][1] if self.length is None else (stop - 1) * self.length + spans[-1][1]
+
     def free(self, start: int, count: int) -> int:
         """Where a read drawing past these places in order from `start` has drawn `count` places: the least
         place before which `count` places from `start` on are not among them. `y - below(y)` grows by one at
         each place not among them and by none at one, so the least `y` it grows to `count` past `start` at is
         found by halving, between `count` places on and those with every one of these past `start` beside."""
         wanted = start - self.below(start) + count
+        if wanted + len(self) > self._end:
+            # Past the last of them it draws every place: as many on as it wants beside all of them.
+            return wanted + len(self)
         low, high = start + count, start + count + len(self) - self.below(start)
         while low < high:
             middle = (low + high) // 2

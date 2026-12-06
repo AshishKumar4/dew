@@ -149,10 +149,13 @@ def launched(*arguments: str, env: dict) -> subprocess.CompletedProcess:
 
 def test_a_tpu_ranks_stacks_are_asked_for_over_its_workers_gcloud_ssh(tmp_path):
     """A rank on a TPU's worker is asked for its stacks as it was started, over gcloud's ssh to that worker
-    of that TPU, its reader's ask its command (row 15600: asked over plain ssh to its name for the log,
-    `pod-b worker 0`, which names no destination, its reader was never asked)."""
-    tools = tmp_path / "bin"
+    of that TPU in its zone, its reader's ask its command: the last rank of two v5e-16 slices, the second's
+    second worker (row 15600: asked over plain ssh to its name for the log, `pod-b worker 1`, which names no
+    destination, its reader was never asked)."""
+    tools, config = tmp_path / "bin", tmp_path / "config"
     tools.mkdir()
+    config.mkdir()
+    (config / "tpu.toml").write_text('accelerator_type = "v5e-16"\n')
     gcloud = tools / "gcloud"
     gcloud.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$ASKED"\n')
     gcloud.chmod(0o755)
@@ -161,14 +164,13 @@ def test_a_tpu_ranks_stacks_are_asked_for_over_its_workers_gcloud_ssh(tmp_path):
                "                   dry_run=True).tpu_pool()\n"
                "StackWatch(processes).ask(processes[-1], 4242)\n")
     env = {**ENV, "PATH": f"{tools}{os.pathsep}{ENV['PATH']}", "ASKED": str(tmp_path / "asked"),
-           "DEW_CONFIG_DIR": str(tmp_path / "config")}
+           "DEW_CONFIG_DIR": str(config)}
     done = subprocess.run([sys.executable, "-c", program], cwd=REPO_ROOT, env=env, capture_output=True,
                           text=True, timeout=120)
     assert done.returncode == 0, done.stdout + done.stderr
     asked = (tmp_path / "asked").read_text().splitlines() if (tmp_path / "asked").exists() else []
     assert any(argument.endswith("pod-b") for argument in asked), (asked, done.stdout)
-    assert "--command=kill -USR1 4242" in asked
-    assert any(argument.startswith("--worker=") for argument in asked)
+    assert {"--command=kill -USR1 4242", "--worker=1", "--zone=us-central2-b"} <= set(asked), asked
 
 
 def test_a_gpu_pool_of_more_processes_than_gpus_is_refused_before_any_rank_starts(tmp_path):
