@@ -23,6 +23,7 @@ from typing import Literal, TypedDict, overload
 import grain.python as grain
 import numpy as np
 
+from dew import _environment
 from dew._builds import dew_cache_dir
 from dew._records import integer
 from dew.data.concurrent import Concurrently, Pool
@@ -65,7 +66,7 @@ def automatic_root(loading: Loading) -> str | None:
     (`dew._builds.dew_cache_dir`), a local root holding at most `Cache.keep_local_bytes`, its oldest
     generations evicted first (`LocalRetention`). None where the run's `loading` opts out
     (`Loading(cache=False)`) or the process does (`DEW_DATA_CACHE=off`)."""
-    named = os.environ.get(AUTOMATIC)
+    named = _environment.read(AUTOMATIC)
     if not loading.cache or (named is not None and named.strip().lower() in ("off", "0", "false", "")):
         return None
     return named or os.path.join(dew_cache_dir(), "data")

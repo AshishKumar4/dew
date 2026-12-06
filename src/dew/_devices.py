@@ -19,7 +19,7 @@ import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
 
-from dew import _pool, _xla_flags
+from dew import _environment, _pool, _xla_flags
 from dew._builds import (
     CUDA_BUILDS,
     LEAST_CUBLAS_BESIDE_TENSOR_MEMORY,
@@ -185,7 +185,7 @@ def run_flag(name: str) -> str | None:
     value."""
     value = xla_flag(name)
     policy = _POLICY.get(name)
-    applied = (name in os.environ.get(APPLIED, "").split() and policy is not None
+    applied = (name in (_environment.read(APPLIED) or "").split() and policy is not None
                and _flag(policy, name) == value)
     return None if value is None or applied else value
 
@@ -215,7 +215,7 @@ def keep_roundings() -> None:
     for name, setting in _POLICY.items():
         if xla_flag(name) is None:
             apply_xla_flags(setting)
-            os.environ[APPLIED] = " ".join(sorted({*os.environ.get(APPLIED, "").split(), name}))
+            os.environ[APPLIED] = " ".join(sorted({*(_environment.read(APPLIED) or "").split(), name}))
 
 
 # Dew's two departures from XLA's defaults on every platform, each applied by `keep_roundings` only where
@@ -395,7 +395,7 @@ def pool_statement() -> dict[str, JSON]:
     named = next((os.environ[name] for name in FRACTIONS if name in os.environ), None)
     if named is None:
         return {"share": JAX_SHARE, "source": "jax"}
-    share, _, by = os.environ.get(WRITTEN, "").partition(":")
+    share, _, by = (_environment.read(WRITTEN) or "").partition(":")
     return {"share": float(named), "source": by if share == named else "named"}
 
 

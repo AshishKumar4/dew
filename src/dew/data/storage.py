@@ -38,6 +38,7 @@ from fsspec.implementations.local import LocalFileSystem
 from fsspec.spec import AbstractFileSystem
 from typing_extensions import TypeIs
 
+from dew import _environment
 from dew._builds import dew_cache_dir
 from dew._files import inside, write_atomically
 from dew._records import JSON, json_value, record, text
@@ -1032,7 +1033,7 @@ def _registered() -> None:
     not the import."""
     from dew._cache import dew_config_dir
 
-    named = os.environ.get("DEW_STORAGE_CONFIG")
+    named = _environment.read("DEW_STORAGE_CONFIG")
     config = Path(named).expanduser() if named else dew_config_dir() / "storage.toml"
     if config.is_file():
         for name, values in tomllib.loads(config.read_text()).items():

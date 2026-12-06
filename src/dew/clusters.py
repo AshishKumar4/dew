@@ -40,6 +40,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from dew import _environment
+
 COORDINATOR = "JAX_COORDINATOR_ADDRESS"
 """host:port of process 0's coordinator service, which JAX reads itself too."""
 LOCAL_DEVICES = "JAX_LOCAL_DEVICE_IDS"
@@ -103,12 +105,13 @@ class Launched:
     name = "dew launch"
 
     def detected(self) -> bool:
-        return PROCESS_COUNT in _environ(self.environ)
+        return _environment.read(PROCESS_COUNT, _environ(self.environ)) is not None
 
     def joining(self) -> Joining:
         environ = _environ(self.environ)
-        return Joining(environ.get(COORDINATOR), int(environ[PROCESS_COUNT]), int(environ[PROCESS_ID]),
-                       _devices(environ.get(LOCAL_DEVICES)), detection="deactivate")
+        return Joining(environ.get(COORDINATOR), int(_environment.required(PROCESS_COUNT, environ)),
+                       int(_environment.required(PROCESS_ID, environ)), _devices(environ.get(LOCAL_DEVICES)),
+                       detection="deactivate")
 
     def place(self) -> Joining:
         return self.joining()

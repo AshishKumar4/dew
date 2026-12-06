@@ -61,7 +61,7 @@ from egglog import ConvertError, String, Vec, f64, get_callable_args, i64
 from jax.core import ShapedArray
 from jax.extend.core import Jaxpr, JaxprEqn, Primitive, primitives
 
-from dew import _code, _files
+from dew import _code, _environment, _files
 from dew._builds import dew_cache_dir
 from dew.algebra import records, rules, terms
 from dew.algebra.terms import Term
@@ -97,14 +97,14 @@ def directory() -> str:
     where it is set (a store many processes and machines share, each entry written whole by its one rename,
     `written`: two writers of one name write one record, its key every input of its derivation), else Dew's
     cache's."""
-    return os.environ.get("DEW_DERIVED_DIR") or os.path.join(dew_cache_dir(), "algebra", "derived")
+    return _environment.read("DEW_DERIVED_DIR") or os.path.join(dew_cache_dir(), "algebra", "derived")
 
 
 def shipped() -> str:
     """Where the read-only entries are, read after Dew's cache's and never written: `DEW_DERIVATIONS` where
     it is set (a store `tools/derived_catalogue.py` built for a site's own GPUs and meshes, every run of it
     reading it), else the package's (`SHIPPED`)."""
-    return os.environ.get("DEW_DERIVATIONS") or SHIPPED
+    return _environment.read("DEW_DERIVATIONS") or SHIPPED
 
 
 def key(closed, region: terms.Region, sets: Sequence[str], parts: Sequence[object]) -> str | None:
