@@ -174,10 +174,11 @@ def test_a_kernel_gradients_planner_sizes_the_ring_its_kernel_allocates():
     """The GEMM template's dense kernel gradient of 128 rows called with an empty pair of gather tables, two
     steps of a 64-row tile at three stages, compiled by Mosaic for a compile-only A100 on this CPU through
     ptxas: no table, so its kernel states its two steps (its cp.async ring two slots deep, not three,
-    `mosaic_sm80._depth`) and reads its stage as loaded. Its planner sizes its
-    shared memory as its kernel asks for it (`mosaic_failures`: the planner's model against the kernel's
-    binary), its ring by its kernel's own rule and walk (row 15607: a rule of its own read the empty pair as a
-    gather, its ring whole and its stage rewritten)."""
+    `mosaic_sm80._depth`) and reads its stage as loaded. The launch takes the call on an A100, whose bundle
+    gathers no rows beside a matrix's loads, and its planner sizes its shared memory as its kernel asks for it
+    (`mosaic_failures`: the planner's model against the kernel's binary), its ring by its kernel's own rule
+    and walk (row 15607: its planner read the empty pair as a gather: no A100 bundle took the call, and its
+    ring was whole and its stage rewritten)."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
     from dew.nn.kernels.templates.gemm import tiling
@@ -189,6 +190,7 @@ def test_a_kernel_gradients_planner_sizes_the_ring_its_kernel_allocates():
     with generation.assumed("sm80"):
         ba = launch.bind(tokens, cotangent, sizes, (), (None, None), out_dtype="float32", interpret=False,
                          dense=True)
+        assert launch.eligible(ba, generation.gpu_target())
         model = _model(launch, ba, tiles)
     case = support.KernelCase(f"tgmm no tables {tiles}", lambda: launch.lowering(ba, tiles),
                               {"dew_tgmm": model})

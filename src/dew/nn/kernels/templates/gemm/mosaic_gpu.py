@@ -1783,7 +1783,8 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
                          f"scales an exact {SCALE_DEPTH}-row step, not {tiles}")
     if prologue is not None and not family.issues_in_consumers:
         raise ValueError(f"a kernel gradient's prologue requires consumer-issued products, not {tiles}'s")
-    tables = (None, None) if gather is None else tuple(gather)
+    gather = tgmm_gather(gather)
+    tables = (None, None) if gather is None else gather
     _tgmm_tables_refused(tables, tiles, family, dense=dense, k_major=k_major,
                          step_scaled=step_scales is not None)
     m, k = lhs.shape if k_major else lhs.shape[::-1]
@@ -1799,7 +1800,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         raise ValueError(f"a [{k}, {m}] by [{k2}, {n}] kernel gradient does not take {tiles}")
     # A stage read as loaded (`rows_unstaged`), or rewritten by the family's own role (`rewrites`).
     unstaged = not k_major and rows_unstaged(dense=dense or whole_steps, prologue=prologue,
-                                             tabled=tgmm_tabled(gather))
+                                             tabled=gather is not None)
     _pingpong_refused(tiles, unstaged)
     _pair_refused(tiles, family, transpose_lhs=False, exact_sums=exact_sums, scaled=step_scales is not None,
                   parts=(prologue, gather), rewritten=rewrites(family, k_major, unstaged))
@@ -1836,7 +1837,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     # a step, else at most one more for each group starting after the first and no more groups nonempty than
     # the call's rows (`pricing.walked_tiles`), a split's runs of a group none. A group's steps from its own
     # first row (`group_blocks` at `origin`) are no more than the block grid's steps over its rows.
-    rows, k = k, axes.whole(k, multiple)
+    rows = k
     walk = tgmm_walked(tiles, family, rows=rows, m=m, n=n, groups=g,
                        per=None if k_major or whole_steps else g // runs, dense=dense,
                        whole_steps=whole_steps, unstaged=unstaged, interpret=bool(interpret))
@@ -1895,10 +1896,11 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
     return partials.reshape(g, tiles.splits, m, n).sum(axis=1).astype(out_dtype)
 
 
-def tgmm_tabled(gather: tuple | None) -> bool:
-    """Whether `tgmm`'s `gather` (a table for either operand, or None) gathers either operand's rows: a table
-    for one of them, not a pair of Nones."""
-    return gather is not None and any(table is not None for table in gather)
+def tgmm_gather(gather: tuple | None) -> tuple | None:
+    """`tgmm`'s `gather` as every reader of a kernel gradient's call takes it (`tgmm`'s own, and its launch's
+    binding, `grouped_launch._GroupedLaunch.bind`): its pair of tables, or None where it has no table for
+    either operand, an empty pair of them gathering no rows (row 15607)."""
+    return None if gather is None or all(table is None for table in gather) else tuple(gather)
 
 
 def tgmm_row_multiple(tiles: Tiles, family: mosaic.Family, *, unstaged: bool, interpret: bool) -> int:
@@ -1922,9 +1924,10 @@ def tgmm_walked(tiles: Tiles, family: mosaic.Family, *, rows: int, m: int, n: in
 def tgmm_states_steps(*, dense: bool, tailed: bool, gather: tuple | None) -> bool:
     """Whether `tgmm` states its walk's steps to its schedule, its ring holding no more slots than them
     (`_tgmm_streamed`'s `dense_steps`, `mosaic_sm80._depth`): a dense call's, its last wave unbalanced
-    (`tailed`) and no table gathering its rows (`tgmm_tabled`); else its trips are traced and its ring whole.
-    Its planner sizes its ring by the same rule (`grouped_matmul.MosaicTgmm._steps`, row 15607)."""
-    return dense and not tailed and not tgmm_tabled(gather)
+    (`tailed`) and no table gathering its rows (`gather`, as `tgmm_gather` states it); else its trips are
+    traced and its ring whole. Its planner sizes its ring by the same rule
+    (`grouped_matmul.MosaicTgmm._steps`, row 15607)."""
+    return dense and not tailed and gather is None
 
 
 def rows_unstaged(*, dense: bool, prologue, tabled: bool) -> bool:

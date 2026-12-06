@@ -714,7 +714,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """The register model and planned balanced tail (`Tail` or False) a launch states its mainloop."""
         registers, plan = self._tail(ba, config, target)
         return {'registers': registers, 'balanced': False if plan is None else plan,
-                'shared': registers and self.staged_bytes(ba, config, target)}
+                'shared': None if registers is None else self.staged_bytes(ba, config, target)}
 
     def launch_of(self, ba, config: tiling.Tiles, target=None) -> resources.Launch:
         """The launch the planner sizes at `config`'s shape (`resources.plan`): its allocations at a ring
@@ -778,12 +778,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         role prepares."""
         from .templates.gemm import mosaic_gpu
 
-        if not self.STAGED_ROWS or self.K_MAJOR:
-            return False
-        # Its tables as its kernel reads them (`tgmm_tabled`: an empty pair of them gathers no rows).
+        tabled = ba.arguments.get('gather') is not None or ba.arguments.get('scatter') is not None
         whole = bool(ba.arguments.get('dense')) or bool(ba.arguments.get('whole_steps'))
-        return mosaic_gpu.rows_unstaged(dense=whole, prologue=ba.arguments['hooks'].prologue,
-                                        tabled=mosaic_gpu.tgmm_tabled(ba.arguments.get('gather')))
+        return (self.STAGED_ROWS and not self.K_MAJOR
+                and mosaic_gpu.rows_unstaged(dense=whole,
+                                             prologue=ba.arguments['hooks'].prologue, tabled=tabled))
 
     def _admits(self, ba, config, target):
         return self.candidate(ba, config, target) and self.dense_hook_geometry(ba, config, target)
