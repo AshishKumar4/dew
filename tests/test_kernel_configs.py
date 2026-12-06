@@ -1968,6 +1968,26 @@ def test_a_trace_held_by_its_state_is_held_in_any_recordings_scope():
     assert first == second
 
 
+def test_a_price_traced_held_by_stage_keys_the_stage_local_sites():
+    """A fusion price traced over a state held by stage (`sharding.held_by_stage`) is keyed, by the sites its
+    trace reads its leaves by (`options.price_context`'s placement): alike for like sites built anew, apart
+    for others. Their variable went unstated, every such price unkeyed, so each compile process of a GH200
+    4B step priced each region again, 72 s a process (row 15691)."""
+    from dew.nn import sharding
+    from dew.nn.backbones.decoder_stack import DecoderBank, StackView
+    from dew.nn.kernels import options
+
+    def priced(groups):
+        view = StackView(groups, stages=2, staged=("params",))
+        with sharding.held_by_stage([DecoderBank(("decoder",), view)]):
+            return options.price_context()
+
+    assert options.price_context() is not None
+    held, other = priced(((0, 4), (4, 4))), priced(((0, 8),))
+    assert held is not None and held == priced(((0, 4), (4, 4)))
+    assert other is not None and other != held
+
+
 def test_a_derivation_for_a_target_reads_that_targets_refusals():
     """A grouped GEMM launch derived for a B200 within a block assuming an H100 steps past the tile a B200's
     compile refused: its derivation reads the refusals of the target it derives for
