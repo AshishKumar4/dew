@@ -16,7 +16,7 @@ import functools
 import logging
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -86,15 +86,24 @@ class Extent:
 
 
 @dataclasses.dataclass(frozen=True)
+class DtypeOf:
+    """An operand's dtype, as a float literal of an input's dtype is written (`_Printer.literal`)."""
+
+    operand: Ref
+
+
+@dataclasses.dataclass(frozen=True)
 class Layout:
     dimensions: tuple[int | Extent, ...]
 
 
 @dataclasses.dataclass(frozen=True)
 class Literal:
-    dtype: str | Ref
+    dtype: str | Ref | DtypeOf
     shape: tuple[int, ...]
     data: bytes
+    """Its value's bytes in its dtype; a float written over an input's dtype (`DtypeOf`), its value's as
+    float64 holds it exactly."""
     integer: int | Ref | None = None
 
 
@@ -225,8 +234,12 @@ def expression(value: Operand) -> str:
         return _tuple(map(expression, value.values))
     if isinstance(value, Literal):
         if isinstance(value.integer, Ref):
+            assert not isinstance(value.dtype, DtypeOf)
             dtype = value.dtype.name if isinstance(value.dtype, Ref) else f"jnp.dtype({value.dtype!r})"
             return f"np.array({value.integer.name}, dtype={dtype})"
+        if isinstance(value.dtype, DtypeOf):
+            (real,) = np.frombuffer(value.data, np.float64)
+            return f"np.array({_float(float(real))}, dtype={value.dtype.operand.name}.dtype)"
         assert isinstance(value.dtype, str)
         held = np.frombuffer(value.data, np.dtype(value.dtype)).reshape(value.shape)
         return _value(held, np.dtype(value.dtype))
@@ -262,8 +275,31 @@ class _Printer:
     rows: tuple[Ref, tuple] | None = None
     """A rows form's widest input and its shape, whose reduced axes and kept shape are printed over its rank
     (`formed`'s `rows`, `_rank_free`)."""
+    floats: dict[str, Ref] = dataclasses.field(default_factory=dict)
+    """The first input of each float dtype, by its name: a float literal of that dtype is written over its
+    dtype (`literal`)."""
     count: int = 0
     used: bool = False
+
+    def inputs(self, invars: Sequence[jcore.Var]) -> list[str]:
+        """`invars` named as this function's inputs, the first of each float dtype read by `literal`."""
+        named = [self.fresh("x") for _ in invars]
+        self.names.update(zip(invars, named, strict=True))
+        for var, name in zip(invars, named, strict=True):
+            if jnp.issubdtype(held := _shaped(var).dtype, jnp.floating):
+                self.floats.setdefault(np.dtype(held).name, Ref(name))
+        return named
+
+    def literal(self, value, dtype) -> Literal:
+        """`value` as a literal of `dtype`: a float scalar (not a NaN, whose payload its bytes keep) of an
+        input's dtype written over that input's dtype, its value exactly as float64 holds it (`DtypeOf`), so a
+        form's cases at two float widths whose literals hold one real value, which both represent, print one
+        body; any other in its own dtype."""
+        held = np.asarray(value, dtype=dtype)
+        if (not held.ndim and jnp.issubdtype(held.dtype, jnp.floating) and not np.isnan(held)
+                and (typed_by := self.floats.get(held.dtype.name)) is not None):
+            return Literal(DtypeOf(typed_by), (), np.float64(held).tobytes())
+        return _literal(value, dtype)
 
     def fresh(self, prefix: str = "v") -> str:
         self.count += 1
@@ -274,7 +310,7 @@ class _Printer:
 
     def operand(self, atom) -> Operand:
         if isinstance(atom, jcore.Literal):
-            return _literal(atom.val, _dtype(atom))
+            return self.literal(atom.val, _dtype(atom))
         if atom in self.pairs and atom not in self.read:
             self.read.add(atom)
             self.lines.append(f"    {self.names[atom]} = {self.pairs[atom]}[0]")
@@ -313,8 +349,7 @@ def formed(closed: core.Jaxpr, *, compensated: bool = False, borrow_shapes: bool
     printed over its rank (`_generated.reduced`, `_generated.kept`), so the text runs at every rank; the
     generator refuses a form whose text differs between the ranks it was chosen at (`generate._rank_free`)."""
     printer = _Printer()
-    inputs = [printer.fresh("x") for _ in closed.jaxpr.invars]
-    printer.names.update(zip(closed.jaxpr.invars, inputs, strict=True))
+    inputs = printer.inputs(closed.jaxpr.invars)
     if (borrow_placement or rows) and closed.jaxpr.invars:
         widest = max(closed.jaxpr.invars, key=lambda var: len(_shaped(var).shape))
         held = (Ref(printer.names[widest]), tuple(_shaped(widest).shape))
@@ -421,8 +456,7 @@ def _switch(printer: _Printer, equation: jcore.JaxprEqn) -> None:
         # reads an inlined one.
         jaxpr: core.Jaxpr = branch.jaxpr
         inner = _Printer()
-        inputs = [inner.fresh("x") for _ in jaxpr.invars]
-        inner.names.update(zip(jaxpr.invars, inputs, strict=True))
+        inputs = inner.inputs(jaxpr.invars)
         if printer.dimensions:
             for var, arg in zip(jaxpr.invars, inputs, strict=True):
                 for axis, extent in enumerate(_shaped(var).shape):
@@ -537,7 +571,7 @@ def _alias(printer: _Printer, var: jcore.Var, atom) -> None:
     """`var` named as `atom` is: a call's input as its operand, its output as its body's."""
     if isinstance(atom, jcore.Literal):
         printer.names[var] = printer.fresh()
-        printer.lines.append(Binding((printer.names[var],), _literal(atom.val, _dtype(atom))))
+        printer.lines.append(Binding((printer.names[var],), printer.literal(atom.val, _dtype(atom))))
         return
     printer.names[var] = printer.names[atom]
     if atom in printer.pairs:
