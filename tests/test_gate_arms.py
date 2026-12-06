@@ -181,20 +181,98 @@ def test_sites_sharing_their_programs_compile_each_once_in_a_gpu_parts_prepare(t
     monkeypatch.setenv(model_flows.TOPOLOGY, str(node_topology(tmp_path / "topology.bin", gpu="sm90")))
     monkeypatch.setenv(tier_wire.PREPARE, "1")
 
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return (jnp.asarray(rng.standard_normal((4, 8)), jnp.float32),
-                jnp.asarray(rng.standard_normal((8, 3)), jnp.float32))
-
     def site(label: str) -> list:
         # Each site its own functions, alike: a regime's arms as the site's wrappers make them.
         with Compiles(None) as compiles:
-            assert_as_exact(lambda x, w: x @ w, without_ynn(lambda x, w: x @ w), draw, label, seeds=8)
+            assert_as_exact(lambda x, w: x @ w, without_ynn(lambda x, w: x @ w), _product_draw, label,
+                            seeds=8)
         return [program for program in compiles.programs if program.kind == "compiled"]
 
     with prepared(tmp_path / "store", stamp="a", target=node_target()):
         first, second = site("a product, one regime"), site("a product, another regime")
     assert first and not second, (first, second)
+
+
+def _asked_to_compile(monkeypatch) -> list:
+    """Each call of a store's compile (`CompiledTruths._compiled`), the names of the programs it was asked to
+    lower and compile, in turn."""
+    import truths_ahead
+
+    asked = []
+    compile_ = truths_ahead.CompiledTruths._compiled
+
+    def recording(self, programs, *args, **options):
+        asked.append(sorted(programs))
+        return compile_(self, programs, *args, **options)
+
+    monkeypatch.setattr(truths_ahead.CompiledTruths, "_compiled", recording)
+    return asked
+
+
+def _product_draw(seed):
+    rng = np.random.default_rng(seed)
+    return (jnp.asarray(rng.standard_normal((4, 8)), jnp.float32),
+            jnp.asarray(rng.standard_normal((8, 3)), jnp.float32))
+
+
+def _scaled_product(x, w, scale):
+    return (x @ w) * scale
+
+
+_SCALED = jax.jit(_scaled_product, static_argnames="scale")
+"""A product scaled by `jax.jit`'s static argument `scale`."""
+
+
+def test_sites_sharing_a_program_lower_it_once_and_each_runs_from_its_store(tmp_path, monkeypatch):
+    """Two check-1 sites whose arms, truth and terms are one program each, each site its own functions (a
+    family's regimes sharing their arms at one shape), prepare into a store with the second lowering and
+    compiling nothing (`arm_store.shared_compile`): its programs are the first's executables, written as its
+    own, and each site runs green from its store. JAX keys a trace's lowering by its function, so the second
+    lowered every program again (a recurrence stability family's Mosaic kernels, 79 of its 427
+    prepare-seconds)."""
+    import functools
+
+    asked = _asked_to_compile(monkeypatch)
+
+    def site(label: str):
+        assert_as_exact(functools.partial(_SCALED, scale=2.0), functools.partial(_scaled_product, scale=2.0),
+                        _product_draw, label, seeds=8)
+
+    with compiled_truths(tmp_path, prepare=True, stamp="shared"):
+        site("a product, one regime")
+        first = len(asked)
+        site("a product, another regime")
+    assert first and len(asked) == first, asked
+    with compiled_truths(tmp_path, prepare=False, stamp="shared"):
+        site("a product, one regime")
+        site("a product, another regime")
+    assert not (tmp_path / UNPREPARED).exists(), (tmp_path / UNPREPARED).read_text()
+
+
+def test_sites_whose_arms_differ_in_a_static_argument_keep_their_own_programs(tmp_path, monkeypatch):
+    """Two sites whose arms are one function but for a static argument (a product scaled by 2 and by 3, the
+    scale `jax.jit`'s static argument) lower and compile each its own program: the scale is in each traced
+    program's text (`arm_store._program_key`), so the second takes none of the first's executables, and each
+    runs green against its own reference from its store (the first's executable would scale by 2 against a
+    reference scaling by 3)."""
+    import functools
+
+    asked = _asked_to_compile(monkeypatch)
+
+    def site(scale: float):
+        reference = functools.partial(_scaled_product, scale=scale)
+        assert_as_exact(functools.partial(_SCALED, scale=scale), reference, _product_draw,
+                        f"a product scaled by {scale}", seeds=8)
+
+    with compiled_truths(tmp_path, prepare=True, stamp="static"):
+        site(2.0)
+        first = len(asked)
+        site(3.0)
+    assert any(any(name.startswith("dew ") for name in names) for names in asked[first:]), asked
+    with compiled_truths(tmp_path, prepare=False, stamp="static"):
+        site(2.0)
+        site(3.0)
+    assert not (tmp_path / UNPREPARED).exists(), (tmp_path / UNPREPARED).read_text()
 
 
 def test_compiled_once_shares_no_program_another_structure_or_its_constants_tell_apart():
