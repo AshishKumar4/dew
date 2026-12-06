@@ -1,9 +1,10 @@
 """The Mosaic GPU toolkit's rings (docs/design/kernel-templates.md): a stream's shared-memory slots a
 producer loads by TMA and its consumers read (`Ring`, allocated by `ring`), a step's turn round them
-(`Turn`), the views a step's block is copied from (`viewed`: `Pieces`, `Rows`, `Paired`, `Split`), a
-producer's loads and drain (`loads`, `streamed`, `drain`), a consumer's passing of steps it reads none
-of (`passed`), and a step's slots of them (`Slots`, `WholeSlots`; `Beside` its once streams' beside
-them). The families and walks that compose them are `mosaic`'s."""
+(`Turn`), the views a step's block is copied from (`viewed`: `Pieces`, `Rows`, `Paired`, `Split`), an
+operand's parts as streams (`Parted`), a producer's loads and drain (`loads`, `streamed`, `drain`), a
+consumer's passing of steps it reads none of (`passed`), and a step's slots of them (`Slots`,
+`WholeSlots`; `Beside` its once streams' beside them). The families and walks that compose them are
+`mosaic`'s."""
 
 import dataclasses
 import functools
@@ -32,6 +33,61 @@ CLUSTER = "cluster"
 class Pieces(tuple):
     """A step's tile loaded as several copies (`viewed`, `Ring.load`): its block's rows in as many equal
     parts, each a view of its own, in order (a `Rows` step's runs)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Parted:
+    """An operand's `parts` streamed under `name` (an fp32 operand's bf16 parts): `stacked`, where its family
+    copies a step's block in pieces (`Transport.copies_in_pieces`, a TMA ring's), one stream `name0` whose
+    slot holds the parts above one another, a copy a part on its one full barrier (`Pieces`); else a stream a
+    part, `name0`, `name1`, ... (an A100's pipeline, which loads a block whole; a tcgen05 pair, whose CTAs
+    each load their half of a block). Its allocation (`blocks`, `copies`), views (`views`), a step's slots
+    (`tiles`) and swizzles (`swizzled`) all by one set of names (`names`): an fp32 call's output held about
+    40 barriers a part apart, whose addresses spilled its producer's drain on an H100 (row 15347)."""
+
+    name: str
+    parts: int
+    stacked: bool
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        """Its streams' names: `name0` alone where it is stacked, else one a part."""
+        return tuple(f"{self.name}{part}" for part in range(1 if self.joined else self.parts))
+
+    @property
+    def joined(self) -> bool:
+        """Whether its parts stream as one, a copy a part (`stacked`, past one part)."""
+        return self.stacked and self.parts > 1
+
+    def blocks(self, shape: Sequence[int], dtype) -> dict[str, tuple[tuple[int, ...], Any]]:
+        """Its streams' blocks (`Family.streams`' `blocks`) of a part's tile `shape` in `dtype`: stacked, one
+        of its parts above one another."""
+        if self.joined:
+            return {self.names[0]: ((self.parts * shape[0], *shape[1:]), dtype)}
+        return {name: (tuple(shape), dtype) for name in self.names}
+
+    def copies(self) -> dict[str, int]:
+        """The copies its streams' steps arrive in (`Family.streams`' `copies`): a part each, stacked."""
+        return {self.names[0]: self.parts} if self.joined else {}
+
+    def views(self, views: Sequence, index: Callable) -> dict:
+        """Its streams' views (`Family.opened`'s `(ref, index_map)`) of its parts' `views`, in order, each
+        step's block at `index`: stacked, one stream of them all (`Pieces`)."""
+        if self.joined:
+            return {self.names[0]: (Pieces(views), index)}
+        return {name: (view, index) for name, view in zip(self.names, views, strict=True)}
+
+    def tiles(self, slots: Mapping) -> tuple:
+        """Its parts' tiles in a step's `slots`, in order: stacked, each its share of the one slot's rows."""
+        if not self.joined:
+            return tuple(slots[name] for name in self.names)
+        slot = slots[self.names[0]]
+        share = slot.shape[0] // self.parts
+        return tuple(slot.at[pl.ds(part * share, share), :] for part in range(self.parts))
+
+    def swizzled(self, swizzle: int | None) -> dict[str, int | None]:
+        """Its streams' swizzles (`Family.streams`' `swizzles`), each at `swizzle`."""
+        return dict.fromkeys(self.names, swizzle)
 
 
 @dataclasses.dataclass(frozen=True)

@@ -138,6 +138,26 @@ def test_the_ring_lowers_for_an_h100(consumers):
             lowering_platforms=("cuda",))
 
 
+@pytest.mark.parametrize("bundle", ["wgmma", "tcgen05", "tcgen05.pair"])
+def test_an_operands_parts_stream_as_their_family_copies_a_block(bundle):
+    """An fp32 operand's two bf16 parts (`rings.Parted`) stream as one tile of them stacked, a copy a part,
+    where the family copies a step's block in pieces (an H100's TMA rings, a B200's one CTA), and a stream a
+    part on a tcgen05 pair, whose CTAs each copy their half of a block whole: the family's rings allocate
+    them either way, their blocks, copies and swizzles under one set of names (a pair handed its parts
+    stacked refused them: its streams take no copies in pieces)."""
+    from dew.nn.kernels.templates import mosaic_sm90, mosaic_sm100
+
+    family = {"wgmma": mosaic_sm90.WGMMA, "tcgen05": mosaic_sm100.RINGS,
+              "tcgen05.pair": mosaic_sm100.PAIR}[bundle]
+    parted = rings.Parted("keys", 2, family.copies_in_pieces)
+    blocks = parted.blocks((64, 128), jnp.bfloat16)
+    with generation.assumed("sm100" if bundle.startswith("tcgen05") else "sm90"):
+        allocated = family.streams(blocks, 2, 1, swizzles=parted.swizzled(128), copies=parted.copies())
+    assert set(allocated) == set(blocks) == set(parted.swizzled(128)) == set(parted.names)
+    assert [shape for shape, _ in blocks.values()] == ([(64, 128)] * 2 if bundle == "tcgen05.pair"
+                                                      else [(128, 128)])
+
+
 def a_ring_streams_tiles_of_their_own_trip_counts_on_an_h100(consumers):
     """The ring's kernel compiled and run on an H100, where the interpreter's no-op waits are real, its
     program compiled in a tier's prepare (`ahead_arm`)."""
