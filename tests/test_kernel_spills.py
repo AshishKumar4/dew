@@ -1097,7 +1097,7 @@ def test_a_launch_outside_any_mesh_is_certified_on_its_own_processs_device(tmp_p
     import sys
     from pathlib import Path
 
-    from process_support import ProcessGroup, coordinator_port, report_of, start_process
+    from process_support import ProcessGroup, coordinator_port, pool_reports, start_process
 
     worker = Path(__file__).with_name("certifying_device_worker.py")
     coordinator = f"127.0.0.1:{coordinator_port()}"
@@ -1106,8 +1106,7 @@ def test_a_launch_outside_any_mesh_is_certified_on_its_own_processs_device(tmp_p
         for rank, out in enumerate(outs):
             pool.running.append(start_process([sys.executable, str(worker), str(rank), coordinator, str(out)],
                                               devices=1, environment={"JAX_PLATFORMS": "cpu"}))
-        reports = [report_of(process, out, timeout=300, pool=pool.running)
-                   for process, out in zip(pool.running, outs, strict=True)]
+        reports = pool_reports(pool.running, outs, timeout=300)
     assert [(report["devices"], report["certifying"]) for report in reports] == [(2, 0), (2, 1)], reports
 
 
