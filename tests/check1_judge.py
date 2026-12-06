@@ -12,9 +12,20 @@ import os
 from collections.abc import Callable
 
 from check1_wire import DRAWS, STAGES
-from map_judge import PoolRefused, ask_later, manifests, pooled_units
+from map_judge import PoolRefused, ask_later, manifests, pool_records, pooled, pooled_units
 
-from dew.parity import NARROW_FACTORS, GateFailure, Inconclusive, _Draws, _exact, _verdict, staged_site
+from dew.parity import (
+    NARROW_FACTORS,
+    Finding,
+    GateFailure,
+    Inconclusive,
+    _Draws,
+    _exact,
+    _judgement,
+    _verdict,
+    site_tails,
+    staged_site,
+)
 
 SWITCHED: list[dict] = []
 """The sites decided onto YNNPACK's fusions (`_ynn_decided`) since the last test's report took them: each its
@@ -35,13 +46,20 @@ logger = logging.getLogger(__name__)
 
 
 def _logged(label: str, stage: int, verdict: str, narrow_leaves: list[str], ynn: str | None = None,
-            exact: bool | None = None, look: int | None = None) -> None:
+            exact: bool | None = None, look: int | None = None,
+            looks: list[tuple[int, list[Finding]]] = ()) -> None:
     path = os.environ.get(STAGES_LOG)
     if path:
+        # Each look judged and what it left undecided (`staged_site`'s `looked`): a site's ratio and bound
+        # look by look, which says why it stopped where it did.
+        undecided = [{"look": at, "findings": [{"leaf": each.leaf, "rule": each.rule, "measure": each.measure,
+                                                "message": each.message} for each in findings]}
+                     for at, findings in looks]
         with open(path, "a", encoding="utf-8") as log:
             log.write(json.dumps({"site": os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" (", 1)[0],
                                   "label": label, "stage": stage, "look": look, "verdict": verdict,
-                                  "narrow_leaves": narrow_leaves, "ynn": ynn, "exact": exact}) + "\n")
+                                  "narrow_leaves": narrow_leaves, "ynn": ynn, "exact": exact,
+                                  "looks": undecided}) + "\n")
 
 
 def _with_mode(findings: list, refused: str | None) -> list:
@@ -89,13 +107,16 @@ def _verdicts(drawn_for, verdict: Verdict, narrow_leaves: list[str], mode: Calla
     draws a judge's pool holds, every rule but the ratio's read over them all; `at`, the looks in place of
     the site's (`_passes_alone`)."""
     overs, unresolveds = [], []
+    looked: list[tuple[int, list[list[Finding]]]] = []
     found, look, draws = staged_site([drawn_for(index) for index in range(len(verdict.labels))],
                                      verdict.seeds, verdict.labels, verdict.powers,
-                                     deferring=verdict.defers_to is not None, evaluated=evaluated, at=at)
+                                     deferring=verdict.defers_to is not None, evaluated=evaluated, at=at,
+                                     looked=looked)
     stage = 2 if look > verdict.seeds else 1
     for index, (named, (over, unresolved)) in enumerate(zip(verdict.labels, found, strict=True)):
         exact = None if verdict.library and not index else _exact(draws[index].theirs)
-        _logged(named, stage, _verdict(over, unresolved), narrow_leaves, mode(), exact, look)
+        _logged(named, stage, _verdict(over, unresolved), narrow_leaves, mode(), exact, look,
+                [(at, findings[index]) for at, findings in looked])
         overs += over
         unresolveds += unresolved
     if overs:
@@ -157,17 +178,50 @@ def _judged_pooled(label: str, verdict: Verdict) -> None:
     ulp-sized errors shifted between the classes). A class short of its stage's draws, or not passing
     alone, keeps the pooled verdict; a pooled decided failure (GateFailure) is the site's, never judged by
     class (Main, 2026-12-03)."""
-    pieces = pooled_units(label)
+    records = pool_records(label)
+    assert records is not None, "a judge pools its map tasks' records (POOL)"
+    pieces, past = pooled(label, records)
     drawn_for, refused = _pooled_draws(label, len(verdict.labels), pieces)
     try:
-        # Every draw its map tasks evaluated read by every rule but the ratio's, which reads its looks'.
+        # Every draw its map tasks evaluated read by every rule but the ratio's, which reads its looks'. A
+        # pool its own judgement fails fails as it is; one it passes, or leaves undecided, fails where a
+        # range it read past does (`_hard_past`), a decided failure outranking an undecided pool.
         _verdicts(drawn_for, verdict, _narrow(drawn_for(0)(0, 1)), lambda: refused, evaluated=pieces[-1][1])
     except Inconclusive:
+        _hard_past(label, verdict, drawn_for, pieces[-1][1], past)
         classes = _by_class(label, len(verdict.labels), pieces)
         if len(classes) < 2 or not all(_passes_alone(host, drawn, held, verdict, refused)
                                        for host, (drawn, held) in classes.items()):
             raise
         logger.info("%s: undecided pooled over host classes %s, each passing alone", label, sorted(classes))
+        return
+    _hard_past(label, verdict, drawn_for, pieces[-1][1], past)
+
+
+def _hard_past(label: str, verdict: Verdict, drawn_for, held: int, past: list) -> None:
+    """The records a judge's pool read past (`map_judge.pooled`: a range drawn again, a cell's own map task's
+    beside its site's later wave's, on another host class perhaps) held to check 1's hard rules beside the
+    pool's own draws: every value finite, the worst row within its factor of the reference's, and each row of
+    float64 zero within its factor of the reference's residue (`_judgement` over every draw supplied, the
+    pool's to `held` and the records past, at the site's tails, `site_tails`), a GateFailure naming each
+    leaf a rule fails (rows 15551, train 1634's review: a NaN, a wrong row or a residue on a range read past
+    went unread). The ratio, each seed once, is the pool's own judgement's (`_verdicts`); a row one element
+    rules, which a site defers to its weighed check, is that check's, which reads the pool."""
+    if not past:
+        return
+    found = []
+    for index, (named, power) in enumerate(zip(verdict.labels, verdict.powers, strict=True)):
+        every = functools.reduce(_Draws.joined, (payload["draws"][index] for _, _, payload in past),
+                                 drawn_for(index)(0, held))
+        over, _ = _judgement(every, named, site_tails(verdict.seeds), ratio_rule=_no_ratio, power=power,
+                             deferring=verdict.defers_to is not None)
+        found += over
+    if found:
+        raise GateFailure(found)
+
+
+def _no_ratio(*_, **__) -> None:
+    """No ratio's finding (`_hard_past`): the pool's own judgement reads each seed's ratio once."""
 
 
 def _by_class(label: str, references: int, pieces: list) -> dict[str, tuple[Callable, int]]:

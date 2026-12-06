@@ -1094,6 +1094,14 @@ class DeviceStep:
     def __call__(self, batch: Mapping[str, jax.Array]) -> dict[str, jax.Array]:
         raise NotImplementedError
 
+    @staticmethod
+    def identity_of(steps: Sequence[DeviceStep]) -> tuple[int, ...]:
+        """What tells a phase's device steps apart, the one rule every program keyed by them reads (a trace's,
+        `dew.training.compiler`; a phase's passes, `dew.training.phase_passes.PhasePasses.devices`; a read of
+        phases', `dew.data.staging.PhaseStaging.changed`): each step's object, as a program that runs them is
+        kept by (`Objective.program`'s `holds`), since a step is compared by no value of its own."""
+        return tuple(map(id, steps))
+
 
 @dataclasses.dataclass(frozen=True)
 class MapBatch:

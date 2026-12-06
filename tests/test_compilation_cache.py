@@ -142,10 +142,8 @@ def test_a_process_whose_picks_directory_cannot_be_made_runs_uncached(tmp_path):
     """A process named no cache directory whose default one is writable but whose GPU picks' place within it
     is a file readies and compiles with no persistent cache, none of JAX's settings moved (the review of
     row 15388: its probe read the cache's root alone, and the picks' directory then stopped the load)."""
-    import os
     import subprocess
     import sys
-    from pathlib import Path
 
     program = """import os, jax
 from dew._cache import autotune_dir, default_compilation_cache_dir
@@ -157,11 +155,33 @@ ready_process()
 assert jax.config.jax_compilation_cache_dir is None
 assert int(jax.jit(lambda x: x + 1)(1)) == 2
 """
-    paths = (Path(__file__).parents[1] / "src", Path(__file__).parent)
-    env = {**os.environ, "JAX_PLATFORMS": "cpu", "JAX_ENABLE_COMPILATION_CACHE": "true",
-           "XDG_CACHE_HOME": str(tmp_path / "home"), "PYTHONPATH": os.pathsep.join(map(str, paths))}
-    for variable in ("JAX_COMPILATION_CACHE_DIR", "DEW_XLA_CACHE_ROOT", "XLA_FLAGS"):
-        env.pop(variable, None)
+    env = {**_uncached_environment(tmp_path), "JAX_ENABLE_COMPILATION_CACHE": "true"}
+    env.pop("XLA_FLAGS", None)
+    ran = subprocess.run([sys.executable, "-c", program], env=env, capture_output=True, text=True,
+                         timeout=120)
+    assert ran.returncode == 0, ran.stderr
+
+
+
+def test_a_process_whose_picks_xla_places_elsewhere_caches_beside_an_unwritable_picks_directory(tmp_path):
+    """A process named no cache directory, whose XLA flags place the GPU picks elsewhere, caches its
+    executables in the default directory though the picks' place within it is a file: the cache opens no
+    picks there, so that place refuses nothing (row 15502: probing it turned a usable cache off)."""
+    import subprocess
+    import sys
+
+    program = """import os, jax
+from dew._cache import autotune_dir, default_compilation_cache_dir
+from dew.training.runtime import ready_process
+picks = autotune_dir(default_compilation_cache_dir())
+os.makedirs(os.path.dirname(picks), exist_ok=True)
+open(picks, "w").close()
+ready_process()
+assert jax.config.jax_compilation_cache_dir == default_compilation_cache_dir()
+assert int(jax.jit(lambda x: x + 1)(1)) == 2
+"""
+    env = {**_uncached_environment(tmp_path), "JAX_ENABLE_COMPILATION_CACHE": "true",
+           "XLA_FLAGS": f"--xla_gpu_per_fusion_autotune_cache_dir={tmp_path / 'picks'}"}
     ran = subprocess.run([sys.executable, "-c", program], env=env, capture_output=True, text=True,
                          timeout=120)
     assert ran.returncode == 0, ran.stderr

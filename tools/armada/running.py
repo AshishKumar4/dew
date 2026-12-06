@@ -41,8 +41,9 @@ def targeted(python: str, arguments: list[str], report: Path, tests: Sequence[st
     site, named = ci.invocation.SITE.fullmatch(split), any("::" in each for each in arguments) and not split
     run = ci.invocation.selected(ci.invocation.pytest_run(python, report), network=False,
                               site=site is not None or named)
-    environment = ci.site_child(ci.invocation.pytest_environment(ci.site_environment(site)), site)
-    return ci.stopped_at_deadline([*run, *arguments, *ci.invocation.selection(list(tests), split)],
+    environment = ci.site_child(ci.invocation.pytest_environment(ci.site_environment(site, tests)), site)
+    chosen, beside = cell_selected(tests, split, site)
+    return ci.stopped_at_deadline([*run, *arguments, *ci.invocation.selection(list(tests), chosen), *beside],
                                   environment, deadline, python)
 
 
@@ -209,10 +210,11 @@ def site_child(environment: dict[str, str], site: re.Match | None) -> dict[str, 
     return {name: value for name, value in environment.items() if name not in roles}
 
 
-def site_environment(site: re.Match | None) -> dict[str, str]:
+def site_environment(site: re.Match | None, tests: Sequence[str] = ()) -> dict[str, str]:
     """What a check-1 site's own task runs its test under (`site`, its group's match of `invocation.SITE`): a
-    map task draws its seeds into its artifacts, and its judge pools every map task's from its inputs, its ask
-    for its later map tasks (LATER) none before it runs; nothing for any other group."""
+    map task draws its seeds into its artifacts, a cell's alone saying which (CELL, `drawn_cell`), and its
+    judge pools every map task's from its inputs, its ask for its later map tasks (LATER) none before it
+    runs; nothing for any other group."""
     if site is None or site["inline"]:
         # A site run inline draws and judges in its own process (`split_site`): no draws handed it, no pool
         # read, no ask for more.
@@ -228,8 +230,33 @@ def site_environment(site: re.Match | None) -> dict[str, str]:
         return {wire.POOL: str(ci.run_keys.armada_dir("ARMADA_INPUTS", ci.INPUTS)),
                 wire.LATER: str(ci.later_file()), wire.STAGES: str(ci.stages_file())}
     wire = ci.check1_wire()
+    cell = drawn_cell(site, tests)
     return {wire.DRAWS: f"{site['start']}:{site['stop']}",
-            wire.RECORDS: str(ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS))}
+            wire.RECORDS: str(ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)),
+            **({wire.CELL: cell} if cell is not None else {})}
+
+
+def cell_selected(tests: Sequence[str], split: str, site: re.Match | None) -> tuple[str, list[str]]:
+    """The split a task's pytest selects by (`invocation.selection`) and the options beside it: `split` as
+    it is, but for a cell's own map task (`drawn_cell`) the site's test whole and the cells plugin keeping
+    its one cell (cells.py), so a cell the test no longer holds is skipped, never a node pytest finds none
+    of (row 15550)."""
+    cell = None if site is None or site["start"] is None else drawn_cell(site, tests)
+    if cell is None:
+        return split, []
+    return split.replace(f"[{cell}]", "", 1), ["-p", "cells", f"--ci-cell={cell}"]
+
+
+def drawn_cell(site: re.Match, tests: Sequence[str]) -> str | None:
+    """The cell a site's map task draws alone (planning.py's `cell_entries`): its split's `test[id]`, its
+    parameter id, where its file (`tests`) marks `test` the site and not `test[id]`, a parameter's own site
+    (`run_keys.sites`); None otherwise."""
+    test, bracket, cell = site["test"].partition("[")
+    marked = [ci.run_keys.sites(name) for name in tests]
+    if not bracket or any(site["test"] in held for held in marked) or not any(
+            test in held for held in marked):
+        return None
+    return cell.removesuffix("]")
 
 
 def judging(python: str, name: str, site: re.Match | None, row: str, seconds: float) -> dict:
@@ -264,16 +291,26 @@ def later_file() -> Path:
     return ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS) / "check1-later.json"
 
 
-def stopped(site: re.Match | None) -> dict[str, int]:
+def stopped(site: re.Match | None) -> dict[str, object]:
     """A check-1 site judge's row's `STOPPED`: the look its judgements stopped at, the latest of those it
     completed (its stages log, STAGES, each judgement's `look`), which the row's record keeps (`record`) and
-    the next plan's first wave draws to (`stopped_sites`); nothing where it completed none (it asked, LATER)
-    or for any other row."""
+    the next plan's first wave draws to (`stopped_sites`); and where they judged two cells of its test or more
+    (each judgement's `site`, its test's node id, `test[id]`), each cell's latest (`CELL_STOPS`), which that
+    plan draws each to (`site_entries`). Nothing where it completed none (it asked, LATER) or for any other
+    row."""
     if not site or site["start"] is not None or site["inline"] or not ci.stages_file().is_file():
         return {}
-    looks = [entry["look"] for line in ci.stages_file().read_text().splitlines() if line.strip()
-             for entry in [json.loads(line)] if isinstance(entry.get("look"), int)]
-    return {ci.STOPPED: max(looks)} if looks else {}
+    entries = [entry for line in ci.stages_file().read_text().splitlines() if line.strip()
+               for entry in [json.loads(line)] if isinstance(entry.get("look"), int)]
+    if not entries:
+        return {}
+    cells: dict[str, int] = {}
+    for entry in entries:
+        _, bracket, cell = entry.get("site", "").partition("[")
+        if bracket and cell.endswith("]"):
+            cells[cell[:-1]] = max(cells.get(cell[:-1], 0), entry["look"])
+    return {ci.STOPPED: max(entry["look"] for entry in entries),
+            **({ci.CELL_STOPS: cells} if len(cells) > 1 else {})}
 
 
 def stages_file() -> Path:
@@ -616,10 +653,12 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     recording = (recorded and coverage is None and not (environ and ci.check1_wire().CENSUS in environ)
                  and not done_before and os.environ.get(ci.RECORDS) != "off")
     began_in = ci.epochs_first(python, tests, group, common, network, ends, recording)
+    chosen, beside = cell_selected(tests, split, site)
     with ci.temp_roots.temp_root() as root:
         processes = ci.ran_in_processes(
-            ci.invocation.pytest_command(run, tests, split), resumes, lambda aside_at: ci.task_environment(
-                environ, site, root, (log, collection, unrecorded, pid), aside_at, group, network),
+            [*ci.invocation.pytest_command(run, tests, chosen), *beside], resumes,
+            lambda aside_at: ci.task_environment(
+                environ, site, root, (log, collection, unrecorded, pid), aside_at, group, network, tests),
             recycle_at, Path(root), ends, grace, (report, pid, collection), (python, tests, group), began,
             aside, done_before, out)
     if processes is None:
@@ -730,13 +769,15 @@ INTERRUPTED = 2
 
 def task_environment(environ: Mapping[str, str], site: re.Match[str] | None, root: str,
                      files: tuple[Path, Path, Path, Path], aside: Path | None, group: str,
-                     network: bool) -> dict[str, str]:
-    """The environment of the pytest `tested` starts under `environ`: its task's `files` (`task_files`: the
-    recorder's log, collection's, the unrecorded files' and its process id), its temporary root `root`, and
-    `aside`, the tests a resumed attempt sets aside, where it resumes; with `network`, the Hub open."""
+                     network: bool, tests: Sequence[str] = ()) -> dict[str, str]:
+    """The environment of the pytest `tested` starts under `environ` over test files `tests`: its task's
+    `files` (`task_files`: the recorder's log, collection's, the unrecorded files' and its process id), its
+    temporary root `root`, and `aside`, the tests a resumed attempt sets aside, where it resumes; with
+    `network`, the Hub open."""
     log, collection, unrecorded, pid = files
     environment = ci.site_child(ci.invocation.pytest_environment({
-        **environ, **ci.site_environment(site), "DEW_EXECUTED_LOG": str(log), "PYTEST_DEBUG_TEMPROOT": root,
+        **environ, **ci.site_environment(site, tests), "DEW_EXECUTED_LOG": str(log),
+        "PYTEST_DEBUG_TEMPROOT": root,
         "DEW_COLLECTED": str(collection), "DEW_UNRECORDED": str(unrecorded), "DEW_PYTEST_PID": str(pid),
         "DEW_STACKS_READER": str(os.getpid()), **({ci.progress.SET_ASIDE: str(aside)} if aside else {}),
         **({ci.invocation.SPLIT_EVENLY: "1"} if ci.prepares.prepared_group(group, ci.VARIED) else {})}), site)

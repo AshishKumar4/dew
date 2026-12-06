@@ -261,6 +261,14 @@ def oracle() -> tuple:
     return _oracle(ALGEBRA.value.oracle)
 
 
+def solver(*, exact: bool) -> tuple | None:
+    """The identity of the HiGHS solves an extraction makes (`oracle`), wherever it makes them: under the
+    oracle (`Passes.checked`) or an exact extraction (`derive.Reduction.exact`), each solving whether or not
+    the other does; None where it solves none. A stored derivation is keyed by it (`derive._held`), so no
+    derivation reads another solver's choice."""
+    return oracle() if exact or ALGEBRA.value.checked else None
+
+
 @functools.cache
 def _oracle(options: tuple[tuple[str, float | bool], ...]) -> tuple:
     import scipy

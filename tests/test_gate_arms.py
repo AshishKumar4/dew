@@ -286,3 +286,26 @@ def test_a_function_check_1_made_forms_of_is_released_with_them():
         once(Truth, scaled(float(factor)), None)
     gc.collect()
     assert held() is None
+
+
+def test_an_arm_held_for_a_store_is_traced_once_through_its_check_and_first_compile():
+    """An arm's program held for a GPU tier's store (`arm_store._arm_program`) is traced once through the
+    store's check for host calls (`truths_ahead._calls_the_host`, which reads its first trace) and its first
+    compile (whose lowering takes that trace): each traced it again in full, a third of a prepare's arm
+    seconds."""
+    from arm_store import _arm_program
+    from truths_ahead import _calls_the_host, named
+
+    traces = []
+
+    def arm(x):
+        traces.append(x)
+        return x * 2
+
+    inputs = (np.ones(3, np.float32),)
+    programs, held = {}, {}
+    _arm_program(programs, held, "dew", arm, inputs, reference=False)
+    function, shapes = programs[named("dew", inputs)]
+    assert not _calls_the_host(function, shapes)
+    jax.jit(function).lower(*shapes)
+    assert len(traces) == 1

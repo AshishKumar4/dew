@@ -168,22 +168,32 @@ ROWS_WITNESSES = (
     {'route': 'sm100', 'case': 'a decay a key dimension, packed', 'dtype': 'fp32', 'pass': 'forward'})
 """The interpreted sites that keep their GPU geometry on each routed bundle (`narrowed`), which every covering
 keeps: what only two rows show, one site each on mma.sync's and tcgen05's routes, whose interpreted cells are
-tcgen05's only routine check (no native tier runs a B200's). One sequence's fp32 forward: programs over
-rows by heads, a row past the first (its launches' value tiles the GPU's too, which its narrowed values would
-not reach, tmp/Recurrence REC-routes-launches-2-8e15ec8b). A decay a key dimension's packed forward: a packed
+tcgen05's only routine check (no native tier runs a B200's). One sequence's fp32 forward under the fast
+forms: programs over rows by heads, a row past the first (its launches' value tiles the GPU's too, which its
+narrowed values would not reach, tmp/Recurrence REC-routes-launches-2-8e15ec8b); its accurate forms' check
+(the pass 'accurate') draws the narrowed geometry. A decay a key dimension's packed forward: a packed
 row continuing its entering memory (`draw`'s second row, its first document from token 9)."""
 
 
-def narrowed(case: str) -> bool:
-    """Whether case `case`'s draws are shortened and narrowed here: off a GPU of a family a bundle claims, and
-    on a route the CPU checks (`on_route`, Mosaic GPU's interpreter running the route's bundle,
-    `mainloop.issued`) but at a case that keeps its GPU geometry there (`ROWS_WITNESSES`). A narrowed case's
-    launches run at the configs its GPU geometry's do, their grids alone smaller, on every route
-    (tmp/Recurrence REC-routes-launches-2-8e15ec8b); a routed draw at the GPU's geometry took 5 to 7 times
-    the interpreter's own route's (REC-inv-a-routes-ce0905de)."""
+def narrowed(case: str, dtype=None, passed: str | None = None) -> bool:
+    """Whether the draws of `case` in `dtype` at its pass `passed` ('forward', or the gradient's remat rung)
+    are shortened and narrowed here: off a GPU of a family a bundle claims, and on a route the CPU checks
+    (`on_route`, Mosaic GPU's interpreter running the route's bundle, `mainloop.issued`) but at a rows
+    witness, which keeps its GPU geometry there (`ROWS_WITNESSES`: its route, case, dtype and pass, so no
+    other routed site of its case takes it). A narrowed site's launches run at the configs its GPU
+    geometry's do, their grids alone smaller, on every route (tmp/Recurrence REC-routes-launches-2-8e15ec8b);
+    a routed draw at the GPU's geometry took 5 to 7 times the interpreter's own route's
+    (REC-inv-a-routes-ce0905de)."""
     if mainloop.family_of() is None:
         return True
-    return mainloop.issued()[1] and case not in {site['case'] for site in ROWS_WITNESSES}
+    site = {'route': generation.device_generation(), 'case': case,
+            'dtype': None if dtype is None else dtype_label(dtype), 'pass': passed}
+    return mainloop.issued()[1] and site not in ROWS_WITNESSES
+
+
+def dtype_label(dtype) -> str:
+    """`dtype`'s name among `DTYPES`."""
+    return {jnp.dtype(value): name for name, value in DTYPES.items()}[jnp.dtype(dtype)]
 
 
 def covering(routes: tuple) -> dict[tuple, frozenset]:
@@ -212,18 +222,17 @@ def covering(routes: tuple) -> dict[tuple, frozenset]:
     return covered
 
 
-def recorded_site(case: str, dtype) -> str:
-    """Case `case`'s site of recorded fla-core in `dtype` at the geometry its draws take here (`narrowed`,
-    `fla_sites`)."""
-    label = {jnp.dtype(value): name for name, value in DTYPES.items()}[jnp.dtype(dtype)]
-    return f"mosaic/{case}/{label}/{'cpu' if narrowed(case) else 'gpu'}"
+def recorded_site(case: str, dtype, passed: str) -> str:
+    """Case `case`'s site of recorded fla-core in `dtype` at the geometry its draws at pass `passed` take here
+    (`narrowed`, `fla_sites`)."""
+    return f"mosaic/{case}/{dtype_label(dtype)}/{'cpu' if narrowed(case, dtype, passed) else 'gpu'}"
 
 
 def recorded_seeds(site: dict, seeds: dict[str, int]) -> int:
     """The seeds a served site draws (`covering`'s price of it): its case's recorded fla-core seeds in its
     dtype (`recorded_site`) of the recording's `seeds` (`declared_seeds`), which its forward and its gradient
     each hold Dew to."""
-    return seeds[recorded_site(site['case'], DTYPES[site['dtype']])]
+    return seeds[recorded_site(site['case'], DTYPES[site['dtype']], site['pass'])]
 
 
 COVERED = covering(ROUTES)
@@ -261,10 +270,10 @@ def case_hooks(case: str) -> recurrence.Hooks:
                             write_bound=1.0, unit_queries=True)
 
 
-def geometry(case: str) -> dict:
-    """Case `case`'s operands as `SHAPES` gives them, shortened and narrowed where `narrowed`
-    (`geometry_on`)."""
-    return geometry_on(case, interpreted=narrowed(case))
+def geometry(case: str, dtype=None, passed: str | None = None) -> dict:
+    """Case `case`'s operands as `SHAPES` gives them, shortened and narrowed where its site, in `dtype` at
+    pass `passed`, is `narrowed` (`geometry_on`)."""
+    return geometry_on(case, interpreted=narrowed(case, dtype, passed))
 
 
 
@@ -362,8 +371,9 @@ REFUSED = (Unfitted, NotImplementedError, KernelRefused)
 its route's the named template fails (`selection.KernelRefused`)."""
 
 
-def on_the_mainloop(hooks: recurrence.Hooks, case: str, dtype, forms: str = 'fast'):
-    """The chunked op on the mainloop for `case`'s calls in `dtype` under the run's `forms` (`formed`):
+def on_the_mainloop(hooks: recurrence.Hooks, case: str, dtype, forms: str = 'fast', passed: str = 'forward'):
+    """The chunked op on the mainloop for `case`'s calls in `dtype` under the run's `forms` (`formed`), drawn
+    at its site's geometry at pass `passed` (`geometry`):
     through the template's route where it takes them (`chunk_on('mosaic_gpu', ...)`, the template named to
     the selectors, at its derived tiles);
     else, the route refusing them (a launch's registers past a thread's), the mainloop's rule at its narrowest
@@ -373,7 +383,7 @@ def on_the_mainloop(hooks: recurrence.Hooks, case: str, dtype, forms: str = 'fas
     tiles pass the device's shared memory (an fp32 call's solve on an A100's block), whose arithmetic the
     CPU interprets. Drawn on the host: a GPU tier's prepare runs no program on its device (row 7869)."""
     with jax.default_device(jax.devices("cpu")[0]):
-        (operands,) = jax.device_get(draw(dtype, 0, **geometry(case)))
+        (operands,) = jax.device_get(draw(dtype, 0, **geometry(case, dtype, passed)))
     if formed(forms, taken)(operands, hooks):
         return formed(forms, functools.partial(chunk_on, 'mosaic_gpu', hooks))
     with pytest.raises(REFUSED):
@@ -469,14 +479,19 @@ def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
     (`on_the_mainloop`)."""
     hooks = case_hooks(case)
     label = f'the mosaic forward, {case} in {jnp.dtype(dtype).name}'
-    exact = on_the_mainloop(hooks, case, dtype, forms='accurate') if dtype == jnp.float32 else None
+    # The accurate forms' check is a pass of its own (`narrowed`): a rows witness's two rows are its fast
+    # check's, the template at its derived tiles; the accurate check's launches (the template's, or where it
+    # refuses the call the mainloop's rule at its narrowest tiles) lay the same programs over rows by heads.
+    exact = (on_the_mainloop(hooks, case, dtype, forms='accurate', passed='accurate')
+             if dtype == jnp.float32 else None)
     if exact is not None and SHAPES[case].get('packed'):
         # Bounded as below: an fp32 call's layout witnesses no slot the 16-bit one's does not.
         exact = functools.partial(exact, max_segments=PACKED_DOCUMENTS)
     if exact is not None:
         truth = jax.jit(functools.partial(token_by_token, hooks))
-        assert_as_exact(jax.jit(exact), truth, functools.partial(draw, dtype, **geometry(case)),
-                        f'{label} under the accurate forms', seeds=SEEDS, truth_fn=truth)
+        drawn = functools.partial(draw, dtype, **geometry(case, dtype, 'accurate'))
+        assert_as_exact(jax.jit(exact), truth, drawn, f'{label} under the accurate forms', seeds=SEEDS,
+                        truth_fn=truth)
     on = on_the_mainloop(hooks, case, dtype)
     unbounded = SHAPES[case].get('per_key') and dtype != jnp.float32
     if on is not None and SHAPES[case].get('packed') and not unbounded:
@@ -487,7 +502,7 @@ def the_mosaic_forward_is_as_exact_as_its_reference(case: str, dtype) -> None:
         # eight-draw packed template sites (no delta rule's); a layout's slots are no dtype's.
         on = functools.partial(on, max_segments=PACKED_DOCUMENTS)
     if on is not None:
-        the_template_is_as_exact_as_fla(on, recorded_site(case, dtype), ('out', 'final'), label)
+        the_template_is_as_exact_as_fla(on, recorded_site(case, dtype, 'forward'), ('out', 'final'), label)
 
 
 UNSEEN = targets.GpuTarget("sm87", "NVIDIA Jetson AGX Orin", 163 * 1024, multiprocessors=16,
@@ -640,9 +655,16 @@ def test_a_turned_call_on_the_template_is_on_par_with_the_portable_math_interpre
     backward trains it (`mainloop_backward.fast_backward_form`). Both arms take the turns' gradient from one
     crossing form (`turned.turn_gradient`), which the recurrence a token at a time holds
     (test_recurrence_chunk's turned states), not this pair (row 7971); packed, four tasks (row 6745); one
-    sequence, two (125 s whole in train 1197's CI, row 11979)."""
+    sequence, two (125 s whole in train 1197's CI, row 11979). The template's packed call bounded as a layer
+    bounds its batch (`max_segments`, its rows' most documents): unbounded it laid a slot a token, each dead
+    one walked by the interpreter (its two first-wave tasks 607 CPU-s in train-20261205T063024Z); the turned
+    form's unbounded layout keeps its witness, test_recurrence_mosaic_gradient's fp32 turned-packed cell."""
+    documents = ((0, 24, 40), (10, 48))
+    most = max(len(firsts) + (firsts[0] != 0) for firsts in documents)
+
     def on(route, operands, starts=None):
-        return chunk_on(route, TURNED, dataclasses.replace(operands, starts=starts))
+        bound = {'max_segments': most} if route == 'mosaic_gpu' and starts is not None else {}
+        return chunk_on(route, TURNED, dataclasses.replace(operands, starts=starts), **bound)
 
     def drawn(seed):
         (operands,) = hooked_draw(TURNED, packed=False, seed=seed)
@@ -651,7 +673,7 @@ def test_a_turned_call_on_the_template_is_on_par_with_the_portable_math_interpre
         return operands, cotangents(operands, seed)
 
     assert_packed_on_par(formed('fast', functools.partial(on, 'mosaic_gpu')), functools.partial(on, 'xla'),
-                         drawn, f'{TURNED} on the template', packed=packed, documents=((0, 24, 40), (10, 48)),
+                         drawn, f'{TURNED} on the template', packed=packed, documents=documents,
                          length=LENGTH, seeds=32)
 
 

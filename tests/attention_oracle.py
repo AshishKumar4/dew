@@ -178,10 +178,19 @@ def attention_terms(query, key, value, cotangent, keep, sinks=None, softcap=None
     are last: each sink a logit beside the keys whose value is zero, its
     gradient's terms its share's sizes, a logit's as above with no product,
     their squares summed over the rows and queries of its head. Host arrays,
-    float64: `traced_attention_terms`'s, read back."""
+    float64: `traced_attention_terms`'s, one compiled program a cap and score
+    (`_terms_program`), read back."""
     with jax.enable_x64(new_val=True):
-        return [np.asarray(x) for x in traced_attention_terms(query, key, value, cotangent, keep, sinks=sinks,
-                                                             softcap=softcap, bias=bias, score=score)]
+        found = _terms_program(softcap, score)(query, key, value, cotangent, keep, sinks, bias)
+        return [np.asarray(x) for x in found]
+
+
+@functools.cache
+def _terms_program(softcap, score):
+    """`traced_attention_terms` under a cap and a score hook, jitted: a site's float64 terms one program, not
+    each of their operations dispatched apart (the band's check-1 truth spent 31.6 of 46.6 CPU-s so)."""
+    return jax.jit(lambda query, key, value, cotangent, keep, sinks, bias: traced_attention_terms(
+        query, key, value, cotangent, keep, sinks=sinks, softcap=softcap, bias=bias, score=score))
 
 
 def traced_attention_terms(query, key, value, cotangent, keep, sinks=None, softcap=None, bias=None,

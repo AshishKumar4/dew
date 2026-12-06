@@ -48,12 +48,20 @@ def code_digest(data: bytes, name: str) -> bytes:
         tree = ast.parse(data, name)
     except SyntaxError:
         return hashlib.sha256(data).digest()
+    # Standalone strings also document constants and branches, not only definitions. A string
+    # assigned, passed, or returned remains a real input. Keep a placeholder in required suites.
     for node in ast.walk(tree):
-        body = getattr(node, "body", None)
-        if (isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and body
-                and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
-                and isinstance(body[0].value.value, str)):
-            node.body = body[1:] or [ast.Pass()]
+        for field in ("body", "orelse", "finalbody"):
+            block = getattr(node, field, None)
+            if not isinstance(block, list) or not block:
+                continue
+            for index in range(len(block) - 1, -1, -1):
+                statement = block[index]
+                if (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)
+                        and isinstance(statement.value.value, str)):
+                    del block[index]
+            if not block and field == "body" and not isinstance(node, ast.Module):
+                block.append(ast.Pass())
     return hashlib.sha256(ast.dump(tree).encode()).digest()
 
 
