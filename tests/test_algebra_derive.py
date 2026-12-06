@@ -312,7 +312,8 @@ def gradients(q, k, v):
 def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(tmp_path, monkeypatch):
     """A declaration's forms derived under one Dew cache with the shared store set (`DEW_DERIVED_DIR`) are
     written there, and read there, not derived again, under another Dew cache: the same forms, walking its
-    tiles to the same values (`dew.algebra.stored`)."""
+    tiles to the same values (`dew.algebra.stored`); an entry torn as an unflushed write is torn by a crash
+    is derived again to those values and written whole."""
     import dataclasses
 
     from dew._cache import ALGEBRA
@@ -345,6 +346,15 @@ def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(t
     assert not (tmp_path / "second" / "dew" / "algebra" / "derived").exists()
     for one, other in zip(jax.tree.leaves(first), jax.tree.leaves(second), strict=True):
         np.testing.assert_array_equal(np.asarray(one), np.asarray(other))
+    # An entry a crash left torn (written unflushed, `stored.written`: a body cut short) is no entry: it is
+    # derived again, to the same values, and written whole.
+    for entry in entries:
+        entry.write_bytes(entry.read_bytes()[:len(entry.read_bytes()) // 2])
+    third, torn = walked_in("third")
+    assert torn.get("miss", 0) >= 1 and not torn.get("hit", 0), torn
+    for one, other in zip(jax.tree.leaves(first), jax.tree.leaves(third), strict=True):
+        np.testing.assert_array_equal(np.asarray(one), np.asarray(other))
+    assert walked_in("fourth")[1].get("hit", 0) >= 1
 
 
 def test_the_oracle_reads_only_entries_a_derivation_it_held_wrote(tmp_path, monkeypatch):

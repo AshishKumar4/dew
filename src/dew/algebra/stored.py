@@ -321,12 +321,14 @@ def encoded_parameter(primitive: Primitive, params: Mapping) -> list:
 
 def written(name: str, record: Mapping) -> None:
     """`record` written as the entry `name` in Dew's cache; `Unstated` where Dew's cache is the read-only
-    store, `OSError` where it cannot be written."""
+    store, `OSError` where it cannot be written. Renamed into place whole but not flushed to the disk first
+    (`durable=False`): an entry is read only where its digest is its own (`_record`), so one a crash leaves
+    torn is a miss, derived again (110 flushes, 1.1 s of a cold laws case's 54 s)."""
     text = _framed(name, record)
     if _one_directory(directory(), shipped()):
         raise Unstated("Dew's cache is the read-only store (`DEW_DERIVATIONS`), never written")
     os.makedirs(directory(), exist_ok=True)
-    _files.write_atomically(os.path.join(directory(), f"{name}.json"), text)
+    _files.write_atomically(os.path.join(directory(), f"{name}.json"), text, durable=False)
 
 
 VERDICTS = "verdicts"
@@ -358,15 +360,17 @@ def verdict(name: str, width: int) -> tuple[float, np.ndarray] | None:
 
 
 def keep_verdict(name: str, optimum: float, chosen: np.ndarray) -> None:
-    """The oracle's verdict `name`, `optimum` at `chosen`, written where the store is written (`written`);
-    none where it is the read-only store or cannot be written, the program solved again where next asked."""
+    """The oracle's verdict `name`, `optimum` at `chosen`, written where the store is written, as `written`
+    writes an entry (not flushed: a torn one is no verdict, `verdict`); none where it is the read-only store
+    or cannot be written, the program solved again where next asked."""
     try:
         if _one_directory(directory(), shipped()):
             return
         path = _verdict_path(name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         _files.write_atomically(path, _framed(name, {"format": VERDICT_FORMAT, "optimum": float(optimum),
-                                                     "chosen": np.asarray(chosen, float).tolist()}))
+                                                     "chosen": np.asarray(chosen, float).tolist()}),
+                                durable=False)
     except OSError as error:
         _log.debug("the oracle's verdict %s not kept: %s", name, error)
 
