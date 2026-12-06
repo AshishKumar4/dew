@@ -7,6 +7,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Test scheduling uses measured pytest work across file recuts and execution-cache policy changes.
+
 - GPU lane sizing lists the requested test files across recorded device classes instead of walking every test record.
 
 - Checkpoints write the arrays Orbax refuses through Orbax's public API and TensorStore, no longer
