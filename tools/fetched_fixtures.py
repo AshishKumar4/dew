@@ -12,8 +12,7 @@ tests never reach the Hub (tools/armada/ci.py's CLOSED_HUB). A file for GitHub's
 the machine that holds the store's token: `stage`, on the recording's own host, puts each due file in the GPU
 outputs bucket and answers a presigned URL of an hour; `dispatch`, where the token is, asks the store's own
 workflow (upload.yml, in GITHUB) to fetch it, check its sha256, upload it as its asset and read it back
-anonymously, and pins the release GitHub then holds it in at its sha256 (bible §8: no data routed through the
-PC).
+anonymously, and pins the release GitHub then holds it in at its sha256.
 `upload`, run by whoever holds the Hub store's token, commits every Hub pin awaiting its revision, with the
 store's catalog of every file it has held and the card made from it, reads each file back anonymously at
 that commit and checks it before the pin takes the revision.
@@ -417,7 +416,7 @@ DISPATCH_SECONDS = 1800
 
 def scratch() -> Path:
     """Where this tool keeps what it writes for a moment: DEW_SCRATCH, else the checkout's .scratch/, never
-    /tmp (bible §8: the PC's /tmp is RAM)."""
+    /tmp, which may be memory."""
     path = Path(os.environ.get("DEW_SCRATCH") or REPO_ROOT / ".scratch")
     path.mkdir(parents=True, exist_ok=True)
     return path

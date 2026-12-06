@@ -972,7 +972,7 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     (`compile_records`): a process reading them back compiles nothing and holds the record the compiles made,
     its binaries, thunks, certifications' verdicts and each kernel's registers, spilled bytes and cap; a
     process whose ptxas states another version, or whose XLA flags differ, reads none and compiles each again
-    (BIBLE §7: a gate compiled every unchanged launch again each train). A launch's compile alone that printed
+    (a gate compiled every unchanged launch again each train). A launch's compile alone that printed
     none of its kernels' PTX (Mosaic GPU compiles a module once a process, so after one outside the gate it
     prints none) is kept by no run that prints it, and no such record serves one (row 15492), nor one whose
     PTX the gate's binder cannot bind (row 15662)."""
@@ -1165,7 +1165,7 @@ def test_a_build_compiled_alone_takes_its_pairs_program_while_every_call_before_
     gate's refusals after a call that did not hold are no longer its pair's. Where the first build's first
     call spills a kernel the second build's program does not (its verdicts held), the second build takes
     that call's program but traces every call after it: its gate steps that build by another outcome than
-    its pair's (BIBLE §7: the recurrence template's gates stepped each build apart, tracing every case once
+    its pair's (the recurrence template's gates stepped each build apart, tracing every case once
     a build)."""
     run = subprocess.run([sys.executable, "-c", PAIRED_BUILDS, mode], capture_output=True, text=True,
                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=1500)

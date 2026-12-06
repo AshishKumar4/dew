@@ -49,7 +49,7 @@ def _on_platform(kernel, fallback, interpret_on_cpu: bool):
     emulates (`generation.assumed`), which it must state: interpreted for no device's facts, a launch
     would have none to derive its tile from, and the call would quietly run `fallback`. A new family
     member runs its template after the hardware-free checks, its native qualification an open item until
-    measured (bible §6)."""
+    measured."""
     target = generation.gpu_target()
     tpu = targets.tpu(target)
     branches = {'tpu' if tpu else 'cuda': functools.partial(kernel, interpret=False)}

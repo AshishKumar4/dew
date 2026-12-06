@@ -103,7 +103,7 @@ def main(arguments: list[str] | None = None) -> int:
     os.environ["DEW_TEST_CACHE"] = policy = ci.policy(base)
     planned: dict = {}
     ci.plan(options.target, timings, reach=planned)
-    # The base's checkout beside this one, on its disk: never /tmp, memory on a planner's machine (bible §8).
+    # The base's checkout beside this one, on its disk: never /tmp, memory on a planner's machine.
     with tempfile.TemporaryDirectory(prefix="reach-base-", dir=Path.cwd().parent) as held:
         # The base's checkout, which each row's key is read against.
         subprocess.run(["git", "worktree", "add", "-q", "--detach", f"{held}/base", base], check=True,

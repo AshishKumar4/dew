@@ -399,7 +399,7 @@ at Qwen3.5-27B's widths walked whole asked 3.28 GiB of its A100 lane's share bes
 def _truth(case: dict[str, str]):
     """`case`'s truth: its recurrence a token at a time (`token_by_token`) on its documents, its output and
     final memory at least fp32 (`_wide`); at a model's widths (`MODEL_WIDTHS`) walked in segments of
-    `SEGMENT` tokens (`token_by_token`'s `segment`), on the GPU's FP64 units (bible §8)."""
+    `SEGMENT` tokens (`token_by_token`'s `segment`), on the GPU's FP64 units (testing.md, GPU landing)."""
     hooks, starts = FORMS[case["form"]], _starts(case)
     walk = functools.partial(token_by_token, hooks, segment=SEGMENT if "widths" in case else None)
 

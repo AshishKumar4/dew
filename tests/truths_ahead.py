@@ -1,6 +1,6 @@
 """Check 1's float64 programs compiled ahead of the run that computes its truths (the GPU tier, row 5461;
-bible §8: float64 truth runs on a GPU's FP64 units, and a GPU-free prepare holds setup and safe AOT
-compilation).
+testing.md, GPU landing: float64 truth runs on a GPU's FP64 units, and a GPU-free prepare holds setup and safe
+AOT compilation).
 
 Within `compiled_truths(directory, prepare=True, ...)` a check-1 site compiles every program its truths and
 terms take, at each shape its draws take (`assert_as_exact`'s stages), for the devices its run computes on

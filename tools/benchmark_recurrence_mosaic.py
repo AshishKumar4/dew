@@ -107,7 +107,7 @@ def rows(name: str, arm: str, dtype, warmup: int, repeats: int, training: bool =
          rounds: int = 1) -> list[dict]:
     """The arm's pass at the shape compiled once and timed `rounds` times (`measured`), a row a round: its
     compile time (the first round's), its program's memory and the device's peak so far, None where its
-    allocator keeps no high-water (`peak_memory_gib`: a missing measurement stays missing, bible §6)."""
+    allocator keeps no high-water (`peak_memory_gib`: a missing measurement stays missing)."""
     found = []
     base = {'shape': name, 'arm': arm, 'pass': 'training' if training else 'forward',
             'dtype': jnp.dtype(dtype).name, 'device': jax.devices()[0].device_kind}

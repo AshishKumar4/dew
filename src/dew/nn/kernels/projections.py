@@ -745,7 +745,7 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
     before wherever the template declares XLA faster; every other product is `xla`'s. On a mesh whose
     automatic axes split the rows alone, where a launch takes a device's rows' product, each device's rows
     are its own call (`mapped_shards`), its matrix, the parameter at its variables `path`, placed by the
-    traced program's layout: a kernel launch per device on its own rows (bible §7, rows 1306 and 1923).
+    traced program's layout: a kernel launch per device on its own rows (testing.md; rows 1306 and 1923).
 
     A `bias`, shaped to broadcast over the product's trailing axes, is added as `precision.biased` adds
     it; XLA's own product takes it inside its rule, the input's cotangent returned only with the kernel's

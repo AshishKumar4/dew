@@ -189,7 +189,7 @@ class Scoreboard(NamedTuple):
         XLA's within `generation.PARITY` and its program's temporaries (its workspace among them) no more
         than XLA's, both measured. Overlapping rounds are no parity of their own: a retime's 25 rounds
         overlapped at a GH200's Qwen3-32B qkv kernel gradient whose median ran 1.072x XLA's (M-NG-85), a loss
-        past 5% (bible §6)."""
+        past 5% (kernel-templates.md §7)."""
         template, reference, (held, theirs) = self.times[made][projection]
         return template[1] <= generation.PARITY * reference[1] and held <= theirs
 

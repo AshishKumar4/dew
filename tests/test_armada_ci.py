@@ -626,7 +626,7 @@ def test_public_pr_lint_uses_the_merge_base_and_surfaces_the_actual_failing_chec
 
 def test_a_test_past_the_group_target_is_flagged_and_a_new_one_fails(ci, tmp_path, monkeypatch, capsys):
     """A test whose own seconds in a task's run pass the group target (.armada.json's `target`) is flagged
-    from the verdict's rows, as no cut can bring its group within the target (bible §7: every test past the
+    from the verdict's rows, as no cut can bring its group within the target (every test past the
     target is reported); and with main's durations record, a test it lacks fails the check, while one main
     holds already passes (a new slow test fails its lane's check)."""
     interpreter(tmp_path, "3.12")

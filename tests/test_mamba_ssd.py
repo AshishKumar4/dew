@@ -248,7 +248,7 @@ def one_group(arrays: dict, group) -> dict:
 
 
 def the_template_at_nemotron_h_30bs_widths_is_as_exact_natively_as_interpreted_on_an_a100():
-    """BIBLE section 7's cutover check (row 13995; audit 2026-11-27 PT03): an A100's Nemotron-H 30B SSD
+    """The cutover's native check (row 13995; audit 2026-11-27 PT03): an A100's Nemotron-H 30B SSD
     training moved onto the template, its port cell retired (M-JS-271b-a100), so the template's native
     launches at the receipt's production widths and geometry (`receipt_shape`: one row of 4096 tokens, 64
     heads of 64, eight groups of 128-wide states, chunks of 128; bf16, no documents), its output, final state

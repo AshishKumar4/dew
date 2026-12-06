@@ -153,7 +153,7 @@ def pythons(*, check: bool) -> int:
 
 def slow(verdict: dict, target: float, base: dict[str, float] | None = None) -> list[dict]:
     """Each test of `verdict`'s rows (`armada verdict <sha> --json`) whose own seconds pass `target`, the
-    group target, slowest first: no cut brings its group within the target (bible §7: every test past the
+    group target, slowest first: no cut brings its group within the target (every test past the
     target is reported). With `base` (main's durations record), only the tests it lacks: a new slow test.
     A check-1 site's map task past the plan's bound on one (`cut_draws`: four
     targets) is reported whatever the record holds (its test is recorded whole): its mark gives a task too

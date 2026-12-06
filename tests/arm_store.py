@@ -134,7 +134,7 @@ def _compile_arms(store: CompiledTruths, arms: Mapping[str, tuple[Callable, bool
         return
     if store.target is None:
         # An arm computing in NumPy refused as a run refuses it, by a call on a draw; for a GPU's store the
-        # prepare computes nothing on its host (bible §8), and its trace refuses an arm that cannot trace.
+        # prepare computes nothing on host (testing.md, GPU landing); its trace refuses an untraceable arm.
         _refuse_numpy_arms(draw, *(fn for _, fn, _ in named_arms.values()))
     inputs: dict[str, tuple] = {}
     for drawn in firsts:
@@ -527,8 +527,8 @@ def compile_site(store: CompiledTruths, dew_fn, reference_fn, draw, label: str, 
             for index, inputs in enumerate(shaped.values()):
                 wide = widened(inputs)
                 # A truth the gate runs as given has its value alone to read, held to float64 in its run on
-                # its first draw (`_drawn`): the prepare computes none (bible section 8; on its default
-                # device, a compile-only GPU, its eager operations raised "'Executable' object has no
+                # its first draw (`_drawn`): the prepare computes none (testing.md, GPU landing; on its
+                # default device, a compile-only GPU, its eager operations raised "'Executable' object has no
                 # attribute 'local_devices'", row 4881's class).
                 if index == 0 and not _given(truth):
                     _of_float64(label, _truth_program(truth), inputs, _shaped_truth(truth, wide))

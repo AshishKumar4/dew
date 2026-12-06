@@ -476,7 +476,7 @@ def jobs(ref: str, manifests: dict[str, Path], name: str) -> dict:
     around its rounds, at `ref`, running this harness over that kind's manifest (beside the jobs' file,
     which stages it as $SESSION/extra/<its name>), its minutes a minute for each 60 timed calls and
     `PROFILED_MINUTES` for each profiled cell and arm past `WINDOW_MINUTES` (every pending
-    measurement of a kind is batched into its window, bible §6)."""
+    measurement of a kind is batched into its window)."""
     windows = []
     for kind, path in manifests.items():
         manifest = json.loads(path.read_text())

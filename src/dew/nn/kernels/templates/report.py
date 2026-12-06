@@ -1,5 +1,5 @@
 """What Mosaic GPU's compiles say of each kernel, what the templates' resource models are checked against.
-A run's compile (`compiled`, bible §6) reads each kernel's registers a thread and the bytes it
+A run's compile (`compiled`, kernel-templates.md §7) reads each kernel's registers a thread and the bytes it
 spills from the binary its executable carries (`binaries`): a launch whose kernel spills is refused
 (`refused`) and its program lowered again, where the launch's derivation takes the next config by its own
 rule, until none spills or the launch has none left (`settled`), each such refusal a model miss (`misses`).

@@ -223,8 +223,8 @@ def magnitude(term: Term, name: str) -> tuple[list, i64]:
 
 
 def dominated(power, name: str) -> list:
-    """The facts that hold where a magnitude of `power` is under the program's reach (`reach`): the bible's
-    §6 rule, no infinity where the program is finite, as a reordering rule reads it."""
+    """The facts that hold where a magnitude of `power` is under the program's reach (`reach`): the
+    dominance rule, no infinity where the program is finite (docs/design/algebra.md §6.3)."""
     reached = var(f"{name}_reach", i64)
     return [eq(reached).to(reach()), power <= reached]
 

@@ -79,7 +79,7 @@ INTERPRETS = pytest.mark.skipif(not _ON_CPU,
                                 reason="interprets the Mosaic GPU kernels, which a CPU process alone does")
 COMPILES_ON_CPU = pytest.mark.skipif(
     not _ON_CPU,
-    reason="compiles kernels ahead for compile-only GPUs, a CPU process's work (bible §8: no GPU is held "
+    reason="compiles kernels ahead for compile-only GPUs, a CPU process's work (no GPU is held "
            "for host compiles), judging each by every CUDA build's ptxas, whose nvcc wheels the CPU "
            "environment alone installs; a GPU process's Mosaic prints a module's PTX at its first compile "
            "alone, so the gate's re-run of a module it compiled for its own device reads none (EM-GAC, rows "

@@ -1,6 +1,6 @@
 """What every algorithm template shares: a launch whose config fits the device, derived from its facts
-(`Template.derived`), nothing ranked (bible §6), and one call of a template's implementations (`Call`),
-whose eligibility a selector over them reads (`dew.nn.kernels.selection`).
+(`Template.derived`), nothing ranked (kernel-templates.md §7), and one call of a template's implementations
+(`Call`), whose eligibility a selector over them reads (`dew.nn.kernels.selection`).
 
 A template's launch declares the config it derives (`derived`) and the shared memory a program stages at
 it (`staged_bytes`). The launch takes that config, the same on every run.
@@ -285,8 +285,8 @@ class Template[Config: Hashable](tuning.KernelOp):
         return config
 
     def remaining(self, ba: tokamax.BoundArguments) -> Config | None:
-        # The derived config: nothing ranks configs (bible §6). The first config the launch offers
-        # (`offering`, its refusals read), none where it offers none.
+        # The derived config: nothing ranks configs (kernel-templates.md §7). The first config the launch
+        # offers (`offering`, its refusals read), none where it offers none.
         offered = self.offering(ba, self.launch_target())
         return offered[0] if offered else None
 

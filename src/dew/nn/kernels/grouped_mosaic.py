@@ -1,6 +1,6 @@
 """Dew: the grouped product's Mosaic launches (`MosaicGmm`, `MosaicTgmm`), `grouped_matmul`'s: the GEMM
 template's Pallas Mosaic kernels (`templates.gemm.mosaic_gpu`) on their instruction family's bundle, a
-GPU's or a TPU core's (`templates.mosaic_tpu.MXU`), each config the one it derives from facts (bible §6)."""
+GPU's or a TPU core's (`templates.mosaic_tpu.MXU`), each config the one it derives from facts."""
 
 from __future__ import annotations
 

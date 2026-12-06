@@ -1090,7 +1090,7 @@ class _SiteTerms:
 
 def _cancelling_terms(draw, truth, program=None):
     """The truth program a site's rows are sized by their terms with (`assert_as_exact`'s `terms`), where its
-    truth cancels on its first draw, decided from the truth alone before any arm runs (bible §7, ledger
+    truth cancels on its first draw, decided from the truth alone before any arm runs (testing.md; ledger
     2851): a row whose truth is exactly zero or cancels is judged at the size of what it sums, as the
     one-draw rule judges it, not held to the reference's residue there (a fused attention's causal first row,
     whose one key makes its gradient exactly zero in float64, its rounding's residue Dew's and the
@@ -1888,7 +1888,7 @@ def ahead_arm(fn: Callable, label: str, *, host: bool = False, launched: bool = 
     shape, one forward read by two backwards) gives that program's zeros and launches, compiling nothing
     again (`CompiledTruths.arm_again`), and one at another program is refused, as a second site of one label
     is (`compile_site`). Its inputs are host arrays, NumPy's: a prepare's default device computes nothing,
-    not even their placement (bible §8). With
+    not even their placement (testing.md, GPU landing). With
     `launched`, a call returns its outputs and the kernel launches the program it ran took (`tuning.Seen`,
     held): in a prepare its trace's, in its run its record's (`CompiledTruths.ran` notes them), outside a part
     those of its one lowering, traced and run once a call, so a witness judges the launches of the program

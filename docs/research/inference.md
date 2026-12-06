@@ -189,7 +189,7 @@ GGUF is a container with runtime-specific tensor types and metadata. Weight quan
 
 ## Inference interface options
 
-`docs/design/api.md:41-48` requires frozen configuration values, PyTrees across JIT, protocols for interchangeable implementations, explicit keys and rejection of unknown fields. Its inference example keeps generation beside the trainer (`docs/design/api.md:266-273`). Section 10 of the post-training design places external serving behind `Rollout` (`docs/design/post-training.md:172-174`). The current trainer call site supports that location; export completeness and live weight sync remain gaps.
+The API design record, deleted since (`docs/design/api.md:41-48` at `cb9ce8f`), requires frozen configuration values, PyTrees across JIT, protocols for interchangeable implementations, explicit keys and rejection of unknown fields. Its inference example keeps generation beside the trainer (`docs/design/api.md:266-273` at `cb9ce8f`). Section 10 of the post-training design places external serving behind `Rollout` (`docs/design/post-training.md:172-174`). The current trainer call site supports that location; export completeness and live weight sync remain gaps.
 
 A token-level `generate` can continue to accept the model, full variables, token ids and `key`. Ragged prompts need one canonical representation of validity, such as lengths or a mask. A string/chat entry can render with a tokenizer before calling the token-level function. The existing API and HF's tool-aware rendering illustrate those two concerns (`src/dew/sampling/text.py:77-107`; [tool templates][H-tools]).
 
@@ -202,7 +202,7 @@ A token-level `generate` can continue to accept the model, full variables, token
 | Generation result | Tunix returns tokens and sampled logprobs ([source][U-source]). | Array return; rollout rescoring, `src/dew/sampling/text.py:48`; `src/dew/objectives/rl/rollout.py:142-155`. | Lengths, finish reasons, likelihood provenance and optional state. | A result PyTree for compiled outputs. Host text rendering and streaming events remain outside it. |
 | Server and export lifecycle | vLLM has explicit engine/refit operations; Dew already has a host capability ([protocol][V-sync]; `src/dew/training/trainer.py:59-68`). | `Rollout`, `src/dew/training/trainer.py:59-68`; standalone export, `src/dew/interop/hf_decoders.py:2068-2125`. | Engine construction/use/close, weight mapping and version commit. | Standalone serving beside `Trainer`; a `Rollout` adapter performs network/refit effects. `Objective` continues to consume arrays. |
 
-A streaming implementation could call the same decode step from a host driver, or consume an external engine stream. A batch-only implementation could retain a compiled bounded loop. These are execution choices. They need no separate probability-transform vocabulary. A cache or execution value could configure capacity, shape buckets and placement without changing what `Sampling` means (`docs/design/api.md:43-48`; `src/dew/sampling/text.py:53-74`).
+A streaming implementation could call the same decode step from a host driver, or consume an external engine stream. A batch-only implementation could retain a compiled bounded loop. These are execution choices. They need no separate probability-transform vocabulary. A cache or execution value could configure capacity, shape buckets and placement without changing what `Sampling` means (`docs/design/api.md:43-48` at `cb9ce8f`; `src/dew/sampling/text.py:53-74`).
 
 ## What Dew should not build
 
@@ -225,7 +225,7 @@ These are priorities for subsequent design work. Fit lines identify existing sea
    Fit: sampling results and the `Rollout` batch; `Objective` owns the ratio definition.
 3. Batched group generation with one prefill per prompt. Reuse immutable prefixes and keep suffix state independent. Measure cache copying separately from physical prefix sharing (`src/dew/objectives/rl/rollout.py:112-118`; [MaxEngine multisampling][M-multi]; [PagedAttention][V-paper]).
    Fit: sampling prefix/decode split used by `SampledRollout`.
-4. A typed sampling and stopping contract. Add top-p/min-p, required penalties, stop strings and pure logits processors without duplicate configuration owners. The two value layouts above remain options ([HF config][H-config]; `docs/design/api.md:41-48`).
+4. A typed sampling and stopping contract. Add top-p/min-p, required penalties, stop strings and pure logits processors without duplicate configuration owners. The two value layouts above remain options ([HF config][H-config]; `docs/design/api.md:41-48` at `cb9ce8f`).
    Fit: frozen sampling values plus decode-state PyTrees.
 5. Decode placement and bounded shape buckets. Make cache capacity, prompt validity, decode sharding and output placement explicit. Profile useful tokens per second, cache memory and compilation frequency before adding paged native execution (`src/dew/sampling/text.py:53-74`; `src/dew/nn/attention.py:276-295`; [HF cache tradeoffs][H-cache]).
    Fit: `MeshSpec`/`Layout`, sampling state and decode-specific `attention_impl` adapters.
