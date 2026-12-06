@@ -393,3 +393,21 @@ def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
         assert offered is not None and offered not in refused and op.legal(ba, offered, target), offered
 
 
+def test_a_gathered_prologues_second_order_sums_its_rows_cotangents_wide():
+    """A gathered product's prologue differentiated twice (`jax.jvp` of `jax.grad`), its two gathered rows'
+    cotangents 256 and -255.5 on one token: its second order the prologue's (`x * x * 1.5`, 3) times their
+    sum, 0.5, as the wide law sums them: 1.5, where a sum held in bf16 rounds -255.5 to -256 and reads 0
+    (row 13588; the projection's rule replayed wide as its meaning, row 15781)."""
+    tokens = jnp.full((1, 64), 2.0, jnp.bfloat16)
+    matrix = jnp.zeros((1, 64, 64), jnp.bfloat16).at[0, 0, 0].set(1.0)
+    cotangent = jnp.zeros((2, 64), jnp.float32).at[:, 0].set(jnp.asarray([256.0, -255.5]))
+    direction = jnp.zeros_like(tokens).at[0, 0].set(1.0)
+
+    def loss(rows):
+        out = gemm.gemm(rows, matrix, jnp.asarray([2], jnp.int32), gather=jnp.zeros((2,), jnp.int32),
+                        prologue=Hook(lambda x: x * x * 1.5), compute=jnp.bfloat16, out_dtype=jnp.float32)
+        return jnp.sum(out * cotangent)
+
+    assert float(jax.jvp(jax.grad(loss), (tokens,), (direction,))[1][0, 0]) == 1.5
+
+
