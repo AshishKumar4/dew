@@ -404,6 +404,7 @@ def test_a_marked_calls_top_level_names_reach_an_enclosing_remat_policy():
     traces no name outside it."""
     from jax._src.ad_checkpoint import name_p, saved_residuals
     from jax.ad_checkpoint import checkpoint_name
+    from jax.core import ShapedArray
     from jax.custom_derivatives import SymbolicZero
 
     from dew.nn.derivative_kinds import KernelGlue
@@ -423,7 +424,8 @@ def test_a_marked_calls_top_level_names_reach_an_enclosing_remat_policy():
         return jnp.sum(jnp.cos(kept)) * jnp.sum(operand)
 
     saving = jax.checkpoint(loss, policy=jax.checkpoint_policies.save_only_these_names("kept"))
-    held = [aval.shape for aval, source in saved_residuals(saving, x, y) if "kept" in source]
+    held = [aval.shape for aval, source in saved_residuals(saving, x, y)
+            if isinstance(aval, ShapedArray) and "kept" in source]
     assert held == [(8,)], held
     for kept_grad, plain_grad in zip(jax.grad(saving, argnums=(0, 1))(x, y),
                                      jax.grad(loss, argnums=(0, 1))(x, y), strict=True):
