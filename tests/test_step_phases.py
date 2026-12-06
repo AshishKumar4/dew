@@ -22,6 +22,7 @@ from test_chain_compile import Tokens
 from test_data_mixtures import (
     READ,
     Indexed,
+    Regression,
     assert_same,
     checkpointed_trainer,
     ids as batch_ids,
@@ -33,7 +34,7 @@ from dew import _position
 from dew.batch import PHASE, VALID_ROWS, Phase
 from dew.data import Memory, Phase as DataPhase, Steps, Tokens as Committed, mix, phases
 from dew.data.compile import compile
-from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader, Ramp, StepPhases
+from dew.data.dataset import Checkpointable, Closeable, DataPartition, Loader, PhasedStream, Ramp, StepPhases
 from dew.data.pipeline import DeviceStep, Pipeline
 from dew.data.plan import PlanChanged
 from dew.data.ramp import RampedStream, ramped
@@ -545,22 +546,88 @@ def test_a_run_over_phases_of_other_batches_lays_each_update_out_in_its_own_phas
 @pytest.mark.parametrize("read_as", ["per-share", "global"])
 def test_a_phase_beginning_inside_an_update_is_refused_whatever_it_shares_with_the_one_before(read_as):
     """Two phases of one batch and no device step, the second beginning one step in, inside an update of
-    two steps: refused before any is read, as a phase of another batch is, whether each share cuts its
-    order (a budget of tokens after steps that drop rows) or one global order holds it; begun where an
-    update does, it reads. Carried across the boundary, the update lost the first phase's batch, or
-    replayed it through the next phase's program."""
+    two steps: refused at the read's first batch, before any is trained, as a phase of another batch is,
+    whether each share cuts its order (a budget of tokens after steps that drop rows) or one global order
+    holds it; begun where an update does, it reads. Carried across the boundary, the update lost the first
+    phase's batch, or replayed it through the next phase's program."""
+    for end, refused in ((2, False), (1, True)):
+        stream = unaligned(read_as, end).train(DataPartition(window=2))
+        assert isinstance(stream, Closeable)
+        with contextlib.closing(stream), pytest.raises(ValueError) if refused else contextlib.nullcontext():
+            next(stream)
+
+
+def unaligned(read_as: str, end: int | None = None) -> Loader:
+    """Two phases of one batch and no device step, the first `end` steps, read per share (a budget of tokens
+    after steps that drop rows) or in one global order; the second phase's read alone where `end` is None."""
     if read_as == "per-share":
         firsts, read = (source(1), source(2)), "indexed"
     else:
         firsts = tuple(Pipeline(Memory(Indexed(tag, 64))).shuffle(tag).repeat().batch(8) for tag in (1, 2))
         read = "memory"
-    for end, refused in ((2, False), (1, True)):
-        loader = compile(phases(DataPhase(firsts[0], Steps(end)), DataPhase(firsts[1])), read=read,
-                         loading=READ)
-        with pytest.raises(ValueError) if refused else contextlib.nullcontext():
-            stream = loader.train(DataPartition(window=2))
-            assert isinstance(stream, Closeable)
-            stream.close()
+    if end is None:
+        return compile(firsts[1], read=read, loading=READ)
+    return compile(phases(DataPhase(firsts[0], Steps(end)), DataPhase(firsts[1])), read=read, loading=READ)
+
+
+@pytest.mark.parametrize("read_as", ["per-share", "global"])
+def test_a_phase_inside_an_update_an_earlier_dew_saved_resumes_staged_as_it_trained(read_as):
+    """The phases of `unaligned`, the second beginning inside an update, whose position at their boundary
+    the main before every phase staged its run saved (tests/fixtures/positions/main-e22056aa1ae): restored,
+    they read the second phase's first batch, as that Dew read on, where a fresh read is refused, and stage
+    the run as it did, a global order's phases of one batch and device steps one stage and a share's each
+    its own; saved again they name its rule still, so a second resume reads the next batch staged alike
+    (row 15638: the run that rule began was refused at its resume)."""
+    saved = SAVED_BY_MAIN.with_name("main-e22056aa1ae") / f"unaligned_{read_as.replace('-', '_')}.position"
+    alone = unaligned(read_as).train(DataPartition())
+    expected = [_ids(batch) for batch in itertools.islice(alone, 2)]
+    first, second = (unaligned(read_as, 1).train(DataPartition(window=2)) for _ in range(2))
+    assert isinstance(first, PhasedStream | StepPhases) and isinstance(second, PhasedStream | StepPhases)
+    first.set_state(saved.read_bytes())
+    read = [_ids(next(first))]
+    second.set_state(first.get_state())
+    read.append(_ids(next(second)))
+    staged = [[stage.records for stage in stream.stages] for stream in (first, second)]
+    for stream in (alone, first, second):
+        assert isinstance(stream, Closeable)
+        stream.close()
+    assert read == expected
+    assert staged == [[0] if read_as == "global" else [0, 8]] * 2
+
+
+def test_a_run_an_earlier_dew_saved_inside_an_update_at_a_phase_start_resumes_the_update_whole(tmp_path):
+    """A run over the global phases of `unaligned`, updates of two steps, saved after its first step at the
+    boundary of its phases (the position main e22056aa1ae saved there, beside the step's state, its update
+    open on its first batch): resumed, its update takes the second phase's first batch as that Dew's did,
+    one stage for both phases of one batch and device steps, so the run lands where one handed the same four
+    batches in one stream lands (row 15638: the stage this Dew begins at every phase dropped the open
+    update's first batch, where its read was not refused)."""
+    import grain.python as grain
+
+    def batches(loader: Loader, count: int) -> list[dict]:
+        stream = loader.train(DataPartition())
+        held = [{"id": np.asarray(batch["id"])} for batch in itertools.islice(stream, count)]
+        assert isinstance(stream, Closeable)
+        stream.close()
+        return held
+
+    first = Pipeline(Memory(Indexed(1, 64))).shuffle(1).repeat().batch(8)
+    handed = [*batches(compile(first, read="memory", loading=READ), 1), *batches(unaligned("global"), 3)]
+
+    def accumulating(checkpoints: Checkpoints | None = None) -> Trainer:
+        return Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0), accumulation=2,
+                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)),
+                       checkpoints=checkpoints)
+
+    whole = accumulating().fit(grain.MapDataset.source(handed), steps=4, log_every=100)
+    opened = accumulating().fit(grain.MapDataset.source(handed[:1]), steps=1, log_every=100)
+    saved = (SAVED_BY_MAIN.with_name("main-e22056aa1ae") / "unaligned_global.position").read_bytes()
+    with Checkpoints(str(tmp_path / "run")) as checkpoints:
+        checkpoints.save(1, opened, saved)
+    resumed = accumulating(Checkpoints(str(tmp_path / "run"))).fit(unaligned("global", 1), steps=4,
+                                                                    log_every=100)
+    assert int(resumed.step) == 4
+    assert_same(parameters(resumed), parameters(whole), "the resumed update across the phases' boundary")
 
 
 def _budget(tag: int, tokens: int):

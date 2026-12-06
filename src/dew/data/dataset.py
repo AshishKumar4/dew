@@ -40,6 +40,7 @@ from dew import _cgroups as cgroups, _pool, _position
 from dew._records import boolean, integer, json_value, listed, record, strings, text
 from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws, Phase, padded_rows
 from dew.data.explained import Sized, TrainingRead, explained
+from dew.data.staging import PhaseStaging, Ramp, Stage, Tail, records_through, steps_through
 from dew.data.workers import WORKER_PROCESS_BYTES, worker_start
 from dew.mesh import LayoutRefused, batch_axes
 from dew.registry import from_record, to_record
@@ -658,157 +659,6 @@ def _data_statistics() -> Mapping[str, float]:
     return {}
 
 
-@dataclasses.dataclass(frozen=True)
-class Stage:
-    """One stage of a batch ramp: the global batch a step reads in it, and the record it starts at."""
-
-    batch: int
-    records: int
-
-
-def _update_aligned(stages: tuple[Stage, ...], window: int) -> tuple[Stage, ...]:
-    """`stages` each beginning at the first multiple of `window` steps at or after the step it begins
-    at, counted from the run's first: every start is taken from the given schedule, not from the
-    stage before it moved, so no stage drifts past its own end, and a stage left with no step is
-    dropped. Each start's record is what the stages before it read up to it. A window is at least one
-    step."""
-    if window < 1:
-        raise ValueError(f"a ramp aligns its stages to updates of at least one step; got a window of "
-                         f"{window}")
-    starts, step = [], 0
-    for stage, after in itertools.pairwise(stages):
-        starts.append(step)
-        step += (after.records - stage.records) // stage.batch
-    starts.append(step)
-    moved = [-(-start // window) * window for start in starts]
-    aligned, records = [], 0
-    for index, (stage, start) in enumerate(zip(stages, moved, strict=True)):
-        end = moved[index + 1] if index + 1 < len(stages) else None
-        if end == start:
-            continue
-        if aligned:
-            records += (start - aligned[-1][1]) * aligned[-1][0].batch
-        aligned.append((Stage(batch=stage.batch, records=records), start))
-    return tuple(stage for stage, _ in aligned)
-
-
-@dataclasses.dataclass(frozen=True)
-class Ramp:
-    """Grows the global batch over the run's first records.
-
-    A run starts at `start` records a step and adds `increment` each time the
-    records read since the last increment reach `samples` divided by the
-    number of increments. It stops at the batch the dataset was loaded with,
-    and the difference must be a whole number of increments, as in MaxText's
-    batch rampup.
-
-    MaxText counts the batch per device, while Dew counts the global batch
-    everywhere, so `start` and `increment` are records a step: MaxText's
-    `per_device_batch_size_start` times the device count is `start` here.
-
-    The stage a run is in depends only on the records it has read, which a
-    checkpoint already holds as the data position, so a resumed run continues
-    the ramp with nothing else saved. A stage lasts
-    `ceil(samples / increments / batch)` steps, computed as one integer ratio
-    instead of MaxText's two floating-point divisions, so the boundaries are
-    exact. A run whose updates pool several steps (`DataPartition.window`)
-    begins each stage where an update does, at the first update boundary at or
-    after the step it would begin at, as MaxText and torchtitan apply a batch
-    schedule per optimizer step: no update pools two stages' batches, and a
-    boundary moves by less than one update. The records stay the position, so a
-    run resumed under another window cuts its stages again. Where the ramp
-    ends, MaxText's loader drops what is left of its buffered batch while Dew
-    keeps reading, so from then on MaxText reads later records than Dew in each
-    step, although the batch sizes match.
-    """
-
-    # MaxText reference: configs/base.yml:755-765 and
-    # utils/rampup_batch.py:38-50,53-101.
-
-    start: int
-    increment: int
-    samples: int
-
-    def stages(self, final: int, window: int = 1) -> tuple[Stage, ...]:
-        """Return every stage of the ramp up to `final`, the run's own global batch, each beginning
-        where an update of `window` steps does.
-
-        Each stage's batch has to split evenly into the mesh's rows, and so
-        into the shares its readers read; the trainer checks every stage
-        against the mesh before the run starts.
-        """
-        if min(self.start, self.increment, self.samples) < 1:
-            raise ValueError(
-                f"a batch ramp counts records: start={self.start}, "
-                f"increment={self.increment} and samples={self.samples} are all "
-                f"positive"
-            )
-        if final <= self.start:
-            raise ValueError(
-                f"a batch ramp grows into the run's batch: it starts at "
-                f"{self.start} and the dataset's batch is {final}, so there is "
-                f"nothing to ramp"
-            )
-        if (final - self.start) % self.increment:
-            raise ValueError(
-                f"a batch ramp reaches the run's batch in whole increments: "
-                f"{final} - {self.start} is not a multiple of {self.increment}"
-            )
-        increments = (final - self.start) // self.increment
-        stages, batch, records = [], self.start, 0
-        while batch < final:
-            stages.append(Stage(batch=batch, records=records))
-            records += -(-self.samples // (increments * batch)) * batch
-            batch += self.increment
-        stages.append(Stage(batch=final, records=records))
-        return _update_aligned(tuple(stages), window)
-
-    def steps_for(self, records: int, final: int, window: int = 1, tail: Tail = "dropped") -> int:
-        """Return the number of steps a run of updates of `window` steps takes to read `records`
-        records under this ramp, a last step that holds fewer than a batch counted where it is read
-        (`tail`).
-
-        Early steps read fewer records, so a pass over a corpus takes more
-        steps than it would with the final batch from the start.
-        """
-        return steps_through(self.stages(final, window), records, tail)
-
-
-def phase_stages(batches: Sequence[int], starts: Sequence[int]) -> tuple[Stage, ...]:
-    """The stages of a read of phases on the step clock (`Loader.stages`): each phase's batch from the record
-    it `starts` at, every phase a stage of its own, which begins where an update does
-    (`dew.data.compile._updates_aligned`): an update's window holds one phase's microbatches, of its batch
-    and layout, through its program, so a window a rejection left part filled is dropped there, as a ramp's
-    stage drops it (`dew.training.Trainer._staged`)."""
-    return tuple(Stage(batch, start) for batch, start in zip(batches, starts, strict=True))
-
-
-def steps_through(stages: Sequence[Stage], records: int, tail: Tail = "dropped") -> int:
-    """The steps that read `records` records through `stages`, each stage's steps reading its batch from the
-    record it starts at (a ramp's, `Ramp.stages`; phases of other batches, `Loader.stages`), a last step that
-    holds fewer than a batch counted where it is read (`tail`)."""
-    def whole(count: int, batch: int) -> int:
-        return -(-count // batch) if tail == "read" else count // batch
-
-    steps = 0
-    for stage, next_stage in itertools.pairwise(stages):
-        if records < next_stage.records:
-            return steps + whole(records - stage.records, stage.batch)
-        steps += (next_stage.records - stage.records) // stage.batch
-    return steps + whole(max(records - stages[-1].records, 0), stages[-1].batch)
-
-
-def records_through(stages: Sequence[Stage], steps: int) -> int:
-    """The records `steps` steps read through `stages`, each stage's steps reading its batch from the record
-    it starts at (`steps_through`'s inverse, the stages tiling the records)."""
-    for stage, next_stage in itertools.pairwise(stages):
-        held = (next_stage.records - stage.records) // stage.batch
-        if steps < held:
-            return stage.records + steps * stage.batch
-        steps -= held
-    return stages[-1].records + steps * stages[-1].batch
-
-
 LONG_RUN = 1024
 """The run of rejected records or empty shards in a row a read first logs (`logged_run`): longer
 than an ordinary filter's runs or a sharded store's empty files, so a filter that keeps nothing or a
@@ -820,12 +670,6 @@ def logged_run(run: int, first: int = 1) -> bool:
     """Whether a read logs a run of `run` empty reads in a row: at `first`, then at each doubling, so a
     run that goes on is named again ever more rarely."""
     return run >= first and not run & (run - 1)
-
-
-type Tail = Literal["dropped", "read"]
-"""What becomes of the records an epoch leaves short of a whole batch (`Loader.tail`): `read`, where
-an order that reads on carries them into the next epoch's first batch or one that keeps its last
-short batch fills it; `dropped`, where a training order that ends drops them."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1697,9 +1541,9 @@ class PhasedStream(Cursored):
 
     Each phase reads batches of its own rows (`batches`), so a run steps each
     phase's batch in a program of its own (`Trainer._compiled_for`). An update
-    pools one batch's microbatches: on the step clock each phase whose batch
-    differs from the one before it begins a stage of the run's batches
-    (`stages`, `Loader.stages`, as a ramp's do), where an update begins.
+    pools one phase's microbatches: on the step clock each phase begins a stage
+    of the run's batches (`stages`, `Loader.stages`, as a ramp's do), where an
+    update begins, by the rule its position names (`staging`, `PhaseStaging`).
 
     Under a batch ramp (`ramp`) a phase on the step clock ends after its steps
     (`steps`) as the ramp cuts them, at the records those steps read
@@ -1711,15 +1555,13 @@ class PhasedStream(Cursored):
     ends: Ends = "never"
 
     def __init__(self, phases: Sequence[tuple[Callable[[tuple[int, ...]], GlobalReader], int | None]],
-                 stop_seconds: float, *, batches: Sequence[int], stages: Sequence[Stage] = (),
+                 stop_seconds: float, *, batches: Sequence[int], staging: PhaseStaging | None = None,
                  tokens: Sequence[int | None] | None = None, steps: Sequence[int | None] | None = None,
                  order_records: Callable[[tuple[int, ...]], int | None] | None = None):
         ends = [end for _, end in phases]
         if len(batches) != len(phases):
             raise ValueError(f"phases need one batch each: {len(phases)} phases and {len(batches)} batches")
-        self.batches, self.stages = tuple(batches), tuple(stages)
-        # The records a phase of other device steps begins at under a batch ramp (`ramp`), none before one.
-        self.staged_at: tuple[int, ...] = ()
+        self.batches, self._staging = tuple(batches), staging
         if tokens is None:
             phase_ends(ends, "record")
         elif any(end is not None for end in ends) or len(tokens) != len(ends):
@@ -1768,15 +1610,26 @@ class PhasedStream(Cursored):
             if (stream := self._streams.pop(index, None)) is not None:
                 stream.close()
         self._ends = [None if until is None else records_through(stages, until) for until in self._steps[:-1]]
-        # Where each later phase begins as the ramp cuts the run, a stage of its own (`phase_stages`), which
-        # the ramp's own stages state beside its rows' (`dew.data.ramp.RampedStream.stages`).
-        self.staged_at = tuple(end for end in self._ends if end is not None)
         self._ramped = True
         for index in range(len(self._open)):
             self._stream(index)
         last = len(self._open) - 1
         self._last_records = (None if self._order_records is None else
                               self._order_records(tuple(end for end in self._ends[:last] if end is not None)))
+
+    @property
+    def stages(self) -> tuple[Stage, ...]:
+        """Its phases' batches on the step clock, each from the record it begins a stage at (`PhaseStaging`);
+        none on the token clock."""
+        return () if self._staging is None else self._staging.stages
+
+    @property
+    def staged_at(self) -> tuple[int, ...]:
+        """The records each later phase that begins a stage (`PhaseStaging.begins`) begins at as a batch ramp
+        cuts the run (`ramp`), which the ramp's stages state beside its rows' (`RampedStream.stages`)."""
+        staging = self._staging
+        return () if not self._ramped or staging is None else tuple(
+            end for phase, end in enumerate(self._ends, 1) if end is not None and staging.begins(phase))
 
     def __iter__(self) -> Iterator[Batch]:
         return self
@@ -1815,6 +1668,9 @@ class PhasedStream(Cursored):
             self._streams.pop(later).close()
 
     def __next__(self) -> Batch:
+        if self._staging is not None:
+            # Refused at its first batch, by the rule a position it was restored to names (`set_state`).
+            self._staging.aligned()
         phase = phase_at(self._ends, self._records)
         if phase != self._current:
             if self._current is not None:
@@ -1875,6 +1731,8 @@ class PhasedStream(Cursored):
             tokens=() if self._tokens is None else tuple(int(end) for end in self._tokens[:phase]
                                                          if end is not None),
             origin=self._shift(phase),
+            # A run an earlier Dew staged saved again as it was saved, so each resume stages it alike.
+            stages=None if self._staging is not None and self._staging.earlier else _position.STAGES,
         )
 
     def set_state(self, state: bytes) -> None:
@@ -1946,6 +1804,9 @@ class PhasedStream(Cursored):
         self.close()
         self._records = saved.records
         self._origin = (phase, saved.origin) if saved.origin else None
+        if self._staging is not None:
+            # Staged by the rule it was saved under: an earlier Dew's where none (`_position.STAGES`).
+            self._staging.earlier = saved.stages is None
 
     def restarted(self, steps: int, saved: bytes | None) -> bytes:
         """This run's position where a resume starts its data again at step `steps`, the run's, from `saved`,
@@ -2049,7 +1910,7 @@ class StepPhases(Forwarding):
     the phase it stands in, the steps the run has read, and that phase's reader's own position, which
     resumes it as its own; a phase the run completed is refused where this run's ends it elsewhere or
     reads it otherwise. What a phase's reader read ahead of its end is never trained on: the next phase
-    reads its own from its first step. Its stages (`stages`, `phase_stages`) state each phase from its first
+    reads its own from its first step. Its stages (`stages`, `PhaseStaging`) state each phase from its first
     step, as `PhasedStream`'s do.
 
     A read on the committed-token clock (`tokens`, the committed tokens each phase ends at, the last's where
@@ -2077,7 +1938,8 @@ class StepPhases(Forwarding):
     def __init__(self, readers: Sequence[Callable[[], Iterator[Batch]]], ends: Sequence[int | None], *,
                  batches: Sequence[int], stated: Sequence[Callable[[], tuple[str, Ends]]],
                  opened: Callable[[int], None] = lambda phase: None,
-                 shared: Sequence[Mapping[str, str]] = (), tokens: Sequence[int | None] | None = None):
+                 shared: Sequence[Mapping[str, str]] = (), tokens: Sequence[int | None] | None = None,
+                 staging: PhaseStaging | None):
         if len(readers) != len(ends) or len(batches) != len(ends) or len(stated) != len(ends):
             raise ValueError(f"phases need one end, one batch and one statement each: {len(readers)} phases, "
                              f"{len(ends)} ends, {len(batches)} batches, {len(stated)} statements")
@@ -2090,12 +1952,10 @@ class StepPhases(Forwarding):
         self._stated: dict[tuple[int, int], tuple[str, Ends]] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
-        begins = (0, *(end for end in self._ends if end is not None))
-        # A step's records as `stages` count them: a phase's steps of its own batch.
-        starts = tuple(itertools.accumulate(
-            ((after - before) * batch
-             for before, after, batch in zip(begins, begins[1:], batches, strict=False)), initial=0))
-        self.stages = () if tokens is not None else phase_stages(self.batches[:len(starts)], starts)
+        if (staging is None) != (tokens is not None):
+            raise ValueError("phases on the step clock stage the run (`PhaseStaging`), on the token clock "
+                             "none, beginning where the run's commits reach them")
+        self._staging = staging
         self._readers: dict[int, Iterator[Batch]] = {}
         self._steps = 0
         self._current: int | None = None
@@ -2112,6 +1972,12 @@ class StepPhases(Forwarding):
 
     def __iter__(self) -> Iterator[Batch]:
         return self
+
+    @property
+    def stages(self) -> tuple[Stage, ...]:
+        """Each phase's batch from its first step (`PhaseStaging`), as `PhasedStream`'s; none on the token
+        clock."""
+        return () if self._staging is None else self._staging.stages
 
     @property
     def in_process(self) -> bool:
@@ -2160,6 +2026,9 @@ class StepPhases(Forwarding):
         return bool(phase) and phase != self._current and self._steps == self._ends[phase - 1]
 
     def __next__(self) -> Batch:
+        if self._staging is not None:
+            # Refused at its first batch, by the rule a position it was restored to names (`set_state`).
+            self._staging.aligned()
         phase = phase_at(self._ends, self._steps)
         batch = dict(next(self._stream(phase)))
         self._steps += 1
@@ -2267,6 +2136,8 @@ class StepPhases(Forwarding):
             "position": None if own is None else base64.b64encode(
                 own if isinstance(own, bytes) else json.dumps(own).encode()).decode(),
             "encoded": isinstance(own, bytes),
+            # The rule it stages by (`_position.STAGES`), none where it goes on as an earlier Dew staged it.
+            **({} if self._staging is not None and self._staging.earlier else {"stages": _position.STAGES}),
             **({"translates": self._translates} if unread else {})}}).encode()
 
     def restarted(self, steps: int) -> bytes:
@@ -2321,6 +2192,9 @@ class StepPhases(Forwarding):
                               f"{self.CONTINUES if any(self._shared) else None!r} "
                               "(docs/design/data.md, the rules): resume it by the data plan version it was "
                               "saved under, as a run config's resume does")
+        if self._staging is not None:
+            # Staged by the rule it was saved under: an earlier Dew's where none (`_position.STAGES`).
+            self._staging.earlier = "stages" not in saved
         # What a position saved before phases shared corpora holds of them: none.
         from dew.data.mixing import Left
 

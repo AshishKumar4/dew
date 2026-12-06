@@ -1780,6 +1780,9 @@ class Trainer(Generic[Loss, Effects]):
                 # Its first batch read, so its worker has restored the stream or started it again
                 # (`_prefetched`), which the run reports as it starts (`DataRestarted`).
                 waited_read(run, interval, agree=True, peek=True)
+            # Its stages as its restore, done once its first batch was read, left them: a run of phases an
+            # earlier Dew saved stages as that Dew did (`dew.data.staging.PhaseStaging.earlier`).
+            self._shape = staged(self._shape, stages_of(opened))
         with run.startup.phase("place", "placing the state"):
             state, shardings = placed(begun)
         if begun is not None:
