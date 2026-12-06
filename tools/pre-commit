@@ -2,7 +2,11 @@
 # The fast half of the lint gate, on the Python files this commit stages:
 # ruff and tools/lint_slop.py over the staged files among the paths CI lints
 # with each (tools/lint_inputs.sh, and tools/lint_slop.py's own roots).
-# Pyright and the tests stay in CI. Install it as CONTRIBUTING.md says;
+# Pyright and the tests stay in CI. Install it once, from the checkout's top,
+# with the environment the gate uses active (every worktree then runs its own
+# copy of this file, beside Git LFS's hooks):
+#   printf '#!/bin/sh\nexec sh tools/pre-commit\n' > "$(git rev-parse --git-common-dir)/hooks/pre-commit"
+#   chmod +x "$(git rev-parse --git-common-dir)/hooks/pre-commit"
 # `git commit --no-verify` skips it once. It lints the files as they are in
 # the working tree.
 set -f
