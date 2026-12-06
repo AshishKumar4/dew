@@ -87,11 +87,14 @@ _SLIDING_TYPES = {'hybrid_sliding': True, 'hybrid': False}
 def _local_layers(text: Mapping[str, object], layers: int) -> set[int]:
     """The layers that slide: the release's `local_layer_ids`, or `layer_types` where transformers'
     config states them, which then agree. Neither stated, transformers' own pattern: each sixth layer
-    global (configuration_inkling2_loop.py:145-148)."""
+    global (configuration_inkling2_loop.py:145-148). An id past the decoder's layers names none: transformers
+    reads `layer_types` alone (modular_inkling2.py:165 drops `local_layer_ids`), which tier 2's probe cuts
+    with the depth, its ids kept whole."""
     stated = text.get('local_layer_ids')
     local = None if stated is None else set(_records.integers(stated, 'local_layer_ids'))
-    if local is not None and not local <= set(range(layers)):
-        refuse('local_layer_ids', f"its layers lie in the decoder's {layers}")
+    if local is not None and min(local, default=0) < 0:
+        refuse('local_layer_ids', "a layer's place, counted from 0")
+    local = None if local is None else {layer for layer in local if layer < layers}
     if text.get('layer_types') is not None:
         types = _records.strings(text['layer_types'], 'layer_types')
         if len(types) != layers or not set(types) <= set(_SLIDING_TYPES):

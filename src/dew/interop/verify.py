@@ -398,6 +398,11 @@ def shrink(hf_config: Mapping[str, object], source: ModelSource | None = None) -
     if 'first_k_dense_replace' in hf_config:
         fields['first_k_dense_replace'] = min(_records.integer(hf_config['first_k_dense_replace'],
                                                               'first_k_dense_replace'), 1)
+    if 'ngram_vocab_size_base' in hf_config:
+        # A per-layer n-gram table (Qwen 4's PLE: 10M rows a part, in 128 parts) at the vocabulary's size,
+        # in two parts: at its own, the probe's float32 reference held 160 GB before it ran.
+        fields.update({'ngram_vocab_size_base': _VOCAB, 'split_ngram_parts': 2,
+                       'make_ngram_vocab_size_divisible_by': 2})
     if key('num_key_value_heads') in hf_config:
         fields[key('num_key_value_heads')] = small_kv
     if isinstance(per_layer := hf_config.get('num_attention_heads_per_layer'), list):
