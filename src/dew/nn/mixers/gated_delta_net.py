@@ -6,7 +6,7 @@ import dataclasses
 import functools
 
 from dew.nn.mixer_base import MixerBase, MixerContext
-from dew.nn.residuals import DELTA_RULE_RESIDUALS
+from dew.nn.residuals import DELTA_RULE_RESIDUALS, Residual
 
 
 @dataclasses.dataclass(frozen=True)
@@ -22,7 +22,7 @@ class GatedDeltaNetMixer(MixerBase):
     layer has no keys to cache, no rope and no window.
     """
 
-    residuals = DELTA_RULE_RESIDUALS
+    residuals = (*DELTA_RULE_RESIDUALS, Residual.DELTA_PROJ)
     # Each document from the state and conv history its parent leaves (`dew.nn.linear.forked_scan`).
     reads_forks = True
     # Its cached prefill resets its state at each packed document's start (`dew.nn.linear`).

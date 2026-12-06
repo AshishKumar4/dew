@@ -1016,3 +1016,22 @@ def test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws(tmp_path
         state, loss, *_ = step(state, batch)
         assert np.isfinite(float(loss)), (index, counts)
     assert len(set(counts)) > 1, counts
+
+
+def test_a_run_removing_a_tier_3_sources_loop_runs_the_source_it_was_loaded_as(tmp_path):
+    """A run removing its start's loop (`dew.config.REMOVED`, `_unlooped`) from a looped tier-3 source runs
+    its stack once, every weight as loaded, its logits the unlooped source's bit for bit: a tier-3 loop
+    declares no parameter of its own (`runnable_loop`), and the source drops none."""
+    from dew.config import _unlooped
+
+    torch.manual_seed(0)
+    transformers.LlamaForCausalLM(transformers.LlamaConfig(**LLAMA)).save_pretrained(tmp_path)
+    loaded = Pretrained.load(tmp_path, dtype="float32", fallback="torchax")
+    looped = dataclasses.replace(loaded, model=loaded.model.with_loop(Loop(steps=3, layers=(0, 1),
+                                                                         step_norm=False)))
+    unlooped = _unlooped(looped)
+    (ids,) = token_draw(0x15375, LLAMA["vocab_size"], (2, 12))(0)
+    assert unlooped.model.loop is None
+    assert jax.tree.structure(unlooped.variables) == jax.tree.structure(loaded.variables)
+    np.testing.assert_array_equal(unlooped.model.apply(unlooped.variables, ids),
+                                  loaded.model.apply(loaded.variables, ids))

@@ -753,6 +753,13 @@ def adapter_names(model: nn.Module) -> tuple[str, ...]:
     return adapted._dew_lora_bound.names if isinstance(adapted, Adapted) else ()
 
 
+def adapter_dropout() -> float:
+    """The dropout the running adapted model's branches draw on their targets' inputs in a training forward
+    (`LoRA.dropout`), read by a module of it at any depth (`_dropping`); none outside an adapted model's
+    call."""
+    return _DROPPING.get()
+
+
 def _refuse_unadaptable(model: nn.Module) -> None:
     """Refuse a model already adapted, and an NNX model behind Flax's bridge,
     whose `nnx.Linear` makes no `Dense` call the branch could join: its
@@ -872,6 +879,21 @@ def _selected_rows(rows: jax.Array | None) -> Iterator[None]:
         yield
     finally:
         _SELECTED.reset(token)
+
+
+_DROPPING: contextvars.ContextVar[float] = contextvars.ContextVar("dew_lora_dropping", default=0.0)
+
+
+@contextlib.contextmanager
+def _dropping(rate: float) -> Iterator[None]:
+    """The dropout the running adapted model's branches draw (`adapter_dropout`), entered by its `apply` and
+    `init` around the call, which any module of the model reads at any depth (a decoder inside an adapted
+    wrapper among them)."""
+    token = _DROPPING.set(rate)
+    try:
+        yield
+    finally:
+        _DROPPING.reset(token)
 
 
 @dataclass(frozen=True)
@@ -1313,11 +1335,12 @@ def _adapted(model: nn.Module, bound: _Bound) -> nn.Module:
             # An adapter set's call names each row's adapter (`AdapterSet`), which its projections read; the
             # store as the call reads it (`_View`), planned before the branch intercepts the model.
             read = view(self, thaw(variables))
-            with INTERCEPTED(new_value=True), nn.intercept_methods(branch), _selected_rows(adapters):
+            with (INTERCEPTED(new_value=True), nn.intercept_methods(branch), _selected_rows(adapters),
+                  _dropping(bound.dropout)):
                 return super().apply(read, *args, **kwargs)
 
         def init_with_output(self, *args, **kwargs):
-            with INTERCEPTED(new_value=True), nn.intercept_methods(branch):
+            with INTERCEPTED(new_value=True), nn.intercept_methods(branch), _dropping(bound.dropout):
                 output, variables = super().init_with_output(*args, **kwargs)
             return output, _fp8_packed(model, dict(freeze(variables, lambda path: path in factors)))
 

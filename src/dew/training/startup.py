@@ -334,10 +334,13 @@ def _computing(before: JSON, after: JSON, name: str) -> tuple[JSON, JSON]:
 
 def _differing(before: JSON, after: JSON, path: str) -> list[str]:
     """Each path at which `before` and `after` both state a value and disagree (`differing_records`)."""
+    from dew._records import RUNS
     from dew.nn.backbones.decoder_stack import Loop
 
-    # A loop's passes are the run's to set, a phase's own (`Loop.PASSED`).
-    passed = Loop.PASSED if path.endswith(".loop") else ()
+    # A loop's passes are the run's to set, a phase's own (`Loop.PASSED`), and what says how it runs, not what
+    # it computes (`RUNS`: the θ a fresh draw starts at, which a checkpoint's replaces), no evidence either.
+    passed = ({*Loop.PASSED, *(field.name for field in dataclasses.fields(Loop) if field.metadata.get(RUNS))}
+              if path.endswith(".loop") else set())
     match before, after:
         # A field one record holds and the other predates is no evidence: only fields both state compare.
         case dict(), dict():
