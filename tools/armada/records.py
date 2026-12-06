@@ -308,6 +308,12 @@ def listed(prefix: str, token: str) -> list[str]:
     return list(store(token).keys(prefix))
 
 
+def strict_record(key: str, token: str) -> dict | None:
+    """A measured record, or a confirmed absence. An unavailable attachment is never a measurement."""
+    with store(token).request("GET", key, headers={"X-Dew-Strict-Read": "1"}) as reply:
+        return None if reply.body is None else json.loads(reply.body.whole())
+
+
 def record_of(key: str, token: str) -> bytes | None:
     """The record at `key`, or None where there is none and where the Worker did not give it, which it
     reports and which costs only a rerun."""
