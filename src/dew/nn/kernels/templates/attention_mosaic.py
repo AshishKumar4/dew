@@ -731,14 +731,6 @@ class MosaicForward(_Mainloop[Tiles]):
         if not (family.takes_right(width, config.block_k)
                 and family.takes_right(config.block_k, val_columns)):
             return False
-        # A forward keeping its rows or its split sums walks values 256 wide in blocks of columns on
-        # warpgroup MMA: whole, its launch spilled (an H100's d256 bf16 causal forward keeping its output at
-        # 64 x 64 on two consumers: 16 bytes under ptxas 13, with its consumers' turns or without; 8 under
-        # ptxas 12.9 with them; at 128 columns none under either; main 83c622ee9), where its inference
-        # forward spilled none.
-        if (family.name == "wgmma" and val_columns >= 256
-                and ba.arguments.get("residuals", Kept.NONE) is not Kept.NONE):
-            return False
         # A query prologue its consumers take lays every tile it reads or forms out in the family's
         # accumulator layout (`attention_mosaic_forward._prologued`), which tiles no value narrower than its
         # slices (`Family.sliced_columns`): a 32-wide head's rotation over 16-row tiles on mma.sync, its
@@ -747,8 +739,9 @@ class MosaicForward(_Mainloop[Tiles]):
         # A100, rows 15358 and 15364).
         if self.query_mod is not None and any(
                 columns % family.sliced_columns
-                for columns in prologue_columns(width, self.query_dtype, self.query_mod, self.query_kinds,
-                                                self.query_dtypes, self.query_widths)):
+                for columns in prologue_columns(self.parts * config.block_q, width, self.query_dtype,
+                                                self.query_mod, self.query_kinds, self.query_dtypes,
+                                                self.query_widths)):
             return False
         # wgmma's P·V depth (`block_k`) must be a multiple of V's swizzle tile (`swizzle_for(val_columns)`):
         # 64 for >=64-column V blocks, 32 for 32-column V blocks (row 6508).
@@ -910,7 +903,13 @@ class MosaicForward(_Mainloop[Tiles]):
         """Pick the fastest of `candidates`, each a consumer count at each walked tile that fits it
         (`_derived`), priced by `price_config` as it launches (`launch`, `_launchable` where None), storing
         the choice in the tuning store beside verdicts (`tuning.stored_choice` / `tuning.store_choice`) so
-        warm starts trace nothing to price (rows 6710, 6216)."""
+        warm starts trace nothing to price (rows 6710, 6216). Of candidates priced alike, one a second of
+        whose programs a multiprocessor holds (`resident`), which hides a program's step behind its
+        partner's, before one it holds alone, else the first: an A100's d128 forward priced every tile alike
+        at the device's bound (1766 us, B2/S4096 32/8 full) and took its first, 64 x 128 at one program,
+        5.03 ms, where 64 x 64 at two ran 3.80 (M-NA-116, M-NA-124); taking the most resident instead took
+        64 x 32 at two, 3.99 full and 2.21 causal against 64 x 64's 2.09, and at d64 full 64 x 32 at four,
+        2.29 against 2.12 (M-NA-124): past two, more programs of smaller tiles take more steps."""
         if len(candidates) <= 1 or not target.multiprocessors or not cost.rates(target, device=False).tensor:
             return candidates[0]
         launch = launch or (lambda config: self._launchable(ba, config, target))
@@ -923,12 +922,12 @@ class MosaicForward(_Mainloop[Tiles]):
             matched = next((c for c in candidates if (c.block_q, c.consumers, c.block_k) == key_tuple), None)
             if matched is not None:
                 return matched
-        prices: dict[Tiles, float] = {}
+        prices: dict[Tiles, tuple[float, int]] = {}
         for config, full in zip(candidates, launched, strict=True):
             price = self.price_config(ba, full, facts)
             if price is None:
                 return candidates[0]
-            prices[config] = price
+            prices[config] = (price, -min(self.resident(ba, full, facts), 2))
         best = min(candidates, key=prices.__getitem__)
         if key is not None:
             tuning.store_choice(target.generation, key, (best.block_q, best.consumers, best.block_k))

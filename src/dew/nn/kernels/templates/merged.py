@@ -462,7 +462,8 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
     waited = cost.Chain(whole_copies=float(passes), whole_copy_bytes=read_bytes / launched)
     # A Triton launch's measured slope a slot (`_triton_slot_steps`), the copies' path's alternative, not
     # added to its waits: the launches' measured growth holds both.
-    slots = () if family is not None else (cost.Chain(span=_triton_slot_steps(total_slices)),)
+    slots = () if family is not None else (
+        cost.Chain(span=_triton_slot_steps(total_slices) * _triton_slot_factor(block, total_slices)),)
     rereads = 0
     if target.l2_rate and target.l2_bytes:
         # Each partial value and stat is cold once; later passes and other channel blocks can reuse it
@@ -488,7 +489,8 @@ def _launch_for_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacke
 
 def _triton_slot_steps(total_slices: int) -> float:
     """A Pallas Triton merge's waited path, priced as measured, not as the law's structure: a step a slot of
-    its chunks (`windows.chunk_width` a chunk, padded slots alike) for each of its three passes. The law loads
+    its chunks (`windows.chunk_width` a chunk, padded slots alike) for each of its three passes, at four
+    values a thread a slot (`_triton_slot_factor` its step at another block). The law loads
     a chunk at once and reduces it in halving trees (`means.merged_state_chunked`, `windows._streamed`), its
     span three passes a chunk (`_launch_for_block`), but the launches' time rose a slot at a time: an A100's
     merge of 32 rows' 128 channels took 20.3 us over 16 slots and 33.9 over 32 (M-FS-101-a100: 13, 16 and 27
@@ -501,13 +503,32 @@ def _triton_slot_steps(total_slices: int) -> float:
     return float(3 * -(-total_slices // width) * width)
 
 
+TRITON_THREADS = 4 * 32
+"""A Pallas Triton merge program's threads: Pallas Triton's four warps, its launch naming none (`_launch`)."""
+
+
+def _triton_slot_factor(block: int, total_slices: int) -> float:
+    """A Pallas Triton merge's step at `block` channels against its step at four values a thread a slot
+    (`_triton_slot_steps`' measured: a GH200's 64 channels over eight-slot chunks, M-NA-20-gh200): its values
+    a thread a slot (`block` channels of a chunk's `windows.chunk_width` slots over `TRITON_THREADS`), past
+    four a step as much longer, fewer a step shorter by their ratio's 0.27th power. One row's program walks
+    its slices alone, its values a thread a dependent law's (`means.merged_state_chunked`) each: a GH200's 32
+    rows over 32 slices took 12.2, 14.5-14.9, 17.4-18.0 and 34.4 us at one, two, four and eight values a
+    thread (16, 32, 64 and 128 channels), the same steps over 8 slices 3.9, 4.3-4.5, 5.3 and 6.7; an A100's
+    16.8, 19.7-19.9 and 37.6 at two, four and eight (M-NA-133 at d53cf0504). Priced a step whatever its
+    block, a decode merge at one row took the widest block, its programs fewest and each the longest:
+    34.6 us where 32 channels took 15.0."""
+    held = block * windows.chunk_width(total_slices) / TRITON_THREADS
+    return held / 4 if held >= 4 else (held / 4) ** 0.27
+
+
 def priced_launch(launch: MergeLaunch, target: targets.GpuTarget) -> float | None:
     """The seconds of one native merge `launch` (`merge_launch`, the signature its execution launches) at its
     planned block (`_planned_block`), as that choice prices it (`cost.launch_seconds`: its programs' waves
     over the multiprocessors, each wave its programs' longest path), on the lowering, block and epilogue
-    the launch takes (a hooked merge Mosaic's on every Mosaic GPU family, `_uses_mosaic`, train 1379's
-    K-F3), at the lowering named where the merge traces (`selection.forced`); None where a CUDA GPU merges
-    it by the law's path in XLA (`MergeLaunch.native`), which no launch's work prices."""
+    the launch takes (`_uses_mosaic`, train 1379's K-F3), at the lowering named where the merge traces
+    (`selection.forced`); None where a CUDA GPU merges it by the law's path in XLA (`MergeLaunch.native`),
+    which no launch's work prices."""
     if not launch.native:
         return None
     sides = launch.output.sides
@@ -574,7 +595,7 @@ def _planned_block(units: windows.Units, padded: jax.ShapeDtypeStruct, stacked: 
     total_slices = padded.shape[1] + int(has_initial)
     blocks = _candidate_blocks(width, total_slices)
     # Traced for the target its launch is counted for (`_launch_for_block`), whatever the ambient one.
-    mosaic = _uses_mosaic(target, output_mod, merge)
+    mosaic = _uses_mosaic(target, merge)
     with generation.as_target(target):
         hooked = _epilogue_programs(output_mod, output_kinds, output_specs, blocks, mosaic=mosaic)
     key = (units, padded, stacked, queries, width, target, has_initial, raw_scale, out_dtype, out_heads,
@@ -650,23 +671,24 @@ MOSAIC_SLOWER = frozenset({"sm80", "sm90"})
 until it does not (kernel-templates.md §7), a decode step at one row (row 12398), the slices' launch
 unchanged: a GH200's 2.4 to 4.7 times Triton's (M-NA-4-gh200 20261123T165603Z: bf16 K32768 d64 67.9
 against 14.5 us, fp16 K32768 d128 84.0 against 21.8), an A100's 1.4 to 3.9 times (M-NA-4-a100
-20261123T171841Z: bf16 K32768 d64 89.28 against 24.58 us, fp16 K32768 d64 60.96 against 15.58). The default
-`generation.chosen(merge=...)` overrides (`_uses_mosaic`)."""
+20261123T171841Z: bf16 K32768 d64 89.28 against 24.58 us, fp16 K32768 d64 60.96 against 15.58); a hooked
+merge's too, Triton's time 0.31 to 0.81 of Mosaic's on an A100 and 0.36 to 0.78 on a GH200 at all 24 cells
+timed (M-NA-42b at d1547829e1: one and eight rows, widths 64 and 128, 8, 16 and 32 splits, every arm check
+1, row 15443). The default `generation.chosen(merge=...)` overrides (`_uses_mosaic`)."""
 
 
-def _uses_mosaic(target: targets.GpuTarget, output_mod: Callable | None = None, merge: str | None = None
-                 ) -> bool:
+def _uses_mosaic(target: targets.GpuTarget, merge: str | None = None) -> bool:
     """Whether `target` lowers `merged_padded` on Mosaic GPU (NVIDIA sm80+ instruction families) rather than
     the Pallas Triton launch, kept for pre-Ampere CUDA GPUs (`platform="cuda"`, row 9795) and, by default,
-    for an unhooked merge on the generations where Mosaic's measured slower (`MOSAIC_SLOWER`, a merge of no
-    output hook); `merge`, the lowering `generation.chosen(merge=...)` named where the merge traced
+    for a merge on the generations where Mosaic's measured slower (`MOSAIC_SLOWER`, hooked or not); `merge`,
+    the lowering `generation.chosen(merge=...)` named where the merge traced
     (`selection.forced`, held in its parameters), names either on a Mosaic GPU family, as an A/B of the two
     does (row 12480: a held config's pin flipped it unseen; row 13170: the choice read as it lowered, past
     the block it was named in)."""
     family = targets.family(target.generation)
     if family is None or family == "tpu":
         return False
-    default = "triton" if target.generation in MOSAIC_SLOWER and output_mod is None else "mosaic"
+    default = "triton" if target.generation in MOSAIC_SLOWER else "mosaic"
     return (merge or default) == "mosaic"
 
 
@@ -773,7 +795,7 @@ def _kernel(padded, stacked, *extra, units: windows.Units, queries: int, width: 
     init_args, out_args = merged_mosaic.split_extra(extra, output_kinds)
     target = generation.gpu_target()
     out_specs = tuple(jax.ShapeDtypeStruct(arg.shape, arg.dtype) for arg in out_args)
-    if _uses_mosaic(target, output_mod, merge):
+    if _uses_mosaic(target, merge):
         dtype = None if out_dtype is None else jnp.dtype(out_dtype)
         family = targets.family(target.generation) or "mma.sync"
         out_dtypes = tuple(kept_dtype(arg.dtype) for arg in out_args)

@@ -279,3 +279,31 @@ def test_a_calls_pricing_and_emission_read_one_program_of_its_hook():
     assert apart[0] is not apart[1]
 
 
+
+
+def test_an_output_hook_in_xla_keeps_a_batch_sharded_output_and_its_gate_on_their_devices():
+    """A gate applied in XLA (`template.output_hooked_rows`, the route's where its launch leaves the output
+    hook, a split forward's) over a batch two compile-only H100s split, its output and its gate `[B, Q, H,
+    Dv]` each a row a device: lowered with its step, neither moves anything between the devices (each row's
+    gate read where it lies), and its value is each row's and head's own gate's, where a gate read at traced
+    row and head indices was gathered whole onto every device and its gradient reduce-scattered back."""
+    from jax.sharding import NamedSharding, PartitionSpec
+    from kernel_compile import _device
+    from sharded import collectives
+
+    def gated(out, gate):
+        return template.output_hooked_rows(out, lambda tile, g: tile * jax.nn.sigmoid(g),
+                                           (Side(gate, template.Kind.OUTPUT),))
+
+    def step(out, gate):
+        return jax.grad(lambda out, gate: gated(out, gate).sum(), argnums=(0, 1))(out, gate)
+
+    shape = (2, 64, 4, 32)
+    mesh = _device("sm90", (("data", 2),))
+    rows = NamedSharding(mesh, PartitionSpec("data"))
+    placed = [jax.ShapeDtypeStruct(shape, jnp.float32, sharding=rows)] * 2
+    with generation.assumed("sm90"), jax.set_mesh(mesh):
+        for fn in (gated, step):
+            assert not collectives(jax.jit(fn).lower(*placed).compile())
+    out, gate = (jax.random.normal(jax.random.key(seed), shape) for seed in (0, 1))
+    assert (gated(out, gate) == out * jax.nn.sigmoid(gate)).all()

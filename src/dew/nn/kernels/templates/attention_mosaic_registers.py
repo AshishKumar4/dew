@@ -561,17 +561,36 @@ def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chun
     return best
 
 
-def _prologue_program(block_q: int, width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
-                      dtypes: tuple[str, ...], widths: tuple[int, ...]):
-    """A query prologue's program on a tile of `block_q` rows, its positions and its parameters, each a tile
-    of its own columns (a width's the query's), as a consumer runs it (`_prologued`)."""
+def _prologue_operands(block_q: int, width: int, dtype, kinds: tuple[Kind, ...], dtypes: tuple[str, ...],
+                       widths: tuple[int, ...]) -> tuple[jax.ShapeDtypeStruct, list[jax.ShapeDtypeStruct]]:
+    """A query prologue's query tile of `block_q` rows and its parameters, each a tile of its own columns (a
+    width's the query's, a head's a scalar), as a consumer hands them (`_prologued`)."""
     def shape(kind: Kind, columns: int) -> tuple[int, ...]:
         return () if kind is Kind.HEAD else (block_q, columns if kind is Kind.OUTPUT else width)
 
-    params = [jax.ShapeDtypeStruct(shape(kind, columns), kept)
-              for kind, kept, columns in zip(kinds, dtypes, widths, strict=True)]
-    return jax.make_jaxpr(hook)(jax.ShapeDtypeStruct((block_q, width), dtype),
-                                jax.ShapeDtypeStruct((block_q, 1), jnp.int32), *params)
+    return (jax.ShapeDtypeStruct((block_q, width), dtype),
+            [jax.ShapeDtypeStruct(shape(kind, columns), kept)
+             for kind, kept, columns in zip(kinds, dtypes, widths, strict=True)])
+
+
+def _prologue_program(block_q: int, width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
+                      dtypes: tuple[str, ...], widths: tuple[int, ...]):
+    """A query prologue's program on a tile of `block_q` rows, its positions and its parameters
+    (`_prologue_operands`), as a consumer runs it (`_prologued`)."""
+    tile, params = _prologue_operands(block_q, width, dtype, kinds, dtypes, widths)
+    return jax.make_jaxpr(hook)(tile, jax.ShapeDtypeStruct((block_q, 1), jnp.int32), *params)
+
+
+def staged_prologue(hook: Callable, tile: jax.ShapeDtypeStruct, params: list):
+    """A query prologue `hook`'s program as a consumer runs it (`attention_mosaic_forward._prologued`) on a
+    query tile of `tile`'s shape and dtype, its rows' positions and `params`: flat (a load where
+    `peak_hook_tiles` prices it), its dead equations dropped (`dce_jaxpr`), every operand kept in its place,
+    and which of its operands it reads (its query, its positions, each parameter)."""
+    with jax.disable_jit():
+        closed = jax.make_jaxpr(hook)(tile, jax.ShapeDtypeStruct((tile.shape[0], 1), jnp.int32), *params)
+    body, _ = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True, instantiate=True)
+    _, read = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True)
+    return closed.replace(jaxpr=body), tuple(read)
 
 
 def prologue_registers(family: mosaic.Family, block_q: int, width: int, dtype, hook: Callable,
@@ -587,16 +606,19 @@ def prologue_registers(family: mosaic.Family, block_q: int, width: int, dtype, h
 
 
 @functools.lru_cache(maxsize=32)
-def prologue_columns(width: int, dtype, hook: Callable, kinds: tuple[Kind, ...], dtypes: tuple[str, ...],
-                     widths: tuple[int, ...]) -> frozenset[int]:
-    """The columns of every tile a query prologue reads or forms (`_prologue_program`): its query's, its
-    parameters' and each value its program makes on the way (a rotation's halves), which a consumer lays
-    out in its family's accumulator layout (`attention_mosaic_forward._prologued`, `Family.tile_of`)."""
-    closed = _prologue_program(64, width, dtype, hook, kinds, dtypes, widths)
-    formed = [*closed.jaxpr.invars,
-              *(var for equation in equations(closed.jaxpr) for var in equation.outvars)]
-    return frozenset(aval.shape[1] for value in tile_values(formed, (64, None))
-                     if isinstance(aval := value.aval, ShapedArray) and aval.shape[1] > 1)
+def prologue_columns(block_q: int, width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],
+                     dtypes: tuple[str, ...], widths: tuple[int, ...]) -> frozenset[int]:
+    """The columns of every tile a consumer forms of a query prologue at a query tile of `block_q` rows, its
+    program as the consumer runs it (`staged_prologue`, its dead values dropped): its query's, each parameter
+    it reads and each value its program makes on the way (a rotation's halves), which the consumer lays out
+    in its family's accumulator layout (`attention_mosaic_forward._prologued`, `Family.tile_of`)."""
+    tile, params = _prologue_operands(block_q, width, dtype, kinds, dtypes, widths)
+    closed, read = staged_prologue(hook, tile, params)
+    body = closed.jaxpr
+    formed = [*(var for var, taken in zip(body.invars[2:], read[2:], strict=True) if taken),
+              *(var for equation in equations(body) for var in equation.outvars)]
+    return frozenset({width} | {aval.shape[1] for value in tile_values(formed, (block_q, None))
+                                if isinstance(aval := value.aval, ShapedArray) and aval.shape[1] > 1})
 
 
 TRIGONOMETRIC = (lax.sin_p, lax.cos_p, lax.tan_p)

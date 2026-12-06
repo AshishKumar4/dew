@@ -172,6 +172,35 @@ def test_a_qk_norm_reaches_the_launch_exactly_where_its_route_holds_it():
     assert any((1, width) in launch.operands for launch in launches), launches
 
 
+def test_a_prologues_discarded_narrow_value_leaves_its_launches_holding_it():
+    """A query prologue that forms a value it discards (four of its query's columns, which no family's
+    accumulator layout tiles whole, `Family.sliced_columns`) beside its output (its query doubled), as a
+    public call's at width 128 on the template, for a compile-only H100: its launches hold it
+    (`attention_route.holds_prologue`), as they hold the prologue without the discarded value, its consumers
+    running its program with its dead values dropped (`staged_prologue`). Judged on every value its traced
+    program held, the discarded one refused every config, and the call took its prologue before the launch
+    (row 15494)."""
+    from dew.nn.kernels.templates import attention as template, attention_route
+    from dew.nn.kernels.templates.hooks import Hook
+
+    tokens, heads, kv_heads, width = 256, 4, 2, 128
+
+    def doubled(query, positions):
+        return query * 2
+
+    def discarding(query, positions):
+        _discarded = query[:, :4] * 3
+        return query * 2
+
+    query = jnp.zeros((1, tokens, heads, width), jnp.bfloat16)
+    key = jnp.zeros((1, tokens, kv_heads, width), jnp.bfloat16)
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    with generation.assumed("sm90"), generation.chosen(attention_mainloop="mosaic"):
+        held = [attention_route.holds_prologue(query, key, key, spans, template.Hooks(query=Hook(fn)))
+                for fn in (doubled, discarding)]
+    assert held == [True, True], held
+
+
 def test_a_call_whose_launch_holds_no_prologue_runs_its_eager_kernels():
     """A bfloat16 Qwen3 layer's uncached call at a head width no consumer holds its prologue at (256), traced
     for an H100 on the template: the call takes its prologues before it as its model's eager program does
