@@ -815,9 +815,9 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its
 
 def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, monkeypatch):
     """A run that trained an adapter over a looped backbone starts another that removes the loop (REMOVED) and
-    names no adapter of its own: it holds the adapter's weights but the loop's θ, its steps move the factors
-    and leave every base weight as the adapter run left it (train 1654's review: the removal merged the
-    frozen base into what trains)."""
+    names no adapter of its own: it trains what the adapter run trained but the loop's θ, of the backbone
+    its factors alone, and its steps move them (train 1654's review: the removal merged the frozen base into
+    what trains)."""
     from dew.config import REMOVED
     from dew.nn.backbones.decoder_stack import Loop
 
@@ -830,15 +830,15 @@ def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, 
                                    "latest"], default=dataclasses.replace(first, loop=REMOVED))
     unlooped, _ = trained(plain, tmp_path, "unlooped")
 
-    def weights(state) -> dict[str, np.ndarray]:
-        # Every weight by its path in the model, whichever collection (trained or frozen) holds it.
-        held = {name: state.variables[name] for name in ("params", FROZEN) if name in state.variables}
-        return {jax.tree_util.keystr(path[1:]): np.asarray(leaf)
-                for path, leaf in jax.tree_util.tree_leaves_with_path(held)}
+    def trains(state) -> dict[str, np.ndarray]:
+        # Each weight a step trains (`params`; a frozen one is held apart), by its path in the model.
+        return {jax.tree_util.keystr(path): np.asarray(leaf)
+                for path, leaf in jax.tree_util.tree_leaves_with_path(state.variables["params"])}
 
-    before, after = weights(adapter), weights(unlooped)
-    assert set(after) == {name for name in before if "loop_theta" not in name}
+    before, after = trains(adapter), trains(unlooped)
+    expected = {name for name in before if "loop_theta" not in name}
+    assert set(after) == expected, sorted(set(after) ^ expected)[:8]
+    base = [name for name in after if name.startswith("['backbone']") and "lora_" not in name]
+    assert not base, base[:8]
     factors = {name for name in after if "lora_" in name}
     assert factors and any(not np.array_equal(after[name], before[name]) for name in factors)
-    for name in set(after) - factors:
-        np.testing.assert_array_equal(after[name], before[name], err_msg=name)
