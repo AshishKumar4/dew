@@ -1414,31 +1414,13 @@ def test_a_norm_over_rows_split_on_an_explicit_axis_is_reported_where_unwritten(
                and route.refusal.code == fusion.UNWRITTEN for route in found)
 
 
-def test_a_region_whose_call_makes_other_types_is_reported_refused():
+@pytest.mark.parametrize("taken", ["kernel", "xla"])
+def test_a_region_whose_call_makes_other_types_is_reported_as_each_route_ran(taken):
     """A region the compile point writes (a norm Dew's kernel takes on an H100, `recognize.recognized`) whose
     written call makes other types than the region's own (`jax_core.typematch`: here its outputs widened to
-    float32) is not written, its equations kept as traced, and each route its call took is reported XLA's,
-    refused for it (`fusion.UNWRITTEN`), where it was dropped with no report (row 10719), at the site its
-    call took it from (row 10856: reported anew, it took the reporting frame's)."""
-    from dew.algebra import fusion, recognize
-
-    closed = jax.make_jaxpr(_norm_of)(jax.ShapeDtypeStruct((256, 256), jnp.bfloat16),
-                                      jax.ShapeDtypeStruct((256,), jnp.bfloat16))
-    with generation.assumed("sm90"):
-        (region,) = recognize.recognized(closed, fusion.Index(closed), recognize.NORMS)
-        widened = region._replace(call=lambda *values: jax.tree.map(
-            lambda value: value.astype(jnp.float32), region.call(*values)), key=(region.key, "widened"))
-        with generation.routes() as found:
-            spliced = fusion._spliced(closed.jaxpr, [widened])
-    refused = [route for route in found
-               if route.refusal is not None and route.refusal.code == fusion.UNWRITTEN]
-    assert spliced is closed.jaxpr and refused
-
-
-def test_an_unwritten_regions_route_to_xla_is_reported_as_it_ran():
-    """A region its compile point does not write (its call making other types than its own) reports every
-    route its call took: one to a kernel of Dew's as refused (`fusion.UNWRITTEN`), and one its call took to
-    XLA already as it ran, which reaches no other report, where it was dropped (row 10879)."""
+    float32) is not written, its equations kept as traced, and every route its call took is reported: one
+    to a kernel of Dew's as XLA's, refused for it (`fusion.UNWRITTEN`, row 10719: dropped with no report),
+    and one its call took to XLA already as it ran, which reaches no other report (row 10879)."""
     from dew.algebra import fusion, recognize
 
     closed = jax.make_jaxpr(_norm_of)(jax.ShapeDtypeStruct((256, 256), jnp.bfloat16),
@@ -1446,14 +1428,17 @@ def test_an_unwritten_regions_route_to_xla_is_reported_as_it_ran():
     with generation.assumed("sm90"):
         (region,) = recognize.recognized(closed, fusion.Index(closed), recognize.NORMS)
 
-        def on_xla(*values):
-            with generation.chosen(rms_norm="xla"):
+        def widened(*values):
+            with generation.chosen(**({"rms_norm": "xla"} if taken == "xla" else {})):
                 return jax.tree.map(lambda value: value.astype(jnp.float32), region.call(*values))
 
-        widened = region._replace(call=on_xla, key=(region.key, "on xla, widened"))
         with generation.routes() as found:
-            fusion._spliced(closed.jaxpr, [widened])
-    assert any(route.choice == "rms_norm" and route.kernel == "xla" for route in found)
+            spliced = fusion._spliced(closed.jaxpr, [region._replace(call=widened, key=(region.key, taken))])
+    assert spliced is closed.jaxpr
+    if taken == "xla":
+        assert any(route.choice == "rms_norm" and route.kernel == "xla" for route in found)
+    else:
+        assert any(route.refusal is not None and route.refusal.code == fusion.UNWRITTEN for route in found)
 
 
 @pytest.mark.parametrize("case", ["natural", "grouped_scaled"])

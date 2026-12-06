@@ -1371,40 +1371,29 @@ def test_a_window_product_holds_every_order(edge):
                         truth_fn=plain_grouped, plain_fn=plain_grouped, without=INTERPRETED_REMAT)
 
 
-def test_a_softmax_tangents_derivative_in_its_probabilities_is_finite_where_a_centering_overflows():
-    """`categorical.softmax_tangent`'s derivative in its probabilities, at `[0, -1]`'s probabilities and a
-    direction `[A, -A]` (`A = 3 2^126`) whose second entry's centering overflows, which reverse over reverse
-    and reverse over forward take: finite, as float64's is (`[0.067 A, 0.298 A]`), its every operand past the
-    range replaced before arithmetic reads it (train 1455's review, F2: the unselected branch's
-    `p (m - mean)`, `-inf`, times its zero cotangent gave NaN)."""
+def test_a_softmax_tangents_derivatives_in_its_probabilities_are_finite_where_a_centering_overflows():
+    """`categorical.softmax_tangent`'s derivative in its probabilities, and that derivative differentiated
+    again, at `[0, -1]`'s probabilities and a direction `[A, -A]` (`A = 3 2^126`) whose second entry's
+    centering alone overflows, which reverse over reverse and reverse over forward take: finite, as float64's
+    are (`[0.067 A, 0.298 A]`; `A [-p1^2, p0 p1] / (p0 + p1)^3`, `[-0.072 A, 0.197 A]`), its every operand
+    past the range replaced before arithmetic reads it (train 1455's review, F2: the unselected branch's
+    `p (m - mean)`, `-inf`, times its zero cotangent gave NaN where the derivative is finite)."""
     from dew.nn import categorical
 
     probability = jax.nn.softmax(jnp.asarray([[0.0, -1.0]], jnp.float32), axis=-1)
     moving = jnp.asarray([[3 * 2.0**126, -3 * 2.0**126]], jnp.float32)
     weights = jnp.asarray([[0.5, 0.25]], jnp.float32)
-    found = jax.grad(lambda p: jnp.sum(weights * categorical.softmax_tangent(p, moving)))(probability)
-    assert np.all(np.isfinite(np.asarray(found))), found
-
-
-def test_a_softmax_tangents_second_derivative_in_its_probabilities_is_finite_near_the_largest():
-    """`categorical.softmax_tangent`'s derivative in its probabilities differentiated again, at `[0, -1]`'s
-    probabilities and a direction `[A, -A]` (`A = 3 2^126`) whose second entry's centering alone overflows:
-    finite, as its float64 is, `A [-p1^2, p0 p1] / (p0 + p1)^3` (`[-0.072 A, 0.197 A]`), its every operand
-    past the range replaced before arithmetic reads it (train 1455's review: an unselected branch's `-inf`
-    times a zero cotangent gave NaN where the derivative is finite)."""
-    from dew.nn import categorical
-
-    probability = jax.nn.softmax(jnp.asarray([[0.0, -1.0]], jnp.float32), axis=-1)
-    moving = jnp.asarray([[3 * 2.0**126, -3 * 2.0**126]], jnp.float32)
+    first = jax.grad(lambda p: jnp.sum(weights * categorical.softmax_tangent(p, moving)))(probability)
     # Along the first probability alone, so the mean's tangent and the derivative are in range.
-    along, weights = jnp.asarray([[1.0, 0.0]], jnp.float32), jnp.asarray([[0.5, 0.25]], jnp.float32)
+    along = jnp.asarray([[1.0, 0.0]], jnp.float32)
 
     def tangent(probability):
         return jnp.sum(weights * jax.jvp(lambda p: categorical.softmax_tangent(p, moving), (probability,),
                                          (along,))[1])
 
-    found = np.asarray(jax.grad(tangent)(probability))
-    assert np.all(np.isfinite(found)), found
+    second = jax.grad(tangent)(probability)
+    for found in (first, second):
+        assert np.all(np.isfinite(np.asarray(found))), found
 
 
 def test_a_softmax_tangents_derivative_in_its_probabilities_alone_keeps_a_negative_zero():

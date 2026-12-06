@@ -1099,28 +1099,67 @@ def test_a_looped_source_on_dews_attention_decodes_each_prefix_as_its_repeated_l
     np.testing.assert_array_equal(generated[:, 6:], full[:, 5:-1].argmax(-1))
 
 
-def test_a_trace_held_inside_a_layer_keeps_another_threads_trace_out_until_it_leaves(tmp_path):
-    """One tier-3 source traced in two threads at once, a seeded training call (attention dropout) in one
-    and a plain evaluation in the other: the first held inside its first decoder layer (a forward pre-hook)
-    keeps the second, which has announced its call, from entering any trace until it is released, as one
-    trace at a time binds the module's parameters, training mode and seams (`_TRACING`); and each call's
-    logits are, bit for bit, what it gives alone (row 13156, the review of row 13139's witness)."""
+def test_traces_of_one_tier_three_source_are_each_their_own_across_threads_variants_and_seams(tmp_path):
+    """One tier-3 source traced several ways at once, each trace binding the module's parameters, training
+    mode and layer seams its own (`_TRACING`, `_layer_seam`), each call's result, bit for bit, what it gives
+    alone:
+    - a training call leaves the source in the mode it was loaded in (eval), and a plain call traced inside
+      another trace's loop seam runs its layers once, at the first pass (row 13139's review);
+    - two variants sharing its torch graph (`PretrainedFallback.with_model`'s), a loop over its first layer
+      and its layers recomputed, trace their gradients four times each in a thread of their own, both at
+      once (row 13139: a seam installed in place on the shared layers wrapped or removed the other's);
+    - in two threads, a seeded training call (attention dropout) held inside its first decoder layer (a
+      forward pre-hook) keeps a plain evaluation, which has announced its call, out of every trace until it
+      is released (row 13156)."""
     import threading
+
+    from dew.interop.torchax_fallback import _environment, _layer_seam
 
     torch.manual_seed(0)
     config = transformers.LlamaConfig(**{**LLAMA, "attention_dropout": 0.5})
     transformers.LlamaForCausalLM(config).save_pretrained(tmp_path)
     loaded = Pretrained.load(tmp_path, dtype="float32", fallback="torchax")
     model = loaded.model
+    source = model.graph.module._model
     (ids,) = token_draw(0x13156, LLAMA["vocab_size"], (2, 12))(0)
+    rngs = {"dropout": jax.random.key(3)}
 
     def trained():
-        return np.asarray(model.apply(loaded.variables, ids, train=True, rngs={"dropout": jax.random.key(3)}))
+        return np.asarray(model.apply(loaded.variables, ids, train=True, rngs=rngs))
 
     def evaluated():
         return np.asarray(model.apply(loaded.variables, ids))
 
     alone = {"trained": trained(), "evaluated": evaluated()}
+    assert not source.training
+    with _layer_seam(source, _environment(), layers=None, loop=Loop(steps=3, layers=(0, 1), step_norm=False)):
+        np.testing.assert_array_equal(evaluated(), alone["evaluated"])
+
+    variants = (model.with_loop(Loop(steps=3, layers=(0, 1), step_norm=False)), model.clone(remat=True))
+    assert variants[0].graph is variants[1].graph is model.graph
+
+    def gradient(variant):
+        return jax.grad(lambda variables: jnp.sum(variant.apply(variables, ids, train=True, rngs=rngs)))(
+            loaded.variables)
+
+    each_alone = [gradient(variant) for variant in variants]
+    start, runs = threading.Barrier(len(variants)), {}
+
+    def run(index):
+        start.wait()
+        runs[index] = [gradient(variants[index]) for _ in range(4)]
+
+    threads = [threading.Thread(target=run, args=(index,)) for index in range(len(variants))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(runs) == [0, 1]
+    for index, repeated in runs.items():
+        for each in repeated:
+            for got, wanted in zip(jax.tree.leaves(each), jax.tree.leaves(each_alone[index]), strict=True):
+                np.testing.assert_array_equal(np.asarray(got), np.asarray(wanted))
+
     held, release, announced, entered = (threading.Event() for _ in range(4))
     holder = {}
 
@@ -1161,65 +1200,6 @@ def test_a_trace_held_inside_a_layer_keeps_another_threads_trace_out_until_it_le
     assert sorted(ran) == ["evaluated", "trained"]
     for name, logits in ran.items():
         np.testing.assert_array_equal(logits, alone[name], err_msg=name)
-
-
-def test_two_variants_of_one_source_trace_side_by_side_as_each_does_alone(tmp_path):
-    """Two variants of one tier-3 source sharing its torch graph (`PretrainedFallback.with_model`'s): a loop
-    over its first layer and its layers recomputed, each one's gradient traced (an unjitted call traces) four
-    times in a thread of its own, both threads at once. Each gives what it gives alone, bit for bit: a
-    trace's layer seam, training mode and parameter binding are its own (row 13139), where a seam installed
-    in place on the shared layers wrapped or removed the other trace's."""
-    import threading
-
-    torch.manual_seed(0)
-    transformers.LlamaForCausalLM(transformers.LlamaConfig(**LLAMA)).save_pretrained(tmp_path)
-    loaded = Pretrained.load(tmp_path, dtype="float32", fallback="torchax")
-    variants = (loaded.model.with_loop(Loop(steps=3, layers=(0, 1), step_norm=False)),
-                loaded.model.clone(remat=True))
-    assert variants[0].graph is variants[1].graph is loaded.model.graph
-    (ids,) = token_draw(0x13139, LLAMA["vocab_size"], (2, 12))(0)
-
-    def gradient(model):
-        return jax.grad(lambda variables: jnp.sum(model.apply(variables, ids, train=True)))(loaded.variables)
-
-    alone = [gradient(model) for model in variants]
-    start, ran = threading.Barrier(len(variants)), {}
-
-    def run(index):
-        start.wait()
-        ran[index] = [gradient(variants[index]) for _ in range(4)]
-
-    threads = [threading.Thread(target=run, args=(index,)) for index in range(len(variants))]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert sorted(ran) == [0, 1]
-    for index, runs in ran.items():
-        for each in runs:
-            for got, wanted in zip(jax.tree.leaves(each), jax.tree.leaves(alone[index]), strict=True):
-                np.testing.assert_array_equal(np.asarray(got), np.asarray(wanted))
-
-
-def test_a_plain_trace_nested_in_a_looped_ones_seam_runs_its_own_layers_and_leaves_the_mode(tmp_path):
-    """A tier-3 source's plain call traced inside another trace's loop seam (`_layer_seam`, its layers' one
-    dispatcher shared) runs its layers once, at the first pass, as it does alone, bit for bit: a trace's
-    seam is its own even where it runs none (row 13139's review); and a training call leaves the source
-    model in the mode it was loaded in (eval), where its wrapper's flag was restored onto it."""
-    from dew.interop.torchax_fallback import _environment, _layer_seam
-
-    torch.manual_seed(0)
-    transformers.LlamaForCausalLM(transformers.LlamaConfig(**LLAMA)).save_pretrained(tmp_path)
-    loaded = Pretrained.load(tmp_path, dtype="float32", fallback="torchax")
-    source = loaded.model.graph.module._model
-    (ids,) = token_draw(0x13139, LLAMA["vocab_size"], (2, 12))(1)
-    alone = loaded.model.apply(loaded.variables, ids)
-    assert not source.training
-    loaded.model.apply(loaded.variables, ids, train=True)
-    assert not source.training
-    with _layer_seam(source, _environment(), layers=None, loop=Loop(steps=3, layers=(0, 1), step_norm=False)):
-        nested = loaded.model.apply(loaded.variables, ids)
-    np.testing.assert_array_equal(np.asarray(nested), np.asarray(alone))
 
 
 @attending("reference")

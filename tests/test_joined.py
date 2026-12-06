@@ -308,23 +308,32 @@ def test_an_attention_layers_training_step_takes_its_input_gradient_chained():
     assert not _chained_step(layer, params, x, *under(), generation.chosen(qkv="apart"))
 
 
-def test_an_8b_layers_training_step_takes_its_input_gradient_as_one_chained_launch():
-    """An attention layer at Llama-3.1-8B's projections (4,096 features, 32 query heads over 8 key heads of
-    128) over 12,288 bf16 rows, its training step traced on an assumed H100 with `qkv` and the GEMM template
-    named: `qkv="joined"` runs side by side and binds its input gradient as one chained launch, while
-    `qkv="apart"` binds no chained launch (row 9769)."""
-    layer = _llama_8b()
-    x = jax.ShapeDtypeStruct((3, 4096, 4096), jnp.bfloat16)
+def _qwen_4b() -> CausalSelfAttention:
+    """Qwen3.5-4B's attention layer: 2,560 features, 16 query heads over 4 key heads of 256, its query
+    doubled by its output gate, bf16."""
+    return CausalSelfAttention(MixerContext(emb_features=2560, num_heads=16, num_kv_heads=4, head_dim=256,
+                                            max_seq_len=4096, output_gate=True, dtype=jnp.bfloat16))
+
+
+@pytest.mark.parametrize(("built", "rows", "choice"), [
+    (_llama_8b, (3, 4096), "joined"), (_llama_8b, (3, 4096), "apart"),
+    (_qwen_4b, (4, 3072), "joined"), (_qwen_4b, (1, 2048), "apart")],
+    ids=["8b-joined", "8b-apart", "4b-4x3072-joined", "4b-1x2048-apart"])
+def test_a_layers_query_key_and_value_take_the_named_qkv_choice(built, rows, choice):
+    """An attention layer at Llama-3.1-8B's projections (`_llama_8b`) or Qwen3.5-4B's (`_qwen_4b`), its
+    training step traced on an assumed H100 with `qkv` and the GEMM template named: `joined` runs side by
+    side and binds its input gradient as one chained launch, `apart` runs each projection on its own and
+    binds no chained launch (row 9769)."""
+    layer = built()
+    x = jax.ShapeDtypeStruct((*rows, layer.ctx.emb_features), jnp.bfloat16)
     params = jax.eval_shape(layer.init, jax.random.key(0), x)
 
-    def under(qkv):
+    def under():
         return (generation.assumed("sm90"),
-                generation.chosen(attention="xla", grouped_matmul="mosaic", qkv=qkv))
+                generation.chosen(attention="xla", grouped_matmul="mosaic", qkv=choice))
 
-    assert _qkv_routes(layer, params, x, *under("joined"))[:1] == ["joined"]
-    assert _chained_step(layer, params, x, *under("joined"))
-    assert _qkv_routes(layer, params, x, *under("apart"))[:1] == ["apart"]
-    assert not _chained_step(layer, params, x, *under("apart"))
+    assert _qkv_routes(layer, params, x, *under())[:1] == [choice]
+    assert bool(_chained_step(layer, params, x, *under())) is (choice == "joined")
 
 
 def test_projections_no_launch_takes_side_by_side_run_apart_where_the_template_is_named():
@@ -439,58 +448,31 @@ def test_a_flax_interceptor_of_a_projection_keeps_its_own_call():
     np.testing.assert_array_equal(np.asarray(intercepted, np.float32), np.asarray(apart, np.float32))
 
 
-def test_a_watched_projection_keeps_its_own_call_and_its_output_is_sown():
-    """An attention layer whose key projection a log watches (`inspection.watching`): its query, key and value
-    run apart, and the watch sows the key projection's output (head review of 4ddd0d7ea F5); unwatched they
-    run side by side."""
+@pytest.mark.parametrize("reader", ["watched", "captured"])
+def test_a_projection_whose_output_a_reader_takes_keeps_its_own_call(reader):
+    """An attention layer whose key projection's output a reader takes, a log watching it
+    (`inspection.watching`, head review of 4ddd0d7ea F5) or Flax capturing each module's output
+    (`capture_intermediates`, head review of f7c7072aa F8): its query, key and value run apart, each its own
+    call, and the reader holds the key projection's output; unread they run side by side."""
     from dew.nn.inspection import INSPECTED, watching
 
     layer, x, params, under = _watched_layer()
     assert _qkv_routes(layer, params, x, *under())[:1] == ["joined"]
+    collection = INSPECTED if reader == "watched" else "intermediates"
 
-    def inspected(params, x):
-        return layer.apply(params, x, mutable=[INSPECTED])
+    def watches():
+        # A context is entered once: a fresh watch each time it is entered.
+        return (watching(("k_proj",)),) if reader == "watched" else ()
 
-    assert set(_qkv_routes(layer, params, x, *under(), watching(("k_proj",)), apply=inspected)) == {"apart"}
+    def read(params, x):
+        return layer.apply(params, x, mutable=[collection], capture_intermediates=reader == "captured")
+
+    assert set(_qkv_routes(layer, params, x, *under(), *watches(), apply=read)) == {"apart"}
     with contextlib.ExitStack() as stack:
-        for context in (*under(), watching(("k_proj",))):
+        for context in (*under(), *watches()):
             stack.enter_context(context)
-        _, sown = jax.eval_shape(inspected, params, x)
-    assert "k_proj" in sown[INSPECTED], sown[INSPECTED].keys()
-
-
-@pytest.mark.parametrize(("rows", "choice"), [((4, 3072), "joined"), ((1, 2048), "apart")],
-                         ids=["4x3072", "1x2048"])
-def test_a_4b_layers_query_key_and_value_respect_named_qkv_choice(rows, choice):
-    """Qwen3.5-4B's attention layer (2,560 features, 16 query heads over 4 key heads of 256, its query
-    doubled by its output gate) traced on an assumed H100 with `qkv` named explicitly: `joined` runs side by
-    side and binds a chained input gradient under `grouped_matmul="mosaic"`, while `apart` runs each
-    projection independently with no chained launch (row 9769)."""
-    layer = CausalSelfAttention(MixerContext(emb_features=2560, num_heads=16, num_kv_heads=4, head_dim=256,
-                                             max_seq_len=4096, output_gate=True, dtype=jnp.bfloat16))
-    x = jax.ShapeDtypeStruct((*rows, 2560), jnp.bfloat16)
-    params = jax.eval_shape(layer.init, jax.random.key(0), x)
-    def under():
-        return (generation.assumed("sm90"),
-                generation.chosen(attention="xla", grouped_matmul="mosaic", qkv=choice))
-    assert _qkv_routes(layer, params, x, *under())[:1] == [choice]
-    assert bool(_chained_step(layer, params, x, *under())) is (choice == "joined")
-
-
-def test_captured_intermediates_keep_each_projections_own_call():
-    """An attention layer applied capturing each module's output (Flax's `capture_intermediates`): its query,
-    key and value run apart, and the key projection's output is captured (head review of f7c7072aa F8)."""
-    layer, x, params, under = _watched_layer()
-
-    def captured(params, x):
-        return layer.apply(params, x, capture_intermediates=True, mutable=["intermediates"])
-
-    assert set(_qkv_routes(layer, params, x, *under(), apply=captured)) == {"apart"}
-    with contextlib.ExitStack() as stack:
-        for context in under():
-            stack.enter_context(context)
-        _, state = jax.eval_shape(captured, params, x)
-    assert "k_proj" in state["intermediates"], state["intermediates"].keys()
+        _, held = jax.eval_shape(read, params, x)
+    assert "k_proj" in held[collection], held[collection].keys()
 
 
 def test_a_tree_missing_a_projections_bias_is_refused_as_its_own_call_refuses_it():
