@@ -828,8 +828,8 @@ def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, 
                                 calibrate=False)
     adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
                          lora=LoRA(rank=2, modules=("q_proj",)))
-    plain = DecisionRunConfig.cli(["--pretrained", str(tmp_path / "runs" / "adapted"),
-                                   "--source.step", "latest"], default=dataclasses.replace(first, loop=REMOVED))
+    plain = DecisionRunConfig.cli(["--pretrained", str(tmp_path / "runs" / "adapted"), "--source.step",
+                                   "latest"], default=dataclasses.replace(first, loop=REMOVED))
     unlooped, _ = trained(plain, tmp_path, "unlooped")
     assert FROZEN in adapter.variables and FROZEN in unlooped.variables
     assert not any("loop_theta" in jax.tree_util.keystr(path)
