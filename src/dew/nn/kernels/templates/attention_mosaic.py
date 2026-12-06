@@ -2088,8 +2088,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             for kernel, launched in found:
                 work = launched.work
                 dq = assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(DQ_KERNEL)
-                # Its programs' warps hiding each other's issue intervals (`emission.warps_of`), so a launch's
-                # second resident program is priced where it hides the first's waits.
                 total += cost.launch_seconds(work, emission.launch_programs(kernel), target,
                                              resident=emission.resident_at(kernel, residency[dq], target),
                                              warps=launched.warps if issued else 0.0)
