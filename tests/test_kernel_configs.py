@@ -903,12 +903,12 @@ made = {"launches": 0, "programs": 0}
 kept = compile_records.kept
 
 
-def counted(stated_key, compile):
+def counted(stated_key, compile, *covers):
     def compiled():
         found = compile()
         made["programs" if found.get("program") else "launches"] += 1
         return found
-    return kept(stated_key, compiled)
+    return kept(stated_key, compiled, *covers)
 
 
 compile_records.kept = counted
@@ -955,6 +955,17 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
         key: value for key, value in fill.items() if key != "made"}
     for other in (ran("ptxas"), ran("flag", "--xla_gpu_enable_command_buffer=")):
         assert other["made"] == fill["made"], other["made"]
+    # A program's record whose dumps lack a kernel's PTX (a process that compiled its module before prints
+    # none) is no record of what the gate reads: read, it compiles again, its kernels' evidence whole (train
+    # 1653, an H100 write gate's kernel stating no registers or spills from such a record).
+    records = json.loads(store.read_text())
+    for body in records.values():
+        if body.get("program"):
+            body["dumps"] = dict(list(body["dumps"].items())[1:])
+    store.write_text(json.dumps(records))
+    lacking = ran("hit")
+    assert lacking["made"] == {"launches": 0, "programs": fill["made"]["programs"]}, lacking["made"]
+    assert lacking["kernels"] == fill["kernels"]
 
 
 PAIRED_BUILDS = """
