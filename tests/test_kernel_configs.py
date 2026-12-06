@@ -2054,18 +2054,23 @@ def test_a_price_is_keyed_by_the_environment_variables_dew_reads_alone(monkeypat
     """A fusion price's context (`options.price_context`) holds the environment's variables Dew reads
     (`dew._environment.VARIABLES`) and no other: processes whose environments differ in a probe's variable
     alone key one price, where the second weighed every region of a 4B step again (row 15720: 35 misses, a
-    fused program's 14.6 s where one of the same variables took 4.1 s); one Dew reads keys its own."""
+    fused program's 14.6 s where one of the same variables took 4.1 s); one Dew reads keys its own: a CPU's
+    wide arithmetic, and the releases a family is verified against (`dew._lineage.FILE`, row 15733)."""
     from dew.nn.kernels import options
 
     monkeypatch.delenv("DEW_PROBE_PROFILE", raising=False)
+    monkeypatch.delenv("DEW_LINEAGE", raising=False)
     monkeypatch.setenv("DEW_WIDE_CPU_ARITHMETIC", "0")
     alone = options.price_context()
     monkeypatch.setenv("DEW_PROBE_PROFILE", "1")
     probed = options.price_context()
     monkeypatch.setenv("DEW_WIDE_CPU_ARITHMETIC", "1")
     widened = options.price_context()
+    monkeypatch.setenv("DEW_LINEAGE", "candidate-lineage.json")
+    verified = options.price_context()
     assert alone is not None and probed == alone
     assert widened is not None and widened != alone
+    assert verified is not None and verified != widened
 
 
 def test_a_trace_held_by_its_state_is_held_in_any_recordings_scope():
