@@ -7,11 +7,13 @@ process's CPU quota holds (`CompileSlots`, `compile_threads`), each attempt's ou
 import contextlib
 import contextvars
 import dataclasses
+import itertools
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable, Hashable, Iterator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
 import jax
 import jax.numpy as jnp
@@ -22,6 +24,86 @@ from dew._devices import deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 
 _log = logging.getLogger("dew.kernels")
+
+COMPILES_SAID_EVERY = 60.0
+"""The seconds between the lines naming each compile XLA has run longer than that (`InFlight`), so a compile
+that never returns says which program it is (row 15392: cold compiles on A100s that waited in XLA for hours
+with nothing written)."""
+
+
+@dataclasses.dataclass
+class _Running:
+    """A compile `InFlight` holds: when it began, its program and options, when it is named next, and its
+    end (a future its compile's thread resolves)."""
+
+    began: float
+    lowered: jax.stages.Lowered
+    options: jax.stages.CompilerOptions | None
+    due: float
+    ended: Future[None] = dataclasses.field(default_factory=Future)
+
+
+class InFlight:
+    """The compiles XLA runs in this process now (`xla_compiled`, each its own thread's), and a thread alive
+    while any runs that names, in a warning, each every `every` seconds it runs: its program (its module),
+    its kernels, its options (`Said`) and its seconds, so a compile that never returns names itself. It
+    waits on the compiles' ends until the soonest is due, so it ends as the last one does. A program is read
+    only past its first `every` seconds in XLA, which JAX handed it serialized (`backend_compile_and_load`),
+    so no thread reads its module beside XLA's."""
+
+    def __init__(self, every: float = COMPILES_SAID_EVERY) -> None:
+        self.every = every
+        self.running: dict[int, _Running] = {}
+        self.numbered = itertools.count()
+        self.lock = threading.Lock()
+        self.watching = False
+
+    @contextlib.contextmanager
+    def compiling(self, lowered: jax.stages.Lowered,
+                  options: jax.stages.CompilerOptions | None) -> Iterator[None]:
+        """The block a compile of `lowered` under `options` runs in, named while it runs past `every`."""
+        number, began = next(self.numbered), time.monotonic()
+        held = _Running(began, lowered, options, began + self.every)
+        with self.lock:
+            self.running[number] = held
+            if not self.watching:
+                self.watching = True
+                threading.Thread(target=self._watched, name="dew-compiles-watched", daemon=True).start()
+        try:
+            yield
+        finally:
+            with self.lock:
+                del self.running[number]
+            held.ended.set_result(None)
+
+    def _watched(self) -> None:
+        """Each compile named as it falls due, and due again `every` seconds on; ended where none runs."""
+        from dew.nn.kernels.lowered import kernel_calls
+
+        while True:
+            with self.lock:
+                if not self.running:
+                    self.watching = False
+                    return
+                ends = [held.ended for held in self.running.values()]
+                waiting = min(held.due for held in self.running.values()) - time.monotonic()
+            wait(ends, timeout=max(waiting, 0), return_when=FIRST_COMPLETED)
+            with self.lock:
+                now = time.monotonic()
+                due = [held for held in self.running.values() if held.due <= now]
+                for held in due:
+                    held.due = now + self.every
+            for held in due:
+                module = held.lowered.compiler_ir(dialect="stablehlo")
+                assert module is not None, "a lowered program always has its StableHLO module"
+                with module.context:
+                    name = ir.StringAttr(module.operation.attributes["sym_name"]).value
+                kernels = sorted({call.name for call in kernel_calls(held.lowered)})
+                _log.warning("XLA has compiled %s for %.0f s, its kernels %s, its options %s", name,
+                             now - held.began, kernels, Said(held.options))
+
+
+_IN_FLIGHT = InFlight()
 
 
 def compile_threads() -> int:
@@ -221,7 +303,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
 
     def compile() -> jax.stages.Compiled:
         try:
-            with _COMPILE_SLOTS.held(background=background):
+            with _COMPILE_SLOTS.held(background=background), _IN_FLIGHT.compiling(lowered, compiled_with):
                 return lowered.compile(compiled_with)
         except jax.errors.JaxRuntimeError as error:
             if untuned(error.error_code_string, str(error)):
