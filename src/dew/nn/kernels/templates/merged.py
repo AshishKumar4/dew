@@ -35,6 +35,7 @@ from jax._src import api_util, dispatch
 from jax._src.interpreters import partial_eval as pe
 from jax.custom_derivatives import SymbolicZero
 from jax.experimental import pallas as pl
+from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.extend import core as jcore
 from jax.interpreters import batching, mlir
 from numpy.typing import DTypeLike
@@ -503,8 +504,9 @@ def _triton_slot_steps(total_slices: int) -> float:
     return float(3 * -(-total_slices // width) * width)
 
 
-TRITON_THREADS = 4 * 32
-"""A Pallas Triton merge program's threads: Pallas Triton's four warps, its launch naming none (`_launch`)."""
+TRITON_THREADS = emission.TRITON_WARPS * mgpu_utils.WARP_SIZE
+"""A Pallas Triton merge program's threads: Pallas Triton's default warps, its launch naming none (`_launch`,
+`emission.TRITON_WARPS`)."""
 
 
 def _triton_slot_factor(block: int, total_slices: int) -> float:

@@ -17,11 +17,11 @@ from jax.extend.mlir import ir as mgpu_ir
 from jax.extend.mlir.dialects import arith as mgpu_arith, vector as mgpu_vector
 
 from dew.algebra import windows
-from dew.nn.kernels.templates import attention_algebra as algebra, mosaic
+from dew.nn.kernels.templates import attention_algebra as algebra, mosaic, resources
 from dew.nn.kernels.templates.attention import Kind
 
-THREADS = 4 * 32
-"""A program's threads: Pallas Triton's default of four warps (`CompilerParams.num_warps`), the merge's."""
+THREADS = resources.THREADS
+"""A program's threads: its one warpgroup's (`launch`), whose lanes its fragments' layouts index."""
 
 
 def split_extra(extra: Sequence, output_kinds: tuple[Kind, ...]) -> tuple[tuple, tuple]:
