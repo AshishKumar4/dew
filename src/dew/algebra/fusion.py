@@ -107,6 +107,10 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     from dew.algebra import recognize
     from dew.nn.kernels import fused_gemm
 
+    # A body binding no product and no family's anchor at any depth holds no region of either, neither
+    # weighed nor recognized: its index is never built (row 15691: the pass visits every nested body).
+    if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)):
+        return jaxpr
     index = Index(jaxpr)
     base = choice_context(_base)
     front = _front(index, base)
@@ -375,6 +379,9 @@ GROUPED_FORMS = {RaggedLayout.ROWS: FORWARD._replace(grouped=True),
 matrix (`[groups, depth, columns]`, or columns by depth), and the kernel gradient's rows contracted within
 each group (`[groups, depth, columns]` out)."""
 
+PRODUCTS = (jax.lax.dot_general_p, jcore.primitives.ragged_dot_general_p)
+"""The primitives a product region is made of (`product_form`)."""
+
 
 def product_form(equation: jcore.JaxprEqn) -> Form | None:
     """`equation`'s form as a product the template takes (`Form`): a `dot_general` of rank-2 operands (x @ W,
@@ -384,7 +391,7 @@ def product_form(equation: jcore.JaxprEqn) -> Form | None:
     (`gemm.gemm`), so a product of two dtypes stays JAX's, which multiplies each as it is (a float16 of 2^-8
     by a bfloat16 of 2^16 cast to float16 was infinite: base review 7754e5fde F1)."""
     primitive = equation.primitive
-    if primitive not in (jax.lax.dot_general_p, jcore.primitives.ragged_dot_general_p):
+    if primitive not in PRODUCTS:
         return None
     dtypes = {var.aval.dtype for var in equation.invars[:2] if isinstance(var.aval, ShapedArray)}
     if len(dtypes) != 1 or not all(jnp.issubdtype(dtype, jnp.inexact) for dtype in dtypes):
