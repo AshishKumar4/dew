@@ -26,6 +26,7 @@ import sys
 from pathlib import Path
 from typing import TextIO
 
+from dew import _environment
 from dew._pool import ANSWERS, STACKS_SIGNAL
 from dew.clusters import PROCESS_ID
 
@@ -90,7 +91,7 @@ def answers_stacks() -> None:
     asked, so its launcher asks for both when the pool may be stuck (2026-12-03: a two-node start's ranks
     waited 40 s at their first collective and were aborted, and nothing named the thread each device waited
     on)."""
-    if os.environ.get(PROCESS_ID) is None or multiprocessing.parent_process() is not None:
+    if _environment.read(PROCESS_ID) is None or multiprocessing.parent_process() is not None:
         return
     if (stream := sys.__stderr__) is None:
         return

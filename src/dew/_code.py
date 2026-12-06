@@ -34,6 +34,7 @@ import types
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 
+from dew import _environment
 from dew._cache import VERSION_FILE, keep, kept_beside, read_kept
 from dew._imports import Walk
 from dew._records import JSON
@@ -477,7 +478,7 @@ def _kept_closure(roots: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ..
     directory = kept_beside("dew-code", variable="DEW_CODE_DIR")
     if directory is None:
         return closure(*roots)
-    shared = bool(os.environ.get("DEW_CODE_DIR"))
+    shared = bool(_environment.read("DEW_CODE_DIR"))
     named = "{}.{}-{}".format(*sys.version_info[:2],
                               hashlib.sha256(json.dumps([roots, _policy()]).encode()).hexdigest()[:16])
     for kept in _kept(directory, named) if shared else [directory / named]:

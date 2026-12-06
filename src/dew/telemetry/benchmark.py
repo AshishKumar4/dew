@@ -40,6 +40,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew import _environment
+
 if TYPE_CHECKING:
     from dew.telemetry import hlo
 
@@ -776,7 +778,7 @@ def exclusive_window(cores: Iterable[int] | None = None) -> Iterator[None]:
     are no CPUs of the node or all of them) refuses it, and this raises `WindowRefused`. It asks only where
     the session says the job runs packed and may (`DEW_WINDOW`); a job that holds its GPU for its whole run,
     or runs off a node (a laptop, CI), has the block to itself already, and this does nothing."""
-    if os.environ.get("DEW_WINDOW") != "1":
+    if _environment.read("DEW_WINDOW") != "1":
         yield
         return
     session = os.environ["SESSION"]

@@ -1,0 +1,45 @@
+"""Dew's own environment variables (DEW_), each read through `read` or `required`, which refuse any other
+DEW_ name: every one of them a process's environment can change Dew by is one `VARIABLES` declares, so a
+price kept across processes keys these and no other (`dew.nn.kernels.options.price_context`), where a
+DEW_ variable no code of Dew's reads (a probe's, a process's own) keys none (row 15720). The variables
+of other software Dew reads (XLA's, JAX's, a store's credentials a user names) are not Dew's to declare."""
+
+import os
+from collections.abc import Mapping
+
+VARIABLES = frozenset({
+    "DEW_CONFIG_DIR",  # dew._cache.dew_config_dir
+    "DEW_HUB_ANSWERS",  # dew._cache's hub answers
+    "DEW_XLA_CACHE_ROOT",  # dew._cache's own compilation cache
+    "DEW_CODE_DIR",  # dew._code's kept closures (dew._cache.kept_beside)
+    "DEW_RUNG_RECORDS",  # dew.training.rungs (dew._cache.kept_beside)
+    "DEW_XLA_POLICY_APPLIED",  # dew._devices.APPLIED
+    "DEW_POOL_WRITTEN",  # dew._devices.WRITTEN
+    "DEW_DERIVED_DIR",  # dew.algebra.stored.directory
+    "DEW_DERIVATIONS",  # dew.algebra.stored.shipped
+    "DEW_PROCESS_COUNT",  # dew.clusters.PROCESS_COUNT
+    "DEW_PROCESS_ID",  # dew.clusters.PROCESS_ID
+    "DEW_DATA_CACHE",  # dew.data.cache.AUTOMATIC
+    "DEW_STORAGE_CONFIG",  # dew.data.storage's stores
+    "DEW_WIDE_CPU_ARITHMETIC",  # dew.nn.precision.WIDE_CPU_ARITHMETIC
+    "DEW_WINDOW",  # dew.telemetry.benchmark's window
+})
+"""Dew's own environment variables, each beside the reader it serves."""
+
+
+def read(name: str, environ: Mapping[str, str] | None = None) -> str | None:
+    """`name`'s value in `environ` (this process's environment where None), None where it is unset: one of
+    Dew's own variables (`VARIABLES`), any other refused."""
+    return _of(name, environ).get(name)
+
+
+def required(name: str, environ: Mapping[str, str] | None = None) -> str:
+    """`name`'s value in `environ` as `read` reads it, a KeyError where it is unset."""
+    return _of(name, environ)[name]
+
+
+def _of(name: str, environ: Mapping[str, str] | None) -> Mapping[str, str]:
+    """The environment `name` is read from (`environ`, else this process's): one of Dew's own variables."""
+    if name not in VARIABLES:
+        raise KeyError(f"{name} is no environment variable of Dew's (dew._environment.VARIABLES)")
+    return os.environ if environ is None else environ

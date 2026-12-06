@@ -31,7 +31,6 @@ import contextlib
 import contextvars
 import functools
 import math
-import os
 from collections.abc import Callable, Hashable, Sequence
 from typing import Protocol, Self, overload
 
@@ -44,7 +43,7 @@ from jax.extend import core
 from jax.typing import DTypeLike
 from numpy.lib.array_utils import normalize_axis_tuple
 
-from dew import _facts
+from dew import _environment, _facts
 from dew.algebra import tangents
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import (
@@ -706,7 +705,7 @@ for), so a test that lowers for an accelerator keeps the target's."""
 def wide_cpu_arithmetic() -> bool:
     """Whether this process runs wide CPU arithmetic (`WIDE_CPU_ARITHMETIC`): a fact each trace reading it
     records, so a value held from one (a rewritten body, a marked span) is made again under the other."""
-    return os.environ.get(WIDE_CPU_ARITHMETIC) == "1"
+    return _environment.read(WIDE_CPU_ARITHMETIC) == "1"
 
 
 def _float32_products(*operands) -> bool:

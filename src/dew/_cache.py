@@ -25,6 +25,7 @@ from pathlib import Path
 
 import jax
 
+from dew import _environment
 from dew._builds import dew_cache_dir
 from dew._devices import apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
 from dew._facts import Held, recording, replay, still
@@ -50,7 +51,7 @@ implementation."""
 def dew_config_dir() -> Path:
     """Dew's configuration directory, which every configuration file of Dew's is read from:
     `$DEW_CONFIG_DIR`, else `$XDG_CONFIG_HOME/dew`, else ~/.config/dew."""
-    override = os.environ.get("DEW_CONFIG_DIR")
+    override = _environment.read("DEW_CONFIG_DIR")
     if override:
         return Path(override)
     xdg = os.environ.get("XDG_CONFIG_HOME")
@@ -101,7 +102,7 @@ def _hub_record(question: tuple[str, ...]) -> str:
     """Where `question`'s answer is recorded: a file named by the hash of its parts, which no
     revision's text can steer outside the answers' directory; the record holds the question
     beside the answer."""
-    answers = os.environ.get("DEW_HUB_ANSWERS") or os.path.join(dew_cache_dir(), "hub")
+    answers = _environment.read("DEW_HUB_ANSWERS") or os.path.join(dew_cache_dir(), "hub")
     return os.path.join(answers, hashlib.sha256(json.dumps(list(question)).encode()).hexdigest() + ".json")
 
 
@@ -131,7 +132,7 @@ def _local_cache_dir() -> str:
     """Dew's own directory for compiled executables on this host, whatever JAX is configured with
     (`default_compilation_cache_dir`'s, unconfigured)."""
     minor = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    if root := os.environ.get("DEW_XLA_CACHE_ROOT"):
+    if root := _environment.read("DEW_XLA_CACHE_ROOT"):
         return os.path.join(root, f"jax-{jax.__version__}", f"jaxlib-{_jaxlib()}", minor)
     return os.path.join(dew_cache_dir(), 'xla', minor)
 
@@ -145,7 +146,7 @@ def kept_beside(name: str, *, variable: str | None = None, configured: bool = Fa
     configured cache and the process keeps none, or where the cache is a bucket's (gs://, `is_uri`),
     whose client fails in ways of its own: such records are made again in each process. Each record is
     read with `read_kept` and kept with `keep`."""
-    if variable is not None and (named := os.environ.get(variable)):
+    if variable is not None and (named := _environment.read(variable)):
         return Path(named)
     cache = jax.config.jax_compilation_cache_dir if configured else default_compilation_cache_dir()
     return None if not cache or is_uri(cache) else Path(cache) / name
@@ -233,7 +234,7 @@ def enable_compilation_cache(path: str, *, implicit: bool = False):
     global _LOCAL_CACHE_LIMIT
     with _UNCACHED:
         moved = jax.config.jax_compilation_cache_dir not in (None, path)
-        if (root := os.environ.get('DEW_XLA_CACHE_ROOT')) and Path(path).is_relative_to(root):
+        if (root := _environment.read('DEW_XLA_CACHE_ROOT')) and Path(path).is_relative_to(root):
             # Retention is a maintenance operation, never a concurrent reader/writer's eviction.
             if _LOCAL_CACHE_LIMIT is None:
                 _LOCAL_CACHE_LIMIT = jax.config.jax_compilation_cache_max_size

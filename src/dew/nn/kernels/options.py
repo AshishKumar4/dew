@@ -33,7 +33,7 @@ from jax._src.interpreters import pxla
 from jax.experimental.layout import Format
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
-from dew import _cache, _facts, _stated, algebra, communicators
+from dew import _cache, _environment, _facts, _stated, algebra, communicators
 from dew._devices import deviceless, run_flag
 from dew._facts import Facts, stated
 from dew._stated import Unestablished
@@ -1636,11 +1636,14 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
     active = dict(scoped)
     assumed = generation.assumption()
     assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
+    # Of the trace's Dew variables, those Dew reads (`dew._environment.VARIABLES`): a variable no code of
+    # Dew's reads, a probe's or a process's own, changes no price (row 15720).
+    read = tuple((name, value) for name, value in environ if name in _environment.VARIABLES)
     try:
         states = tuple((name, _price_state(value)) for name, value in zip(names, traced, strict=True))
         selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
         return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
-                            tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)
+                            tuple(map(_price_state, axes)), assumed, selector, read, deterministic)
     except Unestablished as refused:
         _log.debug("selector context is not portable: %s", refused)
         return None
