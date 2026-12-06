@@ -417,10 +417,12 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     which a resume and a load needed in place). Its weights average with a copy of it saved as runs were
     before they recorded the processor's files (`processor_files` absent), and with a copy recording the
     processor at another path holding the same files: one processor, its files read from the source the copy
-    records, wherever that is (row 15501: the records differed, the soup refused them as two models).
+    records, wherever that is (row 15501: the records differed, the soup refused them as two models); a
+    copy recording another folder of those files is another processor, refused.
     """
     from run_kinds import QWEN_TINY
 
+    from dew.checkpoints import NotOneModel
     from dew.decision import Decide
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
@@ -450,6 +452,11 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     metadata.write_text(json.dumps(stated))
     soup = Decide.averaged([str(tmp_path / "runs" / "media"), str(earlier), str(elsewhere)])
     assert soup.processor is not None
+    # A copy recording the processor of another folder of the same files is another processor.
+    stated["custom_metadata"]["artifact"]["processor"]["subfolder"] = "other"
+    metadata.write_text(json.dumps(stated))
+    with pytest.raises(NotOneModel):
+        Decide.averaged([str(tmp_path / "runs" / "media"), str(elsewhere)])
     shutil.move(release, tmp_path / "moved")
     trained(run, tmp_path, "media", trainer={"name": "media", "steps": 2, "checkpoint_final": True})
     task = Decide.from_run(str(tmp_path / "runs" / "media"))

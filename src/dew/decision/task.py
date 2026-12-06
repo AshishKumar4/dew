@@ -8,6 +8,7 @@ import io
 import itertools
 import json
 import math
+import os
 import threading
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
@@ -297,19 +298,20 @@ def _tokenizer_held(settings: "DecideSettings", run: str) -> "Tokenizer | str | 
     return found if isinstance(found, HFTokenizer) else settings.tokenizer
 
 
-def _processor_identity(settings: "DecideSettings") -> tuple[Mapping[str, str], bool] | None:
+def _processor_identity(settings: "DecideSettings") -> tuple[Mapping[str, str], str, bool] | None:
     """What the media processor of a run is, which runs compare by: its source's files by their hashes,
     as its record states them (`processor_files`) or, a run saved before records did, as its source holds
-    them (`dew.interop.processors.source_files`), and whether it runs its source's own code
-    (`SourceReference.remote_code`); where its source is (its name, revision and folder) aside, so runs
-    of byte-identical processors at other paths or commits average. None for a run with no processor."""
+    them (`dew.interop.processors.source_files`), the folder within them it reads (its snapshot's files
+    hashed whole, whichever folder it reads) and whether it runs its source's own code
+    (`SourceReference.remote_code`); where its source is (its name and revision) aside, so runs of
+    byte-identical processors at other paths or commits average. None for a run with no processor."""
     from dew.interop.processors import source_files
 
     if settings.processor is None:
         return None
     recorded = settings.processor_files
     return (recorded if recorded is not None else source_files(settings.processor),
-            settings.processor.remote_code)
+            os.path.normpath(settings.processor.subfolder or "."), settings.processor.remote_code)
 
 
 def _same_tokenizer(one: "Tokenizer | str | None", other: "Tokenizer | str | None") -> bool:
