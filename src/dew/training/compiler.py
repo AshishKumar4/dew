@@ -39,7 +39,7 @@ from dew.nn.kernels.options import (
     trace_context,
 )
 from dew.nn.kernels.targets import GpuTarget
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import compiling
 from dew.nn.sharding import Link, Schedule
 from dew.objectives.base import Objective, head_tile_of
 from dew.state import Accumulation, TrainState, apart, occupied, together
@@ -1476,8 +1476,8 @@ class StepCompiler[L, E]:
                 search.released_unplanned(None)
             raise
         # The rungs above the plan are read for their memory alone, no device ever running them: offline
-        # within a prepare too, as no device run has tuned their programs (`report.read_offline`).
-        with report.read_offline():
+        # within a prepare too, as no device run has tuned their programs (`compiling.read_offline`).
+        with compiling.read_offline():
             above = search.above(candidates, planned.split) if frontier else None
             below = search.below(candidates, origin, planned.at) if frontier else None
         for probe in above or ():

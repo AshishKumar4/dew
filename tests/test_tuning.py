@@ -404,14 +404,14 @@ def a_pulled_launch_is_timed_with_its_backward():
 def test_only_competing_compiles_need_the_host_slot_count(capacity):
     from concurrent.futures import ThreadPoolExecutor
 
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import compiling
 
     asked = threading.Event()
     def slots():
         asked.set()
         return capacity
 
-    gate = report.CompileSlots(slots)
+    gate = compiling.CompileSlots(slots)
     for background in (False, True):
         with gate.held(background=background):
             assert not asked.is_set()
@@ -464,10 +464,10 @@ runs it: the candidates' count, those measured and the most compiling at once.""
 
 def a_launchs_measurement_compiles_its_candidates_in_the_processs_compile_slots():
     """A launch measured on this GPU (`tuning._measured`) in a process of two CPUs, whose compile slots are
-    one (half its CPUs, `report.compile_threads`), compiles one candidate config at a time, as every compile
-    of Dew's takes a slot: its pool compiled them raw, a compile a CPU the process may use, beside the slots
-    a step's compiles take (base review of 58fdadba6, F4: four compiles at once on a four-vCPU quota, past
-    its two slots)."""
+    one (half its CPUs, `compiling.compile_threads`), compiles one candidate config at a time, as every
+    compile of Dew's takes a slot: its pool compiled them raw, a compile a CPU the process may use, beside the
+    slots a step's compiles take (base review of 58fdadba6, F4: four compiles at once on a four-vCPU quota,
+    past its two slots)."""
     from process_support import fresh
 
     found = fresh(TWO_CPU_MEASURE)

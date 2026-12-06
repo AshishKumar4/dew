@@ -47,7 +47,7 @@ from dew.nn.kernels.options import (
     running,
     shapes_of,
 )
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import compiling, report
 from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS, RecomputeStatement, StatesRecompute
 from dew.objectives.base import RECORD, Objective, Pooled, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
@@ -952,9 +952,9 @@ def settled(planned: Planned, probes: Sequence[Probe], search: FitSearch,
             "probes": [probe.record() for probe in probes], **search.kernels,
             **({"jump": search.jump} if search.jump else {}),
             "pool": pool_record(local_devices(search.mesh)),
-            # Read at autotune 0 where compiled offline for a GPU kind (`report.autotuned`): its memory
+            # Read at autotune 0 where compiled offline for a GPU kind (`compiling.autotuned`): its memory
             # XLA's default choices', which a tuned one on the device may exceed.
-            "autotuned": report.autotuned(local_devices(search.mesh)), **above}
+            "autotuned": compiling.autotuned(local_devices(search.mesh)), **above}
 
 
 def pool_record(devices: Sequence) -> dict[str, JSON]:
@@ -1247,7 +1247,7 @@ class FitSearch[LossT, EffectsT]:
         self.topped = remat_topped(self.objective)
         # Every rung keeps, XLA's defaults' included, the options the modules need to compute right, as the
         # step's own (`options`) are made; the target's own policy is the compile point's
-        # (`report.targeted`).
+        # (`compiling.targeted`).
         self.required = compiler_options() or None
 
     def released_unplanned(self, planned: Planned | None, *, settled: bool = False) -> None:
@@ -1431,7 +1431,7 @@ class FitSearch[LossT, EffectsT]:
     def compiled_options(self, candidate: Candidate) -> jax.stages.CompilerOptions | None:
         """The options the search compiles `candidate` under: `required` at a rung of XLA's defaults, else
         the step's own (`options`), so a step whose options are its towers' own is that rung's program
-        (`ladder` asks none such); the compile point adds the target's own (`report.targeted`). On a GPU,
+        (`ladder` asks none such); the compile point adds the target's own (`compiling.targeted`). On a GPU,
         each compile stops after buffer assignment past the bytes no step fits in (`limited`)."""
         return self.limited(candidate, self.required if self.xla_defaults else self.options(candidate))
 
@@ -1469,7 +1469,7 @@ class FitSearch[LossT, EffectsT]:
         (`ahead`); the candidate its executable compiled from, lowered afresh where a kernel spilled
         (`compiled_if_it_fits`, `Relowered`); and the measure of its fit (`Probe`), the search's state
         else untouched. A run that inspects compiles the candidate's sampled step too
-        (`Candidate.sampled`): at once with the step (`report.attempts`) until the search has missed, after
+        (`Candidate.sampled`): at once with the step (`compiling.attempts`) until the search has missed, after
         which only once the step fits; or takes the one compiled ahead with the step
         (`AheadOfTime.sampled`), which
         must fit as the step must, so a rung fits only where both do; it is `sampled` until the next
@@ -1490,14 +1490,15 @@ class FitSearch[LossT, EffectsT]:
             elif candidate.sampled is None and kept is not None:
                 executable, taken = kept, True
             else:
-                # A run that inspects compiles its sampled step beside the step, at once (`report.attempts`),
-                # its compile kept only where the step fits, as the step's own is kept first: until the
-                # search has missed once, past which most of its compiles miss and the sampled step is
-                # lowered and compiled for a step that fits alone (below), where each missed rung lowered,
-                # traced and compiled it for nothing (rows 8411, 10960: half an inspecting climb's time).
+                # A run that inspects compiles its sampled step beside the step, at once
+                # (`compiling.attempts`), its compile kept only where the step fits, as the step's own is kept
+                # first: until the search has missed once, past which most of its compiles miss and the
+                # sampled step is lowered and compiled for a step that fits alone (below), where each missed
+                # rung lowered, traced and compiled it for nothing (rows 8411, 10960: half an inspecting
+                # climb's time).
                 missed = any(not probe.fits for probe in self.probes)
                 early = None if candidate.sampled is None or missed else candidate.sampled()
-                firsts = report.attempts([(candidate.lowered, options)]
+                firsts = compiling.attempts([(candidate.lowered, options)]
                                          + ([] if early is None else [(early, options)]))
                 relowered = Relowered(lambda: self.relowering(split))
                 executable = compiled_if_it_fits(candidate.lowered, options, self.refusals, relower=relowered,

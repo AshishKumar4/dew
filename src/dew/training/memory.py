@@ -38,7 +38,7 @@ from dew.mesh import batch_axes, mesh_axes
 from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
 from dew.nn.kernels.generation import backend, device_generation, gpu_target
 from dew.nn.kernels.options import Option, compiler_options, merged
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import compiling, report
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
@@ -210,7 +210,7 @@ def admitted_or_missed(take: Callable[[], jax.stages.Compiled],
 
 def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
                         refusals: list[Exception], *, relower: Callable[[], jax.stages.Lowered],
-                        first: report.Attempt | None = None) -> jax.stages.Compiled | None:
+                        first: compiling.Attempt | None = None) -> jax.stages.Compiled | None:
     """Return `program` compiled under `options`, or None if XLA refuses it for memory (`refused_for_memory`).
 
     It compiles through the kernel templates' reports (`report.compiled`): where a launch's kernel
@@ -221,7 +221,7 @@ def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.Compile
     not fit. For example, on a v6e, Qwen3-0.6B at 16 x 1024
     tokens asked for 38.47G of temporaries next to 31.24G of HBM. A program its admission refuses is a miss
     too (`admitted_or_missed`). Any other compile error is raised. `first` is its first compile where
-    another thread made it (`report.attempts`).
+    another thread made it (`compiling.attempts`).
     """
     try:
         return admitted_or_missed(lambda: report.compiled(program, options, relower=relower, first=first),

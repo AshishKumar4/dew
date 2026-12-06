@@ -1069,7 +1069,7 @@ def test_a_host_startups_ledger_holds_its_own_compiles_and_no_other_threads():
     startup's own by its block (`owning`): a program another thread compiles through Dew's compile point
     meanwhile, outside the startup's context, is none of its compiles, by name, by backend or in all (row
     8382: a second ledger, `options.Spent`, kept them apart instead). Prepared in a process launched as one
-    whose run tunes nothing (row 10568), so no GPU run's choices are needed (`report.for_devices`)."""
+    whose run tunes nothing (row 10568), so no GPU run's choices are needed (`compiling.for_devices`)."""
     startup = prepared_untuned(beside=True)
     assert startup["programs"] > 0 and "beside" not in startup["threads"], startup["names"]
     assert not any(name.endswith("tripled") for name in startup["names"]), startup["names"]

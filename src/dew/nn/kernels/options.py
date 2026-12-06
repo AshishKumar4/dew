@@ -73,7 +73,7 @@ def compiled_with(options: Mapping[str, Option]) -> Iterator[None]:
 
 
 def compiler_options() -> dict[str, Option]:
-    """The XLA options a program Dew compiles takes beyond its target's (`report.targeted`, where a GEMM's
+    """The XLA options a program Dew compiles takes beyond its target's (`compiling.targeted`, where a GEMM's
     backend is chosen from the program's own dots and the device it compiles for), for its
     `jax.jit(..., compiler_options=)`: those `compiled_with` holds open, each but those the run's
     XLA_FLAGS sets itself (`run_flag`: Dew's own policy setting there none of them). JAX takes compiler
@@ -397,7 +397,7 @@ class Compiling:
 def pallas_backends_imported() -> None:
     """Import, once a process, every Pallas backend a Dew trace may lower to (`jax.experimental.pallas`'s
     `mosaic_gpu`, `tpu` and `triton`), before its compile threads trace beside each other (`compiling`'s,
-    `report.attempts`' and a block certifying aside): each import adds its effects to JAX's global effect
+    `compiling.attempts`' and a block certifying aside): each import adds its effects to JAX's global effect
     sets, which a thread tracing a `cond` iterates, so a backend one thread imported lazily as another traced
     raised `RuntimeError: Set changed size during iteration` (jax/_src/effects.py:123; a host step prepared
     for GPUs, test_host_training, at 9002782fa). Not at import: `import dew.config` reads none of them (row
@@ -409,12 +409,12 @@ def pallas_backends_imported() -> None:
 
 def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     """`program` over these arguments (arrays or shapes) lowered here and its first compile begun in a
-    daemon thread of its own (`report.attempted`: XLA's compile alone, which releases the GIL), so it
+    daemon thread of its own (`compiling.attempted`: XLA's compile alone, which releases the GIL), so it
     compiles while this thread runs on: a run's start beside its step's planning, which does not read it.
     `attempting` takes it; the process's exit waits for it where it still runs, saying so
     (`dew._coordination.stop_at_exit`), so a run refused or stopped before it takes its start exits once the
     compile ends, never through a compile XLA's exit tears down under it."""
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import compiling
 
     pallas_backends_imported()
     # Dew's program's trace beside the launches refused as it traced and the facts it read, by which its
@@ -423,7 +423,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
                               else (program.trace(*args, **kwargs), None, {}))
     lowered = traced.lower()
     attempt: Future = Future()
-    # In this thread's context: the compile's target reads it (`report.for_devices`).
+    # In this thread's context: the compile's target reads it (`compiling.for_devices`).
     context = contextvars.copy_context()
 
     # Its compile runs inside jaxlib: the process's exit waits for it (`stop_at_exit`), so neither JAX's exit
@@ -438,7 +438,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     def attempted() -> None:
         attempt.set_running_or_notify_cancel()
         try:
-            attempt.set_result(context.run(report.attempted, lowered, None, background=True))
+            attempt.set_result(context.run(compiling.attempted, lowered, None, background=True))
         except BaseException as error:
             # Its reader raises it (`attempting`).
             attempt.set_exception(error)
@@ -1760,9 +1760,9 @@ def program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option] | No
     part of a training step, the step's own beside them (`step`, `dew.training.memory.step_compiler_options`),
     with the rest of `jax.jit`'s `arguments` (its static arguments, the arguments it donates, its placements,
     a tree of formats among them), compiled through the kernel templates' reports (`OuterProgram`), which
-    choose each lowering's GEMM backend from its own dots (`report.targeted`): one program for each function,
-    options and arguments, which every call with the same reuses. Every outer program Dew compiles is one of
-    these, a task's, an autoencoder's, a metric's, a load's, a server's (its steps,
+    choose each lowering's GEMM backend from its own dots (`compiling.targeted`): one program for each
+    function, options and arguments, which every call with the same reuses. Every outer program Dew compiles
+    is one of these, a task's, an autoencoder's, a metric's, a load's, a server's (its steps,
     `dew.inference.serving_kernel.decode_programs`, their own options as `step`) or a simulator's, but those
     whose owner keeps them: an objective's (`Objective.program`, for what runs its modules, a rollout over an
     environment included), and a closure's or a bound method's a run makes (`owned_program`)."""
