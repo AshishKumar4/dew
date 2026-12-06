@@ -1095,7 +1095,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             programs = self._programs(ba, chosen, target, training=training)
             waves = -(-programs // (target.multiprocessors * held))
             walked = self._walked(ba, chosen, target, waves, training=training, refused=refused)
-            return self._split(ba, walked, target, training=training)
+            return self._split(ba, walked, target, training=training, refused=refused)
         # Narrower only while the fast backward holds where it held at the block given way from, and only
         # while the block's states ring holds one stage: of one wave, the widest whose ring holds two.
         held = trains(trained)
@@ -1106,16 +1106,18 @@ class Mosaic(base.Template[mainloop.Tiles]):
             if tiles is None or not one_wave(tiles) or (held and not trains(index)):
                 break
             chosen = tiles
-        return self._split(ba, chosen, target, training=training)
+        return self._split(ba, chosen, target, training=training, refused=refused)
 
     def _split(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
-               training: bool) -> mainloop.Tiles:
+               training: bool, refused: Set[mainloop.Tiles] = frozenset()) -> mainloop.Tiles:
         """`tiles`, from either of `_derive`'s branches, with a keys-gated write's key head split across
         programs (`Tiles.split_keys`, `states._split_keys`) at the same value block and walkers, where the
         split's programs are more than the whole head's (a call the split takes) and either still run in one
         wave or run on a family whose consumers hide their latency by resident warps (mma.sync, no producer:
-        `resources.hidden`); `tiles` else. Measured: Nemotron-H 30B's SSD forward 0.920x split in one wave on
-        a GH200 (REC-15695-ab-gh200-abbd1d32) and 0.895x past it on an A100; 4B's 0.908x past it on an A100,
+        `resources.hidden`), and no compile `refused` the split (each `_chunked` round's, which then takes
+        the unsplit tiles its derivation allowed rather than offering the split again, row 15746); `tiles`
+        else. Measured: Nemotron-H 30B's SSD forward 0.920x split in one wave on a GH200
+        (REC-15695-ab-gh200-abbd1d32) and 0.895x past it on an A100; 4B's 0.908x past it on an A100,
         its walk's multi-wave branch (REC-15695-ab3-a100-a8acfd35), but 1.216x and 1.310x past it on a
         GH200, whose producer holds its loads in flight across its whole-head walk (REC-m2-ab6-gh200-7e264358,
         REC-15695-ab2-gh200-7d4361ad; row 15695)."""
@@ -1124,7 +1126,9 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 > self._programs(ba, tiles, target, training=training))
         family = bundle(target, _dtype(ba))
         resident = family is not None and family.warpgroups(1) == 1
-        return split if more and (resident or self._one_wave(ba, split, target, training=training)) else tiles
+        if not more or split in refused:
+            return tiles
+        return split if resident or self._one_wave(ba, split, target, training=training) else tiles
 
     def _programs(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles,
                   target: targets.GpuTarget, *, training: bool = True) -> int:
