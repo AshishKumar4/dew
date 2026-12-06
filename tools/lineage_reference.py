@@ -146,8 +146,13 @@ def text_type(config: dict) -> str | None:
 
 def candidates(repo: str, config: dict) -> list[dict]:
     """The release's candidates (step 1) whose unread fields its own code reads none of (step 2)."""
+    from dew import _lineage
     from dew.interop.hf_decoders import section_types, structural_candidates
 
+    if _lineage.names_code(config):
+        # The probe runs transformers' own class for the type, never the repository's code its config names,
+        # which a load refuses (`_lineage.admitted`): nothing of it would be verified.
+        raise SystemExit(f"{repo}: its config names code of its own (auto_map), which no verification runs")
     model_type, text_kind = config["model_type"], text_type(config)
     source = modeling_source(text_kind or model_type)
     found = []

@@ -13,11 +13,14 @@ the release's class against Dew's load through the family, forward and backward 
 that passes is written to lineage.json, generated and rechecked in CI, never edited by hand.
 
 At load, a release whose model_type the file names is read through its candidate family exactly where its
-config is one a verified release states (`exact`: every value, the `auto_map` naming a repository's own
-code among them, how it is stored and which library wrote it aside), as a copy of a verified release
-saved by Dew is, which writes its config as published; any other release of that type, its code or its
-settings unverified, is refused, naming the candidate and the command that verifies it (`unverified`). A
-release of a type the file does not name loads as before: through a registered family, tier 2 or tier 3.
+config is one a verified release states (`exact`: every value, how it is stored and which library wrote it
+aside), as a copy of a verified release saved by Dew is, which writes its config as published; any other
+release of that type, its settings unverified, is refused, naming the candidate and the command that
+verifies it (`unverified`). A verification runs transformers' own class for the release's type at its
+commit, never a repository's own code: a release whose config, or any section of it, names code of its own
+(`auto_map`) is refused, as its config names its modules and not what they compute, so a revision
+changing them alone, its config and weights as they were, would read as the release verified. A release
+of a type the file does not name loads as before: through a registered family, tier 2 or tier 3.
 """
 
 from __future__ import annotations
@@ -56,7 +59,7 @@ COMMAND = "python tools/lineage_reference.py {repo} --transformers <commit holdi
 _STORAGE = frozenset({"quantization_config", "transformers_version", "torch_dtype", "dtype", "_name_or_path"})
 """Fields that say how a release is stored or which library wrote it, not what it computes: a release's
 FP8 sibling shares its verdict (Qwen4-35B-A3B-FP8's with Qwen4-35B-A3B's). A repository's own code
-(`auto_map`) is what it computes, and counts."""
+(`auto_map`) is no such field: a release naming any is refused (`admitted`)."""
 
 
 @dataclass(frozen=True)
@@ -168,6 +171,13 @@ def admitted(config: Mapping[str, object], repo: str | None = None) -> Lineage |
     model_type = config.get("model_type")
     if not isinstance(model_type, str) or model_type not in aliases():
         return None
+    if names_code(config):
+        # A repository's own code (`auto_map`), which no verification runs: its config names its modules,
+        # not what they compute, so a revision changing them alone would read as the release verified.
+        raise ValueError(
+            f"{repo or model_type}: its config names code of its own (auto_map), which a lineage "
+            f"verification does not run (it reads a release transformers' own class runs): it is not read "
+            f"through {aliases()[model_type]!r}")
     digest = exact(config)
     for entry in entries():
         if (model_type in (entry.model_type, entry.text_model_type)
@@ -176,6 +186,12 @@ def admitted(config: Mapping[str, object], repo: str | None = None) -> Lineage |
                 _warned(entry.warning, repo or entry.model_type)
             return entry
     raise unverified(model_type, aliases()[model_type], repo)
+
+
+def names_code(config: Mapping[str, object]) -> bool:
+    """Whether `config` or any section of it names code of its own (`auto_map`)."""
+    return "auto_map" in config or any(names_code(section) for section in config.values()
+                                       if isinstance(section, Mapping))
 
 
 def unread(config: Mapping[str, object]) -> frozenset[str]:

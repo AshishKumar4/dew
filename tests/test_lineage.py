@@ -117,6 +117,21 @@ def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_publis
             Pretrained.load(renamed(tmp_path / name, wrapper_fields, **text_fields), dtype="float32")
 
 
+@pytest.mark.parametrize("section", ["wrapper", "text"])
+def test_a_release_naming_code_of_its_own_is_refused_though_a_lineage_states_its_config(tmp_path, monkeypatch,
+                                                                                       section):
+    """A release whose config, or its language model's section, names code of its own (`auto_map`) is
+    refused, whole and its language model alone, though a lineage file states its config exactly: a
+    verification runs transformers' own class, never that code, so a revision changing the code alone, its
+    config and weights as they were, would read as the release verified (train 1656's review)."""
+    code = {"auto_map": {"AutoConfig": "configuration_qwen9.Qwen9Config"}}
+    release = (renamed(tmp_path, code) if section == "wrapper" else renamed(tmp_path, **code))
+    verified(tmp_path, monkeypatch, release)
+    for text_only in (False, True):
+        with pytest.raises(ValueError):
+            Pretrained.load(release, dtype="float32", text_only=text_only)
+
+
 def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_is_not_verified():
     """Tier 2's probe of a release against its lineage's one candidate (tools/lineage_reference.py's
     `verify`) holds its gradients as well as its logits: Llama's family computes `HalvedLlama`'s logits
