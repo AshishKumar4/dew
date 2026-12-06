@@ -1747,15 +1747,15 @@ class MosaicTgmm(_Mosaic):
 
     def _steps(self, ba, config: tiling.Tiles, family: mosaic.Family, *, tailed: bool) -> int | None:
         # The steps its kernel states its ring by, by its kernel's own rule and walk (`mosaic_gpu.tgmm`'s:
-        # `tgmm_states_steps`, `tgmm_walked`): a dense call's walk's, unsplit, its last wave unbalanced and no
-        # table gathering its rows, its ring no deeper than them (`mosaic_sm80._depth`); every other's trips
-        # traced, its ring whole (row 15607: a rule of the planner's own read an empty pair of tables as a
-        # gather and a split's runs as stating their steps).
+        # `tgmm_states_steps`, `tgmm_walked`): a dense call's walk's, its last wave unbalanced and no table
+        # gathering its rows, its ring no deeper than them (`mosaic_sm80._depth`); every other's trips traced,
+        # its ring whole, a split's runs' among them (`_ran`: each run a group of its own). Row 15607: a rule
+        # of the planner's own read an empty pair of tables as a gather.
         from .templates.gemm import mosaic_gpu
 
         call = ba.arguments
         dense, whole_steps = bool(call.get('dense')), bool(call.get('whole_steps'))
-        if not mosaic_gpu.tgmm_states_steps(config, dense=dense, tailed=tailed, gather=call.get('gather')):
+        if not mosaic_gpu.tgmm_states_steps(dense=dense, tailed=tailed, gather=call.get('gather')):
             return None
         groups = call['sizes'].shape[0]
         m, _, n = self._generated_extents(ba)

@@ -1857,7 +1857,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     programs = launched(family, multiprocessors, walk.slots * tiles.cluster, tail)
     return _tgmm_streamed(
         (lhs, rhs, *tables), walk_tables, (rows, m, n, g), tiles=tiles, out_dtype=out_dtype,
-        dense=tgmm_states_steps(tiles, dense=dense, tailed=tail is not None, gather=gather),
+        dense=tgmm_states_steps(dense=dense, tailed=tail is not None, gather=gather),
         multiprocessors=programs, interpret=interpret, prologue=prologue, prologue_operands=prologue_operands,
         prologue_axes=prologue_axes, exact_sums=exact_sums, tail=tail, k_major=k_major,
         step_scales=step_scales, unstaged=unstaged, registers=registers, shared=shared, walk=walk,
@@ -1919,13 +1919,12 @@ def tgmm_walked(tiles: Tiles, family: mosaic.Family, *, rows: int, m: int, n: in
                      bounded=not (dense or whole_steps))
 
 
-def tgmm_states_steps(tiles: Tiles, *, dense: bool, tailed: bool, gather: tuple | None) -> bool:
+def tgmm_states_steps(*, dense: bool, tailed: bool, gather: tuple | None) -> bool:
     """Whether `tgmm` states its walk's steps to its schedule, its ring holding no more slots than them
-    (`_tgmm_streamed`'s `dense_steps`, `mosaic_sm80._depth`): a dense call's, unsplit (a split's runs walk
-    whole steps of their own, traced), its last wave unbalanced (`tailed`) and no table gathering its rows
-    (`tgmm_tabled`); else its trips are traced and its ring whole. Its planner sizes its ring by the same
-    rule (`grouped_matmul.MosaicTgmm._steps`, row 15607)."""
-    return dense and tiles.splits == 1 and not tailed and not tgmm_tabled(gather)
+    (`_tgmm_streamed`'s `dense_steps`, `mosaic_sm80._depth`): a dense call's, its last wave unbalanced
+    (`tailed`) and no table gathering its rows (`tgmm_tabled`); else its trips are traced and its ring whole.
+    Its planner sizes its ring by the same rule (`grouped_matmul.MosaicTgmm._steps`, row 15607)."""
+    return dense and not tailed and not tgmm_tabled(gather)
 
 
 def rows_unstaged(*, dense: bool, prologue, tabled: bool) -> bool:
