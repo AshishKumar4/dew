@@ -99,6 +99,13 @@ rounding on every draw, so the verdict is decided on its first, the second a dif
 cotangent; it sizes nothing."""
 
 _HEAD_DIM = 16
+_PROBE_TENSOR = 1 << 24
+"""The most entries one parameter of a probe's shrunken reference holds, read on its meta skeleton before it
+is built: `shrink` states every size it reads at most a few hundred (a table of `_VOCAB` rows, widths of a
+few `_HEAD_DIM`s, four experts), so a tensor past this keeps a size no field it reads states at the release's
+own (Qwen 4's n-gram table, 160 GB in float32 before `shrink` read it), which the probe refuses, naming it,
+rather than allocate. Its depth, which may stay whole, stacks no tensor."""
+
 _VOCAB = 256
 # Below LENGTH, so a window the reference applies and the convention does not
 # (or the reverse) shows in the probe's logits.
@@ -446,6 +453,11 @@ def shrink(hf_config: Mapping[str, object], source: ModelSource | None = None) -
                        if name in hf_config})
     if isinstance(hf_config.get('original_max_position_embeddings'), int):
         fields['original_max_position_embeddings'] = _CONTEXT
+    for sliding, own in (('swa_head_dim', 'head_dim'), ('swa_num_attention_heads', 'num_attention_heads'),
+                         ('swa_num_key_value_heads', 'num_key_value_heads')):
+        # A sliding layer's size stated as its global one's (Inkling 2's) stays that size, shrunk with it.
+        if sliding in hf_config and key(own) in fields and hf_config[sliding] == hf_config.get(key(own)):
+            fields[sliding] = fields[key(own)]
     for key in ('pad_token_id', 'bos_token_id', 'eos_token_id'):
         value = hf_config.get(key)
         if isinstance(value, int):
@@ -796,6 +808,16 @@ abstractly once a process for a record: a census asks for each configuration's c
 order, and candidates of other types may state the same decoder."""
 
 
+def _read(tensors: Mapping[str, object], record: decoder_parts.DecoderFields,
+          family: decoder_parts.DecoderFamily, checkpoint: Path) -> Variables:
+    """The candidate's variables of the reference's saved `checkpoint`, as a load reads them: its tensors
+    through the family's tables and the constants the family derives beside them (Qwen4-Exp's n-gram token
+    map, `DecoderFamily.constants`)."""
+    variables = decoders.translate_weights(tensors, record, family)
+    derived = family.constants(checkpoint, record)
+    return {**variables, "constants": {**variables.get("constants", {}), **derived}} if derived else variables
+
+
 def _agreement(convention: str, family: decoder_parts.DecoderFamily, model: nn.Module,
                record: decoder_parts.DecoderFields, inert: set[str], name: str, source: _Source,
                checkpoint: Path, pad: int | None) -> int:
@@ -816,7 +838,7 @@ def _agreement(convention: str, family: decoder_parts.DecoderFamily, model: nn.M
     if unmapped:
         raise _Mismatch(f"the tensors {unmapped[:8]} have no {convention} path")
     try:
-        variables = decoders.translate_weights(tensors, record, family)
+        variables = _read(tensors, record, family, checkpoint)
         decoder_parts.check_decoder_tree(variables, model)
     except (KeyError, ValueError) as error:
         # A candidate's reading of tensors it does not hold disqualifies that candidate alone.
@@ -1064,7 +1086,7 @@ def _backward(source: _Source, family: decoder_parts.DecoderFamily, record: deco
     """Dew's float64 gradients over the reference's saved `checkpoint` against its float64 twin's within
     its float32 rounding (`gradients_mapped`): no backward the forward does not show. `_Mismatch` names
     what departs."""
-    variables = decoders.translate_weights(sources.load_shards(checkpoint), record, family)
+    variables = _read(sources.load_shards(checkpoint), record, family, checkpoint)
     departed = gradients_mapped(source, family, record, variables)
     if departed:
         raise _Mismatch(f"Dew's float64 gradients depart from {name}'s float64 twin's past {name}'s own "
@@ -1198,6 +1220,11 @@ def _verified(hf_config: Mapping[str, object], source: ModelSource,
                                "by") from error
         fields, raw_config, skeleton = _shallow_skeleton(source, shrunk)
         config, size, name = _reference_config(source, raw_config, skeleton)
+        unshrunk = [(path, tuple(tensor.shape)) for path, tensor in skeleton.named_parameters()
+                    if tensor.numel() > _PROBE_TENSOR]
+        if unshrunk:
+            raise _unavailable(model_type, f"{name} keeps {unshrunk[:3]} past the probe's {_PROBE_TENSOR} "
+                               "entries a tensor: a size its shrink reads no field of, at the release's own")
         # A candidate that builds another architecture is dismissed on its
         # parameter count before its own model is run.
         sized = []

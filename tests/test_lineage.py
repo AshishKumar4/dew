@@ -133,3 +133,39 @@ def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_i
     verdict = verify._verified(config, verify.ModelSource(HalvedConfig.model_type),
                                conventions=(("llama", families()["llama"]),))
     assert isinstance(verdict, verify.Unmapped), verdict
+
+
+class TabledConfig(LlamaConfig):
+    """Llama's config beside a table of `table_rows` rows, a size no field tier 2's probe shrinks."""
+
+    model_type = "tier2-unshrunk-table"
+
+    def __init__(self, table_rows: int = 1 << 25, **fields):
+        self.table_rows = table_rows
+        super().__init__(**fields)
+
+
+class TabledLlama(LlamaForCausalLM):
+    """Llama with a table of its config's `table_rows` rows beside it, which its forward reads nowhere."""
+
+    config_class = TabledConfig
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.table = torch.nn.Embedding(config.table_rows, 1)
+
+
+def test_a_probe_whose_shrunken_reference_keeps_a_release_sized_tensor_is_refused_before_it_is_built():
+    """Tier 2's probe refuses a type whose shrunken reference still holds a tensor at a size no field its
+    shrink reads states (`_PROBE_TENSOR`), naming it, on the model's meta skeleton: it never allocates the
+    tensor (Qwen 4's n-gram table took 160 GB in float32 before the shrink read its size)."""
+    from interop_support import tiny_config
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    from dew.interop import verify
+
+    AutoConfig.register(TabledConfig.model_type, TabledConfig, exist_ok=True)
+    AutoModelForCausalLM.register(TabledConfig, TabledLlama, exist_ok=True)
+    config = {**tiny_config("llama").to_dict(), "model_type": TabledConfig.model_type}
+    with pytest.raises(verify.ProbeUnavailable, match="table"):
+        verify._verified(config, verify.ModelSource(TabledConfig.model_type))
