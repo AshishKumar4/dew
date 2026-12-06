@@ -542,7 +542,9 @@ def test_a_theta_start_its_storage_cannot_hold_is_refused_and_a_narrow_stream_re
     (`Loop.theta_init`, row 15678): drawn, it was infinite, and the empty block's zero difference turned the
     logits to NaN. A start float32 holds and a float16 stream does not (1e5) reads at θ's storage
     (`theta_moved`), by the θ-method and by a rule (`Matrix`), drawn at one pass and run at two, so the empty
-    block's logits are finite; a θ the stream holds is read in it, its product bit for bit as written."""
+    block's logits are finite; so are they under a rule's Δ of 1e5, which `Matrix` reads at its float32
+    storage and casts once its product is formed (train 1654's review); a θ the stream holds is read in it,
+    its product bit for bit as written."""
     with pytest.raises(ValueError):
         Loop(2, layers=(0, 0), implicit=True, step_norm=False, theta_init=1e39)
     ids = jnp.zeros((2, 8), jnp.int32)
@@ -550,7 +552,10 @@ def test_a_theta_start_its_storage_cannot_hold_is_refused_and_a_narrow_stream_re
         loop = Loop(1, layers=(0, 0), implicit=True, step_norm=False, theta_init=1e5, theta_passes=2,
                     rule=rule)
         model = tiny(num_layers=2, dtype="float16", loop=loop)
-        tree = model.init(jax.random.key(0), ids)
+        tree = nn.unbox(model.init(jax.random.key(0), ids))
+        if rule is not None:
+            delta = jnp.full_like(tree["params"]["loop_rule_delta"], 1e5)
+            tree = {**tree, "params": {**tree["params"], "loop_rule_delta": delta}}
         twice = model.clone(loop=dataclasses.replace(loop, steps=2))
         assert np.isfinite(np.asarray(twice.apply(tree, ids), np.float32)).all()
     theta, moved = jnp.asarray([1.0004, 1e5], jnp.float32), jnp.asarray([1.5, 0.0], jnp.float16)
