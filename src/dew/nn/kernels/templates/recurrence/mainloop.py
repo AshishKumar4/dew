@@ -193,6 +193,10 @@ class Tiles:
     """The key block its launches of their own key block walk where a compile found them spilling with
     their producers' and residents' ladders run out (`template.Mosaic._narrowed`), every other one the
     call's."""
+    split_keys: bool = dataclasses.field(default=False, kw_only=True)
+    """Whether the states walk takes a key block a program of a write gated on its keys (`Call.gated_keys`,
+    `states._split_keys`): derived where the walk's whole-head grid runs in one wave and its split grid still
+    does (`template.Mosaic._derive`), never past a wave."""
 
     @property
     def output_block(self) -> int:

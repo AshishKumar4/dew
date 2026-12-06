@@ -1105,7 +1105,19 @@ class Mosaic(base.Template[mainloop.Tiles]):
             if tiles is None or not one_wave(tiles) or (held and not trains(index)):
                 break
             chosen = tiles
-        return chosen
+        return self._split(ba, chosen, target, training=training)
+
+    def _split(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
+               training: bool) -> mainloop.Tiles:
+        """`tiles` of one wave with a keys-gated write's key head split across programs (`Tiles.split_keys`,
+        `states._split_keys`) where the split's programs still run in one wave and are more than the whole
+        head's (a call the split takes); `tiles` else. Split, Nemotron-H 30B's SSD forward ran 0.906x on a
+        GH200 and 4B's 0.775x on an A100, where 4B's GH200 grid, regrouped past a wave, ran 1.216x
+        (REC-m2-ab6-gh200-7e264358, REC-m2-walks-ab4-a100-ddc93f09; row 15695)."""
+        split = dataclasses.replace(tiles, split_keys=True)
+        more = (self._programs(ba, split, target, training=training)
+                > self._programs(ba, tiles, target, training=training))
+        return split if more and self._one_wave(ba, split, target, training=training) else tiles
 
     def _programs(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles,
                   target: targets.GpuTarget, *, training: bool = True) -> int:
