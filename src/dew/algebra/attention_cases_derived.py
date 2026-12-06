@@ -39,11 +39,11 @@ from jax import lax
 from dew.algebra import _generated
 from dew.algebra.shared_derived import (
     shared_component_22,
-    shared_component_30,
+    shared_component_28,
     shared_component_52,
-    shared_component_54,
     shared_component_55,
-    shared_component_65,
+    shared_component_56,
+    shared_component_66,
 )
 
 
@@ -55,58 +55,58 @@ def _key_dropped_cotangents_0(x1, x2, x3, x4, x5, x6, x7, x8, x9):
 
 
 def _key_weights_0(x1, x2, x3):
-    v9, v15 = shared_component_54(
+    v9, v15 = shared_component_55(
         x2, x1, x3, (x1.shape[1],), (), (x1.shape[0], x1.shape[1]), (1,), (1, x1.shape[1]))
     return (v9, v15)
 
 
 def _keys_cotangent_0(x1, x2, x3, x4, x5):
     v6 = lax.broadcast_in_dim_p.bind(
-        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0], x1.shape[1]),
+        np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype), shape=(x1.shape[0], x1.shape[1]),
         broadcast_dimensions=(), sharding=None)
     v7 = lax.broadcast_in_dim_p.bind(x3, shape=(1, x1.shape[1]), broadcast_dimensions=(1,), sharding=None)
-    v8 = lax.sub_p.bind(x2, v7)
+    v8 = _generated.bound(lax.sub_p, x2, v7)
     v9 = lax.broadcast_in_dim_p.bind(x4, shape=(1, x1.shape[1]), broadcast_dimensions=(1,), sharding=None)
-    v10 = lax.sub_p.bind(v8, v9)
-    v11 = lax.mul_p.bind(x1, v10, out_dtype=None)
-    v12 = lax.select_n_p.bind(x5, v6, v11)
+    v10 = _generated.bound(lax.sub_p, v8, v9)
+    v11 = _generated.bound(lax.mul_p, x1, v10, out_dtype=None)
+    v12 = _generated.bound(lax.select_n_p, x5, v6, v11)
     return (v12,)
 
 
 def _online_softmax_step_0(x1, x2, x3, x4, x5):
     v6 = lax.reduce_max_p.bind(x4, axes=(1,), out_sharding=None)
-    v7 = lax.max_p.bind(x2, v6)
-    v8 = lax.sub_p.bind(x2, v7)
+    v7 = _generated.bound(lax.max_p, x2, v6)
+    v8 = _generated.bound(lax.sub_p, x2, v7)
     v9 = lax.exp2_p.bind(v8, accuracy=None)
-    v10 = lax.mul_p.bind(x3, v9, out_dtype=None)
+    v10 = _generated.bound(lax.mul_p, x3, v9, out_dtype=None)
     v11 = lax.broadcast_in_dim_p.bind(v7, shape=(x1.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
-    v12 = lax.sub_p.bind(x4, v11)
+    v12 = _generated.bound(lax.sub_p, x4, v11)
     v13 = lax.exp2_p.bind(v12, accuracy=None)
     v14 = lax.reduce_sum_p.bind(v13, axes=(1,), out_sharding=None)
-    v15 = lax.add_p.bind(v10, v14)
+    v15 = _generated.bound(lax.add_p, v10, v14)
     v16 = lax.broadcast_in_dim_p.bind(
         v9, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0,), sharding=None)
-    v17 = lax.mul_p.bind(x1, v16, out_dtype=None)
-    v18 = lax.dot_general_p.bind(
-        v13, x5, dimension_numbers=(((1,), (0,)), ((), ())),
+    v17 = _generated.bound(lax.mul_p, x1, v16, out_dtype=None)
+    v18 = _generated.bound(
+        lax.dot_general_p, v13, x5, dimension_numbers=(((1,), (0,)), ((), ())),
         precision=(lax.Precision.HIGHEST, lax.Precision.HIGHEST), preferred_element_type=jnp.dtype('float32'),
         out_sharding=None)
-    v19 = lax.add_p.bind(v17, v18)
+    v19 = _generated.bound(lax.add_p, v17, v18)
     return (v19, v7, v15)
 
 
 def _queries_cotangent_0(x1, x2, x3, x4, x5, x6, x7, x8):
     v9 = lax.broadcast_in_dim_p.bind(
         x3, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0,), sharding=None)
-    v10 = lax.sub_p.bind(x1, v9)
-    v11 = lax.min_p.bind(v10, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
-    v12, v17, v18 = shared_component_30(v11, x4, (x1.shape[0],), (), (x1.shape[0], 1), (0,))
+    v10 = _generated.bound(lax.sub_p, x1, v9)
+    v11 = _generated.bound(lax.min_p, v10, np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype))
+    v12, v17, v18 = shared_component_28(v11, x4, x1, (x1.shape[0],), (), (x1.shape[0], 1), (0,))
     v19 = lax.broadcast_in_dim_p.bind(
-        np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0], x1.shape[1]),
+        np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype), shape=(x1.shape[0], x1.shape[1]),
         broadcast_dimensions=(), sharding=None)
     v20 = lax.broadcast_in_dim_p.bind(x5, shape=(x1.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
-    v26, = shared_component_55(x2, v20, x8, v19, x6, v17, v12, (x1.shape[0], 1), (0,))
-    v27 = lax.select_n_p.bind(x7, v19, v26)
+    v26, = shared_component_56(x2, v20, x8, v19, x6, v17, v12, (x1.shape[0], 1), (0,))
+    v27 = _generated.bound(lax.select_n_p, x7, v19, v26)
     return (v12, v18, v27)
 
 
@@ -118,7 +118,7 @@ def _query_dropped_cotangents_0(x1, x2, x3, x4, x5, x6, x7, x8, x9):
 
 
 def _query_weights_0(x1, x2, x3):
-    v9, v15 = shared_component_54(
+    v9, v15 = shared_component_55(
         x2, x1, x3, (x1.shape[0],), (), (x1.shape[0], x1.shape[1]), (0,), (x1.shape[0], 1))
     return (v9, v15)
 
@@ -129,100 +129,100 @@ def _sliding_visibility_0(x1, x2, x3, x4, x5):
     v8 = lax.broadcast_in_dim_p.bind(x3, shape=(x2.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
     v9 = lax.broadcast_in_dim_p.bind(x4, shape=(x2.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
     v10 = lax.broadcast_in_dim_p.bind(x5, shape=(1, x1.shape[0]), broadcast_dimensions=(1,), sharding=None)
-    v11 = lax.ge_p.bind(v6, v7)
-    v12 = lax.lt_p.bind(v6, v8)
-    v13 = lax.and_p.bind(v11, v12)
-    v14 = lax.eq_p.bind(v9, v10)
-    v15 = lax.and_p.bind(v13, v14)
+    v11 = _generated.bound(lax.ge_p, v6, v7)
+    v12 = _generated.bound(lax.lt_p, v6, v8)
+    v13 = _generated.bound(lax.and_p, v11, v12)
+    v14 = _generated.bound(lax.eq_p, v9, v10)
+    v15 = _generated.bound(lax.and_p, v13, v14)
     return (v15,)
 
 
 def _softcap_tile_0(x1, x2):
-    v3 = lax.mul_p.bind(
-        x1, np.array(float.fromhex('0x1.0000000000000p-3'), dtype=jnp.dtype('float32')), out_dtype=None)
-    v4 = lax.mul_p.bind(
-        v3, np.array(float.fromhex('0x1.47ae140000000p-6'), dtype=jnp.dtype('float32')), out_dtype=None)
+    v3 = _generated.bound(
+        lax.mul_p, x1, np.array(float.fromhex('0x1.0000000000000p-3'), dtype=x1.dtype), out_dtype=None)
+    v4 = _generated.bound(
+        lax.mul_p, v3, np.array(float.fromhex('0x1.47ae140000000p-6'), dtype=x1.dtype), out_dtype=None)
     v5 = lax.tanh_p.bind(v4, accuracy=None)
     v6 = lax.one_minus_square_p.bind(v5)
-    v7 = lax.mul_p.bind(
-        np.array(float.fromhex('0x1.9000000000000p+5'), dtype=jnp.dtype('float32')), v5, out_dtype=None)
+    v7 = _generated.bound(
+        lax.mul_p, np.array(float.fromhex('0x1.9000000000000p+5'), dtype=x1.dtype), v5, out_dtype=None)
     v8 = lax.broadcast_in_dim_p.bind(
-        np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')),
-        shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(), sharding=None)
-    v9 = lax.mul_p.bind(
-        v8, np.array(float.fromhex('0x1.47ae140000000p-6'), dtype=jnp.dtype('float32')), out_dtype=None)
-    v10 = lax.mul_p.bind(v9, v6, out_dtype=None)
-    v11 = lax.mul_p.bind(
-        np.array(float.fromhex('0x1.9000000000000p+5'), dtype=jnp.dtype('float32')), v10, out_dtype=None)
-    v12 = np.array(float('-inf'), dtype=jnp.dtype('float32'))
+        np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype), shape=(x1.shape[0], x1.shape[1]),
+        broadcast_dimensions=(), sharding=None)
+    v9 = _generated.bound(
+        lax.mul_p, v8, np.array(float.fromhex('0x1.47ae140000000p-6'), dtype=x1.dtype), out_dtype=None)
+    v10 = _generated.bound(lax.mul_p, v9, v6, out_dtype=None)
+    v11 = _generated.bound(
+        lax.mul_p, np.array(float.fromhex('0x1.9000000000000p+5'), dtype=x1.dtype), v10, out_dtype=None)
+    v12 = np.array(float('-inf'), dtype=x1.dtype)
     v13 = lax.convert_element_type_p.bind(v12, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
     v14 = lax.broadcast_in_dim_p.bind(
         v13, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(), sharding=None)
-    v15 = lax.select_n_p.bind(x2, v14, v7)
-    v16 = lax.eq_p.bind(v15, np.array(float('-inf'), dtype=jnp.dtype('float32')))
-    v17 = np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32'))
+    v15 = _generated.bound(lax.select_n_p, x2, v14, v7)
+    v16 = _generated.bound(lax.eq_p, v15, np.array(float('-inf'), dtype=x1.dtype))
+    v17 = np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype)
     v18 = lax.convert_element_type_p.bind(v17, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
     v19 = lax.broadcast_in_dim_p.bind(
         v18, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(), sharding=None)
-    v20 = lax.select_n_p.bind(v16, v15, v19)
+    v20 = _generated.bound(lax.select_n_p, v16, v15, v19)
     return (v20, v11, v16)
 
 
 def _split_kv_merge_0(x1, x2, x3, x4, x5, x6):
-    v7 = lax.max_p.bind(x2, np.array(float.fromhex('-0x1.fffffe0000000p+127'), dtype=jnp.dtype('float32')))
-    v8 = lax.max_p.bind(x5, np.array(float.fromhex('-0x1.fffffe0000000p+127'), dtype=jnp.dtype('float32')))
-    v9 = lax.max_p.bind(v7, v8)
-    v10 = lax.sub_p.bind(v8, v9)
+    v7 = _generated.bound(lax.max_p, x2, np.array(float.fromhex('-0x1.fffffe0000000p+127'), dtype=x1.dtype))
+    v8 = _generated.bound(lax.max_p, x5, np.array(float.fromhex('-0x1.fffffe0000000p+127'), dtype=x1.dtype))
+    v9 = _generated.bound(lax.max_p, v7, v8)
+    v10 = _generated.bound(lax.sub_p, v8, v9)
     v11 = lax.exp2_p.bind(v10, accuracy=None)
-    v12 = lax.mul_p.bind(x6, v11, out_dtype=None)
-    v13 = lax.sub_p.bind(v7, v9)
+    v12 = _generated.bound(lax.mul_p, x6, v11, out_dtype=None)
+    v13 = _generated.bound(lax.sub_p, v7, v9)
     v14 = lax.exp2_p.bind(v13, accuracy=None)
-    v15 = lax.mul_p.bind(x3, v14, out_dtype=None)
-    v16 = lax.add_p.bind(v12, v15)
+    v15 = _generated.bound(lax.mul_p, x3, v14, out_dtype=None)
+    v16 = _generated.bound(lax.add_p, v12, v15)
     v17 = lax.broadcast_in_dim_p.bind(
         v11, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0,), sharding=None)
-    v18 = lax.mul_p.bind(x4, v17, out_dtype=None)
+    v18 = _generated.bound(lax.mul_p, x4, v17, out_dtype=None)
     v19 = lax.broadcast_in_dim_p.bind(
         v14, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0,), sharding=None)
-    v20 = lax.mul_p.bind(x1, v19, out_dtype=None)
-    v21 = lax.add_p.bind(v18, v20)
+    v20 = _generated.bound(lax.mul_p, x1, v19, out_dtype=None)
+    v21 = _generated.bound(lax.add_p, v18, v20)
     return (v21, v9, v16)
 
 
 def _values_gradient_0(x1, x2, x3, x4):
-    v5 = lax.eq_p.bind(x3, np.array(float('-inf'), dtype=jnp.dtype('float32')))
-    v6 = np.array(float('inf'), dtype=jnp.dtype('float32'))
+    v5 = _generated.bound(lax.eq_p, x3, np.array(float('-inf'), dtype=x1.dtype))
+    v6 = np.array(float('inf'), dtype=x1.dtype)
     v7 = lax.convert_element_type_p.bind(v6, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
     v8 = lax.broadcast_in_dim_p.bind(v7, shape=(x1.shape[0],), broadcast_dimensions=(), sharding=None)
-    v9 = lax.select_n_p.bind(v5, x3, v8)
+    v9 = _generated.bound(lax.select_n_p, v5, x3, v8)
     v10 = lax.broadcast_in_dim_p.bind(v9, shape=(x1.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
     v11 = lax.broadcast_in_dim_p.bind(
         v10, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0, 1), sharding=None)
-    v12 = lax.sub_p.bind(x1, v11)
+    v12 = _generated.bound(lax.sub_p, x1, v11)
     v13 = lax.exp_p.bind(v12, accuracy=None)
-    v14 = lax.eq_p.bind(x4, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
-    v15 = np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32'))
+    v14 = _generated.bound(lax.eq_p, x4, np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype))
+    v15 = np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype)
     v16 = lax.convert_element_type_p.bind(v15, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
     v17 = lax.broadcast_in_dim_p.bind(v16, shape=(x1.shape[0],), broadcast_dimensions=(), sharding=None)
-    v18 = lax.select_n_p.bind(v14, x4, v17)
-    v19 = lax.div_p.bind(np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')), v18)
+    v18 = _generated.bound(lax.select_n_p, v14, x4, v17)
+    v19 = _generated.bound(lax.div_p, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype), v18)
     v20 = lax.broadcast_in_dim_p.bind(v19, shape=(x1.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
-    v21 = lax.mul_p.bind(x2, v20, out_dtype=None)
-    v22 = lax.dot_general_p.bind(
-        v13, v21, dimension_numbers=(((0,), (0,)), ((), ())),
+    v21 = _generated.bound(lax.mul_p, x2, v20, out_dtype=None)
+    v22 = _generated.bound(
+        lax.dot_general_p, v13, v21, dimension_numbers=(((0,), (0,)), ((), ())),
         precision=(lax.Precision.HIGHEST, lax.Precision.HIGHEST), preferred_element_type=jnp.dtype('float32'),
         out_sharding=None)
     return (v22,)
 
 
 def _walk_output_0(x1, x2, x3):
-    v4 = lax.eq_p.bind(x3, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v4 = _generated.bound(lax.eq_p, x3, np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype))
     v5 = lax.broadcast_in_dim_p.bind(
-        np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0],),
+        np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype), shape=(x1.shape[0],),
         broadcast_dimensions=(), sharding=None)
-    v6 = lax.select_n_p.bind(v4, x3, v5)
+    v6 = _generated.bound(lax.select_n_p, v4, x3, v5)
     v7 = lax.broadcast_in_dim_p.bind(v6, shape=(x1.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
-    v8 = lax.div_p.bind(x1, v7)
+    v8 = _generated.bound(lax.div_p, x1, v7)
     return (v8,)
 
 
@@ -352,9 +352,9 @@ def query_weights(*operands, policy: str = 'default', target: str = 'sm90'):
 
 _sink_state_forms = _generated.Forms(single=False, cases={
     ('default', 'sm90', (((1, 32, 8), 'float32'),)):
-        functools.partial(shared_component_65, p1=(0, 2, 1), p2=(1, 8, 32), p3=(), p4=(1, 8, 32, 64)),
+        functools.partial(shared_component_66, p1=(0, 2, 1), p2=(1, 8, 32), p3=(), p4=(1, 8, 32, 64)),
     ('default', 'sm90', (((2, 64, 16), 'float32'),)):
-        functools.partial(shared_component_65, p1=(0, 2, 1), p2=(2, 16, 64), p3=(), p4=(2, 16, 64, 64)),
+        functools.partial(shared_component_66, p1=(0, 2, 1), p2=(2, 16, 64), p3=(), p4=(2, 16, 64, 64)),
 })
 
 

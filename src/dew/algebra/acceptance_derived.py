@@ -30,17 +30,17 @@ from dew.algebra import _generated
 
 
 def _lse_folded_probabilities_0(x1, x2, x3):
-    v4 = lax.sub_p.bind(x1, x2)
+    v4 = _generated.bound(lax.sub_p, x1, x2)
     v5 = lax.exp_p.bind(v4, accuracy=None)
-    v6 = lax.div_p.bind(v5, x3)
+    v6 = _generated.bound(lax.div_p, v5, x3)
     return (v6,)
 
 
 def _normalized_values_product_0(x1, x2, x3):
     v4 = lax.broadcast_in_dim_p.bind(x2, shape=(256, 64), broadcast_dimensions=(0,), sharding=None)
-    v5 = lax.div_p.bind(x3, v4)
-    v6 = lax.dot_general_p.bind(
-        x1, v5, dimension_numbers=(((1,), (0,)), ((), ())),
+    v5 = _generated.bound(lax.div_p, x3, v4)
+    v6 = _generated.bound(
+        lax.dot_general_p, x1, v5, dimension_numbers=(((1,), (0,)), ((), ())),
         precision=(lax.Precision.HIGHEST, lax.Precision.HIGHEST), preferred_element_type=None,
         out_sharding=None)
     return (v6,)

@@ -12,11 +12,13 @@ from dew.algebra.printed import (
     Binding,
     Body,
     Call,
+    DtypeOf,
     Extent,
     Layout,
     Literal,
     Operand,
     Primitive,
+    PrimitiveRef,
     Ref,
     StaticTuple,
     Switch,
@@ -77,10 +79,16 @@ class _Fragment:
             return Layout(tuple(n if isinstance(n, int) else self.dimension(n) for n in value.dimensions))
         if isinstance(value, StaticTuple) and all(type(n) is int for n in value.values):
             return self.static(value)
+        if isinstance(value, Literal) and isinstance(value.dtype, DtypeOf):
+            # Its dtype an input's: the helper reads it off the operand it binds there.
+            dtype = self.operand(value.dtype.operand)
+            assert isinstance(dtype, Ref)
+            return dataclasses.replace(value, dtype=DtypeOf(dtype))
         if isinstance(value, Literal) and value.integer is not None:
             original = value.integer
             integer = self.operand(original) if isinstance(original, Ref) else self.static(original)
             # Its type an input too, as a cast's: the same bindings over another word or float width.
+            assert not isinstance(value.dtype, DtypeOf)
             dtype = (self.operand(value.dtype) if isinstance(value.dtype, Ref)
                      else self.static(np.dtype(value.dtype)))
             assert isinstance(integer, Ref) and isinstance(dtype, Ref)
@@ -105,6 +113,10 @@ class _Fragment:
         raw = statement.value
         if isinstance(raw, Call):
             callee = self.operand(raw.callee) if not isinstance(raw.callee, str) else raw.callee
+            if isinstance(raw.callee, Primitive | PrimitiveRef) and type(callee) is Ref:
+                # A primitive lifted into an argument, at any depth of sharing, stays a primitive's callee
+                # (`printed._called`).
+                callee = PrimitiveRef(callee.name)
             assert isinstance(callee, str | Ref | Primitive)
             # Separate static positions in an already shared call can have the same value in
             # just one case (e.g. an exponent bias equal to a shift). That need not prevent sharing.
@@ -267,6 +279,8 @@ def _reads(value: Operand) -> Iterator[str]:
         for part in (value.integer, value.dtype):
             if isinstance(part, Ref):
                 yield part.name
+            elif isinstance(part, DtypeOf):
+                yield part.operand.name
     elif isinstance(value, Call):
         if isinstance(value.callee, Ref):
             yield value.callee.name
@@ -338,9 +352,15 @@ def _substituted(value: Operand, values: dict[str, Operand]) -> Operand:
     if isinstance(value, Literal):
         integer, dtype = (_substituted(part, values) if isinstance(part, Ref) else part
                           for part in (value.integer, value.dtype))
+        if isinstance(dtype, DtypeOf):
+            operand = _substituted(dtype.operand, values)
+            assert isinstance(operand, Ref)
+            dtype = DtypeOf(operand)
         return dataclasses.replace(value, integer=integer, dtype=dtype)
     if isinstance(value, Call):
         callee = _substituted(value.callee, values) if isinstance(value.callee, Ref) else value.callee
+        if isinstance(value.callee, PrimitiveRef) and type(callee) is Ref:
+            callee = PrimitiveRef(callee.name)
         assert isinstance(callee, str | Ref | Primitive)
         return Call(callee, tuple(_substituted(operand, values) for operand in value.operands),
                     tuple((name, _substituted(operand, values)) for name, operand in value.keywords))
