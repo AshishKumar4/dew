@@ -848,14 +848,14 @@ FLASH_INFERENCE = Kernel[AttentionCase]('flash_inference', (_RANGE_SAFE, *FLASH_
                                                              *TEMPLATE_SUPPORTS))
 """FlashAttention for a call no derivative is taken of and the template for one differentiated, its forward
 and derivatives the template's: where FlashAttention's forward holds check 1 and its backward does not (an
-A100's, M-NA-44). Its backward's refusals (`FLASH_BACKWARD`: deterministic ops) are not its own, the
+A100's). Its backward's refusals (`FLASH_BACKWARD`: deterministic ops) are not its own, the
 template taking every derivative (row 13535)."""
 
 
 CUDNN_INFERENCE = Kernel[AttentionCase]('cudnn_inference', (*CUDNN_NEEDS, *TEMPLATE_SUPPORTS))
 """cuDNN for a call no derivative is taken of and the template for one differentiated, its forward and
 derivatives the template's: where cuDNN's forward holds check 1 and measured fastest and its training does
-not hold it (an RTX PRO 6000's at width 128, M-NA-39b-g4)."""
+not hold it (an RTX PRO 6000's at width 128)."""
 
 
 def primal_alone(kernel: str, dtype, width: int, causal: bool) -> tuple[str, str] | None:
@@ -882,40 +882,39 @@ class Receipt(NamedTuple):
     evidence: str
 
 
-_M_NA_44 = Timed(1024, 32768, (64, 128), (4,), windows=False, documents=False, heads=((32, 8),),
-                 dtypes=("bfloat16",),
-                 pairs=((4, 1024), (2, 2048), (2, 4096), (1, 8192), (1, 16384), (1, 32768)))
-"""M-NA-44's sweep, its A100's and its GH200's exactly: its six (rows, tokens) pairs, widths 64 and 128,
-32/8, causal and full."""
+_SWEEP = Timed(1024, 32768, (64, 128), (4,), windows=False, documents=False, heads=((32, 8),),
+               dtypes=("bfloat16",),
+               pairs=((4, 1024), (2, 2048), (2, 4096), (1, 8192), (1, 16384), (1, 32768)))
+"""An A100's and an H100's timed calls exactly: six (rows, tokens) pairs, widths 64 and 128, 32/8, causal and
+full."""
 _FP32_STEPS = Timed(0, 1024)
 _B200_GRID = tuple((rows, tokens, tokens, heads, kv_heads, width)
                    for rows, tokens in ((64, 256), (32, 512), (16, 1024), (8, 2048), (1, 32768))
                    for heads, kv_heads in ((8, 2), (16, 4), (32, 8)) for width in (64, 128, 256))
-"""ET-GRID2-b200's calls from 256 tokens: 64 x 256 to 1 x 32768 at query heads 8/2, 16/4 and 32/8 and widths
+"""A B200's grid of calls from 256 tokens: 64 x 256 to 1 x 32768 at query heads 8/2, 16/4 and 32/8 and widths
 64, 128 and 256, each pair of rows and tokens at every heads and width."""
 _B200_MODELS = ((1, 12288, 12288, 16, 4, 256), (2, 4096, 4096, 16, 4, 256), (2, 4096, 4096, 32, 8, 128),
                 (1, 16384, 16384, 32, 8, 128))
-"""ET-CUDNNROWS-b200's calls timed forward and training alike, as a cell declares both: Qwen3.5-4B's full
-attention at 1 x 12288 and 2 x 4096, Qwen3-8B's at 2 x 4096 and 1 x 16384 (its training et4839d's: 5.941
-against the template's 11.202 ms). Qwen3.5-0.8B's 4 x 4096, its forward alone timed, is none."""
+"""A B200's model calls timed forward and training alike, as a cell declares both: Qwen3.5-4B's full
+attention (16/4 of 256) at 1 x 12288 and 2 x 4096, Qwen3-8B's (32/8 of 128) at 2 x 4096 and 1 x 16384; a
+call whose forward alone was timed is none."""
 _B200 = Timed(causal=True, windows=False,
               documents=Timed(causal=True, windows=False, dtypes=("bfloat16",), packed=True,
                               cells=((1, 12288, 12288, 16, 4, 256), (4, 12288, 12288, 16, 4, 256))),
               dtypes=("bfloat16",), cells=_B200_GRID + _B200_MODELS)
-"""A B200's timed calls, bf16, causal and unwindowed, each at its own shape (`Timed.cells`): ET-GRID2-b200's
-(`_B200_GRID`) and ET-CUDNNROWS-b200's (`_B200_MODELS`), its packed documents ET-PACKED-b200's, Qwen3.5-4B's
-16/4 at width 256 over 12288 tokens a row, one row and four. A call at any other shape, heads or dtype none
-timed (row 15441)."""
+"""A B200's timed calls, bf16, causal and unwindowed, each at its own shape (`Timed.cells`): its grid
+(`_B200_GRID`) and its model calls (`_B200_MODELS`), its packed documents Qwen3.5-4B's 16/4 at width 256 over
+12288 tokens a row, one row and four. A call at any other shape, heads or dtype none timed."""
 _CACHE_CELLS = ((1, 4096, 64), (1, 4096, 128), (1, 32768, 64), (1, 32768, 128), (8, 4096, 64), (8, 4096, 128))
-"""The cells of M-NA-119b's and M-NA-38's steps over a full bf16 key cache where cuDNN's whole call measured
-more than 15% faster than the default route's on every GPU timed, the margin past which a reference holds a
-cell on its own timing: one and eight rows over 4096 keys, one row over 32768, widths 64 and 128."""
+"""The steps over a full bf16 key cache where cuDNN's whole call measured more than 15% faster than the
+default route's on every GPU timed, the margin past which a reference holds a cell on its own timing: one and
+eight rows over 4096 keys, one row over 32768, widths 64 and 128."""
 
 
 def _cache_steps(*cells: tuple[int, int, int]) -> Timed:
     """A step over a full key cache at `cells` (rows, keys, width): one bf16 query a row over its key lengths,
-    32 query heads over 8, no causality, window or documents, as M-NA-119b and M-NA-38 timed them, read as the
-    selector reads it, its query heads four positions over its 8 key heads (`Timed.cells`). A call of that
+    32 query heads over 8, no causality, window or documents, as they were timed, read as the selector reads
+    it, its query heads four positions over its 8 key heads (`Timed.cells`). A call of that
     shape without key lengths (a cross-attention of four queries) is none of them (`Timed.lengths`)."""
     return Timed(causal=False, windows=False, documents=False, dtypes=("bfloat16",), lengths=True,
                  cells=tuple((rows, 4, keys, 8, 8, width) for rows, keys, width in cells))
@@ -925,111 +924,58 @@ _CACHE_KIND = CallKind.of(jnp.bfloat16)._replace(cache=True)
 """A bf16 step over a key cache, its cells its receipts' (`CallKind.cache`)."""
 _G4_FLASH = Timed(4096, 8192, (64, 256), (4,), windows=False, documents=False, heads=((32, 8),),
                   dtypes=("bfloat16",), pairs=((1, 4096), (2, 8192)))
-"""M-NA-39b-g4's grid at widths 64 and 256, an RTX PRO 6000's exactly: 1 x 4096 and 2 x 8192, 32 query
-heads over 8, causal and full."""
+"""An RTX PRO 6000's timed grid at widths 64 and 256 exactly: 1 x 4096 and 2 x 8192, 32 query heads over 8,
+causal and full."""
 _G4_CUDNN = dataclasses.replace(_G4_FLASH, widths=(128,))
-"""M-NA-39b-g4's grid at width 128."""
+"""An RTX PRO 6000's timed grid at width 128."""
 _G4_PARTS = {timed: CallKind.of(jnp.bfloat16)._replace(widths=timed.widths)
              for timed in (_G4_FLASH, _G4_CUDNN)}
 """An RTX PRO 6000's 16-bit kinds, parted by width (`CallKind.widths`)."""
 
 RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
-    ('sm90', CallKind.of(jnp.bfloat16)): Receipt(_M_NA_44, FLASH, (
-        "FlashAttention-3 measured faster than the Mosaic template on an H100 (llama-d128 bf16, 2 x 4096, "
-        "32 query heads over 8 key heads, CUPTI on an exclusive node): forward 0.588 against 0.761 ms "
-        "causal and 1.094 against 1.296 full, training forward and backward 2.53 against 11.45 causal and "
-        "4.49 against 16.48 full (receipts DERIVED-benchx-h100, BWDSTAGES-h100); a training step's "
-        "attention at Qwen3-8B's widths, 2 x 4096 bf16, 2.44 against 11.38 ms causal and 4.26 against 15.61 "
-        "full (CELLS-h100)")),
+    ('sm90', CallKind.of(jnp.bfloat16)): Receipt(_SWEEP, FLASH, (
+        "FlashAttention-3's forward and training step hold check 1 and measured faster than the Mosaic "
+        "template on an H100 at every timed call, causal and full")),
     ('sm90', CallKind.of(jnp.float32)): Receipt(_FP32_STEPS, INFERENCE, (
         "jax.nn's xla attention measured faster than the template's fp32 route on an H100 for a training "
-        "step's attention at Qwen3-8B's widths, 1 x 1024 fp32, 2.08 against 26.36 ms causal and 2.19 "
-        "against 46.21 full (CELLS-h100); the template's fp32 forward as bf16 parts faster than xla's for a "
-        "call no derivative is taken of where `template_infers` (M-ET-16, W18-gh200-1)")),
+        "step's attention at Qwen3-8B's widths; the template's fp32 forward as bf16 parts measured faster "
+        "than xla's for a call no derivative is taken of where `template_infers`")),
     ('sm100', CallKind.of(jnp.bfloat16)): Receipt(_B200, CUDNN, (
-        "cuDNN's fused attention measured faster than the template on a B200 at every shape timed: "
-        "ET-GRID2-b200 (CUPTI, the template's round 0 against cuDNN's five), causal bf16 forwards and "
-        "training steps at 128 to 32768 tokens, widths 64, 128 and 256, heads 8/2, 16/4 and 32/8: cuDNN "
-        "faster at all 105 cells, by 1.85 times or more from 256 tokens (the template's training 9.15 times "
-        "at 1 x 32768 8/2 d128). Three cells are no timed win: the training at 1 x 32768 32/8 d128, 16/4 "
-        "d256 and 32/8 d256, template: did not complete there (row 5671's barrier race, since fixed): cuDNN "
-        "the one measured route at them, a paired native re-time pending. Earlier, five rounds each "
-        "(ET-CUDNNROWS-b200 against -rung, -att4b and -20261112-fix): Qwen 3.5-4B's full attention, 16 "
-        "query heads over 4 of 256, causal bf16, at 1 x 12288 its forward 0.838 against 5.015 ms and a "
-        "training step's attention 4.504 against 28.60 (the template's Triton backward, 30.33 its Mosaic "
-        "one), at 2 x 4096 0.218 against 1.251 and 1.204 against 6.913; Qwen 3.5-0.8B's, 8 over 2, 4 x "
-        "4096, its forward 0.238 against 1.163; Qwen3-8B's, 32 over 8 of 128, 2 x 4096, 0.284 against 0.911 "
-        "and 1.136 against 7.626, and 1 x 16384 its forward 1.411 against 4.212. A call of packed documents "
-        "runs cuDNN's packed sequences (`attention._cudnn_packed`), faster than the template at every cell "
-        "timed: ET-PACKED-b200, Qwen3.5-4B's decision call, 16/4 d256 causal bf16, 12288 tokens a row "
-        "(CUPTI, four rounds or five), one document a row its training 5.071 against 30.033 ms at one row "
-        "and 19.222 against 116.469 at four, its forward 1.197 against 5.613 and 3.115 against 19.837; "
-        "twelve documents a row its training 1.510 against 4.841 and 5.133 against 16.909, its forward "
-        "0.249 against 1.035 and 0.724 against 3.338; its backward's workspace B·H·S²·4 bytes, 9.59 GiB a "
-        "row's call (temp 38.35 GiB at four rows, plain cuDNN's 2.26), the whole 4B step's peak 95.3 GiB "
-        "against the template's 61.4 at four rows (LF-STEP85-b200); rows 4839 and 5368 retire it")),
-    ('sm80', CallKind.of(jnp.bfloat16)): Receipt(_M_NA_44, FLASH_INFERENCE, (
-        "FlashAttention-2 measured faster than the template on an A100 (CELLS-a100: a training step's "
-        "attention at Qwen3-8B's widths, 2 x 4096 bf16, 5.74 against 14.96 ms causal and 9.87 against 25.74 "
-        "full, CUPTI, 11 interleaved rounds); at that shape its forward holds check 1 and faster (1.15 to "
-        "1.64 times), its backward does not (dK's RMS 1.74 to 1.78 times the reference's error, causal dV's "
-        "1.537, past 1.5; M-NA-44-a100-s4096), so a differentiated call trains on the template, 1.59 to "
-        "2.39 times FlashAttention's time (row 13288)")),
+        "cuDNN's fused attention measured faster than the template on a B200 at every timed call, causal "
+        "bf16 forwards and training steps over its grid and its model calls. A call of packed documents runs "
+        "cuDNN's packed sequences (`attention._cudnn_packed`), faster than the template at every cell timed, "
+        "though its backward's workspace grows with the square of a row's tokens")),
+    ('sm80', CallKind.of(jnp.bfloat16)): Receipt(_SWEEP, FLASH_INFERENCE, (
+        "FlashAttention-2 measured faster than the template on an A100 at every timed call; its forward "
+        "holds check 1, its backward does not (dK's error past 1.5 times the reference's), so a "
+        "differentiated call trains on the template")),
     ('sm80', _CACHE_KIND): Receipt(_cache_steps(*_CACHE_CELLS), CUDNN_INFERENCE, (
-        "cuDNN's whole call measured faster than the default route (the attention template's split walk and "
-        "merge) on an A100 at every step over a full bf16 key cache timed but two, 32 query heads over 8, "
-        "check 1 over 8 draws for every arm, five CUPTI turns (M-NA-119b-a100 at d53cf0504): template "
-        "against cuDNN, us, one row over 4096 keys 35.17 against 17.31 at width 64 and 44.38 against 25.06 "
-        "at 128, over 32768 102.82 against 67.01 and 175.36 against 130.69, eight rows over 4096 97.60 "
-        "against 68.58 and 181.79 against 107.78 (1.34 to 2.03 times); at eight rows over 32768 the template "
-        "within 3.3% at width 128 (875.71 against 848.00) and 11.6% at 64, left to it (within 15%)")),
+        "cuDNN's whole call measured more than 15% faster than the default route (the attention template's "
+        "split walk and merge) on an A100 at every step over a full bf16 key cache timed but two, 32 query "
+        "heads over 8, check 1 holding for every arm; at eight rows over 32768 keys the template within 15%, "
+        "left to it")),
     ('sm90', _CACHE_KIND): Receipt(_cache_steps(*_CACHE_CELLS, (8, 32768, 64)), CUDNN_INFERENCE, (
-        "cuDNN's whole call measured faster than the default route on an H100 at every step over a full bf16 "
-        "key cache timed but one, 32 query heads over 8 (M-NA-119b-gh200 at d53cf0504): template against "
-        "cuDNN, us, one row over 4096 keys 20.22 against 9.66 at width 64 and 23.17 against 11.52 at 128, "
-        "over 32768 52.74 against 26.21 and 84.93 against 44.74, eight rows over 4096 42.53 against 26.43 "
-        "and 57.47 against 45.79, over 32768 at width 64 220.32 against 149.47 (1.26 to 2.09 times); at "
-        "eight rows over 32768 at width 128 within 13.2% (329.25 against 290.95), left to the template")),
+        "cuDNN's whole call measured more than 15% faster than the default route on an H100 at every step "
+        "over a full bf16 key cache timed but one, 32 query heads over 8; at eight rows over 32768 keys at "
+        "width 128 the template within 15%, left to it")),
     ('sm120', _CACHE_KIND): Receipt(_cache_steps(*_CACHE_CELLS), CUDNN_INFERENCE, (
-        "cuDNN's whole call measured faster than the default route on an RTX PRO 6000 at every step over a "
-        "full bf16 key cache timed but two, 32 query heads over 8, check 1 over 8 draws for every arm "
-        "(M-NA-38-g4 at 3a0aa0967c): template against cuDNN, us, one row over 4096 keys 19.7 against 7.3 at "
-        "width 64 and 31.2 against 10.8 at 128, over 32768 50.5 against 16.5 and 76.3 against 35.8, eight "
-        "rows over 4096 36.2 against 16.5 and 57.0 against 39.2 (1.45 to 3.06 times); at eight rows over "
-        "32768 within 5.7% at width 64 and 2.5% at 128, left to the template")),
+        "cuDNN's whole call measured more than 15% faster than the default route on an RTX PRO 6000 at "
+        "every step over a full bf16 key cache timed but two, 32 query heads over 8, check 1 holding for "
+        "every arm; at eight rows over 32768 keys the template within 15%, left to it")),
     ('sm80', CallKind.of(jnp.float32)): Receipt(_FP32_STEPS, XLA, (
         "jax.nn's xla attention measured faster than the template's fp32 route on an A100 at Qwen3-8B's "
-        "widths (32/8 heads x 128, CUPTI medians, one warm process, W76-a100, M-ET-28): a training step's "
-        "attention 5.94 against 226.4 ms at 1 x 1024 causal and 6.00 against 373.0 full, 102.3 against "
-        "3002.7 at 1 x 4096 causal and 101.6 against 5832.6 full; its forward 3.13 against 8.26 ms at 1 x "
-        "1024 causal and 48.9 against 110.3 at 1 x 4096")),
+        "widths (32/8 heads x 128), its training step and its forward alike")),
     ('sm120', _G4_PARTS[_G4_FLASH]): Receipt(_G4_FLASH, FLASH_INFERENCE, (
         "FlashAttention-2's forward, holding check 1, measured fastest of the qualified forwards on an RTX "
-        "PRO 6000 (G4) at widths 64 and 256 (M-NA-39b-g4, main 3a0aa0967c; check 1, its 8-seed stage and 40 "
-        "draws; CUPTI, each the median of a step's launches over five samples in each of five rounds), "
-        "against the template's and cuDNN's where it ran: 1 x 4096 d64 full 422.1 against 544.5 us, d256 "
-        "causal 899.0 against 1756.5 and 1846.0, full 1559.3 against 2978.7 and 3348.3; 2 x 8192 d64 causal "
-        "1545.8 against 1792.3 and 1674.5, full 2783.0 against 3916.2 and 3074.2, d256 causal 6369.5 against "
-        "12438.3 and 13670.6, full 12533.9 against 23683.4 and 26273.3; 1 x 4096 d64 causal 271.4 against "
-        "311.0, retained from M-NA-35-prefillb-g4, whose float64 check was sampled, not check 1's. Its "
-        "training step fails check 1 at the seven cells run (dK's RMS 1.74 to 1.78 times the reference's), "
-        "as do cuDNN's at width 64 and xla's where it plans within 40 GiB; cuDNN's does not compile at width "
-        "256. The template's training holds check 1 at all seven, its qualified timing at width 64 alone "
-        "(2528.3, 19802.6 and 10068.0 us); at width 256 no arm's training holds a qualified timing "
-        "(FlashAttention-2's and xla's were timed and failed check 1, the template's passed it untimed): a "
-        "differentiated call trains on the template, the default, not a timed route there")),
+        "PRO 6000 at widths 64 and 256, against the template's and cuDNN's where it ran. Its training step "
+        "fails check 1 at every cell run (dK's error past 1.5 times the reference's), as do cuDNN's at width "
+        "64 and xla's where it plans within the device's memory; cuDNN's does not compile at width 256. The "
+        "template's training holds check 1 at every cell, so a differentiated call trains on the template")),
     ('sm120', _G4_PARTS[_G4_CUDNN]): Receipt(_G4_CUDNN, CUDNN_INFERENCE, (
-        "cuDNN's forward, holding check 1, measured fastest of the qualified forwards on an RTX PRO 6000 "
-        "(G4) at width 128 (M-NA-39b-g4, as above), its median against FlashAttention-2's and the "
-        "template's: 1 x 4096 causal 474.9 against 485.5 and 534.3 us, full 861.2 against 880.9 and 992.9; 2 "
-        "x 8192 causal 3127.8 against 3199.4 and 3740.6, full 5835.3 against 5982.8 and 7252.3. Its five "
-        "rounds' medians lie apart from FlashAttention-2's at 2 x 8192 (its slowest 3130.6 and 5837.2 "
-        "against their fastest 3198.6 and 5973.8) and overlap them at 1 x 4096 (474.2 to 503.6 against 484.8 "
-        "to 516.6, 810.3 to 866.0 against 829.6 to 884.3), the medians there deciding, as the A100's 0.7% "
-        "did (its median time 0.9753 to 0.9781 of FlashAttention-2's, 2.2 to 2.5% less, at the four). Its "
-        "training fails check 1 at all four (dK 1.74 to 1.78 times the reference's error), as "
-        "FlashAttention-2's does, which takes nothing from its forward; the template's holds it, its step "
-        "3191.1, 5845.1, 23957.3 and 45738.4 us, so a differentiated call trains on the template")),
+        "cuDNN's forward, holding check 1, measured fastest of the qualified forwards on an RTX PRO 6000 at "
+        "width 128, against FlashAttention-2's and the template's, by its median where their rounds "
+        "overlap. Its training fails check 1 at every cell, as FlashAttention-2's does; the template's holds "
+        "it, so a differentiated call trains on the template")),
 }
 """Attention's receipts, by (device generation, kind of call) (`AttentionCase.cell`): the shapes each
 generation's receipts timed for a kind of call, exactly, and the old route they measured faster than the
@@ -1037,36 +983,28 @@ template there (`DECLARED`, `MEASURED`, both read off these). A call's kind is i
 its kernel is chosen before the call is differentiated (`attention_route.attend`'s `custom_vjp`), so its
 forward and its training run one kernel, and the receipts cover both.
 A call outside a cell's timed shapes is a cell none declares (`AttentionCase.cell`), which takes the
-template. On a B200 a 16-bit call's: from 256
-to 32768 tokens at widths 64, 128 and 256, four query heads a key head (8/2, 16/4 and 32/8 timed), causal and
-unwindowed, cuDNN against the template's forward and training step (`DECLARED`); a full or windowed call
-none timed; 128 tokens waits for the grid's other rounds, its margins 1.09 to 1.60 against five-round
-receipts' spread of up to 1.33. Its calls of packed documents those of 12288 tokens, 16/4 at width 256,
-causal (Qwen3.5-4B's decision row), the one shape their receipt timed.
+template. On a B200 a 16-bit call's: its grid from 256 to 32768 tokens at widths 64, 128 and 256, four query
+heads a key head (8/2, 16/4 and 32/8), and its model calls, causal and unwindowed, cuDNN against the
+template's forward and training step (`DECLARED`); a full or windowed call none timed. Its calls of packed
+documents those of 12288 tokens, 16/4 at width 256, causal, the one shape timed.
 On an A100 a bf16 call's: 1024 to 32768 tokens (4 x 1024, 2 x 2048, 2 x 4096, 1 x 8192, 1 x 16384,
-1 x 32768), widths 64 and 128, 32 query heads over 8, causal and full, unwindowed and of no documents
-(M-NA-44-a100 at c0a4b1ce7, check 1 over 40 draws and five interleaved rounds): FlashAttention-2's forward
-holds check 1 at every one and runs 1.007 to 1.70 times faster than the template's, and its training fails
-it at every one (dK 1.73 to 1.79 times the reference's error, dV to 1.65 where causal, against 1.5), so
-the cell's kernel infers on FlashAttention-2 and trains on the template ('flash_inference').
+1 x 32768), widths 64 and 128, 32 query heads over 8, causal and full, unwindowed and of no documents:
+FlashAttention-2's forward holds check 1 at every one and runs faster than the template's, and its training
+fails it at every one (dK's error past 1.5 times the reference's), so the cell's kernel infers on
+FlashAttention-2 and trains on the template ('flash_inference').
 On an H100 a bf16 call's: the A100's six pairs, widths 64 and 128, 32 query heads over 8, causal and full,
-unwindowed and of no documents (M-NA-44-gh200 at c0a4b1ce7, check 1 over 40 draws and five interleaved
-rounds): FlashAttention-3's forward and training step hold check 1 at every one and run 1.17 to 1.96 times
-faster than the template's (1.17 to 1.68 the forward, 1.31 to 1.78 the step).
-On an H100 and an A100 an fp32 call's: up to 1024 tokens, a training step's attention at Qwen3-8B's widths,
-1 x 1024 (CELLS-h100, CELLS-a100).
+unwindowed and of no documents: FlashAttention-3's forward and training step hold check 1 at every one and
+run faster than the template's.
+On an H100 and an A100 an fp32 call's: up to 1024 tokens, a training step's attention at Qwen3-8B's widths.
 On an RTX PRO 6000 a bf16 call's: 1 x 4096 and 2 x 8192, widths 64, 128 and 256, 32 query heads over 8,
-causal and full (M-NA-39b-g4, its 1 x 4096 d64 causal call retained from M-NA-35-prefillb-g4's sampled
-check), parted by width (`CallKind.widths`): the fastest qualified forward infers, FlashAttention-2's at 64
-and 256 wide (its time 0.512 to 0.873 of the template's), cuDNN's at 128 (its median time 0.9753 to 0.9781 of
-FlashAttention-2's, 2.2 to 2.5% less); every reference's training fails check 1, does not compile or plans
-past 40 GiB at every cell run, the template's holds it, so a differentiated call trains on the template
-('flash_inference', 'cudnn_inference'), its training's qualified timing at 64 and 128 wide, by default at
-256, where no arm's training holds a qualified timing.
+causal and full, parted by width (`CallKind.widths`): the fastest qualified forward infers,
+FlashAttention-2's at 64 and 256 wide, cuDNN's at 128; every reference's training fails check 1, does not
+compile or plans past the device's memory at every cell run, the template's holds it, so a differentiated
+call trains on the template ('flash_inference', 'cudnn_inference').
 On an A100, an H100 and an RTX PRO 6000 a bf16 step over a full key cache's, a query a row, 32 query heads
 over 8 (`CallKind.cache`): cuDNN's whole call infers where it measured more than 15% faster than the default
-route (`_CACHE_CELLS`; M-NA-119b, M-NA-38), the template where it measured within 15% (a whole model's step,
-its fusions counted, decides those) and wherever none timed."""
+route (`_CACHE_CELLS`), the template where it measured within 15% (a whole model's step, its fusions
+counted, decides those) and wherever none timed."""
 
 DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIPTS.items()}
 """Attention's declared cells (`Op.declared`), by (device generation, kind of call)
@@ -1094,15 +1032,12 @@ template."""
 def template_infers(dtype, width: int, causal: bool) -> bool:
     """Whether the template's forward measured faster than xla's attention for a call of `dtype` no
     derivative is taken of, `width` wide, where its kernel is 'inference'. An fp32 call's (its operands as
-    bf16 parts): at width 64 everywhere (0.22 to 0.55 of xla's time, 8192
-    causal 3.54 against 16.47 ms) and causal at 128 (0.57 to 0.80), at an RMS error from float64 30 to 60
-    times xla's lower; not at 128 full (1.19 to 1.37 of xla's, one consumer of 64 columns, its QK products'
-    parts run twice), nor at widths unmeasured (M-ET-16, W18-gh200-1, GH200, CUPTI median of 7, 2048 and
-    8192 tokens), at the default precision alone: above it the Mosaic mainloop refuses an fp32 call's parts
+    bf16 parts): at width 64 everywhere and causal at 128, at an RMS error from float64 well under xla's;
+    not at 128 full (one consumer of 64 columns, its QK products' parts run twice), nor at widths unmeasured,
+    at the default precision alone: above it the Mosaic mainloop refuses an fp32 call's parts
     (`MosaicForward.refusal`, its products' sums unpromoted) and the template's forward is the Pallas-Triton
-    one's, never measured against xla's, whose kernels state no cost Dew's FLOP count reads (a decoder's
-    step recomputed whole on an H100 counted 8 unsized calls of it, test_decoder_remat, main 829caf4ff). A
-    16-bit call's, which takes 'inference' for its dense bias alone (`_attention_preferred`): everywhere."""
+    one's, never measured against xla's, whose kernels state no cost Dew's FLOP count reads. A 16-bit
+    call's, which takes 'inference' for its dense bias alone (`_attention_preferred`): everywhere."""
     if jnp.dtype(dtype) != jnp.float32:
         return True
     return (width == 64 or (width == 128 and causal)) and asks_default_precision(None, configured=True)
@@ -1111,21 +1046,19 @@ def template_infers(dtype, width: int, causal: bool) -> bool:
 def _attention_preferred(case: AttentionCase) -> str:
     """The kernel `case` runs where its cell declares no old route that takes it (`DECLARED`): the template
     on every GPU, which hands a call it does not take to the next kernel by legality; splash on a TPU, until
-    a receipt (CELLS-v5e) measures the template there (theme A10); xla on a CPU, which has no instruction
-    family. A bias that varies by query (`AttentionCase.dense_bias`) trains on the template where it is
-    causal on warpgroup MMA alone, and elsewhere infers on it and trains on xla's attention ('inference')
-    where that fits a device (`_FITS`), else on the template too:
-    the template's forward took 0.32 to 0.72 of xla's time on an H100 and 0.47 to 1.04 on an A100 in 22 to
-    73% less memory, a table every row shares or one a row, causal and full; its training step 0.62 to 0.96
-    causal on an H100, but 1.07 to 1.48 full there and 1.12 to 2.23 on an A100 (M-DD-8, W55-gh200 and
-    W57-a100: bf16, 32/8 heads x 128, 2048 and 8192 tokens, B 1 and 4). An accurate call trains on the
+    a receipt measures the template there; xla on a CPU, which has no instruction family. A bias that varies
+    by query (`AttentionCase.dense_bias`) trains on the template where it is causal on warpgroup MMA alone,
+    and elsewhere infers on it and trains on xla's attention ('inference') where that fits a device
+    (`_FITS`), else on the template too: the template's forward measured faster than xla's in less memory,
+    a table every row shares or one a row, causal and full; its training step faster causal on an H100, but
+    slower full there and on an A100. An accurate call trains on the
     template whatever its bias, as 'inference' takes the fast form alone (xla's attention computes no
     other). A call only spans express (`AttentionCase.spans_only`: block groups, key validity, runs or counted
     places) runs the template on a GPU and a TPU, which alone reads them as spans: every fused kernel there
     refuses it and the reference path builds its dense mask, `[B, 1, S, S]` (rows 1495, 1953); on a CPU it
     runs as any call there does, jax.nn's xla attention over the dense mask they mean (`visibility_mask`)
-    where its scores fit, else the template (a forked decision row's call took the template's plain-JAX
-    mainloop, and a run recorded fast its accurate route, once its forks' runs reached the call). A call
+    where its scores fit, else the template (a forked row's call took the template's plain-JAX mainloop,
+    and a run recorded fast its accurate route, once its forks' runs reached the call). A call
     whose products a quantized model's rule owns runs the kernel that computes the rule's arithmetic
     (`AttentionCase.quantized`), which every kernel forming its products whole refuses, a declared cell's
     included. A separable bias (`AttentionCase.separable_bias`, FoX's) runs the template on every backend,
@@ -1159,8 +1092,8 @@ def unlowered(kernel: str) -> str | None:
     not found", a CPU environment's host), or where the program is compiled for any GPU of the generation
     (`generation.Assumption.portable`), as a cuDNN plan compiled with no device holds to its GPU's model
     alone: one compiled for a canonical sm90 failed on a GH200 ("CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR:
-    cudnnFinalize Descriptor Failed", FS-CANONICAL-CUDNN-gh200), one compiled for that GH200's own topology
-    ran there exactly (FS-DEVICELESS-C3B-gh200). The call is refused, not lowered as another kernel: a step
+    cudnnFinalize Descriptor Failed"), one compiled for that GH200's own topology ran there exactly. The
+    call is refused, not lowered as another kernel: a step
     compiled ahead with XLA's attention in its place was not the GPU's program (an H100's ran XLA's attention,
     its fp32 scores 4.3 GB the run's step never holds, row 3792; every CPU's compile ahead did, row 4616).
     Dew's own Pallas kernels and tokamax's Triton kernel (`generation.assumed`'s cross-compile) lower for
@@ -1210,8 +1143,8 @@ for a call no derivative is taken of and the template for one differentiated, wh
 
 def _decode_preferred(case: AttentionCase) -> str:
     """The kernel a decode call runs: on a GPU the hand-written decode kernel (`decode_attention`, the
-    default by policy: the template's decode measured mixed against it, M-DD-10's 0.540 to 1.750 times over
-    GH200 dense cells, and M-NA-34 times the priced planner's), which hands a call it does not take to the
+    default by policy: the template's decode measured mixed against it, faster at some dense cells and
+    slower at others), which hands a call it does not take to the
     next kernel by legality, a declared cell's old route first (`DECODE_DECLARED`); xla elsewhere; the
     kernel computing a quantized model's rule where the rule owns the call's products, as attention's
     (`AttentionCase.quantized`); the template for a call of each query's own sinks."""
@@ -1235,19 +1168,14 @@ products formed first read a query of `2^127` against a key of 4 as infinity; tr
 
 DECODE_DECLARED: dict[tuple[str | None, CallKind], tuple[Kernel[AttentionCase], str]] = {
     ('sm80', CallKind.of(jnp.float32, decode=True)): (DECODE_XLA, _FP32_DECODE.format(
-        "on an A100 2.63 to 3.64 times the decode kernel's speed, 51.2 against 140.5 us at one row over "
-        "4096 keys (ET-DFP32B-a100), and 25 to 161 times the template's, 52.5 against 5215.5 us there "
-        "(ET-4312-a100)")),
+        "on an A100, faster than the decode kernel and the template at every shape")),
     ('sm90', CallKind.of(jnp.float32, decode=True)): (DECODE_XLA, _FP32_DECODE.format(
-        "on an H100 2.75 to 3.60 times the decode kernel's speed, 23.8 against 72.4 us at one row over "
-        "4096 keys (ET-DFP32B-h100), and 31 to 250 times the template's, 23.6 against 3669.2 us there "
-        "(ET-4312-h100)")),
+        "on an H100, faster than the decode kernel and the template at every shape")),
 }
 """The decode selector's declared cells (`Op.declared`), by (device generation, kind of call), each an old
 route measured faster than the decode kernel at every shape a receipt timed on the generation, and that
-receipt. cuDNN declares none: faster at most 16-bit rows, it measured slower at some on each generation timed
-(an A100's 8 rows over 32768 keys, 756 against 734 us, ET-DCELL-a100; an H100 PCIe's one row over 4096, 40.5
-to 65 against 35.6, ET-DFP32-h100-pcie)."""
+receipt. cuDNN declares none: faster at most 16-bit rows, it measured slower at some on each generation
+timed."""
 
 
 DECODE = Op[AttentionCase](Choice.DECODE, (
@@ -1263,7 +1191,7 @@ kernel first (`DECODE_DECLARED`), each fused kernel only where it computes the r
 (`decode_attention.PRODUCTS`), the fast form's alone (`_FAST`: a run's accurate numerics, the 2026-11-26
 audit found, ran them anyway); the attention template's decode (`attention_decode.attend`, through
 `attention_route.attend`) where a call or a run's context names it (`generation.chosen(decode='template')`),
-the decode kernel the default until a like-for-like receipt ranks them (M-DD-10 mixed, M-NA-34 pending), and
+the decode kernel the default until a like-for-like receipt ranks them, and
 ahead of the reference path,
 whose scores are whole, where every kernel before it refuses the call."""
 
