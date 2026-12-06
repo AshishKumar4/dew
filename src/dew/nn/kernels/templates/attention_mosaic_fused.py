@@ -277,7 +277,7 @@ def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int,
                                         else (consumers, rows, stage_width), jnp.float32)] if held else []
     stage = staging[0] if staging else family.staged_memory((consumers, rows, stage_width), jnp.float32)
     kv_swizzles = transposed_swizzles(config, "keys", "values")
-    staged_swizzle = swizzling.UNSWIZZLED if family.relay_bytes(block_q, block_k) else None
+    staged_swizzle = swizzling.UNSWIZZLED if family.relay_shape(block_q, block_k) else None
     keys = ((consumers, block_k), kv_swizzles.get("keys"))
     # A consumer's weights and score cotangents (fp16's two parts each), or where its program shares dQ its
     # weights alone, beside the cotangents' one tile.

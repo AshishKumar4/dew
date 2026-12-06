@@ -88,7 +88,7 @@ def _dq_allocations(family: mosaic.Family, config: BackwardTiles, width: int, va
     scopes after its walks: its consumers' query and output-cotangent stages, their dQ output stage (fp32,
     its share of the config's `columns`; after the walks, in their slots, where the family scopes them apart,
     `stages_after_walks`) and their rows' stage, the two loads' barriers, each consumer's relay tile where
-    its score cotangents reach dQ's product through shared memory (`Family.relay_bytes`, `_relayed`), and its
+    its score cotangents reach dQ's product through shared memory (`Family.relay_shape`, `_relayed`), and its
     key and value streams in `stages` slots (`Family.streams`), beside them the streams of the score hook's
     parameters that ride them (`params`, each its `Kind` and dtype: `score_streams`), staged plain."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k

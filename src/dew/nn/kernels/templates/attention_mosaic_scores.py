@@ -16,12 +16,7 @@ from jax.extend import core as jax_core
 
 from dew.nn import programs
 from dew.nn.kernels import tuning
-from dew.nn.kernels.templates import (
-    attention_algebra as algebra,
-    attention_gradient as gradient,
-    mosaic,
-    swizzling,
-)
+from dew.nn.kernels.templates import attention_algebra as algebra, attention_gradient as gradient, mosaic
 from dew.nn.kernels.templates.attention import DQ_GRADS, Draw, Kind, by_power
 from dew.nn.kernels.templates.attention_backward_algebra import (
     derived_cotangents,
@@ -144,10 +139,9 @@ class _Backward:
 def _relay_tiles(family: mosaic.Family, consumers: int, rows: int, depth: int, dtype) -> list:
     """A backward launch's relay tiles, one a consumer, where its register left operands of `rows` x `depth`
     (its score cotangents and weights, a step's accumulators) cross warps on their way to a product's layout
-    (`Family.relay_bytes`: a family arranged by fewer rows than a role's, `bundle_of`); none elsewhere."""
-    if not family.relay_bytes(rows, depth):
-        return []
-    return [family.staged_memory((consumers, rows, depth), dtype, swizzling.UNSWIZZLED)]
+    (`Family.relay_shape`: a family arranged by fewer rows than a role's, `bundle_of`); none elsewhere."""
+    shape = family.relay_shape(rows, depth)
+    return [family.staged_memory((consumers, *shape), dtype, family.relay_swizzle)] if shape else []
 
 
 def _relayed(walk: _Backward, relay: list, index) -> _Backward:

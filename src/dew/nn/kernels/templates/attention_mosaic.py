@@ -74,6 +74,7 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     _priced,
     _query_walk,
     _role_rows,
+    cheapest,
 )
 from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, dq_halves
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations
@@ -849,9 +850,10 @@ class MosaicForward(_Mainloop[Tiles]):
         which traces none) prices, and chooses, as its live call does. A heuristic proxy of the live call's
         price, not that price less a common cost: a score hook's work scales with each candidate's entries
         alike, but its absence can change the surrogate's own schedule (an output hook's rewalk in place, a
-        transcendental hook's approximate math). None with `issued` where `target` states no issue
-        interval: its walk's latency unpriced, its price its bytes' alone, level over every slice count (a
-        G4's decode planned 2 slices, 16 of its 188 multiprocessors, 281 of a step's 288 us,
+        transcendental hook's approximate math). A call of spans prices as its full call of the same shapes,
+        as the backward's does (`MosaicBackward.price_config`). None with `issued` where `target` states no
+        issue interval: its walk's latency unpriced, its price its bytes' alone, level over every slice count
+        (a G4's decode planned 2 slices, 16 of its 188 multiprocessors, 281 of a step's 288 us,
         M-NA-35-decodec-g4)."""
         multiprocessor = target.architecture.multiprocessor
         if issued and (multiprocessor is None or multiprocessor.issue_interval is None):
@@ -864,7 +866,8 @@ class MosaicForward(_Mainloop[Tiles]):
         identity = report._identity(self, ba, target)
         hookless = dataclasses.replace(
             self, **dict.fromkeys(self.HOOKS), score_kinds=(), score_dtypes=(), score_reduces=False,
-            output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(), query_widths=())
+            output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(), query_widths=(),
+            **({"form": "full"} if self.form == "spans" else {}))
 
         proxy = dataclasses.replace(config, mode=None) if config.mode is not None else config
 
@@ -914,14 +917,13 @@ class MosaicForward(_Mainloop[Tiles]):
             return candidates[0]
         launch = launch or (lambda config: self._launchable(ba, config, target))
         facts = _priced(target)
-        prices: dict[Tiles, tuple[float, int]] = {}
-        for config in candidates:
+
+        def priced(config: Tiles) -> tuple[float, int] | None:
             full = launch(config) or config
             price = self.price_config(ba, full, facts)
-            if price is None:
-                return candidates[0]
-            prices[config] = (price, -min(self.resident(ba, full, facts), 2))
-        return min(candidates, key=prices.__getitem__)
+            return None if price is None else (price, -min(self.resident(ba, full, facts), 2))
+
+        return cheapest(candidates, priced)
 
     def _columns_help(self, ba: tokamax.BoundArguments, config: Tiles,
                       target: targets.GpuTarget) -> bool:
@@ -2005,15 +2007,14 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         rate prices (an H100's two launches at 128 x 64 one consumer, model 331 at a budget of 248: its dQ
         took 248 registers and 696 bytes of stack, refused, where the fused one certified). Part of the
         launch's derivation, which a start after reads whole from the tuning store (`base._kept_derivation`,
-        row 15490); one whose launches the model cannot count (`price_config`'s None) priced whole by
-        nothing; the first where one alone is legal or the target holds no rates."""
+        row 15490); one whose launches the model cannot count (`price_config`'s None) after every priced one
+        (`cheapest`); the first where one alone is legal or the target holds no rates."""
         if len(candidates) <= 1 or not target.multiprocessors or not cost.rates(target, device=False).tensor:
             return candidates[0]
         facts = _priced(target)
         # A price is (unpriced, seconds): a candidate priced whole before any that is not, then the faster;
-        # at the generation's facts of the target's size (`_priced`).
-        prices = [self.price_config(ba, config, facts) or (True, math.inf) for config in candidates]
-        return min(zip(prices, range(len(candidates)), candidates, strict=True))[2]
+        # at the generation's facts of the target's size (`_priced`); one it cannot count after both.
+        return cheapest(candidates, lambda config: self.price_config(ba, config, facts))
 
     def price_config(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
                      ) -> tuple[bool, float] | None:
@@ -2027,7 +2028,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         is in effect where it is asked. As its hookless call (its hook fields none): a hook a choice prices
         takes no parameters, its work the same a score in either form, and a launch keyed by its hooks'
         fingerprints (`KernelOp.keyed`, which traces none) prices as its live call does; one whose hook takes
-        parameters (which holds no fused launch, so no choice) None."""
+        parameters (which holds no fused launch, so no choice) None. A call of spans (block groups, runs,
+        windows: each query's interval its data) prices as its full call of the same shapes: its walks' trips
+        are data the emission cannot count, and a candidate's work scales with the tiles both walk alike, so
+        the full call ranks them as the call does, where unpriced the derivation would take its first
+        candidate by its place in the list (`cheapest`)."""
         if ba.arguments["score_params"]:
             return None
         names = ("query", "key", "value", "dout", "start", "end", "query_ids", "key_ids", "score_params",
@@ -2035,7 +2040,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         operands = tuple(tuning.shapes(ba.arguments[name]) for name in names)
         identity = report._identity(self, ba, target)
 
-        hookless = dataclasses.replace(self, **dict.fromkeys(self.HOOKS))
+        hookless = dataclasses.replace(self, **dict.fromkeys(self.HOOKS),
+                                       **({"form": "full"} if self.form == "spans" else {}))
 
         def priced(*args):
             return hookless._fwd(*args, interpret=False, config=config)[0]

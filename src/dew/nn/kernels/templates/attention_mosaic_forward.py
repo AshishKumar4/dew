@@ -363,7 +363,8 @@ def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_
         scoped.append(family.staged_memory((consumers, block_k, value_width), dtype))
     if relays(family, tiles, peaks=peaks):
         # The weights' way to the values' product where the family's warps split them (`Family.relaying`).
-        scoped.append(family.staged_memory((consumers, block_q, block_k), dtype, swizzling.UNSWIZZLED))
+        scoped.append(family.staged_memory((consumers, *family.relay_shape(block_q, block_k)), dtype,
+                                           family.relay_swizzle))
     scoped += [family.load_barriers(consumers * parts),
                turn_barriers(family, tiles, deferred=deferred, interpret=interpret)]
     if decides:
@@ -412,9 +413,9 @@ def paged_reads(table: jax.Array, page: int, block_k: int) -> tuple[jax.Array, i
 
 def relays(family: mosaic.Family, tiles: Tiles, *, peaks: bool = False) -> bool:
     """Whether a forward launch's weights `[block_q, block_k]`, the logits' accumulator, reach the values'
-    product through shared memory (`Family.relay_bytes`): a decode step's 16-row mma.sync tile, its warps
+    product through shared memory (`Family.relay_shape`): a decode step's 16-row mma.sync tile, its warps
     along the keys (`attention_mosaic_program.few_rows`); a peak walk takes no values' product."""
-    return not peaks and family.relay_bytes(tiles.block_q, tiles.block_k) > 0
+    return not peaks and bool(family.relay_shape(tiles.block_q, tiles.block_k))
 
 
 def _plain_walk(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,

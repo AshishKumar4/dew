@@ -604,7 +604,7 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
 
     relay: Any = dataclasses.field(default=None, compare=False)
     """A consumer's shared-memory tile its register left operands relay through where its warps split their
-    columns (`relaying`, `relay_bytes`)."""
+    columns (`relaying`, `relay_shape`)."""
 
     def published(self) -> None:
         """Nothing to publish: its products read shared memory through ldmatrix, the warpgroup's own loads,
@@ -853,11 +853,11 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         if not isinstance(lhs, jax.Array):
             return plgpu.load(lhs, layout=self.lhs, optimized=self.rows_loaded)
         value = lhs.astype(self.dtype)
-        if self.relay is None or not self.relay_bytes(*value.shape):
+        if self.relay is None or not self.relay_shape(*value.shape):
             # Unbound, the cast is Mosaic's own, which crosses warps only where its layouts allow.
             return plgpu.layout_cast(value, self.lhs)
-        # A plain tile, read element-wise: a warp's replicated rows (one or two row warps) take no ldmatrix
-        # free of bank conflicts from it, and a swizzled one takes no store of the accumulator's layout.
+        # Unswizzled, a swizzled tile taking no store of the accumulator's layout; tiled in 16-byte rows
+        # (`relay_swizzle`), so the stores' lanes and ldmatrix's eight rows fall on distinct banks.
         tile = self.relay.at[:value.shape[0], :value.shape[1]]
         plgpu.store(tile, value, optimized=False)
         mosaic.synced(interpret=False)
@@ -871,12 +871,19 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         # operand alike; fewer split the accumulator's columns among warps.
         return self.m_warps == 4
 
-    def relay_bytes(self, rows: int, depth: int) -> int:
+    relay_swizzle: ClassVar[int] = 16
+    """Its relay tile in tiles of 8 rows of 16 bytes, each 128 contiguous bytes (`swizzling.staged` at 16
+    bytes: tiled, no permutation): one store of the accumulator's layout (eight rows of four lanes' 32 bits)
+    and one of ldmatrix's eight-row matrices each fill or read one tile, every bank once, where a plain tile's
+    row stride put the stores 4 and ldmatrix's rows 16 to a bank (an A100 backward's dQ and dK/dV relays). A
+    padded plain row does not lower: Mosaic GPU's ldmatrix takes strides its 32-element tile divides."""
+
+    def relay_shape(self, rows: int, depth: int) -> tuple[int, ...]:
         # No register cast crosses the warps a row's columns are split among.
-        return 0 if self.rows_whole else rows * depth * self.dtype.itemsize
+        return () if self.rows_whole else (rows, depth)
 
     def relaying(self, tile) -> Self:
-        # A plain tile (`swizzling.plain`).
+        # A tile of `relay_shape` staged at `relay_swizzle`.
         return dataclasses.replace(self, relay=tile)
 
     @property

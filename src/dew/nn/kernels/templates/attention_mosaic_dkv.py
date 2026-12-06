@@ -84,7 +84,7 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     where its logits' queries are staged (`BackwardTiles.staged_logits`) one slot's of them and their two
     turns; where a score hook's tile parameter is `tiled`, each consumer's stage for its tile gradients'
     stores (`Family.stored`); each consumer's relay tile where its weights and score cotangents reach dV's
-    and dK's products through shared memory (`Family.relay_bytes`, `_relayed`); and its query and
+    and dK's products through shared memory (`Family.relay_shape`, `_relayed`); and its query and
     output-cotangent streams, and its logits' queries' unless staged, in `stages` slots (`Family.streams`). On
     a layout whose
     consumers feed their rings (`split_queries`) the consumers share one key block, held once, and each takes
@@ -767,7 +767,7 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
         q_ref, k_ref, v_ref, do_ref, *stat_refs = inputs
         k_smem, v_smem, out_smem, dv_smem, rows_smem, k_loaded, v_loaded, *rest = held
         relay, tile_stage, fused_stages, logits_stages = _held_stages(
-            rest, relayed=family.relay_bytes(block_k, count) > 0, tiled=tiled,
+            rest, relayed=bool(family.relay_shape(block_k, count)), tiled=tiled,
             fused=(4 if placing else 2) if walk.fused else 0)
         row, head = family.program_index("batch"), family.program_index("heads")
         named = {"queries": q_ref, "douts": do_ref, **({} if l_ref is None else {"logits": l_ref})}
