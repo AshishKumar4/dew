@@ -12,7 +12,7 @@ import json
 import os
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -44,13 +44,17 @@ class Pull:
 
 class LocalHub:
     """`repos` (a repo id to its files, by repo-relative name) served on the loopback while the hub is
-    entered, each repo at the commit its files hash to (`commit`), and `pulls` (a repo id to its open pull
-    requests by number), each at its own commit (`pull_commit`)."""
+    entered, each repo at the commit its files hash to (`commit`); `pulls` (a repo id to its open pull
+    requests by number), each at its own commit (`pull_commit`); and `earlier` (a repo id to the files it
+    held before), each served at the commit those files hash to where a revision names it: a branch moved
+    past them, whose earlier commits the Hub keeps."""
 
     def __init__(self, repos: Mapping[str, Mapping[str, Path]],
-                 pulls: Mapping[str, Mapping[int, Pull]] | None = None):
+                 pulls: Mapping[str, Mapping[int, Pull]] | None = None,
+                 earlier: Mapping[str, Sequence[Mapping[str, Path]]] | None = None):
         self.repos = {repo: dict(files) for repo, files in repos.items()}
         self.pulls = {repo: dict(held) for repo, held in (pulls or {}).items()}
+        self.earlier = {repo: [dict(files) for files in held] for repo, held in (earlier or {}).items()}
         self.served: list[Served] = []
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(self))
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -78,11 +82,14 @@ class LocalHub:
         return _hashed(self.pulls[repo][num].files, self.commit(repo))
 
     def at(self, repo: str, revision: str | None) -> tuple[Mapping[str, Path], str]:
-        """`repo`'s files and commit at `revision`: a pull request's at its ref or its commit, else the
-        repo's own, whatever else the revision names."""
+        """`repo`'s files and commit at `revision`: a pull request's at its ref or its commit, an earlier
+        commit's at its commit, else the repo's own, whatever else the revision names."""
         for num in self.pulls.get(repo, {}):
             if revision in (f"refs/pr/{num}", self.pull_commit(repo, num)):
                 return self.pulls[repo][num].files, self.pull_commit(repo, num)
+        for files in self.earlier.get(repo, ()):
+            if revision == _hashed(files):
+                return files, revision
         return self.repos[repo], self.commit(repo)
 
     def sent(self, repo: str, file: str) -> list[Served]:

@@ -1216,6 +1216,19 @@ def held_place(run: str, files: Mapping[str, str]) -> epath.Path:
     return epath.Path(run) / HELD_TOKENIZERS / files_digest(files)
 
 
+def held_files(run: str, files: Mapping[str, str]) -> tuple[epath.Path, ...]:
+    """The files of the copy the run in `run` holds of the source whose files hash to `files` (`held_place`),
+    its `HELD_FILES` last, as a release of the run carries them; none where it holds no copy. A path out of
+    its directory, or a file a link takes out of it, is refused (`confined_files`, `_unlinked`), as
+    `held_copy` refuses it: a run is outside input."""
+    place = held_place(run, files)
+    if not (place / HELD_FILES).exists():
+        return ()
+    confined = confined_files(files)
+    _unlinked(place, confined)
+    return (*(place / path for path in confined), place / HELD_FILES)
+
+
 def cached_tokenizer(source: epath.Path, files: Mapping[str, str], *, named: str | None = None) -> str:
     """The tokenizer whose `files` stand in `source` (a run's held copy, a local directory or a bucket's,
     or a tokenizer object's saved files) as a directory of this host's cache (`dew._builds.dew_cache_dir`)

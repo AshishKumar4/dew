@@ -382,9 +382,9 @@ class LMRunConfig(DecoderRunConfig):
 
         if self.pretrained is None:
             return super().pinned()
-        if (own := self.resumed_own()) is not None:
-            # A resume rebuilds from its own step, its source read nowhere, pinned as its record names it.
-            return super().pinned().pinned_as_resumed(own, "source.step", "pretrained")
+        if (resumed := self.resumed_run()) is not None:
+            # A resume's source pinned as its record names it, its source read nowhere.
+            return super().pinned().pinned_as_resumed(resumed, "source.step", "pretrained")
         run = super().pinned().with_pinned_run(self.pretrained)
         pretrained = pinned_source(self.pretrained)
         return run if pretrained == self.pretrained else dataclasses.replace(run, pretrained=pretrained)

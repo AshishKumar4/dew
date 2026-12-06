@@ -1382,6 +1382,23 @@ class RunConfig:
         lora = None if self.lora is None else self.lora.resolved()
         return self if lora == self.lora else dataclasses.replace(self, lora=lora)
 
+    def resumed_run(self) -> str | None:
+        """The directory of this run where it resumes a step of its own (a named run its `resume` lets
+        continue, whose directory holds a step its trainer restores, `Checkpoints.latest`, local tier or
+        persistent), whatever that step declares, and whose record states it (`RUN_FILE`); None where it
+        starts afresh or no record states it. Its source pins are its record's then (`pinned_as_resumed`), its
+        model its step's where the step declares one (`resumed_own`; row 15536: a step declaring none had its
+        source pins resolved afresh, and a moved branch refused the resume)."""
+        trainer = self.trainer
+        if trainer.name is None or trainer.resume == "never":
+            return None
+        directory = trainer.directory(trainer.name)
+        # A run its record does not state (one trained from Python, no `RUN_FILE`) pins as it starts.
+        if not (epath.Path(directory) / RUN_FILE).exists():
+            return None
+        with trainer.checkpoints(trainer.name) as checkpoints:
+            return None if checkpoints.latest is None else directory
+
     def resumed_own(self) -> "ResumedStep | None":
         """The step of its own this run resumes from, where it resumes one (a named run its `resume` lets
         continue, whose directory holds a step its trainer restores), read through its trainer's own
@@ -1399,17 +1416,16 @@ class RunConfig:
         with trainer.checkpoints(trainer.name) as checkpoints:
             return ResumedStep.of(checkpoints, trainer.directory(trainer.name))
 
-    def pinned_as_resumed(self, own: "ResumedStep", *paths: str) -> Self:
-        """This run resuming its own step (`own`, `resumed_own`) with each source pin at `paths` it leaves to
-        resolve as the run's record resolved it at its start, which no read of its source repeats (row
-        15383): a step it names by a selection (`latest`, `best`), a revision it leaves unset or names by a
-        branch or a tag (`main`, row 15514), a source it names under such a revision. A pin it states
+    def pinned_as_resumed(self, directory: str, *paths: str) -> Self:
+        """This run resuming its own step in `directory` (`resumed_run`) with each source pin at `paths` it
+        leaves to resolve as the run's record resolved it at its start, which no read of its source repeats
+        (row 15383): a step it names by a selection (`latest`, `best`), a revision it leaves unset or names by
+        a branch or a tag (`main`, row 15514), a source it names under such a revision. A pin it states
         otherwise, a commit, stays, for its resume to refuse where it is not the recorded one
         (`check_resume`)."""
         # The pins as its record holds them, read off the record alone: a run its record does not rebuild
         # whole (a validation built in Python) resumes all the same, or is refused by its resume as it is
         # (`PlanOrderChanged`, row 15434).
-        directory = own.run.directory
         recorded = earlier_run(json.loads((epath.Path(directory) / RUN_FILE).read_text()))["fields"]
         if not isinstance(recorded, dict):
             raise ValueError(f"{directory}'s {RUN_FILE} records no run's fields, which its resume reads")
