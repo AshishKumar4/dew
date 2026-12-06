@@ -334,9 +334,16 @@ def _attributed(rows: list, step: str, steps: int, ops: dict[str, HloInstruction
         part, direction, kind = part_of(f"{name} {source}"), direction_of(name), kind_of(row, ops)
         known = (ops or {}).get(str(row.get("hlo_op_name") or ""))
         if not name and known is not None and known.traced:
-            # A multi-output fusion carries no name of its own; its ops say what it computes.
+            # A multi-output fusion carries no name of its own, nor a row the timeline gave; its ops say
+            # what it computes, and where, the first traced in Dew's own source naming it.
             part = by_majority([part_of(each) for each in known.traced], "other")
             direction = by_majority([direction_of(each) for each in known.traced], "neither")
+            # Its parts as its metadata held them (`Traced`); the report's own frame stands only where the
+            # chosen op states none.
+            traced = sorted(known.traced)
+            chosen = next((each for each in traced if "/dew/" in each.frame), traced[0])
+            name = chosen.op_name
+            source = chosen.frame.split("/src/")[-1] if chosen.frame else source
         if known is not None and any(re.search(dict(PARTS)["optimizer"], each) for each in known.reads):
             # An update is named by its root, the parameter it writes narrowed for the next step's
             # compute (training/narrow.py); the optimizer state it reads says what it is.

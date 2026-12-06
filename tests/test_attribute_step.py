@@ -182,6 +182,27 @@ def test_a_nameless_fusion_is_attributed_by_the_ops_it_fuses(tmp_path):
                                        NAMELESS))
     assert time["by_part_kind_ms"] == {"norm": {"reduce": 2.0}}
     assert time["by_part_ms"] == {"norm": {"backward": 2.0}}
+    # Its name and source its fused ops', so the op is found in the model's code from the split alone.
+    [record] = time["top_ops"]
+    assert "layers_3/input_layernorm" in record["framework"], record
+    assert record["source"] == "dew/nn/attention.py:292", record
+
+
+def test_a_nameless_fusions_name_and_frame_are_one_fused_ops_together(tmp_path):
+    """The name and frame a nameless fusion is reported by are one of its fused ops' together, whatever
+    frame XProf's row states beside them (another op's), each whole where it holds a space."""
+    fusion = ("%input_reduce_fusion.4 = (f32[8,3072]{1,0}, f32[8,3072,1024]{2,1,0}) "
+              "fusion(f32[8,3072,1024]{2,1,0} %p0)")
+    elsewhere = "<div class='source-info' title='/root/dew/src/dew/nn/mlp.py:7'>mlp.py:7</div>"
+    captured(tmp_path, [("15", "input fusion", "input_reduce_fusion.4", fusion, "", "1", 2000.0,
+                         elsewhere)], 311869.0)
+    spaced = NAMELESS.replace("input_layernorm/", "gate mixer/").replace("/root/dew/",
+                                                                         "/root/my project/dew/")
+    time = attributed(tmp_path, dumped(tmp_path, "module_0015.jit_step.sm_8.0_gpu_after_optimizations.txt",
+                                       spaced))
+    [record] = time["top_ops"]
+    assert record["framework"].endswith("layers_3/gate mixer/mul"), record
+    assert record["source"] == "dew/nn/attention.py:292", record
 
 
 UPDATE = "\n".join([

@@ -18,7 +18,6 @@ import importlib.util
 import json
 import math
 import re
-import sys
 import threading
 import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
@@ -292,6 +291,21 @@ class _Convolution:
     groups: int
 
 
+class Traced(str):
+    """An instruction's traced name as text, `op_name source_file:line` (the op name alone where its
+    metadata states no source), with its parts as its metadata held them: `op_name` and `frame`
+    (`source_file:line`, empty for none), which the text, either part of which may hold a space, cannot
+    give back."""
+
+    op_name: str
+    frame: str
+
+    def __new__(cls, op_name: str, frame: str):
+        text = super().__new__(cls, f"{op_name} {frame}" if frame else op_name)
+        text.op_name, text.frame = op_name, frame
+        return text
+
+
 @dataclass(frozen=True)
 class _Instruction:
     """The parts of one HLO instruction the counts read, as XLA's schema states them
@@ -324,8 +338,8 @@ class _Instruction:
     """Whether it recomputes the forward: JAX's remat names its recomputation
     `rematted_computation`, and XLA's own rematerialization clones an
     instruction as `<name>.remat`."""
-    traced: tuple[str, ...] = ()
-    """Its metadata's `op_name source_file:line`, interned: a module repeats
+    traced: tuple[Traced, ...] = ()
+    """Its metadata's `op_name source_file:line` (`Traced`), one a distinct metadata: a module repeats
     each a great many times."""
     buffers: tuple[int, ...] = ()
     """A collective's or a custom call's result, each array's bytes (`_arrays`); empty for any other op."""
@@ -388,6 +402,7 @@ def _read(source: str | Iterable[str] | jax.stages.Compiled, *, described: bool 
     count)."""
     module = hlo_module(source)
     computations: dict[str, _Computation] = {}
+    names: dict[tuple[str, str], Traced] = {}
     entry = None
     if module is None:
         return computations, entry
@@ -406,8 +421,9 @@ def _read(source: str | Iterable[str] | jax.stages.Compiled, *, described: bool 
         computation.shapes[read.name] = dims
         computation.elements[read.name] = element
         metadata = proto.metadata
-        traced = ((sys.intern(f"{metadata.op_name} {metadata.source_file}:{metadata.source_line}"
-                              if metadata.source_file else metadata.op_name),)
+        # One `Traced` a distinct metadata: a module repeats each a great many times.
+        frame = f"{metadata.source_file}:{metadata.source_line}" if metadata.source_file else ""
+        traced = ((names.setdefault((metadata.op_name, frame), Traced(metadata.op_name, frame)),)
                   if described and metadata.op_name else ())
         configured = described or read.opcode in ('custom-call', 'while')
         convolution = None
@@ -618,8 +634,8 @@ class HloInstruction:
     fused: frozenset[str]
     """The ops of the computations it calls, theirs included: a fusion's body."""
     recomputed: bool
-    traced: frozenset[str]
-    """Where JAX traced it and what it fused: `op_name source_file:line` of
+    traced: frozenset[Traced]
+    """Where JAX traced it and what it fused: `op_name source_file:line` (`Traced`, its parts kept) of
     its own metadata and of each op in the computations it calls. A
     multi-output fusion carries none of its own, its ops do."""
     reads: frozenset[str]
@@ -677,10 +693,10 @@ def hlo_instructions(source: str | Iterable[str] | jax.stages.Compiled) -> dict[
     sets."""
     computations, entry = _read(source)
     weights = {} if entry is None else _weights(computations, entry)
-    bodies: dict[str, tuple[frozenset[str], frozenset[str], float | None]] = {}
+    bodies: dict[str, tuple[frozenset[str], frozenset[Traced], float | None]] = {}
 
     def fused(name: str,
-              seen: frozenset[str] = frozenset()) -> tuple[frozenset[str], frozenset[str], float | None]:
+              seen: frozenset[str] = frozenset()) -> tuple[frozenset[str], frozenset[Traced], float | None]:
         if name in bodies:
             return bodies[name]
         computation = computations.get(name)
