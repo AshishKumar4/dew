@@ -58,7 +58,7 @@ from ..pass_rules import theta_moved
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, EXITS, fixed_remat
 from ..sharding import explicit_over, gathered_over, placed_layout, typed_on
-from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView
+from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, banked_collections
 from .layer_names import group_layers
 
 
@@ -451,7 +451,8 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, **inputs):
     read = gathered_span(loop, layers)
     # A decode (a server's step) and an initialization read the block where it lies.
     if (loop_gathers(loop) and not decode and not model.is_initializing() and layout is not None
-            and gatherable(model, read, jax.sharding.get_abstract_mesh().shape.get(FSDP_AXIS, 1))):
+            and gatherable(loop, model.variables, read,
+                           jax.sharding.get_abstract_mesh().shape.get(FSDP_AXIS, 1))):
         gathered = functools.partial(_gathered_params, layout=layout, mesh=jax.sharding.get_abstract_mesh(),
                                      scope=('params', *model.scope.path), loop=loop, span=read)
         x, exited, left = _gathered_passes(model, every_pass, x, inputs, passes, prelude, gathered)
@@ -556,15 +557,30 @@ def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> 
         own == "early_exit_gate" and loop.exit_gate)
 
 
-def gatherable(model, span: tuple[int, int], fsdp: int) -> bool:
-    """Whether a bound looped decoder's passes may read the layers of `span` gathered on a mesh whose FSDP
-    axis holds `fsdp` devices: the axis splits them, no store banks a run over them (each run's bank read by
-    the scan the gathered passes do not run), and its loop passes no messages: each merge's depth query is a
-    product of two of its parameters alone (`cross_pass.merged_sites`), its kernel's gathered copy reduced
-    and its scale replicated, which JAX types no product of (`sharding.gathered_over`). A training step's
-    trace gathers where this holds and its loop gathers (`run_loop`, `loop_gathers`); a plan asks it before
-    choosing to (`dew.training.planning.FitSearch.gathered_copy`)."""
-    return fsdp > 1 and model.loop.messages is None and not model.banked_collections(span)
+def gatherable(loop: Loop, variables: Mapping[str, Mapping], span: tuple[int, int], fsdp: int) -> bool:
+    """Whether a looped decoder's passes may read the layers of `span` gathered on a mesh whose FSDP axis
+    holds `fsdp` devices, its `loop` as stated over the decoder's `variables` (its collections, arrays or
+    shapes, whatever wraps them): the axis splits them, no collection banks a run over them (`banked_runs`:
+    each run's bank read by the scan the gathered passes do not run), and its loop passes no messages: each
+    merge's depth query is a product of two of its parameters alone (`cross_pass.merged_sites`), its
+    kernel's gathered copy reduced and its scale replicated, which JAX types no product of
+    (`sharding.gathered_over`). Read off the stated loop and the store's own layout, so a step's trace
+    (`run_loop`, `loop_gathers`) and a plan, before the decoder is bound or the store adapted
+    (`dew.training.planning.FitSearch.gathered_copy`), decide it alike."""
+    return fsdp > 1 and loop.messages is None and not banked_runs(variables, span)
+
+
+def banked_runs(variables: Mapping[str, Mapping], span: tuple[int, int]) -> tuple[str, ...]:
+    """The collections of a decoder's `variables` that hold a run of `span` as one bank (a layer subtree named
+    for a run of two or more layers, `layers_3_7`, `layer_names.group_layers`) and none of its layers' own
+    subtrees (`decoder_stack.banked_collections`), read off the store's own names, with no module bound: a
+    collection a run's bank and its layers' rows share is a host layout's, its rows still stacked."""
+    first, end = span
+    runs = {(layers.start, len(layers)) for tree in variables.values() if isinstance(tree, Mapping)
+            for name in tree if (layers := group_layers(str(name))) is not None
+            and len(layers) > 1 and first <= layers.start and layers.stop <= end}
+    return banked_collections(tuple(sorted(runs)), {name: tree for name, tree in variables.items()
+                                                    if isinstance(tree, Mapping)})
 
 
 def stream_axes(rules: LogicalAxisRules) -> tuple[str, ...]:

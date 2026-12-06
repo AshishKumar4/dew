@@ -808,8 +808,8 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
         Loop(3, layers=(1, 3), step_norm=False, messages=messages, gathered=True)
     passing = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), step_norm=False, messages=messages))
     variables = passing.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
-    assert not gatherable(passing.bind(variables), passing.gathered_span(), fsdp=2)
-    assert gatherable(model.bind(model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))),
+    assert not gatherable(passing.loop, variables, passing.gathered_span(), fsdp=2)
+    assert gatherable(model.loop, model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
                       model.gathered_span(), fsdp=2)
 
 

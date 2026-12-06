@@ -1878,9 +1878,11 @@ class FitSearch[LossT, EffectsT]:
         if looped is None:
             return None
         decoder, variables = looped
+        # Read off the stated loop and the store's layout, the decoder unbound: a store an adapter wraps
+        # holds its base apart (frozen), which only the adapted step's view binds.
         if (decoder.loop_gathered() is not False or not isinstance(decoder, Looped) or decoder.loop is None
-                or decoder.loop.steps < 2 or not isinstance(decoder, nn.Module)
-                or not gatherable(decoder.bind(variables), decoder.gathered_span(),
+                or decoder.loop.steps < 2
+                or not gatherable(decoder.loop, variables, decoder.gathered_span(),
                                   self.mesh.shape.get(FSDP_AXIS, 1))):
             return None
         read = None if prepared.compute is None else self.objective.looped(prepared.compute)
