@@ -31,7 +31,7 @@ import sys
 import threading
 import time
 import types
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Annotated, TextIO
 
@@ -40,7 +40,7 @@ import tyro
 from dew import _cgroups as cgroups
 from dew._cleanup import exit_code, groups_ended, signal_group, start, stop
 from dew._cli import tpu_setup
-from dew._cli.gcloud import emit
+from dew._cli.gcloud import Tpu, emit
 from dew._cli.tpu import reach
 from dew._pool import (
     ANSWERS,
@@ -91,7 +91,8 @@ Count = Annotated[int | None, tyro.conf.arg(metavar="N")]
 
 @dataclasses.dataclass(frozen=True)
 class Process:
-    """One member of the pool: where it runs and the argv that starts it."""
+    """One member of the pool: where it runs, named for its log (`host`), the argv that starts it, and how a
+    command reaches it (`reach`), which both its start and the launcher's ask of its stacks take."""
 
     rank: int
     host: str
@@ -99,10 +100,36 @@ class Process:
     env: dict[str, str]
     devices: str = ""
     """The GPUs it takes, as its CUDA_VISIBLE_DEVICES lists them; empty where it takes every local device."""
+    reach: Callable[[str, tuple[str, ...]], tuple[str, ...]] = dataclasses.field(compare=False, kw_only=True)
+    """The argv that runs a shell command where it runs, with ssh's own options (`-tt`, a rank's terminal):
+    this machine's shell (`_shell`), a host's ssh (`_over_ssh`) or a TPU worker's gcloud ssh
+    (`_over_gcloud`), never by its name for the log, which names no destination (row 15600: a TPU rank's,
+    asked over plain ssh, was never asked for its stacks)."""
 
     @property
     def local(self) -> bool:
         return self.host in LOCAL_HOSTS
+
+
+def _shell(script: str, options: tuple[str, ...]) -> tuple[str, ...]:
+    """The argv that runs the shell command `script` on this machine, which takes no ssh `options`."""
+    return ("sh", "-c", script)
+
+
+def _over_ssh(host: str, script: str, options: tuple[str, ...]) -> tuple[str, ...]:
+    """The argv that runs the shell command `script` on `host` over ssh, with ssh's own `options`."""
+    return ("ssh", *options, "-o", "BatchMode=yes", host, script)
+
+
+def _over_gcloud(tpu: Tpu, worker: int, script: str, options: tuple[str, ...]) -> tuple[str, ...]:
+    """The argv that runs the shell command `script` on worker `worker` of `tpu` over gcloud's ssh, with
+    ssh's own `options`."""
+    return tuple(tpu.ssh_argv(str(worker), script, options))
+
+
+def _reached(host: str) -> Callable[[str, tuple[str, ...]], tuple[str, ...]]:
+    """How a command reaches `host` (`Process.reach`): this machine's shell for this machine, else ssh."""
+    return _shell if host in LOCAL_HOSTS else functools.partial(_over_ssh, host)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -368,7 +395,7 @@ class Launch:
             if mine:
                 env["CUDA_VISIBLE_DEVICES"] = ",".join(mine)
             processes.append(Process(rank, host, self.remote_argv(host, env), env,
-                                     env.get("CUDA_VISIBLE_DEVICES", "")))
+                                     env.get("CUDA_VISIBLE_DEVICES", ""), reach=_reached(host)))
         return processes
 
     def host_env(self, host: str) -> dict[str, str]:
@@ -413,7 +440,7 @@ class Launch:
             return self.command
         script = remote_script(self.command, env, self.cwd or os.getcwd())
         # -tt gives the remote shell a terminal, whose signals stop the command (`remote_script`).
-        return ("ssh", "-tt", "-o", "BatchMode=yes", host, script)
+        return _over_ssh(host, script, ("-tt",))
 
     def tpu_pool(self) -> list[Process]:
         """One process per worker of every named TPU, each started over
@@ -431,9 +458,9 @@ class Launch:
                         "MEGASCALE_SLICE_ID": str(slice_id)}
             script = tpu_setup.wrap(remote_script(self.command, env, self.cwd))
             for worker in range(len(addresses)):
-                argv = tpu.ssh_argv(str(worker), script, ("-tt",))
+                reach = functools.partial(_over_gcloud, tpu, worker)
                 processes.append(Process(len(processes), f"{tpu.name} worker {worker}",
-                                         tuple(argv), env))
+                                         reach(script, ("-tt",)), env, reach=reach))
         emit(f"pool: {len(processes)} process{'es' if len(processes) > 1 else ''} on "
              f"{', '.join(tpu.name for tpu, _ in slices)}, one per worker")
         return processes
@@ -591,12 +618,10 @@ class StackWatch:
                 threading.Thread(target=self.ask, args=(self.processes[each], reader), daemon=True).start()
 
     def ask(self, process: Process, reader: int) -> None:
-        """Ask `process`'s reader of its stacks (pid `reader`) for them, on its host."""
-        ask = f"kill -USR1 {reader}"
-        argv = ("sh", "-c", ask) if process.local else ("ssh", "-o", "BatchMode=yes", process.host, ask)
+        """Ask `process`'s reader of its stacks (pid `reader`) for them, where it runs (`Process.reach`)."""
         try:
-            done = subprocess.run(argv, capture_output=True, text=True, errors="replace",
-                                  timeout=ASK_SECONDS, stdin=subprocess.DEVNULL)
+            done = subprocess.run(process.reach(f"kill -USR1 {reader}", ()), capture_output=True, text=True,
+                                  errors="replace", timeout=ASK_SECONDS, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired) as error:
             emit(f"[{process.rank}] its stacks were not asked for: {error}")
             return

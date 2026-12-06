@@ -110,7 +110,7 @@ from dew.data.lowering import (
 )
 from dew.data.materialize import _materialize, _Memory
 from dew.data.mixing import CorpusCounts, Proportions, _weights, mixed_indexed, warn_rejections
-from dew.data.ordering import place_of
+from dew.data.ordering import Places, place_of
 from dew.data.phase_corpora import (
     _alone_mixed,
     _continued,
@@ -1488,7 +1488,9 @@ def _consumed_by(phases: Sequence[_Staged], pipelines: Sequence[Pipeline], ends:
                         raise TypeError(f"a twin of draws holds a corpus and its place, not {drawn!r}")
             for corpus, held in places.items():
                 trained, placing = key(written[corpus]), key.coordinates(written[corpus])
-                consumed[trained] = consumed.get(trained, _Trained()).joined(map(placing.whole, held))
+                # Each draw out of order a place of its own (`Places`).
+                drawn = Places.of((place, place + 1) for place in map(placing.whole, held))
+                consumed[trained] = consumed.get(trained, _Trained()).joined(drawn)
         else:
             _delivered(phase.train, pipeline, end - start, dict(consumed), consumed, key)
     return consumed
