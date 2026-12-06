@@ -791,7 +791,8 @@ class Timed:
     any where None: a call of the same shape without them runs another of the kernel's programs."""
     packed: bool | None = None
     """Whether its calls' documents ran as cuDNN's packed sequences (`AttentionCase.packed`), any where None:
-    a call of documents cuDNN takes as their mask (another sequence's, aligned) runs a dense bias none timed."""
+    a call of documents cuDNN takes as their mask (another sequence's, aligned) runs a dense bias none
+    timed."""
 
     def holds(self, case: AttentionCase) -> bool:
         """Whether `case` lies within these calls: none holds a separable bias
