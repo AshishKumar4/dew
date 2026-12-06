@@ -56,11 +56,11 @@ FP8 sibling shares its verdict (Qwen4-35B-A3B-FP8's with Qwen4-35B-A3B's). A rep
 
 @dataclass(frozen=True)
 class Lineage:
-    """One verified release structure: its model types (the wrapper's and its language model's), the
+    """One verified release: its model types (the wrapper's and its language model's), the
     registered family types that read it (`candidate`, `candidate_text`), the transformers commit whose
-    class for it was the reference, the digests of its structure and its text config's (`structure`, which
-    groups a release's siblings), each verified release's config and text config (`configs`, `exact`: the
-    configs a load admits), the fields the family does not read and the release's code reads nowhere
+    class for it was the reference, the digests of its structure and its text config's (`structure`, its
+    sizes aside), its config and text config at the commit verified (`configs`, `exact`: the configs a load
+    admits), the fields the family does not read and the release's code reads nowhere
     (`unread`, admitted and named in the load's record), the digest of the probe's evidence, a warning its
     load logs once where the release states a behaviour its reference does not compute (`warning`), and
     each of the wrapper's other sections whose own type the release states (`vision_config`'s) with the
@@ -79,6 +79,8 @@ class Lineage:
     repos: tuple[str, ...] = ()
     warning: str | None = None
     sections: tuple[tuple[str, str], ...] = ()
+    revision: str | None = None
+    """The Hub commit of the release (`repos`') whose every read the verification took."""
 
     def record(self) -> Mapping[str, object]:
         """What a load records of its lineage: tier 2, the family it was read through, the reference's

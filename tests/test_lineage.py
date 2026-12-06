@@ -145,20 +145,27 @@ class TabledConfig(LlamaConfig):
         super().__init__(**fields)
 
 
+TABLES_BUILT: list[str] = []
+"""The device each `TabledLlama` built its table on, in order."""
+
+
 class TabledLlama(LlamaForCausalLM):
-    """Llama with a table of its config's `table_rows` rows beside it, which its forward reads nowhere."""
+    """Llama with a table of its config's `table_rows` rows beside it, which its forward reads nowhere; each
+    build names the device its table lies on (`TABLES_BUILT`)."""
 
     config_class = TabledConfig
 
     def __init__(self, config):
         super().__init__(config)
         self.table = torch.nn.Embedding(config.table_rows, 1)
+        TABLES_BUILT.append(self.table.weight.device.type)
 
 
 def test_a_probe_whose_shrunken_reference_keeps_a_release_sized_tensor_is_refused_before_it_is_built():
     """Tier 2's probe refuses a type whose shrunken reference still holds a tensor at a size no field its
-    shrink reads states (`_PROBE_TENSOR`), naming it, on the model's meta skeleton: it never allocates the
-    tensor (Qwen 4's n-gram table took 160 GB in float32 before the shrink read its size)."""
+    shrink reads states (`_PROBE_TENSOR`), read on the model's meta skeleton: every build of it lies on the
+    meta device, none allocated (Qwen 4's n-gram table took 160 GB in float32 before the shrink read its
+    size)."""
     from interop_support import tiny_config
     from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -167,5 +174,7 @@ def test_a_probe_whose_shrunken_reference_keeps_a_release_sized_tensor_is_refuse
     AutoConfig.register(TabledConfig.model_type, TabledConfig, exist_ok=True)
     AutoModelForCausalLM.register(TabledConfig, TabledLlama, exist_ok=True)
     config = {**tiny_config("llama").to_dict(), "model_type": TabledConfig.model_type}
-    with pytest.raises(verify.ProbeUnavailable, match="table"):
+    TABLES_BUILT.clear()
+    with pytest.raises(verify.ProbeUnavailable):
         verify._verified(config, verify.ModelSource(TabledConfig.model_type))
+    assert TABLES_BUILT and set(TABLES_BUILT) == {"meta"}, TABLES_BUILT

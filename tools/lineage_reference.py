@@ -26,15 +26,16 @@ For each release, no weight downloaded: its config and its weight index's names 
    A wrapper's tower and projector are the candidate's where the release's modeling module defines them in
    the same source as the candidate's does, class names aside (`towers_alike`); else it is refused.
 
-A release that passes every step is written with `--write`: its configs' exact digests (`_lineage.exact`,
-the configs a load admits), its structure digest (its siblings', at other sizes or storage, one entry), the
-commit, the fields admitted unread and the digest of its evidence; its load then reads it through the
-candidate as tier 2.
+Every read of a release is at one Hub commit (`pinned`), resolved once. A release that passes every step is
+written with `--write`, a record of its own: its configs' exact digests (`_lineage.exact`, the configs a
+load admits), its structure digest, its commit, the transformers commit, the fields admitted unread and the
+digest of its evidence; its load then reads it through the candidate as tier 2.
 A release whose pass count the reference fixes where its config states a variable one (`VARIABLE`) is
 recorded with the warning its load logs.
 """
 
 import argparse
+import ast
 import hashlib
 import importlib
 import inspect
@@ -60,11 +61,20 @@ VARIABLE = {"is_varloop": "its config states a variable pass count (is_varloop),
 logs once (`dew._lineage.Lineage.warning`)."""
 
 
-def _release(repo: str) -> tuple[dict, list[str]]:
-    """A release's config and its weight index's names, no weight downloaded (`sources.snapshot`)."""
+def pinned(repo: str) -> str:
+    """The Hub commit `repo`'s default branch is at now, which every read of one verification takes (its
+    discovery, its probe and its record), so a branch moved meanwhile verifies nothing it does not record."""
+    from huggingface_hub import HfApi
+
+    return HfApi().model_info(repo).sha
+
+
+def _release(repo: str, revision: str) -> tuple[dict, list[str]]:
+    """A release's config and its weight index's names at `revision`, no weight downloaded
+    (`sources.snapshot`)."""
     from dew.interop import sources
 
-    directory = sources.snapshot(repo, None, weights=False)
+    directory = sources.snapshot(repo, revision, weights=False)
     config = json.loads((directory / "config.json").read_text())
     index = directory / "model.safetensors.index.json"
     names = sorted(json.loads(index.read_text())["weight_map"]) if index.is_file() else []
@@ -89,14 +99,15 @@ def read_by(source: str, fields: set[str]) -> set[str]:
 
 
 def _defined(source: str, prefix: str) -> dict[str, str]:
-    """Each class `source` defines, by its name without `prefix`, its text with `prefix` taken out: from its
-    decorators to the next class's (a decorator heads the class below it, never the class above)."""
-    classes = re.split(r"(?m)^(?=(?:@[^\n]*\n)*class )", source)
+    """Each class `source` defines at its top level, by its name without `prefix`, its text with `prefix`
+    taken out: its decorators and its body, as Python parses the class (`ast.ClassDef`)."""
+    lines = source.splitlines()
     held = {}
-    for text in classes:
-        match = re.match(r"(?:@[^\n]*\n)*class (\w+)", text)
-        if match and match.group(1).startswith(prefix):
-            held[match.group(1).removeprefix(prefix)] = re.sub(rf"\b{prefix}(?=\w)", "", text).strip()
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.ClassDef) and node.name.startswith(prefix):
+            start = min((decorator.lineno for decorator in node.decorator_list), default=node.lineno)
+            text = "\n".join(lines[start - 1:node.end_lineno])
+            held[node.name.removeprefix(prefix)] = re.sub(rf"\b{prefix}(?=\w)", "", text).strip()
     return held
 
 
@@ -150,13 +161,14 @@ def candidates(repo: str, config: dict) -> list[dict]:
 
 
 def verify(repo: str, entry: dict) -> dict:
-    """Step 3, in a process whose lineage file holds `entry`: the release's load without weights and tier
-    2's probe of its text causal LM against the candidate's text family; its evidence."""
+    """Step 3, in a process whose lineage file holds `entry`: the release at `entry`'s revision, its load
+    without weights and tier 2's probe of its text causal LM against the candidate's text family; its
+    evidence."""
     from dew.interop import Pretrained, verify
     from dew.interop.hf_decoders import families
 
-    config, names = _release(repo)
-    loaded = Pretrained.load(repo, weights=False)
+    config, names = _release(repo, entry["revision"])
+    loaded = Pretrained.load(repo, revision=entry["revision"], weights=False)
     release_text, family_type = (entry["text_model_type"] or entry["model_type"],
                                  entry["candidate_text"] or entry["candidate"])
     text = {**(config.get("text_config") or config), "model_type": release_text}
@@ -169,7 +181,7 @@ def verify(repo: str, entry: dict) -> dict:
         raise SystemExit(f"{repo}: its towers {differing} are not {entry['candidate']}'s code")
     evidence = {"family": verdict.family, "reference": verdict.reference, "draws": verdict.draws,
                 "inert": list(verdict.inert), "model": type(loaded.model).__name__, "names": len(names),
-                "towers": "candidate's" if entry["text_model_type"] else None}
+                "towers": "candidate's" if entry["text_model_type"] else None, "revision": entry["revision"]}
     return {**evidence, "digest": hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()}
 
 
@@ -188,17 +200,17 @@ def main() -> None:
 
     held = json.loads(LINEAGE.read_text())["releases"] if LINEAGE.is_file() else []
     for repo in arguments.repos:
-        config, _ = _release(repo)
+        revision = pinned(repo)
+        config, _ = _release(repo, revision)
         text = config.get("text_config")
         found = candidates(repo, config)
         for entry in found:
-            # The release's configs, which a load admits exactly (`_lineage.exact`), and its structure, which
-            # groups its siblings into one entry.
+            # The release at one commit, its configs, which a load admits exactly (`_lineage.exact`).
             entry = {**entry, "transformers": arguments.transformers, "structure": _lineage.structure(config),
                      "text_structure": _lineage.structure(text) if isinstance(text, dict) else None,
                      "configs": sorted({_lineage.exact(config),
                                         *([_lineage.exact(text)] if isinstance(text, dict) else [])}),
-                     "repos": [repo]}
+                     "repos": [repo], "revision": revision}
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as provisional:
                 # Every config of its types while it is verified: the probe's shrunken ones among them.
                 json.dump({"releases": [{**entry, "configs": [_lineage.ANY]}]}, provisional)
@@ -216,13 +228,9 @@ def main() -> None:
             evidence = json.loads(run.stdout.strip().splitlines()[-1])
             verified = {**entry, "evidence": evidence["digest"]}
             print(json.dumps({"repo": repo, "verified": verified, "evidence": evidence}))
-            same = [held_entry for held_entry in held if held_entry["structure"] == verified["structure"]
-                    and held_entry["model_type"] == verified["model_type"]]
-            if same:
-                same[0]["repos"] = sorted({*same[0]["repos"], repo})
-                same[0]["configs"] = sorted({*same[0]["configs"], *verified["configs"]})
-            else:
-                held.append(verified)
+            # One record a verified release, its reading and evidence its own; a release verified again
+            # replaces its record.
+            held = [*(each for each in held if each["repos"] != [repo]), verified]
             break
         else:
             print(f"{repo}: " + ("no candidate verified" if found else
