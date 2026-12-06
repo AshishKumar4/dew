@@ -181,15 +181,11 @@ def test_sites_sharing_their_programs_compile_each_once_in_a_gpu_parts_prepare(t
     monkeypatch.setenv(model_flows.TOPOLOGY, str(node_topology(tmp_path / "topology.bin", gpu="sm90")))
     monkeypatch.setenv(tier_wire.PREPARE, "1")
 
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return (jnp.asarray(rng.standard_normal((4, 8)), jnp.float32),
-                jnp.asarray(rng.standard_normal((8, 3)), jnp.float32))
-
     def site(label: str) -> list:
         # Each site its own functions, alike: a regime's arms as the site's wrappers make them.
         with Compiles(None) as compiles:
-            assert_as_exact(lambda x, w: x @ w, without_ynn(lambda x, w: x @ w), draw, label, seeds=8)
+            assert_as_exact(lambda x, w: x @ w, without_ynn(lambda x, w: x @ w), _product_draw, label,
+                            seeds=8)
         return [program for program in compiles.programs if program.kind == "compiled"]
 
     with prepared(tmp_path / "store", stamp="a", target=node_target()):

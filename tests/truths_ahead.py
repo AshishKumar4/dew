@@ -44,13 +44,16 @@ import types
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jax
 import numpy as np
 from store_wire import COMPILED, SITE_IN_PROGRESS
 from tier_wire import UNPREPARED, PastCap
 from tool_support import load
+
+if TYPE_CHECKING:
+    from dew.training.ahead import AheadPrograms, Executable
 
 
 class SiteCollision(ValueError):
@@ -274,7 +277,8 @@ class CompiledTruths:
     def compile_site(self, label: str, programs: Mapping[str, tuple[Callable, Sequence]],
                      held: Mapping[str, dict], *, compiled: Callable | None = None, arms: bool = False,
                      host: bool = False, at_run: str | None = None,
-                     ready: Mapping[str, tuple[Any, Any]] | None = None) -> Any:
+                     ready: Mapping[str, tuple[Executable, AheadPrograms]] | None = None
+                     ) -> AheadPrograms | None:
         """The site's `programs` (each a function of its constants and inputs, flat, and their shapes, by
         its name, `named`) compiled for the store's target and written with what each `held`; refused for a
         label this store compiled already, whose programs a second site of it would replace. `compiled` makes
