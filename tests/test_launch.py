@@ -167,7 +167,8 @@ def test_a_tpu_ranks_stacks_are_asked_for_over_its_workers_gcloud_ssh(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     asked = (tmp_path / "asked").read_text().splitlines() if (tmp_path / "asked").exists() else []
     assert any(argument.endswith("pod-b") for argument in asked), (asked, done.stdout)
-    assert "--command=kill -USR1 4242" in asked and any(argument.startswith("--worker=") for argument in asked)
+    assert "--command=kill -USR1 4242" in asked
+    assert any(argument.startswith("--worker=") for argument in asked)
 
 
 def test_a_gpu_pool_of_more_processes_than_gpus_is_refused_before_any_rank_starts(tmp_path):

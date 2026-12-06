@@ -379,7 +379,7 @@ class _Trained:
     bound prefix pass after pass one row for them all."""
 
     low: int = 0
-    past: Places = Places()
+    past: Places = dataclasses.field(default_factory=Places)
 
     def drawn(self, count: int) -> _Trained:
         """These and the next `count` places not among them, as a phase that reads on in order draws them."""

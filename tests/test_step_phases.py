@@ -855,7 +855,8 @@ def test_a_prefix_read_pass_after_pass_is_continued_from_one_run_of_its_passes()
         tracemalloc.start()
         try:
             compile(phases(DataPhase(Pipeline(rows, name="a").take(100).repeat().batch(10), Steps(steps)),
-                           DataPhase(Pipeline(rows, name="a").repeat().batch(10))), read="indexed", loading=READ)
+                           DataPhase(Pipeline(rows, name="a").repeat().batch(10))),
+                    read="indexed", loading=READ)
             return tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()

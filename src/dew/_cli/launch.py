@@ -458,9 +458,9 @@ class Launch:
                         "MEGASCALE_SLICE_ID": str(slice_id)}
             script = tpu_setup.wrap(remote_script(self.command, env, self.cwd))
             for worker in range(len(addresses)):
-                reach = functools.partial(_over_gcloud, tpu, worker)
+                reached = functools.partial(_over_gcloud, tpu, worker)
                 processes.append(Process(len(processes), f"{tpu.name} worker {worker}",
-                                         reach(script, ("-tt",)), env, reach=reach))
+                                         reached(script, ("-tt",)), env, reach=reached))
         emit(f"pool: {len(processes)} process{'es' if len(processes) > 1 else ''} on "
              f"{', '.join(tpu.name for tpu, _ in slices)}, one per worker")
         return processes
