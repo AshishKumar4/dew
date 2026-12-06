@@ -210,6 +210,11 @@ FORMS = {"full": {}, "causal": {"causal": True},
 walked), three causal documents packed into the call, their bounds off the key tiles, and a causal call
 under a cap (`CAPS`)."""
 
+ACCURATE_FORMS = ("causal",)
+"""The forms whose accurate backward (two launches about the anchor's split sums) the native witness holds:
+the causal call's, the one its faults read ('accurate', 'parts', 'doubled'); every form's fast backward is
+held. Each form is its own program a generation, so a form's accurate backward is one more compile."""
+
 CAPS = {"capped": 3.0}
 """A form's logit cap (Gemma 2's, `template.Capped`), low enough that the witnessed draws' scaled logits
 (their keys doubled) reach its bend, its reciprocal inexact in fp32 so each constant's rounding is read."""

@@ -34,6 +34,7 @@ import pytest
 import recurrence_witness as rw
 import tier_wire
 from attention_witness import (
+    ACCURATE_FORMS,
     FORMS,
     assert_backward_faults_refused,
     assert_backward_witnessed,
@@ -764,13 +765,13 @@ def the_attention_templates_states_certify_natively_a_step_at_a_time(generation_
         assert_witnessed(0, form, interpret=False, lane=mosaic_lane())
 
 
-def the_attention_backwards_gradients_certify_natively(generation_name, form):
-    """Every gradient of the attention template's fast backward under `form`, and its accurate one's (two
-    launches), lies inside its enclosure from the forward's stored residuals
+def the_attention_backwards_gradients_certify_natively(generation_name, form, backward):
+    """Every gradient of the attention template's `backward` ('fast', or 'accurate': two launches) under
+    `form` lies inside its enclosure from the forward's stored residuals
     (`attention_witness.assert_backward_witnessed`), at this GPU's `ex2` (PTX's reach)."""
     with generation.assumed(generation_name):
-        assert_backward_witnessed(0, form, interpret=False, lane=mosaic_lane())
-        assert_backward_witnessed(0, form, interpret=False, lane=mosaic_lane(), accurate=True)
+        assert_backward_witnessed(0, form, interpret=False, lane=mosaic_lane(),
+                                  accurate=backward == "accurate")
 
 
 def the_attention_backward_witness_refuses_its_faults_natively(generation_name):
@@ -872,8 +873,9 @@ FLOWS = {
           for g in GENERATIONS for form in FORMS),
         *(cell(the_attention_witness_refuses_its_faults_natively, g)
           for g in GENERATIONS),
-        *(cell(the_attention_backwards_gradients_certify_natively, g, form)
-          for g in GENERATIONS for form in FORMS),
+        *(cell(the_attention_backwards_gradients_certify_natively, g, form, backward)
+          for g in GENERATIONS for form in FORMS
+          for backward in ("fast", *(("accurate",) if form in ACCURATE_FORMS else ()))),
         *(cell(the_attention_backward_witness_refuses_its_faults_natively, g)
           for g in GENERATIONS),
         *(cell(the_attention_backward_holds_its_logits_past_their_maximum_natively, g)
