@@ -7,6 +7,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Editing documentation strings in CI's Python tools no longer invalidates every test result.
+  Changing an executable constant still triggers a cold plan.
+
 - `dew launch` starts one process per host, driving every GPU the host has, where it started one per GPU;
   `--processes-per-host` with the host's GPU count still starts a process per GPU. Inside a Slurm allocation
   it runs one task per node with the node's CPUs, and a node's one task joins its pool with every GPU of

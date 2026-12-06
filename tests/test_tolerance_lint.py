@@ -396,6 +396,23 @@ def test_the_base_is_held_along_its_first_parents_and_a_head_by_its_net_change(l
     assert (raised.commit, raised.file) == (landing[:9], "tests/test_b.py")
 
 
+def test_a_landing_of_the_rule_alone_authorizes_no_later_raise(lint, tmp_path):
+    """A landing that changes SLOP020's reading and leaves the inventory as it is, then a later one that
+    raises a count with the rule unchanged: the raise is held against its own parent, which reads the rule
+    as it does, so the earlier landing's reading authorizes nothing of it (row 15594: a walk limited to the
+    inventory's path took the last commit that touched the inventory as its parent, and the diff between
+    them held the rule's change)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    _commit(repo, _inventory({"tests/test_a.py": 1}), "made",
+            {"tests/test_a.py": "a = 1\n", lint.RULE: "r = 1\n"})
+    _commit(repo, _inventory({"tests/test_a.py": 1}), "the rule reads more", {lint.RULE: "r = 2\n"})
+    _commit(repo, _inventory({"tests/test_a.py": 2}), "a later raise")
+    assert (lint.Ratchet.RAISES, "commit", "tests/test_a.py") in _held(lint.ratchet(repo))
+    assert (lint.Ratchet.RAISES, "commit", "tests/test_a.py") in _held(lint.ratchet(repo, "main"))
+
+
 def test_the_ratchet_holds_a_branch_to_its_base_and_refuses_a_shallow_history(lint, tmp_path):
     """A branch whose inventory is looser than its base's merge-base is reported against that base;
     a shallow clone cannot be held, and says so rather than passing."""
