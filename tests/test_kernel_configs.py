@@ -190,9 +190,9 @@ def test_a_kernel_gradients_planner_sizes_the_ring_its_kernel_allocates():
         ba = launch.bind(tokens, cotangent, sizes, (), (None, None), out_dtype="float32", interpret=False,
                          dense=True)
         model = _model(launch, ba, tiles)
-    found = compile_mosaic_kernels([support.KernelCase(f"tgmm no tables {tiles}",
-                                                       lambda: launch.lowering(ba, tiles), {"dew_tgmm": model})],
-                                   "sm80")
+    case = support.KernelCase(f"tgmm no tables {tiles}", lambda: launch.lowering(ba, tiles),
+                              {"dew_tgmm": model})
+    found = compile_mosaic_kernels([case], "sm80")
     assert len(found) == 1 and found[0].get("kernels"), found
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
