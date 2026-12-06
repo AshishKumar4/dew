@@ -5,31 +5,36 @@ it repeats; at drawn gates it computes the passes unrolled from the stack's own 
 recomputed and decoded alike; and it trains, resumes and loads as a loop does (check 1 throughout)."""
 
 import dataclasses
+import functools
+from collections.abc import Sequence
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 from map_judge import marked_seeds
 from model_support import (
     TINY_DECODER,
     attending,
+    compiled_apply,
     decode_steps,
     decode_with,
+    ids_beside,
     model_draw,
     prefixes_forward,
     with_logit_cotangent,
 )
 from recorded_truths import assert_truths_as_recorded
-from reference_error import as_given, assert_as_exact, recording, with_gradients
+from reference_error import as_given, assert_as_exact, equations, recording, with_gradients
 
 from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.embeddings import prepared_embeddings
-from dew.nn.cross_pass import CrossPass
+from dew.nn.cross_pass import CrossPass, CrossPassMerge
 from dew.optim import AdamW
 from dew.training import TrainerAdvanced
 
@@ -487,3 +492,294 @@ def test_a_looped_decoder_runs_under_a_capture_of_every_method():
     assert "looped" in captured["intermediates"], sorted(captured["intermediates"])
 
 
+def products(closed) -> list:
+    """`closed`'s dot products, every jaxpr's it holds."""
+    return [eqn for eqn in equations(closed) if eqn.primitive.name == "dot_general"]
+
+
+def qwix_owned(provider: str, rules: Sequence[dict], spec: CrossPass = MESSAGES) -> tuple:
+    """The gradients of a two-pass decoder passing messages by `spec`, quantized by a direct Qwix provider of
+    `rules` (`QtProvider`'s or `OdmlQatProvider`'s), its gates off zero (`gated`), each beside the same
+    model's run as a watched merge runs (captured, `capture_intermediates`) and the unquantized model's:
+    `(owned, watched, plain)` leaves, and the rules no op matched (`get_unused_rules`)."""
+    qwix = pytest.importorskip("qwix")
+
+    model = decoder("attention", steps=2, messages=spec)
+    ids = jnp.asarray(np.random.default_rng(11716).integers(0, VOCAB, (2, 12)), jnp.int32)
+    made = {"qt": qwix.QtProvider, "odml": qwix.OdmlQatProvider}[provider]
+    # A QAT provider's jit off where Qwix finds a weight by its value; ODML's activation check off, Dew's ops
+    # being more than its converter's (the provider's own refusal of an op it does not convert).
+    options = {"disable_jit": True} if provider == "qt" else {"strict": False}
+    made = made([qwix.QtRule(**rule) for rule in rules], **options)
+    quantized = qwix.quantize_model(model, made)
+    variables = gated(quantized.init(jax.random.key(0), ids), 11716)
+
+    def gradients(applied, **watched):
+        def loss(params):
+            out = applied({**variables, "params": params}, ids, **watched)
+            logits = out[0] if watched else out
+            return jnp.sum(jnp.square(logits.astype(jnp.float32)))
+        return [np.asarray(leaf) for leaf in jax.tree.leaves(jax.grad(loss)(variables["params"]))]
+
+    leaves = (gradients(quantized.apply), gradients(quantized.apply, capture_intermediates=True,
+                                                    mutable=["intermediates"]), gradients(model.apply))
+    return leaves, made.get_unused_rules()
+
+
+def test_a_bf16_merge_contracts_in_bf16_under_the_runs_precision():
+    """A merge whose sublayer computes in bf16 takes every product of its depth read and its controller in
+    bf16, at the precision the run gives bf16 operands (`dew.nn.precision.operand_precision`: a bf16 run's
+    Tensor Cores), not widened to float32 at a precision of its own (row 12918)."""
+    merge = CrossPassMerge(MESSAGES, 16, 1e-6)
+    read = jnp.ones((2, 5, 16), jnp.bfloat16)
+    bank = jnp.ones((2, 5, 3, 16), jnp.bfloat16)
+    variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                             nn.unbox(merge.init(jax.random.key(0), read, bank)))
+    dots = products(jax.make_jaxpr(merge.apply)(variables, read, bank))
+    assert dots
+    assert {str(var.aval.dtype) for eqn in dots for var in eqn.invars} == {"bfloat16"}
+
+
+@attending("reference")
+def test_a_rule_over_a_merges_own_path_owns_its_matmuls_and_not_its_depth_mixtures_einsums():
+    """Rules over a merge's own path (`cross_pass_<k>`, its depth child's not), one over its matmuls and one
+    over einsums, which only its depth child computes: the matmuls' rule is used, the einsums' is not (a
+    negative control of the merge-matmuls case, row 11805: its path owns no depth mixture)."""
+    rules = [{"module_path": r".*cross_pass_[^/]+", "weight_qtype": jnp.int8, "act_qtype": jnp.int8,
+              "op_names": (op,)} for op in ("dot_general", "einsum")]
+    _, unused = qwix_owned("qt", rules, dataclasses.replace(MESSAGES, additive=False))
+    assert [tuple(rule.op_names) for rule in unused] == [("einsum",)]
+
+
+def test_a_positional_spelling_keeps_the_fields_it_named_before_inkling_2s_options():
+    """`CrossPass` spelled by position as before Inkling 2's options (`normalize_message`, `scaled`,
+    `gained`) fills the fields it filled then, its input RMS and epsilon, those options at their defaults
+    (row 13136), where options placed between them took its last values."""
+    positions = (4, 64, True, True, False, 1e-5)
+    assert CrossPass(*positions) == CrossPass(block_size=4, rank=64, additive=True, normalize_values=True,
+                                              scale_by_input_rms=False, norm_eps=1e-5)
+
+
+def merged_by_hand(params, read, bank, spec: CrossPass, eps: float, dtype=jnp.float64):
+    """A merge's formula (the module doc of `dew.nn.cross_pass`) in `dtype`, from its parameters: in
+    float32 the controller as Inkling 2 Mini's reference writes it, in float64 its truth."""
+    with jax.default_matmul_precision("highest"):
+        wide = {name: jnp.asarray(value, dtype) for name, value in params.items() if name != "depth"}
+        read, bank = jnp.asarray(read, dtype), jnp.asarray(bank, dtype)
+        keys = bank * jax.lax.rsqrt(jnp.mean(bank * bank, axis=-1, keepdims=True) + eps)
+        depth = {name: jnp.asarray(value, dtype) for name, value in params["depth"].items()}
+        query = depth["scale"] * depth["kernel"][:, 0]
+        scores = keys @ query
+        weights = jax.nn.softmax(scores / np.sqrt(keys.shape[-1]) if spec.scaled else scores, axis=-1)
+        mixed = jnp.einsum("bsn,bsnd->bsd", weights, keys if spec.normalize_values else bank)
+        message = mixed * jax.lax.rsqrt(jnp.mean(mixed * mixed, axis=-1, keepdims=True) + eps)
+        sigma = jnp.sqrt(jnp.mean(read * read, axis=-1, keepdims=True) + eps)
+        state = (read / sigma) @ wide["input_down"] + message @ wide["message_down"]
+        sent = jnp.tanh(state @ wide["gain"]) * (message if spec.normalize_message else mixed)
+        if spec.additive:
+            sent = sent + jnp.tanh(state @ wide["added"])
+        kept = (1 - jnp.tanh(state @ wide["forget"])) * read
+        return kept + (sigma * sent if spec.scale_by_input_rms else sent)
+
+
+@functools.cache
+def _unlooped(form: str, dtype):
+    """The decoder of `form` without its loop in `dtype`, its logits and the gradients of its own
+    parameters, compiled once for every pass count the zero-gates cases judge against it."""
+    model = decoder(form).clone(dtype=dtype)
+
+    def run(variables, ids, cotangent):
+        logits, gradients = with_gradients(lambda tree: model.apply(tree, ids))(
+            {**variables, "params": _without_merges(variables["params"])}, cotangent)
+        return {"logits": logits, "gradients": gradients}
+    return jax.jit(run)
+
+
+def _without_merges(params):
+    """`params` without the merges' parameters, the decoder's own alone."""
+    def kept(tree):
+        if not isinstance(tree, dict):
+            return tree
+        return {name: kept(value) for name, value in tree.items() if not str(name).startswith("cross_pass_")}
+    return kept(dict(params))
+
+
+@pytest.mark.parametrize("spec", [MESSAGES, dataclasses.replace(MESSAGES, additive=False),
+                                  dataclasses.replace(MESSAGES, scale_by_input_rms=False,
+                                                      normalize_values=False),
+                                  dataclasses.replace(MESSAGES, additive=False, scale_by_input_rms=False,
+                                                      normalize_message=False),
+                                  dataclasses.replace(MESSAGES, additive=False, scale_by_input_rms=False,
+                                                      normalize_message=False, scaled=True)],
+                         ids=["additive", "gained alone", "unit scale, raw values", "raw message",
+                              "raw message, scaled scores"])
+def test_a_merge_is_its_formula(spec):
+    """A merge of a bank of three summaries into a sublayer input, every parameter drawn off its init,
+    computes its formula (`merged_by_hand`) on par with the formula written in float32 (check 1 against
+    it in float64), whether its message adds a term of its own, joins at the input's RMS, mixes the
+    summaries normed or raw and joins at unit RMS or as the mixture left it, its scores over the root of the
+    width or not (Inkling 2's, row 12939)."""
+    merge = CrossPassMerge(spec, 16, 1e-6)
+
+    def draw(seed):
+        rng = np.random.default_rng([0xC405, seed])
+        read = rng.normal(size=(2, 5, 16)).astype(np.float32)
+        bank = rng.normal(size=(2, 5, 3, 16)).astype(np.float32)
+        # Every parameter drawn off its init, its gates and its depth query among them.
+        params = jax.tree.map(lambda leaf: jnp.asarray(rng.normal(scale=0.3, size=leaf.shape), leaf.dtype),
+                              nn.unbox(merge.init(jax.random.key(seed), read, bank)))
+        return params, read, bank
+
+    def by_hand(dtype):
+        def formula(params, read, bank):
+            return merged_by_hand(params["params"], read, bank, spec, 1e-6, dtype)
+        return jax.jit(formula)
+
+    assert_as_exact(jax.jit(merge.apply), by_hand(jnp.float32), draw, "a merge", seeds=SEEDS["merge"],
+                    truth_fn=by_hand(jnp.float64))
+
+
+@attending("reference")
+@pytest.mark.parametrize("form", ["attention", "hybrid", "depth", "one pass gaining messages"])
+@pytest.mark.parametrize("steps", [1, 2, 3])
+def test_at_its_gates_draw_a_loop_passing_messages_computes_the_decoder_it_repeats(form, steps):
+    """A decoder whose block passes messages, its merges as drawn (gates at zero), computes the decoder
+    without the loop: its logits and the gradient of every parameter the decoder holds, the merges'
+    gradients apart, on par with the decoder's own in float64 (check 1), whether its layers attend, mix a
+    hybrid's delta nets or read Kimi K3's depth residuals, one pass or more (two a later pass traced
+    alone, three a scan of them); at one pass bit for bit. A one-pass loop gaining messages
+    (`with_passes`) of more passes is the attention decoder's loop of them, which that case judges."""
+    if form == "one pass gaining messages":
+        # A loop of one pass, its step norm as `Loop` defaults it, gaining messages (`with_passes`).
+        plain = decoder("attention")
+        looped = dataclasses.replace(plain, loop=Loop(1, layers=(1, 4))).with_passes(steps, messages=MESSAGES)
+        if steps > 1:
+            assert looped.loop == decoder("attention", steps=steps).loop
+            return
+    else:
+        plain, looped = decoder(form), decoder(form, steps=steps)
+    draw = with_logit_cotangent(model_draw(looped, (2, 12), VOCAB), VOCAB, 0xC401 + steps)
+    if steps == 1:
+        variables, ids, _ = draw(0)
+        np.testing.assert_array_equal(
+            np.asarray(compiled_apply(looped, variables, ids)),
+            np.asarray(compiled_apply(plain, {"params": _without_merges(variables["params"])}, ids)))
+        return
+    looped_results = _results(looped.apply)
+
+    def merged(variables, ids, cotangent):
+        result = looped_results(variables, ids, cotangent)
+        return {"logits": result["logits"], "gradients": {
+            **result["gradients"], "params": _without_merges(result["gradients"]["params"])}}
+
+    assert_as_exact(merged, _unlooped(form, jnp.float32), draw, f"{form} at zero gates, {steps} passes",
+                    seeds=SEEDS["zero gates"], truth_fn=_unlooped(form, jnp.float64))
+
+
+@attending("reference")
+def test_a_decoder_drawn_at_one_pass_holds_every_merge_a_later_pass_reads():
+    """A decoder passing messages drawn at one pass, which reads no bank, holds every merge a later pass
+    reads (each core layer's sites', their depth mixtures' among them), so the same parameters run it at
+    three passes; the layers before its block hold none."""
+    once, thrice = decoder("hybrid", steps=1), decoder("hybrid", steps=3)
+    ids = jnp.zeros((1, 6), jnp.int32)
+    params = nn.unbox(once.init(jax.random.key(0), ids))["params"]
+    assert not any(name.startswith("cross_pass_") for name in params["layers_0"])
+    assert {name for name in params["layers_1"] if name.startswith("cross_pass_")} == {
+        "cross_pass_q", "cross_pass_k", "cross_pass_v", "cross_pass_mlp"}
+    assert {name for name in params["layers_2"] if name.startswith("cross_pass_")} == {
+        "cross_pass_mixer", "cross_pass_mlp"}
+    drawn = nn.unbox(thrice.init(jax.random.key(0), ids))["params"]
+    assert jax.tree.structure(params) == jax.tree.structure(drawn)
+    assert np.all(np.isfinite(np.asarray(thrice.apply({"params": params}, ids))))
+
+
+@attending("reference")
+@pytest.mark.parametrize("refused", [
+    lambda: Loop(2, messages=MESSAGES),
+    lambda: Loop(2, step_norm=False, implicit=True, messages=MESSAGES),
+    lambda: Loop(2, step_norm=False, layers=(1, 1), messages=MESSAGES),
+    lambda: CrossPass(block_size=0),
+    lambda: decoder("depth", steps=2, layers=(1, 4)).init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
+    lambda: dataclasses.replace(decoder("depth", steps=2), loop=Loop(
+        2, step_norm=False, layers=(2, 4), messages=CrossPass(block_size=1))).init(
+        jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
+    lambda: decoder("attention", steps=2, messages=None).with_passes(3, messages=MESSAGES),
+    lambda: dataclasses.replace(decoder("attention", steps=2), normed_residual=True).init(
+        jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
+    lambda: decoder("depth", steps=2, exit_gate=True).init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))],
+    ids=["a step norm", "implicit", "an empty block", "an empty message block", "depth blocks misaligned",
+         "a message block not the depth block", "messages joining a loop of passes",
+         "a normed residual", "exits over depth residuals"])
+def test_a_loop_whose_messages_cannot_summarize_its_blocks_is_refused(refused):
+    """A loop passing messages is refused where its passes would not each enter at the block's input (a
+    step norm, the θ-method), where it banks nothing (an empty block or message block), where under
+    attention residuals a summary would not be a whole depth block's partial sum or a pass would exit
+    through a depth state uncollapsed, and where
+    it would join a loop already of several passes, changing what it computes at the merges' draw, and
+    where a normed residual makes a sublayer's normed input the stream its merge would leave as it is."""
+    with pytest.raises(ValueError):
+        refused()
+
+
+@attending("reference")
+def test_a_loaded_decoder_gains_messages_that_leave_it_as_it_was_and_train_fresh():
+    """A loaded decoder that gains a loop passing messages (`with_passes`, `Pretrained.with_model`) draws
+    each merge fresh (`Pretrained.fresh`, the fresh group's alone) beside its loaded weights, which stay as
+    they were, bit for bit, and at the merges' draw computes what the source computes (check 1 against it
+    in float64); it exports to the source's format no more, its merges the source's format cannot hold."""
+    from test_decision_context import LLAMA
+
+    from dew.interop import Pretrained
+    from dew.optim import OptimConfig, ParamGroup
+
+    source = Pretrained.load(LLAMA, dtype="float32")
+    layers = source.model.num_layers
+    looped = source.with_model(source.model.with_passes(3, (1, layers), messages=MESSAGES), key=3)
+    assert looped.fresh and all("cross_pass_" in path for path in looped.fresh)
+    fresh = ParamGroup("fresh", fresh=True, learning_rate_multiplier=10.0, decay_norms_and_biases=False)
+    claimed = OptimConfig(param_groups=(fresh, ParamGroup("base", ("*",),
+                                                          decay_norms_and_biases=False))).with_fresh(
+        (), looped.fresh).param_groups
+    assert set(claimed[0].patterns) == set(looped.fresh)
+
+    kept = _without_merges(looped.variables["params"])
+    loaded = jax.tree_util.tree_leaves_with_path(source.variables["params"])
+    for (path, held), (_, was) in zip(jax.tree_util.tree_leaves_with_path(kept), loaded, strict=True):
+        np.testing.assert_array_equal(np.asarray(held), np.asarray(was), err_msg=jax.tree_util.keystr(path))
+
+    def plain(dtype):
+        return jax.jit(lambda _, ids: source.model.clone(dtype=dtype).apply(source.variables, ids))
+
+    draw = ids_beside(looped.variables, source.model.vocab_size)
+    assert_as_exact(jax.jit(looped.model.apply), plain(jnp.float32), draw, "a loaded decoder retrofitted",
+                    seeds=SEEDS["retrofitted"], truth_fn=plain(jnp.float64))
+    with pytest.raises(ValueError):
+        looped.export()
+
+
+@attending("xla")
+def test_a_loop_passing_messages_resumes_as_it_never_stopped(tmp_path):
+    """A run of a decoder passing messages stopped after two steps and resumed to four lands, bit for bit,
+    where the run never stopped lands: its merges are parameters it checkpoints and resumes (`Loop.PASSED`
+    holds no messages, so a resume compares them)."""
+    from test_data_mixtures import assert_same, parameters
+    from test_pass_weights import phased_draw, phased_loader, phased_trainer
+
+    from dew.training import Checkpoints
+
+    tokens, _ = phased_draw(0)
+    model = CausalTransformer(vocab_size=256, emb_features=32, num_layers=3, num_heads=2, mlp_features=48,
+                              max_seq_len=128,
+                              loop=Loop(3, step_norm=False, layers=(1, 3), messages=CrossPass(block_size=1,
+                                                                                               rank=4)))
+
+    def fitted(directory, steps):
+        return phased_trainer(model, 0, None, checkpoints=Checkpoints(str(directory), keep=8)).fit(
+            phased_loader(tokens), steps=steps, log_every=100, checkpoint_every=1)
+
+    whole = fitted(tmp_path / "whole", 4)
+    fitted(tmp_path / "resumed", 2)
+    resumed = fitted(tmp_path / "resumed", 4)
+    assert int(resumed.step) == 4
+    assert_same(parameters(whole), parameters(resumed), "the resumed run is not the run unstopped")

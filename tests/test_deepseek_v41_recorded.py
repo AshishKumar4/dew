@@ -18,10 +18,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_arithmetic import float64_held
-from deepseek_recorded import assert_cached_run_as_recorded, assert_selections_clear
+from deepseek_recorded import (
+    assert_cached_run_as_recorded,
+    assert_selections_clear,
+    cleared_rows,
+    held_to_the_release,
+)
 from deepseek_v41_support import TINY
 from model_support import attending
-from reference_error import assert_as_exact
+from reference_error import as_given, assert_as_exact
 
 source = pytest.fixture(scope="module")(deepseek_v41_support.source)
 
@@ -128,3 +133,67 @@ def test_a_cached_run_and_its_drafts_are_on_par_with_the_releases(source):
         rows = stored["cached_rows"]
     assert_cached_run_as_recorded(RECORDING, loaded, plain, rows, int(reference["decode_prompt"]),
                                   "deepseek v41 plain cached")
+
+
+@pytest.fixture(scope="module")
+@attending("reference")
+def recorded_rows(source):
+    """The rows the recording drew (recording_rows.npz), each of whose selections Dew's plain forward clears
+    `selection_margins.MARGIN` by too (`cleared_rows`)."""
+    loaded, plain, _ = source
+    with np.load(TINY / "recording_rows.npz") as stored:
+        return cleared_rows(plain, loaded.variables, loaded.model_config, stored["rows"], "recorded row")
+
+
+SHIFT = 8
+"""How far the shifted rows' given positions sit past their indices: a multiple of every compression
+rate, so a query that read entries by its given place would see SHIFT // rate windows of later tokens."""
+
+
+@attending("reference")
+@pytest.mark.shared_setup("recorded_rows")
+def test_an_interior_gap_leaves_every_window_on_its_rows_real_tokens(source, recorded_rows):
+    """Uncached, three padding slots inside each row leave each real token's sliding window counting
+    its row's real tokens (`counted_places`), as a cache's slots count them, and its compressed windows
+    and n-grams on them: over drawn rows the release selects over as it would without the gap, the real
+    tokens' logits are on par with the release's of the rows without it from its float64 run's (check 1,
+    the recording's), where a window counted by index let the gap crowd out the keys before it (audit
+    NN-02)."""
+    loaded, plain, _ = source
+    at, gap = 5, 3
+    draw, reference, truth, seeds = held_to_the_release(RECORDING, plain, loaded.variables, recorded_rows,
+                                                         "deepseek v41 plain rows")
+
+    @jax.jit
+    def gapped(ids):
+        filler = jnp.zeros((ids.shape[0], gap), ids.dtype)
+        tokens = jnp.concatenate([ids[:, :at], filler, ids[:, at:]], axis=1)
+        slots = jnp.arange(tokens.shape[1])
+        real = (slots < at) | (slots >= at + gap)
+        logits = plain.apply(loaded.variables, tokens, attention_mask=jnp.broadcast_to(real, tokens.shape))
+        return jnp.concatenate([logits[:, :at], logits[:, at + gap:]], axis=1)
+
+    assert_as_exact(as_given(lambda index, inputs: {"logits": gapped(jnp.asarray(inputs["input_ids"]))}),
+                    reference, draw, "an interior gap", seeds=seeds, truth_fn=truth)
+
+
+@attending("reference")
+@pytest.mark.shared_setup("recorded_rows")
+def test_shifted_positions_compute_the_unshifted_rows_logits(source, recorded_rows):
+    """Uncached, positions given SHIFT past the tokens' indices: every rotation is relative, each
+    compressed entry is visible by its window's tokens' ranks and rotates at its window's first given
+    place, where its queries rotate (`window_origins`), so over drawn rows the logits are on par with
+    the release's of the rows at their indices from its float64 run's (check 1, the recording's);
+    entries visible by the given places showed each query windows of later tokens, and entries rotated
+    at zero-based origins sat SHIFT away from their queries (audit NN-03)."""
+    loaded, plain, _ = source
+    draw, reference, truth, seeds = held_to_the_release(RECORDING, plain, loaded.variables, recorded_rows,
+                                                         "deepseek v41 plain rows")
+
+    @jax.jit
+    def shifted(ids):
+        return plain.apply(loaded.variables, ids,
+                           positions=jnp.broadcast_to(jnp.arange(ids.shape[1]) + SHIFT, ids.shape))
+
+    assert_as_exact(as_given(lambda index, inputs: {"logits": shifted(jnp.asarray(inputs["input_ids"]))}),
+                    reference, draw, "shifted positions", seeds=seeds, truth_fn=truth)

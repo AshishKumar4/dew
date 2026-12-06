@@ -116,3 +116,168 @@ def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):
     np.testing.assert_array_equal(np.asarray(speculated.lengths), 6)
 
 
+@pytest.mark.parametrize('paged', [False, True], ids=['dense', 'paged'])
+def test_a_local_draft_layer_caches_its_window_alone(source, paged):
+    """A local draft layer's cached context holds its window's places alone (row 13541): its stores are
+    `window` slots long, a ring unpaged even where the target's cache is paged (pages of 64 slots, which
+    no window of 16 divides), where a global layer's hold the decoder's capacity, or the pages the target
+    names; the cached draft is opened and drafts."""
+    import dataclasses
+
+    from dew.nn.kv_cache import KVCache
+
+    model = source.model if not paged else source.model.clone(
+        kv_cache=dataclasses.replace(source.model.kv_cache or KVCache(), page_size=64))
+    _, opened = model.apply(source.variables, SHAPE[0], method='init_draft_cache', mutable=['cache'])
+    spec = RELEASE['mtp_config']
+    for index in range(spec['num_hidden_layers']):
+        held = opened['cache']['block_drafter'][f'layers_{index}']['self_attn']['held_context']
+        lengths = {held[name].shape[1] for name in ('cached_key', 'cached_value')}
+        if index in spec['local_layer_ids']:
+            assert lengths == {spec['sliding_window_size']}, (index, lengths)
+        elif not paged:
+            assert lengths == {model.max_seq_len}, (index, lengths)
+    if not paged:
+        return
+    inputs = draw(0)
+    context = draft_taps(model, source.variables, inputs['input_ids'])
+    _, written = model.apply({**source.variables, 'cache': opened['cache']}, context, None, method='draft',
+                             mutable=['cache'])
+    drafted = model.apply({**source.variables, 'cache': written['cache']}, None, inputs['anchor'],
+                          method='draft', mutable=['cache'])[0]
+    assert np.all(np.isfinite(np.asarray(drafted.logits)))
+
+
+@attending('reference')
+def test_the_markov_heads_packed_projection_writes_its_live_kernels(source):
+    """The Markov head's `rnn_proj` an export writes packs its step's and its context's live kernels back
+    (`Packed`, row 13538): one weight of each changed, the written tensor is the release's with exactly those
+    two entries changed, at the step's columns (the first 2r) and the context's (after them), its bias the
+    context's."""
+    from safetensors.numpy import load_file
+
+    # The loader's own layouts of the packed tensors (`decoder_bindings`), which an export writes.
+    layouts = {layout.name: layout for layout in source.weight_layouts}
+    head = source.variables['params']['block_drafter']['markov_head']
+    rank = RELEASE['mtp_config']['markov_rank']
+    step = {'kernel': head['rnn_step']['kernel'].at[1, 2].add(1.0)}
+    context = {**head['rnn_context'], 'kernel': head['rnn_context']['kernel'].at[3, 4].add(1.0)}
+    drafter = {**source.variables['params']['block_drafter'],
+               'markov_head': {**head, 'rnn_step': step, 'rnn_context': context}}
+    changed = {**source.variables, 'params': {**source.variables['params'], 'block_drafter': drafter}}
+    given = load_file(TINY / 'mtp.safetensors')
+    expected = np.asarray(given['markov_head.rnn_proj.weight'], np.float32).copy()
+    expected[2, 1] += 1.0
+    expected[4, 2 * rank + 3] += 1.0
+    weight, bias = (layouts[f'mtp.markov_head.rnn_proj.{leaf}'] for leaf in ('weight', 'bias'))
+    np.testing.assert_array_equal(np.asarray(weight.export(changed), np.float32), expected)
+    np.testing.assert_array_equal(np.asarray(bias.export(changed), np.float32),
+                                  np.asarray(given['markov_head.rnn_proj.bias'], np.float32))
+
+
+def test_a_release_writes_each_sidecars_tensors_to_its_own_file(tmp_path):
+    """A release whose family keeps more of its tensors beside its weights (`Placed.sidecars`, Inkling 2's
+    `mtp.safetensors`) writes each sidecar's tensors to its own file under their own names, the prefix
+    off, none of them in the root's shards, as a load reads them back (`sources.with_sidecars`) (row
+    13538); the rest in the shards as before."""
+    from safetensors.numpy import load_file
+
+    from dew.interop.releases import Placed, ReleasePlan
+
+    trunk, head = np.arange(6, dtype=np.float32).reshape(2, 3), np.arange(4, dtype=np.float32)
+    tensors = {'model.weight': trunk, 'mtp.fuse_weight': head}
+    plan = ReleasePlan(Placed({'': ({'model_type': 'tiny'}, tensors)}, sidecars={'mtp.safetensors': 'mtp.'}))
+    plan.write(tmp_path)
+    side = load_file(tmp_path / 'mtp.safetensors')
+    assert list(side) == ['fuse_weight']
+    np.testing.assert_array_equal(side['fuse_weight'], head)
+    shards = {name: tensor for path in tmp_path.glob('model*.safetensors') for name, tensor in
+              load_file(path).items()}
+    assert list(shards) == ['model.weight']
+    np.testing.assert_array_equal(shards['model.weight'], trunk)
+
+
+def test_a_release_is_one_generation_whatever_file_its_save_fails_at(tmp_path):
+    """A release's save builds the whole release apart and puts it in place at once (row 13730): one
+    that fails at its sidecar, as one that fails at its trunk, leaves the earlier release whole, byte for
+    byte, and nothing of its own beside it; one into a directory not yet made, or emptied, is put in
+    place whole; and a directory holding an entry no export writes, at its top or deeper (a file in a
+    folder the export writes, weights in a folder it writes none of or of a stem it writes none of there, a
+    link to a folder, an empty folder), or that is a file or a link itself, is refused, the release beside
+    it as it was; an earlier export's release record, which a release stating none drops, is not."""
+    from dew.interop.release_record import RELEASE_FILE
+    from dew.interop.releases import Placed, ReleasePlan
+    from dew.interop.safetensors_io import LazyTensors, tensor_specs
+
+    def plan(tensors):
+        return ReleasePlan(Placed({'': ({'model_type': 'tiny'}, tensors)},
+                                  sidecars={'mtp.safetensors': 'mtp.'}))
+
+    def snapshot(directory):
+        return {path.name: path.read_bytes() for path in directory.iterdir()}
+
+    trunk, head = np.arange(6, dtype=np.float32).reshape(2, 3), np.arange(4, dtype=np.float32)
+    release = tmp_path / 'release'
+    plan({'model.weight': trunk, 'mtp.fuse_weight': head}).write(release)
+    before, around = snapshot(release), sorted(path.name for path in tmp_path.iterdir())
+    changed = {'model.weight': trunk + 1, 'mtp.fuse_weight': head + 1}
+    for failing in changed:
+        def read(name, failing=failing):
+            if name == failing:
+                raise OSError(f"{failing}'s storage went away")
+            return changed[name]
+
+        with pytest.raises(OSError):
+            plan(LazyTensors(tensor_specs(changed), read)).write(release)
+        assert snapshot(release) == before, failing
+        assert sorted(path.name for path in tmp_path.iterdir()) == around, failing
+    fresh = tmp_path / 'fresh' / 'release'
+    plan(changed).write(fresh)
+    plan(changed).write(release)
+    assert snapshot(fresh) == snapshot(release) != before
+    (release / 'notes.txt').write_text('mine')
+    after = snapshot(release)
+    with pytest.raises(FileExistsError):
+        plan({'model.weight': trunk, 'mtp.fuse_weight': head}).write(release)
+    assert snapshot(release) == after
+    # Deeper entries of its own: a file in a folder the next export writes too, weights in a folder it
+    # writes none of, and a link to a folder, none followed: each refused, kept.
+    vocabulary = tmp_path / 'vocab.txt'
+    vocabulary.write_text('a b')
+    parted = ReleasePlan(Placed({'': ({'model_type': 'tiny'}, {'model.weight': trunk}),
+                                 'transformer': ({'model_type': 'tiny'}, {'model.weight': trunk})},
+                                files={'transformer/tokenizer/vocab.txt': vocabulary}))
+    for entry in ('transformer/notes.txt', 'backup/model.safetensors', 'linked',
+                  'transformer/tokenizer/model.safetensors',
+                  'transformer/diffusion_pytorch_model.safetensors'):
+        target = tmp_path / entry.replace('/', '-')
+        target.mkdir()
+        parted.write(target)
+        if entry == 'linked':
+            (target / entry).symlink_to(tmp_path / 'fresh', target_is_directory=True)
+        else:
+            (target / entry).parent.mkdir(exist_ok=True)
+            (target / entry).write_text('mine')
+        with pytest.raises(FileExistsError):
+            parted.write(target)
+        assert (target / entry).exists(), entry
+    # An empty folder no export writes is an entry of its own, refused, kept (train 1383's review: one was
+    # dropped unlisted); the release record an earlier export wrote is the writer's own, dropped by a
+    # release that states none (`Release.write`).
+    target = tmp_path / 'with-backup'
+    parted.write(target)
+    (target / 'backup').mkdir()
+    with pytest.raises(FileExistsError):
+        parted.write(target)
+    assert (target / 'backup').is_dir()
+    (target / 'backup').rmdir()
+    (target / RELEASE_FILE).write_text('{"step": 3}')
+    parted.write(target)
+    assert not (target / RELEASE_FILE).exists()
+    # A destination that is a file of its own, or a link to a release: refused, kept as it was.
+    (tmp_path / 'a-file').write_text('mine')
+    (tmp_path / 'a-link').symlink_to(fresh, target_is_directory=True)
+    for name in ('a-file', 'a-link'):
+        with pytest.raises(FileExistsError):
+            parted.write(tmp_path / name)
+    assert (tmp_path / 'a-file').read_text() == 'mine' and (tmp_path / 'a-link').resolve() == fresh

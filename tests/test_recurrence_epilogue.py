@@ -8,10 +8,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, lowers
+from generation_support import COMPILES_ON_CPU, ONE_MULTIPROCESSOR, lowers
+from reference_error import assert_as_exact
 
 from dew.nn import norms
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, recurrence
+from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kernels.templates import resources
 from dew.nn.kernels.templates.recurrence import mainloop, template
 from dew.nn.mixers.mamba2 import MambaRMSNormGated
@@ -145,3 +147,61 @@ def test_a_norm_form_the_fused_kernel_lacks_is_xlas_alone():
     assert refused.value.first.code == 'form'
 
 
+def epilogue_truth(form: dict | None = None):
+    """`epilogue_run`'s truth: the chunked op's portable math in float64 with the norm of `form` after it,
+    reading the exact output (a read-back dtype narrows the float64 truth)."""
+    norm = norms.OutputNorm(1e-6, 'sigmoid', **(form or {}))
+    hooks = recurrence.Hooks(decay='scalar', scale=0.125, output=norm)
+
+    def truth(*operands):
+        with jax.enable_x64(new_val=True), generation.chosen(gated_delta_rule='xla'):
+            q, k, v, g, beta, z, weight = (jnp.asarray(x, jnp.float64) for x in operands)
+            return chunk(hooks, Chunk(q, k, v, log_decay=g, beta=beta, z=z, weight=weight),
+                         dtype=jnp.float64)[0]
+
+    return truth
+
+
+OUTPUT = 'recurrence_alone_output'
+"""The output launch's name, a forward alone's."""
+
+
+ONE_PROGRAM = resources.Residents(((OUTPUT, 1),))
+"""The output launch at one program a multiprocessor."""
+
+
+def output_programs(block: int, target: generation.GpuTarget, residents: resources.Residents = ONE_PROGRAM
+                    ) -> int:
+    """The programs `epilogue_run`'s fused rule's output launch runs on `target` at `residents`, planned
+    (`template.planned`) over `epilogue_draw`'s operands as the rule takes them (the delta rule's write gate
+    in their dtype)."""
+    q, k, v, g, beta, z, weight = (jax.ShapeDtypeStruct(x.shape, x.dtype) for x in epilogue_draw(0))
+    beta = jax.ShapeDtypeStruct(beta.shape, q.dtype)
+    launches = template.planned(q, k, v, g, beta, tiles=epilogue_tiles(block, residents),
+                                family=template.bundle(target, q.dtype), target=target, backward=False,
+                                normed=epilogue_norm(), gate=z, weight=weight)
+    (output,) = (launch for launch in launches if launch.name == OUTPUT)
+    return output.programs
+
+
+@pytest.mark.parametrize('block', EPILOGUE_BLOCKS.values(), ids=EPILOGUE_BLOCKS)
+def test_each_tile_a_persistent_program_walks_takes_its_own_norm(block):
+    """`epilogue_run`'s fused rule on one multiprocessor holding one program of its output launch
+    (`ONE_MULTIPROCESSOR`, `ONE_PROGRAM`), whose persistent program walks the launch's two chunks of two
+    heads in turn: each tile's rows' sums from zero and its rows normalized past its own walk
+    (`mosaic.Walk.persisted`'s read, row 14296), on par from float64 with the same launches' norm after them
+    (check 1), at one value block (its row carried) and two (its rows staged in the launch's tile, each tile
+    writing them again). Its one program walks the tiles an H100 runs a program each (`output_programs`)."""
+    assert output_programs(block, ONE_MULTIPROCESSOR) == 1 < output_programs(
+        block, generation.gpu_target('sm90'), resources.Residents())
+
+    def on_one(run):
+        def ran(*operands):
+            with generation.assumed(ONE_MULTIPROCESSOR, interpreted=True):
+                return run(*operands)
+        return ran
+
+    fused, apart = (jax.jit(on_one(epilogue_run(block, kept, residents=ONE_PROGRAM)))
+                    for kept in (True, False))
+    assert_as_exact(fused, apart, epilogue_draw, f'one persistent program\'s norms at {block}', seeds=8,
+                    truth_fn=epilogue_truth())

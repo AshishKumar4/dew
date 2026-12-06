@@ -49,7 +49,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inputs import MixerCall
 from dew.nn.kv_cache import KVCache
 from dew.nn.mla import MultiHeadLatentAttention
-from dew.nn.rope import YarnScaling
+from dew.nn.rope import LongRopeScaling, RopeScaling, YarnScaling
 from dew.nn.sharding import down_projection
 from dew.objectives.lm import LMObjective
 from dew.objectives.routing import ExpertBalance
@@ -434,3 +434,26 @@ def test_the_deepseek_stack_fits_on_the_mesh(fsdp, expert):
 # --------------------------------------------------------------------------
 
 
+@attending("reference")
+@pytest.mark.parametrize("scaling", [
+    RopeScaling(factor=8.0, low_freq_factor=1.0, high_freq_factor=4.0, original_max_position_embeddings=4),
+    LongRopeScaling(short_factor=(1.0, 1.5, 2.0, 2.5), long_factor=(3.0, 4.0, 5.0, 6.0),
+                    original_max_position_embeddings=4)], ids=["llama3", "longrope"])
+def test_the_mla_kind_rotates_by_the_models_rope_scaling(scaling):
+    """A model's Llama 3.1 or LongRoPE scaling reaches its latent attention as
+    it reaches its ordinary attention (`MixerContext.rope_scaling`): the
+    kind's layer computes, bit for bit, what the standalone block given that
+    scaling computes, where a kind that forwarded YaRN alone rotated at the
+    plain frequencies (audit NN-04). The seven positions pass LongRoPE's four,
+    so it reads its long factors."""
+    settings = CONFIG["v3"]
+    tensors = fixture("mla_v3")
+    model = mla_model(settings, rope_scaling=scaling)
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.zeros((2, 7), jnp.int32)))
+    layer = variables["params"]["layers_0"]
+    variables = {**variables, "params": {
+        **variables["params"], "layers_0": {**layer, "self_attn": block_variables(tensors)["params"]}}}
+    hidden = jnp.asarray(tensors["hidden"])
+    inside = model.apply(variables, hidden, method=lambda m, x: m.layers[0].self_attn(x))
+    standalone = mla_module(settings).clone(rope_scaling=scaling).apply(block_variables(tensors), hidden)
+    np.testing.assert_array_equal(inside, standalone)

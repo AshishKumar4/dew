@@ -11,11 +11,12 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 from lane_environment import outside_suite
-from tool_support import REPO_ROOT, load
+from tool_support import REPO_ROOT, load, run_from
 
 from tools.benchmark_cases import cpu_smoke_cases
 
@@ -116,3 +117,122 @@ def a_cases_measured_peak_holds_at_least_the_bytes_xla_planned(tmp_path):
     assert any(traced.rglob("*.xplane.pb")) and "device_busy_percent" in row
 
 
+def test_a_case_naming_another_file_than_a_checkpoints_config_is_refused(tmp_path):
+    """A checkpoint is named by its directory or its config.json, which a load reads: a case naming another
+    file of a directory (a tweaked config beside the checkpoint's own) is refused rather than measured as the
+    directory's config.json."""
+    step = load("benchmark_step")
+    config = json.loads((FIXTURES / "qwen35-tiny" / "config.json").read_text())
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "tweaked.json").write_text(json.dumps({**config, "num_hidden_layers": 1}))
+    case = step.Case("causal_transformer", hf_config=str(tmp_path / "tweaked.json"), dtype="float32",
+                     batch_size=2, seq_len=8)
+    with pytest.raises(ValueError):
+        case.trunk_fields()
+
+
+def test_a_window_reads_invalid_where_any_of_its_steps_went_non_finite_not_only_its_last():
+    """A compiled step's windows keep every step's loss and finiteness on the device and read them once the
+    window is over: one step that went non-finite (its own flag, or its loss) makes the window's count
+    nonzero, though the steps after it recovered; the count is of the steps since the last read (audit,
+    2026-11-14: only the last step's finiteness was kept, so a NaN mid-window was timed)."""
+    import jax.numpy as jnp
+
+    # Run from tools/, as the script runs, which imports its siblings (`benchmark_cases`).
+    with run_from("benchmark_models", "tools") as tool:
+        compiled = tool.CompiledStep(None, None, 0.0)
+    for loss, finite in ((1.0, True), (float("nan"), True), (2.0, False), (0.5, True)):
+        compiled.taken.append((jnp.float32(loss), jnp.asarray(finite)))
+    assert compiled.nonfinite() == 2
+    compiled.taken.append((jnp.float32(0.4), jnp.asarray(1, dtype=bool)))
+    assert compiled.nonfinite() == 0
+
+
+def test_a_prepare_that_cannot_compile_a_case_ahead_fails_and_a_run_handed_its_directory_refuses_one_missing(
+        tmp_path, monkeypatch):
+    """`--compile-ahead` keeps each case it compiled and fails where this host refused one (`Unlowerable`),
+    so the job's prepare fails; and a run handed a directory of steps compiled ahead refuses a case the
+    directory lacks, never compiling its own on the GPU in its place (row 10796: the prepare exited 0 without
+    the case's step, and the run compiled it)."""
+    from dew.nn.kernels.selection import Unlowerable
+
+    tool = load("benchmark_step")
+    ahead = tmp_path / "ahead"
+    config = tool.BenchmarkConfig(preset='cpu-smoke', architectures=['causal_transformer', 'simple_dit'],
+                                  warmup=1, steps=1, dtype='float32', compile_ahead=str(ahead),
+                                  generation="sm90", capacity_gib=80)
+    compiled, refused = tool.build_cases(config)
+
+    class Ahead:
+        def save(self, path):
+            Path(path).write_text("a step")
+
+    def ahead_of(case, *_):
+        if case.architecture == refused.architecture:
+            raise Unlowerable("attention", "flash", "library unavailable")
+        return Ahead()
+
+    monkeypatch.setattr(tool, "ahead_of", ahead_of)
+    with pytest.raises(SystemExit):
+        tool.main(config)
+    assert sorted(path.name for path in ahead.iterdir()) == [tool.ahead_name(compiled)]
+    # A run of the refused case, handed the directory, refuses it before it builds a trainer.
+    monkeypatch.setattr(tool, "build_trainer", lambda *_, **__: pytest.fail("compiled in its place"))
+    run = tool.BenchmarkConfig(preset='cpu-smoke', architectures=[refused.architecture], warmup=1, steps=1,
+                               dtype='float32', ahead=str(ahead))
+    with pytest.raises(SystemExit):
+        tool.measure(*tool.build_cases(run), run)
+
+
+def test_the_tools_step_is_the_program_a_runs_first_step_compiles(monkeypatch):
+    """The step the tool times (`benchmark_models.compiled_step`) is the program a run's first step compiles:
+    lowered for a GPU (`lower_for`), the tool's compile and a fit over the same batches lower one program
+    (`dew.nn.kernels.options.program_digest`), the tool handing its compile each batch as fit hands its
+    step, its rows marked, its work counted and its host fields apart (`dew.training.ahead.step_batch`, row
+    3700)."""
+    from dew.data.dataset import Loader
+    from dew.nn.kernels.options import program_digest
+    from dew.training._lowering import Lowered
+
+    tool = load("benchmark_step")
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))
+    import benchmark_models as models
+    config = tool.BenchmarkConfig(preset='cpu-smoke', architectures=['causal_transformer'], warmup=1, steps=1,
+                                  dtype='float32')
+    (case,) = tool.build_cases(config)
+
+    def lowered(run) -> str:
+        trainer = models.build_trainer(case)
+        trainer.lower_for = "sm90"
+        with pytest.raises(Lowered) as raised:
+            run(trainer)
+        return program_digest(raised.value.lowered)
+
+    def timed(trainer):
+        with models.compiled_step(case, trainer):
+            pass
+
+    def fitted(trainer):
+        data = Loader(lambda partition: models.batches(case, trainer.device_mesh), None,
+                      batch=case.batch_size, records=None)
+        trainer.fit(data, steps=1)
+
+    assert lowered(timed) == lowered(fitted)
+
+
+def test_a_benchmarks_rows_reach_a_tracker_after_its_cases_one_step_a_case(tmp_path):
+    """`--tracked` logs each case's row, its numbers by its architecture, into a tracker once every case is
+    measured, one step a case in order: an operational run's MFU and step time where a training run's land
+    (row 285); a row's text and flags are no metric, and a row whose steps went non-finite is logged not at
+    all (row 11745)."""
+    from dew.training.tracker import LocalTracker
+
+    step = load("benchmark_step")
+    rows = [{"architecture": "simple_dit", "ms_per_step": 12.5, "mfu": 0.31, "device_kind": "cpu",
+             "fixed_batch": False, "finite": True},
+            {"architecture": "unet", "ms_per_step": 30.0, "mfu": None, "devices": 1, "finite": True},
+            {"architecture": "dit", "ms_per_step": 8.0, "mfu": 0.5, "finite": False}]
+    step.tracked(rows, LocalTracker(tmp_path))
+    assert LocalTracker(tmp_path).scalars() == [
+        (0, {"simple_dit/ms_per_step": 12.5, "simple_dit/mfu": 0.31}),
+        (1, {"unet/ms_per_step": 30.0, "unet/devices": 1.0})]

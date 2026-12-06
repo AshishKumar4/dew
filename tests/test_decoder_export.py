@@ -112,6 +112,7 @@ from reference_error import (
     assert_as_exact_over_orders,
     assert_computes_the_oracle,
     distance,
+    widened,
     within,
 )
 from residual_orders import model_axes, orders, permuted, residual_width
@@ -119,6 +120,7 @@ from residual_orders import model_axes, orders, permuted, residual_width
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.interop.safetensors_io import save_hf_layout
 from dew.interop.sources import load_shards
+from dew.registry import ModelConfig
 from tools import decoder_export_reference as tool
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -791,3 +793,41 @@ def test_a_standalone_glm5_exports_prediction_depths_that_draft_as_they_did(vari
     np.testing.assert_array_equal(speculative.lengths, ordinary.lengths)
 
 
+GLM5_DEPTH_SEEDS = {"released": 8, "native_geometry": 16}
+"""Check 1's declared seeds for a standalone GLM-5 export's depth logits against transformers', each
+variant's, sized by `seeds_for` (armada's CPU, 2026-12-04)."""
+
+
+@attending("reference")
+@pytest.mark.shared_setup("glm5_standalone", by=r"[a-z_]+")
+@pytest.mark.parametrize("variant", ["released", "native_geometry"])
+def test_a_standalone_glm5_exports_prediction_depths_whose_logits_are_its_own(variant, glm5_exports):
+    """A GLM-5 decoder with prediction depths (the dense variant has none), written standalone: its reload is
+    the decoder bit for bit, depth logits and all (`interop_support.assert_restores`), and transformers'
+    depth logits over the export are on par with Dew's over drawn ids, check 1 from the depths' float64
+    logits; that the reload drafts as the original decodes is the test beside it (row 7452)."""
+    import jax.numpy as jnp
+
+    model, variables, ids, restored, directory = glm5_exports(variant)
+    assert model.num_nextn_predict_layers and restored.model.num_nextn_predict_layers
+    assert_restores(model, variables, restored, ids)
+    # Each forward compiled once, as a user runs it, not op by op.
+    depths = jax.jit(functools.partial(prediction_logits, model))
+    np.testing.assert_array_equal(
+        np.asarray(jax.jit(functools.partial(prediction_logits, restored.model))(restored.variables,
+                                                                                 jnp.asarray(ids))),
+        np.asarray(depths(variables, jnp.asarray(ids))))
+    with jax.enable_x64(new_val=True):
+        wide = ModelConfig.from_model(model).with_dtype("float64").build()
+        wide_depths, wide_variables = jax.jit(functools.partial(prediction_logits, wide)), widened(variables)
+
+    def truth(tokens):
+        with jax.enable_x64(new_val=True):
+            return np.asarray(wide_depths(wide_variables, jnp.asarray(tokens)))
+
+    drawn = token_draw(0x7452, int(ids.max()) + 1, ids.shape, low=int(ids.min()))
+    assert_as_exact(as_given(lambda tokens: np.asarray(depths(variables, jnp.asarray(tokens)), np.float64)),
+                    as_given(lambda tokens: np.asarray(tool.glm5_prediction_logits(CASES["glm5_next"],
+                                                                                   directory, tokens))),
+                    drawn, f"{variant}'s depth logits against transformers'", seeds=GLM5_DEPTH_SEEDS[variant],
+                    truth_fn=as_given(truth))

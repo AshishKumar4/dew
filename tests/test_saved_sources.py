@@ -847,3 +847,49 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its
     assert DecisionRunConfig.load(str(tmp_path / "runs" / "unlooped")).loop == REMOVED
     unlooped = Pretrained.load(str(tmp_path / "runs" / "unlooped"))
     assert unlooped.model.loop is None and unlooped.export()
+
+
+@pytest.mark.shared_setup("native_release_run")
+def test_a_run_exported_to_a_store_is_refused_before_anything_is_written(native_release_run, tmp_path,
+                                                                        monkeypatch):
+    """`dew export <run> <store URI>` is refused before anything is written, the store and this host's disk
+    alike, as a store has no rename to publish a release whole; a local destination exports (row 14124:
+    `gs://bucket/x` taken as a path was written under `gs:/bucket/x` on the local disk, the export reported
+    as published in the store)."""
+    import uuid
+
+    from dew._cli.main import main
+    from dew.data.storage import Store
+
+    root, _, source, _ = native_release_run
+    monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
+    monkeypatch.chdir(tmp_path)
+    remote = f"memory://export-{uuid.uuid4().hex}"
+    with pytest.raises(ValueError):
+        main(["export", str(source), remote])
+    fs, path = Store(remote).resolve()
+    assert not fs.exists(path) and not list(tmp_path.iterdir())
+    assert main(["export", str(source), str(tmp_path / "local")]) == 0
+    assert (tmp_path / "local").is_dir()
+
+
+@pytest.mark.parametrize("record", [
+    {"run": "/runs/first", "step": "latest", "ema": None},
+    {"run": "/runs/first", "step": True, "ema": None},
+    {"run": "/runs/first", "step": 3, "ema": "false"},
+    {"run": "/runs/first", "step": 3},
+    {"run": "/runs/first", "step": None, "ema": None},
+    {"run": "/runs/first", "step": [3], "ema": None},
+    {"run": "/runs/first", "step": {"function": "dew.registry:to_record"}, "ema": None},
+])
+def test_a_release_record_of_another_shape_is_refused(record):
+    """A cache release's record of the saved run it holds (`Held`) is a run's directory, a step (never a
+    moving selection) and an EMA choice (a boolean or none): any other is refused, as a record its own
+    write never makes; one of its shape reads back as written."""
+    from dew.interop.saved_sources import Held
+
+    with pytest.raises(ValueError):
+        Held.read(record)
+    held = Held("/runs/first", 3, None)
+    assert held.record() == {"run": "/runs/first", "step": 3, "ema": None}
+    assert Held.read(held.record()) == held

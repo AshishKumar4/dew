@@ -739,3 +739,67 @@ def test_an_offloaded_cache_serves_what_a_resident_one_serves(paged):
         assert_same_generation(mine, theirs)
 
 
+def test_a_server_draws_at_its_tasks_progress_and_at_each_version_it_loads():
+    """A server built from a task that draws at a run's progress (a DEX decoder half way through its
+    anneal, `TextGeneration.progress`) draws as the task does, and reloaded at another version's
+    (`Server.reload`, as `NativeRolloutServer.load` reloads it) as the task at that progress does; one
+    built at the run's end serves that end, refusing a run's progress, and a rollout server, which loads
+    each run version at its progress, refuses it (ledger 2695)."""
+    from dew.inference.rollouts import NativeRolloutServer
+    from dew.nn.dex import DifferentialExtension
+    from dew.nn.progress import END, Progress
+
+    model = decoder().clone(max_seq_len=128).with_dex(DifferentialExtension(((0, (0, 1)),), anneal_steps=10))
+    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+
+    def at(updates: int | None) -> TextGeneration:
+        progress = END if updates is None else Progress(jnp.asarray(updates, jnp.int32))
+        return TextGeneration(model, params, RunProcessor(Digits()), sampling=task().sampling,
+                              progress=progress)
+
+    server = Server.from_task(at(5), slots=2, capacity=128)
+    for actual, prompt in zip(server(PROMPTS[:2], 5, key=3), PROMPTS[:2], strict=True):
+        assert_same_draws(actual, at(5)(prompt, 5, key=3))
+    server.reload(params, Progress(jnp.asarray(1, jnp.int32)))
+    for actual, prompt in zip(server(PROMPTS[:2], 5, key=3), PROMPTS[:2], strict=True):
+        assert_same_draws(actual, at(1)(prompt, 5, key=3))
+    assert not np.array_equal(at(5)(PROMPTS[0], 5, key=3).host().raw_log_probs,
+                              at(1)(PROMPTS[0], 5, key=3).host().raw_log_probs)
+    with pytest.raises(ValueError):
+        Server.from_task(at(None), slots=2, capacity=128).reload(params, Progress(jnp.asarray(1, jnp.int32)))
+    with pytest.raises(ValueError):
+        NativeRolloutServer(Server.from_task(at(None), slots=2, capacity=128))
+
+
+def test_a_host_tier_keeps_a_digest_it_holds_in_the_slot_that_holds_it():
+    """A host tier asked to keep a digest it holds already (a prefix recomputed after its page left the
+    device) hands back the slot that holds it, kept most recently, so its two slots hold two entries:
+    kept again, the second slot it took was never freed, and the next entry evicted the first (row 12173)."""
+    from dew.inference.pages import HostTier
+
+    tier = HostTier(2)
+    first = tier.kept(b"a")
+    assert tier.kept(b"a") == first
+    tier.kept(b"b")
+    assert b"a" in tier and b"b" in tier
+    assert tier.kept(b"c") != tier.slot(b"b") and b"a" not in tier
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.mesh(devices=4)
+def test_a_chunked_server_over_row_groups_shares_pages_below_the_crossover():
+    """A server sharing prompts' pages (`PagedKV(shared=True)`) whose prompts prefill in pieces (`chunk`)
+    over a mesh's two row groups keeps its pages below the measured crossover (`SHARED_PAGES_FROM`): whole
+    rows prefill a piece only in the mixed admitting step, which row groups refuse, so the crossover is no
+    choice there (row 13539); each row draws what the task alone draws."""
+    from dew.inference.serving import SHARED_PAGES_FROM, PagedRows
+
+    sampling = Sampling(temperature=0, eos_token_ids=EOS)
+    lone = banked_task(sampling)
+    alone = [lone(prompt, budget, key=index)
+             for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True))]
+    assert SHARED_PAGES_FROM > 128
+    server, tickets = served_alongside(banked_task(sampling, devices=2), cache=PagedKV(shared=True), chunk=16)
+    assert server.groups == 2 and isinstance(server.rows, PagedRows)
+    for ticket, row in zip(tickets, [*alone, alone[2]], strict=True):
+        assert_same_draws(ticket.result(), row)

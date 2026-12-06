@@ -18,8 +18,9 @@ import pickle
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import pytest
-from model_support import TINY_DECODER, attending
+from model_support import TINY_DECODER, attending, decode_logits
 from reference_error import assert_as_exact, logits_operands, with_gradients
 from residual_orders import orders, permuted, residual_width
 from selection_margins import MARGIN, capturing, clearing, margin
@@ -29,11 +30,12 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import BlockWiring, DecoderBlock
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.cross_attention import CrossAttention
-from dew.nn.inputs import MixerCall
+from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.memory import Gate, InContextMemory, MLPMemory
 from dew.nn.mixer_base import MixerRefused
 from dew.nn.mixers import MixerContext
 from dew.nn.residuals import MLP_RESIDUALS, Residual
+from dew.optim import Muon
 from dew.registry import mixers
 
 VOCAB = 37
@@ -517,3 +519,112 @@ def test_a_cross_attention_feed_forward_keeps_its_rungs_where_the_trunk_has_none
     assert frozenset(retired.remat.save) & outputs == frozenset() and retired.recompute_more() is None
 
 
+RECURRENT = ("gated_delta_net", "kimi_delta_attention", "lightning_attention", "mamba", "mamba2", "mamba3",
+             "memory")
+"""The registered recurrent kinds, each beside attention in a hybrid."""
+
+
+LOCAL_SPANS = {"causal": ({}, np.ones((4, 4), bool)),
+               "window": ({"sliding_window": 2}, np.subtract.outer(np.arange(4), np.arange(4)) < 2),
+               "chunk": ({"attention_chunk": 2}, np.equal.outer(np.arange(4) // 2, np.arange(4) // 2))}
+"""A causal block's own visibility beyond causality, by its context's entries: none, a window of two keys,
+chunks of two places, each over four tokens; a windowed or chunked block runs `local_attention`."""
+
+
+@pytest.mark.parametrize(("stack", "kind", "residual_in_fp32"), [
+    *(("decoder", kind, wide) for kind in sorted(set(mixers.paths) - {"mlp"}) for wide in (True, False)),
+    *(("hybrid", kind, False) for kind in RECURRENT)])
+def test_a_decoder_of_no_compute_dtype_over_bfloat16_weights_decodes(stack, kind, residual_in_fp32):
+    """A decoder computing in no dtype of its own over bfloat16 weights decodes, every holder's cache keeping
+    what its forward writes: of each kind that keeps a decode cache, its stream summing in fp32 or not, each
+    norm reads an fp32 stream in its weight's dtype (`RMSNorm.weight_dtype_reads`, mamba_ssm's Block) and
+    Mamba-2's projection its scan in its projections' dtype (transformers' Mamba2Mixer), where the attention
+    kinds' keys and a short conv's history came in fp32 to a bfloat16 cache and were refused by the leaf's
+    name (row 6215; Falcon-H1's parallel mixer among them); and a hybrid of a recurrent kind beside full
+    attention keeps its stream in the weights' dtype, each recurrent layer's scan read back in its
+    projections' dtype where its reference casts it, where a gated delta net's, Kimi's or lightning's fp32
+    scan widened the stream and the attention's keys were refused (row 6935)."""
+    fields, overrides = KIND_FIELDS.get(kind, ({}, {}))
+    if stack == "hybrid":
+        model = tiny(max_seq_len=32, num_layers=2, layer_types=("recurrent", "full_attention"),
+                     kinds={"recurrent": {"mixer": {"class": kind, "fields": fields}}},
+                     **{key: value for key, value in overrides.items() if key != "num_layers"})
+    else:
+        model = tiny(mixer=mixers.build(kind, **fields), max_seq_len=32, residual_in_fp32=residual_in_fp32,
+                     **overrides)
+    tokens = jnp.asarray(np.random.default_rng(6215).integers(0, VOCAB, (2, 8)), jnp.int32)
+    variables = jax.tree.map(
+        lambda leaf: leaf.astype(jnp.bfloat16) if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf,
+        model.init(jax.random.key(0), tokens))
+    logits = decode_logits(model, variables, tokens[:, :5], tokens[:, 5:])
+    assert logits.shape == (2, 4, VOCAB) and bool(jnp.all(jnp.isfinite(logits)))
+
+
+@pytest.mark.check1_shards(seeds=256, per_task=64)
+def test_a_packed_row_of_deepseek_v4_computes_what_its_documents_compute_alone():
+    """`assert_packs_as_alone` over DeepSeek V4's attention, its 256 seeds drawn in map tasks of 64
+    (row 14100)."""
+    assert_packs_as_alone("deepseek_v4")
+
+
+@pytest.mark.check1_shards(seeds=512, per_task=128)
+def test_a_packed_row_of_gated_delta_net_computes_what_its_documents_compute_alone():
+    """`assert_packs_as_alone` over the gated delta net, its 512 seeds drawn in map tasks of 128
+    (ledger 4039)."""
+    assert_packs_as_alone("gated_delta_net")
+
+
+@attending("reference")
+@pytest.mark.parametrize("span", list(LOCAL_SPANS))
+def test_a_blocks_call_stating_its_keys_validity_alone_hides_those_keys(span):
+    """A causal attention block called with its keys' validity (`AttentionMetadata.key_valid`) and no
+    pairwise mask or key runs hides the keys it marks out from every query of the block's own causal
+    visibility (row 4771), a windowed or chunked one's local attention too: bit for bit the call over the
+    pairwise mask they mean, causal, within the span and valid, and not the call that states no
+    validity."""
+    from dew.nn.mixers.attention import CausalSelfAttention
+
+    entries, within = LOCAL_SPANS[span]
+    context = MixerContext(emb_features=64, num_heads=2, num_kv_heads=2, head_dim=32, max_seq_len=8,
+                           **entries)
+    layer = CausalSelfAttention(ctx=context)
+    x = jax.random.normal(jax.random.key(23), (2, 4, 64))
+    variables = layer.init(jax.random.key(22), x)
+    valid = jnp.asarray([[True, False, True, True], [True, True, True, False]])
+    seen = (jnp.tril(jnp.ones((4, 4), bool)) & within)[None] & valid[:, None, :]
+
+    def call(**metadata):
+        return np.asarray(layer.apply(variables, x, MixerCall(AttentionMetadata(**metadata))))
+
+    hidden = call(key_valid=valid)
+    assert hidden.tobytes() == call(pairwise_mask=seen).tobytes()
+    assert hidden.tobytes() != call().tobytes()
+
+
+@pytest.mark.parametrize("compressor", sorted(COMPRESSED))
+def test_deepseek_v4s_projections_are_matrices_muon_steps(compressor):
+    """Every DeepSeek V4 projection is a matrix by its declared axes, a contracted side and an output side,
+    which Muon orthogonalizes and steps (`OptimConfig(optimizer=Muon())`, its partition by the run's table of
+    the draw's axes): its attention's and its compressor's key/value projection and the compressor's gate
+    among them (row 6654), where their output side declared no axis and Muon refused the decoder."""
+    from dew.batch import unboxed
+    from dew.nn.sharding import boxed, boxed_axes
+    from dew.optim import OptimConfig, muon_partition
+
+    fields, overrides = KIND_FIELDS["deepseek_v4"]
+    model = tiny(mixer=mixers.build("deepseek_v4", **fields, **COMPRESSED[compressor]), max_seq_len=64,
+                 **overrides)
+    draw = model.init(jax.random.key(0), jnp.zeros((1, 16), jnp.int32))
+    params = unboxed(draw)["params"]
+    # The run's table of the draw's axes, which a trainer holds while its optimizer steps.
+    with boxed(boxed_axes(draw)):
+        split = muon_partition(params)
+        solver = OptimConfig(optimizer=Muon(), lr=1e-3).build(4)
+        gradients = jax.tree.map(lambda leaf: jnp.ones_like(leaf) / leaf.size, params)
+        updates, _ = solver.update(gradients, solver.init(params), params)
+    projections = {path: reason for path, reason in split.items()
+                   if path.endswith("['kernel']") and ("kv_proj" in path or "gate_proj" in path)}
+    assert any("kv_proj" in path for path in projections)
+    assert set(projections.values()) == {"muon"}, projections
+    for leaf in jax.tree.leaves(optax.apply_updates(params, updates)):
+        assert np.all(np.isfinite(np.asarray(leaf)))

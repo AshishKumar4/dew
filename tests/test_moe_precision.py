@@ -21,12 +21,13 @@ import pytest
 from flax import linen as nn
 from generation_support import interpreted_projection
 from jax.sharding import NamedSharding, PartitionSpec as P
-from reference_error import as_given, assert_as_exact, with_gradients
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
 from tuned import each_config
 
 from dew.nn.kernels import tuning
 from dew.nn.kernels.generation import chosen as kernel_choices
 from dew.nn.moe import ExpertMLP, expert_projection
+from dew.training import MeshSpec
 from tools import grouped_oracle as oracle
 
 pytestmark = pytest.mark.kernel
@@ -265,3 +266,66 @@ def exchange_residue_case():
     return x, kernel, dy
 
 
+@pytest.mark.usefixtures('x64')
+@pytest.mark.parametrize('compute,input_dtype,master', [
+    (jnp.bfloat16, jnp.bfloat16, jnp.float32), (jnp.bfloat16, jnp.float32, jnp.float64),
+    (jnp.float32, jnp.float32, jnp.float32), (jnp.float64, jnp.float64, jnp.float64)])
+@pytest.mark.parametrize('expert,fsdp', LAYOUTS)
+@pytest.mark.parametrize('rows', [True, False], ids=['rows', 'columns'])
+def test_a_projection_differentiates_the_same_law_in_every_direction(
+        compute, input_dtype, master, expert, fsdp, rows):
+    """JVP, VJP, forward-over-reverse and reverse-over-forward on the mesh on par with one device's by
+    check 1, truth the tangent law `dx @ Q(kernel) + Q(x) @ dkernel` in float64."""
+    sizes = jnp.full(8, 3, jnp.int32)
+
+    def draw(seed):
+        rng = np.random.default_rng([943, seed])
+        x = jnp.asarray(rng.normal(size=(24, 16)), input_dtype)
+        kernel = jnp.asarray(rng.normal(size=(8, 16, 16)), master)
+        dx = jnp.asarray(rng.normal(scale=.3, size=x.shape), input_dtype)
+        dkernel = jnp.asarray(rng.normal(scale=.3, size=kernel.shape), master)
+        return x, kernel, dx, dkernel, jnp.asarray(rng.normal(size=(24, 16)), jnp.float64)
+
+    @as_given
+    def law(x, kernel, dx, dkernel, cotangent):
+        qx, qk, qc = (rounded(value, compute) for value in (x, kernel, cotangent))
+        reverse_of_forward = (oracle.input_gradient(qc, dkernel, THREE_EACH),
+                              oracle.kernel_gradient(dx, qc, THREE_EACH))
+        return (oracle.forward(qx, qk, THREE_EACH),
+                oracle.forward(dx, qk, THREE_EACH) + oracle.forward(qx, dkernel, THREE_EACH),
+                (oracle.input_gradient(qc, qk, THREE_EACH), oracle.kernel_gradient(qx, qc, THREE_EACH)),
+                reverse_of_forward, reverse_of_forward)
+
+    def evaluate(x, kernel, dx, dkernel, cotangent, sizes):
+        def fn(x, kernel):
+            return jnp.asarray(expert_projection(x, kernel, sizes, compute, 'xla', None))
+
+        def scalar(x, kernel):
+            return jnp.sum(fn(x, kernel).astype(jnp.float64) * cotangent)
+
+        def directional(x, kernel):
+            return jnp.sum(jax.jvp(fn, (x, kernel), (dx, dkernel))[1].astype(jnp.float64) * cotangent)
+
+        y, tangent = jax.jvp(fn, (x, kernel), (dx, dkernel))
+        return (y, tangent, jax.grad(scalar, (0, 1))(x, kernel),
+                jax.jvp(jax.grad(scalar, (0, 1)), (x, kernel), (dx, dkernel))[1],
+                jax.grad(directional, (0, 1))(x, kernel))
+
+    mesh = MeshSpec(expert=expert, fsdp=fsdp).build()
+    kernels, inputs, outputs = shardings(mesh, rows)
+    specs = (inputs, kernels, inputs, kernels, outputs, NamedSharding(mesh, P()))
+    compiled = jax.jit(evaluate, out_shardings=(
+        outputs, outputs, (inputs, kernels), (inputs, kernels), (inputs, kernels)))
+
+    @as_given
+    def meshed(*operands):
+        arguments = tuple(jax.device_put(value, spec) for value, spec in zip(
+            (*operands, sizes), specs, strict=True))
+        with jax.set_mesh(mesh):
+            return compiled(*arguments)
+
+    label = (f"a projection's derivatives over expert {expert} fsdp {fsdp}, {'rows' if rows else 'columns'} "
+             f"split, {jnp.dtype(compute).name} compute, {jnp.dtype(input_dtype).name} tokens, "
+             f"{jnp.dtype(master).name} master")
+    assert_as_exact(meshed, jax.jit(lambda *operands: evaluate(*operands, sizes)), draw, label,
+                    seeds=FEWEST_SEEDS, truth_fn=law)

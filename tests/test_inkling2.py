@@ -15,6 +15,7 @@ from model_support import allocated_cache, attending, steps_from
 from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording, widened
 
 from dew.interop import Pretrained
+from dew.interop.hf_decoders import translate_config
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'hf'
 TINY = FIXTURES / 'inkling2-tiny'
@@ -125,6 +126,49 @@ def test_a_source_whose_loop_changed_is_refused_its_save():
         dataclasses.replace(loaded, model=loaded.model.clone(loop=passes)).export()
 
 
+@pytest.mark.parametrize(('section', 'change'), [
+    ('text_config', {'local_layer_ids': [0, 1, 2, 3, 4, 5]}), ('text_config', {'rope_theta': 10000.0}),
+    ('text_config', {'loop_config': {**RELEASE['text_config']['loop_config'], 'core_step': 1}}),
+    ('text_config', {'scoring_func': 'softmax'}), ('mtp_config', {'markov_head_type': 'bigram'}),
+    ('mtp_config', {'q_bias': True}), ('mtp_config', {'hidden_size': 32}),
+    ('mtp_config', {'dflare_mode': 'mean'}), ('mtp_config', {'max_position_embeddings': 64}),
+], ids=['kinds-disagreeing', 'unknown-field', 'unknown-loop-field', 'softmax-router', 'draft-bigram-head',
+        'draft-query-bias', 'draft-narrower', 'draft-unknown-field', 'draft-short-reach'])
+def test_a_config_it_cannot_compute_is_refused(section, change):
+    """A text config whose layers' kinds transformers and the release's own fields state apart, stating a
+    field the release states none of, or scoring its router otherwise, or a draft (`mtp_config`, row 12945)
+    whose head, biases, width or reach the release's states otherwise, or stating a field it states none
+    of, is refused rather than read as some other model; the fixture's own config, which each changes one
+    field of, reads (the logits' test)."""
+    translate_config(RELEASE)
+    with pytest.raises(ValueError):
+        translate_config({**RELEASE, section: {**RELEASE[section], **change}})
+
+
+def test_an_edit_inside_an_mxfp8_group_whose_scale_is_nan_is_refused():
+    """A finite value edited into an MXFP8 group whose E8M0 scale is 0xff, whose every code decodes to NaN,
+    is refused rather than written back as NaN (audit 2026-11-27 P04); the same edit in a finite group is
+    written, and the NaN group left as loaded keeps its codes."""
+    import ml_dtypes
+
+    from dew.interop.codecs import inkling2_experts
+
+    name = 'model.llm.layers.2.mlp.experts.down_proj'
+    codes = np.full((1, 2, 32), 1.0, ml_dtypes.float8_e4m3fn)
+    stored = {name: codes, name + '_scale': np.asarray([[[0xff], [127]]], np.uint8)}
+    codec = inkling2_experts(stored, {name: 'float32'})
+    held = np.asarray(codec.decode(stored, name), np.float32)
+    edited = held.copy()
+    edited[0, 0, 0] = 1.0
+    with pytest.raises(ValueError):
+        codec.encode(name, edited)
+    finite = held.copy()
+    finite[0, 1, 0] = 2.0
+    written = codec.encode(name, finite)[name].view(np.uint8)
+    np.testing.assert_array_equal(written[0, 0], codes.view(np.uint8)[0, 0])
+    assert written[0, 1, 0] == np.asarray(ml_dtypes.float8_e4m3fn(2.0)).view(np.uint8)
+
+
 def test_a_release_and_its_vision_tower_load_without_their_weights_at_their_shapes():
     """A load without its weights (`Pretrained.load(..., weights=False)`, how tools/lineage_reference.py
     reads a release) builds the model the full load builds, every variable at its shape and dtype: the
@@ -181,4 +225,3 @@ def test_a_release_stating_a_variable_pass_count_loads_as_its_reference_computes
     assert stated.model == own.model
     jax.tree.map(np.testing.assert_array_equal, stated.variables, own.variables)
     assert stated.lineage['unread'] == ['loop_config.is_varloop', 'tool_call_author_name_mode']
-

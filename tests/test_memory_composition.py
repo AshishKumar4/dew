@@ -20,12 +20,12 @@ from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.memory import CARRY, CHUNK, Gate, InContextMemory, MLPMemory
 
 SEEDS = {"scanned memory decoder gradient": 32, "rematted memory decoder gradient": 64,
-         "memory decoder decode": 16, "adapted memory": 8, "rows split": 256, "rows split cms": 512,
+         "adapted memory": 8, "rows split": 256, "rows split cms": 512,
          "served memory moving": 8, "served memory projections": 8, "served memory convolved": 8,
          "served quantized memory": 128, "served quantized memory alone": 128}
 """The sites' declared seeds where `seeds_for` on armada sizes them apart from `MEMORY_SEEDS`, each
 reference compared with itself: the continuum-memory level's rows split over a data axis at 512, the other
-memories' at 256, the decoder's last logits after a cached decode at 16, an adapted memory decoder at 8;
+memories' at 256, an adapted memory decoder at 8;
 and paired with the arm judged (`seeds_for(..., dew_fn=)`): each served memory (`SERVED`) at 8 with
 quantized training, the scanned memory decoder's gradients, every parameter's leaf, at 32 and the rematted
 one's at 64, and the quantized memory decoder served and alone against its full forward at 128 each
@@ -519,6 +519,42 @@ def test_a_rung_recomputing_the_delta_memory_holds_less_at_the_steps_peak(scan, 
     assert temporaries("all_but_delta_memory") < temporaries(None)
 
 
+@pytest.mark.parametrize("memory", [None, "delta_rule"])
+def test_a_served_memory_rounds_its_moving_gradients_from_its_requests_stream(memory):
+    """A memory decoder served quantized (`TextGeneration.quantized`) under a spec that rounds the
+    backward stochastically (`bwd_qtype`, `bwd_stochastic_rounding`) draws its inner steps' rounding
+    from its request's own key (`dew.sampling.text.rounding_keys`), Titans' MLP and a linear memory
+    whose cache holds the recurrence's state alike: a task call and one live server each repeat a
+    request alike, and another key moves its likelihoods though greedy decoding draws nothing. The
+    server is built with RBG the default and serves outside that context, its streams of the
+    implementation its cache was opened with (3943). A row's stream is its own
+    (`test_a_cached_memorys_rounding_is_each_rows_own`). Without the stream the decode raised in Qwix's
+    make_rng (ledger 2020)."""
+    pytest.importorskip("qwix")
+    from model_support import Digits
+
+    from dew.inference import RunProcessor, TextGeneration
+    from dew.inference.serving import Server
+    from dew.quantization import Quantization
+    from dew.sampling import Sampling
+
+    model = decoder(None if memory is None else layer(memory)).clone(max_seq_len=64)
+    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    task = TextGeneration(model, params, RunProcessor(Digits()),
+                          sampling=Sampling(temperature=0, eos_token_ids=12))
+    bound = task.quantized(Quantization(patterns=(INNER,), bwd_qtype="int8",
+                                        bwd_stochastic_rounding="uniform"))
+    with jax.default_prng_impl("rbg"):
+        server = Server.from_task(bound, slots=2, capacity=64)
+
+    def likelihoods(result) -> np.ndarray:
+        return np.asarray(result.raw_log_probs)
+
+    for generate in (lambda prompts, key: [bound(prompt, 4, key=key) for prompt in prompts],
+                     lambda prompts, key: server(prompts, 4, key=key)):
+        (first,), (again,), (moved,) = generate(["12"], 3), generate(["12"], 3), generate(["12"], 4)
+        np.testing.assert_array_equal(likelihoods(again), likelihoods(first))
+        assert not np.array_equal(likelihoods(moved), likelihoods(first))
 
 
 def test_a_rung_keeping_a_delta_nets_projections_recomputes_none_of_their_products():
