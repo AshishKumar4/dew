@@ -756,6 +756,42 @@ def test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen(tmp_pat
     assert 0 < sum(leaf.size for leaf in jax.tree.leaves(from_adapted.variables["params"])) == factors
 
 
+def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, monkeypatch):
+    """A language model's run that trained an adapter over a looped decoder starts another that removes the
+    loop (REMOVED) and names no adapter of its own: its base stays frozen, the loop's θ dropped from it and
+    every other base weight as the adapter run left it, and it trains the adapter's factors alone (train
+    1654's review: the removal merged the frozen base into what trains)."""
+    from dew.config import REMOVED
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    # A fresh decoder states its loop in its model (a run's loop runs a checkpoint's block).
+    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                           dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
+    first = dataclasses.replace(lm(tmp_path, drawn=False), model=looped)
+    adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
+                         lora=LoRA(rank=2, modules=("q_proj",)))
+    plain = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
+                                source=SourceOptions(step="latest"), loop=REMOVED,
+                                model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
+    unlooped, _ = trained(plain, tmp_path, "unlooped")
+    assert FROZEN in adapter.variables and FROZEN in unlooped.variables, (adapter.variables.keys(),
+                                                                          unlooped.variables.keys())
+
+    def leaves(tree) -> dict[str, np.ndarray]:
+        return {jax.tree_util.keystr(path): np.asarray(leaf)
+                for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
+
+    factors = leaves(adapter.variables["params"])
+    assert set(leaves(unlooped.variables["params"])) == set(factors)
+    base = {name: leaf for name, leaf in leaves(adapter.variables[FROZEN]).items()
+            if "loop_theta" not in name}
+    held = leaves(unlooped.variables[FROZEN])
+    assert set(held) == set(base), sorted(set(held) ^ set(base))[:8]
+    for name, leaf in base.items():
+        np.testing.assert_array_equal(held[name], leaf, err_msg=name)
+
+
 def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its_loop_and_refuses_its_export(
         tmp_path, monkeypatch):
     """A decision run whose backbone runs a loop no family's layout holds (an implicit loop over its whole
@@ -811,39 +847,3 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its
     assert DecisionRunConfig.load(str(tmp_path / "runs" / "unlooped")).loop == REMOVED
     unlooped = Pretrained.load(str(tmp_path / "runs" / "unlooped"))
     assert unlooped.model.loop is None and unlooped.export()
-
-
-def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, monkeypatch):
-    """A language model's run that trained an adapter over a looped decoder starts another that removes the
-    loop (REMOVED) and names no adapter of its own: its base stays frozen, the loop's θ dropped from it and
-    every other base weight as the adapter run left it, and it trains the adapter's factors alone (train
-    1654's review: the removal merged the frozen base into what trains)."""
-    from dew.config import REMOVED
-    from dew.nn.backbones.decoder_stack import Loop
-
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    # A fresh decoder states its loop in its model (a run's loop runs a checkpoint's block).
-    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
-                                           dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
-    first = dataclasses.replace(lm(tmp_path, drawn=False), model=looped)
-    adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
-                         lora=LoRA(rank=2, modules=("q_proj",)))
-    plain = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
-                                source=SourceOptions(step="latest"), loop=REMOVED,
-                                model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
-    unlooped, _ = trained(plain, tmp_path, "unlooped")
-    assert FROZEN in adapter.variables and FROZEN in unlooped.variables, (adapter.variables.keys(),
-                                                                          unlooped.variables.keys())
-
-    def leaves(tree) -> dict[str, np.ndarray]:
-        return {jax.tree_util.keystr(path): np.asarray(leaf)
-                for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
-
-    factors = leaves(adapter.variables["params"])
-    assert set(leaves(unlooped.variables["params"])) == set(factors)
-    base = {name: leaf for name, leaf in leaves(adapter.variables[FROZEN]).items()
-            if "loop_theta" not in name}
-    held = leaves(unlooped.variables[FROZEN])
-    assert set(held) == set(base), sorted(set(held) ^ set(base))[:8]
-    for name, leaf in base.items():
-        np.testing.assert_array_equal(held[name], leaf, err_msg=name)
