@@ -1805,9 +1805,10 @@ class PhasedStream(Cursored):
         self._records = saved.records
         self._origin = (phase, saved.origin) if saved.origin else None
         if self._staging is not None:
-            # Staged by the rule it was saved under: an earlier Dew's where a run of phases names none
-            # (`_position.STAGES`), a single order's resumed into phases by this Dew's.
-            phased = saved.plan is not None and "phases" in saved.plan
+            # Staged by the rule it was saved under: an earlier Dew's where a run of phases (phases it
+            # completed, or its plan's) names none (`_position.STAGES`), a single order's resumed into phases
+            # by this Dew's.
+            phased = bool(saved.completed) or (saved.plan is not None and "phases" in saved.plan)
             self._staging.restored(earlier=saved.stages is None and phased)
 
     def restarted(self, steps: int, saved: bytes | None) -> bytes:
