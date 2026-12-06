@@ -102,7 +102,9 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int,
     `Transport.compiled_with`, its residency `min_blocks_per_sm`), named as the launch tracing it reports
     `name` with its register `model` where given (`report.named`), a launch lowered once for every call of
     its facts (`tuning.lowered_once`), its `cost` the hardware's work and `model_flops` the model's share of
-    it, its L2 `prefetched` views issued before its wait (`dependent`)."""
+    it, its L2 `prefetched` views issued before its wait (`dependent`). An interpreted launch's cost is
+    counted by none (`emission.costed`): the interpreter runs its body on the host, which reads no estimate,
+    and every price a derivation reads counts its native launch."""
     clustered = {'cluster': (cluster,), 'cluster_names': (CLUSTER,)} if cluster > 1 else {}
     launched = bodies.dependent(entry, interpret, prefetched=prefetched)
     built = launches.kernel(launched, name=name or family, out_type=outputs.structs(out_type), grid=grid,
@@ -112,8 +114,9 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int,
                             interpret=bodies.interpreted(interpret),
                             kernel_name=report.named(name, model=model),
                             cost_estimate=emission.built_with(cost), **clustered)
-    return checked(emission.costed(built, cost), name or family, compiled.min_blocks_per_sm, model_flops,
-                   moves=model is None or model.moves, out_type=out_type)
+    return checked(built if interpret else emission.costed(built, cost), name or family,
+                   compiled.min_blocks_per_sm, model_flops, moves=model is None or model.moves,
+                   out_type=out_type)
 
 
 def _is_ref(operand) -> bool:

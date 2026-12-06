@@ -297,8 +297,7 @@ class Work:
 
     def then(self, other: "Work") -> "Work":
         """This work followed by `other`'s on one warpgroup: their units summed as `+` sums them, their paths
-        followed (`followed`), one work made: a count's warpgroup chains its equations' works so 70,000 times
-        a heavy GEMM test (FS-SAMPLES-n0)."""
+        followed (`followed`), one work made, as a count's warpgroup chains its equations' works."""
         return self._joined(other, followed(self.chains, other.chains))
 
     def _joined(self, other: "Work", chains: tuple[Chain, ...]) -> "Work":
