@@ -50,6 +50,7 @@ from dew.batch import Coordinates, sows_appended, unboxed
 from dew.mesh import FSDP_AXIS, spec_axes
 from dew.nn.dense import captures_any_method
 
+from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
 from ..pass_rules import theta_moved
 from ..precision import at_least_fp32, softplus
@@ -771,8 +772,6 @@ class _Passes:
             # (`adapter_dropout`: an adapter on this decoder or on a model holding it, any target), keeps the
             # scan, whose split of the step's key (`split_rngs`, below Linen's own fold, which no public form
             # reads) a saved run's exact resume draws its masks by (row 15682).
-            from dew.lora import adapter_dropout
-
             model = self.model
             drawn = model.dropout_rate or model.attention_dropout_rate or adapter_dropout()
             unstacked = self.train and not drawn
