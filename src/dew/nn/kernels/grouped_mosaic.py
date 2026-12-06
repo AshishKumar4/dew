@@ -123,9 +123,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         ran 1.32-2.37x (M-FS-36, row 5271)."""
         return self._tail(ba, config, generation.gpu_target() if target is None else target)[1] is not None
 
-    def _tail(self, ba, config: tiling.Tiles, target) -> tuple[int | None, object]:
-        """A consumer thread's registers at `config` and its balanced `Tail` plan (or None)."""
-        ran, tile = self._ran(ba, config, target)
+    def _tail(self, ba, config: tiling.Tiles, target,
+              planned: tuple | None = None) -> tuple[int | None, object]:
+        """A consumer thread's registers at `config` and its balanced `Tail` plan (or None); `planned`, the
+        call as `config` runs it where its caller holds it (`_ran`)."""
+        ran, tile = self._ran(ba, config, target) if planned is None else planned
         plan = None if config.splits > 1 or config.swapped else self._tail_plan(ba, ran, tile, target)
         if plan is not None:
             merging = self._registers(ran, tile, merging=True, target=target)
@@ -539,9 +541,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         `mosaic.Issuer.serial_sums`). Exact sums cost such a call nothing and bring its fp32 sums within
         check 1 of XLA's, whose ragged product sums each group apart (row 15359: a GH200's six-group
         forward at 128 x 128, 1.945x XLA's error at tensor-core sums). A call given its tile (a config, a
-        pin) sums so where that tile runs its exact sums, as given."""
-        target = self.launch_target()
-        if not target.summed_walks:
+        pin) sums so where that tile runs its exact sums, as given. Only on the forms qualified, a grouped
+        call's one product into one output (GEMM-H52's A/B; 15359's witness a scaled epilogue's): a dense
+        call, or one of several products or outputs (paired, joined, side by side, chained, or an epilogue's
+        several), whose walk `_walk_seconds` prices in part, sums as its tensor cores do until its own A/B
+        qualifies it (row 15493)."""
+        target, call = self.launch_target(), ba.arguments
+        if (not target.summed_walks or call.get('dense') or len(_stored_dtypes(ba)) > 1
+                or call.get('paired') is not None or call.get('joined') is not None or call.get('beside')
+                or call.get('chained')):
             return False
         exact, plain = (type(ba)(ba.op, {**ba.arguments, 'exact_sums': summed}) for summed in (True, False))
         summed, tensor = self.derived(exact, target), self.derived(plain, target)
@@ -705,16 +713,19 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         if not candidate(ran, tile, target):
             return False
         family = pricing.family_of(tile, ran.arguments['tokens'].dtype, target)
-        launched = self._launch(ran, tile, target, registers=self.registers(ba, config, target),
-                                tailed=self.balanced(ba, config, target))
+        registers, plan = self._tail(ba, config, target, (ran, tile))
+        launched = self._launch(ran, tile, target, registers=registers, tailed=plan is not None)
         launch = dataclasses.replace(launched, floor=tile.stages, most=tile.stages)
         return resources.plan([launch], family, target, programs=tile.programs) is not None
 
     def _stated(self, ba, config: tiling.Tiles, target) -> dict:
-        """The register model and planned balanced tail (`Tail` or False) a launch states its mainloop."""
-        registers, plan = self._tail(ba, config, target)
-        return {'registers': registers, 'balanced': False if plan is None else plan,
-                'shared': registers and self.staged_bytes(ba, config, target)}
+        """The register model and planned balanced tail (`Tail` or False) a launch states its mainloop, and
+        its shared bytes at that tail: one plan (`_tail`) of the call as it runs (`_ran`)."""
+        ran = self._ran(ba, config, target)
+        registers, plan = self._tail(ba, config, target, ran)
+        shared = None if registers is None else self._staged_bytes(ba, config, target, ran,
+                                                                   tailed=plan is not None)
+        return {'registers': registers, 'balanced': False if plan is None else plan, 'shared': shared}
 
     def launch_of(self, ba, config: tiling.Tiles, target=None) -> resources.Launch:
         """The launch the planner sizes at `config`'s shape (`resources.plan`): its allocations at a ring
@@ -724,8 +735,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         launch at `config` runs (`_ran`)."""
         target = generation.gpu_target() if target is None else target
         ran, tile = self._ran(ba, config, target)
-        return self._launch(ran, tile, target, registers=self.registers(ba, config, target),
-                            tailed=self.balanced(ba, config, target))
+        # Its registers and its balanced tail one plan's (`_tail`), as its kernel states them (`_stated`).
+        registers, plan = self._tail(ba, config, target, (ran, tile))
+        return self._launch(ran, tile, target, registers=registers, tailed=plan is not None)
 
     def _launch(self, ba, config: tiling.Tiles, target, *, registers: int | None,
                 tailed: bool) -> resources.Launch:
@@ -736,7 +748,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         from .templates.gemm import mosaic_gpu, pricing
 
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-        steps = self._steps(ba, config, tailed=tailed)
+        steps = self._steps(ba, config, family, tailed=tailed)
         scope = self._scope(ba, config, family, steps, target)
         shared = resources.program_shared(targets.shared_budget(target), config.programs)
         most = shared // ((config.block_m + config.block_n) * config.block_k)
@@ -986,18 +998,26 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return hooks_lower(ba, dtype, target)
 
     def staged_bytes(self, ba, config: tiling.Tiles, target) -> int:
+        """The kernel's own shared bytes at `config` (`_staged_bytes`), at the tail of the one plan of the
+        call as it runs (`_ran`, `_tail`)."""
+        ran = self._ran(ba, config, target)
+        plan = self._tail(ba, config, target, ran)[1]
+        return self._staged_bytes(ba, config, target, ran, tailed=plan is not None)
+
+    def _staged_bytes(self, ba, config: tiling.Tiles, target, planned: tuple, *, tailed: bool) -> int:
         # The kernel's own allocations at `config` (`allocations.Allocations`), counted as Mosaic's resource
         # estimate counts them (`resources.shared_bytes`): its streams' stages, its side operands' staging,
         # its outputs' staging as its family stages them, and every barrier (at a block's edge, a Hopper
         # tile's barriers alone took it 128 bytes past). A scoped walk and the output staged after it
-        # reuse shared memory; persistent rings and output staging remain live together.
+        # reuse shared memory; persistent rings and output staging remain live together. `planned` and
+        # `tailed`, the call as it runs (`_ran`) and whether its plan's tail is balanced (`_tail`).
         from .templates import resources
         from .templates.gemm import pricing
 
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-        ran, tile = self._ran(ba, config, target)
+        ran, tile = planned
         ran_family = pricing.family_of(tile, ran.arguments['tokens'].dtype, target)
-        steps = self._steps(ran, tile, tailed=self.balanced(ba, config, target))
+        steps = self._steps(ran, tile, ran_family, tailed=tailed)
         scope = self._scope(ran, tile, ran_family, steps, target)
         return resources.shared_bytes(family, scope(config.stages))
 
@@ -1018,11 +1038,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                      epilogue_scratch=scratch)
         return scope
 
-    def _steps(self, ba, config: tiling.Tiles, *, tailed: bool) -> int | None:
-        """The steps the call as it runs (`_ran`) takes at `config`, its last wave balanced where `tailed`:
-        none where an exactly summed walk's are a traced count (`mosaic_gpu._gmm_scheduled`'s `traced`),
-        whose pipeline allocates its whole ring however few steps the call has."""
-        del tailed
+    def _steps(self, ba, config: tiling.Tiles, family: mosaic.Family, *, tailed: bool) -> int | None:
+        """The steps the call as it runs (`_ran`) takes at `config` on `family`, its last wave balanced where
+        `tailed`: none where an exactly summed walk's are a traced count (`mosaic_gpu._gmm_scheduled`'s
+        `traced`), whose pipeline allocates its whole ring however few steps the call has."""
+        del family, tailed
         depth = self._generated_extents(ba)[1]
         return None if depth is None or ba.arguments.get('exact_sums') else -(-depth // config.block_k)
 
@@ -1744,13 +1764,24 @@ class MosaicTgmm(_Mosaic):
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m))
 
-    def _steps(self, ba, config: tiling.Tiles, *, tailed: bool) -> int | None:
-        # A dense call's walk states its steps, its rows' whole ones, where no balanced tail splits its last
-        # wave and no table gathers its rows (`mosaic_gpu.tgmm`'s `dense`), so its ring holds no more slots
-        # than those (`mosaic_sm80._depth`); every other's trips are traced, its ring whole.
-        stated = (bool(ba.arguments.get('dense')) and not tailed and ba.arguments.get('gather') is None
-                  and ba.arguments.get('scatter') is None)
-        return -(-ba.arguments['tokens'].shape[0] // config.block_k) if stated else None
+    def _steps(self, ba, config: tiling.Tiles, family: mosaic.Family, *, tailed: bool) -> int | None:
+        # The steps its kernel states its ring by, by its kernel's own rule and walk (`mosaic_gpu.tgmm`'s:
+        # `tgmm_states_steps`, `tgmm_walked`): a dense call's walk's, its last wave unbalanced and no table
+        # gathering its rows, its ring no deeper than them (`mosaic_sm80._depth`); every other's trips traced,
+        # its ring whole, a split's runs' among them (`_ran`: each run a group of its own). Row 15607: a rule
+        # of the planner's own read an empty pair of tables as a gather.
+        from .templates.gemm import mosaic_gpu
+
+        call = ba.arguments
+        dense, whole_steps = bool(call.get('dense')), bool(call.get('whole_steps'))
+        if not mosaic_gpu.tgmm_states_steps(dense=dense, tailed=tailed, gather=call.get('gather')):
+            return None
+        groups = call['sizes'].shape[0]
+        m, _, n = self._generated_extents(ba)
+        return mosaic_gpu.tgmm_walked(config, family, rows=walked_rows(ba.args, gradient=True), m=m, n=n,
+                                      groups=groups, per=None if self.K_MAJOR or whole_steps else groups,
+                                      dense=dense, whole_steps=whole_steps, unstaged=self.unstaged(ba),
+                                      interpret=bool(call['interpret'])).steps
 
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A gradient tile's rows are the tokens' width; its steps run over a group's rows, padded to whole
