@@ -134,6 +134,23 @@ def test_a_transitions_quadratic_term_holds_every_order(edge):
     np.testing.assert_array_equal(np.asarray(first), [2.0**-40])
 
 
+def test_a_scaled_residuals_tangent_is_its_difference_restored_once():
+    """`flow._residual`'s tangent, `(t_value - t_mean) * 2**power` in one restoration (`_scaled`), bit for
+    bit, under a difference whose value is shifted by 2**120 (`2**120 - -2**120`) at a direction of 2**10,
+    and with its power moving too: the power's own derivative is zero, as its integer read of the power holds
+    it (`precision.power2`), not by a zero direction."""
+    from dew.sampling import flow
+
+    value = jnp.asarray([2.0**120, 3.0], jnp.float32)
+    mean = jnp.asarray([-2.0**120, 1.0], jnp.float32)
+    power = jnp.asarray([-125.0, 4.0], jnp.float32)
+    along_value = jnp.full((2,), 2.0**10, jnp.float32)
+    along_mean = jnp.asarray([1.0, -3.0], jnp.float32)
+    along_power = jnp.asarray([5.0, -2.0], jnp.float32)
+    _, found = jax.jvp(flow._residual, (value, mean, power), (along_value, along_mean, along_power))
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(flow._scaled(along_value - along_mean, power)))
+
+
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_transitions_kl_holds_every_order(edge):
     """`GaussianTransition.kl` (`flow._gaussian_kl`, a custom JVP whose tangent is one linear map: its

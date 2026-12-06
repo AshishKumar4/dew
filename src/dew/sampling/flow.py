@@ -23,7 +23,7 @@ from jax.typing import ArrayLike
 from dew.diffusion.process import Denoiser, Process
 from dew.diffusion.schedules import RectifiedFlow, expand
 from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind, contracted, declared_tangent
 from dew.nn.float_bits import raw_fields
 from dew.nn.kernels.generation import linear_map
 from dew.nn.precision import at_least_fp32, divided, power2
@@ -292,18 +292,18 @@ def _residual_value(value: jax.Array, mean: jax.Array, power: jax.Array) -> jax.
     return _scaled(difference, shift + power)
 
 
-def _residual_jvp(primals, tangents):
-    """The scaled residual's tangent, `(t_value - t_mean) * 2**power` in one restoration: the difference's
-    own shift never reaches a tangent, where a tangent of 2**10 taken up by 2**120 overflowed."""
-    value, mean, power = primals
-    along_value, along_mean, _ = tangents
-    return _residual(value, mean, power), _scaled(along_value - along_mean, power)
+def _residual_meaning(value: jax.Array, mean: jax.Array, power: jax.Array) -> jax.Array:
+    """The scaled residual's meaning, `(value - mean) * 2**power`, whose JAX derivative is its tangent:
+    `(t_value - t_mean) * 2**power` in one restoration, the power's own zero (`power2` reads it as an
+    integer), the difference's shift (`_differences`, its value's alone) never reaching a tangent, where a
+    tangent of 2**10 taken up by 2**120 overflowed."""
+    return _scaled(value - mean, power)
 
 
-_residual = contracted("test_a_transitions_quadratic_term_holds_every_order")(
-    declared_tangent(Protected(), _residual_value, _residual_jvp))
-"""A residual scaled by a power of two (`_residual_value`), differentiated in one restoration
-(`_residual_jvp`): the quadratic term's coefficient, whose derivative is its second order."""
+_residual = bind(Statement("test_a_transitions_quadratic_term_holds_every_order", meaning=_residual_meaning),
+                 Realization(_residual_value, kind=Protected()))
+"""A residual scaled by a power of two (`_residual_value`), differentiated as its meaning is
+(`_residual_meaning`): the quadratic term's coefficient, whose derivative is its second order."""
 
 
 def _gaussian_kl_value(mean: jax.Array, reference: jax.Array, variance: jax.Array) -> jax.Array:
