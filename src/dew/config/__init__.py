@@ -77,7 +77,7 @@ from dew.data.pipeline import Dataset, ObjectiveData
 from dew.data.plan import PLAN_VERSIONS, SCHEDULE, PlanOrderChanged, read_by
 from dew.distributed.placement import MeshSpec
 from dew.interop.weights import AUTO
-from dew.lora import LoRA
+from dew.lora import AdapterRecord, LoRA, rewrapped
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.kernels import generation
 from dew.nn.numerics import Numerics
@@ -113,7 +113,6 @@ from dew.training.targets import AheadTarget, LowerFor
 from dew.training.tracker import LocalTracker, Tracker, Trackers, WandbTracker
 
 if TYPE_CHECKING:
-    import flax.linen as nn
     from _typeshed import DataclassInstance
 
     from dew.inference.tasks import ResumedStep
@@ -2141,12 +2140,34 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
 
     if not isinstance(start.model, Looping):
         raise ValueError(f"this {type(start.model).__name__} runs no loop to remove")
-    model = _base_changed(start.model, lambda base: base.with_loop(None))
 
     def declared(each) -> set[tuple[str, ...]]:
         shapes = thaw(jax.eval_shape(functools.partial(initialized, each), jax.random.key(0)))
         return set(flatten_dict(dict(shapes.get("params", {}))))
 
+    # The sites the loop alone declares on the base (an exit gate, the messages' merges), by their paths in
+    # the store, as an adapter's record names its targets' (`params/early_exit_gate`): its targets there
+    # leave with them (#5449's confirm pass), refused where none is left to train.
+    loop_sites = {("params", *path) for path in (
+        declared(rewrapped(start.model, kept=lambda _: None))
+        - declared(rewrapped(start.model, lambda base: base.with_loop(None), lambda _: None)))}
+
+    def surviving(record):
+        if not isinstance(record, AdapterRecord):
+            return record
+        targets = {module: target for module, target in record.targets.items()
+                   if (*module.split("/"), "kernel") not in loop_sites}
+        if not targets:
+            raise ValueError(f"the checkpoint's adapter trains only the loop's own modules "
+                             f"({sorted(record.targets)}), which removing the loop removes: none is left to "
+                             "train")
+        return dataclasses.replace(record, targets=targets,
+                                   layouts={module: bound for module, bound in record.layouts.items()
+                                            if module in targets})
+
+    # The adapter, and any other wrapper, applied anew over the base without its loop: each reads the base
+    # it was applied to (`dew.lora._View`), so the looped one's would read what the loop alone declared.
+    model = rewrapped(start.model, lambda base: base.with_loop(None), surviving)
     kept_paths = declared(model)
     loops_alone = declared(start.model) - kept_paths
 
@@ -2167,20 +2188,6 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
     unlooped = dataclasses.replace(start, model=model, variables=variables, fresh=fresh)
     # Its adapter, where it holds one, bound to the model without the loop (`Pretrained.bound`).
     return unlooped if start.adapter is None else unlooped.bound(model, variables)
-
-
-def _base_changed(model: "nn.Module", change: Callable[["nn.Module"], "nn.Module"]) -> "nn.Module":
-    """`model` with `change` made to the model its wrappers wrap, each wrapper applied again over the result
-    (`registry.wrapper_layers`), as a recorded run's model is rebuilt (`ModelConfig.build`): an adapter reads
-    its store and counts as the base it was applied to (`dew.lora._View`), so a base whose parameters change
-    under it (its loop removed) is adapted anew. A model no wrapper wraps is changed itself."""
-    from dew.registry import rebuilt, wrapper_layers
-
-    base, layers = wrapper_layers(type(model))
-    changed = change(rebuilt(base, model) if layers else model)
-    for layer in reversed(layers):
-        changed = layer._dew_wrapper().apply(changed)
-    return changed
 
 
 def _theta_rows(variables, passes: int):

@@ -820,6 +820,34 @@ def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, 
         np.testing.assert_array_equal(held[name], leaf, err_msg=name)
 
 
+def test_a_removed_loops_own_modules_leave_its_adapter_and_its_other_targets_stay(tmp_path, monkeypatch):
+    """An adapter over a looped decoder targeting a projection besides the loop's own exit gate, its loop
+    removed (`_unlooped`): the gate's target leaves with the gate and the other stays, bound to the decoder
+    without the loop; an adapter targeting the gate alone is refused, none of its targets left to train
+    (#5449's confirm pass: the gate's binding refused the source, its other target trainable)."""
+    from dew.config import _unlooped
+    from dew.interop import Pretrained
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    gated = Loop(2, implicit=True, exit_gate=True, step_norm=False)
+    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                           dtype="float32", loop=gated))
+    trained(dataclasses.replace(lm(tmp_path, drawn=False), model=looped), tmp_path, "gated",
+            trainer={"checkpoint_final": True})
+    loaded = Pretrained.load(str(tmp_path / "runs" / "gated"))
+    adapted = loaded.adapt(LoRA(rank=2, modules=("q_proj", "early_exit_gate")), key=0)
+    assert adapted.adapter is not None and ("params", "early_exit_gate") in adapted.adapter.targets
+    unlooped = _unlooped(adapted)
+    assert unlooped.model.loop is None and unlooped.adapter is not None
+    targets = sorted(unlooped.adapter.targets)
+    assert targets and all(path[-1] == "q_proj" for path in targets), targets
+    held = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(unlooped.variables)]
+    assert not any("early_exit_gate" in name or "loop_theta" in name for name in held)
+    with pytest.raises(ValueError):
+        _unlooped(loaded.adapt(LoRA(rank=2, modules=("early_exit_gate",)), key=0))
+
+
 def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its_loop_and_refuses_its_export(
         tmp_path, monkeypatch):
     """A decision run whose backbone runs a loop no family's layout holds (an implicit loop over its whole
