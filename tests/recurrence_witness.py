@@ -1021,7 +1021,9 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
             assert np.array_equal(np.asarray(native).view(np.uint8), np.asarray(own).view(np.uint8)), \
                 "the certify build is the production program"
         (_, length, heads, value_width), key_width = v.shape, k.shape[-1]
-        table = laid_chunks(length, starts, max_segments, chunk)
+        # A packed row its own chunks where its starts are its decay's resets (`chunk_forward.resets`).
+        aligned = chunk_forward.resets(starts, length, chunk, decays=np.ndim(g) == 3, forked=False)
+        table = laid_chunks(length, None if aligned else starts, max_segments, chunk)
         chunks = len(table)
         # Each chunk's leaving memory: the final memory of the call through its last token (`through`), the
         # document it ends then the row's last; over the tokens up to it alone, a prefix a chunk, each was
@@ -1046,12 +1048,9 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
     carries = [np.asarray(h0, np.float64)[0], *(np.asarray(end, np.float64)[0] for end in ends)]
     unknown = np.full(carries[0].shape, np.nan)
     carries += [unknown] * (chunks - len(carries)) + [np.asarray(kept_final, np.float64)[0]]
-    hosted_operands = {name: _laid(value, table, chunk)
-                       for name, value in hosted(operands, given=given, delta=delta).items()}
+    hosted_operands = _hosted_laid(operands, starts, table, chunk, given=given, delta=delta, aligned=aligned)
     output = _laid(np.asarray(kept_o, np.float64)[0], table, chunk).reshape(chunks, chunk, heads, value_width)
-    # A document past the row's first begins on the zero memory (`chunked_launch.Sequences`).
-    begins = np.asarray([first > 0 and (starts is not None and bool(np.asarray(starts)[0, first]))
-                         for first, _ in table])
+    begins = _begins(table, starts, aligned=aligned)
     return Run(**hosted_operands, a=chunked(a, chunk), w=chunked(w, key_width), h=memories, read=read,
                scale=scale, write=write, held=held, limbs=limbs, rounded=bool(rounded), given=given,
                wide=bool(wide),
@@ -1066,6 +1065,24 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
                clamped=mainloop.clamps(np.ndim(g) == 4, decay_bound, chunk, dtype),
                c=chunked(c, value_width), o=output.transpose(0, 2, 1, 3), carries=np.stack(carries),
                begins=begins)
+
+
+def _hosted_laid(operands: tuple, starts, table, chunk: int, *, given, delta: bool, aligned: bool) -> dict:
+    """A call's operands hosted as its launches take them (`hosted`) and laid as they lay them (`_laid`):
+    where its rows are their own chunks (`aligned`, `chunk_forward.resets`), each start its token's decay's
+    reset (`chunk_forward.RESET`)."""
+    found = hosted(operands, given=given, delta=delta)
+    if aligned:
+        found["g"] = np.where(np.asarray(starts, bool)[0, :, None], chunk_forward.RESET, found["g"])
+    return {name: _laid(value, table, chunk) for name, value in found.items()}
+
+
+def _begins(table, starts, *, aligned: bool) -> np.ndarray:
+    """Whether each laid chunk begins a document on the zero memory (`chunked_launch.Sequences`): a document
+    past the row's first laid from a chunk's edge; on a row's own chunks (`aligned`) none, a start's reset
+    zeroing the memory within its chunk."""
+    return np.asarray([first > 0 and not aligned and starts is not None
+                       and bool(np.asarray(starts)[0, first]) for first, _ in table])
 
 
 def _summed_parts(x, parts: int, rows: int, taken: int | None = None) -> np.ndarray:

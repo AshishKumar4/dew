@@ -483,6 +483,9 @@ class Call:
     """Whether it is a forward no gradient follows, keeping nothing (`chunk_forward.kept_forward`'s `keeps`):
     its launches named apart (`named`), so a compile's refusal of one is the forward's alone and not a
     training call's at its tiles, whose forward runs launches of the same work (row 10559)."""
+    runs: bool = False
+    """Whether its walks walk a packed row's runs (`chunk_forward._aligned_runs`), its rows their own chunks:
+    a walk stores nothing at a run's chunk the run beside it stores (`Walked.quiet_first`, `quiet_last`)."""
 
     def producer(self, launching: Callable) -> int | None:
         """The registers the producer of the launch `launching` makes (`launch_kernel`'s, named for it)
@@ -1161,6 +1164,19 @@ def _inverse_flops(chunk: int) -> float:
     return 4 * chunk ** 3 * (int(math.log2(chunk)) - 1)
 
 
+def stored_unless(call: Call, quiet: Callable[[], jax.Array]) -> Callable[[Callable[[], None]], None]:
+    """A walk step's stores, the function decorated, run unless `quiet()` holds where the call walks a packed
+    row's runs (`Call.runs`: a run's chunk the run beside it stores, `Walked.quiet_first`, `quiet_last`);
+    every other walk stores each step unconditionally, its program as before."""
+    def run(stores: Callable[[], None]) -> None:
+        if call.runs:
+            pl.when(jnp.logical_not(quiet()))(stores)
+        else:
+            stores()
+
+    return run
+
+
 def walk_stores(family: mosaic.Family, stores: int):
     """A walk step's `stores` stores, each through its own landing tile and left in flight (`wait=False`):
     `before()` ahead of each waits until at most `stores - 1` of the thread's stores still read their tiles,
@@ -1805,17 +1821,30 @@ def product_results(call: Call) -> str:
 
 
 class Walked[C: tables.Column](NamedTuple):
-    """A sequence's row of the template's walks' table `[N, 5]` (`chunk_forward._layout`), its one
-    declaration: its first chunk and its chunks, the row whose memory it enters and leaves, and whether it
+    """A sequence's row of the template's walks' table `[N, 7]` (`chunk_forward._layout`), its one
+    declaration: its first chunk and its chunks, the row whose memory it enters and leaves, whether it
     takes that memory and gives it back (1 or 0; `chunked_launch.Span`'s `takes` and `gives`, its row's
-    where it begins and ends its row). `C` is its columns' arrays: the host's table, or a kernel's scalar
-    loads of its row (`tables.unpacked`)."""
+    where it begins and ends its row), and whether the walk stores nothing at its first chunk
+    (`quiet_first`) or, walked back, at its last (`quiet_last`): a run of a packed row's aligned chunks
+    (`chunk_forward._aligned_runs`) begins at a chunk a document starts in past its first token, whose
+    memory and values the run before it stores, and ends a chunk past its last where the next run so
+    begins. `C` is its columns' arrays: the host's table, or a kernel's scalar loads of its row
+    (`tables.unpacked`)."""
 
     first: C
     chunks: C
     row: C
     takes: C
     gives: C
+    quiet_first: C
+    quiet_last: C
+
+    def quiet_at(self, n, *, back: bool = False):
+        """Whether its walk stores nothing at chunk `n`: its first, the run before it storing it
+        (`quiet_first`); or, walked `back`, its last, the run after it storing it (`quiet_last`)."""
+        if back:
+            return (n == self.first + self.chunks - 1) & (self.quiet_last > 0)
+        return (n == self.first) & (self.quiet_first > 0)
 
 
 def sequence_live(table: int) -> Callable:

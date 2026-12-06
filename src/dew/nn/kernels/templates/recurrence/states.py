@@ -31,6 +31,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     sequence_live,
     sequence_walk,
     staging_tiles,
+    stored_unless,
     stream_blocks,
     stream_tile,
     stream_views,
@@ -238,12 +239,12 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
     for them, no copy stored) and nothing corrected. A decay a head gates each chunk's write to its end
     (`algebra.scalar_write`); under one a key dimension `k` is the keys decayed so (`_weighted`'s third) and
     the memory's rows take their own decays, each from the decay's `prefix` (`chunk_forward._Run`'s).
-    `sequences` `[N, 5]` is each sequence's first chunk, its chunks, its row and whether it begins and ends
-    its row; `h0` `[B * HV * Dk, Dv]` fp32 each row's initial memory. A program walks `tiles.walkers` value
-    blocks of its sequence and head, one a consumer role, its keys and weighted keys streamed once for all of
-    them. A forked call's `table` gives each chunk that takes a document up its memory and keeps each storing
-    document's (`Taking`): its stored slots `[B * held * HV * Dk, Dv]` fp32 (`stored`, None for another call),
-    which the backward reads where it takes up a stored final (`key_backward._first_decays`)."""
+    `sequences` is the walks' table (`Walked`); `h0` `[B * HV * Dk, Dv]` fp32 each row's initial memory, a
+    row's first walk taking it. A program walks `tiles.walkers` value blocks of its sequence and head, one a
+    consumer role, its keys and weighted keys streamed once for all of them. A forked call's `table` gives
+    each chunk that takes a document up its memory and keeps each storing document's (`Taking`): its stored
+    slots `[B * held * HV * Dk, Dv]` fp32 (`stored`, None for another call), which the backward reads where
+    it takes up a stored final (`key_backward._first_decays`)."""
     chunk = call.chunk
     width, value_width, bv, family = call.width, call.value_width, tiles.block_v, call.family
     plain, key_width, walk_call = _walked_keys(call, table)
@@ -293,9 +294,12 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
             span = pl.ds(n * chunk, chunk)
             turned_loads = table_refs[1] if table is not None and table.turning is not None else None
             load_scale = turn_load_scale(turned_loads, n)
+
             # Stored as the call's memories lie (a limbed call's second limb a head's rows on), each slice.
-            for i, part in enumerate(state):
-                memory_stored(call, h_ref, part, i, memory(n, i), column, bv, lands, before_store)
+            @stored_unless(call, lambda: sequence.quiet_at(n))
+            def _():
+                for i, part in enumerate(state):
+                    memory_stored(call, h_ref, part, i, memory(n, i), column, bv, lands, before_store)
             if call.gated_keys:
                 return _keys_gated_write(walk_call, slots, keys, values, loaded, state, issue, role, bv,
                                          load_scale=load_scale), accumulators
@@ -316,9 +320,11 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
                 # A split key head's first key block's program stores the values all its blocks share.
                 @pl.when(key_start == 0)
                 def _():
-                    before_store()
-                    held.store(corrected_ref, corrected, n * chunk, chunk, h * value_width + column, bv,
-                               family=family, smem=lands["corrected"], wait=False)
+                    @stored_unless(call, lambda: sequence.quiet_at(n))
+                    def _():
+                        before_store()
+                        held.store(corrected_ref, corrected, n * chunk, chunk, h * value_width + column, bv,
+                                   family=family, smem=lands["corrected"], wait=False)
             gated, decay = _gated_write(walk_call, corrected, loaded, load_scale=load_scale)
             separate = (_last_write(call, keys, k_ref, n * chunk, taken_ref[n] - 1, h // keyed * width,
                                     column_sums(call, scratch), gated) if held.parts > 1 else None)
