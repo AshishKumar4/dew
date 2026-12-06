@@ -79,6 +79,21 @@ def test_a_native_mma_sync_fused_backward_is_prepared_only_where_its_copies_lowe
     assert reached == ["sm80"]
 
 
+def test_a_gpu_part_runs_its_own_generations_cells_alone(tmp_path, monkeypatch):
+    """An H100's tier part runs its own generation's cells and passes an A100's by, a Triton cell's too,
+    which the A100's tier runs natively: an H100 ran it, compiling the A100's Triton tiles for sm_90, a
+    kernel no route of either GPU takes."""
+    import tier_wire
+
+    reached = []
+    monkeypatch.setenv(tier_wire.PREPARE, "1")
+    monkeypatch.setenv(tier_wire.TOPOLOGY, str(node_topology(tmp_path / "hopper", gpu="sm90")))
+    cells = [Cell(f"a Triton cell on {name}", lambda name=name: reached.append(name), name)
+             for name in ("sm80", "sm90")]
+    assert run_cells(cells) == ["a Triton cell on sm80"]
+    assert reached == ["sm90"]
+
+
 def test_a_classs_covering_holds_every_native_value_and_pair_and_every_named_fault():
     """A class's covering (`gpu_flow.covering`) keeps each cell named for a GPU-only fault, and of the rest
     the fewest whose native axes hold every value and every pair of values the class's cells hold, each

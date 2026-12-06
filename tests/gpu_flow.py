@@ -3,11 +3,11 @@ one process, each cell a route's property on its generation (`Cell`).
 
 Each cell's label is printed before it runs, so a hang or a fatal device error names the cell it stopped
 in (the session's own deadline ends the process). Each cell's failure is kept, and every failure is raised
-together after the last cell (`CellsFailed`), so no failure hides another. A cell whose generation this
-device cannot run (`generation_support.runnable`), or that skips itself (`pytest.skip`: a missing
-optional package, too little free device memory), is reported skipped with its reason, never passed,
-and the cells after it still run. A cell function that keeps its test's grid in
-its own `pytest.mark.parametrize` marks gives a cell a parameter set (`cells_of`)."""
+together after the last cell (`CellsFailed`), so no failure hides another. A cell of another generation
+than this GPU's, or one this device cannot run (`generation_support.runnable`), or that skips itself
+(`pytest.skip`: a missing optional package, too little free device memory), is reported skipped with its
+reason, never passed, and the cells after it still run. A cell function that keeps its test's grid in its
+own `pytest.mark.parametrize` marks gives a cell a parameter set (`cells_of`)."""
 
 import contextvars
 import dataclasses
@@ -23,14 +23,15 @@ import pytest
 
 @dataclasses.dataclass(frozen=True)
 class Cell:
-    """One native route's property: `run` asserts it, under `generation` where it names one, its kernels
-    Mosaic GPU's where `mosaic` (run only where the device runs them as the generation lowers them,
-    `generation_support.lowers_as`); `native` its values of the axes a GPU runs natively, which a class's
-    covering reads (`covering`), and `fault` the GPU-only fault or red it is kept for by name, None where the
-    covering decides. `at_run`, a cell with no check-1 site whose programs its run compiles as it reaches
-    them (its GPU's driver facts read, a fresh process's, a bitwise check), says why: its GPU tier part's
-    prepare has nothing of it to compile ahead and passes it by (`run_cells`), as the `compiles_at_run`
-    marker passes a test by (tests/conftest.py), where it was deferred and named unprepared (row 8074)."""
+    """One native route's property: `run` asserts it, under `generation` where it names one (run on a GPU of
+    that generation alone, `run_cells`), its kernels Mosaic GPU's where `mosaic` (elsewhere run only where
+    the device runs them as the generation lowers them, `generation_support.lowers_as`); `native` its
+    values of the axes a GPU runs natively, which a class's covering reads (`covering`), and `fault` the
+    GPU-only fault or red it is kept for by name, None where the covering decides. `at_run`, a cell with no
+    check-1 site whose programs its run compiles as it reaches them (its GPU's driver facts read, a fresh
+    process's, a bitwise check), says why: its GPU tier part's prepare has nothing of it to compile ahead
+    and passes it by (`run_cells`), as the `compiles_at_run` marker passes a test by (tests/conftest.py),
+    where it was deferred and named unprepared (row 8074)."""
 
     label: str
     run: Callable[[], None]
@@ -209,7 +210,7 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
     # every GPU tier part's prepare (a circular import: its sites went unprepared).
     import store_wire
     import tier_wire
-    from generation_support import lowers_as, runnable
+    from generation_support import here, lowers_as, runnable
 
     global _depth
     _depth += 1
@@ -217,9 +218,15 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
     skipped: list[str] = []
     passed = deferred = 0
     preparing = tier_wire.preparing()
+    # A GPU runs its own generation's cells alone: each generation's tier runs its cells natively, and
+    # another's kernels on it are a kernel no route of either takes (an H100 compiling an A100's Triton
+    # tiles for sm_90). A CPU interprets every generation's, a TPU runs its own (`runnable`).
+    current = here()
     try:
         for cell in cells:
-            if cell.generation is not None and not (lowers_as if cell.mosaic else runnable)(cell.generation):
+            if cell.generation is not None and not (
+                    cell.generation == current if current.startswith("sm")
+                    else (lowers_as if cell.mosaic else runnable)(cell.generation)):
                 skipped.append(cell.label)
                 continue
             if preparing and cell.at_run is not None:
