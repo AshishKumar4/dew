@@ -490,10 +490,12 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
 
     def held(candidate: Callable) -> bool:
         ours = options.owned_program(candidate)
-        # Its second order compiled once, as its value is (`ours`), not run op by op at every draw: 287 s of
-        # the regeneration's 701 on a CI worker went to JAX's per-operation dispatch of 27,043 such calls.
-        second = (None if primals is None
-                  else options.owned_program(functools.partial(_second_order, candidate, primals=primals)))
+        # Its second order compiled once, not run op by op at every draw (287 s of the regeneration's 701 on a
+        # CI worker went to JAX's per-operation dispatch of 27,043 such calls), and compiled as written
+        # (`_as_written`): each operation rounds where op-by-op execution rounds it, so a product that
+        # overflows before its sum is refused here as there, never contracted into a finite multiply-add.
+        second = (None if primals is None else options.owned_program(
+            _as_written(functools.partial(_second_order, candidate, primals=primals))))
         for label, drawn in cases.judged():
             for seed in range(cases.seeds):
                 values, along, base, true = drawn_at(label, drawn, seed)
@@ -523,6 +525,32 @@ LEAST_NORMAL = "directions near the least normal"
 """An elementwise derived tangent's range family (`in_range`) of normal directions one to a few times its
 dtype's least normal, each candidate computed as an FTZ target computes it (`_flushing`): a normal tangent its
 form flushes to zero (exact GELU's halved direction, row 15213) refuses it."""
+
+
+def _as_written(function: Callable) -> Callable:
+    """`function` as op-by-op execution computes it, when compiled: its program's every equation (its calls
+    opened, `programs.flattened`) a computation of its own, each output held by an optimization barrier, so
+    the compiler fuses no two operations and contracts no product into a sum (a multiply-add rounds once
+    where the product and the sum round apart: `2^64 * 2^64 - 2^127` overflows as written, and is `2^127`
+    contracted)."""
+    def run(*values):
+        flat, tree = jax.tree.flatten(values)
+        closed, shape = jax.make_jaxpr(lambda *leaves: function(*jax.tree.unflatten(tree, leaves)),
+                                       return_shape=True)(*flat)
+        body = programs.flattened(closed.jaxpr)[0]
+        held: dict = dict(zip(body.constvars, closed.consts, strict=True))
+        held.update(zip(body.invars, flat, strict=True))
+
+        def read(atom):
+            return atom.val if isinstance(atom, jcore.Literal) else held[atom]
+
+        for equation in body.eqns:
+            found = equation.primitive.bind(*map(read, equation.invars), **equation.params)
+            found = tuple(found) if equation.primitive.multiple_results else (found,)
+            held.update(zip(equation.outvars, jax.lax.optimization_barrier(found), strict=True))
+        return jax.tree.unflatten(jax.tree.structure(shape), [read(atom) for atom in body.outvars])
+
+    return run
 
 
 def _flushing(function: Callable) -> Callable:
