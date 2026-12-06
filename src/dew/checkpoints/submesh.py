@@ -101,9 +101,9 @@ def hosted(value: jax.Array) -> Hosted:
     first: dict[tuple, jax.Shard] = {}
     for shard in value.addressable_shards:
         first.setdefault(_unique(shard.index), shard)
-    data = jax.device_get([shard.data for shard in first.values()])
+    pieces = jax.device_get([shard.data for shard in first.values()])
     return Hosted(value.shape, value.sharding.shard_shape(value.shape), value.dtype,
-                  tuple((shard.index, piece) for shard, piece in zip(first.values(), data, strict=True)))
+                  tuple((shard.index, piece) for shard, piece in zip(first.values(), pieces, strict=True)))
 
 
 def _owner(sharding: jax.sharding.Sharding) -> int:
@@ -124,12 +124,13 @@ async def _recorded(records: Sequence[tuple[ocp.type_handlers.ParamInfo, str]]) 
     """Each array's sharding record written under its name into its step's `SHARDINGS`, together: the file's
     store the one Orbax gives a file of that name in the step's directory (`get_json_tspec_read`)."""
     transaction = ts.Transaction()
-    for info, record in records:
-        await info.await_path_creation()
-        spec = {"driver": "json", "json_pointer": "/" + base64.urlsafe_b64encode(info.name.encode()).decode(),
-                "kvstore": ocp.type_handlers.get_json_tspec_read(info.replace(name=SHARDINGS),
+    for param, record in records:
+        await param.await_path_creation()
+        pointer = "/" + base64.urlsafe_b64encode(param.name.encode()).decode()
+        spec = {"driver": "json", "json_pointer": pointer,
+                "kvstore": ocp.type_handlers.get_json_tspec_read(param.replace(name=SHARDINGS),
                                                                  use_ocdbt=False)["kvstore"]}
-        store = await ts.open(spec, open=True, context=info.ts_context)
+        store = await ts.open(spec, open=True, context=param.ts_context)
         await store.with_transaction(transaction).write(record)
     await transaction.commit_async()
 
@@ -144,14 +145,14 @@ async def _stored(arrays: Sequence[Hosted], infos: Sequence[ocp.type_handlers.Pa
     ocdbt = bool(infos[0].is_ocdbt_checkpoint)
     transaction = ts.Transaction(atomic=True) if ocdbt else None
 
-    async def written(array: Hosted, info: ocp.type_handlers.ParamInfo, arg: ocp.SaveArgs) -> None:
-        await info.await_path_creation()
+    async def written(array: Hosted, param: ocp.type_handlers.ParamInfo, arg: ocp.SaveArgs) -> None:
+        await param.await_path_creation()
         spec = ocp.type_handlers.get_json_tspec_write(
-            info, use_ocdbt=ocdbt, global_shape=array.shape, local_shape=array.shard_shape, dtype=array.dtype,
-            process_index=jax.process_index() if ocdbt else None, arg=arg)
-        store = await ts.open(spec, create=True, open=True, context=info.ts_context, transaction=transaction)
-        await asyncio.gather(*(store[index].write(data, can_reference_source_data_indefinitely=True)
-                               for index, data in array.slices))
+            param, use_ocdbt=ocdbt, global_shape=array.shape, local_shape=array.shard_shape,
+            dtype=array.dtype, process_index=jax.process_index() if ocdbt else None, arg=arg)
+        store = await ts.open(spec, create=True, open=True, context=param.ts_context, transaction=transaction)
+        await asyncio.gather(*(store[index].write(piece, can_reference_source_data_indefinitely=True)
+                               for index, piece in array.slices))
 
     await asyncio.gather(*(written(*each) for each in zip(arrays, infos, args, strict=True)))
     if transaction is not None:
