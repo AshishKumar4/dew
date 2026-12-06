@@ -118,7 +118,7 @@ from .decoder_stack import DecoderBank, Loop, StackView, StageSplit, banked_coll
 from .embeddings import prepared_embeddings
 from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams, scan_groups
-from .looping import run_loop
+from .looping import gathered_reads, gathered_span, loop_gathers, run_loop
 
 _INTERMEDIATES = "intermediates"
 """The collection flax's `capture_intermediates` fills."""
@@ -1575,7 +1575,8 @@ class CausalTransformer(LinearProducts):
         frozen = (stages == 1 and not view.holds(dict(store).get('params', {}))
                   and any(isinstance(tree, Mapping) and view.holds(tree)
                           for name, tree in store.items() if name != 'params'))
-        return (DecoderBank((), view, frozen=frozen, gathered=self.loop is not None and self.loop.gathered),)
+        gathered = self.loop is not None and loop_gathers(self.loop)
+        return (DecoderBank((), view, frozen=frozen, gathered=gathered),)
 
     @nn.nowrap
     def loop_spans(self) -> tuple[tuple[int, int], ...]:
@@ -1842,6 +1843,28 @@ class CausalTransformer(LinearProducts):
         """This model running `loop` in place of its own, whole (`Looping.with_loop`): its block, passes,
         recompute, exits, θ and messages as `loop` states them; None runs its stack once."""
         return self.clone(loop=loop)
+
+    @nn.nowrap
+    def loop_gathered(self) -> bool | None:
+        """`LoopGathering.loop_gathered`: its loop's `gathered`, None with no loop or a loop of blocks."""
+        return None if self.loop is None or self.loop.blocks is not None else self.loop.gathered
+
+    @nn.nowrap
+    def _one_block_loop(self) -> Loop:
+        """Its loop, which loops one block, refused where it runs none."""
+        if self.loop is None or self.loop.blocks is not None:
+            raise ValueError("a decoder gathers the block of a loop over one block, which it runs none of")
+        return self.loop
+
+    @nn.nowrap
+    def gathered_span(self) -> tuple[int, int]:
+        """`LoopGathering.gathered_span`: its loop's (`looping.gathered_span`)."""
+        return gathered_span(self._one_block_loop(), self.num_layers)
+
+    @nn.nowrap
+    def gathered_reads(self, path: tuple[str, ...]) -> bool:
+        """`LoopGathering.gathered_reads`: as its passes gather (`looping.gathered_reads`)."""
+        return gathered_reads(self._one_block_loop(), self.gathered_span(), path)
 
     @nn.nowrap
     def projected(self, params, *, updated: bool):

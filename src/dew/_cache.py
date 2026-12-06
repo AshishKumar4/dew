@@ -516,6 +516,18 @@ GATHERED = _context(default_value=False)
 routes read it as they trace, so a program traced keeping them is never run where the plan gathers them
 again, nor the other way, a jitted callee's trace among them."""
 
+LOOP_GATHERED = _context(default_value=False)
+"""Whether the step traced reads a looped decoder's block gathered once by its plan's choice
+(`dew.nn.backbones.looping.planned_gathering`, `Rung.loop_gathered`), keyed on as `GATHERED` is: its loop
+reads it as it traces, so a program traced reading the block where it lies is never run where the plan
+gathers it, nor the other way."""
+
+REPLICAS_APART = _context(default_value=())
+"""The replica axes of the mesh a step traces on whose replicas sit on hosts apart
+(`dew.newton_schulz.spread_on`), keyed on as `GATHERED` is: Muon's spread reads it as it traces, iterating a
+set every replica holds alike within each such replica, so a program traced for one mesh's links is never
+run for another's."""
+
 KERNEL_SEEN = _context(None)
 """The collection a lowering records its kernel launches into as it traces them
 (`dew.nn.kernels.tuning.seen`): JAX keys its trace caches on its identity, so a

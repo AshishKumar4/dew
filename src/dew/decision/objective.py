@@ -56,6 +56,7 @@ from dew.nn.protocols import (
     CrossAttending,
     Lacks,
     Looped,
+    LoopGathering,
     TokenModel,
 )
 from dew.objectives.base import (
@@ -235,6 +236,14 @@ class DecisionObjective(Objective[Ratio | Weighted]):
                                           or self.pass_weights.of_model(model.backbone) is None):
             return model
         return replace(model, backbone=exiting(model.backbone))
+
+    def looped(self, variables: Variables) -> tuple[LoopGathering, Variables] | None:
+        """`Objective.looped`: its backbone as the loss runs it (`_exits`), over the backbone's part of the
+        objective's tree (`part`), its frozen base's with its trained parameters'."""
+        backbone = self._exits(self.model).backbone
+        if not isinstance(backbone, LoopGathering) or backbone.loop_gathered() is None:
+            return None
+        return backbone, part(variables, "backbone")
 
     def _reads(self, model: DecisionModel) -> tuple[nn.Module, ...]:
         """The backbone passes a step runs over the rows: the decision pass (`_exits`), and with `input_lm`
@@ -694,10 +703,10 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         last the model's own, else the model's alone (`DecisionModel.observed_logits`); every pass's
         exit-gate logits where they are read, whether each earlier pass ran (`DecisionModel.pass_logits`);
         and what the pass sowed."""
-        if self._weights is None and self.exit_entropy is None:
+        exits = self._exits(self.model)
+        if exits is self.model:
             logits, sown = self.model.observed_logits(variables, inputs, **read)
             return PassLogits((logits,), (), (), sown)
-        exits = replace(self.model, backbone=exiting(self.model.backbone))
         return exits.pass_logits(variables, inputs, **read)
 
     def _weigh_terms(self, consistency: float, input_lm: float) -> None:

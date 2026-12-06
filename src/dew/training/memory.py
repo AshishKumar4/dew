@@ -346,8 +346,8 @@ def remat_stated[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool
 
 
 def rung_record[LossT, EffectsT](objective: Objective[LossT, EffectsT], xla_defaults: bool, *,
-                                 narrow: bool, ns_group: int | None = None, gathered: bool = False
-                                 ) -> dict[str, JSON]:
+                                 narrow: bool, ns_group: int | None = None, gathered: bool = False,
+                                 loop_gathered: bool = False) -> dict[str, JSON]:
     """The rung of the fit ladder a step compiles at, as a checkpoint records
     it: the objective's head tile and whether that head is fused, its trained
     modules' remat (`recompute_record`), whether the step keeps XLA's
@@ -356,12 +356,15 @@ def rung_record[LossT, EffectsT](objective: Objective[LossT, EffectsT], xla_defa
     (`dew.training.narrow`), and the stacks of one shape its Newton-Schulz joins at a time where the run
     states none (`ns_group`, `dew.newton_schulz.released`: None joins them all), and, where it does, that it
     keeps each layer's gathered compute weights from its forward for its backward (`gathered`,
-    `dew.nn.residuals.keeping_gathered`; absent where it does not, as every record before it). Each decides
-    the program a step runs."""
+    `dew.nn.residuals.keeping_gathered`; absent where it does not, as every record before it), and, where it
+    does, that its looped decoder reads its block gathered once (`loop_gathered`,
+    `dew.nn.backbones.looping.planned_gathering`; absent where it does not). Each decides the program a step
+    runs."""
     tile = head_tile_of(objective)
     found: dict[str, JSON] = {'head_tile': None if tile is None else list(tile),
                               'head_fused': head_fused_of(objective), 'remat': recompute_record(objective),
                               'xla_defaults': xla_defaults, 'narrow': narrow, 'ns_group': ns_group}
+    found = {**found, 'loop_gathered': True} if loop_gathered else found
     return {**found, 'gathered': True} if gathered else found
 
 

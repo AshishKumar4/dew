@@ -268,6 +268,31 @@ def _slice(device) -> int:
     return device.slice_index if hasattr(device, "slice_index") else 0
 
 
+def _by_process(devices) -> bool:
+    """Whether `devices`' granules are their processes, all of them on one slice (`hybrid_devices`)."""
+    return len({_slice(device) for device in devices}) == 1
+
+
+def granule_ids(devices) -> list[int]:
+    """Each of `devices`' granule, the unit the slow network joins (`hybrid_devices`): its slice where the
+    devices report more than one, else its process."""
+    by_process = _by_process(devices)
+    return [device.process_index if by_process else _slice(device) for device in devices]
+
+
+def crosses_granules(mesh: Mesh, axes) -> bool:
+    """Whether two of `mesh`'s devices that differ along one of `axes` alone sit apart on the slow network:
+    an axis whose positions it joins, a two-host run's data axis. Accelerators sit apart across their
+    slices alone (`_slice`: a GPU host's boot or NVLink fabric, a TPU slice), however many processes share
+    one: several GPU ranks on one host share its links (`dew launch`'s processes per host). CPU devices,
+    whose slice states no link, sit apart by process, each standing for a host."""
+    devices = np.asarray(mesh.devices)
+    held = np.asarray([device.process_index if device.platform == "cpu" else _slice(device)
+                       for device in devices.flat]).reshape(devices.shape)
+    return any(np.any(held != np.take(held, [0], axis=mesh.axis_names.index(axis)))
+               for axis in axes if axis in mesh.axis_names)
+
+
 def hybrid_devices(spec: MeshSpec, shape: tuple[int, ...], devices: list) -> np.ndarray:
     """The device array of a mesh whose data axis spans `spec.replicas` host groups.
 
@@ -286,9 +311,8 @@ def hybrid_devices(spec: MeshSpec, shape: tuple[int, ...], devices: list) -> np.
     parallelism does, so only the gradient sum crosses the slow network;
     otherwise the slices split fsdp.
     """
-    by_process = len({_slice(device) for device in devices}) == 1
-    granules = len({device.process_index if by_process else device.slice_index
-                    for device in devices})
+    by_process = _by_process(devices)
+    granules = len(set(granule_ids(devices)))
     # DiLoCo's groups take whole granules where they divide them, the rest of the mesh inside each.
     groups = spec.diloco if granules % spec.diloco == 0 else 1
     granules //= groups

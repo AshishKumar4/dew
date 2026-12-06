@@ -75,6 +75,36 @@ def lm_loss(model, weights, tokens):
 SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
 
 
+def test_an_objective_names_the_loop_its_step_runs_over_that_decoders_own_variables():
+    """`Objective.looped`, what a plan prices a loop's gathered passes by: an LM objective whose loss weighs
+    each pass's exit names its decoder with every pass exiting (`exiting`), one scoring the last pass alone
+    the decoder as built, each over the objective's tree whatever its leaves; a decision objective weighing
+    its passes names its backbone so, over the backbone's part of every collection; and an objective over a
+    decoder that loops no one block (several blocks, or none) names none (row 15418)."""
+    from dew.decision import JointSchemaHead
+    from dew.decision.layout import SegmentLayout
+
+    model = looped()
+    tree = {"params": {"layers_0": jax.ShapeDtypeStruct((2,), jnp.float32)}}
+    decoder, variables = LMObjective(model, 8, pass_weights="mean").looped(tree)
+    assert isinstance(decoder, CausalTransformer) and variables is tree
+    assert decoder.loop == dataclasses.replace(model.loop, exits=True)
+    decoder, _ = LMObjective(model, 8).looped(tree)
+    assert isinstance(decoder, CausalTransformer) and decoder.loop == model.loop
+    for unlooped in (model.with_loop(None), model.with_loop(Loop(2, blocks=((0, 1), (1, 2))))):
+        assert LMObjective(unlooped, 8).looped(tree) is None
+    layout = SegmentLayout.joint_row(max_len=512)
+    decision = DecisionObjective(model.clone(max_seq_len=layout.max_len), tokenizer=ByteTokenizer(),
+                                 specials=SPECIALS, layout=layout, pass_weights=(0.2, 0.3, 0.5),
+                                 head=JointSchemaHead(32, width=16, routing_layers=1, layers=1, heads=2,
+                                                      feedforward=32))
+    backbone, part = decision.looped({"params": {"backbone": "trained", "head": "its own"},
+                                      "frozen": {"backbone": "base"}})
+    assert isinstance(backbone, CausalTransformer)
+    assert backbone.loop == dataclasses.replace(model.loop, exits=True)
+    assert part == {"params": "trained", "frozen": "base"}
+
+
 @attending("xla")
 @pytest.mark.check1_shards(seeds=64, per_task=16)
 def test_a_decision_loss_weighing_its_passes_is_each_pass_models_loss_at_its_weight():

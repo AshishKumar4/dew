@@ -784,6 +784,72 @@ def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
                      mutable=["intermediates"], loop_passes=jnp.int32(2))
 
 
+def test_a_looped_decoder_states_what_its_gathered_passes_read():
+    """A decoder looping one block answers the planner's gathering (`LoopGathering`): its loop's
+    `gathered`, the layers its passes run, and which parameters they read gathered
+    whole: the block's layers, as their own or as a run within it, and its final norm where a pass norms its
+    state with it; the prelude's layers and its embedding not, but every leaf of the decoder's own where every
+    pass exits through the coda. A decoder with no loop, or a loop of blocks, gathers none; nor a loop passing
+    messages, stated or planned (`looping.gatherable`: a plan gathering one failed its trace, train 1655)."""
+    from dew.nn.backbones.looping import gatherable
+    from dew.nn.cross_pass import CrossPass
+    from dew.nn.protocols import LoopGathering
+
+    model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3)))
+    assert isinstance(model, LoopGathering) and model.loop_gathered() is False
+    assert model.gathered_span() == (1, 3)
+    read = [path for path in (("layers_1", "mlp", "up_proj", "kernel"), ("layers_1_2", "attn", "q", "kernel"),
+                              ("layers_0", "mlp", "up_proj", "kernel"), ("layers_3", "norm", "scale"),
+                              ("norm", "scale"), ("embed_tokens", "embedding")) if model.gathered_reads(path)]
+    assert read == [("layers_1", "mlp", "up_proj", "kernel"), ("layers_1_2", "attn", "q", "kernel"),
+                    ("norm", "scale")]
+    exiting = model.with_loop(Loop(3, layers=(1, 3), exits=True))
+    assert exiting.gathered_span() == (1, 4) and exiting.gathered_reads(("embed_tokens", "embedding"))
+    assert tiny(loop=None).loop_gathered() is None
+    # A loop passing messages gathers none, stated or planned: its merges' depth queries are products of
+    # two of its parameters alone, which a gathered copy cannot type.
+    messages = CrossPass(block_size=2, rank=4)
+    with pytest.raises(ValueError):
+        Loop(3, layers=(1, 3), step_norm=False, messages=messages, gathered=True)
+    passing = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), step_norm=False, messages=messages))
+    variables = passing.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
+    assert not gatherable(passing.loop, variables, passing.gathered_span(), fsdp=2)
+    assert gatherable(model.loop, model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
+                      model.gathered_span(), fsdp=2)
+
+
+def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered():
+    """A looped training step under FSDP (four CPU devices) whose passes read their block gathered
+    (`Loop.gathered`) reduces no more of its layers' matrix gradients than the same decoder run once: each
+    layer's once, its passes' partial sums summed before (XLA's combiner may merge two). Reading it sharded,
+    its passes reduce their own besides, each layer's gradient every pass (row 15418). Counted in the
+    compiled step's reductions JAX traced from a product's transpose (`dot_general`): a norm's scale, read
+    by each pass apart, is reduced each pass either way."""
+    import optax
+    from token_support import repeated_token_batch
+
+    from dew.distributed.batches import shard_batch
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+
+    def reductions(loop: Loop | None) -> int:
+        mesh = MeshSpec(fsdp=4)
+        advanced = TrainerAdvanced(layout=Layout(min_shard=1))
+        trainer = Trainer(LMObjective(tiny(num_layers=4, loop=loop), 16), optax.adam(1e-3),
+                          key=jax.random.key(0), mesh=mesh, advanced=advanced, checkpoints=None, tracker=None)
+        trainer.device_mesh = mesh.build(jax.devices()[:4])
+        state, _, _ = trainer.place()
+        trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
+        assert trainer.executable is not None
+        return sum(1 for instruction in hlo_instructions(trainer.executable).values()
+                   if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}
+                   and any("dot_general" in traced for traced in instruction.traced))
+
+    once, gathered = reductions(None), reductions(Loop(3, layers=(1, 3), gathered=True))
+    sharded = reductions(Loop(3, layers=(1, 3)))
+    assert gathered <= once < sharded, (gathered, once, sharded)
+
+
 UNROLLED_SEEDS = 8
 """A training step's passes run apart against the scan an inference runs them under: one computation in
 two programs, whose errors from float64 pair draw by draw (each pass's gradient summed in another order),
