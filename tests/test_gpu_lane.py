@@ -302,6 +302,34 @@ def overlapping(runs: list[list[str]]) -> int:
     return max(sum(began <= moment < ended for began, ended in spans) for moment, _ in spans)
 
 
+def test_gpu_sizing_enumerates_classes_but_reads_only_the_selected_file(ci, cache_worker, monkeypatch):
+    import time
+    import urllib.parse
+
+    from tools.armada import gpu_holds
+
+    url, objects, seen = cache_worker
+    cached(monkeypatch, url)
+    py = ci.PYTHONS[0]
+    file, missing = "tests/test_a.py", "tests/test_missing.py"
+    name = file + "::test_one"
+    for device, n in (("A", 1), ("B", 3), ("C", 2)):
+        row = ci.row(py, file, "1/2")
+        objects["/" + ci.record_key(py, row, device)] = json.dumps({"depends": [], "peak": n}).encode()
+        objects["/" + ci.record_key(py, ci.row(py, "tests/test_other.py", ""), device)] = b"unrelated"
+    expected = 100 * 2**30
+    objects["/" + ci.records.need_key(py, ci.row(py, name, ""), "B")] = json.dumps({
+        "at": time.time(), "need": expected}).encode()
+    assert gpu_holds.holds([name, missing]) == {name: expected}
+    lists = [urllib.parse.parse_qs(urllib.parse.urlsplit(s).query) for s in seen if "?list=" in s]
+    roots = {f"{ci.CACHE_PREFIX}/{py}/", f"{ci.CACHE_PREFIX}-need/{py}/"}
+    assert {q["list"][0] for q in lists if q.get("delimiter") == ["/"]} == roots
+    assert all(
+        q.get("delimiter") == ["/"] or q["list"][0].endswith((file + "/", missing + "/")) for q in lists
+    )
+    assert not any("test_other.py" in s for s in seen)
+
+
 def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_files(
         ci, tmp_path, monkeypatch, cache_worker):
     url, stored, _ = cache_worker

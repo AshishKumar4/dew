@@ -37,9 +37,9 @@ def holds(tests: list[str]) -> dict[str, float]:
                                 strict=True)
     measured = {name: ci.gpu_needs(found[whole], math.inf)[1] for name in files
                 if (whole := ci.grading.owning(name)) in found}
-    needs = filed(ci, files, token)
-    return {name: max(measured.get(name, 0.0), needs.get(name, 0.0)) for name in files
-            if name in measured or name in needs}
+    needs = filed(ci, sorted({ci.grading.owning(name) for name in files}), token)
+    return {name: max(measured.get(name, 0.0), needs.get(ci.grading.owning(name), 0.0)) for name in files
+            if name in measured or ci.grading.owning(name) in needs}
 
 
 def filed(ci, files: list[str], token: str) -> dict[str, float]:
@@ -47,10 +47,12 @@ def filed(ci, files: list[str], token: str) -> dict[str, float]:
     `NEED_DAYS` (records.py's `need_key`); read whole or not at all, as the measures are, each record at once
     (`largest`'s reads)."""
     prefix = f"{ci.CACHE_PREFIX}-need/{ci.PYTHONS[0]}/"
-    keys = [(key, file) for key in ci.listed(prefix, token)
-            if (file := ci.grading.owning(ci.key_parts(key)[1])) in files]
+    keys = [(key, ci.grading.owning(ci.key_parts(key)[1]))
+            for key in ci.lanes.file_keys(prefix, files, token, strict=True)]
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
-        found = list(pool.map(lambda key: ci.store(token).get(prefix + key), [key for key, _ in keys]))
+        found = list(
+            pool.map(lambda key: ci.store(token).get(prefix + key, strict=True), [key for key, _ in keys])
+        )
     most: dict[str, float] = {}
     for (_, file), body in zip(keys, found, strict=True):
         need = None if body is None else json.loads(body)

@@ -640,8 +640,12 @@ def cache_worker():
                 query = urllib.parse.parse_qs(url.query)
                 prefix, start = "/" + query["list"][0], int(query.get("cursor", ["0"])[0])
                 keys = sorted(key[len(prefix):] for key in stored if key.startswith(prefix))
+                field = "keys"
+                if query.get("delimiter") == ["/"]:
+                    field = "prefixes"
+                    keys = sorted({key.partition("/")[0] + "/" for key in keys if "/" in key})
                 cursor = str(start + 2) if start + 2 < len(keys) else None
-                self._answer(200, json.dumps({"keys": keys[start:start + 2], "cursor": cursor}).encode())
+                self._answer(200, json.dumps({field: keys[start:start + 2], "cursor": cursor}).encode())
                 return
             value = stored.get(self.path)
             if value is None:
