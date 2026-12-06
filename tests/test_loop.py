@@ -785,7 +785,7 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
     whole: the block's layers, as their own or as a run within it, and its final norm where a pass norms its
     state with it; the prelude's layers and its embedding not, but every leaf of the decoder's own where every
     pass exits through the coda. A decoder with no loop, or a loop of blocks, gathers none; nor a loop passing
-    messages, stated or planned (`looping.gatherable`: a planner gathering one failed its trace, train 1655)."""
+    messages, stated or planned (`looping.gatherable`: a plan gathering one failed its trace, train 1655)."""
     from dew.nn.backbones.looping import gatherable
     from dew.nn.cross_pass import CrossPass
     from dew.nn.protocols import LoopGathering
