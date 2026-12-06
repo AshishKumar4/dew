@@ -490,6 +490,10 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
 
     def held(candidate: Callable) -> bool:
         ours = options.owned_program(candidate)
+        # Its second order compiled once, as its value is (`ours`), not run op by op at every draw: 287 s of
+        # the regeneration's 701 on a CI worker went to JAX's per-operation dispatch of 27,043 such calls.
+        second = (None if primals is None
+                  else options.owned_program(functools.partial(_second_order, candidate, primals=primals)))
         for label, drawn in cases.judged():
             for seed in range(cases.seeds):
                 values, along, base, true = drawn_at(label, drawn, seed)
@@ -502,8 +506,8 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
                     continue
                 with algebra.passes(on=False):
                     mine = ours(*values)
-                    if primals is not None:
-                        mine = (mine, _second_order(candidate, values, along, primals))
+                    if second is not None:
+                        mine = (mine, second(values, along))
                 if _escapes(mine, true, base):
                     return False
         return True
