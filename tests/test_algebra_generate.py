@@ -98,14 +98,15 @@ def test_a_derived_tangents_second_order_is_refused_where_it_overflows_as_writte
     rounds it (`_as_written`), so it refuses the tangent as that execution did."""
     big = 2.0 ** 64
 
-    def tangent(a, b, da, db):
+    def tangent(a, b, da, db, value):
+        # Its operands a derived tangent's: its primals, their directions, its forward's value (unread).
         return a * da + jax.lax.optimization_barrier(b * db)
 
-    operands = (jax.ShapeDtypeStruct((2,), jnp.float32),) * 4
+    operands = (jax.ShapeDtypeStruct((2,), jnp.float32),) * 5
 
     def draw(seed, operands):
         return (jnp.zeros(2, jnp.float32), jnp.zeros(2, jnp.float32), jnp.asarray([big, big], jnp.float32),
-                jnp.asarray([big / 2, -big], jnp.float32))
+                jnp.asarray([big / 2, -big], jnp.float32), jnp.zeros(2, jnp.float32))
 
     held = generate.in_range(tangent, operands, generate.Cases(operands=(operands,), draw=draw, seeds=1),
                              truth=tangent, primals=2)
