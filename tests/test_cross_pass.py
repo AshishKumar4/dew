@@ -631,25 +631,21 @@ def test_a_merge_is_its_formula(spec):
 
 
 @attending("reference")
-@pytest.mark.parametrize(("form", "steps"), [
-    *((form, 1) for form in ("attention", "hybrid", "depth", "one pass gaining messages")),
-    *((form, steps) for form in ("hybrid", "depth", "one pass gaining messages") for steps in (2, 3))])
+@pytest.mark.parametrize("form", ["attention", "hybrid", "depth", "one pass gaining messages"])
+@pytest.mark.parametrize("steps", [1, 2, 3])
 def test_at_its_gates_draw_a_loop_passing_messages_computes_the_decoder_it_repeats(form, steps):
     """A decoder whose block passes messages, its merges as drawn (gates at zero), computes the decoder
     without the loop: its logits and the gradient of every parameter the decoder holds, the merges'
     gradients apart, on par with the decoder's own in float64 (check 1), whether its layers attend, mix a
     hybrid's delta nets or read Kimi K3's depth residuals, one pass or more (two a later pass traced
-    alone, three a scan of them); at one pass bit for bit. At more passes the hybrid's block judges the
-    attention decoder's too: its attention layers hold the same merges (`cross_pass_q`, `_k`, `_v`,
-    `_mlp`) beside its delta nets'. A one-pass loop gaining messages (`with_passes`) of more passes is the
-    attention decoder's loop of them, which that case judges."""
+    alone, three a scan of them); at one pass bit for bit. A one-pass loop gaining messages
+    (`with_passes`) of more passes is the attention decoder's loop of them, which that case judges."""
     if form == "one pass gaining messages":
         # A loop of one pass, its step norm as `Loop` defaults it, gaining messages (`with_passes`).
         plain = decoder("attention")
         looped = dataclasses.replace(plain, loop=Loop(1, layers=(1, 4))).with_passes(steps, messages=MESSAGES)
         if steps > 1:
             assert looped.loop == decoder("attention", steps=steps).loop
-            assert looped.loop == decoder("hybrid", steps=steps).loop
             return
     else:
         plain, looped = decoder(form), decoder(form, steps=steps)
