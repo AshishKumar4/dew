@@ -171,6 +171,15 @@ class _Barrier:
     allocated: jax_core.Var
 
 
+class _Groups:
+    """The cp.async groups a warpgroup has in flight (`plgpu.copy_gmem_to_smem` with no barrier, an sm80
+    walk's), which its next `plgpu.wait_gmem_to_smem` drains: what lands on them kept as a barrier's is
+    (`_Counting.landing`), so what a walk's trip leaves in flight its next trip's wait reads (`_Arrivals`)."""
+
+
+_GROUPS = _Groups()
+
+
 @dataclasses.dataclass(frozen=True)
 class _Buffer:
     """A buffer a launch takes or makes as the count holds its kernel body's ref to it: its place `at` among
@@ -211,13 +220,13 @@ class _Arrivals:
     priced at 1.34 of its time, KDA's weighted at 3.69)."""
 
     def __init__(self):
-        self.landed: dict[_Barrier, tuple[Chain, ...]] = {}
-        self.arrived: dict[_Barrier, tuple[Chain, ...]] = {}
+        self.landed: dict[_Barrier | _Groups, tuple[Chain, ...]] = {}
+        self.arrived: dict[_Barrier | _Groups, tuple[Chain, ...]] = {}
 
     def left(self, landing: Mapping) -> None:
         """Collect what a loop's trip left unwaited (`landing`)."""
         for barrier, chain in landing.items():
-            if isinstance(barrier, _Barrier):
+            if isinstance(barrier, _Barrier | _Groups):
                 held = Work(chains=self.landed.get(barrier, ()))
                 self.landed[barrier] = (held + Work(chains=(chain,))).chains
 
@@ -674,7 +683,7 @@ class _Counting:
         # each barrier it will wait on: products committed to it, copies arriving on it (`waited`), by the
         # barrier's allocation where the count holds it (`_Barrier`).
         self.issued: list[float] = []
-        self.landing: dict[_Barrier | jax_core.Var, Chain] = {}
+        self.landing: dict[_Barrier | _Groups | jax_core.Var, Chain] = {}
         # The slots of each barrier its copies landed on, as their transforms name them (`_slot`): a wait on
         # one of them waits for a copy it issued at once, which no stage of the ring hides (row 12369).
         self.slots: dict[_Barrier | jax_core.Var, set[tuple]] = {}
@@ -722,6 +731,14 @@ class _Counting:
                 landed = landed.whole()
             arrived = () if landed is not None else self.shared.arrivals.arriving(barrier(0))
             self.add(Work(chains=(landed,) if landed is not None else arrived or (Chain(barriers=1),)))
+        elif primitive is gpu.wait_gmem_to_smem_p:
+            # cp.async groups drained: this count's own copies where it issued any (a ring's slots ahead, or
+            # its one slot's copy waited whole), else what an earlier trip of its walk left in flight; none
+            # where nothing is (a wait closing a walk's scope past its drain).
+            landed = self.landing.pop(_GROUPS, None)
+            arrived = () if landed is not None else self.shared.arrivals.arriving(_GROUPS)
+            if landed is not None or arrived:
+                self.add(Work(chains=(landed,) if landed is not None else arrived))
 
     def run(self, jaxpr: jax_core.Jaxpr, values: list, constants: Sequence = (),
             static: Sequence[bool] = (), constant_static: Sequence[bool] = ()) -> list:
@@ -1111,6 +1128,16 @@ class _Counting:
             named = transfer_work.slot(
                 equation.invars[start:start + params["barrier_transforms_treedef"].num_leaves])
             self.slots.setdefault(barrier, set()).add(named)
+        elif equation.primitive is gpu.copy_gmem_to_smem_p:
+            # A cp.async copy, in flight until a wait drains its group (`waited`): the copies a wait drains
+            # together, issued one after another, wait one copy's latency and their bytes (an sm80 walk's
+            # step, every stream's block a group).
+            depth, together = transfer_work.ring_slots(equation), float(copied)
+            if (held := self.landing.get(_GROUPS)) is not None:
+                together += held.copy_bytes + held.whole_copy_bytes
+                depth = min(depth, held.stages)
+            self.landing[_GROUPS] = (Chain(copies=1, copy_bytes=together, stages=depth) if depth > 1
+                                     else Chain(whole_copies=1, whole_copy_bytes=together))
         moved = copied / sharers
         surely = not equation.params.get("has_user_predicate") or _surely(values[-1])
         # A read counts only from a buffer the count names, its own whole the bytes its rereads pass.
