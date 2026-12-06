@@ -941,8 +941,10 @@ RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
         "step's attention at Qwen3-8B's widths; the template's fp32 forward as bf16 parts measured faster "
         "than xla's for a call no derivative is taken of where `template_infers`")),
     ('sm100', CallKind.of(jnp.bfloat16)): Receipt(_B200, CUDNN, (
-        "cuDNN's fused attention measured faster than the template on a B200 at every timed call, causal "
-        "bf16 forwards and training steps over its grid and its model calls. A call of packed documents runs "
+        "cuDNN's fused attention measured faster than the template on a B200, paired, at every call of its "
+        "grid and its model calls, causal bf16 forwards and training steps, but three: the training at 1 x "
+        "32768 at 32/8 d128, 16/4 d256 and 32/8 d256, where the template's did not complete and cuDNN is the "
+        "one measured route, no paired win, its native re-time pending. A call of packed documents runs "
         "cuDNN's packed sequences (`attention._cudnn_packed`), faster than the template at every cell timed, "
         "though its backward's workspace grows with the square of a row's tokens")),
     ('sm80', CallKind.of(jnp.bfloat16)): Receipt(_SWEEP, FLASH_INFERENCE, (
@@ -985,7 +987,8 @@ forward and its training run one kernel, and the receipts cover both.
 A call outside a cell's timed shapes is a cell none declares (`AttentionCase.cell`), which takes the
 template. On a B200 a 16-bit call's: its grid from 256 to 32768 tokens at widths 64, 128 and 256, four query
 heads a key head (8/2, 16/4 and 32/8), and its model calls, causal and unwindowed, cuDNN against the
-template's forward and training step (`DECLARED`); a full or windowed call none timed. Its calls of packed
+template's forward and training step (`DECLARED`), paired at every call but three trainings at 1 x 32768
+where cuDNN alone completed; a full or windowed call none timed. Its calls of packed
 documents those of 12288 tokens, 16/4 at width 256, causal, the one shape timed.
 On an A100 a bf16 call's: 1024 to 32768 tokens (4 x 1024, 2 x 2048, 2 x 4096, 1 x 8192, 1 x 16384,
 1 x 32768), widths 64 and 128, 32 query heads over 8, causal and full, unwindowed and of no documents:

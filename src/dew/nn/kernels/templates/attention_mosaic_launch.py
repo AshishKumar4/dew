@@ -259,10 +259,10 @@ def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read
     """A launch's program (`_Program`) over its `steps` stored tiles, with ring slots for the logical keys
     this walk can reach (`ring_stages`) and its keys read a step ahead where it issues its logits so
     (`logits_ahead`). Such a program's consumers take no turns on the tensor cores (FlashAttention 3's
-    ping-pong, one's softmax under the other's products): on a B200's tcgen05 chunks, a simulator's model of
-    the 4B call (nvgpu-lean, row 5368) ran S ahead with turns 12% slower than with neither, unmeasured on a
-    GPU and on no other family. On an H100's wgmma, FlashAttention 3 runs both together; which of the four a
-    Hopper walk takes is the native comparison's to settle (M-NA-83)."""
+    ping-pong, one's softmax under the other's products): on a B200's tcgen05 chunks, a simulator's model
+    (row 5368) ran S ahead with turns slower than with neither, unmeasured on a GPU and on no other family.
+    On an H100's wgmma, FlashAttention 3 runs both together; which of the four a Hopper walk takes is the
+    native comparison's to settle (M-NA-83)."""
     stages = fwd.ring_stages(family, tiles, spec.keys)
     ahead = tiles.ahead is not False and fwd.logits_ahead(
         family, tiles, value_width, dtype, stages=stages, peaks=peaks, parts=parts,
