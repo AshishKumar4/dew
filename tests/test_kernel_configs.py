@@ -935,12 +935,12 @@ made = {"launches": 0, "programs": 0}
 kept = compile_records.kept
 
 
-def counted(stated_key, compile, *covers):
+def counted(stated_key, compile, **printing):
     def compiled():
         found = compile()
         made["programs" if found.get("program") else "launches"] += 1
         return found
-    return kept(stated_key, compiled, *covers)
+    return kept(stated_key, compiled, **printing)
 
 
 compile_records.kept = counted
@@ -964,12 +964,18 @@ and `hit` as they are, `ptxas` with the ptxas version every key reads changed, `
 
 @COMPILES_ON_CPU
 @lowers("sm90")
-def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_another_misses(tmp_path):
+def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_another_misses(tmp_path,
+                                                                                       monkeypatch):
     """A case's certification compiles and its program's compile kept by what decides them
     (`compile_records`): a process reading them back compiles nothing and holds the record the compiles made,
     its binaries, thunks, certifications' verdicts and each kernel's registers, spilled bytes and cap; a
     process whose ptxas states another version, or whose XLA flags differ, reads none and compiles each again
-    (BIBLE §7: a gate compiled every unchanged launch again each train)."""
+    (BIBLE §7: a gate compiled every unchanged launch again each train). A launch's compile alone that printed
+    none of its kernels' PTX (Mosaic GPU compiles a module once a process, so after one outside the gate it
+    prints none) is kept by no run that prints it, and no such record serves one (row 15492), nor one whose
+    PTX the gate's binder cannot bind (row 15662)."""
+    import compile_records
+
     store = tmp_path / "store.json"
 
     def ran(mode: str, flags: str = "") -> dict:
@@ -998,6 +1004,95 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     lacking = ran("hit")
     assert lacking["made"] == {"launches": 0, "programs": fill["made"]["programs"]}, lacking["made"]
     assert lacking["kernels"] == fill["kernels"]
+
+    stated, body = next((key, each) for key, each in json.loads(store.read_text()).items() if each["dumps"])
+    printing, written, compiles = tmp_path / "dumps", {}, []
+    printing.mkdir()
+
+    def compiled(*, prints: bool):
+        def made() -> dict:
+            compiles.append(prints)
+            for name, text in body["dumps"].items() if prints else ():
+                (printing / name).write_text(text)
+            return {key: value for key, value in body.items() if key not in ("dumps", "schema")}
+        return made
+
+    monkeypatch.setenv(compile_records.DUMPS, str(printing))
+    monkeypatch.setattr(compile_records, "STORE", [{stated: {**body, "dumps": {}}}.get, written.__setitem__])
+    compile_records.kept(stated, compiled(prints=False), printing=True)
+    assert compiles == [False] and not written, (compiles, written)
+    compile_records.kept(stated, compiled(prints=True), printing=True)
+    assert compiles == [False, True] and written[stated]["dumps"] == body["dumps"], compiles
+    # A record holding each kernel's PTX twice, two dumps of one name the gate binds neither of
+    # (`compile_records.usable_dumps`), serves no reader that prints: its compile runs again (row 15662).
+    doubled = {**body["dumps"], **{f"again-{name}": text for name, text in body["dumps"].items()}}
+    monkeypatch.setattr(compile_records, "STORE", [{stated: {**body, "dumps": doubled}}.get,
+                                                   written.__setitem__])
+    compile_records.kept(stated, compiled(prints=True), printing=True)
+    assert compiles == [False, True, True], compiles
+
+
+ROUTED_KEPT = """
+import functools, hashlib, json, os, sys
+import compile_records
+import kernel_compile as kc
+import test_kernel_configs as configs
+
+mode, path = sys.argv[1], sys.argv[2]
+store = json.load(open(path)) if os.path.exists(path) else {}
+compile_records.STORE[:] = [store.get, store.__setitem__]
+made, read, kept, reader = [], [], compile_records.kept, kc.collective_axes
+
+
+def counted(stated_key, compile, **printing):
+    def compiled():
+        made.append(stated_key)
+        return compile()
+    return kept(stated_key, compiled, **printing)
+
+
+def collectives(module, mesh):
+    # The module the reader is handed, by its bytes, and, rereading, one more collective than it holds.
+    read.append(hashlib.sha256(module).hexdigest())
+    found = reader(module, mesh)
+    return found | {("all-reduce", frozenset({"data"}))} if mode == "reread" else found
+
+
+compile_records.kept, kc.collective_axes = counted, collectives
+expected = kc.Expected(axes=(("data", 1),), specs=(None,), launches=frozenset({"dew_gmm"}))
+case = configs.support.KernelCase("nvfp4 16 rows", functools.partial(configs._nvfp4_projected, 16, None),
+                                  expected=expected)
+[found] = kc.compile_mosaic_kernels([case], "sm80")
+json.dump(store, open(path, "w"))
+print(json.dumps({"route": found["route"], "made": len(made), "read": read}))
+"""
+"""A routed case (an NVFP4 projection on a compile-only A100) compiled in a fresh process over a compile
+record store held in the file argv[2]: `fill` as it is, `reread` with its collectives' reader changed
+(`kernel_compile.collective_axes` reading one more, as an edit of it would): its route, how many compiles it
+made, and the digests of the modules its reader was handed."""
+
+
+@COMPILES_ON_CPU
+def test_a_kept_compiles_route_is_read_by_the_readers_of_its_run(tmp_path):
+    """A routed case's compile kept (`compile_records`) keeps its compiled module, and each run reads its
+    route from it by the run's own readers (`kernel_compile._route`): a run whose collectives' reader changed
+    reads the change from the kept compile, where a route kept whole answered with the reader that compiled
+    it (row 15516), the compile gate judging stale evidence. The rereading run compiles nothing: its reader
+    is handed the module the filling run compiled, byte for byte (row 15661)."""
+    store = tmp_path / "store.json"
+
+    def ran(mode: str) -> dict:
+        environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+        run = subprocess.run([sys.executable, "-c", ROUTED_KEPT, mode, str(store)], capture_output=True,
+                             text=True, env=environment, timeout=1500)
+        assert run.returncode == 0, run.stderr[-3000:]
+        return json.loads(run.stdout.splitlines()[-1])
+
+    filled, reread = ran("fill"), ran("reread")
+    assert filled["made"] and filled["read"], filled
+    assert filled["route"]["collectives"] == [] and filled["route"]["launches"] == ["dew_gmm"], filled
+    assert reread["made"] == 0 and reread["read"] == filled["read"], reread
+    assert reread["route"]["collectives"] == [["all-reduce", ["data"]]], reread
 
 
 PAIRED_BUILDS = """
@@ -1826,9 +1921,9 @@ def test_each_triton_call_needs_a_launch_of_its_own():
 
 
 def test_records_a_failed_process_of_their_own_wrote_are_refused():
-    """A test that compiles Mosaic GPU kernels after another capability's runs again in a pytest process of
-    its own (`kernel_compile.compiled_apart`), whose records are written before its own checks and teardown:
-    a test that wrote them there and then failed gives none (row 1877)."""
+    """A test whose Mosaic GPU modules this process compiled before its gate, printing no PTX of them, runs
+    again in a pytest process of its own (`kernel_compile.compiled_apart`), whose records are written before
+    its own checks and teardown: a test that wrote them there and then failed gives none (row 1877)."""
     import apart_records
     from kernel_compile import compiled_apart
 
@@ -1837,7 +1932,7 @@ def test_records_a_failed_process_of_their_own_wrote_are_refused():
         apart_records.written(Path(os.environ[apart_records.RECORDS]), test, 0, [])
         pytest.fail("this test failed after it wrote its records, as a failed teardown does")
     with pytest.raises(RuntimeError):
-        compiled_apart((9, 0), test, 0)
+        compiled_apart(test, 0)
 
 
 @COMPILES_ON_CPU

@@ -1,6 +1,6 @@
 """The attention template's Mosaic GPU mainloop's derivation (`attention_mosaic`'s `derived`, design §7): a
 launch's config from its family's facts and the call's extents (`_derived`), the value columns and stages it
-walks, and the facts and key its priced choices read (`_priced`, `_choice_key`)."""
+walks, and the facts its priced choices read (`_priced`)."""
 
 import dataclasses
 import functools
@@ -9,9 +9,8 @@ from collections.abc import Callable, Iterable
 import jax.numpy as jnp
 import tokamax
 
-from dew._code import op_provenance
-from dew.nn.kernels import generation, targets, tuning
-from dew.nn.kernels.templates import band, cost, mosaic, report, resources, swizzling
+from dew.nn.kernels import generation, targets
+from dew.nn.kernels.templates import band, mosaic, resources, swizzling
 from dew.nn.kernels.templates.attention import Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
@@ -123,21 +122,6 @@ def _priced(target: targets.GpuTarget) -> targets.GpuTarget:
                 for kind, part in canonical.measured.items()}
     return dataclasses.replace(canonical, multiprocessors=target.multiprocessors,
                                shared_limit=target.shared_limit, measured=measured)
-
-
-def _choice_key(op, ba: tokamax.BoundArguments, candidates: tuple[Tiles, ...] | tuple[BackwardTiles, ...],
-                target: targets.GpuTarget) -> str | None:
-    """What decides `op`'s priced choice among `candidates` on `target` (`tuning.stored_choice`: a
-    forward's consumer count, a backward's one launch or two), keyed through `report.stored_key`; None where
-    the installation has no seal. Every fact `cost.launch_seconds` reads of `target` keys it: a
-    multiprocessor's rates and the whole device's (its memory's among them), and its paths' latencies."""
-    rates, device = (cost.rates(target, device=on_device)._asdict() for on_device in (False, True))
-    latencies = (target.kernel_step_seconds, target.product_latency, target.barrier_seconds,
-                 target.copy_latency)
-    return report.stored_key(
-        op_provenance(op, ba.arguments), report._identity(op, ba, target), target.generation,
-        target.device_kind, target.multiprocessors, target.launch_seconds, rates, device, latencies,
-        tuning.encoded(candidates))
 
 
 def _derived[Config: (Tiles, BackwardTiles)](family: mosaic.Family, dtype, held: int, walked: int,

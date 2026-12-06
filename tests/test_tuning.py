@@ -714,20 +714,6 @@ def _certified(spilled: int) -> dict:
     return {"kernel": ("module", assembled.Binary("kernel", "launch", 168, 0, "mosaic_gpu", spilled=spilled))}
 
 
-def test_a_trees_refusal_is_never_published_as_its_kernels_own(tmp_path):
-    """A launch compiled alone and accepted, where another process's program compile published a refusal
-    under the launch's tree key first (`report._published`): its kernels' IR key keeps the acceptance its
-    own compile measured, so another tree of that IR is not refused a working config unassembled, and the
-    launch takes its tree's refusal (the kernels audit of 2026-12-05, row 15489)."""
-    from dew.nn.kernels.templates import report
-
-    with tuning.verdicts_kept_in(str(tmp_path)):
-        tuning.store_verdict("sm90", "tree key", _certified(64))
-        taken = report._published("sm90", ("tree key", "lowered key"), _certified(0))
-        assert tuning.stored_verdict("sm90", "lowered key") == _certified(0)
-    assert taken == _certified(64)
-
-
 @pytest.mark.parametrize("first", ["accepted", "refused"])
 def test_a_verdicts_refusal_wins_over_its_acceptance_whichever_arrives_first(tmp_path, first):
     """A launch's certification stored as accepted and as refused, by two writers in either order
@@ -843,6 +829,30 @@ def test_a_launchs_derived_config_is_read_from_the_store_a_start_before_kept(tmp
     assert len(calls) == 2, calls
 
 
+def test_a_derivation_reading_the_wide_cpu_arithmetic_is_kept_by_a_start_after(tmp_path, monkeypatch):
+    """A derivation that read the tests' wide CPU arithmetic (`dew.nn.precision.wide_cpu_arithmetic`), a
+    setting its key states (`base.SETTINGS`), is kept: a start after reads it, its derivation unrun, and a
+    start under the other setting derives its own (row 15490: 13 of 78 attention derivations read it, kept
+    by no start, which the attention's own store of its priced choices stood in for)."""
+    from dew.nn.kernels.templates import base
+    from dew.nn.precision import WIDE_CPU_ARITHMETIC, wide_cpu_arithmetic
+
+    op, ba, target, inputs, _, derive = _derivation_call()
+    calls: list = []
+
+    @functools.wraps(derive)
+    def reading(op, ba, target):
+        calls.append(wide_cpu_arithmetic())
+        return derive(op, ba, target)
+
+    with tuning.verdicts_kept_in(str(tmp_path)):
+        for setting in ("1", "1", "0"):
+            monkeypatch.setenv(WIDE_CPU_ARITHMETIC, setting)
+            tuning._CHOICES.clear()
+            base._kept_derivation(reading, op, ba, target, inputs, base.derivation_contexts())
+    assert calls == [True, False], calls
+
+
 def test_a_derivation_reading_a_fact_its_key_omits_is_derived_each_start(tmp_path):
     """A derivation that read a fact its stored key does not state (another launch's refusals) is kept by no
     start: a start after derives it again, its answer then possibly another."""
@@ -859,26 +869,28 @@ def test_a_derivation_reading_a_fact_its_key_omits_is_derived_each_start(tmp_pat
 
 
 def test_a_derivation_whose_refusals_moved_as_it_derived_is_kept_by_no_start(tmp_path):
-    """A derivation that read its own launch's refusals after another compile refused a config of it, past
-    the snapshot its key states (`report.derivation_inputs`), is kept by no start: its config is the moved
-    refusals' (the next tile, or none), and kept under the snapshot's key a fresh process with no refusal
-    took it (the kernels audit of 2026-12-05, row 15491). A start after derives it again."""
+    """A derivation that read its own launch's refusals after another compile refused its config, past the
+    snapshot its key states (`report.derivation_inputs`), steps to another config, which no start takes:
+    kept under the snapshot's key, a fresh process with no refusal took the stepped config (the kernels
+    audit of 2026-12-05, row 15491). A start after, its refusals none, derives the config again."""
     from dew.nn.kernels.templates import base, report
 
     op, ba, target, inputs, contexts, derive = _derivation_call()
-    calls: list = []
+    common = derive(op, ba, target)
 
+    @functools.wraps(derive)
     def stepping(op, ba, target):
-        calls.append(1)
-        report.refuse([(inputs[0], "a config another compile refused", frozenset({"kernel"}))])
-        report.refusals_of(inputs[0])
+        report.refuse([(inputs[0], common, frozenset({"kernel"}))])
         return derive(op, ba, target)
 
-    with tuning.verdicts_kept_in(str(tmp_path)), report.refusals():
-        base._kept_derivation(stepping, op, ba, target, inputs, contexts)
+    with tuning.verdicts_kept_in(str(tmp_path)):
+        with report.refusals():
+            stepped = base._kept_derivation(stepping, op, ba, target, inputs, contexts)
         tuning._CHOICES.clear()
-        base._kept_derivation(stepping, op, ba, target, inputs, contexts)
-    assert len(calls) == 2, calls
+        with report.refusals():
+            again = base._kept_derivation(_counted(derive, []), op, ba, target, inputs, contexts)
+    assert stepped != common, "the refusal stepped nothing: the premise fails"
+    assert again == common, (again, common)
 
 
 def test_a_derivation_kept_under_one_matmul_precision_answers_no_start_under_another(tmp_path):

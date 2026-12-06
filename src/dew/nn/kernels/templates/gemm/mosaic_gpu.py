@@ -57,7 +57,18 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation, grouped_launch, tuning
-from dew.nn.kernels.templates import axes, bodies, mosaic, outputs, rings, stores, swizzling, tail as tail_of
+from dew.nn.kernels.templates import (
+    after_walk,
+    axes,
+    bodies,
+    cost as unit_cost,
+    mosaic,
+    outputs,
+    rings,
+    stores,
+    swizzling,
+    tail as tail_of,
+)
 from dew.nn.kernels.templates.gemm import (
     no_depth,
     packed as packing,
@@ -504,11 +515,24 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                            interpret=interpret, approx_math=APPROX_MATH, cluster=pair, registers=registers,
                            name=GMM if when is None else GUARDED_GMM, scalars=0 if dense else 1,
                            model_flops=0 if when is not None else 2 * (rows or m) * n * k * len(matrices),
-                           cost=walk.stated(*called, *out_type), shared=shared, moves=MOVES,
+                           cost=_stated(walk, called, out_type, when, table), shared=shared, moves=MOVES,
                            **_prefetched(tiles, walk.grid, k, transpose_rhs, interpret, dense=dense,
                                          parts=(tail, scales if scales is not None else packed_format,
                                                 mx_scales, gather, chained, when), beside=beside))
     return kernel(*called)
+
+
+def _stated(walk: Walk, called: tuple, out_type: tuple, when, table) -> unit_cost.Stated:
+    """Dew: a GEMM launch's statement of its cost over the operands it is `called` with and its outputs
+    (`out_type`, `Walk.stated`); a bounded walk's (`when`, its flags: `chained.guarded_walk`), whose flagged
+    tiles are rare (`_gmm_tile`), its common walk's, which walks no tile and reads its flags and its groups'
+    `table` alone, for XLA's scheduler: the tiles its data flags are no bound its walk states, so Dew's FLOP
+    count leaves its work unsized (`Stated.common`, row 15428)."""
+    stated = walk.stated(*called, *out_type)
+    if when is None:
+        return stated
+    read = (when,) if table is None else (when, table)
+    return dataclasses.replace(stated, bytes_accessed=unit_cost.stored(*read), bounded=False, common=True)
 
 
 def _gmm_forms_refused(tiles: Tiles, family: mosaic.Family, k: int, n: int, mx_scales, step_scales, *,
@@ -905,7 +929,9 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
         flagged_column = ni // (1 if bounded is None else bounded.narrowed)
         flagged = (when_gmem[flag_row(mi, pair, member), flagged_column, share] for member in range(pair)
                    for share in range(tiles.sharing))
-        active = active & (functools.reduce(jnp.maximum, flagged) > 0)
+        # A flagged tile is rare (a running sum gone non-finite), so the launch states its common walk's work:
+        # no tile walked (row 15428: a 20 us replay stated a chained product's 3.09 TFLOP).
+        active = after_walk.rare(active & (functools.reduce(jnp.maximum, flagged) > 0))
     return active, count, views, (group, row_start, ni, start, gathered, index[-1], split, mi)
 
 

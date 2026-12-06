@@ -99,10 +99,7 @@ def _wire_models(models: dict) -> dict:
 
 def can_share_packed_kda() -> bool:
     """True only when sm100 compiles run in-process without child-record capture or playback."""
-    if apart_records.RECORDS in os.environ:
-        return False
-    return (not kernel_compile._BINARY_CAPABILITY
-            or kernel_compile._BINARY_CAPABILITY[0] == kernel_compile.capability('sm100'))
+    return apart_records.RECORDS not in os.environ
 
 
 def has_packed_kda_rung(build: str, tiles) -> bool:

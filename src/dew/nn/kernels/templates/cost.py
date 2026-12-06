@@ -87,6 +87,11 @@ class Stated:
     """Whether its `steps` are the most its data takes, not its count (a grouped GEMM's walk, whose groups'
     sizes are data, `gemm.pricing.walked_tiles`): its call declares its stated work a bound's
     (`instrumentation.BOUNDED`, `emission.costed`), Dew's FLOP count then an upper bound's (row 14274)."""
+    common: bool = False
+    """Whether what it states is its common walk's alone, its data deciding what else it walks (a chained
+    launch's bounded walk, which walks again the rare tiles its flagged walk flags, `chained.guarded_walk`):
+    XLA's scheduler reads that common walk, and its call declares its work its data's
+    (`instrumentation.UNSIZED`), which Dew's FLOP count leaves unsized, never exact (row 15428)."""
 
     @property
     def segment_shares(self) -> tuple[float, ...] | None:
