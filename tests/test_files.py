@@ -25,6 +25,19 @@ def test_a_write_that_fails_leaves_the_old_file_and_no_temporary(tmp_path):
     assert list(tmp_path.iterdir()) == [target]
 
 
+def test_a_write_not_durable_publishes_its_contents_whole_with_no_flush(tmp_path, monkeypatch):
+    """A self-verifying cache's write (`durable=False`) publishes its contents by the same rename, with no
+    flush to the disk; a durable one flushes."""
+    flushed = []
+    real = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda descriptor: (flushed.append(descriptor), real(descriptor)))
+    target = tmp_path / "entry"
+    write_atomically(target, "cached", durable=False)
+    assert target.read_text() == "cached" and not flushed
+    write_atomically(target, "kept")
+    assert target.read_text() == "kept" and len(flushed) == 1
+
+
 def test_concurrent_writers_of_one_file_each_publish_it_whole(tmp_path):
     """Each thread writes its own megabyte and every write succeeds; the file
     that remains is one of them entire, and no writer's temporary is left

@@ -80,7 +80,7 @@ def stat_identity(path: str | os.PathLike) -> tuple[str, int, int]:
 
 
 @contextlib.contextmanager
-def replacing(path: str | os.PathLike) -> Iterator[epath.Path]:
+def replacing(path: str | os.PathLike, *, durable: bool = True) -> Iterator[epath.Path]:
     """A path to write the new contents of `path` at, published over it when
     the block ends and removed if the block raises.
 
@@ -88,7 +88,10 @@ def replacing(path: str | os.PathLike) -> Iterator[epath.Path]:
     filesystem, and is created for this write alone, so concurrent writers of
     one target (threads, processes) never share it. The file published has
     the mode a plain write gives: the target's own, or a new file's under the
-    umask. A location with a scheme yields `path` itself.
+    umask. A location with a scheme yields `path` itself. `durable` flushes the
+    contents to the disk before they are published; a cache whose every entry verifies
+    itself as it is read (a digest the reader checks) publishes without it, a write a
+    crash tears read as a miss.
     """
     if is_uri(str(path)):
         yield epath.Path(path)
@@ -98,8 +101,9 @@ def replacing(path: str | os.PathLike) -> Iterator[epath.Path]:
     os.close(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
     try:
         yield temporary
-        with open(temporary, "rb+") as written:
-            os.fsync(written.fileno())
+        if durable:
+            with open(temporary, "rb+") as written:
+                os.fsync(written.fileno())
         with contextlib.suppress(FileNotFoundError):
             os.chmod(temporary, stat.S_IMODE(os.stat(target).st_mode))
         os.replace(temporary, target)
@@ -107,9 +111,9 @@ def replacing(path: str | os.PathLike) -> Iterator[epath.Path]:
         temporary.unlink(missing_ok=True)
 
 
-def write_atomically(path: str | os.PathLike, contents: str | bytes) -> None:
-    """Write `contents`, text or bytes, as the whole of `path` (`replacing`)."""
-    with replacing(path) as temporary:
+def write_atomically(path: str | os.PathLike, contents: str | bytes, *, durable: bool = True) -> None:
+    """Write `contents`, text or bytes, as the whole of `path` (`replacing`, its `durable`)."""
+    with replacing(path, durable=durable) as temporary:
         if isinstance(contents, str):
             temporary.write_text(contents)
         else:
