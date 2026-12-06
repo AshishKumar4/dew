@@ -172,7 +172,7 @@ class PhaseStaging:
             begins, begins[1:], batches, strict=False)), initial=0))
         return cls(tuple(batches), starts, tuple(ends[:-1]), tuple(changed), window, one_order)
 
-    def restored(self, earlier: bool) -> None:
+    def restored(self, *, earlier: bool) -> None:
         """Stage by an earlier Dew's rule, or this Dew's, as a restored position names it, its refusal
         (`aligned`) checked again by that rule at the next batch."""
         self.earlier, self.checked = earlier, False
