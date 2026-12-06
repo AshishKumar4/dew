@@ -531,7 +531,7 @@ class PlanRefused(RuntimeError):
     def __init__(self, probes: Sequence[Probe], allocators: Sequence[Mapping[str, int]] = (),
                  candidates: Sequence[int] = (), variants: bool = True,
                  asked: Sequence[Mapping[str, JSON]] = (), jump: Mapping[str, JSON] | None = None,
-                 alone: Mapping[bool, tuple[int, int]] | None = None):
+                 alone: Mapping[int, int] | None = None):
         self.probes, self.allocators = tuple(probes), tuple(allocators)
         # The splits its arguments alone ruled out, and by how much (`FitSearch.alone`).
         self.alone = dict(alone or {})
@@ -553,13 +553,13 @@ class PlanRefused(RuntimeError):
             names = ('bytes_limit', 'bytes_in_use', 'largest_free_block_bytes', 'pool_bytes')
             said = " Its tightest device's allocator: " + ", ".join(
                 f"{name} {tightest[name] / gib:.2f} GiB" for name in names if name in tightest) + "."
-        for split_batch, (split, over) in sorted(self.alone.items()):
+        for split, over in sorted(self.alone.items()):
             said += (f" At a split of {split}, its arguments alone (its state"
-                     f"{' and its update window' if split_batch else ''}, at no temporary, narrow copy or "
-                     f"batch) took {over / gib:.2f} GiB past the devices' room, which no remat or "
-                     f"{'finer split' if split_batch else 'split'} frees; hold its optimizer state on the "
-                     "host (Layout(host=('opt_state',))), keep narrower optimizer state, or spread it over "
-                     "more devices.")
+                     f"{' and what its update window keeps' if split > 1 else ''}, at no temporary, narrow "
+                     f"copy or batch) took {over / gib:.2f} GiB past the devices' room, which no remat "
+                     f"frees{'' if split > 1 else ', nor any split'}; hold its optimizer state on the host "
+                     "(Layout(host=('opt_state',))), keep narrower optimizer state, or spread it over more "
+                     "devices.")
         super().__init__(unplanned(self.probes) + said)
 
 
@@ -1178,12 +1178,13 @@ class FitSearch[LossT, EffectsT]:
     misses: dict[tuple[str, int], MemoryMiss] = dataclasses.field(default_factory=dict)
     """What each compile that did not fit read, by its rung and split (`MemoryMiss`), which names the split
     the search asks next (`after`)."""
-    alone: dict[bool, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    alone: dict[int, int] = dataclasses.field(default_factory=dict)
     """What the arguments a step holds whatever it recomputes take past the devices' room at no temporary,
-    narrow copy or batch (`held_alone`), by whether its batch is split (a split step holds its update
-    window's sums beside its state, every split alike), with the split it was read at: a split so ruled out
-    is compiled at no rung (`fits_here`), the whole batch's ruling out every split; absent where none was
-    read over."""
+    narrow copy or batch (`held_alone`), by the split it was read at, each split's from its own arguments (a
+    split step holds its update window's sums beside its state, and an objective that keeps each
+    microbatch's records holds more of them the finer its split): a split so ruled out is compiled at no
+    rung (`fits_here`), the whole batch's ruling out every split, which holds at least its state; absent
+    where none was read over."""
     outcomes: list[dict[str, JSON]] = dataclasses.field(default_factory=list)
     """Each rung its climb asked, its start's first, in the order asked, with what it found there: fitting at
     a split, short by bytes, or refused with no shortfall measured (`said`), which its refusal states
@@ -1622,40 +1623,41 @@ class FitSearch[LossT, EffectsT]:
             assert executable is not None
             self.fits_at[self.rung()] = (split, (candidate, executable, self.chosen), self.sampled)
             return True
-        self.held_alone(split, candidate, probe)
+        self.held_alone(split, candidate)
         if self.resumed is not None:
             _log.warning("the step does not fit the devices at the rung its checkpoint trained on (%s); from "
                          "here the resumed run computes otherwise than the run it continues", self.resumed)
             self.resumed = None
         return False
 
-    def held_alone(self, split: int, candidate: Candidate, probe: Probe) -> None:
+    def held_alone(self, split: int, candidate: Candidate) -> None:
         """Rule out `split`, a compile of which missed, where some process's devices cannot hold its arguments
-        alone (`alone`): XLA's arguments of the step on a device, less its narrow copies' bytes, which a rung
-        may drop, and its batch's, which a finer split reads less of (what is left is its state and, split,
-        its update window's sums), past the tightest device's allocator limit (`bytes_limit`), what it can
-        give a step whatever else it holds now: buffers a start frees as it places its state (`Start.freed`)
-        and every other reading of the devices aside, so a search before the state is placed rules out only
-        what no later reading can fit. No remat, split or parting of its stacks frees an argument, so no rung
-        fits there, nor at any finer split, each holding the same update window, and, read over at the whole
-        batch, at no split (row 15669: a split step short by its arguments alone, compiled again at every
-        rung). Every process reads every miss, so each rules out the same splits."""
+        alone (`alone`): the bytes its prepared state places on a device (`placed_bytes` of the state's own
+        placed leaves: its trees and the update window this split keeps, no narrow copy, which a rung may
+        drop, and no batch), past that device's allocator limit (`bytes_limit`), what it can give a step
+        whatever else it holds now: buffers a start frees as it places its state (`Start.freed`) and every
+        other reading of the devices aside, so a search before the state is placed rules out only what no
+        later reading can fit. No remat or parting of its stacks frees an argument, so no rung fits at
+        that split, and, read over at the whole batch, at no split (row 15669: a split step short by its
+        arguments alone, compiled again at every rung). Another split holds other arguments, an objective's
+        microbatch records among them, so each is ruled out by its own. Every process reads every miss, so
+        each rules out the same splits."""
         over = None
-        rooms = [device_memory(device).get("bytes_limit") for device in local_devices(self.mesh)]
-        if probe.argument is not None and rooms and None not in rooms:
-            compute = candidate.prepared.compute
-            copies = 0 if compute is None or not self.narrow else placed_bytes(compute)
-            batch = sum(int(np.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize
-                        for leaf in jax.tree.leaves(candidate.micro))
-            over = probe.argument - copies - batch - min(room for room in rooms if room is not None)
+        devices = local_devices(self.mesh)
+        limits = [(device, limit) for device in devices
+                  if (limit := device_memory(device).get("bytes_limit")) is not None]
+        if devices and len(limits) == len(devices):
+            state = apart(dataclasses.replace(candidate.prepared, compute=None))
+            over = max(placed_bytes(state, device=device, memory="device") - limit
+                       for device, limit in limits)
         read = [value for value in self.gather(over) if value is not None]
         if read and max(read) > 0:
-            self.alone[split > 1] = (split, max(read))
+            self.alone[split] = max(read)
 
     def ruled_out(self, split: int) -> bool:
-        """Whether `split` is ruled out by its arguments alone (`alone`): every split where the whole batch's
-        were read over, every split of the batch where a split's were."""
-        return False in self.alone or (split > 1 and True in self.alone)
+        """Whether `split` is ruled out by arguments alone (`alone`): its own read over, or the whole batch's,
+        which every split holds at least."""
+        return 1 in self.alone or split in self.alone
 
 
     def told(self, admitted: Planned) -> None:

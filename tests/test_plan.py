@@ -302,11 +302,11 @@ def test_a_batch_that_does_not_fit_whole_is_split_before_anything_is_recomputed(
 
 
 def test_a_split_whose_arguments_alone_miss_is_compiled_at_no_rung_again(monkeypatch):
-    """A split step holds its update window's sums beside its state, which no remat, split or parting
-    frees. With room past the whole batch's arguments, a little, short of its temporaries and of the split
-    step's arguments alone, the search compiles a split step once and asks every later rung at the whole
-    batch alone, until it refuses; its refusal names the split step's arguments (row 15669: a split step,
-    short by its arguments alone, compiled again at every rung)."""
+    """A split step holds its update window's sums beside its state, which no remat or parting frees. With
+    room past the whole batch's arguments, a little, short of its temporaries and of a split step's
+    arguments alone, the search compiles each split step once, at no later rung again, and refuses; its
+    refusal names the split steps' arguments (row 15669: a split step, short by its arguments alone,
+    compiled again at every rung)."""
     def arguments(split):
         # XLA's arguments of the step on a device: its state, its batch and, split, its window's sums.
         trainer = lm(split=split)
@@ -321,10 +321,11 @@ def test_a_split_whose_arguments_alone_miss_is_compiled_at_no_rung_again(monkeyp
     trainer = lm()
     with pytest.raises(PlanRefused) as refused:
         trained(trainer, steps=0)
-    # Its split ruled out by its arguments alone (`PlanRefused.alone`), the whole batch not.
-    assert list(refused.value.alone) == [True], refused.value.alone
+    # Its splits ruled out by their arguments alone (`PlanRefused.alone`), the whole batch not.
+    alone = refused.value.alone
+    assert alone and 1 not in alone, alone
     splits = [probe.split for probe in refused.value.probes]
-    assert sum(split > 1 for split in splits) == 1, splits
+    assert all(splits.count(split) == 1 for split in alone), splits
     assert len({json.dumps(probe.rung, sort_keys=True) for probe in refused.value.probes}) > 1, splits
 
 
@@ -332,17 +333,15 @@ def test_a_step_whose_whole_batch_arguments_alone_miss_is_refused_after_its_one_
     """Where a device cannot hold even the whole batch's arguments, no remat, split or parting fits: the
     search refuses after the one compile that read so, naming its arguments, however many rungs its remat
     ladder holds (a search that skipped those rungs unrecorded raised a ValueError past them)."""
-    trainer = lm(split=1)
-    needs(monkeypatch, trainer)
-    argument = trainer.plan["probes"][0]["argument"]
     trainer = lm()
-    # Placed first, then planned on devices whose capacity is half the step's arguments.
     state, _, _ = trainer.place()
+    # Planned on devices whose capacity is half the state already placed on them.
+    held = sum(np.asarray(leaf).nbytes for leaf in jax.tree.leaves(state.variables))
     monkeypatch.setattr(jax.Device, "memory_stats",
-                        lambda device: {"bytes_limit": argument // 2, "bytes_in_use": 0})
+                        lambda device: {"bytes_limit": held // 2, "bytes_in_use": 0})
     with pytest.raises(PlanRefused) as refused:
         trainer.compile(state, BATCH)
-    assert False in refused.value.alone, refused.value.alone
+    assert 1 in refused.value.alone, refused.value.alone
     assert [probe.split for probe in refused.value.probes] == [1], refused.value.probes
 
 
