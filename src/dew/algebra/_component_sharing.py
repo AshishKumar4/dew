@@ -403,7 +403,21 @@ def shared(source: dict[str, Body], *, reserved: Collection[str] = ()) -> dict[s
             invoke = Binding(outputs, Call(name, tuple(found.arguments[i] for i in order)), unpack=True)
             statements = (*body.statements[:found.first], invoke, *body.statements[found.first + width:])
             forms[found.name] = dataclasses.replace(body, statements=statements)
-    return _forwarded(forms, set(source))
+    return {name: _unread_named(body) for name, body in _forwarded(forms, set(source)).items()}
+
+
+def _unread_named(body: Body) -> Body:
+    """`body` with each output of a helper's call it never reads after it named `_`: a helper factored again
+    within another keeps the outputs its first copies read, which the enclosing helper's own may leave
+    unread."""
+    statements = list(body.statements)
+    for place, statement in enumerate(statements):
+        if isinstance(statement, Binding) and statement.unpack:
+            live = _live(body, place + 1)
+            targets = tuple(name if name in live else "_" for name in statement.targets)
+            if targets != statement.targets:
+                statements[place] = dataclasses.replace(statement, targets=targets)
+    return dataclasses.replace(body, statements=tuple(statements))
 
 
 def _forwarded(forms: dict[str, Body], kept: set[str]) -> dict[str, Body]:
