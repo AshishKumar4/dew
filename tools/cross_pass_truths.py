@@ -38,7 +38,7 @@ def write_cut_truths(revision: str) -> Path:
     command = f"PYTHONPATH=src:.:tests:tools python tools/cross_pass_truths.py {revision}"
     return save(CUT_TRUTHS, {**arrays, "provenance": provenance(
         "dew tests/test_cross_pass.py _messages_by_hand", revision, "cpu", command, jax=jax.__version__)},
-        reference="dew", license="the owner's own code")
+        reference="dew", license="the author's own code")
 
 
 if __name__ == "__main__":

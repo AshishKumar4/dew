@@ -1,7 +1,7 @@
 """The native stacks of a test process a signal ends (SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE), kept with the
 run's whole output among the task's artifacts, so an abort inside a native library is read from what it left
 and not guessed at (row 5801: train 788's pytest died by SIGABRT inside an executable's run, and
-faulthandler's Python stacks named no native frame; owner, 2026-11-13: a red that does not repeat publishes
+faulthandler's Python stacks named no native frame; a red that does not repeat publishes
 only where CI keeps the whole output and a native backtrace of any task a signal ends).
 
 A collector (`collect`) starts before pytest, outside it. A small library preloaded into every test process

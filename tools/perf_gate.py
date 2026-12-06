@@ -67,7 +67,7 @@ LEVEL = 0.95
 ALONE = "~aa"
 """The A/A arm's suffix: the base measured again, in processes and a compile cache of its own."""
 UNQUALIFIED = ("incomplete", "partial", "unjudged")
-"""The states that judge nothing and fail the gate: the gate's own (Platform's), never a head's."""
+"""The states that judge nothing and fail the gate: the gate's own, never a head's."""
 
 
 class ProbeFailed(RuntimeError):
@@ -276,7 +276,7 @@ def _qwen35_comparison(out: Path) -> tuple:
 STEP_HARDWARE = {"step finetune-4b 1x2048": ("H100", "GH200"), "step finetune-1.7b 1x2048": ("A100",)}
 """The devices a step case is sized for (`Row.hardware`): a full fine-tune's, frozen once (batch, sequence,
 dtype, optimizer) and measured on each kind apart, the 4B one on Hopper's 80 GB or more (an H100, or the
-GH200 the fleet's perf runs measure Hopper on: the owner, 2026-11-06)."""
+GH200 the fleet's perf runs measure Hopper on)."""
 
 
 PROBES = [
@@ -575,7 +575,7 @@ AHEAD_ATTENTION = "xla"
 """The attention every arm's step compiles with ahead of its run: the route a GPU takes (FlashAttention's
 custom call, the template) lowers on no compile-only GPU (ledger 4616), so each offline row is the step's
 compile with XLA's attention in place of its attention kernel, the same in every arm and named so in the
-row (`compile_battery`), until that route lowers without a device (Main, 2026-11-06)."""
+row (`compile_battery`), until that route lowers without a device."""
 COMPILED = """
 import json, sys
 from benchmark_cases import Case

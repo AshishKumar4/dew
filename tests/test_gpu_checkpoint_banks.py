@@ -1,6 +1,6 @@
 """A CPU-owned LoRA run's checkpoint on a GPU, where its host companion and its accelerator are two meshes:
-the GPU tier's file, apart from tests/test_checkpoint_banks.py's CPU tests, which no GPU runs (the owner's
-rule: no unit test on a GPU)."""
+the GPU tier's file, apart from tests/test_checkpoint_banks.py's CPU tests, which no GPU runs (no unit
+test runs on a GPU)."""
 
 import jax
 import jax.numpy as jnp

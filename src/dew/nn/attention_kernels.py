@@ -980,7 +980,7 @@ past 40 GiB at every cell run, the template's holds it, so a differentiated call
 256, where no arm's training holds a qualified timing."""
 
 DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIPTS.items()}
-"""Attention's declared cells (bible §4, owner 10-25; `Op.declared`), by (device generation, kind of call)
+"""Attention's declared cells (bible §4; `Op.declared`), by (device generation, kind of call)
 (`AttentionCase.cell`): where an old route measured faster than the template, the old route and its receipt.
 Every other call takes the template (`_attention_preferred`). Nothing is ranked at runtime: the
 list shrinks as the template wins."""

@@ -129,7 +129,7 @@ def walked_logits(spec: "algebra.Forward", products: jax.Array, seen: jax.Array)
     portable program and a masked launch rewalk theirs (`algebra.walked`, `walked_launches`' `in_place`;
     a whole launch walks every row again once one reaches, a row below the reach then natural where its
     teacher folds, which differ by the fold's rounding alone, under `2^-8` in an exponent by `FOLD_REACH`'s
-    own bound: in contract, Main's ruling of 2026-11-28, row 14087); a natural form's scaled logits.
+    own bound: in contract, row 14087); a natural form's scaled logits.
     What a computation reading the weights the template gives reads (MSA's teacher,
     `block_sparse.msa_scores`), the template's policy stated once (train 1440's review)."""
     from dew.nn.kernels.templates import attention_algebra as algebra

@@ -1293,7 +1293,7 @@ def test_dews_own_transcendentals_are_as_exact_as_jaxs_across_their_range(name, 
 def test_softplus_keeps_its_tail_on_a_tpu(dtype):
     """Dew's softplus near x = -87 on a TPU, which flushes subnormals: `y = e^x` is a normal float there and
     half of it is not, so a series whose leading term doubled `y / (2 + y)` was zero where float64's softplus
-    is a normal float (5895 of 65536 fp32 points over [-87.3, -80] on a v5e, Main's tail review); its
+    is a normal float (5895 of 65536 fp32 points over [-87.3, -80] on a v5e, a tail review); its
     leading term `y / (1 + y / 2)` is never zero there, and the softplus is on par with JAX's from float64
     (check 1)."""
     from dew.nn import precision
@@ -1755,7 +1755,7 @@ def test_an_exact_product_at_a_dtypes_edge_keeps_its_residual(dtype, left, right
     rational product, a product in the top binade's too.
     A Veltkamp split multiplies by `2^(p/2) + 1` first and overflows to NaN (past 2^115 in fp32, 2^996 in
     float64; base reviews 9bc4326dd F1, 1fe546a10 F1); an odd significand's truncated cut left its low parts'
-    product past `p` bits, rounded (float64's 27 and 26 bits; the precision owner's review); the top binade's
+    product past `p` bits, rounded (float64's 27 and 26 bits; a review); the top binade's
     rounded cut carried past the largest float, and two cuts rounded up a product in it ((2 - 2^-52)
     2^511 squared, 255.875 squared in float16: train 1018's review F1)."""
     from dew.nn.precision import two_product

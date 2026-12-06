@@ -1,4 +1,4 @@
-"""Compile-only gates' compile records, kept by what decides them (owner, 2026-12-04: the gates compiled every
+"""Compile-only gates' compile records, kept by what decides them (the gates once compiled every
 unchanged launch and program again each train; a group of nine sm100 forward cells spent 59 of 186 s in
 XLA's compile, certification's of each launch alone 48 s of it).
 

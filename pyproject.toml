@@ -97,7 +97,7 @@ dependencies = [
     "egglog==14.0.0; sys_platform != 'linux'",
     # dew._files.locked on Windows: LockFileEx's shared and exclusive locks, waited for or not, through
     # portalocker's Win32Locker, which needs pywin32 (its win32 extra); POSIX locks with fcntl.flock. A
-    # maintained library's lock rather than Dew's own ctypes binding of kernel32's (Main, 2026-12-02); 4.4's
+    # maintained library's lock rather than Dew's own ctypes binding of kernel32's; 4.4's
     # Win32Locker takes a fresh OVERLAPPED a call and locks from the file's first byte.
     "portalocker[win32]>=4.4; sys_platform == 'win32'",
 ]

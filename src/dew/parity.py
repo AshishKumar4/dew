@@ -230,7 +230,7 @@ class Inconclusive(GateFailure):
 
 def _pooled(mine: np.ndarray, theirs: np.ndarray) -> float:
     """sqrt(sum a / sum b) of the squared errors whose logs are `mine` and `theirs`: the RMS ratio over every
-    draw and element, each draw's mean squared error weighed alike, as the owner's estimand reads it; 0
+    draw and element, each draw's mean squared error weighed alike, as the estimand reads it; 0
     where both are exact, infinite where the reference alone is. Two nonzero errors keep their ratio
     however small (testing.md: no floor of any kind)."""
     from scipy.special import logsumexp
@@ -362,8 +362,8 @@ def _tail_share(centred: np.ndarray) -> tuple[int, int]:
 
 
 def _tail_floor(ratios: np.ndarray, alpha: float) -> float:
-    """The tail test's null share (`_tail_sign`), derived from its fault model at the leaf's own noise
-    (Main, 2026-10-31): the leaf's log ratios about their median, each sign drawn anew so no asymmetry of
+    """The tail test's null share (`_tail_sign`), derived from its fault model at the leaf's own noise:
+    the leaf's log ratios about their median, each sign drawn anew so no asymmetry of
     their own counts, take each fault of FAULTS (log `factor` added on `share` of them) over
     FLOOR_REPLICATES draws; the share of the faulted tail above its median, q, is what that fault shows; the
     floor is the largest share from ½ at which a binomial test of the tail at `alpha` still refuses q with
@@ -772,7 +772,7 @@ def _row_sizes(truth, terms=None, *, xp=np) -> tuple:
     the RMS or, with the leaf's float64 `terms` (`float64_terms`), the larger of it and its terms' RMS,
     where that is past RESOLUTION of the leaf's size, else zero. The leaf's size is taken as its rows' are:
     its RMS, or with terms the larger of it and its terms' RMS, so a row sized by what it sums is held
-    against a leaf sized by what it sums (the owner's 10-29 decision, ledger 2442: check 1 sizes by terms
+    against a leaf sized by what it sums (ledger 2442: check 1 sizes by terms
     as the one-draw rule's `row_errors` does). The gate's one sizing of a row: one draw's (`row_errors`)
     and check 1's own (`_truth_rows`), in NumPy or in `xp`, as `_computed_here` computes a draw's
     statistics (on its GPUs where it has one, an array a GPU holds where it is, else in NumPy)."""

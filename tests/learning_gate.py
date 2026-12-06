@@ -37,7 +37,7 @@ LEVEL = 1e-9
 """The chance a trainer whose units meet a claim exactly at its old margin, on average, passes it: one
 verdict in a billion, the rate check 1's conversions state for a law, nominal for contrasts near
 normal. JEPA's and the audio condition's tests held a hand 7.0 over 64 units, just past its quantile
-there; the owner put them on this gate's quantile (2026-10-25)."""
+there; they are held to this gate's quantile."""
 
 FEWEST_UNITS = 8
 """The least units a site declares: the t law's quantile at LEVEL is 57 at seven units and 39 at eight,

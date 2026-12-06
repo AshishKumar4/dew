@@ -1,4 +1,4 @@
-"""Every output a launch declares is written on every path (the unwritten-output audit, Main 11-08: an output
+"""Every output a launch declares is written on every path (the unwritten-output audit: an output
 some program skips trips `jax_debug_nans` wherever the launch runs alone, and holds whatever memory held).
 The fused norms' and SiLU products' Triton launches, the TPU's GEMM launches, interpreted on a CPU over
 finite operands, forward and reverse, at the shapes that take their less common paths: a row past the norm's

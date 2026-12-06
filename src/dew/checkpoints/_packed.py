@@ -60,7 +60,7 @@ def _stored_template(tree, stored):
     (`formats.digest_placement`: `P()` on its words' mesh); a concrete packed matrix the checkpoint holds
     none of kept as supplied, as any concrete leaf is.
 
-    The upgrade boundary's one limit (Main's rulings on row 13700, Dew pre-1.0): a multi-process pool's
+    The upgrade boundary's one limit (row 13700, Dew pre-1.0): a multi-process pool's
     local step written before row 13700 whose digest leaf it placed otherwise than `P()` on its words' mesh
     (split along an FSDP axis by a `Layout(min_shard=...)`, stated `P(None)` by a bank's `leaf_axes`, on a
     mesh or in a memory of its own) is refused by its placement (`Checkpoints._check_placement`), which

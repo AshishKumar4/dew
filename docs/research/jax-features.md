@@ -187,7 +187,7 @@ This checks spelling and parser availability. It does not exercise GPU lowering,
 
 Keep Linen. Use NNX split/merge or bridge conversion only for a named upstream consumer. The [Flax bridge guide](https://flax.readthedocs.io/en/latest/guides/bridge_guide.html) documents different RNG splitting and variable representations. Dew's current pure-variable Objective/Trainer interface is already suitable for the JAX features above (`src/dew/training/trainer.py:224-238,274-349`).
 
-## Open questions for the owner
+## Open questions
 
 1. Which accelerator generation and host/interconnect topology should define the first performance acceptance run?
 2. Should optional kernel integrations require Python 3.12 while core Dew retains its advertised Python 3.11 support? Tokamax 0.0.13 cannot satisfy a Python 3.11 extra.

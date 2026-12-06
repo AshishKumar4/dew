@@ -1358,7 +1358,7 @@ class Transaction:
         gradient = gradient if self.placed is None else placed_as(gradient, self.placed)
         native = jax.tree.map(_descending, gradient, current.variables["params"])
         # The gradient's global norm, which the run logs and a clip reads, and its finiteness by it: a value
-        # not finite anywhere makes the norm so, with no pass of its own (the owner, 2026-11-16).
+        # not finite anywhere makes the norm so, with no pass of its own.
         norm = optax.global_norm(native)
         norm = norm.astype(at_least_fp32(norm.dtype))
         native_finite = jnp.isfinite(norm)

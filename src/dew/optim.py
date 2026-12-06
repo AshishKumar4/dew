@@ -2112,7 +2112,7 @@ _LAYERWISE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 def layerwise(transformation: optax.GradientTransformation) -> bool:
     """Whether `transformation` is one an `OptimConfig` built whose every rule reads a stage-local run's
     stacked leaf as its stored layers (`OptimConfig.stacked`): a trainer given it built keeps its runs
-    stage-local as given its config (`dew.training.stages.StageLocal`; Main's ruling on row 14192: a Muon
+    stage-local as given its config (`dew.training.stages.StageLocal`; row 14192: a Muon
     built before the trainer was handed it kept its layers on their own, its scan stacking its runs within
     each step, a copy of the decoder's weights a step). One it wraps, or any other, is read as
     `whole_reading` reads it."""

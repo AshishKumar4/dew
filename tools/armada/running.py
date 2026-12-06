@@ -170,8 +170,8 @@ def told(out: Path, code: int) -> int:
     which armada reads as the rows written, a packed task rerun alone, where a row is red; the task's verdict
     `out` said last: each red row, its name and its output's first lines (why it is red, its signal and the
     file it reached: `tested`) and last (what pytest said last). armada keeps a task's log tail beside its
-    exit, and a map task's verdict reaches no report but its judge's red row, which names that tail (Main,
-    2026-11-09: a map task "exited 1 after 437 s", its row's "pytest exited -9" kept in its output alone)."""
+    exit, and a map task's verdict reaches no report but its judge's red row, which names that tail (a
+    map task "exited 1 after 437 s", its row's "pytest exited -9" kept in its output alone)."""
     rows = json.loads(out.read_text())["rows"]
     for found in rows:
         if found["exitCode"]:
@@ -642,7 +642,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     # Where the task ran out of time, the file whose test started last is the one it was spent in (executed.py
     # logs each visit): its row is the deadline's red; a file pytest reported is graded by its own cases, the
     # exit the interrupt's, not its; and one with none is not graded but run again (`grading.STALE`), never
-    # a red of its tests (Main, 2026-11-09: train 745 filed six files packed beside a hung one as reds
+    # a red of its tests (train 745 filed six files packed beside a hung one as reds
     # "at 0.0 s").
     # A task stalled before any test started (its collection) has no such file: each row is the deadline's.
     # A row named by a test node (`file::test`) is graded by its own cases (`grading.of`), its file's

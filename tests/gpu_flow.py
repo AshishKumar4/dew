@@ -1,4 +1,4 @@
-"""A GPU flow (G14, the owner's rule: no unit tests on GPUs): one GPU test that runs many native cells in
+"""A GPU flow (G14: no unit tests on GPUs): one GPU test that runs many native cells in
 one process, each cell a route's property on its generation (`Cell`).
 
 Each cell's label is printed before it runs, so a hang or a fatal device error names the cell it stopped

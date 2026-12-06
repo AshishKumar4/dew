@@ -20,7 +20,7 @@ sweep was running, and were still unregistered when it ended. Second, a dozen ex
    minute observed `dew.tools` flip from HTTP 200 to 404 at 20:34:03 UTC and `dew.software` at
    20:34:49 UTC, matching the prediction to the minute. Both were still 404 five minutes later,
    so no drop-catcher had taken them at the last check. A drop-catcher can take them at any
-   time, so the owner has to act now.
+   time, so registration has to happen now.
 2. `dew.ml`, the one exact "dew plus ml" address, is buyable, and it is expensive every year rather
    than once. The Mali registry quotes 250,000 F CFA a year. Gandi resells it at 569.39 USD for the
    first year and 598.45 USD a year after that.
@@ -34,8 +34,8 @@ sweep was running, and were still unregistered when it ended. Second, a dozen ex
 
 Scored on exact brand, total length, one-breath pronunciation, whether it reads as a developer tool,
 whether the TLD forces HTTPS, registrar stability (on Cloudflare, standard tier not premium), and
-confusion risk. Only names the owner can register are ranked. He is in the United States and is an
-Indian national, so `.us` is usable and `.eu` is not. The renewal cutoff is 40 USD a year.
+confusion risk. Only names Dew can register are ranked:
+`.us` is usable and `.eu` is not. The renewal cutoff is 40 USD a year.
 
 | Rank | Domain | First year / renewal (USD, Porkbun unless noted) | On Cloudflare | HTTPS forced by TLD | Why it is here |
 | --- | --- | --- | --- | --- | --- |
@@ -344,7 +344,7 @@ Only eight of these are both usable and under the 40 USD renewal cutoff: `.in`,
 no published price, and `dew.am` and `dew.ws` are open. The sweep also corrected two common beliefs:
 `.ax` is open to everyone rather than restricted to an Aland connection, and Estonia's
 historical local-contact rule for `.ee` is gone. Both are still priced far above the cutoff. `.so` is
-the one ccTLD here the owner cannot use, because the registry requires a bona fide
+the one ccTLD here Dew cannot use, because the registry requires a bona fide
 connection to Somalia, which also settles `dew.so` and its 5,990 USD asking price.
 
 ## Method

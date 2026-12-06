@@ -1,4 +1,4 @@
-"""Attention's kernels on the GPU (G14, the owner's rule: no unit tests on GPUs), the kernels flow of
+"""Attention's kernels on the GPU (G14: no unit tests on GPUs), the kernels flow of
 tests/test_gpu_attention.py's routes in a file of its own, run in one process a part (`gpu_flow`), each cell
 its own file's property:
 

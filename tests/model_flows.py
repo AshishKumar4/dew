@@ -1,4 +1,4 @@
-"""The GPU tier's model flows (row 5461, the owner's ruling of 2026-11-11): each model family that takes a
+"""The GPU tier's model flows (row 5461): each model family that takes a
 distinct default route on a GPU, built at widths its native kernels take, its training step's loss and
 gradients and its decode loop's logits on par with the reference path's (check 1), both against float64
 truths its run computes on the GPU's FP64 units (bible §8), every program from its prepare.

@@ -500,7 +500,7 @@ def test_a_scheduled_rate_is_as_near_float64_as_optaxs(name):
     (ledger 1660). Against optax's schedule of Python floats, whose constants fold in double, both
     forms sit further from float64, the cosine's 2.4 times and the linear decay's 3.5 times at worst:
     a float32 schedule's own arithmetic on values a run sets, which every one-executable form shares
-    (the owner's exception to the gate's reference, ledger 1660). Each step's rate is a leaf over a
+    (an approved exception to the gate's reference, ledger 1660). Each step's rate is a leaf over a
     draw's multipliers; every multiplier's state holds its fields (`rates_of`, as a `ParamGroup`'s
     multiplier sets them) and steps through the one compiled update, which the fields being operands
     makes possible."""

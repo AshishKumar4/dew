@@ -1,4 +1,4 @@
-"""The image and diffusion models' GPU flow (G14, the owner's rule: no unit tests on GPUs): each one that
+"""The image and diffusion models' GPU flow (G14: no unit tests on GPUs): each one that
 runs a GPU kernel of its own, run through it in one process (`gpu_flow`), each cell its own file's
 property:
 

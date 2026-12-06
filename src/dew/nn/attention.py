@@ -761,7 +761,7 @@ def range_safe(product: Callable[[jax.Array, jax.Array], jax.Array], query: jax.
     between the query and the key as their logits need (`_prescale_splits`). A logit the power cannot hold
     is the template's too: an operand past the narrowing's range by more than the scale's power (a query of
     `2^18` at width 16 under F16_F16_F32) reads infinite, as jax.nn's form and the template's `prescale`
-    read it (Main's ruling, train 1461's review). A raw NaN or infinity the prescaled product keeps is its
+    read it (train 1461's review). A raw NaN or infinity the prescaled product keeps is its
     own (a NaN key's, an infinite one's). The prescaled products are formed only where some raw one is not
     finite (`lax.cond`).
 

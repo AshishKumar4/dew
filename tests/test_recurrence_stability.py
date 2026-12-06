@@ -420,7 +420,7 @@ RATED_HEADS = 64
 every token's decay, did not resolve within 512 seeds at 16 heads under aligned keys, decays near zero, the
 decay bound and steep then mild, and the port's final memory, every element of a head's a sum over the
 same few steps, not at 2 heads under resets on chunk edges and spread gates (A100, receipt
-tmp/Gate/gpu/ssd-port/receipts/gate-1341-ssd-port-sizing)."""
+gate-1341-ssd-port-sizing)."""
 
 
 def restarting(fn, regime: str):
@@ -508,7 +508,7 @@ PORT_SEEDS = {
 """Each regime's declared seeds for the SSD port's output and final memory over RATED_HEADS value heads
 (check 1), sized by `seeds_for` paired with the port on an A100, where the port compiles (a CPU's
 interpretation of a kernel judges its host's arithmetic, not the kernel's; receipt
-tmp/Gate/gpu/ssd-port4/receipts/gate-1341-ssd-port-sizing-heads)."""
+gate-1341-ssd-port-sizing-heads)."""
 
 PORT_GRADIENT_SEEDS = {
     'decays near one': 16, 'decays near zero': 256, 'the decay bound': 512, 'aligned keys': 32,

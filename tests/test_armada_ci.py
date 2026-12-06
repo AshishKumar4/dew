@@ -286,7 +286,7 @@ def test_a_fixture_reruns_only_the_files_that_opened_listed_or_probed_it(ci, tmp
     """A fixture's arrival reruns the files whose runs opened it, listed its directory, or asked whether it
     exists (`Path.is_file`, `os.path.exists`: recorded as a read, in a test, at collection or in a child it
     started), and no other: an existence probe is a read the record keeps, so a fixture's name is no other
-    file's input (the maintainer, 2026-10-29: train 277 reused 2 of 1967 rows once a head added fixtures;
+    file's input (train 277 reused 2 of 1967 rows once a head added fixtures;
     train 253's review: a test asserting a fixture's absence must not be reused once it comes)."""
     fixtures = tmp_path / "tests/fixtures"
     (fixtures / "model").mkdir(parents=True)
@@ -338,8 +338,8 @@ def test_a_fixture_reruns_its_readers_alone_though_a_native_reader_reads_it(
         ci, tmp_path, monkeypatch, cache_worker):
     """A fixture is the input of the files that open it, whatever opens it: a tokenizer's JSON that Rust's
     `Tokenizer.from_file` reads, which raises no audit event, runs its test again once changed (tests/
-    test_text_data.py reads one so), and no other file; a fixture no test opens runs none (owner,
-    2026-10-27: one fixture re-recorded reran all 1,300 rows)."""
+    test_text_data.py reads one so), and no other file; a fixture no test opens runs none (one
+    fixture re-recorded reran all 1,300 rows)."""
     tokenizers = pytest.importorskip("tokenizers")
 
     def tokenizer(vocabulary: dict[str, int]) -> None:
@@ -628,7 +628,7 @@ def test_a_test_past_the_group_target_is_flagged_and_a_new_one_fails(ci, tmp_pat
     """A test whose own seconds in a task's run pass the group target (.armada.json's `target`) is flagged
     from the verdict's rows, as no cut can bring its group within the target (bible §7: every test past the
     target is reported); and with main's durations record, a test it lacks fails the check, while one main
-    holds already passes (owner, 2026-10-28: a new slow test fails its lane's check)."""
+    holds already passes (a new slow test fails its lane's check)."""
     interpreter(tmp_path, "3.12")
     written(tmp_path, {"test_slow.py": "import time\nimport pytest\n"
                        "def test_old(): time.sleep(0.4)\n"

@@ -65,7 +65,7 @@ def need(remat: str | None, tiled: bool = False, looped: bool = False) -> int:
 def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch, remat, tiled):
     """The decoder started without recomputation, its head whole, on an H100 whose allocator holds what
     its step needs at `remat` (its head tiled where `tiled`): its second compile is the place the start's
-    whole schedule reads as fitting, and that place fits (the owner's 2026-11-26 ruling: the fitting place
+    whole schedule reads as fitting, and that place fits (the fitting place
     in the second compile; a GH200's 4B start asked 13). Where the remat at the whole head and the fused
     tile alone miss, the place priced to clear the shortfall most among those of one recomputation fits:
     the unfused tile, whose route holds a tile where the fused one holds a chunk (#5015). Its places are

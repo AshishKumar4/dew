@@ -61,11 +61,11 @@ on the Hugging Face Hub."""
 GITHUB = "AshishKumar4/dew-fixtures"
 """The store on GitHub: a public repository whose releases (`GITHUB_RELEASE`) hold each file whose license
 lets it be re-hosted (`REHOSTED`), an asset named by its content (`_asset`), never overwritten, read
-anonymously over HTTPS (owner, 2026-11-16: GitHub rather than R2)."""
+anonymously over HTTPS (GitHub rather than R2)."""
 GITHUB_RELEASE = re.compile(r"store-[1-9][0-9]*")
 """A release of GitHub's store, `store-N`; the store's upload workflow (dew-fixtures'
 .github/workflows/upload.yml) opens the next as the last fills."""
-REHOSTED = frozenset({"apache-2.0", "mit", "mit and apache-2.0", "the owner's own code"})
+REHOSTED = frozenset({"apache-2.0", "mit", "mit and apache-2.0", "the author's own code"})
 """The licenses, as a pin names them in any case, under which GitHub's store re-hosts a file; a file under any
 other stays in the Hub's store or at its release's own origin (`ORIGINS`)."""
 FIXTURES = "tests/fixtures"

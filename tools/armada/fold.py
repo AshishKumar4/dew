@@ -12,7 +12,7 @@ def raised(session, record: Mapping[str, float], held: list[dict], marked: dict)
     (all but its last, which the deadline stopped, timed only as far as it ran) is taken where the record
     lacks it; the run counts as no green one, so nothing it timed lowers an entry or drops one. A test that
     grew past its record and makes its group outrun its deadline is timed so, or its group is cut by the old
-    time every run and dies at it again (Main, 2026-11-17: base/kernels' test_attention_mosaic_compile
+    time every run and dies at it again (base/kernels' test_attention_mosaic_compile
     groups, recorded at about 100 s, ran 12 to 25 min). A site's entries stay as they are (ci.py's
     `site_entries`). A time a bad red run inflated (a hang) comes down where a green run of its test takes
     well under it (`entries`)."""
@@ -63,7 +63,7 @@ def entries(session, record: Mapping, kept: Mapping[str, float], rows: Mapping[s
     """The durations `record`'s entries with main's CI verdict folded in (`session.entry`), from the warm
     times ci.py's folds `kept` of it (`lowered`, then each file whole: a test the warm record drops loses its
     cold time and peak with it, one record, so no test is timed cold or sized that the record no longer
-    holds; Main, 2026-11-18, rows 7939 and 6003) and the verdict's `rows` by file (ci.py's `verdict_rows`):
+    holds; rows 7939 and 6003) and the verdict's `rows` by file (ci.py's `verdict_rows`):
 
     - its cold time, a run in which it compiled a program the shared cache lacked (a row's `cold`): the most
       its green rows so took (`evidence`), the newest run's, so one verdict folded again moves nothing (it was

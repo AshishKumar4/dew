@@ -1007,11 +1007,11 @@ class Parting:
     (`deferred`, `FitSearch.searched`), as a count orders the asks and rules none out (XLA's buffers can
     hold more than it counts: a spectral preconditioning's SVD). Each rung's own: one parted leaves the next
     rung asked joined first, which may fit as it is, and one whose parting freed nothing leaves the next
-    rung's to its own miss (owner, 2026-11-23, row 12463: a 4B cold start parted its stacks before the remat
+    rung's to its own miss (row 12463: a 4B cold start parted its stacks before the remat
     rung its miss needed, three compiles where two were its contract). A parted rung's miss measures what
     parting freed (`measured`), which then stands in for the count: parting that freed nothing is asked at
     no later rung at once, every joined rung asked first, so a climb that fits joined higher up asks no
-    parted step past its start (owner, 2026-11-25: a 4B cold start on two H100s parted every rung of its
+    parted step past its start (a 4B cold start on two H100s parted every rung of its
     climb as it went, freeing 0 bytes of its 10.98 GiB miss)."""
     estimate: int
     """What the step's joined stacks free where parted: their count (`joined_bytes`), every process's the
@@ -1109,7 +1109,7 @@ class FitSearch[LossT, EffectsT]:
     was within what they hold by count, else past every rung asked joined. Past the start, the
     remat rungs, least recomputation first, each at the run's own head and options with the narrow copies
     the start held (`recomputing`): a tight start settles in its second compile where the next remat rung
-    holds what its miss was short of (owner, 2026-11-21, BIBLE §6: two compiles a tight cold start). Past
+    holds what its miss was short of (two compiles a tight cold start). Past
     those, where none fits, the narrow copies' drop, judged by the two misses (where the step without them
     fell less short, the rungs after keep them dropped; where it fell no less short, a GPU's step casting its
     weights whole either way, they come back: `freed`), then the whole ladder in its order, each remat rung
@@ -1664,9 +1664,9 @@ class FitSearch[LossT, EffectsT]:
         run's own head and options, the narrow copies as the start held them, least recomputation first
         (`recomputing`), the rung every process's miss reads as dropping what it was short of first
         (`by_shortfall`): a tight start's next compile is the rung that recomputes the activations its miss
-        was short of (owner, 2026-11-21: a GH200's 4B step asked six head and options rungs and the copies'
+        was short of (a GH200's 4B step asked six head and options rungs and the copies'
         drop, none freeing its 0.47 GiB, before 'minimal' fitted, 8 compiles where two were the start's
-        contract, BIBLE §6). Past them, where none
+        contract). Past them, where none
         fits, the rest of the ladder in its order: where its step read narrow copies, the start's rung
         without them, whose miss and the one before it decide whether the rungs after read them (`freed`),
         then every rung of the ladder from the batch whole, its head's tiles and XLA's default options
@@ -1715,7 +1715,7 @@ class FitSearch[LossT, EffectsT]:
             return split
 
         # The place the start's whole schedule reads as fitting, at the split it read, asked second (the
-        # owner's 2026-11-26 ruling: the fitting place in the second compile), before the start's stacks
+        # fitting place in the second compile), before the start's stacks
         # parted by their count alone; the climb on past it where it misses, its splits left untried
         # asked at the search's end (`untried`), and the start's finer splits its first miss left.
         split, jumped = self.jumps(start, narrow, group, candidates, named, ask, parted)
@@ -1835,7 +1835,7 @@ class FitSearch[LossT, EffectsT]:
     def start_walked(self, candidates: Sequence[int], first: int
                      ) -> tuple[int | None, tuple[int, int] | None]:
         """The split the start's rung fits at from `candidates[first]` (`walked`, `after`), or None and where
-        its walk goes on. The policy (Main, 2026-11-27): split first, no recomputation before remat. A finer
+        its walk goes on. The policy: split first, no recomputation before remat. A finer
         split of the start's rung recomputes nothing (a remat rung pays about a third of a forward again), so
         where every process's miss computes a split above it as fitting (`MemoryMiss.fits_at`), that split
         is the next compile, itself a predicted fit; at its first miss that some process computes none so,
@@ -1980,7 +1980,7 @@ class FitSearch[LossT, EffectsT]:
         """Whether a rung the search measured has a lighter form a search on more room may reach that it
         did not measure, at any split it asked (`PlanRefused.variants`): the rung without its narrow copies
         where the step reads them, or with its joined Newton-Schulz stacks parted, each rung's own whatever
-        another rung measured (owner, 2026-11-25: a 4B start on two H100s measured every form of its rungs
+        another rung measured (a 4B start on two H100s measured every form of its rungs
         and missed each by 10.98 GiB, and its placed search asked them all again)."""
         measured = {json.dumps(probe.rung, sort_keys=True) for probe in self.probes}
         copies = any(candidate.copies for candidate in self.lowered.values())
@@ -2141,7 +2141,7 @@ class FitSearch[LossT, EffectsT]:
         """`rungs`, least recomputation first, from the first whose statement (`RecomputeStatement`) frees at
         least what the start was short by (`missed`): repriced over the start's whole schedule where its
         compile states it, the values its forward made that the rung drops taken out of every position
-        (`LiveSet.frees`, the owner's second-compile target: the peak they leave is wherever it then falls),
+        (`LiveSet.frees`, the second-compile target: the peak they leave is wherever it then falls),
         else those values' bytes at its peak. The rungs before it, which free less, are asked after the
         rest, so the climb asks first the one the miss reads as fitting, its compile the judge (XLA schedules
         each rung anew, and recomputes what it drops). As they are where the miss read no live set or a rung
@@ -2171,7 +2171,7 @@ class FitSearch[LossT, EffectsT]:
         jump's at its `split`, `jumped`, or the remat read first at its least miss, `by_shortfall`), moved,
         a third compile following it: the bytes the start's schedule priced the place to free, what the
         start fell short by, what the place fell short by and what its own peak holds by checkpoint name
-        where its compile states its live set (owner, 2026-11-15: which buffer assumption moved whenever a
+        where its compile states its live set (which buffer assumption moved whenever a
         third attempt is needed)."""
         if split is None:
             least = self.short(rung)

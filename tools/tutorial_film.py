@@ -33,7 +33,7 @@ SECONDS, FPS = 8, 24
 """The landing film: the film's first `SECONDS`, at `FPS` frames a second."""
 
 FILM_BYTES, POSTER_BYTES = 600_000, 60_000
-"""The most bytes the landing film and its poster may take (Platform's budget for a landing band)."""
+"""The most bytes the landing film and its poster may take (the budget for a landing band)."""
 
 CRF = 34
 """The film's H.264 constant rate factor: the size it is held under `FILM_BYTES` at."""

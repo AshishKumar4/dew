@@ -67,7 +67,7 @@ def unit(path: str, name: str) -> bytes:
     property's getter and setter, a definition under each branch) are one unit. Positions are none of it, so
     moving code reruns nothing; a run that reads a module's text (a traceback, inspect) reads its file
     whole, which keys it whole, and one that takes a function's code (`__code__`) records its unit; a test
-    asserting a source position it never read is out of contract (the owner's test rules ban pinning source
+    asserting a source position it never read is out of contract (the test rules ban pinning source
     text or positions). A module that does not compile is its text in every unit, and a unit it no longer
     holds is `MISSING`."""
     found = units(path)

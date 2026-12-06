@@ -74,7 +74,7 @@ def green_key(python: str, row_name: str, held: str, key: str) -> str:
     """Where row `row_name`'s green run on class `held` whose inputs hash to `key` (`cache_key`) is kept,
     apart from the last run's record (`record_key`): every green run of a row on any inputs stays found by
     its own key, so a run of another commit, which replaces the last record, loses none of them
-    (`green_record`; owner, 2026-10-29: a lane's one-line change over a green verdict reran half its suite,
+    (`green_record`; a lane's one-line change over a green verdict reran half its suite,
     its records replaced). The row's own place holds it, as the files one process ran share what it executed
     before them and so their keys (`executed.py`): kept by the key alone, one file's run stood for each of
     them (2026-10-30: a kept task reported one file's row for six files)."""
@@ -85,7 +85,7 @@ def main_key(commit: str, python: str, row_name: str, held: str) -> str:
     """Where commit `commit`'s own run of row `row_name` on class `held` names its green run (its key, which
     `green_key` keeps it by): written by every task that ran the row green or reused it at `commit`, so main's
     commit, a train's tip that published, names each of its rows whatever later runs of other trees re-record
-    them (a lane's, on its branch: Main, 2026-11-14)."""
+    them (a lane's, on its branch)."""
     return f"{CACHE_PREFIX}-main/{commit}/{python}/{row_place(row_name, held)}"
 
 

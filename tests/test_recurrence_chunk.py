@@ -982,7 +982,7 @@ def test_the_templates_gradient_without_the_delta_rule_is_as_exact_as_the_portab
 
     # The many-draw packed sites bounded as a layer bounds its batch (`max_segments`, the draw's most
     # documents a row): unbounded, the template laid a slot a token, the interpreter walking each dead one
-    # (2 x 71 slots for at most 3 documents a row, tmp/Recurrence/cpuprof). The 8-draw packed sites stay
+    # (2 x 71 slots for at most 3 documents a row, a CPU profile). The 8-draw packed sites stay
     # unbounded, that layout's witnesses.
     bound = {'max_segments': MOST_DOCUMENTS} if packed and seeds > 8 else {}
 

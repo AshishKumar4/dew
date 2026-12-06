@@ -2,7 +2,7 @@
 each Python's, as the test cache's own keys read it (`reached`), JSON on stdout: {"base", "policy",
 "changed", "<python>": {"files", "module", "unknown"}}. The plan (ci.py's `plan`) gives each Python's rows
 and those its cache keeps; each other row's last run's inputs are its last record's (`last_inputs`); a
-change that leaves the cache cold or off reaches every row (Main, 2026-11-15: the tests a diff reaches, as
+change that leaves the cache cold or off reaches every row (the tests a diff reaches, as
 the trains' own planner states them, for run_tests)."""
 
 import argparse
@@ -44,7 +44,7 @@ def reached(python: str, rows: list[tuple[str, str]], kept: Container[tuple[str,
     one whose key over its last run's inputs (`last`, what `record` kept of its reads) differs between `base`
     and here (`cache_key`, each side's own reading and common: a unit executed, a file read, a lookup, a
     listing, a judge's map inputs, all as a key covers them); and one whose last run recorded none, unknown.
-    The same keys read in two tiers (Main, 2026-11-15): `files`, the rows whose key moved on an input other
+    The same keys read in two tiers: `files`, the rows whose key moved on an input other
     than a module's top level (a function or class body its last run executed, a file it read, a lookup),
     and `module`, those it moved through module-level units alone, which every
     importer of a module executes. A row the change leaves unread is no reach of it, whatever the cache's

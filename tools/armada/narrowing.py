@@ -9,7 +9,7 @@ def narrowed(entries: list[dict], taken: frozenset[str]) -> list[dict]:
     them. A check-1 site runs whole on one executor, its maps, its judge and its later draws together: refused
     where a judge is taken and a map it reads is not, or the other way, which holds every site whole however
     judges share maps; and where a taken entry holds a site's kept rows (`site`), whose miss runs its judge
-    where its maps are (Main, 2026-12-03: sites move whole to the fleet; kept site rows stay on armada for
+    where its maps are (sites move whole to the fleet; kept site rows stay on armada for
     now)."""
     keyed = {entry.get("key"): entry for entry in entries}
     unknown = sorted(key for key in taken if key not in keyed)

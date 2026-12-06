@@ -110,7 +110,7 @@ def _fla_levels(dtype) -> bool:
     level, as an A/B of its kernels asks (tools/benchmark_recurrence.py's `mosaic` and `xla` arms). The fast
     path's gradient is the exact autodiff of its forward (fla's forward arithmetic, differentiated), held by
     check 1 against float64; fla's backward kernels' own rounding orders (its within's `dV` rounding a score
-    to bf16 before its decay, chunk.py:1059-1063 at 413ad2c) are not its contract (Main's ruling, row
+    to bf16 before its decay, chunk.py:1059-1063 at 413ad2c) are not its contract (row
     10525)."""
     return (jnp.dtype(dtype) == jnp.bfloat16 and generation.numerics().forms != 'accurate'
             and selection.forced(generation.Choice.GATED_DELTA_RULE) is None)
@@ -381,8 +381,8 @@ def _chunk_memories(values, keys, to_end, past):
     reference keeps it (`scan.spread`'s `_kept`; audit 2026-11-27 K02, train 1416's review). A live infinite
     key's head reads NaN where its prefix keeps a finite value, and zero past a spent one as an overflow's
     (train 1431's head review), where main's product read a signed infinity: an already non-finite input's
-    output is outside row 5426's envelope (`tests/contract_support.assert_contract`; Main's ruling of
-    2026-11-27 on row 13991), so no value head's keys are formed apart for it."""
+    output is outside row 5426's envelope (`tests/contract_support.assert_contract`; row
+    13991), so no value head's keys are formed apart for it."""
     wide = values.astype(to_end.dtype)
     live = ~past
     # Whether each token's key holds a non-finite entry, and a NaN, each value head's live `[..., E, t]`.

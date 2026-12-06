@@ -10,7 +10,7 @@ slop	JAX_PLATFORMS=cpu "$PYTHON" -m tools.lint_slop
 layers	"$PYTHON" -m tools.lint_layers
 # Every test file collects on each tested Python, one gate a Python (`ci.py pythons --check` holds these to PYTHONS):
 # a name a package's __all__ lists that it does not bind, or any import error, stops a file at collection, which a head
-# whose train runs it learns only from that train (Main, 2026-11-13: a head's reach runs no whole suite; a head's
+# whose train runs it learns only from that train (a head's reach runs no whole suite; a head's
 # dew.objectives.__all__ named what it did not import). About 210 s each.
 # A module-level recording is read at collection: the pins the environment's store lacks are fetched first (its key
 # reads no pin, tools/armada/install.sh).

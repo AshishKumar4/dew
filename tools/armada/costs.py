@@ -53,8 +53,8 @@ so cut down to one target, sites declared at 8 to 64 draws a task ran as 640 tas
 suite's 167 check-1 task-hours 56 were their setups (2026-11-12, the run at ac69e5e9ede; by the 115 sites'
 recorded costs, 11,436 map tasks and 483 h cut to one target, 4,647 and 327 h to four). A site's chain is its
 longest map task and then its judge, which a train waits for: at four targets, 480 s of draws and a judge of
-up to 320 s set the wall of every train past the owner's 15 minutes, whose bound for a row is 530 to 730 s
-(2026-11-14: test_narrow's 955 s chain, test_parallelism_matrix's 915 s; Main's target). Two targets of 240 s
+up to 320 s set the wall of every train past the 15-minute cap, whose bound for a row is 530 to 730 s
+(2026-11-14: test_narrow's 955 s chain, test_parallelism_matrix's 915 s). Two targets of 240 s
 held a chain within it; the setups they add fall in a pool that is not the limit (300 to 460 containers of
 688). At the target of 480 s a map task is held by the wall cap's budget first (`ceiling`, 675 s)."""
 

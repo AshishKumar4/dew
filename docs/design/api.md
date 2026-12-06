@@ -1,6 +1,6 @@
 # The API: one registry, one objective, one trainer
 
-This page records the original API design and how it was built. The statistics-first C01/C02 cutover replaced its scalar-loss, MultiSteps, mutable-router and checkpoint-field examples. Its registry decorators and name records were later replaced by import paths and static aliases (`dew.registry`), and a user's class joins a kind's aliases by a decorator again (§3.1, the owner, 2026-11-16). For contracts you can run, read the [current core API](../reference/core-api.md) and the [objective guide](../concepts/objectives.md).
+This page records the original API design and how it was built. The statistics-first C01/C02 cutover replaced its scalar-loss, MultiSteps, mutable-router and checkpoint-field examples. Its registry decorators and name records were later replaced by import paths and static aliases (`dew.registry`), and a user's class joins a kind's aliases by a decorator again (§3.1). For contracts you can run, read the [current core API](../reference/core-api.md) and the [objective guide](../concepts/objectives.md).
 
 Design record, 2026-09-03. The code blocks are design sketches, not runnable code. The examples describe the revisions they cite.
 
@@ -86,8 +86,8 @@ each mapped to its import path and imported only when it is read, so `import dew
 package. A user's class joins the same table under a name of its own through the table's decorator as its
 module is imported, `@dew.register("my_model")` for a model and `@mixers.register("my_mixer")` for any other
 kind, and then builds by that name from a config, a record or the command line as Dew's own do, the command
-line once it trusts the module's package (`--trust users_models`, which imports it, `import_trusted`) (the owner,
-2026-11-16: "I want really good DX. if decorators could also be a supported way, I would like it."). The
+line once it trusts the module's package (`--trust users_models`, which imports it, `import_trusted`); a decorator is a supported
+way to register, for a good developer experience. The
 decorator refuses a name another class holds and a class not of the kind. It is one table with two ways
 in, not a second registry. A record names every class by its import path, a user's registered one too, so a
 saved record rebuilds in a process that has not imported the user's module once it trusts the module's
@@ -305,8 +305,8 @@ loads the wrapper. A family that reads its media bundle as one decoder (DeepSeek
 text checkpoint, the bundle's config without its vision_config and its decoder's tensors without those
 that serve the media alone (the routers' image-span bias). A decoder or a fallback source is text
 already and loads as it is. A diffusion pipeline is refused. A quantized wrapper loads as its quantized
-text checkpoint, its quantization's module selection renamed with its tensors and the towers' dropped (the
-owner, 2026-11-16: "why refuse? no point in unnecessarily refusing stuff!"). A checkpoint that holds none of the prediction depths its config names loads as its trunk;
+text checkpoint, its quantization's module selection renamed with its tensors and the towers' dropped, rather
+than refused. A checkpoint that holds none of the prediction depths its config names loads as its trunk;
 one holding some of them must hold all. `prediction_depths` chooses how many the load builds: None
 the ones the checkpoint holds, 0 none, `n` the first `n`; a DSpark drafter, whose stages draft as
 one with its heads on the last, is kept whole or at 0 not at all. The load reads the source as the checkpoint of those depths alone, its config's counts cut

@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 CLASSES = ("AuthenticAMD-25-17", "AuthenticAMD-26-17", "AuthenticAMD-25-1", "GenuineIntel-6-106")
 """The CPU classes CI's tasks land on where .armada.json pins none (armada's AMD hosts, the train CI's
-A10s), as `cpu_class` names them: a row green on any of them is reused on any (owner, 2026-12-02: a GPU/TPU
+A10s), as `cpu_class` names them: a row green on any of them is reused on any (a GPU/TPU
 library's CI is held by no CPU model), each row still recorded under the class it ran on."""
 
 
@@ -89,8 +89,8 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
     green run is kept (`green_key`'s class and key, `session.KEPT_AT`'s token), which the plan hands the
     task that holds it, so no run of another commit replacing a row's last record between plan and task
     can hide it (2026-10-30: a kept task found 23 of its 259 files and ran the rest). None where the plan
-    has no token or no class (the maintainer, 2026-10-28: a lane run with most files unchanged booted a
-    container a task; 2026-10-29: the suite pinned to 25/17 and 26/17). Why each other row was not,
+    has no token or no class (a lane run with most files unchanged booted a
+    container a task; the suite pinned to 25/17 and 26/17). Why each other row was not,
     counted in `missed` (`green_record`'s word); and, where `changed` is given, what changed for it since its
     last run (`green_record`'s `changed`, its first class's), each by the seconds of the rows it reran
     (`weights`, a row's planned seconds, one where none is given)."""
@@ -189,8 +189,8 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
     these inputs are keyed with the executed set of the last run on these shared inputs: its own record where
     its key holds here, else the green run of exactly that key (`green_key`), whatever ran since; and where
     neither holds, with the set of main's own run of it at this checkout's main (`mainline`, `main_key`),
-    which a lane's later run on its branch re-recording the row hides from the last record (Main,
-    2026-11-14: a walk over each row's earlier sets found it, at about seven reads a row, 139 s of a plan;
+    which a lane's later run on its branch re-recording the row hides from the last record (a
+    walk over each row's earlier sets found it, at about seven reads a row, 139 s of a plan;
     two reads now). A hit is sound: its key equals a green run's only where every input that run executed,
     its units among them, holds here what it held then. A miss says why in `why`, a class at a time
     (records.py's `MISSED`), and, where `changed` is given, what changed since its last run: every one of its
@@ -211,7 +211,7 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
                 # What every row shares, and the row's own parts at the same boundary: its last run's executed
                 # set read here against the parts that run kept, so a shared change and an edit of the row's
                 # own files at once name both. Where that run kept neither, its own change is unknown
-                # (`run_keys.UNRECORDED`), and no part is its sole one (Main, train 1562's review: a row file
+                # (`run_keys.UNRECORDED`), and no part is its sole one (train 1562's review: a row file
                 # edited beside constraints.txt was credited to constraints.txt alone).
                 last = ci.recorded(ci.record_key(python, place, each), token) or {}
                 unrecorded = last.get("parts") is None or not usable_record(last, placed=placed, inline=inline)
@@ -383,7 +383,7 @@ def site_costs(python: str, name: str, test: str) -> dict[str, float]:
 def site_classes(python: str, name: str, test: str) -> list[str]:
     """The CPU classes the draws a judge pooled were drawn on, each as `host.cpu_class` names it, from its map
     tasks' records (`site_records`, their `host`): what its verdict's numerics belong to, never its own
-    host's, which the queue's isolation grades the site on where they are one (Main, 2026-12-03). None where
+    host's, which the queue's isolation grades the site on where they are one. None where
     any record names none (one of a client from before), as a part of the pool's classes is no account of
     them."""
     records = site_records(python, name, test)
@@ -556,7 +556,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}", file=sys.stderr)
         # What changed since each row's last run, by the seconds of the rows it reran: every part that changed
         # (a row under each of its parts), and the parts that alone changed, whose cut would keep their rows
-        # (Main, 2026-11-30; 2026-12-01: the first part alone blamed what sorts first).
+        # (the first part alone once blamed what sorts first).
         for said, seconds_of in (("every changed input", changed), ("the sole changed input", sole)):
             if seconds_of:
                 ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
@@ -732,8 +732,8 @@ KEPT_UNFOUND = "stale, not run: the plan kept it on a record this task did not f
 def stale_row(python: str, name: str, group: str, why: str) -> dict:
     """Row `name` (in `group`'s group) with no verdict of its tests (`grading.STALE`), not run, saying `why`:
     a kept row this task did not find, which the queue runs again, or a unit its GPU lane cannot hold
-    (`gpu_lane`), which Platform's harness evidence says, never a red of a test nor its file's verdict (Main's
-    audit, row 7614: as a red of its own kind, the tier read it as its file's verdict and its tests' red)."""
+    (`gpu_lane`), which the harness evidence says, never a red of a test nor its file's verdict (row
+    7614: as a red of its own kind, the tier read it as its file's verdict and its tests' red)."""
     return {"name": ci.row(python, name, group), "exitCode": 1, "seconds": 0.0, "output": why,
             "tests": {}, "ynn_switched": [], "cells": {}, "timings": {ci.row(python, name, ""): 0.0},
             **ci.grading.red_as(ci.grading.STALE, [])}
@@ -776,7 +776,7 @@ def afforded(python: str, tests: list[str], group: str, kept: Mapping[str, tuple
     kept (`kept`) that this task did not find (its record replaced since) runs here only where what it costs
     run cold fits what is `left` of the task's deadline, in turn (`stale_cost`); any other is said stale, not
     run (`grading.STALE`), which the queue runs again as a row of its own, neither a red of its tests nor
-    flaky (Main, 2026-11-07; row 4468: 163 of a kept task's 165 rows ran out its deadline one after
+    flaky (row 4468: 163 of a kept task's 165 rows ran out its deadline one after
     another)."""
     fitting, stale_rows, reading = [], [], ci.run_keys.Reading()
     for name in tests:

@@ -991,8 +991,8 @@ def autotuned(*failures: str) -> str:
 ])
 def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_once_warm(monkeypatch, tmp_path,
                                                                                         width, between):
-    """What a run pays at its start where its batch does not fit whole (the owner's contract: "a single
-    trace and compile most often"): cold, the plan is the split seen to fit beside the next coarser seen
+    """What a run pays at its start where its batch does not fit whole (the contract: a single
+    trace and compile most often): cold, the plan is the split seen to fit beside the next coarser seen
     to miss, those `between`, each split compiled once at most, no more than the splits there are; warm,
     the plan its cold start recorded (`keep_rung`, beside the compilation cache) is the first candidate,
     one compile, its step the one it runs. The devices' memory lies between the fewest's need and the least

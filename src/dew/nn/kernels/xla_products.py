@@ -297,8 +297,8 @@ def exponent_scaled(lhs_codes: jax.Array, lhs_exponents: jax.Array, kernel_codes
     renormalized to its lead after, raised to its exponent once at the end: no partial or running sum a
     flushable subnormal, partials of 2^-127 summing to a normal 2^-126. A cancellation of more binades than
     the sum's significand holds (a double float's, float64's) loses what fp32's accumulation and the native
-    tcgen05 kernel's lose: check 1 holds a product to its reference's error, no exact accumulator's (Main's
-    ruling on row 13248). A block either of whose scales is NaN (`unscaled`, `kernel_unscaled`, its
+    tcgen05 kernel's lose: check 1 holds a product to its reference's error, no exact accumulator's (row
+    13248). A block either of whose scales is NaN (`unscaled`, `kernel_unscaled`, its
     exponents' shape) makes its sums NaN. The rows past the groups are zero."""
     from ..precision import FP32_SUMS, compensated_add, power2, wide_cpu_arithmetic
 

@@ -93,7 +93,7 @@ def imputed_cut(session, groups: Mapping[str, float], tests: list[float]) -> Imp
     `session.groups`) at the pace the measured groups ran their own recorded tests, or the measured groups'
     median where the record gives it none to scale. A red, killed or unrun group records no seconds, so a
     file whose groups go red loses its measure a group at a time; read as never timed, it ran whole, past the
-    owner's 15-minute cap (train b98ce365249: four whole files from cuts measured 11 of 16, 63 of 80 and 22 of
+    15-minute cap (train b98ce365249: four whole files from cuts measured 11 of 16, 63 of 80 and 22 of
     26 groups, each past 1,600 s). None where no group of any cut has a row."""
     counts: dict[int, dict[int, float]] = {}
     for group, seconds in groups.items():

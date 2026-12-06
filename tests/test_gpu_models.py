@@ -1,4 +1,4 @@
-"""The models' GPU flow (G14, the owner's rule: no unit tests on GPUs): each model that runs a GPU kernel
+"""The models' GPU flow (G14: no unit tests on GPUs): each model that runs a GPU kernel
 of its own, run through it in one process (`gpu_flow`), each cell its own file's property:
 
 - A bf16 causal transformer, in one flow, trains a packed batch through a layer naming cuDNN (its

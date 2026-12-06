@@ -584,7 +584,7 @@ def _fla_gated_case(shape: Shape, given: dict, bf16) -> tuple:
 def _kernel_milliseconds(torch, fn, repeats: int) -> float:
     """A call of `fn`'s mean device milliseconds over `repeats` synchronized calls under one capture, their
     CUDA kernels summed as torch's profiler reads them (CUPTI's, as the JAX arms' are), no host dispatch
-    among them: a capture a call lost events (the measurement lane's LF-RECDEV runs)."""
+    among them: a capture a call lost events (the LF-RECDEV runs)."""
     from torch.profiler import ProfilerActivity, profile
 
     with profile(activities=[ProfilerActivity.CUDA]) as profiled:

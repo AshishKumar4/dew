@@ -1,4 +1,4 @@
-"""A run's training on the GPU (G14, the owner's rule: no unit tests on GPUs): each property of a training
+"""A run's training on the GPU (G14: no unit tests on GPUs): each property of a training
 step that only a GPU shows, run in one process (`gpu_flow`), each cell its own file's property, each with a
 directory, rung records and data cache of its own:
 

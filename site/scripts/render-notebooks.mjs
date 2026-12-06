@@ -3,7 +3,7 @@
 // files served from /tutorials/. The build fails on a notebook that recorded an
 // error it did not declare; a cell that recorded no output is shown without one,
 // and said in the build's log, so one missing output never holds the rest of the
-// site's deploy (the owner, 2026-11-06).
+// site's deploy.
 
 import { readdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';

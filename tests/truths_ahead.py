@@ -706,7 +706,7 @@ def reasoned(record: Path, test: str, where: str, why: str, cell: str | None = N
              site: str | None = None, check: str | None = None) -> None:
     """Into a test's `record` (`UNPREPARED`, `tier_wire.DEFERRED`), a reason it ran unprepared, `where` and
     `why`, each reason once in the order given, its first's its record's own `where` and `error` (a
-    prepare's, before its run's): a test with three unprepared arms names three (Main); `cell` a flow's cell's
+    prepare's, before its run's): a test with three unprepared arms names three; `cell` a flow's cell's
     label, where the reason is one; `site` the source text of the line `where` names and `check` the Check 1
     site's label (`unprepared`)."""
     reason = {"where": where, "error": why, **({"cell": cell} if cell else {}),

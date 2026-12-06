@@ -460,7 +460,7 @@ def compensated(terms: Sequence[jax.Array]) -> tuple[jax.Array, jax.Array]:
     """`terms`' sum (each an array of one shape), compensated, in pairs: a tree over their order, each
     pair's sum exact (`precision.two_sum`, a span the algebra pass keeps as written) and its error carried
     with its halves' errors, so a sum of `n` terms is `log2 n` dependent steps (a kernel's program, the
-    decode merge's: a slice order's `n` steps were its span, the attention lane's GH200 window) and the
+    decode merge's: a slice order's `n` steps were its span, measured on a GH200) and the
     rounded sum and its partial sums' exact errors' sum, added once, are within `u |sum|` and the rounding
     of the errors' own sum of the exact sum of `terms` (Sum2's bound, which holds in any order of its
     additions). Linear in `terms`: a tangent's sum transposes through it. The terms are materialized first

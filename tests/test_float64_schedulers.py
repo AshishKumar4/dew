@@ -3,7 +3,7 @@ gate over each case tools/scheduler_cases.py states (the ones the source referen
 `FLOW_CASES`, and `ORACLE_CASES`), the library's float32 walk as the arm judged, the oracle's float32 walk
 (its tables built as the library builds them) its reference, the oracle's float64 walk the truth. A formula
 the oracle gets wrong leaves its float32 walk beside its wrong truth and the library's far from it; one it
-gets right puts both float32 walks at one rounding from it (row 13738, Main's ruling of 2026-11-27)."""
+gets right puts both float32 walks at one rounding from it (row 13738)."""
 
 from pathlib import Path
 from types import SimpleNamespace

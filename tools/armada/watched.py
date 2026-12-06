@@ -13,7 +13,7 @@ Python files are code, which a record takes from what runs (`executed.py`), and 
 listing, which the audit hook places by who listed it (pytest's collection and the import system are no
 file's input). Where a directory could not be watched (fs.inotify.max_user_watches), the kernel's queue
 overflowed, or a watched directory was deleted, moved or unmounted, taking its watch with it, the watch is
-blind: what was opened then is not known, and no record keeps a key (owner, 2026-10-27)."""
+blind: what was opened then is not known, and no record keeps a key."""
 
 import ctypes
 import os

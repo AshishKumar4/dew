@@ -88,7 +88,7 @@ or a workflow it read (followed.py's `HIDDEN_INPUTS`), a fixture its openers rea
 sources (kernels/), which the environment installs as a built wheel, never as these files, a type stub, a
 license, an image and thresh's annotations are placed alike: each is the input of the files whose runs read
 it, of none where none does. A change elsewhere is placed by none, and runs the whole suite (`policy`): a
-workflow change reran every file while no record placed it (the maintainer, 2026-10-28: 5 of 10 trains ran
+workflow change reran every file while no record placed it (5 of 10 trains ran
 with the cache off, 0.75% of rows reused), and a change to a kernel package's wrapper ran train 537's whole
 suite on both Pythons."""
 
@@ -107,7 +107,7 @@ def policy(base: str) -> str:
     what every test process runs or reads (`SHARED`, a Python module of it by its code; a lock, the
     environment's files), which every key covers (`shared`), so no row of main's is found and every file runs,
     the plan weighing each task cold, while a train composed again on the same inputs, and the next on them,
-    finds the rows the first ran green (owner, 2026-11-13: train 793's second round reran all 4,113 tasks its
+    finds the rows the first ran green (train 793's second round reran all 4,113 tasks its
     first had run under the same inputs); else 'on', each file run where its inputs changed. A tool is such an
     input of each file whose run executed or read it, which its key hashes, so a changed tool runs those files
     again and no other (train 115 reran its whole suite for five tools no pulled head had touched, under a
@@ -124,7 +124,7 @@ def policy(base: str) -> str:
     # A lock the environment is not built from is a GPU lane's alone (`lane_inputs`): it reruns no CPU file.
     changed = [name for name in changed if not name.startswith("locks/") or name in whole]
     # A SHARED module whose code `base` holds as it is (a docstring's or a comment's edit) keys every row as
-    # it did (`code_of`, `shared`), so it leaves the cache on (Main, 2026-11-07: 12 of the queue's last 20
+    # it did (`code_of`, `shared`), so it leaves the cache on (12 of the queue's last 20
     # train runs ran cold on harness edits).
     changed = [name for name in changed
                if not (name in ci.SHARED and name.endswith(".py") and ci.same_code(base, name))]

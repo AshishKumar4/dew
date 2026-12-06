@@ -124,7 +124,7 @@ Tunix is JAX-native. SkyRL also has a JAX/NNX model implementation tree. The ins
 
 ## Frontier reports
 
-The owner's GLM-5.3, Kimi K3, DeepSeek V4, Qwen3.8, and Muse Spark 1.3 names all have primary-source evidence at the research date. They must not be dismissed using a 2025 model inventory. Availability of a name still does not establish publication of a complete training recipe. [GLM-5.3 card][glm53-card], [Kimi K3 repository][k3-repo], [V4 card][dsv4-card], [Qwen3.8 card][qwen38-card], [Meta's Muse Spark 1.3 announcement][muse13].
+The GLM-5.3, Kimi K3, DeepSeek V4, Qwen3.8, and Muse Spark 1.3 names all have primary-source evidence at the research date. They must not be dismissed using a 2025 model inventory. Availability of a name still does not establish publication of a complete training recipe. [GLM-5.3 card][glm53-card], [Kimi K3 repository][k3-repo], [V4 card][dsv4-card], [Qwen3.8 card][qwen38-card], [Meta's Muse Spark 1.3 announcement][muse13].
 
 | What it is | Who ships it (source) | What Dew has today | The gap | The fit |
 | --- | --- | --- | --- | --- |
@@ -292,7 +292,7 @@ The tables above are the work inventory: read each row's "The gap" beside its "W
 
 Remote generation, tools, sandbox lifecycle, and judge RPCs do not fit inside `jit` or `Objective.loss`. Pure local generation already uses its own compiled scan; the restriction concerns host effects and the trainer's compiled update. `src/dew/training/trainer.py:2108-2120` calls the rollout on the host before the compiled update, and `NativeRolloutServer` generates on a thread of its own (`src/dew/inference/rollouts.py:144-265`). `Process` is a diffusion schedule/prediction/weighting value (`src/dew/diffusion/process.py:74`); it is not an agent-process manager. Model architecture and weight conversion belong to `DecoderFamily`. Attention kernels belong to `attention_impl`. Neither should own rewards, task resets, or rollout queues.
 
-## Open questions for the owner
+## Open questions
 
 1. Which first acceptance workload matters most: single-turn math/code RLVR, repository-editing agents, or long-running multi-agent tasks? The choice sets the first environment and credit-assignment contract.
 2. Must the first distributed release train on TPU while sampling on GPUs, or must training and rollout both run on each target device family?

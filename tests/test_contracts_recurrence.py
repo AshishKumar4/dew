@@ -147,7 +147,7 @@ def test_the_chunked_delta_rule_holds_every_order(packed, edge, taken):
     from 2^48 (ledger 2470).
 
     Packed documents sharing chunks hold the same orders, including forward over reverse through the replay's
-    gradient. Reverse over reverse at 2^63 retains the owner's accepted overflow-only difference (ledger
+    gradient. Reverse over reverse at 2^63 retains the accepted overflow-only difference (ledger
     2470)."""
     rows, length, heads, width = 1, 37, 2, 8
     # The documents a constant of the site, its draws' operands about them.

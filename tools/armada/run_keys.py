@@ -118,7 +118,7 @@ def cache_key(common: str, name: str, split: str, depends: list[str],
     (executed.py): its `inputs`' contents, its directories' entries, `common`, and for a group of a split
     file, the group, the tests split.py cuts into it from the durations record (`members`) and the names of
     all it holds for the file (`Reading.named`), the record's only part a run's outcome depends on: not
-    their seconds, which each train's fold of main's durations moves (the maintainer, 2026-10-28: every
+    their seconds, which each train's fold of main's durations moves (every
     train re-keyed its split files and reran them cold, row 2000).
     A check-1 site's judge is keyed by its test, its inputs its map tasks' with its own (`site_inputs`): the
     site's key; a map task's, by its seeds besides (`sites`). The inputs as `reading` finds them: the keys of
@@ -179,7 +179,7 @@ def probe_answers(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
     """Each fetched fixture's probe answer (`FIXTURE_PROBES`), in its order (`digests.probed`: "missing",
     "directory", or "file" with its size and whether it executes), by its part's name: what a record keeps of
     those probes beside their digests (`record`), so a later lookup that misses on one alone states what was
-    answered then and now (Main, 2026-12-01: a fixture probe's record answer could not be told from its
+    answered then and now (a fixture probe's record answer could not be told from its
     digest). Never a file's bytes, which a probe reads none of, and no other path's answer."""
     return {name: part[len(name.encode()):].decode(errors="replace")
             for name, part in parts if name.startswith(FIXTURE_PROBES)}
@@ -242,7 +242,7 @@ def probe_misses(python: str, rows_: Sequence[tuple[str, str]],
                  probes: Mapping[tuple[str, str], list[dict[str, str]]]) -> list[str]:
     """A plan's statement of the first `PROBES_SAID` of `rows_` a fixture's probe alone reran (`probe_miss`,
     their first class's), each a line ending its own: the answer behind each digest and the record schema it
-    was read in, so such a miss is attributed from data (Main, 2026-12-01)."""
+    was read in, so such a miss is attributed from data."""
     said = [(each, probes[each][0]) for each in rows_ if probes.get(each)][:PROBES_SAID]
     return [f"plan: {python}: a probe alone changed for {rows.row(python, name, group)}: {miss['part']} "
             f"(path {miss['path']}) answers {miss['here']!r} here and answered {miss['then']!r} at its "
@@ -319,7 +319,7 @@ def inputs(name: str, depends: list[str]) -> list[str]:
     it, or a directory under it, on sys.path and imports a tool by its name; src/'s own entries every key
     covers (`shared`). The
     harness's own modules (tools/armada/, which runs every test process and records it, `SHARED`) are no
-    import of a test's, so their lookups are none of its inputs (the maintainer, 2026-10-29: train 296's one
+    import of a test's, so their lookups are none of its inputs (train 296's one
     added tool reran 1,794 of 1,795; train 668: one module added to nn/backbones re-keyed 589 rows)."""
     own = f"{name}{followed.CODE}{followed.WHOLE}"
     return sorted({own, *(path for path in depends if not digests.built_input(path)),

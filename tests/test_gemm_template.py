@@ -29,7 +29,7 @@ ROWS, DEPTH, WIDTH = 307, 128, 128
 ROUTED = sum(SIZES)
 SEEDS = 8
 """Each site's declared draws (`reference_error.seeds_for` of the plain program on them; the sites that held
-one program bitwise to another before bible §6, owner 10-27, sized paired with the kernel's arm on armada,
+one program bitwise to another before bible §6, sized paired with the kernel's arm on armada,
 8 at every case)."""
 
 

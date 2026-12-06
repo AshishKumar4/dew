@@ -19,7 +19,7 @@ def test_the_gemm_kernels_run_on_this_gpu_as_a_users_process_runs_them():
     in the suite's, whose JAX_DEFAULT_MATMUL_PRECISION=highest has gemm.gemm promote each step's sum: the
     gathered product at the default precision, its default form (the tensor cores' running sum) against the
     selector's XLA arm as a user's process compiles it and against cuBLAS on the same inputs (the library
-    arm, row 5491: the owner's "Ofcourse Cublas parity!"), at the cooperative tile a user can pin and at the
+    arm, row 5491: parity with cuBLAS), at the cooperative tile a user can pin and at the
     tile it derives. Its running sum read 1.658x XLA's default product's error, a Triton fusion on mma.sync,
     in a user's process on a GH200 (M-EM-19c), where cuBLAS's is the template's."""
     run_cells([

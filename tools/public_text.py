@@ -2,8 +2,7 @@
 anywhere but recorded and fixture data) and its commits' messages name no calendar date after the day they
 were written. A date work is expected by is a forecast; a measurement's timestamp, on or before its
 commit, is not. Nor does any line a change adds, in any file, or its commits' messages name one of the
-maintainers' reviewers (`REVIEWER`), an internal handle no reader of Dew's history can resolve (owner,
-2026-11-22).
+maintainers' reviewers (`REVIEWER`), an internal handle no reader of Dew's history can resolve.
 
     python tools/public_text.py BASE
 

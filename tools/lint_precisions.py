@@ -3,7 +3,7 @@ JAX's `Precision.HIGHEST` read through any name its enum is imported as or 'high
 `precision=`, in `src/<package>` outside its precision policy (`POLICY`). A layer's product takes the run's
 (`dew.nn.precision.computed_einsum`, `computed_dot`) and a genuinely exact boundary names itself
 (`EXACT_FLOAT32`, `exact_float32`), so a bf16 run's Tensor Cores and `ACCURATE`'s float32 reach every model
-contraction (the owner, 2026-11-25; row 12921). A generated module (`GENERATED`) prints the programs it was
+contraction (row 12921). A generated module (`GENERATED`) prints the programs it was
 traced from, their precisions among them, and is its generator's to read.
 """
 

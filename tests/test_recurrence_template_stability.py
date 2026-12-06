@@ -350,7 +350,7 @@ def test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_inter
     token's write, weighing most under a steep decay, the template holds outside the product as the portable
     math peels it; the padded last slot's put the final memory 2.0 times the portable math's distance,
     interpreted and on an H100. Its 128 draws held that alone in a test of eight of them, the same programs on
-    the same draws (duplicate census, tmp/Recurrence/dupcensus). Sharded together over the most seeds
+    the same draws (a duplicate census). Sharded together over the most seeds
     a case declares, every map task set up all 36 cases and drew each one's second stage past its own seeds
     whatever its first decided: 590 of a 714 s task's seconds drawing (train of 2026-11-14 05:20Z)."""
     the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime, 'forward', forms)
@@ -567,7 +567,7 @@ def test_a_retried_row_leaves_its_batchs_other_rows_compensated(key_dtype):
     """Two batch rows of one call: one whose compensated score against a query near the largest takes the
     one accumulator's backward, one of cancelling value blocks where the one accumulator's residual is -inf:
     each its own, the retried row finite and the other's compensated 0, the retry a row's, not the call's
-    (Main's witness, row 15301)."""
+    (row 15301's witness)."""
     near = 177 / 128 * 2.0 ** 127 if key_dtype == jnp.float32 else 7 / 4 * 2.0 ** 127
     products = HALF_ULP if key_dtype == jnp.float32 else [
         (0, 73 / 64 - 2. ** -23, 1.), (64, 9 * 2. ** -28, 1.), (128, 9 * 2. ** -28, 1.)]
