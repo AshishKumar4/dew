@@ -442,3 +442,109 @@ def test_a_correctly_rounded_divisions_stated_price_is_its_software_forms_count(
         _stated_division(targets.TARGETS["sm90"], fp32, {lax.exp_p: Work(exponentials=1)})
     with pytest.raises(ValueError):
         _stated_division(targets.TARGETS["sm90"], (((8,), np.dtype(np.int32)), fp32[1]), None)
+
+
+KEPT_COUNTS = """
+import json, sys
+import jax, jax.numpy as jnp
+from dew.nn import programs
+from dew.nn.attention import scaled_dot_product_attention
+from dew.nn.kernels import generation, tuning
+from dew.nn.kernels.templates import attention_mosaic, emission
+
+counting, counted = emission._launched, []
+def launched(*arguments):
+    counted.append(arguments[0].params.get("name"))
+    return counting(*arguments)
+emission._launched = launched
+
+def forward(q, k, v):
+    tiles = attention_mosaic.Tiles(64, 128, 2, 2, family="wgmma")
+    with tuning.pinned({attention_mosaic.MosaicForward: tiles}):
+        return scaled_dot_product_attention(q, k, v, causal=False, implementation="template")
+
+operand = jax.ShapeDtypeStruct((1, 1536, 4, 64), jnp.bfloat16)
+with tuning.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"):
+    traced = jax.make_jaxpr(forward)(operand, operand, operand)
+estimates = sorted(str(equation.params.get("cost_estimate")) for equation in programs.equations(traced.jaxpr)
+                   if equation.primitive in programs.NATIVE_KERNELS)
+print(json.dumps({"counted": counted, "estimates": estimates}))
+"""
+"""An H100's attention forward traced in a fresh process over a tuning store held in the directory argv[1]:
+the kernels it counted (`emission._launched`, by name) and the estimates its kernels carry."""
+
+
+def test_a_named_launchs_count_is_kept_for_the_next_start(tmp_path):
+    """The kernels an H100's attention forward names and counts as it traces are kept in the tuning store for
+    what decides each count: a next start, a process of its own over the same store, traces the forward
+    again and reads each count from the store, counting none, its kernels' estimates those the first start
+    counted (row 15557: a GEMM-heavy model's start counted its kernels afresh, 5-9 s a start). Its kernels'
+    bodies hold the Mosaic GPU functions their stores inline, which a count runs."""
+    from process_support import fresh
+
+    first, second = fresh(KEPT_COUNTS, str(tmp_path)), fresh(KEPT_COUNTS, str(tmp_path))
+    assert first["counted"] and first["estimates"], first
+    assert second == {"counted": [], "estimates": first["estimates"]}, second
+
+
+KEPT_ALIKE = """
+import dataclasses, json, sys
+import jax, jax.numpy as jnp
+from jax.experimental.mosaic.gpu import utils as mgpu_utils
+from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.extend.mlir import ir
+from jax.extend.mlir.dialects import arith, memref
+from dew.nn import programs
+from dew.nn.kernels import generation, tuning
+from dew.nn.kernels.templates import emission, report
+from dew.nn.kernels.templates.cost import Stated
+
+@dataclasses.dataclass(frozen=True)
+class Scaled:
+    times: int = dataclasses.field(repr=False)
+
+    def __call__(self, ctx, ref):
+        del ctx
+        word = memref.load(ref, [arith.index_cast(ir.IndexType.get(), mgpu_utils.thread_idx())])
+        for _ in range(self.times):
+            word = arith.mulf(word, arith.constant(ir.F32Type.get(), 2.0))
+        memref.store(word, ref, [arith.index_cast(ir.IndexType.get(), mgpu_utils.thread_idx())])
+
+def kernel(times):
+    def body(out, staged):
+        del out
+        plgpu.inline_mgpu(arg_types=(plgpu.RefType(),))(Scaled(times))(staged)
+    launch = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128,), jnp.float32), num_threads=1,
+                          thread_name="wg", kernel_name="alike",
+                          scratch_types=[plgpu.SMEM((128,), jnp.float32)])
+    (found,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)().jaxpr)
+                if equation.primitive in programs.NATIVE_KERNELS]
+    return found
+
+report.named_here = lambda name: True
+works = {}
+with tuning.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"):
+    bodies = {times: kernel(times) for times in (1, 3)}
+    assert len({str(found) for found in bodies.values()}) == 1
+    for times, found in bodies.items():
+        emission._COUNTED.clear()
+        works[times] = tuning.encoded(emission._counted_once(found, Stated(steps=0, bytes_accessed=0)).work)
+print(json.dumps(works))
+"""
+"""Two kernels of one name and one printed body, each inlining a Mosaic GPU function whose hidden state (a
+field no text shows) multiplies its word once or three times, counted in a fresh process over a tuning
+store held in the directory argv[1], each a first count in its process: the work each counted."""
+
+
+def test_two_bodies_printed_alike_read_their_own_counts_after_a_restart(tmp_path):
+    """Two kernels whose names and printed bodies agree but whose inlined Mosaic GPU function emits other
+    instructions (a hidden field multiplies its word once or three times) each count their own work, and a
+    next start, a process of its own over the same store, reads each its own: a kept count is keyed on the
+    body's structure and every callable it runs (`emission._kept_key`), refusing to key a callable it cannot
+    identify, never on the body's text, which keyed the second kernel on the first's count (the review of
+    15557's first head)."""
+    from process_support import fresh
+
+    first, second = fresh(KEPT_ALIKE, str(tmp_path)), fresh(KEPT_ALIKE, str(tmp_path))
+    assert first["1"] != first["3"], first
+    assert second == first, (first, second)
