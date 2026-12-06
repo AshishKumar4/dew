@@ -125,7 +125,9 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
 
     On a GPU that runs Dew's Triton kernels all of it is one kernel forward
     and one backward (`short_conv`), which save only `x`; elsewhere, and for
-    a conv they turn down (`short_conv.CONV`), `xla_conv1d`. On a mesh whose
+    a conv they turn down (`short_conv.CONV`), `xla_conv1d`; where a run
+    chooses it for an unpacked call on an unsplit operand, XLA's own grouped
+    conv (`short_conv.native_conv1d`). On a mesh whose
     axes split only the rows of the conv's operands, as data and fsdp axes
     do, each shard convolves its own rows (`on_shards`), so the kernels
     take an fsdp run's convs too; a mesh splitting the time or channel axis
@@ -138,13 +140,17 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
     else:
         pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
         case = short_conv.ConvCase(placed=_template_runs(), whole=not automatic_axes(), shape=x.shape,
-                                   dtype=jnp.dtype(x.dtype), out=dtype, taps=kernel.shape[-1], parts=pieces)
-        if select(short_conv.CONV, case).kernel == 'mosaic_gpu':
+                                   dtype=jnp.dtype(x.dtype), out=dtype, taps=kernel.shape[-1], parts=pieces,
+                                   packed=segments is not None)
+        kernel_name = select(short_conv.CONV, case).kernel
+        if kernel_name == 'mosaic_gpu':
             out = short_conv.conv(x, kernel, bias, None if valid is None else jnp.asarray(valid, jnp.int8),
                                   None if segments is None else jnp.asarray(segments, jnp.int32),
                                   pieces, activation=activation, eps=L2NORM_EPS, dtype=dtype,
                                   interpret=generation.backend() != 'gpu')
             out = out[0] if parts is None else out
+        elif kernel_name == 'native':
+            out = short_conv.native_conv1d(x, kernel, activation, bias, valid=valid, parts=parts, dtype=dtype)
         else:
             out = short_conv.xla_conv1d(x, kernel, activation, bias, valid=valid, segments=segments,
                                         parts=parts, dtype=dtype)
