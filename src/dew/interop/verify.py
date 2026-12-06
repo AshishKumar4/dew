@@ -515,10 +515,13 @@ class _Mismatch(ValueError):
 
 def _translate(hf_config: Mapping[str, object], convention: str,
                family: decoder_parts.DecoderFamily) -> tuple[decoder_parts.DecoderFields, set[str]]:
+    """`convention`'s reading of `hf_config` (the full config or the probe's shrunken one): a release of a
+    lineage under verification read as its candidate (`_lineage.read_as`), its reference the release's own
+    class."""
     # Another family's reader on a foreign config may trip on a field's
     # type or length as well as refuse it; all mean it does not read it.
     try:
-        return decoder_parts.translate_family_config(hf_config, family)
+        return decoder_parts.translate_family_config(_lineage.read_as(hf_config), family)
     except (KeyError, ValueError, TypeError, IndexError) as error:
         raise _Mismatch(f"its config does not read as {convention}'s ({error!r})") from error
 
@@ -768,9 +771,8 @@ def _reference_config(
 def _built(model_type: str, convention: str, family: decoder_parts.DecoderFamily,
            fields: Mapping[str, object]) -> tuple[nn.Module, decoder_parts.DecoderFields, set[str], int]:
     """A candidate's model at the probe's sizes, its record, the fields it
-    left unread and its parameter count: a release of a lineage under verification read as its candidate
-    (`_lineage.read_as`), its reference the release's own class."""
-    record, inert = _translate(_lineage.read_as({**fields, 'model_type': model_type}), convention, family)
+    left unread and its parameter count."""
+    record, inert = _translate({**fields, 'model_type': model_type}, convention, family)
     model = models.build("causal_transformer", {**record, "dtype": "float32"})
     # The model's own record (`to_record`), the one codec of a configuration, as its key.
     key = json.dumps(to_record(model, type(model)), sort_keys=True)
