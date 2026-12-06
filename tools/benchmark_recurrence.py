@@ -7,7 +7,7 @@ Arms, each on the same operands:
 - `template`: `recurrence_chunk.chunk`, its route as the GPU's row picks it (the short conv's is `hand`'s,
   `linear.causal_conv1d`, the template's conv; log-linear attention's `log_linear.log_linear_attention`);
 - `mosaic`: the same call with the recurrence template named (`generation.chosen`), on the cells whose route
-  takes a port (`recurrence_chunk.PORT_CELLS`, `SCAN_CELLS`) as on the rest;
+  takes a port (`recurrence_chunk.PORT_CELLS`) as on the rest;
 - `hand`: the kernel the template replaces, called directly: the delta rule's port (`fla_rule`,
   `fla_gdn` or `fla_kda`), mamba_ssm's port (`mamba_ssd.ssd_scan`, a refusal where it does not take
   the shape), the short conv's kernel (`linear.causal_conv1d`);
