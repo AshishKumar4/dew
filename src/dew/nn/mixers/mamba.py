@@ -46,7 +46,7 @@ from dew.nn.blocks import normal_kernel
 from dew.nn.dense import Dense
 from dew.nn.flops import conv_flops, projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, sequence_blocks
-from dew.nn.kernels import chunked_launch, recurrence_algebra, recurrence_chunk, recurrence_forked
+from dew.nn.kernels import chunked_launch, generation, recurrence_algebra, recurrence_chunk, recurrence_forked
 from dew.nn.kv_cache import Opened, compute_dtype
 from dew.nn.linear import (
     DepthwiseConv1d,
@@ -125,8 +125,9 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
     """`mamba_selective_scan` (modeling_mamba.py:175-282) after the softplus.
 
     `x` and `dt` `[B, S, D]`, `A` `[D, N]`, `B` and `C` `[B, S, N]`, `D` `[D]`;
-    returns `(output [B, S, D], state [B, D, N])` computed in `at_least_fp32`
-    and cast back. `starts` `[B, S]` marks packed documents' first tokens,
+    returns `(output [B, S, D], state [B, D, N])` computed in `at_least_fp32`,
+    the output cast back and the state left so (a decode cache holds it
+    unrounded). `starts` `[B, S]` marks packed documents' first tokens,
     whose entering state drops. A call shorter than a chunk scans its own
     length, so a decode step is the recurrence's one step. A forked call
     (`forked`, `recurrence_chunk.Chunk.loads`; `state` `[B, S', D, N]` its
@@ -183,7 +184,7 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
         out, last = jax.vmap(walk)(rowed(x), rowed(dt), rowed(B), rowed(C), loads, stores,
                                    jnp.asarray(state, work))
         out = out.reshape(batch, length + pad, channels)[:, :length] + skip
-        return out.astype(dtype), last.astype(dtype)
+        return out.astype(dtype), last
     steps = tuple(chunks(t) for t in (x, dt, B, C, resets))
     carried = (rows_like(jnp.zeros((batch, channels, A.shape[-1]), work), x) if state is None
                else jnp.asarray(state, work))
@@ -195,7 +196,7 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
     else:
         final, out = jax.lax.scan(scanned, carried, steps)
     out = jnp.moveaxis(out, 0, 1).reshape(batch, length + pad, channels)[:, :length] + skip
-    return out.astype(dtype), final.astype(dtype)
+    return out.astype(dtype), final
 
 
 def _forked_row(scanned, x, dt, B, C, loads, stores, given, *, documents: int, held: int, segments,
@@ -369,9 +370,12 @@ class Mamba(nn.Module):
         valid = tokens.valid
         shards = sequence_split(decode, tokens)
         mixed, gate = jnp.split(self.in_proj(x), 2, axis=-1)
-        # The conv and the scan run in fp32, as the reference's torch path
-        # casts them, or in the model's own dtype where it is wider.
+        # The conv sums its taps and the scan its states in at least fp32 (`wide`), the state held so. Under
+        # the fast forms the conv's output, the scan's input, rounds to the layer's dtype, as mamba_ssm's fast
+        # path (mamba_inner_fn, causal_conv1d's output) gives it, its step fp32 from the softplus; under the
+        # accurate forms every operand stays wide, as the reference's torch path casts them.
         wide = at_least_fp32(mixed.dtype)
+        operand = wide if generation.numerics().forms == 'accurate' else mixed.dtype
         taps, bias = self.conv1d()
         if shards > 1:
             # Each shard convolves its slice reading the real tokens before it from the earlier ones
@@ -379,7 +383,7 @@ class Mamba(nn.Module):
             # zero, then from the state the earlier ones leave it (`_sequence_scan`, `sequence_entered`).
             # Each channel its own conv and state, split as heads are (`Heads`); B and C every channel's.
             channels = self.intermediate_size
-            convolved = over_sequence(functools.partial(_sequence_conv, dtype=wide), shards,
+            convolved = over_sequence(functools.partial(_sequence_conv, dtype=operand), shards,
                                       (mixed.astype(wide), tokens.segments, valid), (taps, bias),
                                       heads=Heads(channels, channels, {0: 2, 3: 0, 4: 0}))
             xs, step, B, C = self._projected(convolved, valid)
@@ -395,7 +399,7 @@ class Mamba(nn.Module):
             out = held_scan(self, mixed, taps, bias, self._scan, (self.intermediate_size, self.state_size),
                             decode=decode, coordinates=tokens,
                             spec=self.cache_spec(admitted.rows if admitted else batch) if decode else None,
-                            state_dtype=wide, conv_dtype=wide, dtype=wide, between=self._projected,
+                            state_dtype=wide, conv_dtype=wide, dtype=operand, between=self._projected,
                             admitted=admitted)
         if valid is not None:
             out = jnp.where(valid[:, :, None], out, 0)
@@ -409,7 +413,7 @@ class Mamba(nn.Module):
         `recurrence_chunk.selective_scan`). It reads no operand of a token's beside them (`sides`)."""
         del valid, sides
         xs, step, B, C = projected
-        wide = xs.dtype
+        wide = at_least_fp32(xs.dtype)
         # The scan on the kernel its selector gives each product (`recurrence_chunk.SELECTIVE`).
         rate = -accurate_exp(jnp.asarray(self.A_log, wide))
         return recurrence_chunk.selective_scan(

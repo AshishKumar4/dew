@@ -259,7 +259,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     # token's own writes (`Call.apart`), whose diagonal pairs are no scores (row 15195).
     grouped = (tiles.grouped_read and call.gated_keys and call.limbed and run.scale == 1. and decayed
                and run.batch == 1 and starts is None and run.table is None and call.given.parts == 1
-               and call.held.parts == 1 and call.group > 1 and not call.apart)
+               and call.held.parts == 1 and call.group > 1 and not call.apart and _grouped_takes(call))
     read_grads = _read_gradients(run, laid_do, dv2, dh, grouped=grouped)
     dq, dk, dw, after, leaving, memory, ds, decay_pairs = read_grads
     kept_ = Kept(run, local, dh, dv2, dh0, ds, decay_pairs, dq, dk, dw, after, leaving, memory,
@@ -379,6 +379,13 @@ def _key_kept_backward(run, operands: tuple, laid_do, dht, tiles: Tiles, starts,
     dreads = (None if d_reads is None or reads is None else run.unlaid(
         d_reads.reshape(rows, heads // call.group, width))[..., :run.key_width].astype(reads.dtype))
     return (*_tabled_gradients(run, grads, taken), None, _entered_gradient(run, taken), dreads), key_kept
+
+
+def _grouped_takes(call: Call) -> bool:
+    """Whether the grouped read's Triton kernels (`ssd_grouped`, `mamba_ssd.grouped_read_grads`) take
+    `call`'s physical widths: its keys', values' and chunk's each a power of two, which their tiles load
+    whole; a padded value head of 80 or 96 keeps the Mosaic read."""
+    return all(n & (n - 1) == 0 for n in (call.width, call.value_width, call.chunk))
 
 
 def _read_gradients(run, do, dv, dh, *, grouped):

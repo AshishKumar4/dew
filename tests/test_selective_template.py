@@ -264,7 +264,7 @@ def the_template_is_as_exact_as_its_reference(case: str, packed: bool, dtype=jnp
     scan's interpreted), over check 1's fewest draws."""
     shape = SHAPES[case]
     planned = ({} if tiles is None else {"chunk": tiles.chunk, "plan": (tiles.positions, tiles.resident),
-                                         "blocked": tiles.blocked})
+                                         "blocked": tiles.blocked, "affine": tiles.affine})
     template = taken_scan(dtype, **planned)
 
     def draws(seed):
@@ -326,8 +326,9 @@ def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16,
         inputs, _, dy = draw(dtype, seed, rows, length, channels, states, packed=False)
         rng = np.random.default_rng([4448, seed, 9])
         given = (0.3 * rng.standard_normal((rows, 1, channels, states))).astype(np.float32)
-        # The row's last state's cotangent beside the output's, so the backward's final reaches its slots.
-        dfinal = rng.standard_normal((rows, channels, states)).astype(np.float32).astype(dtype)
+        # The row's last state's cotangent beside the output's, so the backward's final reaches its slots:
+        # fp32, the state's own dtype (the scans hold it so whatever the operands').
+        dfinal = rng.standard_normal((rows, channels, states)).astype(np.float32)
         return (*inputs, given, (dy, dfinal))
 
     suffix = "".join(f", {n} {what}" for n, full, what in ((channels, shaped, "channels"),
@@ -708,18 +709,18 @@ def test_a_forked_calls_training_step_compiles(target):
     assert [name for name in names if 'selective_scan' in name and 'backward' not in name], names
 
 
-def _blocked_plan():
+def _blocked_plan(affine: bool = False):
     from dew.nn.kernels import tuning
 
     target = generation.gpu_target() if generation.backend() == 'gpu' else generation.interpreted_target()
     # A pin bypasses cold spill certification. Leave the whole warpgroup register file available
     # for the blocked replay's log and write words; both dtype binaries are compiled below.
     positions, _ = selective.backward_plan(target)
-    tiles = selective.Tiles(selective.CHUNK, positions, 1, blocked=True)
+    tiles = selective.Tiles(selective.CHUNK, positions, 1, blocked=True, affine=affine)
     return tuning.pinned({selective.Selective: tiles})
 
 
-def _routed_selective_case(operands, *, forked=None):
+def _routed_selective_case(operands, *, forked=None, affine: bool = False):
     """Build a routed `recurrence_chunk.selective_scan` VJP case for `compile_mosaic_kernels`."""
     from dew.nn.mixers import mamba
 
@@ -730,7 +731,7 @@ def _routed_selective_case(operands, *, forked=None):
         def scanned(*args):
             with generation.chosen(selective_scan="mosaic_gpu"):
                 if forked is None:
-                    with _blocked_plan():
+                    with _blocked_plan(affine):
                         return recurrence_chunk.selective_scan(*args, None, None, portable=portable)[0]
                 return recurrence_chunk.selective_scan(*args, forked.firsts, portable=portable,
                                                        loads=forked.loads, stores=forked.stores,
@@ -773,8 +774,9 @@ def test_a_routed_forked_training_step_compiles_spill_free(target):
 def test_a_launchs_backward_kernel_carries_its_launch():
     """The selective scan's training step lowered for an H100 (`kernel_compile.lowered_for`): its backward
     kernel, which JAX traces on the pullback after the launch's scope ended, carries the launch that traced
-    its forward (`report.relaunched`), so a compile that finds it spilling refuses that launch and steps the
-    backward's tokens down (row 3851)."""
+    its forward (`report.relaunched`), as every kernel of the launch does (the split float2 forward's repair
+    of flagged channels, `selective_repair`, beside its scan), so a compile that finds it spilling refuses
+    that launch and steps the backward's tokens down (row 3851)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
@@ -792,9 +794,9 @@ def test_a_launchs_backward_kernel_carries_its_launch():
     lowered = lowered_for(trained, operands, 'sm90')
     launches = {call.name: call.launched for call in kernel_calls(lowered, unrun=True)
                 if call.kind == 'mosaic_gpu'}
-    assert set(launches) == {'selective_scan', 'selective_scan_backward'}, launches
+    assert {'selective_scan', 'selective_scan_backward'} <= set(launches), launches
     assert launches['selective_scan'] is not None
-    assert launches['selective_scan_backward'] == launches['selective_scan'], launches
+    assert set(launches.values()) == {launches['selective_scan']}, launches
 
 
 def _bound(length: int):
@@ -831,7 +833,10 @@ def test_a_spill_steps_the_kernel_that_spilled():
 
 PLANNED_VARIANTS = (selective.Tiles(128, 8, 3), selective.Tiles(128, 1, 7), selective.Tiles(128, 2, 6),
                     selective.Tiles(128, 4, 4), selective.Tiles(128, 16, 2), selective.Tiles(64, 8, 3),
-                    selective.Tiles(128, 8, 3, blocked=True))
+                    selective.Tiles(128, 8, 3, blocked=True),
+                    selective.Tiles(128, 8, 3, blocked=True, affine=True),
+                    selective.Tiles(64, 8, 3, blocked=True, affine=True),
+                    selective.Tiles(128, 8, 2, blocked=True, affine=True))
 """The every-variant test's check-1 sites (below), one a config the tuner may pick that the scan runs apart,
 `test_kernel_matrix.py`'s 13 s collection) and a TPU host's raised, its device no multiprocessor (rows 12453,
 12461, 12467). `test_every_variant_the_tuner_derives_is_a_gated_site` holds every derived one among them."""
@@ -936,7 +941,8 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed, tmp_path):
         jax.ShapeDtypeStruct((1, length), bool) if packed else None)
     target = generation.gpu_target('sm90')
     with generation.assumed(target):
-        chunk = selective.SELECTIVE.derived(selective.SELECTIVE.bind(*operands), target).chunk
+        tiles = selective.SELECTIVE.derived(selective.SELECTIVE.bind(*operands), target)
+    chunk = tiles.chunk
     with _dumped(str(tmp_path)):
         lowered = lowered_for(lambda *given: selective.SELECTIVE(*given)[0], operands, 'sm90')
     calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == 'mosaic_gpu']
@@ -944,7 +950,10 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed, tmp_path):
     (estimate,) = [found for name, found in estimates.items() if name.startswith('selective_scan__')
                    or name == 'selective_scan']
     dtypes = (jnp.bfloat16,) * 2
-    scope = selective.forward_scope(mosaic_sm90.WGMMA, chunk, states, dtypes, packed)
+    # An sm90's unpacked call splits its tokens across the threads (`selective.splits`), its program's
+    # scratch the split's alone; else the channel walk's chunks' ring.
+    scope = (resources.Scope(program=selective.forward_scratch(states, rates=tiles.affine), reduces=False)
+             if tiles.blocked else selective.forward_scope(mosaic_sm90.WGMMA, chunk, states, dtypes, packed))
     counted = resources.scratch_bytes(mosaic_sm90.WGMMA, scope)
     assert counted == int(SHARED.search(estimate).group(1)), (counted, estimate)
     ampere = bundles.of('sm80', jnp.bfloat16)
@@ -955,7 +964,8 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed, tmp_path):
 @pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name))
                                     for name in ('sm80', 'sm90', 'sm100')])
 @pytest.mark.parametrize('dtype', [jnp.bfloat16, jnp.float32], ids=['bf16', 'fp32'])
-def test_unforked_blocked_forward_compiles_spill_free(target, dtype):
+@pytest.mark.parametrize('affine', [False, True], ids=['log-prefix', 'float2'])
+def test_unforked_blocked_forward_compiles_spill_free(target, dtype, affine):
     """Unforked `blocked_forward` and `backward` (row 7878) compile spill-free across sm80/sm90/sm100 in
     both bf16 and fp32 through routed `recurrence_chunk.selective_scan`, with `selective_scan` matching
     `forward_scratch` shared memory."""
@@ -972,7 +982,7 @@ def test_unforked_blocked_forward_compiles_spill_free(target, dtype):
 
     (record,) = compile_mosaic_kernels(
         [KernelCase(f'selective unforked {jnp.dtype(dtype).name}',
-                    lambda: _routed_selective_case(operands))],
+                    lambda: _routed_selective_case(operands, affine=affine))],
         target)
     assert not mosaic_failures([record]), mosaic_failures([record])
     (fwd,) = [k for k in record['kernels']
@@ -980,18 +990,18 @@ def test_unforked_blocked_forward_compiles_spill_free(target, dtype):
     (bwd,) = [k for k in record['kernels'] if 'selective_scan_backward' in k['kernel']]
     family = bundles.of(target, dtype)
     expected_shared = resources.shared_bytes(
-        family, resources.Scope(program=selective.forward_scratch(states), reduces=False))
+        family, resources.Scope(program=selective.forward_scratch(states, rates=affine), reduces=False))
     assert fwd['shared'] == expected_shared, (fwd, expected_shared)
     assert bwd['registers'] > 0
 
 
-def _routed_selective(*operands):
-    """Public `recurrence_chunk.selective_scan` route choosing `mosaic_gpu`."""
-    with generation.chosen(selective_scan="mosaic_gpu"), _blocked_plan():
+def _routed_selective(*operands, affine: bool = False):
+    """Public `recurrence_chunk.selective_scan` route choosing `mosaic_gpu`, the split pinned."""
+    with generation.chosen(selective_scan="mosaic_gpu"), _blocked_plan(affine):
         return recurrence_chunk.selective_scan(*operands, None, portable=portable)
 
 
-def the_unforked_blocked_forward_holds_edge_cases() -> None:
+def the_unforked_blocked_forward_holds_edge_cases(*, affine: bool = False) -> None:
     """Native-capable public `recurrence_chunk.selective_scan` witnesses for `blocked_forward` (row 7878):
     deep single-token decay (`log_d = -128`) across warp boundaries and within a multi-item thread,
     opposing-bucket cancellation in a 4-item thread (`carry=2^111`, `[-2^110, -2^110, 1, 0]`), FP32
@@ -999,6 +1009,11 @@ def the_unforked_blocked_forward_holds_edge_cases() -> None:
     and natively through `_log_scanned` + `blocked_forward` in `test_gpu_recurrence.selective_cells`."""
     from reference_error import assert_fp32_reduction_bound
 
+    def checked(*values):
+        # Exact finite cancellation at extreme magnitudes belongs to the accurate form.
+        with generation.run_precision(dataclasses.replace(generation.numerics(), forms='accurate')):
+            return _routed_selective(*values, affine=affine)
+    run = jax.jit(checked)
     rows, channels, states = 1, 128, 16
     carried = np.float32(2.0 ** 120)
     expected_deep = np.float64(carried) * np.exp(np.float64(-128.0))
@@ -1021,7 +1036,7 @@ def the_unforked_blocked_forward_holds_edge_cases() -> None:
         else:
             h0 = h0.at[:, :, 0].set(carried)
             a_case = a_deep
-        y, final = jax.jit(_routed_selective)(x, dt, a_case, b, c, d_zero, h0)
+        y, final = run(x, dt, a_case, b, c, d_zero, h0)
         y_tail = np.asarray(y[:, at:, :], np.float64)
         assert np.all(np.isfinite(y_tail)) and np.all(y_tail != 0.0)
         assert_fp32_reduction_bound(y_tail, np.full_like(y_tail, expected_deep),
@@ -1037,14 +1052,14 @@ def the_unforked_blocked_forward_holds_edge_cases() -> None:
     coefficient = jnp.zeros((rows, length, states), jnp.float32).at[:, :, 0].set(1)
     h0 = jnp.zeros((rows, channels, states), jnp.float32).at[:, :, 0].set(-carried)
     a_zero = jnp.zeros((channels, states), jnp.float32)
-    y, final = jax.jit(_routed_selective)(x, jnp.ones_like(x), a_zero, coefficient, coefficient, d_zero, h0)
+    y, final = run(x, jnp.ones_like(x), a_zero, coefficient, coefficient, d_zero, h0)
     np.testing.assert_array_equal(np.asarray(y[:, :1]), 0)
     np.testing.assert_array_equal(np.asarray(y[:, 1:]), 1)
     np.testing.assert_array_equal(np.asarray(final[:, :, 0]), 1)
 
     # The first warp's opposing buckets sum to zero before the second warp writes a unit.
     x = jnp.zeros_like(x).at[:, 0].set(2. ** 111).at[:, 1:3].set(-2. ** 110).at[:, 32].set(1.)
-    y, final = jax.jit(_routed_selective)(x, jnp.ones_like(x), a_zero, coefficient, coefficient,
+    y, final = run(x, jnp.ones_like(x), a_zero, coefficient, coefficient,
                                          d_zero, jnp.zeros_like(h0))
     expected = np.zeros(length, np.float32)
     expected[:2], expected[32:] = (2. ** 111, 2. ** 110), 1.
@@ -1055,8 +1070,7 @@ def the_unforked_blocked_forward_holds_edge_cases() -> None:
     high, remainder = np.float32(2. ** 120), np.float32(2. ** 97)
     x = jnp.zeros_like(x).at[:, 0].set(high).at[:, 1].set(remainder).at[:, 32].set(high)
     carry = jnp.zeros_like(h0).at[:, :, 0].set(-2 * high)
-    y, final = jax.jit(_routed_selective)(x, jnp.ones_like(x), a_zero, coefficient, coefficient,
-                                         d_zero, carry)
+    y, final = run(x, jnp.ones_like(x), a_zero, coefficient, coefficient, d_zero, carry)
     expected[0], expected[1:32], expected[32:] = -high, remainder - high, remainder
     np.testing.assert_array_equal(y, np.broadcast_to(expected[None, :, None], y.shape))
     np.testing.assert_array_equal(final[:, :, 0], remainder)
@@ -1071,7 +1085,7 @@ def the_unforked_blocked_forward_holds_edge_cases() -> None:
     b_b = jnp.zeros((rows, length, states), jnp.float32).at[:, -4:, 0].set(1.0)
     c_b = jnp.zeros((rows, length, states), jnp.float32).at[:, :, 0].set(1.0)
     h0_b = jnp.zeros((rows, channels, states), jnp.float32).at[:, :, 0].set(np.float32(2.0 ** 111))
-    y_b, final_b = jax.jit(_routed_selective)(x_b, dt_b, a_zero, b_b, c_b, d_zero, h0_b)
+    y_b, final_b = run(x_b, dt_b, a_zero, b_b, c_b, d_zero, h0_b)
     np.testing.assert_array_equal(np.asarray(y_b[0, -4:, 0]), np.array([half, 0.0, 1.0, 1.0], np.float32))
     np.testing.assert_array_equal(np.asarray(final_b[0, 0, 0]), np.float32(1.0))
 
@@ -1084,17 +1098,36 @@ def the_unforked_blocked_forward_holds_edge_cases() -> None:
     dt0 = jnp.zeros((rows, 32, channels), jnp.float32)
     b0 = jnp.zeros((rows, 32, states), jnp.float32)
     c_edge = jnp.zeros((rows, 32, states), jnp.float32).at[:, :, :len(edge)].set(1.0)
-    y_edge, _ = jax.jit(_routed_selective)(x0, dt0, a_zero, b0, c_edge, d_zero, h0_edge)
+    y_edge, _ = run(x0, dt0, a_zero, b0, c_edge, d_zero, h0_edge)
     np.testing.assert_array_equal(np.asarray(y_edge), np.finfo(np.float32).max)
 
     # 4. Big-bucket compensation in BF16 readout: [2^126, 2^111 + 2^88, -2^126, -2^111] -> 2^88.
     big_c = np.array([2.0 ** 126, 2.0 ** 111 + 2.0 ** 88, -(2.0 ** 126), -(2.0 ** 111)], np.float32)
     h0_big = jnp.zeros((rows, channels, states), jnp.float32).at[:, :, :4].set(big_c)
     c4 = jnp.zeros((rows, 32, states), jnp.float32).at[:, :, :4].set(1.0)
-    y_big, _ = jax.jit(_routed_selective)(
+    y_big, _ = run(
         x0.astype(jnp.bfloat16), dt0.astype(jnp.bfloat16), a_zero, b0.astype(jnp.bfloat16),
         c4.astype(jnp.bfloat16), d_zero, h0_big)
     np.testing.assert_array_equal(np.asarray(y_big, np.float32), np.float32(2.0 ** 88))
+
+
+def test_fast_selective_replays_a_nonfinite_state_sum_inside_its_channel_block():
+    """Two large positive terms overflow before four finite terms cancel in the public readout, on two
+    channels of 128, each in its own repair program's group (`selective.REPAIRED`): those two walked again
+    exactly, the rest read as the ordinary scan left them."""
+    rows, length, channels, states = 1, 128, selective.block_scan.THREADS, 8
+    large = np.float32(2. ** 127)
+    x = jnp.zeros((rows, length, channels), jnp.float32)
+    flagged = np.isin(np.arange(channels), [5, 77])[:, None]
+    held = jnp.where(flagged, jnp.array([large] * 4 + [-large] * 4), 1.)
+    h = jnp.broadcast_to(held, (rows, channels, states))
+    c = jnp.ones((rows, length, states), jnp.float32)
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='fast')):
+        out, final = jax.jit(functools.partial(_routed_selective, affine=True))(
+            x, jnp.ones_like(x), jnp.zeros((channels, states)), jnp.zeros_like(c), c,
+            jnp.zeros(channels), h)
+    np.testing.assert_array_equal(out, np.broadcast_to(np.where(flagged[:, 0], 0., states), out.shape))
+    np.testing.assert_array_equal(final, h)
 
 
 def test_unforked_blocked_forward_preserves_held_state_and_skip_edge_cases():
@@ -1162,7 +1195,8 @@ def test_unforked_blocked_forward_preserves_held_state_and_skip_edge_cases():
                     "blocked_forward deep held-state decay", seeds=8, truth_fn=jax.jit(arm(portable)))
 
 
-def test_unforked_blocked_forward_keeps_write_prefix_and_state_cancellation_finite():
+@pytest.mark.parametrize('affine', [False, True], ids=['log-prefix', 'float2'])
+def test_unforked_blocked_forward_keeps_write_prefix_and_state_cancellation_finite(affine):
     """Public `recurrence_chunk.selective_scan` cancellation regressions (row 7878):
     1. BF16 `[2^25, 1, -2^25, -1]` (and asymmetric `[2^25, 1, -2^25, 2]`) stays exact via compensated buckets.
     2. Skip-after-state controls: fp32 `[+2^127, -2^127]` + `D=2^127` -> `2^127`; bf16 `[+2^25, -2^25]`
@@ -1196,7 +1230,7 @@ def test_unforked_blocked_forward_keeps_write_prefix_and_state_cancellation_fini
         x0.astype(jnp.bfloat16), dt0.astype(jnp.bfloat16), a_zero, b0.astype(jnp.bfloat16),
         c4.astype(jnp.bfloat16), d_zero, h_bf16_asym)
     np.testing.assert_array_equal(np.asarray(y_bf16_three, np.float32), 3.0)
-    the_unforked_blocked_forward_holds_edge_cases()
+    the_unforked_blocked_forward_holds_edge_cases(affine=affine)
 
     # Original skip-after-state controls on public route: fp32 (+2^127, -2^127) + D=2^127 and bf16 + D=1.
     h_fp32 = jnp.zeros((rows, channels, states), jnp.float32).at[:, :, 0].set(big).at[:, :, 1].set(-big)
