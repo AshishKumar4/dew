@@ -428,6 +428,7 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
             ("grouped_matmul", "mosaic")} <= kernels, kernels
 
 
+@pytest.mark.usefixtures("libtpu_shared")
 @pytest.mark.parametrize("implementation", ["auto", "template"])
 @pytest.mark.parametrize("generation", gate_generations(
     scoped=True, tpu=True, needs=lambda family, architecture: family.issues_in_consumers))
@@ -454,6 +455,7 @@ def test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_r
         assert {route.kernel for route in taken if route.choice == "attention"} == {"template"}
 
 
+@pytest.mark.usefixtures("libtpu_shared")
 def test_a_configured_run_compiles_its_step_ahead_for_a_tpu_topology_with_its_stated_links(tmp_path):
     """`AheadTarget.generation` names a TPU topology as well as a CUDA generation: the run
     compiles its first step for that topology's compile-only devices here, through the plan a run takes,
