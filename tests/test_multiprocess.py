@@ -694,6 +694,23 @@ def test_two_processes_run_the_pipeline_one_process_runs(tmp_path):
 
 
 @pytest.mark.distributed
+def test_a_local_saves_write_holds_no_array_it_was_handed_on_the_devices_while_it_is_pending(tmp_path):
+    """An array and a typed key, each process holding one diagonal of a 2 x 2 mesh, saved asynchronously
+    as the local tier writes them, each index a process holds once (`SubmeshArrays`' own write through
+    TensorStore, `submesh._stored`), its write held from landing: once the save returns and the arrays it
+    was handed are dropped, none remains on either process's devices while the write is still pending, and
+    once it lands each process reads its shards back as written, the key as its words (row 12132: the write
+    held every array it was handed until it landed; row 15462: the write is Dew's on public APIs, not
+    Orbax's private one)."""
+    pool = run_pool("pending_local", tmp_path / "pool", 2, devices=2, local_dir=tmp_path / "local",
+                    script=Path(__file__).with_name("stage_save_worker.py"))
+    for report in pool:
+        assert report["indexed"] == [True, True] and report["pending"], report
+        assert report["before"] == 2 and report["remaining"] == 0, report
+        assert report["held"] and report["key_held"], report
+
+
+@pytest.mark.distributed
 def test_a_pipeline_whose_stages_are_each_one_processs_checkpoints_and_resumes(tmp_path):
     """A two-stage pipeline over two processes, each stage one process's devices alone: every process reads
     the finite check over leaves each placed on one process's devices alone, alike; the run checkpoints on
