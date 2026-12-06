@@ -643,7 +643,7 @@ def test_a_run_an_earlier_dew_saved_inside_an_update_at_a_phase_start_resumes_th
     opened = accumulating().fit(grain.MapDataset.source(handed[:1]), steps=1, log_every=100)
     saved = (SAVED_BY_MAIN.with_name("main-e22056aa1ae") / "unaligned_global.position").read_bytes()
     with Checkpoints(str(tmp_path / "run")) as checkpoints:
-        checkpoints.save(1, opened, saved)
+        checkpoints.save(1, opened, saved, share=DataPartition())
     resumed = accumulating(Checkpoints(str(tmp_path / "run"))).fit(unaligned("global", 1), steps=4,
                                                                     log_every=100)
     assert int(resumed.step) == 4
