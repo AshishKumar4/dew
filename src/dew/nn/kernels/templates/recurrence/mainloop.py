@@ -274,10 +274,10 @@ class Operand:
         return rings.Parted(name, self.parts, self.stacked)
 
     def views(self, ref, row, rows: int, column, columns: int) -> "PartViews":
-        """Its parts' views `[rows, columns]` from `row` and `column`, marked as it streams them
-        (`PartViews`)."""
+        """Its parts' views `[rows, columns]` from `row` and `column`, with the layout it streams them by
+        (`PartViews`, its stream's name the launch's `stream_views` gives)."""
         return PartViews((ref.at[pl.ds(p * self.rows + row, rows), pl.ds(column, columns)]
-                          for p in range(self.parts)), self.stacked)
+                          for p in range(self.parts)), self.parted(""))
 
     def vectors(self, ref, row, column, columns: int) -> list:
         """Its parts' views of row `row`, `[columns]` from `column`."""
@@ -616,12 +616,12 @@ class Call:
 
 
 class PartViews(list):
-    """An operand's parts' views (`Operand.views`), a list of them, and whether its parts stream stacked
-    (`Operand.stacked`), which `stream_views` reads."""
+    """An operand's parts' views (`Operand.views`), a list of them, and the layout its parts stream by
+    (`parted`, `Operand.parted`), which `stream_views` names."""
 
-    def __init__(self, views, stacked: bool):
+    def __init__(self, views, parted: rings.Parted):
         super().__init__(views)
-        self.stacked = stacked
+        self.parted = parted
 
 
 class Block(tuple):
@@ -685,12 +685,13 @@ def stream_views(index_map=None, /, **parted) -> dict:
     """A launch's streams' views by stream part name (`Family.opened`'s `(ref, index_map)`, `rings.viewed`),
     `parted[name]` a list of an operand's parts' views: step `i` the `i`-th tile of the stream's rows down
     its view, as wide as the view (the whole view where the stream's tile is), or the tile `index_map(i)`
-    names; a stacked operand's parts one stream (`rings.Parted.views`)."""
+    names; an operand's parts by its layout (`PartViews.parted`), a stacked operand's one stream
+    (`rings.Parted.views`), any other list's a stream a view."""
     index = _down if index_map is None else index_map
     found = {}
     for name, views in parted.items():
-        stacked = isinstance(views, PartViews) and views.stacked
-        found.update(rings.Parted(name, len(views), stacked).views(views, index))
+        layout = views.parted if isinstance(views, PartViews) else rings.Parted(name, len(views), False)
+        found.update(dataclasses.replace(layout, name=name).views(views, index))
     return found
 
 
