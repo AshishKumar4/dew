@@ -30,6 +30,7 @@ from arm_forms import (
 )
 from check1_wire import QUALIFY
 from float64_terms import POWER, evaluated, evaluated_on, static, traced
+from jax.extend import core as jcore
 from reference_error import _of_float64, _site, _SiteTerms, _sizing_seeds, _truth_program
 from store_wire import AT_RUN_CELL, COMPILED
 from tier_wire import stop_past_cap
@@ -246,11 +247,17 @@ def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference
         closed, shapes = jax.make_jaxpr(traced_fn, return_shape=True)(*inputs)
     structure = jax.tree.structure(inputs)
     schema = [jax.typeof(constant) for constant in closed.consts]
+    first = [closed]
 
     def again(flat):
-        # Its lowering's own trace, whose constants are the program's held (a relowering's, past a spill,
-        # derives its launches afresh: a halved chunk's sequence table), never the first trace's; refused
-        # where they are other arguments than the program was compiled to take.
+        # Its first lowering's program the first trace's, traced in the context its compile lowers it in
+        # (`truths_ahead.CompiledTruths.tracing`), its constants and launches held already: traced again, it
+        # is the same program, retraced in full (a fresh `tuning.seen` keys no trace JAX holds), a third of
+        # a GPU tier prepare's arm seconds. A lowering after it traces its own (a relowering's, past a spill,
+        # derives its launches afresh: a halved chunk's sequence table), whose constants are the program's
+        # held; refused where they are other arguments than the program was compiled to take.
+        if first:
+            return first.pop()
         with tuning.seen() as relaunched:
             retraced = jax.make_jaxpr(traced_fn)(*jax.tree.unflatten(structure, flat))
         if [jax.typeof(constant) for constant in retraced.consts] != schema:
@@ -299,17 +306,29 @@ class Whole:
         return lowered
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
+class Held:
+    """A traced program (`traced`, its outputs' `tree`) as a function of its constants and its inputs' leaves,
+    flat (`_hold`), its program `again(inputs' leaves)`'s where its compile traces it; its first trace what
+    the store reads of it before compiling it (`truths_ahead._calls_the_host`), traced no second time for
+    that."""
+
+    traced: jcore.ClosedJaxpr
+    tree: jax.tree_util.PyTreeDef
+    again: Callable
+
+    def __call__(self, *flat):
+        count = len(self.traced.consts)
+        return self.tree.unflatten(jax.core.eval_jaxpr(self.again(flat[count:]).jaxpr, flat[:count],
+                                                       *flat[count:]))
+
+
 def _hold(programs: dict, held: dict, name: str, closed, tree, inputs, again: Callable) -> None:
-    """Into `programs` and `held` under `name`, a traced program (`closed`, its outputs' `tree`) as a function
-    of its constants and `inputs`' leaves, flat, its program `again(inputs' leaves)`'s where its compile
-    traces it, and its constants and tree held beside it: no executable serializes an array its program
-    closed over (`truths_ahead`)."""
-    count = len(closed.consts)
-
-    def run(*flat):
-        return tree.unflatten(jax.core.eval_jaxpr(again(flat[count:]).jaxpr, flat[:count], *flat[count:]))
-
-    programs[name] = (run, [*map(jax.typeof, closed.consts), *map(jax.typeof, jax.tree.leaves(inputs))])
+    """Into `programs` and `held` under `name`, a traced program (`closed`, its outputs' `tree`) held
+    (`Held`), its constants and tree held beside it: no executable serializes an array its program closed
+    over (`truths_ahead`)."""
+    programs[name] = (Held(closed, tree, again),
+                      [*map(jax.typeof, closed.consts), *map(jax.typeof, jax.tree.leaves(inputs))])
     held[name] = {"constants": [*map(np.asarray, closed.consts)], "tree": tree}
 
 

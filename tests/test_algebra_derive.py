@@ -388,3 +388,34 @@ def test_the_oracle_reads_only_entries_a_derivation_it_held_wrote(tmp_path, monk
     _, limited = walked("held", "fifth", checked=True, oracle=(*ALGEBRA.value.oracle, ("time_limit", 1e6)))
     assert limited.get("miss", 0) >= 1 and not limited.get("hit", 0), limited
 
+
+def test_an_exact_walk_holds_no_solve_across_its_solvers_options(tmp_path, monkeypatch):
+    """An exact declaration's extraction solves HiGHS whether or not the oracle checks it
+    (`derive.Reduction.exact`), so its forms are held and stored by the solver's identity
+    (`extract.solver`, `setting.context`): one walk stepped under the oracle's options and again under
+    others, unchecked, derives again and stores apart, never reading the other's solve."""
+    import dataclasses
+
+    from dew._cache import ALGEBRA
+    from dew.nn.kernels.templates import report
+
+    def summed(values):
+        return jnp.sum(jnp.exp(values), axis=0)
+
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path / "derived"))
+    declaration = derive.Reduction(summed, {"values": ("keys", "width")}, walked="keys", exponent="e",
+                                   exact=True)
+    shapes = {"values": ((4, 3), jnp.float32)}
+    tile = {"values": jnp.asarray(np.random.default_rng(7).standard_normal((4, 3)), jnp.float32)}
+    forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
+
+    def stepped(oracle) -> dict:
+        with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=False, oracle=oracle)):
+            before = dict(report.stored())
+            forms.step(forms.init(shapes), tile)
+            after = report.stored()
+        return {outcome: after.get(outcome, 0) - before.get(outcome, 0) for outcome in after}
+
+    first = stepped(ALGEBRA.value.oracle)
+    other = stepped((*ALGEBRA.value.oracle, ("time_limit", 1e6)))
+    assert first.get("miss", 0) >= 1 and other.get("miss", 0) >= 1 and not other.get("hit", 0), (first, other)

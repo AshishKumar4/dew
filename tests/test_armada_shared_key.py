@@ -5,6 +5,7 @@ import json
 
 import pytest
 from armada_support import loaded
+from tool_support import git
 
 
 @pytest.fixture
@@ -25,6 +26,26 @@ def test_a_shared_modules_comments_and_docstrings_rekey_no_row_and_its_code_does
     assert ci.shared("3.12") == before
     module.write_text('"""Followed."""\n\n\ndef read(path):\n    """The file."""\n    return [path]\n')
     assert ci.shared("3.12") != before
+
+
+@pytest.mark.parametrize("name", ["tools/armada/invocation.py", "tools/fetched_fixtures.py"])
+def test_only_executable_changes_to_shared_python_inputs_force_a_cold_plan(ci, tmp_path, name):
+    module = tmp_path / name
+    module.parent.mkdir(parents=True)
+    config = {"environment": {"key": ["tools/fetched_fixtures.py"]}}
+    (tmp_path / ".armada.json").write_text(json.dumps(config))
+    module.write_text('LIMIT = 1\n"Old description."\n')
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "initial code")
+    base = git(tmp_path, "rev-parse", "HEAD").strip()
+    before = ci.shared("3.12")
+    module.write_text('LIMIT = 1\n"New description."\n# A comment.\n')
+    git(tmp_path, "commit", "-qam", "explain the limit")
+    assert (ci.policy(base), ci.shared("3.12")) == ("on", before)
+    module.write_text('LIMIT = 2\n"New description."\n')
+    git(tmp_path, "commit", "-qam", "raise the limit")
+    assert ci.policy(base) == "cold" and ci.shared("3.12") != before
 
 
 def test_a_plan_change_rekeys_no_row_and_a_test_moved_between_groups_rekeys_those_two(ci, tmp_path):

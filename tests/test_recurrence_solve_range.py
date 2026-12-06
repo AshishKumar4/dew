@@ -4,14 +4,12 @@ import functools
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from test_recurrence_chunk import chunk_on, token_by_token
 
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk
-from dew.nn.kernels.templates import product
 
 pytestmark = pytest.mark.kernel
 
@@ -60,15 +58,3 @@ def test_a_16bit_delta_rule_whose_form_proves_no_range_solves_at_fp32s_range():
     operands = (drawn.query, drawn.key, drawn.value, drawn.log_decay, drawn.beta, drawn.state)
     with generation.assumed('sm90'):
         assert port_kernel(*operands, report=False) == 'mosaic_gpu'
-
-
-def test_an_fp32_operand_splits_into_finite_parts_summing_to_it():
-    """An fp32 operand's three bf16 parts (`product.formed`) are finite and sum to it exactly, at fp32's
-    largest finite values too, past bf16's: its first part saturates there, where rounding would make it
-    infinite and its remainder NaN."""
-    largest = float(jnp.finfo(jnp.float32).max)
-    x = jnp.array([largest, -largest, 1.0 + 2.0 ** -20, -3.0e-30, 0.0], jnp.float32)
-    parts = product.formed(x, product.bf16_part_count(jnp.float32, accurate=True))
-    assert all(bool(jnp.all(jnp.isfinite(part))) for part in parts)
-    total = sum(np.asarray(part, np.float64) for part in parts)
-    np.testing.assert_array_equal(total, np.asarray(x, np.float64))

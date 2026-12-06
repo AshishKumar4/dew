@@ -2137,7 +2137,7 @@ def _duplicated(lineage: dict[str, frozenset[str]]) -> Iterator[tuple[str, str]]
                          f"having renamed it apart")
 
 
-PUBLISHED_SINCE = "56f716accaf06273e8f18fc5070c666cbb4c2aa2"
+PUBLISHED_SINCE = "ff32ed6d8158f53ea0ac1d5b3be1c175347e6d05"
 """Main's tip when SLOP020 began holding main's history step by step along its first parents (row 15336's
 ratchet red): its history up to it was held commit by commit as it landed, and stands as held then (a
 lane's transient states among it, 62009f8a8's, no step of main's)."""
@@ -2163,7 +2163,7 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
         made = _git(checkout, "log", "--full-history", "--diff-filter=A", "--reverse", "--format=%P", "HEAD",
                     "--", INVENTORY).splitlines()
         before = [f"^{parent}" for parent in (made[0].split() if made else [])]
-        listed = _git(checkout, "rev-list", "--full-history", "--parents", "HEAD", *before, "--", INVENTORY)
+        listed = _git(checkout, "log", "--full-history", "--format=%H %P", "HEAD", *before, "--", INVENTORY)
         merged = _git(checkout, "merge-base", "HEAD", base).strip() if base else None
         # The renames traced through the history only where a merge's are held (`_lineage`): with a base, the
         # published steps are held against one parent each and HEAD's own commits are only read.
@@ -2171,11 +2171,11 @@ def ratchet(checkout: Path, base: str | None = None) -> Iterator[Finding]:
                                               "--reverse", "--parents", "HEAD", *before, "--", INVENTORY)
         # The commits HEAD's history adds to the base's: only their rereadings of the rule authorize.
         fresh = set(_git(checkout, "rev-list", "HEAD", f"^{merged}").split()) if merged else None
-        # The base's own steps along its first parents, past main's tip when they began to be held so (a
-        # history without that commit, a repository of its own, held whole).
+        # The base's own steps along its first parents past `PUBLISHED_SINCE` (a history without it whole),
+        # each against the parents it records (`%P`), never --parents' rewritten ones (row 15594).
         since = subprocess.run(["git", "cat-file", "-e", f"{PUBLISHED_SINCE}^{{commit}}"], cwd=checkout,
                                capture_output=True, check=False).returncode == 0
-        published = _git(checkout, "rev-list", "--first-parent", "--parents", merged, *before,
+        published = _git(checkout, "log", "--first-parent", "--format=%H %P", merged, *before,
                          *([f"^{PUBLISHED_SINCE}"] if since else []), "--", INVENTORY) if merged else ""
     except (subprocess.CalledProcessError, FileNotFoundError) as error:
         yield Finding(INVENTORY, 1, 1, "SLOP020", "holds the inventory to its history, which git cannot "

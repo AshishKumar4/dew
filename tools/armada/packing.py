@@ -123,11 +123,9 @@ def policy(base: str) -> str:
     whole = {*ci.SHARED, *ci.environment_files(), ".armada.json", ".python-version"}
     # A lock the environment is not built from is a GPU lane's alone (`lane_inputs`): it reruns no CPU file.
     changed = [name for name in changed if not name.startswith("locks/") or name in whole]
-    # A SHARED module whose code `base` holds as it is (a docstring's or a comment's edit) keys every row as
-    # it did (`code_of`, `shared`), so it leaves the cache on (12 of the queue's last 20
-    # train runs ran cold on harness edits).
+    # shared_parts hashes both harness and environment Python files as executable code.
     changed = [name for name in changed
-               if not (name in ci.SHARED and name.endswith(".py") and ci.same_code(base, name))]
+               if not (name in whole and name.endswith(".py") and ci.same_code(base, name))]
     if any(not (name.startswith(ci.PLACED) or name in ci.PLACED_FILES)
            for name in changed if name not in whole):
         return "off"
