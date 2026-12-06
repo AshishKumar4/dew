@@ -41,6 +41,21 @@ class _Running:
     options: jax.stages.CompilerOptions | None
     due: float
     ended: Future[None] = dataclasses.field(default_factory=Future)
+    named: str | None = None
+    """Its program and every kernel XLA compiles of it (`_named`), read once, as it is first named."""
+
+
+def _named(lowered: jax.stages.Lowered) -> str:
+    """`lowered`'s module and the kernels of every custom call XLA compiles of it: each function's and each
+    branch's, a run reaching it or not (`kernel_calls`' `unrun`), as a hang may sit in a kernel no run
+    takes (a guarded attention's outlined branch)."""
+    from dew.nn.kernels.lowered import kernel_calls
+
+    module = lowered.compiler_ir(dialect="stablehlo")
+    assert module is not None, "a lowered program always has its StableHLO module"
+    with module.context:
+        name = ir.StringAttr(module.operation.attributes["sym_name"]).value
+    return f"{name}, its kernels {sorted({call.name for call in kernel_calls(lowered, unrun=True)})}"
 
 
 class InFlight:
@@ -48,15 +63,19 @@ class InFlight:
     while any runs that names, in a warning, each every `every` seconds it runs: its program (its module),
     its kernels, its options (`Said`) and its seconds, so a compile that never returns names itself. It
     waits on the compiles' ends until the soonest is due, so it ends as the last one does. A program is read
-    only past its first `every` seconds in XLA, which JAX handed it serialized (`backend_compile_and_load`),
-    so no thread reads its module beside XLA's."""
+    once, past its first `every` seconds in XLA, which JAX handed it serialized (`backend_compile_and_load`),
+    so no thread reads its module beside XLA's; outside the lock, and named only where its compile was seen
+    still running after that reading, said so of the moment it was seen, so a compile that ended meanwhile is
+    never named stalled; written outside the lock, so no log handler holds a compile's start or end."""
 
-    def __init__(self, every: float = COMPILES_SAID_EVERY) -> None:
-        self.every = every
+    def __init__(self, every: float = COMPILES_SAID_EVERY,
+                 named: Callable[[jax.stages.Lowered], str] = _named) -> None:
+        self.every, self.named = every, named
         self.running: dict[int, _Running] = {}
         self.numbered = itertools.count()
         self.lock = threading.Lock()
         self.watching = False
+        self.watcher: threading.Thread | None = None
 
     @contextlib.contextmanager
     def compiling(self, lowered: jax.stages.Lowered,
@@ -68,7 +87,9 @@ class InFlight:
             self.running[number] = held
             if not self.watching:
                 self.watching = True
-                threading.Thread(target=self._watched, name="dew-compiles-watched", daemon=True).start()
+                self.watcher = threading.Thread(target=self._watched, name="dew-compiles-watched",
+                                                daemon=True)
+                self.watcher.start()
         try:
             yield
         finally:
@@ -78,8 +99,6 @@ class InFlight:
 
     def _watched(self) -> None:
         """Each compile named as it falls due, and due again `every` seconds on; ended where none runs."""
-        from dew.nn.kernels.lowered import kernel_calls
-
         while True:
             with self.lock:
                 if not self.running:
@@ -90,17 +109,19 @@ class InFlight:
             wait(ends, timeout=max(waiting, 0), return_when=FIRST_COMPLETED)
             with self.lock:
                 now = time.monotonic()
-                due = [held for held in self.running.values() if held.due <= now]
-                for held in due:
+                due = [(number, held) for number, held in self.running.items() if held.due <= now]
+                for _, held in due:
                     held.due = now + self.every
-            for held in due:
-                module = held.lowered.compiler_ir(dialect="stablehlo")
-                assert module is not None, "a lowered program always has its StableHLO module"
-                with module.context:
-                    name = ir.StringAttr(module.operation.attributes["sym_name"]).value
-                kernels = sorted({call.name for call in kernel_calls(held.lowered)})
-                _log.warning("XLA has compiled %s for %.0f s, its kernels %s, its options %s", name,
-                             now - held.began, kernels, Said(held.options))
+            for number, held in due:
+                if held.named is None:
+                    held.named = self.named(held.lowered)
+                # Seen running under the lock its compile ends under, and said so of that moment outside it:
+                # a log handler that blocks (a full stderr) or compiles holds no compile's start or end.
+                with self.lock:
+                    running, seen = number in self.running, time.monotonic()
+                if running:
+                    _log.warning("XLA was still compiling %s %.0f s in, its options %s", held.named,
+                                 seen - held.began, Said(held.options))
 
 
 _IN_FLIGHT = InFlight()
