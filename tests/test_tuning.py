@@ -400,6 +400,35 @@ def a_pulled_launch_is_timed_with_its_backward():
         assert ran and set(ran.values()) == {backward}, (op.pulled, ran)
 
 
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_only_competing_compiles_need_the_host_slot_count(capacity):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dew.nn.kernels.templates import report
+
+    asked = threading.Event()
+    def slots():
+        asked.set()
+        return capacity
+
+    gate = report.CompileSlots(slots)
+    for background in (False, True):
+        with gate.held(background=background):
+            assert not asked.is_set()
+    admitted = threading.Event()
+    def background_compile():
+        with gate.held(background=True):
+            admitted.set()
+
+    with ThreadPoolExecutor(1) as pool:
+        with gate.held(background=False):
+            other = pool.submit(background_compile)
+            assert asked.wait(10)
+            assert admitted.wait(10 if capacity == 2 else .1) == (capacity == 2)
+        other.result(timeout=10)
+    assert admitted.is_set()
+
+
 TWO_CPU_MEASURE = """
 import json, os, threading, time
 os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:2])

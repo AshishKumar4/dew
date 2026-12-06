@@ -1838,7 +1838,7 @@ def attempted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions |
               background: bool = False) -> Attempt:
     """`lowered` compiled once under `options`: XLA's compile alone, which reads and writes nothing of this
     process's but the executable it makes and the persistent compilation cache, so a thread of its own
-    runs it (`compiled_at_once`), `background` where no step waits on it (`compile_slots`); its kernels'
+    runs it (`compiled_at_once`), `background` where no step waits on it (`CompileSlots`); its kernels'
     binaries are read where it is kept (`settled`), in its caller's thread, as reading them walks the
     executable's MLIR (`binaries`), which two threads at once failed in (a Qwen3.5-4B step and its sampled
     step for a compile-only H100: `MLIRError: Failure while executing pass pipeline`)."""
@@ -1954,19 +1954,22 @@ def untuned(code: str, message: str) -> bool:
 
 
 class CompileSlots:
-    """The compiles this process runs at once (`compile_threads`), shared by every thread that compiles
-    (`xla_compiled`): one a step waits on takes any free slot; one no step waits on (`background`: a
-    start's program compiled beside its work, `options.compiling`) takes one only while one is free and no
-    other waits, so on a host of one slot a step's compile never queues behind it."""
+    """Share the process's compile capacity. Foreground callers get the next free slot before queued
+    background callers; an already running compile is never preempted."""
 
-    def __init__(self, count: int):
-        self._free, self._waiting = count, 0
+    def __init__(self, capacity: Callable[[], int]):
+        self._free, self._waiting = 1, 0
+        self._capacity: Callable[[], int] | None = capacity
         self._changed = threading.Condition()
 
     @contextlib.contextmanager
     def held(self, *, background: bool) -> Iterator[None]:
         """A slot held for the block, taken as its priority allows."""
         with self._changed:
+            # One compile fits on every host. Read the quota only when another compile wants its slot.
+            if self._free == 0 and self._capacity is not None:
+                self._free = self._capacity() - 1
+                self._capacity = None
             if background:
                 self._changed.wait_for(lambda: self._free > 0 and self._waiting == 0)
             else:
@@ -1985,16 +1988,13 @@ class CompileSlots:
                 self._changed.notify_all()
 
 
-@functools.cache
-def compile_slots() -> CompileSlots:
-    """This process's compile slots (`CompileSlots`), counted once at first use (`compile_threads`)."""
-    return CompileSlots(compile_threads())
+_COMPILE_SLOTS = CompileSlots(compile_threads)
 
 
 def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, *,
                  background: bool = False) -> jax.stages.Compiled:
     """`lowered` compiled by XLA under `options` for its target (`targeted`), in one of this process's
-    compile slots (`compile_slots`, `background` where no step waits on it): Dew's one call of XLA's
+    compile slots (`CompileSlots`, `background` where no step waits on it): Dew's one call of XLA's
     compile, where an instruction no device run has tuned yet is said so (`Untuned`), and a choice only the
     device makes, for a device to run, is refused before XLA compiles (`CompiledOnDevice`). Within
     `compiled_once`, a program it compiled there already is its executable then."""
@@ -2005,53 +2005,60 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     # Its options as JAX's persistent cache keys its compile by them (tests/cache_keys.py reads them),
     # written only where the log is read.
     _log.debug("a compile's options: %s", Said(compiled_with))
+
+    def compile() -> jax.stages.Compiled:
+        try:
+            with _COMPILE_SLOTS.held(background=background):
+                return lowered.compile(compiled_with)
+        except jax.errors.JaxRuntimeError as error:
+            if untuned(error.error_code_string, str(error)):
+                raise Untuned(str(error), lowered) from error
+            raise
+
     held = _COMPILED_ONCE.get()
-    key = None if held is None else held.key(lowered, compiled_with)
-    if held is not None and key is not None and (found := held.get(key)) is not None:
-        return found
-    try:
-        with compile_slots().held(background=background):
-            compiled = lowered.compile(compiled_with)
-    except jax.errors.JaxRuntimeError as error:
-        if untuned(error.error_code_string, str(error)):
-            raise Untuned(str(error), lowered) from error
-        raise
-    if held is not None and key is not None:
-        held.keep(key, compiled)
-    return compiled
+    return compile() if held is None else held.compiled(held.key(lowered, compiled_with), compile)
 
 
 class CompiledOnce:
     """The executables XLA compiled within `compiled_once`, each by the program it runs
-    (`options.program_key`: its text, its arguments' and results' trees and types, its host callbacks), the
-    options it compiled under (as JAX's persistent cache keys them, `Said`) and its target's devices (their
-    platform, kind and client, which the executable holds alive, so no other client takes its identity),
-    released with Dew's programs (`options.release`). A lowering holding constants it closed over (JAX
-    hoists them as arguments its executable keeps, which its text does not state: two of one text computed
-    with the first's) is kept by none."""
+    (`options.program_key`: its text, its arguments' and results' trees and types, its host callbacks and
+    the constants JAX hoisted out of it, the objects themselves), the options it compiled under (as JAX's
+    persistent cache keys them, `Said`) and its target's devices (their platform, kind and client, which
+    the executable holds alive, so no other client takes its identity), released with Dew's programs
+    (`options.release`). The workers of a parallel compile (`attempts`) share it, each program compiled
+    once among them (`compiled`)."""
 
     def __init__(self) -> None:
-        self.held: dict[Hashable, jax.stages.Compiled] = {}
+        self.held: dict[Hashable, Future[jax.stages.Compiled]] = {}
         self.lock = threading.Lock()
 
     @staticmethod
-    def key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> Hashable | None:
-        """`lowered`'s program under `options` for its target, None where it holds constants (its own)."""
+    def key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> Hashable:
+        """`lowered`'s program under `options` for its target."""
         from dew.nn.kernels.options import program_key
 
-        if lowered._lowering.const_args:
-            return None
         placed = tuple((device.platform, device.device_kind, device.id, id(device.client))
                        for device in target_devices(lowered) or ())
         return program_key(lowered), str(Said(options)), placed
 
-    def get(self, key: Hashable) -> jax.stages.Compiled | None:
+    def compiled(self, key: Hashable, compile: Callable[[], jax.stages.Compiled]) -> jax.stages.Compiled:
+        """The executable of the program `key` names: the one compiled or compiling already (its result or
+        its exception), or `compile`'s, reserved before it runs; a refused compile is not held."""
         with self.lock:
-            return self.held.get(key)
-
-    def keep(self, key: Hashable, compiled: jax.stages.Compiled) -> None:
-        with self.lock:
-            self.held.setdefault(key, compiled)
+            pending = self.held.get(key)
+            if mine := pending is None:
+                pending = self.held[key] = Future()
+        if not mine:
+            return pending.result()
+        try:
+            compiled = compile()
+        except BaseException as refused:
+            with self.lock:
+                self.held.pop(key, None)
+            pending.set_exception(refused)
+            raise
+        pending.set_result(compiled)
+        return compiled
 
     def released(self) -> None:
         with self.lock:
