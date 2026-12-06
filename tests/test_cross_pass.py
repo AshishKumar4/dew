@@ -497,33 +497,24 @@ def products(closed) -> list:
     return [eqn for eqn in equations(closed) if eqn.primitive.name == "dot_general"]
 
 
-def qwix_owned(provider: str, rules: Sequence[dict], spec: CrossPass = MESSAGES) -> tuple:
-    """The gradients of a two-pass decoder passing messages by `spec`, quantized by a direct Qwix provider of
-    `rules` (`QtProvider`'s or `OdmlQatProvider`'s), its gates off zero (`gated`), each beside the same
-    model's run as a watched merge runs (captured, `capture_intermediates`) and the unquantized model's:
-    `(owned, watched, plain)` leaves, and the rules no op matched (`get_unused_rules`)."""
+def qwix_unused(rules: Sequence[dict], spec: CrossPass = MESSAGES) -> list:
+    """The rules no op matched (`get_unused_rules`) where a two-pass decoder passing messages by `spec`,
+    quantized by Qwix's QAT provider of `rules` (`QtProvider`), its gates off zero (`gated`), takes its
+    gradient."""
     qwix = pytest.importorskip("qwix")
 
     model = decoder("attention", steps=2, messages=spec)
     ids = jnp.asarray(np.random.default_rng(11716).integers(0, VOCAB, (2, 12)), jnp.int32)
-    made = {"qt": qwix.QtProvider, "odml": qwix.OdmlQatProvider}[provider]
-    # A QAT provider's jit off where Qwix finds a weight by its value; ODML's activation check off, Dew's ops
-    # being more than its converter's (the provider's own refusal of an op it does not convert).
-    options = {"disable_jit": True} if provider == "qt" else {"strict": False}
-    made = made([qwix.QtRule(**rule) for rule in rules], **options)
+    # Its jit off, where Qwix finds a weight by its value.
+    made = qwix.QtProvider([qwix.QtRule(**rule) for rule in rules], disable_jit=True)
     quantized = qwix.quantize_model(model, made)
     variables = gated(quantized.init(jax.random.key(0), ids), 11716)
 
-    def gradients(applied, **watched):
-        def loss(params):
-            out = applied({**variables, "params": params}, ids, **watched)
-            logits = out[0] if watched else out
-            return jnp.sum(jnp.square(logits.astype(jnp.float32)))
-        return [np.asarray(leaf) for leaf in jax.tree.leaves(jax.grad(loss)(variables["params"]))]
+    def loss(params):
+        return jnp.sum(jnp.square(quantized.apply({**variables, "params": params}, ids).astype(jnp.float32)))
 
-    leaves = (gradients(quantized.apply), gradients(quantized.apply, capture_intermediates=True,
-                                                    mutable=["intermediates"]), gradients(model.apply))
-    return leaves, made.get_unused_rules()
+    jax.grad(loss)(variables["params"])
+    return made.get_unused_rules()
 
 
 def test_a_bf16_merge_contracts_in_bf16_under_the_runs_precision():
@@ -547,7 +538,7 @@ def test_a_rule_over_a_merges_own_path_owns_its_matmuls_and_not_its_depth_mixtur
     negative control of the merge-matmuls case, row 11805: its path owns no depth mixture)."""
     rules = [{"module_path": r".*cross_pass_[^/]+", "weight_qtype": jnp.int8, "act_qtype": jnp.int8,
               "op_names": (op,)} for op in ("dot_general", "einsum")]
-    _, unused = qwix_owned("qt", rules, dataclasses.replace(MESSAGES, additive=False))
+    unused = qwix_unused(rules, dataclasses.replace(MESSAGES, additive=False))
     assert [tuple(rule.op_names) for rule in unused] == [("einsum",)]
 
 
@@ -640,21 +631,25 @@ def test_a_merge_is_its_formula(spec):
 
 
 @attending("reference")
-@pytest.mark.parametrize("form", ["attention", "hybrid", "depth", "one pass gaining messages"])
-@pytest.mark.parametrize("steps", [1, 2, 3])
+@pytest.mark.parametrize(("form", "steps"), [
+    *((form, 1) for form in ("attention", "hybrid", "depth", "one pass gaining messages")),
+    *((form, steps) for form in ("hybrid", "depth", "one pass gaining messages") for steps in (2, 3))])
 def test_at_its_gates_draw_a_loop_passing_messages_computes_the_decoder_it_repeats(form, steps):
     """A decoder whose block passes messages, its merges as drawn (gates at zero), computes the decoder
     without the loop: its logits and the gradient of every parameter the decoder holds, the merges'
     gradients apart, on par with the decoder's own in float64 (check 1), whether its layers attend, mix a
     hybrid's delta nets or read Kimi K3's depth residuals, one pass or more (two a later pass traced
-    alone, three a scan of them); at one pass bit for bit. A one-pass loop gaining messages
-    (`with_passes`) of more passes is the attention decoder's loop of them, which that case judges."""
+    alone, three a scan of them); at one pass bit for bit. At more passes the hybrid's block judges the
+    attention decoder's too: its attention layers hold the same merges (`cross_pass_q`, `_k`, `_v`,
+    `_mlp`) beside its delta nets'. A one-pass loop gaining messages (`with_passes`) of more passes is the
+    attention decoder's loop of them, which that case judges."""
     if form == "one pass gaining messages":
         # A loop of one pass, its step norm as `Loop` defaults it, gaining messages (`with_passes`).
         plain = decoder("attention")
         looped = dataclasses.replace(plain, loop=Loop(1, layers=(1, 4))).with_passes(steps, messages=MESSAGES)
         if steps > 1:
             assert looped.loop == decoder("attention", steps=steps).loop
+            assert looped.loop == decoder("hybrid", steps=steps).loop
             return
     else:
         plain, looped = decoder(form), decoder(form, steps=steps)

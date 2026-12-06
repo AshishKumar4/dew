@@ -83,8 +83,9 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
+- P0 findings. [15741]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- P1 findings. [15264]
+- P1 findings. [15264, 15743]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - Dew's CI, test cache and compile-ahead tests. [5670, 14356]
 - P2 findings. [15659, 15694]
