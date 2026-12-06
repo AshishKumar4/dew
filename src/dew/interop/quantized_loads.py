@@ -78,6 +78,10 @@ def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[We
     if unbound:
         raise ValueError(f"input scales {sorted(unbound)} bind no Linear; an unbound scale would "
                          "drop its QDQ")
+    if not sites:
+        # A source storing no input scale quantizes no input (Inkling 2's banks beside a ModelOpt codec,
+        # `codecs.with_expert_banks`): its model as it is.
+        return model, variables
     scheme = InputQuantization(codec.input_scale_dtype == 'float8_e4m3fn', codec.input_format,
                                tuple(sorted(('/'.join(path), kind) for path, (kind, _) in sites.items())))
     held = unflatten_dict({(*path, INPUT_SCALES[kind]): scale for path, (kind, scale) in sites.items()})

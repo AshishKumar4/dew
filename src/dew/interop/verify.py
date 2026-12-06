@@ -38,7 +38,7 @@ import math
 import multiprocessing.spawn
 import tempfile
 import warnings
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -50,12 +50,13 @@ import jax.numpy as jnp
 import numpy as np
 from flax import traverse_util as flax_traverse
 
-from dew import _records
+from dew import _lineage, _records
 from dew._code import whole_digest
 from dew._isolated import Isolated, prepared_script
 from dew.interop import codecs, decoder_config, decoder_parts, hf_decoders as decoders, parts, sources
 from dew.interop.decoder_families import ENTRIES
 from dew.interop.probe import BATCH, LENGTH, probe_ids
+from dew.interop.unread import Stored
 from dew.nn.blocks import padded_row
 from dew.nn.kernels import generation
 from dew.nn.kernels.options import owned_program
@@ -99,6 +100,13 @@ rounding on every draw, so the verdict is decided on its first, the second a dif
 cotangent; it sizes nothing."""
 
 _HEAD_DIM = 16
+_PROBE_TENSOR = 1 << 24
+"""The most entries one parameter of a probe's shrunken reference holds, read on its meta skeleton before it
+is built: `shrink` states every size it reads at most a few hundred (a table of `_VOCAB` rows, widths of a
+few `_HEAD_DIM`s, four experts), so a tensor past this keeps a size no field it reads states at the release's
+own (Qwen 4's n-gram table, 160 GB in float32 before `shrink` read it), which the probe refuses, naming it,
+rather than allocate. Its depth, which may stay whole, stacks no tensor."""
+
 _VOCAB = 256
 # Below LENGTH, so a window the reference applies and the convention does not
 # (or the reverse) shows in the probe's logits.
@@ -376,6 +384,10 @@ def shrink(hf_config: Mapping[str, object], source: ModelSource | None = None) -
               if key not in _PROBE_DROPPED and key != 'model_type' and key not in aliases}
     fields.update({key('hidden_size'): small_hidden, key('num_attention_heads'): small_heads,
                    key('intermediate_size'): 2 * small_hidden, key('vocab_size'): _VOCAB})
+    if isinstance(unpadded := hf_config.get('unpadded_vocab_size'), int):
+        # The rows a padded table's head computes (Inkling 2's) stay short of the table where they are: the
+        # source pads its stored rows up to `vocab_size` as it loads them.
+        fields['unpadded_vocab_size'] = _VOCAB - 2 if unpadded < sizes.stated('vocab_size') else _VOCAB
     if (depth := sizes.given('num_hidden_layers')) is not None:
         # The depth stays as stated, under the config's own key for it.
         fields[key('num_hidden_layers')] = depth
@@ -394,6 +406,11 @@ def shrink(hf_config: Mapping[str, object], source: ModelSource | None = None) -
     if 'first_k_dense_replace' in hf_config:
         fields['first_k_dense_replace'] = min(_records.integer(hf_config['first_k_dense_replace'],
                                                               'first_k_dense_replace'), 1)
+    if 'ngram_vocab_size_base' in hf_config:
+        # A per-layer n-gram table (Qwen 4's PLE: 10M rows a part, in 128 parts) at the vocabulary's size,
+        # in two parts: at its own, the probe's float32 reference held 160 GB before it ran.
+        fields.update({'ngram_vocab_size_base': _VOCAB, 'split_ngram_parts': 2,
+                       'make_ngram_vocab_size_divisible_by': 2})
     if key('num_key_value_heads') in hf_config:
         fields[key('num_key_value_heads')] = small_kv
     if isinstance(per_layer := hf_config.get('num_attention_heads_per_layer'), list):
@@ -437,6 +454,11 @@ def shrink(hf_config: Mapping[str, object], source: ModelSource | None = None) -
                        if name in hf_config})
     if isinstance(hf_config.get('original_max_position_embeddings'), int):
         fields['original_max_position_embeddings'] = _CONTEXT
+    for sliding, own in (('swa_head_dim', 'head_dim'), ('swa_num_attention_heads', 'num_attention_heads'),
+                         ('swa_num_key_value_heads', 'num_key_value_heads')):
+        # A sliding layer's size stated as its global one's (Inkling 2's) stays that size, shrunk with it.
+        if sliding in hf_config and key(own) in fields and hf_config[sliding] == hf_config.get(key(own)):
+            fields[sliding] = fields[key(own)]
     for key in ('pad_token_id', 'bos_token_id', 'eos_token_id'):
         value = hf_config.get(key)
         if isinstance(value, int):
@@ -511,10 +533,13 @@ class _Mismatch(ValueError):
 
 def _translate(hf_config: Mapping[str, object], convention: str,
                family: decoder_parts.DecoderFamily) -> tuple[decoder_parts.DecoderFields, set[str]]:
+    """`convention`'s reading of `hf_config` (the full config or the probe's shrunken one): a release of a
+    lineage under verification read as its candidate (`_lineage.read_as`), its reference the release's own
+    class."""
     # Another family's reader on a foreign config may trip on a field's
     # type or length as well as refuse it; all mean it does not read it.
     try:
-        return decoder_parts.translate_family_config(hf_config, family)
+        return decoder_parts.translate_family_config(_lineage.read_as(hf_config), family)
     except (KeyError, ValueError, TypeError, IndexError) as error:
         raise _Mismatch(f"its config does not read as {convention}'s ({error!r})") from error
 
@@ -784,6 +809,16 @@ abstractly once a process for a record: a census asks for each configuration's c
 order, and candidates of other types may state the same decoder."""
 
 
+def _read(tensors: Mapping[str, Stored], record: decoder_parts.DecoderFields,
+          family: decoder_parts.DecoderFamily, checkpoint: Path) -> Variables:
+    """The candidate's variables of the reference's saved `checkpoint`, as a load reads them: its tensors
+    through the family's tables and the constants the family derives beside them (Qwen4-Exp's n-gram token
+    map, `DecoderFamily.constants`)."""
+    variables = decoders.translate_weights(tensors, record, family)
+    derived = family.constants(checkpoint, record)
+    return {**variables, "constants": {**variables.get("constants", {}), **derived}} if derived else variables
+
+
 def _agreement(convention: str, family: decoder_parts.DecoderFamily, model: nn.Module,
                record: decoder_parts.DecoderFields, inert: set[str], name: str, source: _Source,
                checkpoint: Path, pad: int | None) -> int:
@@ -804,7 +839,7 @@ def _agreement(convention: str, family: decoder_parts.DecoderFamily, model: nn.M
     if unmapped:
         raise _Mismatch(f"the tensors {unmapped[:8]} have no {convention} path")
     try:
-        variables = decoders.translate_weights(tensors, record, family)
+        variables = _read(tensors, record, family, checkpoint)
         decoder_parts.check_decoder_tree(variables, model)
     except (KeyError, ValueError) as error:
         # A candidate's reading of tensors it does not hold disqualifies that candidate alone.
@@ -1044,7 +1079,15 @@ def _trained(source: _Source, assembly: parts.Assembly, family: decoder_parts.De
                         "zeroed, a training behavior Dew's decoder does not have")
     with tempfile.TemporaryDirectory() as folder:
         reference.save_pretrained(folder)
-        variables = decoders.translate_weights(sources.load_shards(Path(folder)), record, family)
+        _backward(source, family, record, name, Path(folder))
+
+
+def _backward(source: _Source, family: decoder_parts.DecoderFamily, record: decoder_parts.DecoderFields,
+              name: str, checkpoint: Path) -> None:
+    """Dew's float64 gradients over the reference's saved `checkpoint` against its float64 twin's within
+    its float32 rounding (`gradients_mapped`): no backward the forward does not show. `_Mismatch` names
+    what departs."""
+    variables = _read(sources.load_shards(checkpoint), record, family, checkpoint)
     departed = gradients_mapped(source, family, record, variables)
     if departed:
         raise _Mismatch(f"Dew's float64 gradients depart from {name}'s float64 twin's past {name}'s own "
@@ -1150,15 +1193,18 @@ def _record(key: str, verified: VerifiedMapping) -> None:
         (staging / 'mapping.json').write_text(json.dumps(record_fields(verified, VerifiedMapping)))
 
 
-def _verified(hf_config: Mapping[str, object], source: ModelSource) -> VerifiedMapping | Unmapped:
-    """The probe itself (`verify_mapping`)."""
+def _verified(hf_config: Mapping[str, object], source: ModelSource,
+              conventions: Sequence[tuple[str, decoder_parts.DecoderFamily]] = CONVENTIONS
+              ) -> VerifiedMapping | Unmapped:
+    """The probe itself (`verify_mapping`), over `conventions` (a lineage's one candidate family where
+    tools/lineage_reference.py verifies a release against it)."""
     model_type = source.model_type
     reasons: dict[str, str] = {}
     candidates = []
     # Remote code is admitted by its code alone (`parts`): a whole family's convention is checked on the
     # probe's eval forward, which another training forward, gradient or rotary past the probe's sizes
     # would pass.
-    for convention, family in () if source.remote is not None else CONVENTIONS:
+    for convention, family in () if source.remote is not None else conventions:
         try:
             _translate(hf_config, convention, family)
             candidates.append((convention, family))
@@ -1175,6 +1221,11 @@ def _verified(hf_config: Mapping[str, object], source: ModelSource) -> VerifiedM
                                "by") from error
         fields, raw_config, skeleton = _shallow_skeleton(source, shrunk)
         config, size, name = _reference_config(source, raw_config, skeleton)
+        unshrunk = [(path, tuple(tensor.shape)) for path, tensor in skeleton.named_parameters()
+                    if tensor.numel() > _PROBE_TENSOR]
+        if unshrunk:
+            raise _unavailable(model_type, f"{name} keeps {unshrunk[:3]} past the probe's {_PROBE_TENSOR} "
+                               "entries a tensor: a size its shrink reads no field of, at the release's own")
         # A candidate that builds another architecture is dismissed on its
         # parameter count before its own model is run.
         sized = []
@@ -1213,7 +1264,8 @@ def _verified(hf_config: Mapping[str, object], source: ModelSource) -> VerifiedM
             except Exception as error:
                 raise _unavailable(model_type, f"{name} does not run its shrunken config "
                                    f"({type(error).__name__}: {error})") from error
-            return _candidates(model_type, name, reasons, sized, probed, fields)
+            return _candidates(model_type, name, reasons, sized, probed, fields,
+                               assembled=conventions is CONVENTIONS)
 
 
 def _registered(source: ModelSource, config: PretrainedConfig) -> tuple[type, object] | None:
@@ -1228,9 +1280,10 @@ def _registered(source: ModelSource, config: PretrainedConfig) -> tuple[type, ob
 
 
 def _candidates(model_type: str, name: str, reasons: dict[str, str], sized: list, probed: _Source,
-                fields: Mapping[str, object]) -> VerifiedMapping | Unmapped:
-    """The probe's candidates against its reference and twin (`_verified`), parts first: the first whose
-    mapping tier 2's verdict holds, or `Unmapped` with every candidate's reason."""
+                fields: Mapping[str, object], *, assembled: bool = True) -> VerifiedMapping | Unmapped:
+    """The probe's candidates against its reference and twin (`_verified`), parts first where `assembled`
+    (not for a lineage's one family, whose gradients are held as an assembly's are, `_backward`): the first
+    whose mapping tier 2's verdict holds, or `Unmapped` with every candidate's reason."""
     reference = probed.reference
     # The row the source's table pads, nn.Embedding's notion (Gemma's scaled table is one); a lookup
     # of another kind has no padding_idx to pad by. The reference ran, so torch is installed.
@@ -1244,6 +1297,8 @@ def _candidates(model_type: str, name: str, reasons: dict[str, str], sized: list
         reference.save_pretrained(scratch)
         assembly = None
         try:
+            if not assembled:
+                raise parts.Ambiguous("a lineage verifies its one candidate family alone")
             assembly = parts.assemble(reference, _saved_names(Path(scratch)))
         except parts.Ambiguous as ambiguous:
             reasons[PARTS] = str(ambiguous)
@@ -1264,10 +1319,16 @@ def _candidates(model_type: str, name: str, reasons: dict[str, str], sized: list
                     if convention == PARTS:
                         assert assembly is not None
                         _trained(probed, assembly, family, record, name)
+                    elif not assembled:
+                        # A lineage's one candidate, recorded for every load of its releases: its backward
+                        # held too, as an assembly's is.
+                        _backward(probed, family, record, name, Path(scratch))
                 except _Mismatch as mismatch:
                     reasons[convention] = str(mismatch)
                     continue
                 return VerifiedMapping(model_type, convention, name, draws, tuple(sorted(inert)))
-    return Unmapped(model_type,
-                    {name: reasons[name] for name in (PARTS, *dict(CONVENTIONS)) if name in reasons},
+    # Every candidate's reason in the census's order, a lineage's one candidate (no convention of it) last.
+    order = (PARTS, *dict(CONVENTIONS))
+    ranked = sorted(reasons, key=lambda name: order.index(name) if name in order else len(order))
+    return Unmapped(model_type, {name: reasons[name] for name in ranked},
                     {**fields, 'model_type': model_type})
