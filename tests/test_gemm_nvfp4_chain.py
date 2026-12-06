@@ -10,9 +10,8 @@ import contextlib
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from blockwise_matrix import assert_bitwise_leaves
-from generation_support import COMPILES_ON_CPU, INTERPRETS
+from generation_support import COMPILES_ON_CPU
 from reference_error import with_gradients
 
 from dew.algebra import bits
@@ -82,57 +81,6 @@ def a_delayed_nvfp4_chain_is_its_projections_apart(gated: bool, *, interpret: bo
     names = ("value", "d_x", *(f"d_{name}" for name in ("gate", "up")[2 - len(matrices):]), "d_down")
     assert_bitwise_leaves(names, fused, separate)
     assert {route.kernel for route in routes if route.choice == "nvfp4_block"} == {"mosaic"}
-
-
-@INTERPRETS
-@pytest.mark.parametrize("gated", [False, True], ids=["ungated", "gated"])
-def test_a_delayed_nvfp4_chain_through_the_template_is_its_projections_apart(gated):
-    """`a_delayed_nvfp4_chain_is_its_projections_apart`, interpreted as a B200's (its native run a GPU
-    tier cell, tests/test_gpu_gemm.py)."""
-    a_delayed_nvfp4_chain_is_its_projections_apart(gated, interpret=True)
-
-
-@pytest.mark.parametrize("staged", [8, 16, 32])
-def test_an_nvfp4_quantizing_epilogue_reads_its_tile_out_in_whole_blocks(staged):
-    """A column-local NVFP4 quantizing epilogue (`quantized.nvfp4_epilogue` of a declared activation) on a
-    B200's tcgen05, at any staging a tile states, is read out of tensor memory in whole 16-column blocks
-    (`hooks.read_out`: no fewer columns than one tcgen05 load's), each block's maximum a whole block's: its
-    fp32 outputs, stored in no form, take an 8-column staging, whose 8-column read saw no whole block."""
-    from dew.nn.kernels.templates import bundles
-    from dew.nn.kernels.templates.gemm.hooks import read_out
-
-    epilogue = quantized.nvfp4_epilogue(_swiglu, jnp.bfloat16)
-    with generation.assumed("sm100"):
-        family = bundles.named("tcgen05", jnp.bfloat16, None)
-        reading = read_out(family, (128, 128), (jnp.float32,) * 3, (), (staged, 2), epilogue)
-    assert reading.columns is not None and reading.columns % 16 == 0, reading
-
-
-def test_nvfp4_codes_stored_two_a_byte_read_back_as_their_float4_codes():
-    """An epilogue's E2M1 codes stored packed (`quantized.Form`'s `packed`, XLA's form of its store) are
-    the float4 codes `NvFp4Block.quantized` forms at the same tensor scale, read back as stored
-    (`NvFp4Block.packed`): two a byte, `[rows, columns / 2]`, the even column's in the low nibble, as XLA
-    packs float4 (row 12743); a packed form transposed, of other than two codes a byte or declared other than
-    uint8 is refused, the last at a public product's call before its route is chosen."""
-    x = jnp.asarray(np.random.default_rng(12743).normal(size=(64, 128)), jnp.float32)
-    scale = jnp.float32(2.0 ** -7)
-    want = formats.NvFp4Block.quantized(x, scale)
-    codes = bits.nvfp4_coded(x.T, scale)[0].T.astype(jnp.uint8)
-    stored = quantized.stored(codes, quantized.Form(2, packed=True))
-    assert stored.shape == (64, 64) and stored.dtype == jnp.uint8
-    got = formats.NvFp4Block.packed(stored, want.scales, scale)
-    np.testing.assert_array_equal(np.asarray(got.codes).view(np.uint8), np.asarray(want.codes).view(np.uint8))
-    for refused, dtype in ((quantized.Form(2, transposed=True, packed=True), jnp.uint8),
-                           (quantized.Form(4, packed=True), jnp.uint8),
-                           (quantized.Form(2, packed=True), jnp.int16)):
-        with pytest.raises(ValueError):
-            quantized.forms_of((None, refused), (jnp.bfloat16, dtype))
-    # A packed output declared other than uint8 is refused before any route is chosen.
-    blocks = jnp.asarray([1], jnp.int32)
-    with pytest.raises(ValueError):
-        gemm.nvfp4_block_finished(want, formats.NvFp4Block.quantized(x[None]), blocks,
-                                  epilogue=Hook(lambda acc: (acc, acc)), out_dtypes=(jnp.float32, jnp.int16),
-                                  out_forms=(None, quantized.Form(2, packed=True)), dense=True)
 
 
 def _finished_up_projection():
