@@ -705,8 +705,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         if not candidate(ran, tile, target):
             return False
         family = pricing.family_of(tile, ran.arguments['tokens'].dtype, target)
-        launched = self._launch(ran, tile, target, registers=self.registers(ba, config, target),
-                                tailed=self.balanced(ba, config, target))
+        registers, plan = self._tail(ba, config, target)
+        launched = self._launch(ran, tile, target, registers=registers, tailed=plan is not None)
         launch = dataclasses.replace(launched, floor=tile.stages, most=tile.stages)
         return resources.plan([launch], family, target, programs=tile.programs) is not None
 
@@ -724,8 +724,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         launch at `config` runs (`_ran`)."""
         target = generation.gpu_target() if target is None else target
         ran, tile = self._ran(ba, config, target)
-        return self._launch(ran, tile, target, registers=self.registers(ba, config, target),
-                            tailed=self.balanced(ba, config, target))
+        # Its registers and its balanced tail one plan's (`_tail`), as its kernel states them (`_stated`).
+        registers, plan = self._tail(ba, config, target)
+        return self._launch(ran, tile, target, registers=registers, tailed=plan is not None)
 
     def _launch(self, ba, config: tiling.Tiles, target, *, registers: int | None,
                 tailed: bool) -> resources.Launch:
