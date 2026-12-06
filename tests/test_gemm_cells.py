@@ -25,12 +25,14 @@ def consumed(tile, *sides):
 
 
 def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[int, int], rows: int,
-                dtype=jnp.bfloat16, stored=None, precision=None, epilogue=None) -> grouped_matmul.GroupedCase:
+                dtype=jnp.bfloat16, stored=None, precision=None, epilogue=None,
+                promoted: bool = False) -> grouped_matmul.GroupedCase:
     """The `GroupedCase` of a dense product of `dtype` operands on `generation_name` making `made` of `matrix`
     `[in, out]` over `rows` tokens into `stored` (the receipts' own output dtype, `grouped_cells.STORED`,
     where None), its product declared at `precision` (the configured one where None), a forward's or an input
     gradient's output written through an `epilogue` stating those consumers (`grouped_cells.CONVERTED`,
-    `ADDED`), each fp32 side it adds the product's own extents, where given."""
+    `ADDED`), each fp32 side it adds the product's own extents, where given, and its call asking each step's
+    sums apart where `promoted` (`gmm_call`'s and `tgmm_call`'s)."""
     from dew.nn.kernels.templates.product import declared
 
     width_in, width_out = matrix
@@ -41,7 +43,7 @@ def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[in
     with generation.assumed(generation_name):
         if made == grouped_cells.Made.KERNEL_GRADIENT:
             call = grouped_matmul.tgmm_call(shaped((rows, width_in)), shaped((rows, width_out)), sizes,
-                                            out_dtype=stored, interpret=False, dense=True)
+                                            out_dtype=stored, interpret=False, dense=True, promoted=promoted)
         else:
             transposed = made == grouped_cells.Made.INPUT_GRADIENT
             tokens = shaped((rows, width_out if transposed else width_in))
@@ -55,7 +57,8 @@ def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[in
                           "hooks": Hooks(epilogue=StatedEpilogue(consumed, epilogue),
                                          epilogue_axes=(("rows", "columns"),) * len(sides))}
             call = grouped_matmul.gmm_call(tokens, shaped((1, width_in, width_out)), sizes, out_dtype=stored,
-                                           trans_rhs=transposed, interpret=False, dense=True, **stated)
+                                           trans_rhs=transposed, interpret=False, dense=True,
+                                           promoted=promoted, **stated)
         return grouped_matmul.grouped_case(*call, product=product, whole=True)
 
 
@@ -127,3 +130,18 @@ def test_an_epilogued_receipt_agreeing_with_its_kind_resolves_to_its_kinds_cell(
         if ratio > 1:
             case = _dense_case("sm90", forward, matrix, rows, epilogue=epilogue)
             assert (case.kind.matrix, case.kind.epilogued, case.cell) == (matrix, True, kind), case.kind
+
+
+def test_a_promoted_products_route_is_its_precisions_not_a_receipts():
+    """A bf16 product into fp32 whose call asks each step's partial added apart (promoted,
+    `templates.product.promoted`), on a GH200 at a matrix and rows whose kind its scoreboard declares XLA's
+    (M-NG-27's dense forward): its cell no declaration holds (`Kind.promoted`), so the template runs it
+    where it takes the call, XLA's dot summing as the tensor cores do; the same product unpromoted keeps its
+    declared XLA (row 15757)."""
+    forward, highest = grouped_cells.Made.FORWARD, jax.lax.Precision.HIGHEST
+    for matrix, rows in (((9216, 2560), 24576), ((4096, 2560), 12288)):
+        plain = _dense_case("sm90", forward, matrix, rows, stored=jnp.float32)
+        promoted = _dense_case("sm90", forward, matrix, rows, stored=jnp.float32, precision=highest,
+                               promoted=True)
+        assert (_route(plain), _route(promoted)) == ("xla", "mosaic"), matrix
+        assert promoted.kind.promoted and promoted.cell not in grouped_matmul.DECLARED, promoted.cell
