@@ -177,6 +177,24 @@ def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow
                 lowering_platforms=("cuda",))
 
 
+def test_a_gh200_sums_exactly_only_the_grouped_forms_its_ab_qualified():
+    """A GH200's launch sums a bf16 call's fp32 output exactly where its exactly summed walk prices no slower
+    (row 15359), on the forms its paired A/B qualified alone (GEMM-H52: a grouped call's one product into one
+    output). At that A/B's cell (six groups of 0, 70, 1, 129, 100 and 0 rows, 128 deep into 128 columns),
+    traced on this CPU, its plain call sums exactly, and the same call paired with a second matrix or beside
+    one sums as its tensor cores do: their walks, priced for the first output alone, were never qualified
+    (row 15493)."""
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    tokens, kernel, sizes = bf16((300, 128)), bf16((6, 128, 128)), jax.ShapeDtypeStruct((6,), jnp.int32)
+    summed = {}
+    with generation.assumed(generation.gpu_target("NVIDIA GH200 480GB")):
+        for form, extra in (("plain", {}), ("paired", {"paired": kernel}), ("beside", {"beside": (kernel,)})):
+            _, arguments, options = grouped_matmul.gmm_call(tokens, kernel, sizes, out_dtype="float32",
+                                                            trans_rhs=False, interpret=False, **extra)
+            summed[form] = grouped_matmul.MosaicGmm().bind(*arguments, **options).arguments["exact_sums"]
+    assert summed == {"plain": True, "paired": False, "beside": False}, summed
+
+
 def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
     """A dense float16 product through Dew's selector's portable arm (`gemm.gemm`, `grouped_matmul` chosen
     `xla`, on this CPU) stating an explicit dot algorithm multiplies by it, as XLA's own dot does, where a
