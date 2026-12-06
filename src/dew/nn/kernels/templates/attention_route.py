@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Literal, overload
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
 
 from dew import _facts
@@ -51,6 +52,7 @@ from dew.nn.kernels.templates.attention import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import configured_precision, float32_einsum, two_product
+from dew.nn.residuals import Residual
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates import attention_algebra as algebra
@@ -254,10 +256,12 @@ def _attending(config: _Config, query: jax.Array, key: jax.Array, value: jax.Arr
 
 def _attend_forward(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                     hooks: Hooks) -> tuple[jax.Array, Residuals]:
-    """The forward of a differentiated call, which keeps the residuals its backward reads."""
+    """The forward of a differentiated call, which keeps the residuals its backward reads, named
+    (`Residual.ATTENTION_KEPT`) so a remat policy saving them skips this forward's replay in the backward:
+    `H (4 Dv + 12)` bytes a token, its split sums fp32 (`Split`)."""
     out, peak, total, anchors, split = _forward(*config.narrowed(query, key, value), spans, hooks, config,
                                                 residuals=True)
-    return out, (peak, total, anchors, split)
+    return out, checkpoint_name((peak, total, anchors, split), Residual.ATTENTION_KEPT)
 
 
 @overload

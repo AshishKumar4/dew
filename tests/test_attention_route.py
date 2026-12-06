@@ -1006,3 +1006,32 @@ def test_a_b200_takes_cudnn_at_the_calls_it_timed_and_the_template_beside_them()
         beside = [taken(2, 2048, 2048, 8, 2, 64), taken(3, 257, 513, 8, 2, 64),
                   taken(2, 12288, 12288, 16, 4, 256, "own"), taken(1, 12288, 12288, 16, 4, 256, "cross")]
     assert timed == ["cudnn"] * 4 and beside == ["template"] * 4, (timed, beside)
+
+
+def test_a_differentiated_calls_residuals_are_what_a_policy_saving_their_name_keeps():
+    """A differentiated call's residuals, those its backward reads (its rows' maxima, denominators and anchor
+    keys and its split sums), carry `Residual.ATTENTION_KEPT` at the rule's own forward, so a remat policy
+    saving that name keeps them, its split sums among them (`[B, H, Q, Dv]` fp32), and the gradients under it
+    are the plain call's bit for bit."""
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+
+    from dew.nn.residuals import Residual
+
+    rows, tokens, heads, width = 1, 64, 2, 32
+    spans = template.spans(tokens, tokens, rows, causal=True)
+    draws = [jax.random.normal(jax.random.key(seed), (rows, tokens, heads, width), jnp.float32)
+             for seed in range(4)]
+    query, key, value, dout = (draw.astype(jnp.bfloat16) for draw in draws)
+
+    def attended(q, k, v):
+        return attention_route.attend(q, k, v, spans, template.Hooks(output=Hook(jnp.tanh)))
+
+    name = Residual.ATTENTION_KEPT
+    saving = jax.checkpoint(attended, policy=jax.checkpoint_policies.save_only_these_names(name))
+    held = [aval.shape for aval, source in saved_residuals(saving, query, key, value)
+            if isinstance(aval, ShapedArray) and str(name) in source]
+    grads = [jax.vjp(form, query, key, value)[1](dout) for form in (attended, saving)]
+    assert (rows, heads, tokens, width) in held and len(held) == 4, held
+    for kept_grad, plain_grad in zip(*grads, strict=True):
+        np.testing.assert_array_equal(np.asarray(kept_grad), np.asarray(plain_grad))
