@@ -1219,24 +1219,31 @@ def explore(threads: list[list[Event]], arrivals: dict[str, int], *, limit: int 
     observed = [_observed(program) for program in threads]
     seen: set = set()
     start = _State(len(threads))
-    stack: list = [(start, start.advance_local(threads, None))]
+    first = start.advance_local(threads, None)
+    stack: list = [(start, first, start.key())]
     completed = None
     while stack:
-        state, trace = stack.pop()
-        key = state.key()
+        state, trace, key = stack.pop()
         if key in seen:
             continue
         seen.add(key)
         if len(seen) > limit:
             raise Violation("bounds", f"more than {limit} states: the bounds are past the checker's", trace)
-        moves = list(state.moves(threads, arrivals, counts, awaited, trace))
-        if not moves:
+        moved = False
+        for made, checked, mover, advanced in state.moves(threads, arrivals, counts, trace):
+            moved = True
+            # A state explored already was checked as it was first made, alike (its check reads its own
+            # positions and barriers alone): neither checked again nor stacked, which its pop would skip.
+            made_key = made.key()
+            if made_key in seen:
+                continue
+            made.check(awaited, checked, mover)
+            stack.append((made, advanced, made_key))
+        if not moved:
             if not state.ended(threads):
                 raise Violation("deadlock", "no warpgroup can move and some has not ended", trace)
             state.whole(arrivals, observed, trace)
             completed = trace if completed is None else completed
-            continue
-        stack.extend(moves)
     _races(threads, _trace_list(completed), arrivals)
     return len(seen)
 
@@ -1379,7 +1386,10 @@ class _State:
             self.positions = tuple(positions)
         return trace
 
-    def moves(self, threads, arrivals, counts, awaited, trace) -> Iterator:
+    def moves(self, threads, arrivals, counts, trace) -> Iterator:
+        """Each state one move makes of this one, unchecked: the state, the trace to its move, which its check
+        reports (`check`), the thread that moved (None for a landing) and the trace past the local events it
+        then advances over (`advance_local`), which leave what `check` reads as it was."""
         for flight in sorted(self.flight):
             issuer, position, barrier = flight
             made = self.copy()
@@ -1390,8 +1400,7 @@ class _State:
                 made.arrive(barrier, arrivals, issuer, moved)
             elif barrier:
                 made.arrive(barrier, arrivals, issuer, moved, transaction=-1, count=False)
-            made.check(awaited, moved, None)
-            yield made, moved
+            yield made, moved, None, moved
         for thread, program in enumerate(threads):
             position = self.positions[thread]
             if position == len(program):
@@ -1400,9 +1409,7 @@ class _State:
             made = self.step(thread, program, arrivals, counts, moved)
             if made is not None:
                 made.positions = (*self.positions[:thread], position + 1, *self.positions[thread + 1:])
-                made.check(awaited, moved, thread)
-                moved = made.advance_local(threads, moved)
-                yield made, moved
+                yield made, moved, thread, made.advance_local(threads, moved)
 
     def step(self, thread, program, arrivals, counts, trace) -> "_State | None":
         event = program[self.positions[thread]]
