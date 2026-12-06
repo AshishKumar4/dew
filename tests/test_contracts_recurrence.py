@@ -719,6 +719,39 @@ def test_the_squashs_derivative_divides_its_direction_where_it_saturates(forms, 
         np.testing.assert_array_equal(np.asarray(found), np.full((4,), slope, dtype))
 
 
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+@pytest.mark.parametrize("scale", [4.0, 2.0 ** 60], ids=["ordinary", "saturated"])
+def test_the_squashs_float64_tangent_holds_its_derivative_as_dispatched(forms, scale):
+    """ATK's squash's float64 tangent and its transpose as dispatched (`tangents.tangent`, its generated
+    float64 form), under either policy, within the roundings of its chain and its truth's of the derivative
+    `dr / (1 + |r|)^2` computed apart in NumPy's float64 (three each), on ordinary draws and on draws where
+    `1 + |r|` rounds to `|r|`: a finite, nonzero wrong magnitude that range alone admits fails here."""
+    import dataclasses
+
+    from reference_error import assert_within_roundings
+
+    from dew.algebra import tangents
+    from dew.nn.kernels import generation
+
+    rng = np.random.default_rng(6731)
+    r = rng.uniform(-scale, scale, 256)
+    direction = rng.standard_normal(256)
+    truth = direction / (1.0 + np.abs(r)) ** 2
+    with (jax.enable_x64(new_val=True),
+          generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms))):
+        primals, along = jnp.asarray(r, jnp.float64), jnp.asarray(direction, jnp.float64)
+        value = preconditioned._squash(primals)
+
+        def emitted(moving):
+            found = tangents.tangent("squash", "elementwise", (primals,), (moving,), value)
+            return jax.tree.leaves(found)[0]
+
+        formed = emitted(along)
+        (transposed,) = jax.linear_transpose(emitted, along)(along)
+    for found in (formed, transposed):
+        assert_within_roundings(found, truth, roundings=6, dtype=np.float64)
+
+
 @pytest.mark.parametrize("seam", ("prefix", "momentum walk", "scaled ratio", "layer norm"))
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):
