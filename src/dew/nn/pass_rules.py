@@ -56,13 +56,17 @@ class Matrix(PassRule):
 
     def entered(self, injected: jax.Array, state: jax.Array, theta: jax.Array,
                 params: Mapping[str, jax.Array]) -> jax.Array:
-        from .precision import float32_dot_general
+        from .precision import at_least_fp32, float32_dot_general
 
         moved = state - injected
-        # Contracted as a flax layer's product is (`float32_dot_general`): a CPU's float32 sums wide.
-        mixed = float32_dot_general(moved, params["delta"].astype(state.dtype),
+        wide = at_least_fp32(state.dtype)
+        # Δ read at its storage's precision, its product formed there and cast to the state's dtype once: a
+        # Δ a narrow stream does not hold (a float16 state's 1e5, which float32 storage holds) never reads
+        # infinite, which the empty block's zero difference turned to NaN. Contracted as a flax layer's
+        # product is (`float32_dot_general`): a CPU's float32 sums wide.
+        mixed = float32_dot_general(moved.astype(wide), params["delta"].astype(wide),
                                     (((moved.ndim - 1,), (0,)), ((), ())))
-        return injected + theta_moved(theta, moved) + mixed
+        return injected + theta_moved(theta, moved) + mixed.astype(state.dtype)
 
 
 def theta_moved(theta: jax.Array, moved: jax.Array) -> jax.Array:
