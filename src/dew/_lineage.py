@@ -186,11 +186,10 @@ def admitted(config: Mapping[str, object], repo: str | None = None) -> Lineage |
     raise unverified(model_type, aliases()[model_type], repo)
 
 
-def names_code(config: object) -> bool:
+def names_code(config: Mapping[str, object]) -> bool:
     """Whether `config` or any section of it names code of its own (`auto_map`)."""
-    if not isinstance(config, Mapping):
-        return False
-    return "auto_map" in config or any(names_code(section) for section in config.values())
+    return "auto_map" in config or any(names_code(section) for section in config.values()
+                                       if isinstance(section, Mapping))
 
 
 def unread(config: Mapping[str, object]) -> frozenset[str]:
