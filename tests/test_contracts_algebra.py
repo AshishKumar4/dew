@@ -230,6 +230,26 @@ def test_a_derived_tangent_runs_on_an_explicitly_sharded_operand():
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(other))
 
 
+def test_a_derived_tangent_runs_in_a_shard_map_that_checks_varying_axes():
+    """A derived tangent's form inside a `shard_map` that checks its values' varying axes (its default): the
+    logistic's, whose form subtracts its value from a literal one, a constant varying along no axis beside a
+    value varying along the map's: its gradient the same bits as unmapped, the form's operands cast to vary
+    alike before each operation binds, as JAX's own operations cast them (`_generated.bound`)."""
+    from jax.sharding import Mesh, PartitionSpec
+
+    from dew.nn import activations
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",))
+    x = jnp.linspace(-4.0, 4.0, 16, dtype=jnp.float32)
+
+    def slope(x):
+        return jax.grad(lambda x: activations.logistic(x).sum())(x)
+
+    mapped = jax.shard_map(slope, mesh=mesh, in_specs=PartitionSpec("data"), out_specs=PartitionSpec("data"),
+                           check_vma=True)
+    np.testing.assert_array_equal(np.asarray(jax.jit(mapped)(x)), np.asarray(jax.jit(slope)(x)))
+
+
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float8_e4m3fn])
 def test_a_narrow_floats_derived_tangent_works_in_float32_and_rounds_once(dtype):
     """A derived tangent of a float its forms are not generated for (`tangent_cases.FLOATS`): worked in
