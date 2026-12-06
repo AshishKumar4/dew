@@ -110,7 +110,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - P0 findings. [15335]
 - dew-ops: the land queue, the GPU fleet and its tier. [15400, 15403, 15404, 15406, 15719]
-- P1 findings. [15343, 15346, 15436]
+- P1 findings. [15343, 15346, 15436, 15782]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15628, 15633]
 - P2 findings. [15773]
 - P3 findings. [6421, 11756]
