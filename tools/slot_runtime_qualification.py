@@ -280,6 +280,9 @@ class ObservedScoring:
     def compile(self, variables):
         return self.task.compile(variables)
 
+    def compile_passes(self, variables, passes):
+        return self.task.compile_passes(variables, passes)
+
     def forward(self, variables, rows):
         self.batch_rows.append(len(rows))
         return self.task.forward(variables, rows)
