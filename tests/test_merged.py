@@ -14,7 +14,7 @@ import pytest
 from attention_oracle import plain_merged
 from generation_support import COMPILES_ON_CPU
 from kernel_compile import compile_kernels
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, assert_computes_the_oracle
 
 from dew.algebra import windows
 from dew.nn import programs
@@ -22,6 +22,7 @@ from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
     attention as template,
     attention_algebra as algebra,
+    cost,
     emission,
     emitted,
     merged,
@@ -263,12 +264,12 @@ def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
     (`merged.MOSAIC_SLOWER`, an A100's and a GH200's) merge on Pallas Triton's launch, as their compiled
     executables carry it: a plain merge, and a finished one with a resumed state (`Initial`, the form row
     11857's GPU run found Pallas Triton refusing), each unhooked as the measured one was, a held config's pin
-    moving none (it flipped the lowering unseen), and a hooked one named Triton
-    (`generation.chosen(merge=...)`). Mosaic serves there a hooked merge (a sigmoid output hook) and one
-    named Mosaic, as its executable carries its kernel; Pallas Triton lowers no Mosaic GPU primitive rule's
-    `platform_index`. A merge named Mosaic as it traces lowers on it past the block that names it (row
-    13170). Each generation's Triton compiles, and the Hopper's hooked and named Mosaic ones, a case of its
-    own (`where`: together 189 s, the two Mosaic compiles 161 s, row 12698)."""
+    moving none (it flipped the lowering unseen), and a hooked one (a sigmoid output hook), whose Triton merge
+    measured faster too (M-NA-42b, row 15443). Mosaic serves there a merge named Mosaic, hooked or not
+    (`generation.chosen(merge=...)`), as its executable carries its kernel; Pallas Triton lowers no Mosaic
+    GPU primitive rule's `platform_index`. A merge named Mosaic as it traces lowers on it past the block that
+    names it (row 13170). Each generation's Triton compiles, and the Hopper's hooked and named Mosaic ones, a
+    case of its own (`where`: together 189 s, the two Mosaic compiles 161 s, row 12698)."""
     from fla_gdn_support import KernelCase
     from jax._src.pallas.mosaic_gpu import core as plgpu_core, lowering as mosaic_lowering
     from jax.extend import core as jcore
@@ -304,14 +305,17 @@ def test_a_padded_merge_lowers_on_triton_where_mosaic_measured_slower(where):
                 records = compile_kernels([
                     KernelCase("plain", lambda: (plain, (padded, stacked))),
                     KernelCase("resumed", lambda: (resumed, (*small, init_m, init_m, init_acc)))], where)
-            with generation.chosen(merge="triton"):
-                records += compile_kernels([KernelCase("hooked", lambda: (hooked, small))], where)
+            records += compile_kernels([KernelCase("hooked", lambda: (hooked, small))], where)
         for record in records:
             assert "error" not in record and sorted(record["thunks"]) == ["merged_padded"], record
         return
     with generation.assumed("sm90"):
         if where == "hooked":
-            records = compile_mosaic_kernels([KernelCase("hooked", lambda: (hooked, small))], "sm90")
+            def named_hooked(p, s):
+                with generation.chosen(merge="mosaic"):
+                    return hooked(p, s)
+
+            records = compile_mosaic_kernels([KernelCase("hooked", lambda: (named_hooked, small))], "sm90")
         else:
             def named(p, s):
                 # Named as it traces, inside the jitted body: its lowering, past the block, takes it.
@@ -500,6 +504,40 @@ def _mosaic_expected_bytes(*, rows: int, slices: int, width: int, read_width: in
     read_cols = min(width, read_width)
     return float(rows * ((3 * slices * read_cols + width) * itemsize
                          + (blocks * 3 * slices + 1) * 2 * itemsize))
+
+
+def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
+    """A GH200's merge of one row's 64 channels over 16 slices against 8 (M-NA-20-gh200's, 3.84 and 7.10
+    us): its waited path grows by its slots' at the GH200's own in-kernel step (`_triton_slot_steps`, three
+    steps a slot, `GpuTarget.kernel_step_seconds`: M-FS-114's, no longer the H100's it borrowed), priced
+    beside its copies' path, never dropped (Train 1493's review: with no step of its own the GH200 priced
+    its merge's slots by none); a chunk's padded slots priced as its others."""
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    assert target.kernel_step_seconds is not None
+
+    def waited(slices: int) -> float:
+        padded = jax.ShapeDtypeStruct((1, slices, 1, 1, 64), jnp.float32)
+        stacked = jax.ShapeDtypeStruct((2, 1, 1, slices, 1), jnp.float32)
+        # The Pallas Triton merge, whose launches the receipt timed, whatever the selector takes.
+        with generation.chosen(merge="triton"):
+            return cost.chained(merged.launch_work(SPECS["fold"], padded, stacked, 1, 64, target), target)
+
+    # Eight slots more, each a step of each of its three passes (`means.merged_state_chunked`'s joining,
+    # placing and summing), each step the GH200's at the values a thread of the block its plan takes (one
+    # row's 64 channels over eight-slot chunks at 16 channels a program: one a thread, `_triton_slot_factor`,
+    # M-NA-133's 12.2 against 17.4 us at four).
+    block, *_ = merged._planned_block(algebra.units_of(SPECS["fold"]),
+                                      jax.ShapeDtypeStruct((1, 16, 1, 1, 64), jnp.float32),
+                                      jax.ShapeDtypeStruct((2, 1, 1, 16, 1), jnp.float32), 1, 64, target,
+                                      merge="triton")
+    held = block * windows.chunk_width(16) / merged.TRITON_THREADS
+    step = target.kernel_step_seconds * (held / 4 if held >= 4 else (held / 4) ** 0.27)
+    eight = np.float64(8 * 3 * step)
+    assert_computes_the_oracle(np.float64(waited(16) - waited(8)), eight, "eight slots' steps", roundings=8)
+    # Nine slices fill whole chunks (`windows.chunk_width`'s), their padded slots priced as the others: the
+    # same slot-bound wait as the slots those chunks hold.
+    width = windows.chunk_width(9)
+    assert waited(9) == waited(-(-9 // width) * width)
 
 
 def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_span():

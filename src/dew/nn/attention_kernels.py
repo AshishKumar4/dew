@@ -213,6 +213,16 @@ class AttentionCase:
     def launched(self) -> tuple[int, int, int]:
         """The rows, query heads and key heads one device's launch takes (`launch`, else the call's)."""
         return (self.rows, self.heads, self.kv_heads) if self.launch is None else self.launch
+
+    @property
+    def packed(self) -> bool:
+        """Whether cuDNN runs the call's documents as its packed sequences (`cudnn_packs`): its own, bounded,
+        nothing else hiding keys; a call of another sequence's documents or of unbounded ones it takes as
+        their mask."""
+        return self.documents is not None and cudnn_packs(
+            self.documents == 'own', self.max_segments is not None,
+            self.mask or self.bias or self.lengths or self.starts)
+
     quantized: str | None = None
     """Where a quantized model's rule owns the call's products and quantizes them
     (`attention_quantized.owner`; an adapter's or an input quantizer's interception owns its projections
@@ -273,12 +283,15 @@ class CallKind(NamedTuple):
     and whether it lies within the shapes its kind's receipts timed (`measured`, `MEASURED`), a call outside
     them a cell none declares; and the head widths its cell parts them to (`widths`), where they measured
     different routes at different widths (an RTX PRO 6000's 16-bit forward: cuDNN's fastest at 128 wide,
-    FlashAttention-2's at 64 and 256), its receipts' own widths, else None."""
+    FlashAttention-2's at 64 and 256), its receipts' own widths, else None; and whether its cell is a step
+    over a key cache its receipts timed apart (`cache`: a query a row over key lengths the attention
+    selector serves, its query heads too many for the folded decode, `decodes`), a part of its kind's."""
 
     dtype: np.dtype
     decode: bool = False
     measured: bool = True
     widths: tuple[int, ...] | None = None
+    cache: bool = False
 
     @classmethod
     def of(cls, dtype, *, decode: bool = False) -> "CallKind":
@@ -417,9 +430,7 @@ CUDNN_SUPPORTS = (
     _Need('sinks', lambda case: not case.sinks, "the call has attention sinks", row=INHERENT),
     _Need('bidirectional_window', lambda case: case.window is None or case.causal or case.aligned,
                 "cuDNN keeps a window behind the query only", row=INHERENT),
-    _Need('documents', lambda case: case.documents is None or case.aligned or cudnn_packs(
-                case.documents == 'own', case.max_segments is not None,
-                case.mask or case.bias or case.lengths or case.starts),
+    _Need('documents', lambda case: case.documents is None or case.aligned or case.packed,
                 "cuDNN takes packed documents as its packed sequences only where they are a call's own, "
                 "bounded, beside nothing else hiding keys, on sm90 or later (`cudnn_packs`); "
                 "otherwise only as their mask, a dense bias that costs more than the xla kernel's mask "
@@ -755,10 +766,11 @@ class Timed:
     `causal` or full (any of each where None), windowed where `windows`, else no window; and its calls of
     packed documents `documents`: these same calls (True), none (False), or the calls those receipts timed
     (a `Timed` of their own); where a receipt timed one call alone, its `rows`, query and key `heads` and
-    `dtypes` exactly (any where None)."""
+    `dtypes` exactly (any where None). A receipt that names each call it timed states them as its `cells`
+    alone, no range beside them."""
 
-    shortest: int
-    longest: int
+    shortest: int | None = None
+    longest: int | None = None
     widths: tuple[int, ...] | None = None
     groups: tuple[int, ...] | None = None
     causal: bool | None = None
@@ -769,6 +781,17 @@ class Timed:
     dtypes: tuple[str, ...] | None = None
     pairs: tuple[tuple[int, int], ...] | None = None
     """The (rows, tokens) pairs a sweep timed, queries and keys alike, exactly where given."""
+    cells: tuple[tuple[int, int, int, int, int, int], ...] | None = None
+    """The (rows, queries, keys, query heads, key heads, width) calls a receipt timed, exactly where given:
+    a call at any other shape, each axis within the receipt's ranges, none timed. A step over a key cache's
+    as the selector reads it, its query heads grouped as positions over its key heads
+    (`decode_geometry.grouped_query`)."""
+    lengths: bool | None = None
+    """Whether its calls carried key lengths (a step over a key cache's, the grouped call keeping them alone),
+    any where None: a call of the same shape without them runs another of the kernel's programs."""
+    packed: bool | None = None
+    """Whether its calls' documents ran as cuDNN's packed sequences (`AttentionCase.packed`), any where None:
+    a call of documents cuDNN takes as their mask (another sequence's, aligned) runs a dense bias none timed."""
 
     def holds(self, case: AttentionCase) -> bool:
         """Whether `case` lies within these calls: none holds a separable bias
@@ -781,7 +804,8 @@ class Timed:
         # A receipt timed one device's launch: a call on a mesh at the rows and heads each device takes
         # (`AttentionCase.launched`), not the call's whole (train 1345's F5).
         rows, heads, kv_heads = case.launched
-        return (self.shortest <= min(case.queries, case.keys) and max(case.queries, case.keys) <= self.longest
+        return ((self.shortest is None or self.shortest <= min(case.queries, case.keys))
+                and (self.longest is None or max(case.queries, case.keys) <= self.longest)
                 and (self.widths is None or case.head_dim in self.widths)
                 and (self.groups is None or heads // kv_heads in self.groups)
                 and (self.causal is None or case.causal == self.causal)
@@ -791,7 +815,11 @@ class Timed:
                 and (self.heads is None or (heads, kv_heads) in self.heads)
                 and (self.dtypes is None or case.dtype.name in self.dtypes)
                 and (self.pairs is None
-                     or (case.queries == case.keys and (rows, case.queries) in self.pairs)))
+                     or (case.queries == case.keys and (rows, case.queries) in self.pairs))
+                and (self.cells is None
+                     or (rows, case.queries, case.keys, heads, kv_heads, case.head_dim) in self.cells)
+                and (self.lengths is None or case.lengths == self.lengths)
+                and (self.packed is None or case.packed == self.packed))
 
 
 FLASH_BACKWARD = (
@@ -859,8 +887,41 @@ _M_NA_44 = Timed(1024, 32768, (64, 128), (4,), windows=False, documents=False, h
 """M-NA-44's sweep, its A100's and its GH200's exactly: its six (rows, tokens) pairs, widths 64 and 128,
 32/8, causal and full."""
 _FP32_STEPS = Timed(0, 1024)
-_B200 = Timed(256, 32768, (64, 128, 256), (4,), causal=True, windows=False,
-              documents=Timed(12288, 12288, (256,), (4,), causal=True, windows=False))
+_B200_GRID = tuple((rows, tokens, tokens, heads, kv_heads, width)
+                   for rows, tokens in ((64, 256), (32, 512), (16, 1024), (8, 2048), (1, 32768))
+                   for heads, kv_heads in ((8, 2), (16, 4), (32, 8)) for width in (64, 128, 256))
+"""ET-GRID2-b200's calls from 256 tokens: 64 x 256 to 1 x 32768 at query heads 8/2, 16/4 and 32/8 and widths
+64, 128 and 256, each pair of rows and tokens at every heads and width."""
+_B200_MODELS = ((1, 12288, 12288, 16, 4, 256), (2, 4096, 4096, 16, 4, 256), (2, 4096, 4096, 32, 8, 128),
+                (1, 16384, 16384, 32, 8, 128))
+"""ET-CUDNNROWS-b200's calls timed forward and training alike, as a cell declares both: Qwen3.5-4B's full
+attention at 1 x 12288 and 2 x 4096, Qwen3-8B's at 2 x 4096 and 1 x 16384 (its training et4839d's: 5.941
+against the template's 11.202 ms). Qwen3.5-0.8B's 4 x 4096, its forward alone timed, is none."""
+_B200 = Timed(causal=True, windows=False,
+              documents=Timed(causal=True, windows=False, dtypes=("bfloat16",), packed=True,
+                              cells=((1, 12288, 12288, 16, 4, 256), (4, 12288, 12288, 16, 4, 256))),
+              dtypes=("bfloat16",), cells=_B200_GRID + _B200_MODELS)
+"""A B200's timed calls, bf16, causal and unwindowed, each at its own shape (`Timed.cells`): ET-GRID2-b200's
+(`_B200_GRID`) and ET-CUDNNROWS-b200's (`_B200_MODELS`), its packed documents ET-PACKED-b200's, Qwen3.5-4B's
+16/4 at width 256 over 12288 tokens a row, one row and four. A call at any other shape, heads or dtype none
+timed (row 15441)."""
+_CACHE_CELLS = ((1, 4096, 64), (1, 4096, 128), (1, 32768, 64), (1, 32768, 128), (8, 4096, 64), (8, 4096, 128))
+"""The cells of M-NA-119b's and M-NA-38's steps over a full bf16 key cache where cuDNN's whole call measured
+more than 15% faster than the default route's on every GPU timed (bible §6): one and eight rows over 4096
+keys, one row over 32768, widths 64 and 128."""
+
+
+def _cache_steps(*cells: tuple[int, int, int]) -> Timed:
+    """A step over a full key cache at `cells` (rows, keys, width): one bf16 query a row over its key lengths,
+    32 query heads over 8, no causality, window or documents, as M-NA-119b and M-NA-38 timed them, read as the
+    selector reads it, its query heads four positions over its 8 key heads (`Timed.cells`). A call of that
+    shape without key lengths (a cross-attention of four queries) is none of them (`Timed.lengths`)."""
+    return Timed(causal=False, windows=False, documents=False, dtypes=("bfloat16",), lengths=True,
+                 cells=tuple((rows, 4, keys, 8, 8, width) for rows, keys, width in cells))
+
+
+_CACHE_KIND = CallKind.of(jnp.bfloat16)._replace(cache=True)
+"""A bf16 step over a key cache, its cells its receipts' (`CallKind.cache`)."""
 _G4_FLASH = Timed(4096, 8192, (64, 256), (4,), windows=False, documents=False, heads=((32, 8),),
                   dtypes=("bfloat16",), pairs=((1, 4096), (2, 8192)))
 """M-NA-39b-g4's grid at widths 64 and 256, an RTX PRO 6000's exactly: 1 x 4096 and 2 x 8192, 32 query
@@ -913,6 +974,28 @@ RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
         "1.64 times), its backward does not (dK's RMS 1.74 to 1.78 times the reference's error, causal dV's "
         "1.537, past 1.5; M-NA-44-a100-s4096), so a differentiated call trains on the template, 1.59 to "
         "2.39 times FlashAttention's time (row 13288)")),
+    ('sm80', _CACHE_KIND): Receipt(_cache_steps(*_CACHE_CELLS), CUDNN_INFERENCE, (
+        "cuDNN's whole call measured faster than the default route (the attention template's split walk and "
+        "merge) on an A100 at every step over a full bf16 key cache timed but two, 32 query heads over 8, "
+        "check 1 over 8 draws for every arm, five CUPTI turns (M-NA-119b-a100 at d53cf0504): template "
+        "against cuDNN, us, one row over 4096 keys 35.17 against 17.31 at width 64 and 44.38 against 25.06 "
+        "at 128, over 32768 102.82 against 67.01 and 175.36 against 130.69, eight rows over 4096 97.60 "
+        "against 68.58 and 181.79 against 107.78 (1.34 to 2.03 times); at eight rows over 32768 the template "
+        "within 3.3% at width 128 (875.71 against 848.00) and 11.6% at 64, left to it (bible §6)")),
+    ('sm90', _CACHE_KIND): Receipt(_cache_steps(*_CACHE_CELLS, (8, 32768, 64)), CUDNN_INFERENCE, (
+        "cuDNN's whole call measured faster than the default route on an H100 at every step over a full bf16 "
+        "key cache timed but one, 32 query heads over 8 (M-NA-119b-gh200 at d53cf0504): template against "
+        "cuDNN, us, one row over 4096 keys 20.22 against 9.66 at width 64 and 23.17 against 11.52 at 128, "
+        "over 32768 52.74 against 26.21 and 84.93 against 44.74, eight rows over 4096 42.53 against 26.43 "
+        "and 57.47 against 45.79, over 32768 at width 64 220.32 against 149.47 (1.26 to 2.09 times); at "
+        "eight rows over 32768 at width 128 within 13.2% (329.25 against 290.95), left to the template")),
+    ('sm120', _CACHE_KIND): Receipt(_cache_steps(*_CACHE_CELLS), CUDNN_INFERENCE, (
+        "cuDNN's whole call measured faster than the default route on an RTX PRO 6000 at every step over a "
+        "full bf16 key cache timed but two, 32 query heads over 8, check 1 over 8 draws for every arm "
+        "(M-NA-38-g4 at 3a0aa0967c): template against cuDNN, us, one row over 4096 keys 19.7 against 7.3 at "
+        "width 64 and 31.2 against 10.8 at 128, over 32768 50.5 against 16.5 and 76.3 against 35.8, eight "
+        "rows over 4096 36.2 against 16.5 and 57.0 against 39.2 (1.45 to 3.06 times); at eight rows over "
+        "32768 within 5.7% at width 64 and 2.5% at 128, left to the template")),
     ('sm80', CallKind.of(jnp.float32)): Receipt(_FP32_STEPS, XLA, (
         "jax.nn's xla attention measured faster than the template's fp32 route on an A100 at Qwen3-8B's "
         "widths (32/8 heads x 128, CUPTI medians, one warm process, W76-a100, M-ET-28): a training step's "
@@ -978,7 +1061,11 @@ and 256 wide (its time 0.512 to 0.873 of the template's), cuDNN's at 128 (its me
 FlashAttention-2's, 2.2 to 2.5% less); every reference's training fails check 1, does not compile or plans
 past 40 GiB at every cell run, the template's holds it, so a differentiated call trains on the template
 ('flash_inference', 'cudnn_inference'), its training's qualified timing at 64 and 128 wide, by default at
-256, where no arm's training holds a qualified timing."""
+256, where no arm's training holds a qualified timing.
+On an A100, an H100 and an RTX PRO 6000 a bf16 step over a full key cache's, a query a row, 32 query heads
+over 8 (`CallKind.cache`): cuDNN's whole call infers where it measured more than 15% faster than the default
+route (`_CACHE_CELLS`; M-NA-119b, M-NA-38), the template where it measured within 15% (a step A/B of a whole
+model decides those, bible §6) and wherever none timed."""
 
 DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIPTS.items()}
 """Attention's declared cells (bible §4; `Op.declared`), by (device generation, kind of call)
@@ -992,7 +1079,7 @@ def _parts(receipts: Mapping[tuple[str | None, CallKind], Receipt]
     the cell it declares."""
     parts: dict[tuple[str | None, CallKind], tuple[tuple[CallKind, Timed], ...]] = {}
     for (where, kind), receipt in receipts.items():
-        base = (where, kind._replace(widths=None))
+        base = (where, kind._replace(widths=None, cache=False))
         parts[base] = (*parts.get(base, ()), (kind, receipt.timed))
     return parts
 

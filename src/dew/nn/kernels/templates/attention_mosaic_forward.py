@@ -24,12 +24,12 @@ fold's reach, and its overflowed rows again shifting under headroom). Its legali
 import dataclasses
 import functools
 from collections.abc import Callable, Sequence
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
-from jax._src.interpreters import partial_eval
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.float_bits import TWO_FACTOR_REACH
 from dew.nn.kernels import generation, launches, targets
@@ -39,6 +39,7 @@ from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_mosaic_deferred as deferred,
     attention_mosaic_launch as mosaic_launch,
+    attention_settled as settled,
     mosaic,
     operands,
     outputs,
@@ -104,7 +105,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     transposed_swizzles,
     value_columns,
 )
-from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters
+from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters, staged_prologue
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Side
 from dew.nn.kernels.templates.rings import Ref
@@ -236,25 +237,96 @@ def logits_ahead(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, *
     return columns <= (tmem_columns or 0)
 
 
+def pairs_turns(family: mosaic.Family, tiles: Tiles) -> bool:
+    """Whether a launch's two consumers take their turns on the tensor cores in pairs of barriers
+    (`Family.meeting`, `_PingPong`): by default, unless its pin says not (`Tiles.turns`), on a family whose
+    producer loads every step (`Family.takes_pingpong`). A walk that defers its weighted values takes them so
+    (FlashAttention 3's warp-scheduler barriers: on named barriers at parity with the deferring walk alone,
+    0.998-1.047x a GH200's d128 forward's, M-NA-126); another takes its turns at the pair's first
+    (`Family.turn`)."""
+    return tiles.turns is not False and tiles.consumers == 2 and family.takes_pingpong
+
+
+class _PingPong(NamedTuple):
+    """A deferring walk's turns on the tensor cores (`pairs_turns`, FlashAttention 3's warp-scheduler
+    barriers): a consumer takes its turn at its own barrier, which its arrival and its partner's open
+    (`take`), before it issues a step's products, and opens its partner's after issuing them (`give`), so the
+    two issue in turn and each one's softmax runs under the other's products; a step it passes
+    (`Family.walk_own`'s) takes and gives its turn alike (`passed`). Consumer 1 opens consumer 0's first
+    turn before the walk (`start`), and consumer 0 takes the turn past its last after it (`end`): every phase
+    of both barriers is whole at a walk's end, a persistent launch's tile's too. On a GPU the barriers are
+    named hardware ones (`plgpu.CtaBarrier`, `named`: a turn one BAR.SYNC, a hand-off one BAR.ARRIVE, as
+    FlashAttention 3's `warp_scheduler_barrier_sync`/`_arrive`), where shared-memory barriers took a phase
+    load, a fence, an atomic arrival and a polling loop each (M-NG-97); interpreted, shared ones (`meeting`).
+    """
+
+    family: mosaic.Family
+    barriers: Any
+    consumer: jax.Array | int
+    named: bool
+
+    def _taken(self, at) -> None:
+        if self.named:
+            plgpu.barrier_arrive_and_wait(self.barriers.at[at])
+        else:
+            self.family.turn(self.barriers.at[at], 2)
+
+    def _given(self, at) -> None:
+        if self.named:
+            plgpu.barrier_arrive(self.barriers.at[at])
+        else:
+            self.family.turn(self.barriers.at[at], 2, wait=False)
+
+    def take(self) -> None:
+        self._taken(self.consumer)
+
+    def give(self) -> None:
+        self._given(1 - self.consumer)
+
+    def passed(self) -> None:
+        self.take()
+        self.give()
+
+    def start(self) -> None:
+        pl.when(self.consumer == 1)(lambda: self._given(0))
+
+    def end(self) -> None:
+        pl.when(self.consumer == 0)(lambda: self._taken(0))
+
+
+def turn_barriers(family: mosaic.Family, tiles: Tiles, *, deferred: bool, interpret: bool):
+    """A launch's consumers' turns' allocation: two named hardware barriers of the pair where a `deferred`
+    walk takes its turns in pairs (`pairs_turns`, `_PingPong`), whose turns arrive and wait in one
+    instruction; two shared ones where it is interpreted or another walk's turns arrive and wait apart
+    (`Family.meeting`, `Family.turn`'s `arrive`/`wait`: a named barrier has no wait of its own); else the
+    family's one (`Family.schedule`)."""
+    if not pairs_turns(family, tiles):
+        return family.schedule(tiles.consumers)
+    if interpret or not deferred:
+        return family.meeting(tiles.consumers)
+    return plgpu.CtaBarrier(num_arrivals=2, num_barriers=2)
+
+
 def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_width: int, dtype,
                          residuals: bool, stages: int, *, peaks: bool = False, out_dtype=None,
                          page: int | None = None, certified: bool = False, codes=None, parts: int = 1,
                          interpret: bool = False, params: tuple = (), in_key: bool = False,
-                         decides: bool = False) -> tuple[list, dict, list]:
+                         decides: bool = False, deferred: bool = False) -> tuple[list, dict, list]:
     """The forward program's allocations as `Family.scoped` takes them, in `_launch`'s order, and those it
     scopes after its walks (`after_walks`): its consumers' query stages and their rows' status; each one's
     output stage where the value is not as wide as the query and as narrow, `out_dtype`, the query's by
     default (the output stores through the query's stage where it is), a training forward's its split sums'
     fp32 (`_Residuals`), after the walks where the family scopes them apart (`stages_after_walks`); a training
     forward's or a peak walk's anchor keys' stage; the query loads' barriers and the consumers' turns'
-    barrier; and its key and value streams in `stages` slots (`Family.streams`), a peak walk's keys alone, a
-    paged call's tile of several pages of `page` keys loaded as `paged_reads` reads it (`interpret`ed, a
-    gathered tile a copy a row of each of its swizzled tiles' columns, `Ring.parts`: the model prices the
-    compiled launch's gather, `MosaicForward.staged_bytes` asking no interpretation); the query's stage at its
-    swizzle (`query_swizzle`); a certify form's fp32 stage of a step's sums last (`certified_walk`). An fp32
-    call's `parts` (`MosaicForward.parts`) stage each tile's parts one above the other, the query's and each
-    slot's rows `parts` times theirs, a part a copy of its own, its query loads a barrier each. The score
-    hook's parameters (`params`, each its `Kind` and dtype) that ride the keys' stream take one each
+    barriers (`turn_barriers`, named where a `deferred` walk pairs them); and its key and value streams in
+    `stages` slots (`Family.streams`), a peak walk's keys alone, a paged call's tile of several pages of
+    `page` keys loaded as `paged_reads` reads it (`interpret`ed, a gathered tile a copy a row of each of its
+    swizzled tiles' columns, `Ring.parts`: the model prices the compiled launch's gather,
+    `MosaicForward.staged_bytes` asking no interpretation); the query's stage at its swizzle
+    (`query_swizzle`); a certify form's fp32 stage of a step's sums last (`certified_walk`). An fp32 call's
+    `parts` (`MosaicForward.parts`) stage each tile's parts one above the other, the query's and each slot's
+    rows `parts` times theirs, a part a copy of its own, its query loads a barrier each. The score hook's
+    parameters (`params`, each its `Kind` and dtype) that ride the keys' stream take one each
     (`score_streams`: a tile's every consumer's rows of a key tile, a key vector's tile), staged plain, a
     step's block one copy, read where the keys' pages are not (no table gathers them)."""
     consumers, block_q, block_k = tiles.consumers, tiles.block_q, tiles.block_k
@@ -293,7 +365,8 @@ def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_
     if relays(family, tiles, peaks=peaks):
         # The weights' way to the values' product where the family's warps split them (`Family.relaying`).
         scoped.append(family.staged_memory((consumers, block_q, block_k), dtype, swizzling.UNSWIZZLED))
-    scoped += [family.load_barriers(consumers * parts), family.schedule(consumers)]
+    scoped += [family.load_barriers(consumers * parts),
+               turn_barriers(family, tiles, deferred=deferred, interpret=interpret)]
     if decides:
         # A decided walk's verdicts, a word a consumer, and their barrier (`after_walk.Decided`).
         scoped += list(family.decided_scratch(consumers).values())
@@ -846,7 +919,7 @@ class _Read(NamedTuple):
 class _Refs(NamedTuple):
     """A forward program's refs as `_launched` lays them out (`_Layout.unpacked`): its operands, what it
     reads (`_Read`), its outputs, the query's, rows' and output's stages and the rest, the query loads'
-    barriers and the consumers' turns' barrier."""
+    barriers and the consumers' turns' barrier (two where they take turns in pairs, `pairs_turns`)."""
     q: Ref
     k: Ref
     v: Ref
@@ -1244,26 +1317,17 @@ def _prologued(family: mosaic.Family, mod: Callable, hooks: Hooks, refs: tuple, 
             family.rows_of(ref.at[shared_row, shared_head, pl.ds(first, rows)]), tile)
 
     params = [param(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True)]
-    # Its program staged once (`_staged_prologue`), its rows' positions built only where it reads them (an
+    # Its program staged once (`staged_prologue`), its rows' positions built only where it reads them (an
     # unread iota left Mosaic GPU no layout to infer, row 15127).
-    program, reads_positions = _staged_prologue(mod, tile, [shape for shape, _ in params])
+    program, read = staged_prologue(mod, jax.ShapeDtypeStruct(tile.shape, tile.dtype),
+                                    [shape for shape, _ in params])
+    reads_positions = read[1]
     positions = ((first + jnp.arange(rows, dtype=jnp.int32))[:, None] if reads_positions
                  else jnp.zeros((rows, 1), jnp.int32))
     taken = on_first_read(program.jaxpr, program.consts, (tile, positions), [load for _, load in params])[0]
     taken = taken.astype(q_smem.dtype)
     q_smem[...] = taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype)
     family.published()
-
-
-def _staged_prologue(mod: Callable, tile: jax.Array, params: list):
-    """A query prologue `mod`'s program at `params`' shapes, flat (a load where `peak_hook_tiles` prices it),
-    its dead equations dropped (`dce_jaxpr`), and whether it reads its rows' positions (its operand 2)."""
-    with jax.disable_jit():
-        closed = jax.make_jaxpr(mod)(jax.ShapeDtypeStruct(tile.shape, tile.dtype),
-                                     jax.ShapeDtypeStruct((tile.shape[0], 1), jnp.int32), *params)
-    body, _ = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True, instantiate=True)
-    _, used = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True)
-    return closed.replace(jaxpr=body), used[1]
 
 
 def _stream_dtype(view: tuple):
@@ -1286,7 +1350,7 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
               relay=None, codes: _Codes | None = None, value_width: int,
               first_at: Callable | None = None, decided: after_walk.Decided | None = None,
               past_walks: Callable | None = None, segmented: bool = False, walking=None,
-              reach: tuple | None = None):
+              reach: tuple | None = None, pingpong: "_PingPong | None" = None):
     """A consumer's query block (batch row, head and key head `place`): its walk of the key tiles it reads
     through the family's streams (`algebra.plain_step` a step) from the hooks' initial state, the score hook
     on each tile, passing the `streamed` range its partner alone reads; its output under the output hook,
@@ -1300,7 +1364,8 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
     values' product through its own tile (`relays`). `codes`: each step converts its slots' codes (`_Codes`).
     `decided`: its verdict reads its walk's bound too (`_bound_unit`). `walking`: a persistent tile's walk
     (`persistent.PersistentWalk`, `attention_mosaic_launch._persisted`) of the key tiles `reach`, its pair's,
-    which it walks whole, its own masked past its reach."""
+    which it walks whole, its own masked past its reach. `pingpong`: a deferring walk's turns on the tensor
+    cores with its partner (`_PingPong`), each step's and each passed one's."""
     row, head, _ = place
     family, tiles = program.family, program.tiles
     if relay is not None:
@@ -1321,12 +1386,8 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
     kinds = kinds_of(hooks.score.sides)
     params_held = held_params(family, hooked.score, kinds, row, head, first, tiles.block_q)
 
-    # The values' tiles as the products read them: a quantized call's in the query's dtype (`_Codes`), an
-    # fp32 call's its parts (`_Program.parted`).
-    value_dtype = q_smem.dtype if codes is not None else _stream_dtype(
-        views["values" if "values" in views else "keys"])
-    values = functools.partial(_value_tile, program, (tiles.block_k, value_width), value_dtype, turn)
-    dot = functools.partial(_dot, family, interpret)
+    value_dtype, values, dot = _value_reads(program, family, q_smem.dtype, views, turn, codes=codes,
+                                            value_width=value_width, interpret=interpret)
 
     def walk(spec: algebra.Forward, turns) -> tuple:
         start, merged = _started(program, spec, hooked, state_rows, value_width, training=training)
@@ -1341,11 +1402,13 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
                                      else None), masked=masked)
 
         deferring = program.deferred and certified is None and unit is None and not spec.headroom
+        paired = pingpong if deferring else None
 
         def step(index, slots, carry, accumulators, *, masked: bool | None = None):
             if deferring:  # FlashAttention 3's PV under the next softmax (`deferred.step`)
                 return deferred.step(program, spec, functools.partial(scored, masked=masked), q, index,
-                                     slots, carry, accumulators, dot=dot, interpret=interpret)
+                                     slots, carry, accumulators, dot=dot, interpret=interpret,
+                                     pingpong=paired)
             k_first, coords, logits, products = scored(index, slots, masked=masked)
             converted = None if codes is None else codes.values(slots["values"], k_first)
             tile = values(slots, converted)
@@ -1383,10 +1446,11 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
                             interpret=interpret, placed=program.products)
 
         # The slots its partner reads around its own, the two turns a step would have taken
-        # (`Family.walk_own`), `turns` past the rings' first.
-        state, trained = (walked(streams, lo, hi, 0) if walking is not None else
-                          family.walk_own(streams, views, (lo, hi), streamed, consumer, walked,
-                                          between=lambda: (turn(), turn()), counted=turns))
+        # (`Family.walk_own`), a paired step's one, `turns` past the rings' first.
+        state, trained = _paired_walk(paired, lambda: (
+            walked(streams, lo, hi, 0) if walking is not None else
+            family.walk_own(streams, views, (lo, hi), streamed, consumer, walked,
+                            between=lambda: (turn(), turn(), paired and paired.passed()), counted=turns)))
         # A bounding walk's second result its bound (`inference`), a training walk's its anchor's terms.
         bound, trained = (None, trained) if unit is None else (trained, None)
         if merged:
@@ -1682,10 +1746,18 @@ def _stored_walk(program: _Program, spec: algebra.Forward, state: algebra.Partia
             hook = hooks.output.fn
             if hook is not None and program.block_plan is not None:
                 hook = program.block_plan.whole(hook)
-            output, maximum, denominator = algebra.finish(spec, state, initial=hooked.initial is not None,
-                                                          output_mod=hook,
-                                                          output_params=out_params(state.acc),
-                                                          held=program.parts > 1)
+            initial, held = hooked.initial is not None, program.parts > 1
+
+            def finishing(state=state):
+                return algebra.finish(spec, state, initial=initial, output_mod=hook,
+                                      output_params=out_params(state.acc), held=held)
+
+            if settled.settles_rarely(spec, state, initial=initial, hooked=hook is not None):
+                # Its output a product an element, finish's checks taken where a row may need them.
+                maximum, denominator = algebra.finished_rows(spec, state, initial=initial)
+                output = settled.rarely_settled(spec, state, lambda: finishing()[0], held=held)
+            else:
+                output, maximum, denominator = finishing()
             out_stage(lambda stage: family.stored((_kept_rows(family, keep, output, out_view),), (out_view,),
                                                   smem=stage))
         finished = stored().finished
@@ -1730,6 +1802,28 @@ def _walk_of(family: mosaic.Family, streams, lo, hi, counted, *, interpret: bool
         return walked() if ahead is None else family.ahead_scoped(ahead, walked)
 
     return walk
+
+def _paired_walk(paired: "_PingPong | None", walk: Callable[[], tuple]) -> tuple:
+    """`walk()` between a deferring walk's first and last turns where it takes them in pairs (`_PingPong`'s
+    `start` and `end`), so every phase of both barriers is whole at its end; `walk()` alone otherwise."""
+    if paired is None:
+        return walk()
+    paired.start()
+    walked = walk()
+    paired.end()
+    return walked
+
+
+def _value_reads(program: _Program, family: mosaic.Family, query_dtype, views: dict, turn, *,
+                 codes: "_Codes | None", value_width: int, interpret: bool) -> tuple:
+    """A consumer's values' dtype, its reader of their tiles as the products read them (`_value_tile`: a
+    quantized call's in the query's dtype, `_Codes`, an fp32 call's its parts, `_Program.parted`) and its
+    product (`_dot`)."""
+    value_dtype = query_dtype if codes is not None else _stream_dtype(views["values" if "values" in views
+                                                                           else "keys"])
+    return (value_dtype, functools.partial(_value_tile, program, (program.tiles.block_k, value_width),
+                                           value_dtype, turn), functools.partial(_dot, family, interpret))
+
 
 def _consumer_walk(program: _Program, family: mosaic.Family, streams, walking, reach: tuple, counted, run, *,
                    interpret: bool) -> Callable:

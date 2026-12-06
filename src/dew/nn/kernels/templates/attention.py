@@ -1626,15 +1626,58 @@ def derivative_of(out: jax.Array) -> jax.Array:
 
 def output_hooked(out: jax.Array, output_mod: Callable | None, output_params: tuple[Side, ...]) -> jax.Array:
     """The normalized output `out` `[B, H, Q, Dv]` under `output_mod`, each batch row's and head's `[Q, Dv]`
-    with its parameters as the reference reads them (`_per_head`); `out` itself where there is no hook."""
+    with its parameters as the reference reads them (`_per_head`); `out` itself where there is no hook.
+
+    Mapped over the arrays themselves, each side along its batch and head axes where it holds every row and
+    head (`_mapped_axis`), so a batch-sharded output and side stay on their devices: mapped over row and head
+    indices, each read a side at a traced index, which the partitioner can only gather whole onto every
+    device, an output gate gathered from its batch shard onto every device and its gradient reduce-scattered
+    back at every step."""
     if output_mod is None:
         return out
 
-    def one(row, head):
-        return output_mod(out[row, head], *(_per_head(param, row, head) for param in output_params))
+    def mapped(name: str, inner: Callable) -> Callable:
+        # `inner` over `name`'s axis of the tile and of each side holding it whole, each side handed on at
+        # that axis's extent of one (`_rejoined`), so every axis of its kind stays where its kind names it.
+        def over(tile, *sides):
+            sides = tuple(_within(side, name, tile.shape[0]) for side in sides)
+            axes = tuple(_mapped_axis(side, name) for side in sides)
+            return jax.vmap(lambda tile, *values: inner(tile, *map(_rejoined, sides, values, axes)),
+                            in_axes=(0, *axes))(tile, *(side.value for side in sides))
+        return over
 
-    batch, heads = out.shape[:2]
-    return jax.vmap(jax.vmap(one, in_axes=(None, 0)), in_axes=(0, None))(jnp.arange(batch), jnp.arange(heads))
+    def one(tile, *sides):
+        # Each side at its mapped axes' one row and head, its shared ones' own (`shared_place`).
+        first = jnp.zeros((), jnp.int32)
+        return output_mod(tile, *(_per_head(side, first, first) for side in sides))
+
+    return mapped("batch", mapped("heads", one))(out, *output_params)
+
+
+def _within(side: Side, name: str, extent: int) -> Side:
+    """`side` at a call's `extent` of its `name` axis: one holding more rows or heads than the call reads its
+    first ones, as a read of the call's own indices does (a check-1 site's gate drawn for two rows over a call
+    of its first row alone)."""
+    if name not in side.axes:
+        return side
+    axis = side.axes.index(name)
+    if side.value.shape[axis] in (1, extent):
+        return side
+    return dataclasses.replace(side, value=jax.lax.slice_in_dim(side.value, 0, extent, axis=axis))
+
+
+def _mapped_axis(side: Side, name: str) -> int | None:
+    """The position of `side`'s `name` axis where it holds every row or head of it, None where it shares one
+    (an extent of one, `shared_place`) or has no such axis."""
+    if name not in side.axes:
+        return None
+    axis = side.axes.index(name)
+    return axis if side.value.shape[axis] > 1 else None
+
+
+def _rejoined(side: Side, value: jax.Array, axis: int | None) -> Side:
+    """`side` holding `value`, a mapped slice of its array, its mapped `axis` back at an extent of one."""
+    return dataclasses.replace(side, value=value if axis is None else jnp.expand_dims(value, axis))
 
 
 def output_hooked_rows(out: jax.Array, output_mod: Callable | None, output_params: tuple[Side, ...]
