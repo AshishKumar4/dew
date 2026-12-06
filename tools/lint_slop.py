@@ -2137,7 +2137,7 @@ def _duplicated(lineage: dict[str, frozenset[str]]) -> Iterator[tuple[str, str]]
                          f"having renamed it apart")
 
 
-PUBLISHED_SINCE = "56f716accaf06273e8f18fc5070c666cbb4c2aa2"
+PUBLISHED_SINCE = "ff32ed6d8158f53ea0ac1d5b3be1c175347e6d05"
 """Main's tip when SLOP020 began holding main's history step by step along its first parents (row 15336's
 ratchet red): its history up to it was held commit by commit as it landed, and stands as held then (a
 lane's transient states among it, 62009f8a8's, no step of main's)."""
