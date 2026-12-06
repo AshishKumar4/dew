@@ -558,11 +558,13 @@ def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> 
 
 def gatherable(model, span: tuple[int, int], fsdp: int) -> bool:
     """Whether a bound looped decoder's passes may read the layers of `span` gathered on a mesh whose FSDP
-    axis holds `fsdp` devices: the axis splits them, and no store banks a run over them (each run's bank
-    read by the scan the gathered passes do not run). A training step's trace gathers where this holds and
-    its loop gathers (`run_loop`, `loop_gathers`); a plan asks it before choosing to
-    (`dew.training.planning.FitSearch.gathered_copy`)."""
-    return fsdp > 1 and not model.banked_collections(span)
+    axis holds `fsdp` devices: the axis splits them, no store banks a run over them (each run's bank read by
+    the scan the gathered passes do not run), and its loop passes no messages: each merge's depth query is a
+    product of two of its parameters alone (`cross_pass.merged_sites`), its kernel's gathered copy reduced
+    and its scale replicated, which JAX types no product of (`sharding.gathered_over`). A training step's
+    trace gathers where this holds and its loop gathers (`run_loop`, `loop_gathers`); a plan asks it before
+    choosing to (`dew.training.planning.FitSearch.gathered_copy`)."""
+    return fsdp > 1 and model.loop.messages is None and not model.banked_collections(span)
 
 
 def stream_axes(rules: LogicalAxisRules) -> tuple[str, ...]:

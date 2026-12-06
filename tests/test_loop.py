@@ -784,7 +784,10 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
     `gathered`, the layers its passes run, and which parameters they read gathered
     whole: the block's layers, as their own or as a run within it, and its final norm where a pass norms its
     state with it; the prelude's layers and its embedding not, but every leaf of the decoder's own where every
-    pass exits through the coda. A decoder with no loop, or a loop of blocks, gathers none."""
+    pass exits through the coda. A decoder with no loop, or a loop of blocks, gathers none; nor a loop passing
+    messages, stated or planned (`looping.gatherable`: a planner gathering one failed its trace, train 1655)."""
+    from dew.nn.backbones.looping import gatherable
+    from dew.nn.cross_pass import CrossPass
     from dew.nn.protocols import LoopGathering
 
     model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3)))
@@ -798,6 +801,16 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
     exiting = model.with_loop(Loop(3, layers=(1, 3), exits=True))
     assert exiting.gathered_span() == (1, 4) and exiting.gathered_reads(("embed_tokens", "embedding"))
     assert tiny(loop=None).loop_gathered() is None
+    # A loop passing messages gathers none, stated or planned: its merges' depth queries are products of
+    # two of its parameters alone, which a gathered copy cannot type.
+    messages = CrossPass(block_size=2, rank=4)
+    with pytest.raises(ValueError):
+        Loop(3, layers=(1, 3), step_norm=False, messages=messages, gathered=True)
+    passing = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), step_norm=False, messages=messages))
+    variables = passing.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
+    assert not gatherable(passing.bind(variables), passing.gathered_span(), fsdp=2)
+    assert gatherable(model.bind(model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))),
+                      model.gathered_span(), fsdp=2)
 
 
 def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered():
