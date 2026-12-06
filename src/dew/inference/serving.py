@@ -890,10 +890,9 @@ class Server:
         sites = (model.stage_sites(source_shapes, stage_count(source_shapes))
                  if staged and isinstance(model, StagedStacks) else ())
         self._scanned = (sites, staged, source_shapes)
-        self._source_shapes = jax.tree_util.tree_flatten_with_path(source_shapes)[0]
-        layered = jax.eval_shape(functools.partial(stored_layers, model), source_shapes) if staged else (
-            source_shapes)
-        self._layered_shapes = jax.tree_util.tree_flatten_with_path(layered)[0]
+        self._source_shapes = source_shapes
+        self._layered_shapes = jax.eval_shape(functools.partial(stored_layers, model), source_shapes) if (
+            staged) else source_shapes
 
     def _open(self) -> None:
         """Open the cache in the formats the step reads it in (`opened_in`), every slot free, and the store of
@@ -1238,7 +1237,7 @@ class Server:
         # checked whole where it lies, its banks never cut and stacked again; any other layout is cut onto
         # its layers first.
         laid_out = staged and [path for path, _ in jax.tree_util.tree_flatten_with_path(variables)[0]] == [
-            path for path, _ in self._source_shapes]
+            path for path, _ in jax.tree_util.tree_flatten_with_path(self._source_shapes)[0]]
         with self._context():
             if laid_out:
                 incoming = normalized(variables, self._source_shapes)

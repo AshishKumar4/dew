@@ -79,3 +79,55 @@ def test_a_requests_callback_reloads_from_inside_its_step():
         assert server.submit("y").result() == ("b", "b", "y", 2.0)
     finally:
         engine.close()
+
+
+@dataclass(frozen=True)
+class Formed(Named):
+    """`Named` over a packed matrix: each row answered with the form its served matrix states, the encoder
+    that packed its words (`NvFp4.form`), and the matrix's tensor scale."""
+
+    def forward(self, variables, rows):
+        return [(row, (variables["w"].form.hex(), float(variables["w"].scale))) for row in rows]
+
+
+def test_a_reload_of_words_another_form_packed_is_refused_and_keeps_the_served_pair():
+    """A reload whose packed matrix holds words of the served one's shapes but states another encoder's form
+    (`NvFp4.form`, a static field of its node) is refused before any leaf is cast or copied, the served pair
+    kept, its form and its weights: its words rebuilt into the served node would be read by the served
+    form, the wrong weights served."""
+    import dataclasses
+
+    import pytest
+
+    from dew.nn.kernels.formats import NvFp4
+
+    # One whole 256-deep stage, as a packed matrix holds its depth; the other's weights twice the served.
+    weights = jnp.linspace(-1.0, 1.0, 256 * 16, dtype=jnp.float32).reshape(256, 16)
+    served = NvFp4.quantized(weights)
+    other = dataclasses.replace(NvFp4.quantized(2 * weights), form=bytes(len(served.form)))
+    server = ScoringServer.from_task(Formed("a"), {"w": served})
+    with pytest.raises(ValueError):
+        server.reload(Formed("b"), {"w": other})
+    request = server.submit("x")
+    server.run()
+    assert request.result() == ("a", "a", "x", (served.form.hex(), float(served.scale)))
+
+
+@dataclass(frozen=True)
+class Listed(Named):
+    """`Named` over a weight held in a mapping in a list (`{"w": [{"x": weight}]}`)."""
+
+    def forward(self, variables, rows):
+        return [(row, float(variables["w"][0]["x"])) for row in rows]
+
+
+def test_a_reload_of_plain_mappings_where_frozen_ones_are_served_is_taken():
+    """A reload's plain mappings stand for the served tree's frozen ones wherever they lie, under a list
+    among them (`engine.normalized`): its weights served from the next request on."""
+    from flax.core import freeze
+
+    server = ScoringServer.from_task(Listed("a"), {"w": [freeze({"x": jnp.float32(1.0)})]})
+    server.reload(Listed("b"), {"w": [{"x": jnp.float32(2.0)}]})
+    request = server.submit("y")
+    server.run()
+    assert request.result() == ("b", "b", "y", 2.0)

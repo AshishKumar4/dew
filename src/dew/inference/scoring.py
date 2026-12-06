@@ -149,8 +149,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         self.mesh = mesh_of(placed)
         # Read off the leaves, which a call's server is built over: no program traced, and no reference
         # held to the weights a reload replaces.
-        self._source_shapes = jax.tree_util.tree_flatten_with_path(jax.tree.map(
-            lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), placed))[0]
+        self._source_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), placed)
         self._waiting: Waiting[_Request[Row, Payload, Output, Answer]] = Waiting(
             "the server stopped after a step failed")
         """The requests waiting for a pass, or for the rest of their rows."""
