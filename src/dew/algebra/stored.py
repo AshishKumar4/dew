@@ -34,8 +34,9 @@ reads, each count and part of its forms the region's) before any of it is taken,
 all of it has read.
 
 A derivation a key cannot state (a value held by identity, an outer trace's or a device's) or a value the
-codec cannot state is derived afresh and not stored, as is one whose entry cannot be written; an entry that
-fails to open, read or decode is derived afresh past. Under the extractor's oracle (`Passes.checked`) an
+codec cannot state is derived afresh and not stored, as is one whose entry cannot be written; an entry whose
+text is not its own (`Torn`: a write a crash cut short) is derived afresh past and written whole, and one of
+its own text that fails to decode raises (`loaded`). Under the extractor's oracle (`Passes.checked`) an
 entry is one a derivation the oracle held wrote, its key holding the oracle's own inputs
 (`dew.algebra.extract.oracle`). Each outcome is recorded (`records.record_stored`), which the kernel report
 reads."""
@@ -86,6 +87,12 @@ _NAMED = {terms.ref(constructor): name for name, constructor in CONSTRUCTORS.ite
 
 class Unstated(Exception):
     """A value the store's key or codec does not state: its derivation is not stored."""
+
+
+class Torn(ValueError):
+    """An entry whose text is not the one written under its name (`_summed`): a write a crash cut short, its
+    rename reaching the disk before its body (`written` renames unflushed), or a file damaged since. No writer
+    wrote it, so it is read as no entry (`loaded`), where one whose own text fails to decode raises."""
 
 
 SHIPPED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "derived")
@@ -149,11 +156,11 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
     others, `dew.algebra.derive._classed`), traced afresh, its appended parameters, literals and
     shapes replayed once the whole entry reads (`assembled(record, decoded=..., ...)` its forms, each decoded
     term checked against the region, `_Decoded`, a rescale reading an exponential of `rescaled`, those its
-    declaration's own rescale reads, `_operated`); None where none is stored. Read from Dew's cache where it
-    holds the entry, else from the read-only ones (`shipped`). An entry that fails to open, is not its own
-    (`_summed`) or fails to decode raises, its path named: entries are written whole (`written`) under a key
-    of the code, egglog and JAX that read them (`key`), so such an entry is no state a run leaves, and none is
-    ever read in its region's place."""
+    declaration's own rescale reads, `_operated`); None where none is stored or the entry is not its own
+    (`Torn`: a write a crash cut short, which no writer wrote). Read from Dew's cache where it holds the
+    entry, else from the read-only ones (`shipped`). An entry that fails to open, or of its own text fails to
+    decode, raises, its path named: entries are keyed by the code, egglog and JAX that read them (`key`), so
+    such an entry is no state a run leaves, and none is ever read in its region's place."""
     for held in (directory(), shipped()):
         path = os.path.join(held, f"{name}.json")
         try:
@@ -168,6 +175,9 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
     try:
         record = _record(name, text)
         made = bound(record, region, assembled, rescaled=rescaled)
+    except Torn:
+        _log.info("the stored derivation %s is torn: derived afresh and written whole", path)
+        return None
     except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError,
             ConvertError) as failed:
         raise ValueError(f"the stored derivation {path} fails to read: {failed}") from failed
@@ -253,11 +263,11 @@ def entry(path: str | os.PathLike) -> bool:
 
 def _record(name: str, text: bytes, layout: int = FORMAT) -> dict:
     """The record an entry `name` of `text` holds, its digest checked before its body is parsed (`_summed`: a
-    text not its own is never read) and its format `layout`; `ValueError` otherwise (`RecursionError`
-    where a body of its own nests past Python's depth)."""
-    summed, _, body = text.decode().partition("\n")
+    text not its own is never read, `Torn`) and its format `layout`; `ValueError` otherwise
+    (`RecursionError` where a body of its own nests past Python's depth)."""
+    summed, _, body = text.decode(errors="replace").partition("\n")
     if summed != _summed(name, body):
-        raise ValueError("an entry whose digest is not its own")
+        raise Torn("an entry whose digest is not its own")
     record = json.loads(body)
     if not isinstance(record, dict) or record.get("format") != layout:
         raise ValueError("an entry of another layout")
@@ -321,12 +331,14 @@ def encoded_parameter(primitive: Primitive, params: Mapping) -> list:
 
 def written(name: str, record: Mapping) -> None:
     """`record` written as the entry `name` in Dew's cache; `Unstated` where Dew's cache is the read-only
-    store, `OSError` where it cannot be written."""
+    store, `OSError` where it cannot be written. Renamed into place whole but not flushed to the disk first
+    (`durable=False`): an entry is read only where its digest is its own (`_record`), so one a crash leaves
+    torn is a miss, derived again (110 flushes, 1.1 s of a cold laws case's 54 s)."""
     text = _framed(name, record)
     if _one_directory(directory(), shipped()):
         raise Unstated("Dew's cache is the read-only store (`DEW_DERIVATIONS`), never written")
     os.makedirs(directory(), exist_ok=True)
-    _files.write_atomically(os.path.join(directory(), f"{name}.json"), text)
+    _files.write_atomically(os.path.join(directory(), f"{name}.json"), text, durable=False)
 
 
 VERDICTS = "verdicts"
@@ -358,15 +370,17 @@ def verdict(name: str, width: int) -> tuple[float, np.ndarray] | None:
 
 
 def keep_verdict(name: str, optimum: float, chosen: np.ndarray) -> None:
-    """The oracle's verdict `name`, `optimum` at `chosen`, written where the store is written (`written`);
-    none where it is the read-only store or cannot be written, the program solved again where next asked."""
+    """The oracle's verdict `name`, `optimum` at `chosen`, written where the store is written, as `written`
+    writes an entry (not flushed: a torn one is no verdict, `verdict`); none where it is the read-only store
+    or cannot be written, the program solved again where next asked."""
     try:
         if _one_directory(directory(), shipped()):
             return
         path = _verdict_path(name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         _files.write_atomically(path, _framed(name, {"format": VERDICT_FORMAT, "optimum": float(optimum),
-                                                     "chosen": np.asarray(chosen, float).tolist()}))
+                                                     "chosen": np.asarray(chosen, float).tolist()}),
+                                durable=False)
     except OSError as error:
         _log.debug("the oracle's verdict %s not kept: %s", name, error)
 
