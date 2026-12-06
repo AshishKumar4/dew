@@ -1264,7 +1264,7 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
     from dew.training.phase_passes import phase_of
 
     with bound_rules(trainer.layout.axis_rules):
-        partition = trainer._stream_partition()
+        partition = trainer._stream_partition(loader)
     if target.phases:
         phased: Iterable[tuple[int, Batch | None]] = ((phase, phase_batch(loader, partition, phase))
                                                       for phase in target.phases)
@@ -1348,7 +1348,7 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
     # The shares fit reads by, its layout placing the rows, the saved one's among them, read on from or
     # started again as the run's data resume decides (`Trainer.data_resume`, `data_resumed`).
     with bound_rules(trainer.layout.axis_rules):
-        partition = trainer._stream_partition()
+        partition = trainer._stream_partition(loader)
         if checkpoints is None or resumed is None:
             batch = first_batch(loader, partition)
         else:

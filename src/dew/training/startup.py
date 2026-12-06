@@ -157,7 +157,8 @@ def resume_admitted[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", loader
 
     # The shares fit reads by, its layout placing the rows, the saved one's among them.
     with bound_rules(trainer.layout.axis_rules):
-        data_resumed(loader, trainer._stream_partition(), position, resume=trainer.data_resume, step=step)
+        data_resumed(loader, trainer._stream_partition(loader), position, resume=trainer.data_resume,
+                     step=step)
     return read[0]
 
 

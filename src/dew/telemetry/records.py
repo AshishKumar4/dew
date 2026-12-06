@@ -194,6 +194,18 @@ class DataRestarted:
 
 
 @dataclasses.dataclass(frozen=True)
+class ReadTimed:
+    """A fit's training read reopened at `step`, its position, in the automatic `workers` that keep up with
+    the step it timed (`step_seconds`), a batch taking `python_seconds` to make (`dew.data.Loading.kept_up`),
+    where it read in one until then: this process's, as process 0 reports, of reads of phases the most any
+    phase whose count changed starts."""
+    step: int
+    step_seconds: float
+    python_seconds: float
+    workers: int
+
+
+@dataclasses.dataclass(frozen=True)
 class ProfileTraced:
     """The directory a fit's profile window (`dew.training.ProfileWindow`) wrote and the steps it traced, and
     the step its last step ran, by the signature it was compiled for (`StepCompiled.signature`), compiled
@@ -258,8 +270,8 @@ class TrialFinished:
                       for field in dataclasses.fields(cls)})
 
 
-type Record = (RunRecord | FitStarted | StepCompiled | CheckpointRequested | DataRestarted | ProfileTraced
-               | FitEnded | TrialFinished)
+type Record = (RunRecord | FitStarted | StepCompiled | CheckpointRequested | DataRestarted | ReadTimed
+               | ProfileTraced | FitEnded | TrialFinished)
 # A PEP 695 alias holds its union in `__value__`; `get_args` of the alias
 # itself is empty, and these are the classes `isinstance` is given.
 RECORD_TYPES = typing.get_args(Record.__value__)

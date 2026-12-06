@@ -182,6 +182,7 @@ from dew.training.phase_passes import PhasePasses, SampledPasses
 from dew.training.planning import Candidate, Planned, Trials, read_whole, released, splits
 from dew.training.policy import FitPolicy, Remat, UpdateBatch
 from dew.training.profiling import ProfileWindow, owned_capture, pgle_runs, waited_export
+from dew.training.reading import UNTIMED, reopenable, retimed
 from dew.training.rollout import Rollout, _branched, _reported, _rollout_metrics
 from dew.training.runtime import Preempted, PreemptionNotice, ready_process, signal_wake
 from dew.training.selection import Best, rankings
@@ -1626,10 +1627,10 @@ class Trainer(Generic[Loss, Effects]):
         return (start.resume, resumed.position, lambda begun=None: self._placed(start, positioned=False)[:2],
                 start.abstract, None)
 
-    def _stream_partition(self) -> DataPartition:
-        """The share of the run's data this process's training stream reads: the mesh's, its ramp's stages
-        beginning where updates do (`window`, `Ramp.stages`)."""
-        return DataPartition.of(self.device_mesh, window=self.accumulation)
+    def _stream_partition(self, dataset: Loader) -> DataPartition:
+        """The share of `dataset` this process's stream reads: the mesh's, its ramp's stages where updates
+        begin (`window`), its step untimed until timed where its read can reopen (`reopenable`)."""
+        return DataPartition.of(self.device_mesh, self.accumulation, UNTIMED if reopenable(dataset) else None)
 
     def _primed_first(self, run: FitRun, dataset: Loader, saved: bytes | None = None) -> Batch:
         """The first batch of this process's share of `dataset`'s training stream, its stream kept open with
@@ -1638,7 +1639,7 @@ class Trainer(Generic[Loss, Effects]):
         that reads none of its own reads its pool's (`first_batch`). A resume's from its `saved` position,
         its plan checked before any batch is read (`restored_or_restarted`; row 9013: the stream was read
         from its start, the replacement plan unchecked)."""
-        partition = self._stream_partition()
+        partition = self._stream_partition(dataset)
         stream = dataset.train(partition)
         try:
             if saved is not None and isinstance(stream, Checkpointable):
@@ -1685,7 +1686,7 @@ class Trainer(Generic[Loss, Effects]):
                               numerics_admitted=resumed is not None and resumed.numerics_admitted,
                               training=None if resumed is None else resumed.training)
         if checkpoints is not None and resumed.step is not None and dataset.token_ends is not None:
-            resumed = committed_resume(dataset, self._stream_partition(), resumed,
+            resumed = committed_resume(dataset, self._stream_partition(dataset), resumed,
                                        committed_tokens(checkpoints.control(resumed.step)),
                                        exact=self.data_resume == "exact")
         run.resumed = dataclasses.replace(resumed, committed=True)
@@ -1745,7 +1746,7 @@ class Trainer(Generic[Loss, Effects]):
         run.current = current
         self._refusal = None
         if not complete and (pending or not plan.ended(current, interval.real_tokens, interval.consumed)):
-            partition = self._stream_partition()
+            partition = self._stream_partition(plan.dataset)
             opened, ahead = self._source_opened(plan, run, partition, position)
             run.source = opened
             run.unworked = isinstance(run.source, ReadsInProcess) and run.source.in_process
@@ -1988,6 +1989,7 @@ class Trainer(Generic[Loss, Effects]):
         before = run.clock.read
         real = plan.committed(interval, run.clock, state)
         position = self._scheduled(plan, run, not plan.finished(current, real, interval.consumed)) or position
+        retimed(self, plan, run, position)
         record, aux = taken_record(aux)
         if record is not None:
             self.records.append(record)

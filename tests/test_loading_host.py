@@ -6,6 +6,7 @@ import dataclasses
 import os
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -146,3 +147,70 @@ def test_automatic_loading_sizes_its_workers_for_the_bytes_a_worker_holds():
     assert 1 <= sized.workers <= 4
     roomier = dataclasses.replace(host, worker_bytes=1)
     assert Loading(workers="auto", host=roomier).resolved(records, reads=1, batches=10**9).workers > 4
+
+
+def slowed(row):
+    """`row` after 2 ms of Python, which a read's workers take off its step."""
+    time.sleep(0.002)
+    return row
+
+
+def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_timed_step():
+    """A read automatic loading sized for a step of no time, a worker for each of a host's four CPUs, each
+    batch of eight records 16 ms of Python and the step far less: a fit reads it in one worker, which its
+    steps wait on, until it has timed its step past its compiles, the waits on its batches apart from it and
+    every step's log interval begun afresh; then reopens it at its position in as many as keep up with that
+    step, ceil(P / step) + 1 of a batch's P seconds, at most the four, and reports so (`ReadTimed`): the
+    processes it reads in, one until then, are as many as it reports after, and its parameters are those of
+    the run read in the process, the reopen exact. A step timed with its waits on the read would be the
+    read's 16 ms. The same records read relaxed from a Grain map that states no content identity cannot
+    reopen exactly, so that fit reads in the four workers automatic loading sized from its first step, three
+    more than the reopening read's one, and reports no reopen."""
+    import math
+
+    import grain.python as pygrain
+    import jax
+    import optax
+    from recording import RecordingTracker
+    from test_data_mixtures import READ, Indexed, Regression, assert_same, parameters
+
+    from dew.data import Loading, Memory
+    from dew.data.compile import compile
+    from dew.data.pipeline import Pipeline
+    from dew.data.sources.grain import from_grain
+    from dew.telemetry.records import ReadTimed
+    from dew.training import Layout, Observe, Trainer, TrainerAdvanced
+
+    def chained(source):
+        return Pipeline(source).shuffle(1).map(slowed).repeat(4).batch(8)
+
+    chain = chained(Memory(Indexed(1, 512)))
+    host = Host(4, 8 * 2**30, worker_start=1e-6, worker_bytes=1)
+    automatic = compile(chain, read="memory", loading=Loading(workers="auto", host=host), steps=20)
+    assert automatic.reading is not None and automatic.reading.loading.worker_count == 4
+
+    def fitted(loader, tracker=None, observe=None):
+        trainer = Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0), tracker=tracker,
+                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+        return parameters(trainer.fit(loader, steps=20, log_every=1, observe=observe))
+
+    def processes():
+        # This process's children at each step: its read's workers beside any it holds throughout.
+        return Observe(1, lambda state: len(psutil.Process().children(recursive=True)))
+
+    tracker, opened = RecordingTracker(), processes()
+    timed = fitted(automatic, tracker, opened)
+    [reopened] = [value for _, value in tracker.artifacts if isinstance(value, ReadTimed)]
+    assert reopened.python_seconds > 0.016 > 2 * reopened.step_seconds, reopened
+    assert reopened.workers == min(4, math.ceil(reopened.python_seconds / reopened.step_seconds) + 1)
+    held = dict(opened.values)
+    assert held[20] - held[6] == reopened.workers - 1, held
+    assert_same(timed, fitted(compile(chain, read="memory", loading=READ)), "the reopened read")
+
+    unnamed = compile(chained(from_grain(pygrain.MapDataset.source(Indexed(1, 512)))),
+                      loading=Loading(workers="auto", host=host), steps=20)
+    assert unnamed.reading is not None and unnamed.reading.loading.worker_count == 4
+    relaxed, kept = RecordingTracker(), processes()
+    fitted(unnamed, relaxed, kept)
+    assert not [value for _, value in relaxed.artifacts if isinstance(value, ReadTimed)]
+    assert dict(kept.values)[1] - held[1] == 3, (dict(kept.values), held)

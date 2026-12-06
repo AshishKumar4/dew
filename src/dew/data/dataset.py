@@ -85,11 +85,19 @@ class DataPartition:
     """The steps an update pools (`Trainer`'s accumulation): a batch ramp changes stage only where an
     update begins (`Ramp.stages`). It cuts the stream into steps and names no data, so it is no part
     of what a share reads."""
+    step: float | None = None
+    """The seconds a step of the run reading the share takes, which keeps its automatic workers to as many
+    as keep up with it (`Loading.kept_up`): `math.inf` where the run has not timed its step yet, which starts
+    one; None where no step reads it, sized as automatic loading measured the read alone. Like `window`, no
+    part of what a share reads."""
 
     def __post_init__(self):
         if self.window < 1:
             raise ValueError(f"a data partition's window is the steps an update pools, at least 1; got "
                              f"{self.window}")
+        if self.step is not None and not self.step > 0:
+            raise ValueError(f"a data partition's step is the seconds a step takes, more than 0; got "
+                             f"{self.step}")
         if not 0 <= self.index < self.count or not 0 <= self.reader < self.readers:
             raise ValueError(
                 f"a data partition is share index of count, 0 <= index < count, read "
@@ -99,7 +107,7 @@ class DataPartition:
             )
 
     @classmethod
-    def of(cls, mesh: Mesh, window: int = 1) -> DataPartition:
+    def of(cls, mesh: Mesh, window: int = 1, step: float | None = None) -> DataPartition:
         """Return the share of every global batch this process reads on `mesh`.
 
         A batch's rows split over the row axes and no others: those the rules
@@ -116,7 +124,7 @@ class DataPartition:
         being the same rows. No share can then be read whole by each group, so
         such a mesh is refused.
         """
-        return dataclasses.replace(_partition(mesh, batch_axes(mesh)), window=window)
+        return dataclasses.replace(_partition(mesh, batch_axes(mesh)), window=window, step=step)
 
     def bounded(self, examples: int, records: int | None = None) -> int:
         """This share's examples of the pool's first `examples`, where each share reads records of its own
@@ -531,7 +539,9 @@ class Loading:
         that mean batch: a read of even batches holds one, Grain's own, and one whose slowest batch
         takes four mean ones holds four. The step's own time is not known as the read opens,
         before any step runs, and no read resizes as it runs (Grain fixes its buffers as its workers
-        start), so the read is sized for the step it can least wait on."""
+        start), so the read is sized for the step it can least wait on; a fit reads in one worker until it
+        has timed its step, then reopens its read at its position in as many as keep up with it
+        (`kept_up`, `DataPartition.step`)."""
         if self.workers != "auto":
             return self
         host = Host.current() if self.host is None else self.host
@@ -585,6 +595,18 @@ class Loading:
         parallelism, at most `max_workers`."""
         cpus = host.cpus if host.cpus > 1 else 0
         return cpus if self.max_workers is None else min(cpus, self.max_workers)
+
+    def kept_up(self, step: float | None) -> Loading:
+        """These settings with automatic workers (`sized`) kept to as many as keep up with a step of `step`
+        seconds: P seconds of Python a batch over W workers hand the step a batch every P / W seconds, so
+        `ceil(P / step)` keep up with it and one more holds a slow batch's turn (Grain's workers hand on in
+        turn), the rest only starts; at most as many as `resolved` sized, which counts no step and so reads
+        a slow step in many more workers than keep up with it. As they are where no step reads them (None) or
+        nothing sized them (workers a chain or its loading states)."""
+        if step is None or self.sized is None or not self.worker_count:
+            return self
+        kept = min(self.worker_count, math.ceil(self.sized.python / step) + 1)
+        return self if kept == self.worker_count else dataclasses.replace(self, workers=kept)
 
     def unsized(self) -> Loading:
         """This loading for a read automatic loading sizes nothing for, a pass that is no run's training

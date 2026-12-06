@@ -1263,7 +1263,8 @@ def _compiled(
         # shards over the run's shares, which are read here, once (`_Build.whole_files_of`).
         reading=TrainingRead(read, chooser, build.loading, worker_stage(train, build.loading),
                              functools.partial(build.pool_stages, train, files=build.whole_files_of(train)),
-                             faster=_faster((train,) if validation is None else (train, validation), build)),
+                             faster=_faster((train,) if validation is None else (train, validation), build),
+                             written=train.writes_workers),
     )
 
 
@@ -1859,6 +1860,10 @@ def _training_reader(
     statistics: _Statistics,
 ) -> Iterator[Batch]:
     named = _training_plan(partition, pipeline=pipeline, build=build, plan=plan, host=host)
+    # Its automatic workers, none it writes, kept to its run's step (`TrainingRead.kept`), its pool's alike.
+    if (kept := build.loading.kept_up(partition.step)) is not build.loading and not pipeline.writes_workers:
+        pool = None if build.pool is None else dataclasses.replace(build.pool, count=kept.worker_count)
+        build = dataclasses.replace(build, loading=kept, pool=pool)
     opened: Iterator[Batch]
     if build.global_order:
         opened = GlobalStream(
