@@ -193,42 +193,6 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed):
     assert_rounds_where_the_reference_does(got_grads[0], want_grads[0], exact_grads[0], "dx")
 
 
-@pytest.mark.parametrize("dtype, out", [(jnp.bfloat16, jnp.bfloat16), (jnp.float32, jnp.float32)])
-def test_xlas_grouped_conv_is_as_exact_as_the_portable_conv(dtype, out):
-    """XLA's grouped conv (`short_conv.native_conv1d`, row 15445) as a layer reaches it
-    (`linear.causal_conv1d` with the choice 'native'): a delta rule's pieces with a bias and masked slots,
-    their gradients as the pieces pull them back, on par with the portable conv's (`xla_conv1d`) from
-    float64 (check 1), and a packed call handed to the portable conv, which stops each document at its
-    start."""
-    from dew.nn import linear
-    from dew.nn.kernels import generation
-
-    def native(x, weights, activation, shift, *, valid, segments, parts, dtype):
-        with generation.chosen(short_conv="native"):
-            return linear.causal_conv1d(x, weights, activation, shift, valid=valid, segments=segments,
-                                        parts=parts, dtype=dtype)
-
-    def drawn(seed):
-        x, weights, shift, _ = operands(2, 37, DELTA, dtype=dtype, bias=True, valid=True,
-                                        seed=[15445, seed])
-        return x, weights, shift, cotangents(x, DELTA, out, seed=[15446, seed])
-
-    _, _, _, kept = operands(2, 37, DELTA, dtype=dtype, bias=True, valid=True)
-
-    def arm(conv):
-        return lambda x, weights, shift, grads: run(conv, x, weights, shift, kept, DELTA, out, grads)
-
-    assert_as_exact(jax.jit(arm(native)), jax.jit(arm(xla_conv1d)), drawn,
-                    f"XLA's grouped conv to {jnp.dtype(out).name} {jnp.dtype(dtype).name}", seeds=FP32_SEEDS,
-                    truth_fn=lambda x, weights, shift, grads: truth(x, weights, shift, kept, DELTA, grads))
-    x, weights, shift, grads = drawn(0)
-    segments = documents(2, 37)
-    packed = run(native, x, weights, shift, kept, DELTA, out, grads, segments=segments)
-    portable = run(xla_conv1d, x, weights, shift, kept, DELTA, out, grads, segments=segments)
-    for mine, theirs in zip(jax.tree.leaves(packed), jax.tree.leaves(portable), strict=True):
-        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
-
-
 def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least():
     """The short conv backward's spans (`conv.span`) for a row of Qwen3.5-9B's 12,288 tokens and its 8,192
     bf16 channels on a B300 (sm103: 148 multiprocessors, each holding two of its warpgroups at a thread's

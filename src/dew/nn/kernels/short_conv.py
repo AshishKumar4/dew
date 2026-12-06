@@ -28,7 +28,7 @@ import numpy as np
 from dew.nn.activations import silu
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import contracted, with_gradients_formed
-from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, compensated_sum, l2_normed
+from dew.nn.precision import at_least_fp32, compensated_sum, l2_normed
 
 from . import generation
 from .generation import INHERENT, Choice
@@ -44,8 +44,8 @@ DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16
 class ConvCase:
     """A conv as the conv selector reads it (`CONV`): whether the kernels run here (`placed`), whether no
     mesh axis splits its operand (`whole`), the operand's `shape`
-    and `dtype`, the dtype it is written in (`out`), its `taps`, its pieces (`parts`, `(width, head)`
-    each) and whether its rows pack documents (`packed`)."""
+    and `dtype`, the dtype it is written in (`out`), its `taps` and its pieces (`parts`, `(width, head)`
+    each)."""
 
     placed: bool
     whole: bool
@@ -54,7 +54,6 @@ class ConvCase:
     out: np.dtype
     taps: int
     parts: tuple[tuple[int, int | None], ...]
-    packed: bool
 
 
 SUPPORTS: tuple[Requirement[ConvCase], ...] = (
@@ -86,28 +85,10 @@ def _fit(width: int, head: int | None) -> bool:
     return conv.fits(width, head)
 
 
-NATIVE_SUPPORTS: tuple[Requirement[ConvCase], ...] = (
-    Requirement('shape', lambda case: len(case.shape) == 3 and case.shape[1] > 0,
-                lambda case: f"a conv over {case.shape}; the grouped conv takes [B, T, C]", row=INHERENT),
-    Requirement('placement', lambda case: case.whole,
-                "a mesh axis splits the conv's operands, whose grouped conv's filter gradient XLA's SPMD "
-                "partitioner sums over every device, replicas included (jax 0.11.2, "
-                "https://github.com/openxla/xla/issues/49382)", row=INHERENT, kind='handoff'),
-    Requirement('documents', lambda case: not case.packed,
-                "a packed call's documents, each convolving as if zeros preceded it, which one conv over a "
-                "row does not stop at", row=INHERENT, kind='handoff'),
-)
-"""What XLA's grouped conv (`native_conv1d`) needs of a conv: its rows by tokens by channels; an operand no
-mesh axis splits and one document a row, a call outside either handed to the conv's next kernel even where
-a run chooses the grouped conv."""
-
-
-CONV: Op[ConvCase] = Op(Choice.SHORT_CONV, (Kernel('mosaic_gpu', SUPPORTS), Kernel('native', NATIVE_SUPPORTS),
-                                            Kernel('xla', (), generic=True)),
+CONV: Op[ConvCase] = Op(Choice.SHORT_CONV, (Kernel('mosaic_gpu', SUPPORTS), Kernel('xla', (), generic=True)),
                         lambda case: 'mosaic_gpu' if generation.backend() == 'gpu' else 'xla')
 """The conv selector: the template's kernels on a GPU where their requirements hold, else XLA's conv
-(`xla_conv1d`); XLA's grouped conv (`native_conv1d`) where a run chooses it, a packed call's documents
-taken by the template or by `xla_conv1d` (`linear.causal_conv1d`)."""
+(`xla_conv1d`)."""
 
 
 def preactivation(window, taps, bias):
@@ -244,32 +225,6 @@ def xla_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, seg
     if valid is not None:
         windows = jnp.where(valid[:, :, None], windows, 0)
     return conv_pieces(windows, parts, dtype)
-
-
-def native_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None,
-                  parts: Sequence[tuple[int, int | None]] | None = None,
-                  dtype=None) -> jax.Array | tuple[jax.Array, ...]:
-    """`causal_conv1d` of an unpacked call by XLA's own depthwise conv: `jax.lax.conv_general_dilated` over
-    the tokens, `K - 1` zeros before them, a group a channel (`feature_group_count`), at least fp32 and its
-    products' sums fp32 (`preferred_element_type`); its bias (`conv_bias`), SiLU, masked slots and pieces as
-    `xla_conv1d`'s, rounded once to `dtype` (x's where None). Its taps' cross-correlation is the causal
-    conv, oldest tap first, as `preactivation` sums it, in the order XLA's conv takes; its products exact
-    fp32 (`EXACT_FLOAT32`), as the portable conv's elementwise products are, where a GPU's conv would take
-    TF32's."""
-    dtype = x.dtype if dtype is None else jnp.dtype(dtype)
-    channels, taps_width = kernel.shape
-    wide = jnp.promote_types(at_least_fp32(x.dtype), dtype)
-    convolved = jax.lax.conv_general_dilated(
-        x.astype(wide), kernel.astype(wide).T[:, None, :], window_strides=(1,),
-        padding=((taps_width - 1, 0),), dimension_numbers=('NWC', 'WIO', 'NWC'),
-        feature_group_count=channels, precision=EXACT_FLOAT32, preferred_element_type=wide)
-    if bias is not None:
-        convolved = convolved + conv_bias(bias.astype(wide), x.shape[:2])
-    if activation:
-        convolved = silu(convolved)
-    if valid is not None:
-        convolved = jnp.where(valid[:, :, None], convolved, 0)
-    return conv_pieces(convolved, parts, dtype)
 
 
 def conv_pieces(convolved, parts, dtype):
