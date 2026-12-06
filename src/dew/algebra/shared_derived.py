@@ -1196,7 +1196,7 @@ def shared_component_54(p0, p1, p7, p8, p3, p4, p5, p6, p11):
     v2 = _generated.bound(lax.select_n_p, v0, p0, v1)
     v3 = lax.broadcast_in_dim_p.bind(v2, shape=p5, broadcast_dimensions=p6, sharding=None)
     v4 = _generated.bound(lax.sub_p, p7, v3)
-    v5, v6, v7 = shared_component_28(v4, p8, p7, p3, p4, p11, p6)
+    v5, _, v7 = shared_component_28(v4, p8, p7, p3, p4, p11, p6)
     return (v5, v7)
 
 
