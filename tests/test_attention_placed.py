@@ -378,7 +378,7 @@ on tcgen05 too (`walked dq`, `placed.QUERIES`: 128 queries a step of 64 keys, dQ
 @INTERPRETS
 @pytest.mark.parametrize("call", ["full", "causal"])
 def test_the_walked_backward_at_width_256_holds_check_1_interpreted(call):
-    """The backward at width 256 pinned on a B200's walked placements as the 4B heads' search finds them
+    """The backward at width 256 pinned on a B200's walked placements as 16 heads over 4's search finds them
     (`MosaicBackward.walked`: the one launch's resident keys and values and its query streams past the
     block there, the two launches, dQ queries first a step of 32 keys, dK/dV keys first a step of 32
     queries, dK's and dV's columns two shares of 128), over 256 tokens, under the interpreter: every
