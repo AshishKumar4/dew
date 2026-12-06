@@ -680,7 +680,8 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
         return jax.lax.dot_general(x, x, (((1,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
 
     assert_contract(native_gram_t32, (x_rect,), (d_rect,), c_bf,
-                    f"symmetric_gram native transposed f32 {edge}", truth_fn=plain_gram_t, plain_fn=plain_gram_t32, without=INTERPRETED_REMAT)
+                    f"symmetric_gram native transposed f32 {edge}", truth_fn=plain_gram_t,
+                    plain_fn=plain_gram_t32, without=INTERPRETED_REMAT)
 
     def native_poly_bf(operand, poly):
         choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
