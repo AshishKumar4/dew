@@ -83,7 +83,7 @@ from dew.nn.backbones.layer_names import (
     stored_layers,
 )
 from dew.nn.dense import _contractions, _linear_site, _plain_dense
-from dew.nn.dropout import Dropout
+from dew.nn.dropout import Dropout, adapter_dropping
 from dew.nn.flops import (
     MissingFlopsCount,
     counted_flops,
@@ -1313,11 +1313,12 @@ def _adapted(model: nn.Module, bound: _Bound) -> nn.Module:
             # An adapter set's call names each row's adapter (`AdapterSet`), which its projections read; the
             # store as the call reads it (`_View`), planned before the branch intercepts the model.
             read = view(self, thaw(variables))
-            with INTERCEPTED(new_value=True), nn.intercept_methods(branch), _selected_rows(adapters):
+            with (INTERCEPTED(new_value=True), nn.intercept_methods(branch), _selected_rows(adapters),
+                  adapter_dropping(bound.dropout)):
                 return super().apply(read, *args, **kwargs)
 
         def init_with_output(self, *args, **kwargs):
-            with INTERCEPTED(new_value=True), nn.intercept_methods(branch):
+            with INTERCEPTED(new_value=True), nn.intercept_methods(branch), adapter_dropping(bound.dropout):
                 output, variables = super().init_with_output(*args, **kwargs)
             return output, _fp8_packed(model, dict(freeze(variables, lambda path: path in factors)))
 

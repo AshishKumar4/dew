@@ -46,7 +46,6 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     masks,
     product_fragments,
     product_results,
-    stacks_parts,
     staging_tiles,
     stream_blocks,
     stream_tile,
@@ -61,7 +60,7 @@ def _parted(call: Call) -> Operand:
     """The form a register operand of the pairs' gradients' products takes: fp32 in `FAST_PARTS` bf16 parts
     (a transposed fp32 operand is no warpgroup MMA's, and 16 bits of each, past the TF32 fla_kda's intra
     takes them in)."""
-    return Operand(call.rows, FAST_PARTS, jnp.dtype(jnp.float32), stacked=stacks_parts(call.family))
+    return Operand(call.rows, FAST_PARTS, jnp.dtype(jnp.float32), stacked=call.family.copies_in_pieces)
 
 
 def _value_blocks(form: Operand, ref, row, column, call: Call, smem,

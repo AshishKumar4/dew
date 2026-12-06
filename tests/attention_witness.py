@@ -210,12 +210,18 @@ FORMS = {"full": {}, "causal": {"causal": True},
 walked), three causal documents packed into the call, their bounds off the key tiles, and a causal call
 under a cap (`CAPS`)."""
 
-ACCURATE_FORMS = ("causal",)
-"""The forms whose accurate backward (two launches about the anchor's split sums) the native witness holds:
-the causal call's, the one its faults read ('accurate', 'parts', 'doubled'); every form's fast backward is
-held. Each form is its own program a generation, so a form's accurate backward is one more compile."""
+BOUNDED = {"bounded": {**FORMS["window"], "segment_ids": FORMS["documents"]["segment_ids"]}}
+"""A form the accurate backward alone is held over: the window's band and the documents' bounds off the key
+tiles at once, under the cap (`CAPS`), so one program holds every mask and the cap the accurate form's walk
+reads beside the causal call's (row 15671)."""
 
-CAPS = {"capped": 3.0}
+ACCURATE_FORMS = ("full", "causal", "bounded")
+"""The forms whose accurate backward (two launches about the anchor's split sums) the native witness holds:
+the unmasked call's program, the causal one's (the one its faults read: 'accurate', 'parts', 'doubled'), and
+`BOUNDED`'s, the window's, documents' and cap's in one compile; every form of `FORMS` holds its fast backward.
+Each is its own program a generation."""
+
+CAPS = {"capped": 3.0, "bounded": 3.0}
 """A form's logit cap (Gemma 2's, `template.Capped`), low enough that the witnessed draws' scaled logits
 (their keys doubled) reach its bend, its reciprocal inexact in fp32 so each constant's rounding is read."""
 
@@ -244,7 +250,7 @@ def capped_constants(form: str, width: int) -> tuple[float, float] | None:
 
 def mask_of(form: str):
     """The keys each query of the witnessed call keeps under `form` (`attention_oracle.kept`)."""
-    return attention_oracle.kept(SHAPE[1], SHAPE[1], **FORMS[form])
+    return attention_oracle.kept(SHAPE[1], SHAPE[1], **{**FORMS, **BOUNDED}[form])
 
 
 def spans_of(form: str, batch: int):
@@ -252,7 +258,7 @@ def spans_of(form: str, batch: int):
     import jax.numpy as jnp
 
     stated = {name: jnp.asarray(value) if name == "segment_ids" else value
-              for name, value in FORMS[form].items()}
+              for name, value in {**FORMS, **BOUNDED}[form].items()}
     return template.spans(SHAPE[1], SHAPE[1], batch, **stated)
 
 

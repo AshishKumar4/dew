@@ -309,10 +309,13 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                                   batch=batch, parts=parts, queries=queries, kinds=kinds, **given)
 
         located = functools.partial(located_at, program)
-        # A deferring walk takes no turns (a turn a step after issuing both products lost to the overlap
-        # alone on a GH200, 1.68 FA3's time against 1.31, M-NA-92).
+        # A deferring walk takes no turns at one barrier (a turn a step after issuing both products, a meeting
+        # of the two, lost to the overlap alone on a GH200, 1.68 FA3's time against 1.31, M-NA-92); where
+        # pinned it takes them in pairs (`fwd._PingPong`). Another walk's turns at the pair's first.
         turns = not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)
-        turn = functools.partial(family.turn, refs.schedule, consumers if turns else 1)
+        paired = fwd.pairs_turns(family, tiles)
+        schedule = refs.schedule.at[0] if paired else refs.schedule
+        turn = functools.partial(family.turn, schedule, consumers if turns else 1)
 
         def placed(at: _Program = program):
             return _placed(at, functools.partial(located_at, at), read.spans, queries=queries)
@@ -360,7 +363,9 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                           family, tuple(tile.at[index] for tile in refs.converted), read.hooked.scales,
                           row if read.sources is None else read.sources[row], lax.div(head, group),
                               tiles.block_k, interpret), value_width=value_width, decided=refs.decided,
-                      past_walks=walked, segmented=segmented, walking=walking, reach=reach)
+                      past_walks=walked, segmented=segmented, walking=walking, reach=reach,
+                      pingpong=(fwd._PingPong(family, refs.schedule, index, named=not interpret)
+                                if paired and program.deferred else None))
 
         if persistent:
             _persisted(program, streams, located_at, consumer, heads=heads, batch=batch, queries=queries,
@@ -437,7 +442,8 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                                          program.stages, peaks=peaks, out_dtype=out_dtype, page=page,
                                          certified=certified, codes=fwd._codes_of(key, read.hooked.scales),
                                          parts=parts, interpret=bool(interpret), params=params,
-                                         in_key=value_columns is not None, decides=decides)
+                                         in_key=value_columns is not None, decides=decides,
+                                         deferred=program.deferred)
     heads_flat = head_flat(family, out_dtype, value_width)
     heads_first = head_first(family, out_dtype, value_width)
     out_type = fwd._out_types(query, value, column_width, out_dtype, parts=parts, splits=splits,
@@ -464,15 +470,9 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                  or (registers is not None
                      and registers + 2 * family.row_registers(block_q, jnp.int32)
                      <= family.registers(consumers)))
-    # A program a multiprocessor (`_persisted`) wherever its walk takes it, unless its pin says not
-    # (`Tiles.persistent`): its `programs`, None where its grid is a program a tile.
-    multiprocessors = generation.gpu_target().multiprocessors
-    programs = multiprocessors if tiles.persistent is not False and multiprocessors is not None and persists(
-        program, peaks=peaks, training=training, certified=certified, decides=decides, flags=flags,
-        splits=splits, page=page, into=read.into, walk_rows=walk_rows, spans=read.spans,
-        coded=fwd._codes_of(key, read.hooked.scales) is not None, relayed=layout.relays,
-        riding_keys=bool(riding(family, kinds, "keys")),
-        turns=not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)) else None
+    programs = _persistent_programs(program, read, key, kinds, layout, peaks=peaks, training=training,
+                                    certified=certified, decides=decides, flags=flags, splits=splits,
+                                    page=page, walk_rows=walk_rows)
     body = _launch_body(program, layout, spec, hooks, heads=heads, kv_heads=kv_heads, group=group, page=page,
                         batch=batch, queries=queries, kinds=kinds, peaks=peaks, training=training,
                         finishes=finishes, certified=certified, interpret=interpret, value_width=value_width,
@@ -509,6 +509,23 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                          approx_math=spec.approximate, name=name, cost=cost, model_flops=model,
                          registers=registers, shared=shared, tmem=tmem, reducing_warpgroups=reduced,
                          reduces=reduces, joined=joined)(query, key, value, *leaves)
+
+def _persistent_programs(program: _Program, read: fwd._Read, key, kinds: tuple, layout, *, peaks: bool,
+                         training: bool, certified: bool, decides: bool, flags: bool, splits: int,
+                         page: int | None, walk_rows: int | None) -> int | None:
+    """A launch's programs where it runs a program a multiprocessor (`_persisted`): wherever its walk takes it
+    (`persists`), unless its pin says not (`Tiles.persistent`); None where its grid is a program a tile."""
+    tiles, family = program.tiles, program.family
+    multiprocessors = generation.gpu_target().multiprocessors
+    if tiles.persistent is False or multiprocessors is None:
+        return None
+    return multiprocessors if persists(
+        program, peaks=peaks, training=training, certified=certified, decides=decides, flags=flags,
+        splits=splits, page=page, into=read.into, walk_rows=walk_rows, spans=read.spans,
+        coded=fwd._codes_of(key, read.hooked.scales) is not None, relayed=layout.relays,
+        riding_keys=bool(riding(family, kinds, "keys")),
+        turns=not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)) else None
+
 
 def _per_role(family: mosaic.Family, consumers: int, consumer: Callable) -> Callable:
     """`consumer(index)` as `family`'s roles run it: each consumer built at its static role where its issuer
@@ -580,6 +597,12 @@ def _persisted(program: _Program, streams, located: Callable, consumer: Callable
 
     def place(index) -> _Program:
         (index,) = index if isinstance(index, tuple) else (index,)
+        # The tile's index as its warp's lane 0 holds it (`Family.uniform`), so ptxas holds its place and
+        # every address and mask bound a step forms from it in uniform registers, as a program a tile's are
+        # from its grid coordinates: held lane by lane, an H100's d128 causal forward's step took 558
+        # instructions a warp against the per-tile walk's 481 (IMAD 50 against 6, R2UR 36), 4-5% longer
+        # (M-NA-129 at 6494d4441).
+        index = program.family.uniform(index)
         rank, rest = lax.div(index, width), lax.rem(index, width)
         tile = count - 1 - rank if program.causal else rank
         return dataclasses.replace(program, place=(lax.div(rest, heads), lax.rem(rest, heads), tile))

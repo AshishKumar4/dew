@@ -64,6 +64,14 @@ class TrainingRead:
     there: a memory read takes each record from RAM after one load of the corpus, with no read of its store
     per record. Whether the corpus fits is not known: its sources' bytes before its steps are not measured.
     A position is saved under its read, so another resumes none of it: it is named, never taken."""
+    written: bool = False
+    """Whether the chain writes its workers (`.workers(n)`), which no step keeps (`kept`)."""
+
+    def kept(self, step: float | None) -> int:
+        """The workers the read starts for a run whose step takes `step` seconds (`DataPartition.step`):
+        those its chain writes, else automatic loading's kept to the step (`Loading.kept_up`), as its reader
+        is built (`dew.data.compile`)."""
+        return self.workers.count if self.written else self.loading.kept_up(step).worker_count
 
 
 _CHOSEN: Mapping[Chooser, str] = {

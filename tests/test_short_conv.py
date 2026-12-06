@@ -202,6 +202,24 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed):
     assert_rounds_where_the_reference_does(got_grads[0], want_grads[0], exact_grads[0], "dx")
 
 
+def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least():
+    """The short conv backward's spans (`conv.span`) for a row of Qwen3.5-9B's 12,288 tokens and its 8,192
+    bf16 channels on a B300 (sm103: 148 multiprocessors, each holding two of its warpgroups at a thread's
+    most registers, a 296-program wave): its waves, each walking a span, within a tenth of the least any
+    split of the row's walk takes over that wave (its programs' tokens over the wave's). Its spans the fewest
+    programs that filled a wave once, rounded up, ten spans of 32 programs took two waves of a span each,
+    nearly twice the least (row 15422: 0.89 TB/s against the forward's 2.9)."""
+    from dew.nn.kernels.targets import TARGETS
+    from dew.nn.kernels.templates.recurrence import conv
+
+    target = TARGETS["sm103"]
+    wave = 2 * target.multiprocessors
+    programs = 8192 // conv.lanes(((8192, None),), jnp.bfloat16)
+    tokens = conv.span(12288, 1, programs, target)
+    walked = -(-(-(-12288 // tokens) * programs) // wave) * tokens
+    assert walked <= 1.1 * 12288 * programs / wave, (tokens, walked)
+
+
 FORKED_GRADIENT_SEEDS = {"permuted": 32, "one token each": 32, "tree": 32}
 """Check 1's declared seeds for LFM2's gated short convolution's gradients over forks by layout
 (`forks_support`), sized by `seeds_for` on armada."""

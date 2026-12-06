@@ -43,7 +43,7 @@ def priced(index: Index, region: Region, identity: tuple, context: tuple,
     if key is None or len(jax_config.trace_context_names()) != before_names:
         return choose()
     found = tuning.stored_choice(target.generation, key)
-    if found is not None and (choice := _restored(found)) is not None:
+    if found is not None and (choice := _restored(found, region)) is not None:
         _log.debug("read a sealed fusion price for %s", target.device_kind)
         return choice
     with _cache.recording() as reads:
@@ -183,11 +183,15 @@ def _data(value) -> str:
 
 
 def _reader(name: str, args: tuple) -> Callable | None:
-    """The facts the shape-only trace may save; an unknown reader remains process-local."""
+    """The facts the shape-only trace may save, JAX's settings a launch's derivation reads among them
+    (`base.SETTINGS`, row 15691: since they were facts, a price reading them was never kept); an unknown
+    reader remains process-local."""
     from dew.nn import precision
+    from dew.nn.kernels.templates import base
 
     for reader, arg in ((report.refusals_of, str), (precision.wide_cpu_arithmetic, None),
-                        (generation.cutlass_built, None), (generation.gpu_placed, None)):
+                        (generation.cutlass_built, None), (generation.gpu_placed, None),
+                        *((setting, None) for setting in base.SETTINGS)):
         arity = (arg is None and not args) or (arg is str and len(args) == 1 and type(args[0]) is str)
         if name == f"{reader.__module__}.{reader.__qualname__}" and arity:
             return reader
@@ -210,8 +214,11 @@ def _storable(reads: _facts.Facts) -> tuple | None:
     return tuple(sorted(stored))
 
 
-def _restored(found: tuning.Rebuilt) -> RegionDecision | None:
-    from dew.algebra.fusion import RegionDecision
+def _restored(found: tuning.Rebuilt, region: Region) -> RegionDecision | None:
+    """`found`'s decision for `region` where each fact its weighing read answers as it did, re-asked under the
+    x64 setting the weighing read them under (`fusion.weighed_widths`: a float32 region's x64 is off whatever
+    the process's, row 15711)."""
+    from dew.algebra.fusion import RegionDecision, weighed_widths
     from dew.nn.kernels.fused_gemm import Analysis
 
     match found:
@@ -220,7 +227,7 @@ def _restored(found: tuning.Rebuilt) -> RegionDecision | None:
         case _:
             return None
 
-    with _cache.recording(alone=True) as checked:
+    with _cache.recording(alone=True) as checked, weighed_widths(region):
         try:
             for fact in reads:
                 match fact:

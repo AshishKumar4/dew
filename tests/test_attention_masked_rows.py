@@ -13,7 +13,7 @@ bf16, every entry sized by its float64 terms (`attention_on_par`). A row
 whose own key is cut but whose block runs on reads its block's later keys
 (`block_groups`). A row that sees keys but weighs none of them (each logit -inf, a bias's or a fill's) of a
 call that hides no key reads NaN, its derivative NaN, as jax.nn's softmax reads it, on the reference path
-and on every template mainloop alike; a masked call's reads zero (row 14116).
+and through the template alike; a masked call's reads zero (row 14116).
 """
 
 import contextlib
@@ -134,15 +134,43 @@ MASSLESS = (1, 40, 4, 2, 64, 64)
 """A call's rows, queries, query heads, key heads, width and keys: two query heads a key head, the queries
 past none of the mainloops' tiles, so each pads them."""
 
-
 HALF = jnp.asarray([MASSLESS[-1] // 2], jnp.int32)
 """A masked call's key lengths: each row's first half of the keys, a power of two of them."""
 
-FORMS = ("unmasked", "masked")
-"""A call of no mask, which reads a row of no mass NaN; one over `HALF` of its keys, which excludes it
-(`KeySpans.excluded`)."""
+
+def _massless_operands():
+    """Zero queries and keys, values of one, and a bias of query head 1's row 3 at -inf on every key (a row
+    of no mass) and query head 2's row 5 on every other key: every weight a power of two, so each mainloop's
+    sums are exact, its outputs 1 or NaN, its gradients 0, multiples of 1/64 or NaN."""
+    batch, queries, heads, kv_heads, width, keys = MASSLESS
+    bias = np.zeros((batch, heads, queries, keys), np.float32)
+    bias[0, 1, 3] = -np.inf
+    bias[0, 2, 5, ::2] = -np.inf
+    return (jnp.zeros((batch, queries, heads, width), jnp.bfloat16),
+            jnp.zeros((batch, keys, kv_heads, width), jnp.bfloat16),
+            jnp.ones((batch, keys, kv_heads, width), jnp.bfloat16), jnp.asarray(bias))
 
 
-MAINLOOPS = ("portable", "triton", "mosaic sm90", "mosaic sm80")
+@pytest.mark.parametrize("masked", [False, True], ids=["unmasked", "masked"])
+def test_a_template_call_reads_a_row_of_no_mass_as_the_reference_path(masked):
+    """`_massless_operands` through the dispatch on the template (`implementation='template'`), unmasked and
+    over `HALF` of its keys: its output and its query's, key's, value's and bias's gradients the reference
+    path's bit for bit. Unmasked, the row of no mass reads NaN, its gradients NaN, as jax.nn's softmax
+    gives them; masked, the row whose visible keys all weigh nothing reads zero, every gradient finite, as
+    the dispatch states its spans' exclusion (`KeySpans.excluded`, row 14116): a backward that read an
+    unmasked row of no mass as masked, or a masked one as unmasked, differs here."""
+    def attended(implementation):
+        def attend(query, key, value, bias):
+            return scaled_dot_product_attention(query, key, value, bias=bias,
+                                                key_value_seq_lengths=HALF if masked else None,
+                                                implementation=implementation)
 
+        out, pull = jax.vjp(attend, *_massless_operands())
+        return out, *pull(jnp.ones_like(out))
 
+    found, expected = attended("template"), attended("reference")
+    row = np.asarray(found[0], np.float32)[0, 3, 1]
+    assert (row == 0).all() if masked else np.isnan(row).all()
+    for name, mine, theirs in zip(("output", "query", "key", "value", "bias"), found, expected, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine, np.float32), np.asarray(theirs, np.float32),
+                                      err_msg=name)

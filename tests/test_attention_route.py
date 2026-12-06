@@ -934,3 +934,76 @@ def test_backward_route_declines_and_runs_with_its_rounded_flag():
         grads = attention_route.backward(q, q, q, spans, template.Hooks(), q, residuals=residuals,
                                          rounded=False, interpret=True)
     assert grads.key.dtype == jnp.float32 and grads.value.dtype == jnp.float32
+
+
+@pytest.mark.parametrize("generation_name", ["sm80", "sm90", "sm120"])
+def test_a_step_over_a_key_cache_takes_cudnn_where_it_measured_more_than_15_percent_faster(generation_name):
+    """A bf16 step over a full key cache (a query a row over key lengths, 32 query heads over 8), as an A100,
+    an H100 and an RTX PRO 6000 serve it by default: cuDNN's whole call infers at each cell where it measured
+    more than 15% faster than the default route (`attention_kernels._CACHE_CELLS`: one and eight rows over
+    4096 keys, one row over 32768, widths 64 and 128; M-NA-119b, M-NA-38), the template within 15% of it
+    (eight rows over 32768, an H100's at width 64 apart) and at a cell none timed (2048 keys, fp16),
+    bible §6, row 15442. A cross-attention of the grouped step's own shape, four queries of 8 heads over 8
+    without key lengths, is no step over a cache: the template (row 15679)."""
+    declared = {(1, 4096, 64), (1, 4096, 128), (1, 32768, 64), (1, 32768, 128), (8, 4096, 64), (8, 4096, 128)}
+    if generation_name == "sm90":
+        declared.add((8, 32768, 64))
+    cells = [(rows, keys, width, jnp.bfloat16)
+             for rows in (1, 8) for keys in (4096, 32768) for width in (64, 128)]
+    cells += [(1, 2048, 128, jnp.bfloat16), (1, 4096, 128, jnp.float16)]
+
+    def taken(attend, *operands):
+        with generation.routes() as routes:
+            jax.eval_shape(attend, *operands)
+        return next(route.kernel for route in routes if route.choice is generation.Choice.ATTENTION)
+
+    with generation.assumed(generation_name):
+        for rows, keys, width, dtype in cells:
+            query = jax.ShapeDtypeStruct((rows, 1, 32, width), dtype)
+            key = jax.ShapeDtypeStruct((rows, keys, 8, width), dtype)
+            lengths = jax.ShapeDtypeStruct((rows,), jnp.int32)
+            step = taken(lambda q, k, n: scaled_dot_product_attention(q, k, k, key_value_seq_lengths=n),
+                         query, key, lengths)
+            expected = ("cudnn_inference" if dtype == jnp.bfloat16 and (rows, keys, width) in declared
+                        else "template")
+            assert step == expected, (rows, keys, width, dtype, step)
+            crossed = taken(lambda q, k: scaled_dot_product_attention(q, k, k),
+                            jax.ShapeDtypeStruct((rows, 4, 8, width), dtype), key)
+            assert crossed == "template", (rows, keys, width, dtype, crossed)
+
+
+def test_a_b200_takes_cudnn_at_the_calls_it_timed_and_the_template_beside_them():
+    """A bf16 causal call on a B200 takes cuDNN at a shape its receipts timed (`attention_kernels._B200`):
+    ET-GRID2-b200's 8 x 2048 at 16/4 d128, ET-CUDNNROWS-b200's Qwen3.5-4B 2 x 4096 at 16/4 d256, and
+    ET-PACKED-b200's packed documents over 12288 tokens a row at one row and four. Beside them, each axis
+    within the timed ranges but at a shape none timed, the template: 2 x 2048 at 8/2 d64, three rows of 257
+    queries over 513 keys, the packed call at two rows, and the timed packed shape over another sequence's
+    documents aligned to their last keys (`CrossDocuments`), which cuDNN takes as their mask, not its packed
+    sequences (rows 15441, 15689). A host loading no cuDNN names the kernel it cannot lower
+    (`selection.Unlowerable`)."""
+    from dew.nn.documents import CrossDocuments
+    from dew.nn.kernels.selection import Unlowerable
+
+    def taken(rows, queries, keys, heads, kv_heads, width, documents=None):
+        query = jax.ShapeDtypeStruct((rows, queries, heads, width), jnp.bfloat16)
+        key = jax.ShapeDtypeStruct((rows, keys, kv_heads, width), jnp.bfloat16)
+        ids = jax.ShapeDtypeStruct((rows, keys), jnp.int32)
+        segments = {None: None, "own": ids, "cross": CrossDocuments(ids, ids)}[documents]
+
+        def attend(q, k, segments):
+            return scaled_dot_product_attention(q, k, k, causal=True, segment_ids=segments,
+                                                max_segments=None if documents is None else 12)
+
+        try:
+            with generation.routes() as routes:
+                jax.eval_shape(attend, query, key, segments)
+        except Unlowerable as unlowered:
+            return unlowered.kernel
+        return next(route.kernel for route in routes if route.choice is generation.Choice.ATTENTION)
+
+    with generation.assumed("sm100"):
+        timed = [taken(8, 2048, 2048, 16, 4, 128), taken(2, 4096, 4096, 16, 4, 256),
+                 taken(1, 12288, 12288, 16, 4, 256, "own"), taken(4, 12288, 12288, 16, 4, 256, "own")]
+        beside = [taken(2, 2048, 2048, 8, 2, 64), taken(3, 257, 513, 8, 2, 64),
+                  taken(2, 12288, 12288, 16, 4, 256, "own"), taken(1, 12288, 12288, 16, 4, 256, "cross")]
+    assert timed == ["cudnn"] * 4 and beside == ["template"] * 4, (timed, beside)

@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, seeds_for
 
 from dew.algebra import (
     acceptance,
@@ -54,6 +54,36 @@ def test_the_written_modules_are_what_generation_writes(on_its_platform):
     assert {name for found in made for name in found.declarations} == set(generate.DECLARATIONS)
 
 
+def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects():
+    """Component sharing (`_component_sharing.shared`) factors one helper of two forms whose operations are
+    the same: one whose float literals are written over the dtype of the value it selects (`printed.DtypeOf`
+    of that operand) and one over another operand. A literal's dtype anchor is a slot of its own, joined
+    with another only where every copy fills them alike (row 15684: a second helper repeated a positive
+    mask's whole body where its anchor was its selected value)."""
+    from dew.algebra import _component_sharing, printed
+
+    def masked(gate, value):
+        spread = jax.lax.broadcast_in_dim(gate, (4, 3), (0,))
+        return jnp.where(spread > 0, value, 0.0)
+
+    def body(function, *operands):
+        found, _ = printed.formed(jax.make_jaxpr(function)(*operands))
+        return found
+
+    gate, value = jnp.zeros((4,), jnp.float32), jnp.zeros((4, 3), jnp.float32)
+    # Each form's literals take the dtype of its first float operand: the gate, else the selected value.
+    apart = body(masked, gate, value)
+    alike = body(lambda value, gate: masked(gate, value), value, gate)
+    found = _component_sharing.shared({"apart": apart, "alike": alike})
+    assert [name for name in found if name.startswith("shared_component")] == ["shared_component_0"]
+    # Each form, emitted calling the helper, computes its mask on values of both signs.
+    emitted = printed.loaded_module("\n\n".join(form.render(name) for name, form in found.items()), "shared")
+    gate = jnp.asarray([1.0, -2.0, 0.0, 3.0], jnp.float32)
+    value = jnp.arange(1.0, 13.0, dtype=jnp.float32).reshape(4, 3)
+    for (made,), name in ((emitted["apart"](gate, value), "apart"), (emitted["alike"](value, gate), "alike")):
+        np.testing.assert_array_equal(np.asarray(made), np.asarray(masked(gate, value)), err_msg=name)
+
+
 def exponentials(x):
     """`exp(x)`, a stable form's declaration in miniature."""
     return jnp.exp(x)
@@ -66,7 +96,7 @@ def test_each_generated_form_is_on_par_with_its_declaration(name, policy):
     (`Cases.judged`), each judged apart, as its admission judged it."""
     form = generate.DECLARATIONS[name]
     if isinstance(form, generate.TangentForm):
-        _assert_tangent_on_par(name.rsplit(".", 1)[1], form, policy)
+        _assert_tangent_on_par(name, form, policy)
         return
     assert isinstance(form, generate.StableForm | generate.ComponentForm)
     truth = form.truth if isinstance(form, generate.ComponentForm) else form.function
@@ -78,13 +108,43 @@ def test_each_generated_form_is_on_par_with_its_declaration(name, policy):
 
 
 def _assert_tangent_on_par(name: str, form: generate.TangentForm, policy: str) -> None:
-    """A derived tangent's generated form, run through its binder (`tangents.tangent`) at its declaration's
-    extents with its rows doubled, beside its transpose, on par with JAX's derivative of its meaning against
-    the float64 truth (check 1), on the declaration's draws and each of its families, as its admission
-    judged it."""
+    """A derived tangent's (`name`, its declaration's qualified name) generated form, run through its binder
+    (`tangents.tangent`) at its declaration's extents with its rows doubled, beside its transpose, on par with
+    its reference against the float64 truth (check 1): JAX's derivative of its meaning, or the site's former
+    arithmetic where the declaration states it (`TangentForm.baseline`), on the declaration's draws and each
+    of its families, as its admission judged it."""
     for case in form.cases.operands:
-        _assert_tangent_case_on_par(name, form, policy, tuple(
-            jax.ShapeDtypeStruct((2 * primal.shape[0], *primal.shape[1:]), primal.dtype) for primal in case))
+        wide = any(jnp.dtype(primal.dtype) == jnp.float64 for primal in case)
+        # A float64 case typed, and held, with 64-bit values on, as its generation chose it.
+        with jax.enable_x64(new_val=wide):
+            primals = tuple(jax.ShapeDtypeStruct((2 * primal.shape[0], *primal.shape[1:]), primal.dtype)
+                            for primal in case)
+            if wide:
+                _assert_tangent_case_in_range(name, form, policy, primals)
+            else:
+                _assert_tangent_case_on_par(name.rsplit(".", 1)[1], form, policy, primals)
+
+
+def _assert_tangent_case_in_range(name: str, form: generate.TangentForm, policy: str, primals: tuple) -> None:
+    """A float64 case's generated form, run through its binder at `primals`: finite, and no normal float
+    flushed to zero, wherever its float64 truth is a normal float (`_TangentCase.strict`), on its
+    declaration's draws, families and range holds, as its generation held it. Check 1 judges no float64
+    form: its truth is of its own precision."""
+    held = generate._TangentCase.of(name, form, primals, {})
+    count = len(primals)
+
+    def tangent(*found):
+        return tangents.tangent(name.rsplit(".", 1)[1], form.layout, found[:count], found[count:2 * count],
+                                found[2 * count], chosen=policy)
+
+    with generate._generating(policy, tangents.TARGET):
+        assert held.strict(tangent), f"{name} ({policy}): not in range where its float64 truth is"
+
+
+def _baseline_of(baseline, count: int, *found):
+    """A declaration's baseline (`TangentForm.baseline`) over a tangent's operands `(*primals, *directions,
+    *values)`."""
+    return baseline(*found[:2 * count])
 
 
 def _assert_tangent_case_on_par(name: str, form: generate.TangentForm, policy: str, primals: tuple) -> None:
@@ -92,7 +152,8 @@ def _assert_tangent_case_on_par(name: str, form: generate.TangentForm, policy: s
     values = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
                    for leaf in jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
     operands = (*primals, *primals, *values)
-    written = tangents.derived_function(form.meaning, primals)
+    written = (tangents.derived_function(form.meaning, primals) if form.baseline is None
+               else functools.partial(_baseline_of, form.baseline, count))
     axes = None if form.layout == "elementwise" else tuple(range(1, len(primals[0].shape)))
 
     def emitted(*found):
@@ -108,10 +169,18 @@ def _assert_tangent_case_on_par(name: str, form: generate.TangentForm, policy: s
     with generate._generating(policy, tangents.TARGET):
         for family, drawn in (("drawn", form.cases.draw), *form.cases.families.items()):
             draw = tangents.cotangents_drawn(tangents.drawn(form.meaning, drawn, count), len(results))
-            assert_as_exact(jax.jit(tangents.with_transpose(emitted, count, len(values))),
-                            jax.jit(tangents.with_transpose(written, count, len(values))),
-                            lambda seed, draw=draw: draw(seed, pulled), f"{name} ({policy}), {family}",
-                            seeds=form.cases.seeds, truth_fn=truth)
+            ours = jax.jit(tangents.with_transpose(emitted, count, len(values)))
+            reference = jax.jit(tangents.with_transpose(written, count, len(values)))
+            label = f"{name} ({policy}), {family}"
+
+            def drawn_at(seed, draw=draw):
+                return draw(seed, pulled)
+
+            # A baseline is the site's former arithmetic, as exact as the form to within its roundings'
+            # order: their paired ratio resolves at the seeds it takes (`seeds_for`).
+            seeds = (form.cases.seeds if form.baseline is None
+                     else seeds_for(reference, drawn_at, label, truth_fn=truth, dew_fn=ours))
+            assert_as_exact(ours, reference, drawn_at, label, seeds=seeds, truth_fn=truth)
 
 
 def nested(x, y):

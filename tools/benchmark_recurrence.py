@@ -12,6 +12,7 @@ Arms, each on the same operands:
   `fla_gdn` or `fla_kda`), mamba_ssm's port (`mamba_ssd.ssd_scan`, a refusal where it does not take
   the shape), the short conv's kernel (`linear.causal_conv1d`);
 - `xla`: the portable math in XLA (`chunk` with `generation.chosen`'s 'xla', `short_conv.xla_conv1d`);
+- `native`: the short conv by XLA's own grouped conv (`_grouped_conv`), no kernel of Dew's;
 - `fla`: fla's own torch/Triton kernels (`chunk_gated_delta_rule` on the queries and keys repeated
   over the value heads, as the layers hand them to it, `chunk_kda`, `causal_conv1d`,
   `chunk_log_linear_attn`, `chunk_lightning_attn`);
@@ -89,6 +90,8 @@ SHAPES = {
     'nemotron-h-30b-ssd': Shape('ssd', 8, 64, 128, 64, chunk=128),
     # The Qwen3.5-27B gated delta net's conv over its queries, keys and values.
     'qwen3.5-27b-conv': Shape('conv', 16, 48, 128, 128),
+    # The Qwen3.5-9B gated delta net's conv over a training row of its 12,288 tokens (row 15422's B300).
+    'qwen3.5-9b-conv': Shape('conv', 16, 32, 128, 128, length=12288),
     # fla's LogLinearMamba2Config (Mamba2Config's defaults): hidden 2048, expand 2, heads of 64, state 128,
     # one group: 64 heads (row 1446).
     'log-linear-mamba2': Shape('loglinear', 1, 64, 128, 64),
@@ -102,11 +105,11 @@ SHAPES = {
 
 ARMS = {'gdn': ('template', 'mosaic', 'hand', 'xla', 'fla', 'flashqla'),
         'kda': ('template', 'mosaic', 'hand', 'xla', 'fla'),
-        'ssd': ('template', 'mosaic', 'hand', 'xla', 'mamba_ssm'), 'conv': ('hand', 'xla', 'fla'),
+        'ssd': ('template', 'mosaic', 'hand', 'xla', 'mamba_ssm'), 'conv': ('hand', 'xla', 'native', 'fla'),
         'loglinear': ('template', 'mosaic', 'xla', 'fla'), 'lightning': ('template', 'mosaic', 'xla', 'fla'),
         'selective': ('template', 'mosaic', 'xla', 'mamba_ssm')}
 
-JAX_ARMS = ('template', 'mosaic', 'hand', 'xla')
+JAX_ARMS = ('template', 'mosaic', 'hand', 'xla', 'native')
 """The arms `jax` mode runs (`jax_arms`), each on the shapes whose `ARMS` list it."""
 
 
@@ -194,6 +197,24 @@ def _levels(length: int) -> int:
     return int(np.ceil(np.log2(length))) + 1
 
 
+def _grouped_conv(x, taps):
+    """The short conv with SiLU by XLA's own depthwise conv (`jax.lax.conv_general_dilated`, a group a
+    channel, `K - 1` zeros before the tokens), in fp32, rounded once to `x`'s dtype (row 15445). It is no
+    kernel of Dew's: its forward and gradient took 3.13 ms on Qwen3.5-27B's conv and 7.44 on 9B's against
+    the template's 0.77 and 1.88 on an A100 SXM4, 5.10 and 11.68 against 0.32 and 0.77 on a GH200
+    (REC-m4-conv-a100-f392b203, REC-m4-conv-gh200-f392b203)."""
+    import jax
+
+    from dew.nn.activations import silu
+
+    channels, width = taps.shape
+    convolved = jax.lax.conv_general_dilated(
+        x.astype(np.float32), taps.astype(np.float32).T[:, None, :], window_strides=(1,),
+        padding=((width - 1, 0),), dimension_numbers=('NWC', 'WIO', 'NWC'), feature_group_count=channels,
+        precision=jax.lax.Precision.HIGHEST, preferred_element_type=np.float32)
+    return silu(convolved).astype(x.dtype)
+
+
 def jax_parts(shape: Shape, host: bool = False) -> tuple[dict, dict, tuple, object]:
     """`shape`'s JAX arms by name (functions of its inputs), each arm's refusal where it does not take the
     shape, its inputs and its cotangents: `jax_arms` times them; a window of every family's cells
@@ -210,7 +231,8 @@ def jax_parts(shape: Shape, host: bool = False) -> tuple[dict, dict, tuple, obje
     if shape.kind == 'conv':
         x, taps = given['x'].astype(bf16), given['taps'].astype(bf16)
         arms = {'hand': lambda x, taps: linear.causal_conv1d(x, taps),
-                'xla': lambda x, taps: short_conv.xla_conv1d(x, taps, activation=True)}
+                'xla': lambda x, taps: short_conv.xla_conv1d(x, taps, activation=True),
+                'native': _grouped_conv}
         inputs, cotangents = (x, taps), given['dy'].astype(bf16)
     else:
         builder = {'ssd': _ssd_parts, 'loglinear': _loglinear_parts, 'lightning': _lightning_parts,

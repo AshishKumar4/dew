@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from forks_support import LAYOUTS, assert_forks_as_own_rows
+from jax.core import ShapedArray
 from model_support import attending, decode_through
 from reference_error import (
     assert_as_exact,
@@ -288,6 +289,36 @@ def test_a_grouped_norms_layer_trains_on_the_template_under_the_accurate_forms()
     assert all(np.all(np.isfinite(leaf)) for leaf in jax.tree.leaves(gradient))
 
 
+def test_a_watched_grouped_norm_runs_as_its_modules_call():
+    """An fp32 Mamba-2 mixer of two-head norm groups, whose norm the scan takes where nothing watches it
+    (`Mamba2._in_scan`), over an unmasked batch: a training inspection naming the norm (`inspection.watching`)
+    sows its output's statistics, and a Flax interceptor zeroing the norm's output makes every token's output
+    the output projection's of zero (row 15592: the norm's only call was `weight`, the inspection sowed
+    nothing and the interceptor changed nothing)."""
+    from dew.nn import inspection
+    from dew.nn.mixers.mamba2 import Mamba2, MambaRMSNormGated
+
+    layer = Mamba2(emb_features=8, num_heads=4, head_dim=4, state_size=4, n_groups=2, conv_kernel=4,
+                   norm_groups=2, dtype=jnp.float32)
+    hidden = jnp.asarray(np.random.default_rng(15592).standard_normal((1, 8, 8)), jnp.float32)
+    variables = layer.init(jax.random.key(0), hidden)
+    with inspection.watching(("MambaRMSNormGated",)):
+        _, state = layer.apply(variables, hidden, mutable=[inspection.INSPECTED])
+    assert inspection.SOWN in state[inspection.INSPECTED]["norm"], state
+
+    def zeroed(next_fun, args, kwargs, context):
+        output = next_fun(*args, **kwargs)
+        if isinstance(context.module, MambaRMSNormGated) and context.method_name == "__call__":
+            return jnp.zeros_like(output)
+        return output
+
+    plain = layer.apply(variables, hidden)
+    with nn.intercept_methods(zeroed):
+        intercepted = np.asarray(layer.apply(variables, hidden))
+    assert not np.array_equal(intercepted, plain)
+    np.testing.assert_array_equal(intercepted, np.broadcast_to(intercepted[:, :1], intercepted.shape))
+
+
 def test_a_masked_rows_readout_reaches_no_grouped_norms_weight_gradient():
     """An fp32 Mamba-2 mixer of two heads under one norm group, its one token masked out (`valid`), its
     decays' logs 100 (each head's decay -inf, the masked token's step zero, its readout NaN, -inf * 0): its
@@ -453,3 +484,33 @@ def test_a_layer_trains_with_its_rows_split_over_an_explicit_axis():
         assert_as_exact(jax.jit(split), jax.jit(run(jnp.float32)), draw,
                         "a Mamba-2 mixer, its rows split over an Explicit axis", seeds=16,
                         truth_fn=jax.jit(run(jnp.float64)))
+
+
+@pytest.mark.parametrize("kernel", ["fused", "xla"])
+def test_a_16_bit_layers_decode_token_is_in_its_compute_dtype(kernel):
+    """A bf16 Mamba-2's decode token on the fused step and on the unfused one: the scan's output, named for
+    the remat policy (`Residual.SCAN`, `linear.held_scan`'s), in the layer's compute dtype on both, as its
+    prefill's (`_ssd`), and the recurrent state its cache keeps in the cache's fp32 (row 11726: the fused
+    step left its output in fp32 where the unfused one rounded it to the compute dtype), read off the token's
+    typed program."""
+    import delta_decode_matrix
+    from jax.extend.core import primitives
+
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.residuals import Residual
+
+    layer = delta_decode_matrix.initialized('mamba2', dtype=jnp.bfloat16)
+    module = layer.make()
+    variables, cache, tokens = layer.drawn(0, jnp.float32)
+
+    def token(variables, cache, token):
+        return module.apply({**variables, "cache": cache}, token, MixerCall(decode=True), mutable=["cache"])
+
+    with generation.chosen(delta_decode=kernel, **delta_decode_matrix.REFERENCES):
+        traced, (_, after) = jax.make_jaxpr(token, return_shape=True)(variables, cache, tokens[:, :1])
+    scanned = [aval.dtype for equation in programs.equations(traced.jaxpr)
+               if equation.primitive is primitives.name_p and equation.params["name"] == Residual.SCAN
+               and isinstance(aval := equation.invars[0].aval, ShapedArray)]
+    assert scanned == [jnp.dtype(jnp.bfloat16)]
+    assert after["cache"][layer.state].dtype == jnp.float32

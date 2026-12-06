@@ -47,8 +47,8 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     role_tiles,
     sequence_live,
     sequence_walk,
-    stacks_parts,
     staging_tiles,
+    stored_unless,
     stream_blocks,
     stream_tile,
     stream_views,
@@ -259,7 +259,7 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     # token's own writes (`Call.apart`), whose diagonal pairs are no scores (row 15195).
     grouped = (tiles.grouped_read and call.gated_keys and call.limbed and run.scale == 1. and decayed
                and run.batch == 1 and starts is None and run.table is None and call.given.parts == 1
-               and call.held.parts == 1 and call.group > 1 and not call.apart)
+               and call.held.parts == 1 and call.group > 1 and not call.apart and _grouped_takes(call))
     read_grads = _read_gradients(run, laid_do, dv2, dh, grouped=grouped)
     dq, dk, dw, after, leaving, memory, ds, decay_pairs = read_grads
     kept_ = Kept(run, local, dh, dv2, dh0, ds, decay_pairs, dq, dk, dw, after, leaving, memory,
@@ -306,6 +306,9 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     extra = None if dk_w is None else keyed(headed(dk_w, width))
     if dg is not None:
         dg = run.unlaid(dg)
+        if run.resets:
+            # A start's decay scales a memory reset to none (`chunk_forward.RESET`): no gradient.
+            dg = jnp.where(jnp.asarray(starts, bool)[..., None], 0.0, dg)
         if g.ndim == 1:
             dg = dg.sum((0, 1))
     grads = _unlaid(run, (q, k, v, g, beta), dq, dk, dv, dg,
@@ -379,6 +382,13 @@ def _key_kept_backward(run, operands: tuple, laid_do, dht, tiles: Tiles, starts,
     dreads = (None if d_reads is None or reads is None else run.unlaid(
         d_reads.reshape(rows, heads // call.group, width))[..., :run.key_width].astype(reads.dtype))
     return (*_tabled_gradients(run, grads, taken), None, _entered_gradient(run, taken), dreads), key_kept
+
+
+def _grouped_takes(call: Call) -> bool:
+    """Whether the grouped read's Triton kernels (`ssd_grouped`, `mamba_ssd.grouped_read_grads`) take
+    `call`'s physical widths: its keys', values' and chunk's each a power of two, which their tiles load
+    whole; a padded value head of 80 or 96 keeps the Mosaic read."""
+    return all(n & (n - 1) == 0 for n in (call.width, call.value_width, call.chunk))
 
 
 def _read_gradients(run, do, dv, dh, *, grouped):
@@ -724,7 +734,7 @@ def _reverse_operands(call: Call) -> tuple[Operand, Operand, Operand]:
     if call.per_key:
         return held, held, call.given
     return call.given, held, Operand(call.rows, 2 if held.parts == 1 else held.parts, jnp.dtype(jnp.float32),
-                                     stacked=stacks_parts(call.family))
+                                     stacked=call.family.copies_in_pieces)
 
 
 def _coarse_reads(call: Call) -> bool:
@@ -916,11 +926,13 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
     steps = call.chunks / sequences
     held = dataclasses.replace(call.held, rows=call.rows)
     final_landing, after = final_memory_landing(call, bv)
-    return launch_kernel(program, call, out_type=out_type, grid=(value_width // walked_width, sequences,
-                                                                 call.heads),
+    # A sequence and head's value blocks adjacent in the launch's order, reading its keys while L2 holds them
+    # (`states._states_launched`).
+    return launch_kernel(program, call, out_type=out_type, grid=(sequences, call.heads,
+                                                                 value_width // walked_width),
                          # Two deep where the block holds both, else one: fp32's two parts and 256-wide keys
                          # took 237920 and 282848 bytes, past an H100's 232448 (fp32-plan-sm90, cdcd620ef).
-                         grid_names=("blocks", "sequences", "heads"), blocks=blocks, stages=(1, 2),
+                         grid_names=("sequences", "heads", "blocks"), blocks=blocks, stages=(1, 2),
                          steps=steps, model=2 * (1 + call.walks_values + call.delta) * chunk * width
                          * walked_width * steps,
                          held=table_held(_reverse_held(call, bv), call, table, bv),
@@ -1010,19 +1022,23 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
             n = chunks - 1 - f
             load_scale = turn_load_scale(
                 table_refs[0] if table is not None and table.turning is not None else None, n)
-            for i, part in enumerate(grad):
-                memory_stored(call, dh_ref, part, i, memory(n, i), column, bv, lands, before_store)
-                if entered_ref is not None:
-                    entered = stream_tile(slots, f"entered{i}", call.memories, columns=columns)
-                    decayed_mem = algebra.key_memory_decay(entered.value(), part)
-                    decay_ref[0].at[column // bv, pl.ds(memory(n, i), call.block)][...] = (
-                        decayed_mem if load_scale is None else decayed_mem * load_scale)
+            @stored_unless(call, lambda: sequence.quiet_at(n, back=True))
+            def _():
+                for i, part in enumerate(grad):
+                    memory_stored(call, dh_ref, part, i, memory(n, i), column, bv, lands, before_store)
+                    if entered_ref is not None:
+                        entered = stream_tile(slots, f"entered{i}", call.memories, columns=columns)
+                        decayed_mem = algebra.key_memory_decay(entered.value(), part)
+                        decay_ref[0].at[column // bv, pl.ds(memory(n, i), call.block)][...] = (
+                            decayed_mem if load_scale is None else decayed_mem * load_scale)
 
             def stored(b, dv):
                 # Block `b`'s corrected values' gradient, as it is formed.
-                before_store()
-                grads.store(dv_ref, dv, n * chunk + b * call.pair, call.pair, h * value_width + column, bv,
-                            family=family, smem=lands[f"corrected{b}"], wait=False)
+                @stored_unless(call, lambda: sequence.quiet_at(n, back=True))
+                def _():
+                    before_store()
+                    grads.store(dv_ref, dv, n * chunk + b * call.pair, call.pair, h * value_width + column,
+                                bv, family=family, smem=lands[f"corrected{b}"], wait=False)
 
             grad = _reverse_carried(call, slots, grad, columns, issue, prefix_refs, h, n, scale=scale,
                                     emit=stored if call.walks_values else None)

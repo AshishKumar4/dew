@@ -3,7 +3,7 @@
 Declarations: dew.algebra.tangent_cases.compensated_sum, dew.algebra.tangent_cases.compensated_pair_sum,
   dew.algebra.tangent_cases.largest_peak, dew.algebra.tangent_cases.exp, dew.algebra.tangent_cases.exp2,
   dew.algebra.tangent_cases.softplus, dew.algebra.tangent_cases.logistic,
-  dew.algebra.tangent_cases.gelu_exact.
+  dew.algebra.tangent_cases.gelu_exact, dew.algebra.tangent_cases.squash.
 Rule sets: identities, contracted, stable, linear, reuse, joined.
 egglog 14.0.0.post2; measured on cpu.
 
@@ -47,7 +47,7 @@ def _compensated_pair_sum_0(x1, x2, x3, x4, x5):
 
 def _largest_peak_0(x1, x2, x3):
     v4 = lax.abs_p.bind(x1)
-    v5 = _generated.bound(lax.ge_p, x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v5 = _generated.bound(lax.ge_p, x1, np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype))
     v6 = lax.neg_p.bind(x2)
     v7 = _generated.bound(lax.select_n_p, v5, v6, x2)
     v8 = lax.reshape_p.bind(x3, new_sizes=_generated.kept(x1), dimensions=None, sharding=None)
@@ -66,19 +66,17 @@ def _exp_0(x1, x2, x3):
 
 
 def _exp2_0(x1, x2, x3):
-    v4 = lax.log_p.bind(
-        np.array(float.fromhex('0x1.0000000000000p+1'), dtype=jnp.dtype('float32')), accuracy=None)
+    v4 = lax.log_p.bind(np.array(float.fromhex('0x1.0000000000000p+1'), dtype=x1.dtype), accuracy=None)
     v5 = _generated.bound(lax.mul_p, v4, x3, out_dtype=None)
     v6 = _generated.bound(lax.mul_p, v5, x2, out_dtype=None)
     return (v6,)
 
 
 def _softplus_0(x1, x2, x3):
-    v4 = _generated.bound(lax.sub_p, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), x1)
+    v4 = _generated.bound(lax.sub_p, np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype), x1)
     v5 = activations.logistic(v4)
-    v6 = _generated.bound(
-        lax.mul_p, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')), v5, out_dtype=None)
-    v7 = _generated.bound(lax.sub_p, x1, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v6 = _generated.bound(lax.mul_p, np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype), v5, out_dtype=None)
+    v7 = _generated.bound(lax.sub_p, x1, np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype))
     v8 = activations.logistic(v7)
     v9 = _generated.bound(lax.add_p, v6, v8)
     v10 = _generated.bound(lax.mul_p, v9, x2, out_dtype=None)
@@ -86,8 +84,7 @@ def _softplus_0(x1, x2, x3):
 
 
 def _logistic_0(x1, x2, x3):
-    v4 = _generated.bound(
-        lax.sub_p, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')), x3)
+    v4 = _generated.bound(lax.sub_p, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype), x3)
     v5 = _generated.bound(lax.mul_p, v4, x3, out_dtype=None)
     v6 = _generated.bound(lax.mul_p, v5, x2, out_dtype=None)
     return (v6,)
@@ -104,22 +101,18 @@ def _logistic_1(x1, x2, x3):
 def _gelu_exact_0(x1, x2, x3):
     v4 = lax.neg_p.bind(x1)
     v5 = _generated.bound(
-        lax.mul_p, v4, np.array(float.fromhex('0x1.6a09e60000000p-1'), dtype=jnp.dtype('float32')),
-        out_dtype=None)
+        lax.mul_p, v4, np.array(float.fromhex('0x1.6a09e60000000p-1'), dtype=x1.dtype), out_dtype=None)
     v6 = lax.erfc_p.bind(v5, accuracy=None)
     v7 = _generated.bound(
-        lax.mul_p, v6, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float32')),
-        out_dtype=None)
+        lax.mul_p, v6, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=x1.dtype), out_dtype=None)
     v8 = lax.broadcast_in_dim_p.bind(
-        np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')), shape=(x1.shape[0],),
+        np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype), shape=(x1.shape[0],),
         broadcast_dimensions=(), sharding=_generated.placed_like(x1))
     v9 = lax.neg_p.bind(v8)
     v10 = _generated.bound(
-        lax.mul_p, v9, np.array(float.fromhex('0x1.6a09e60000000p-1'), dtype=jnp.dtype('float32')),
-        out_dtype=None)
+        lax.mul_p, v9, np.array(float.fromhex('0x1.6a09e60000000p-1'), dtype=x1.dtype), out_dtype=None)
     v11 = lax.abs_p.bind(v5)
-    v12 = _generated.bound(
-        lax.min_p, v11, np.array(float.fromhex('0x1.6000000000000p+3'), dtype=jnp.dtype('float32')))
+    v12 = _generated.bound(lax.min_p, v11, np.array(float.fromhex('0x1.6000000000000p+3'), dtype=x1.dtype))
     v13 = lax.bitcast_convert_type_p.bind(v12, new_dtype=jnp.dtype('int32'))
     v14 = _generated.bound(lax.and_p, v13, np.array(-4096, dtype=jnp.dtype('int32')))
     v15 = lax.bitcast_convert_type_p.bind(v14, new_dtype=jnp.dtype('float32'))
@@ -131,26 +124,32 @@ def _gelu_exact_0(x1, x2, x3):
     v21 = _generated.bound(lax.mul_p, v19, v20, out_dtype=None)
     v22 = lax.neg_p.bind(v21)
     v23 = _generated.bound(
-        lax.polynomial_p, v22, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')),
-        np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float32')),
-        np.array(float.fromhex('0x1.5555560000000p-3'), dtype=jnp.dtype('float32')),
-        np.array(float.fromhex('0x1.5555560000000p-5'), dtype=jnp.dtype('float32')),
-        np.array(float.fromhex('0x1.1111120000000p-7'), dtype=jnp.dtype('float32')))
+        lax.polynomial_p, v22, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype),
+        np.array(float.fromhex('0x1.0000000000000p-1'), dtype=x1.dtype),
+        np.array(float.fromhex('0x1.5555560000000p-3'), dtype=x1.dtype),
+        np.array(float.fromhex('0x1.5555560000000p-5'), dtype=x1.dtype),
+        np.array(float.fromhex('0x1.1111120000000p-7'), dtype=x1.dtype))
     v24 = _generated.bound(lax.mul_p, v22, v23, out_dtype=None)
     v25 = _generated.bound(lax.mul_p, v18, v24, out_dtype=None)
     v26 = _generated.bound(lax.add_p, v25, v18)
     v27 = _generated.bound(lax.mul_p, v10, v26, out_dtype=None)
     v28 = _generated.bound(
-        lax.mul_p, x1, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=jnp.dtype('float32')),
-        out_dtype=None)
+        lax.mul_p, x1, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=x1.dtype), out_dtype=None)
     v29 = _generated.bound(
-        lax.mul_p, v28, np.array(float.fromhex('-0x1.20dd760000000p+0'), dtype=jnp.dtype('float32')),
-        out_dtype=None)
+        lax.mul_p, v28, np.array(float.fromhex('-0x1.20dd760000000p+0'), dtype=x1.dtype), out_dtype=None)
     v30 = _generated.bound(lax.mul_p, v27, v29, out_dtype=None)
     v31 = _generated.bound(lax.add_p, v7, v30)
     v32 = lax.copy_p.bind(v31)
     v33 = _generated.bound(lax.mul_p, x2, v32, out_dtype=None)
     return (v33,)
+
+
+def _squash_0(x1, x2, x3):
+    v4 = lax.abs_p.bind(x1)
+    v5 = _generated.bound(lax.add_p, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype), v4)
+    v6 = _generated.bound(lax.div_p, x2, v5)
+    v7 = _generated.bound(lax.div_p, v6, v5)
+    return (v7,)
 
 
 _compensated_pair_sum_forms = _generated.Forms(single=True, cases={
@@ -236,6 +235,10 @@ _logistic_forms = _generated.Forms(single=True, cases={
         _logistic_0,
     ('accurate', 'sm90', (*('float32[1]',) * 3,)):
         _logistic_1,
+    ('default', 'sm90', (*('float64[1]',) * 3,)):
+        _logistic_0,
+    ('accurate', 'sm90', (*('float64[1]',) * 3,)):
+        _logistic_1,
 }, shaped=False)
 
 
@@ -255,3 +258,20 @@ _softplus_forms = _generated.Forms(single=True, cases={
 def softplus(*operands, policy: str = 'default', target: str = 'sm90'):
     """softplus's generated form for `policy` and `target` at its operands' case."""
     return _generated.call(_softplus_forms, operands, policy, target)
+
+
+_squash_forms = _generated.Forms(single=True, cases={
+    ('default', 'sm90', (*('float32[1]',) * 3,)):
+        _squash_0,
+    ('accurate', 'sm90', (*('float32[1]',) * 3,)):
+        _squash_0,
+    ('default', 'sm90', (*('float64[1]',) * 3,)):
+        _squash_0,
+    ('accurate', 'sm90', (*('float64[1]',) * 3,)):
+        _squash_0,
+}, shaped=False)
+
+
+def squash(*operands, policy: str = 'default', target: str = 'sm90'):
+    """squash's generated form for `policy` and `target` at its operands' case."""
+    return _generated.call(_squash_forms, operands, policy, target)

@@ -7291,6 +7291,7 @@ tensorstore==0.1.85 \
     --hash=sha256:f5dae40b25cf99543d466d054b99064354055c2813470440fe46503cbaf450a0 \
     --hash=sha256:f9cd1b6139ed480512b3df7d3be7c8cbcdc65ddd63553f94deca61686339ad4b
     # via
+    #   dewml (pyproject.toml)
     #   flax
     #   orbax-checkpoint
 termcolor==3.3.0 \

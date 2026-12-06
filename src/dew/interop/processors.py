@@ -27,6 +27,19 @@ if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
 
+def source_files(source: SourceReference) -> Mapping[str, str]:
+    """What a processor's `source` is: each file of its snapshot's root a load reads but weights
+    (`METADATA_PATTERNS`, its own code too where it runs it) by its hash, whatever folder within it the
+    processor reads (`load_processor`), as a run records them to hold them (`Processor.source_files`,
+    `dew.inference.tasks.hold_sources`, row 15383)."""
+    from dew.data.text import pin_files
+    from dew.interop.sources import METADATA_PATTERNS, snapshot
+
+    root = snapshot(source.name, source.revision, weights=False)
+    patterns = (*METADATA_PATTERNS, *(("*.py",) if source.remote_code else ()))
+    pinned, _ = pin_files(str(root), patterns)
+    return {str(path): str(digest) for path, digest in _records.record(pinned["files"], "files").items()}
+
 class ProcessorCall(TypedDict, total=False):
     """Names every keyword dew hands a host processor beside `images`.
 
@@ -82,7 +95,8 @@ def _inkling_processor(tokenizer: PreTrainedTokenizerBase, config: Mapping[str, 
 
 
 OWN_PROCESSORS: Mapping[str, Callable[[PreTrainedTokenizerBase, Mapping[str, object]], HostProcessor]] = {
-    "mimo_v2": _mimo_processor, "inkling2_loop": _inkling_processor, "inkling2_loop_text": _inkling_processor}
+    "mimo_v2": _mimo_processor,
+    **dict.fromkeys(("inkling2_loop", "inkling2_loop_text", "inkling2", "inkling2_text"), _inkling_processor)}
 """The processor Dew runs, by a source's model type, whatever processor files its release ships: one whose
 release ships none and states its processing in its config.json, MiMo-V2.6's (`processor_config`, as
 vLLM's MiMo processor runs it: `dew.interop.mimo_media`), and one whose release names a processor no
@@ -389,15 +403,8 @@ class Processor:
 
     @cached_property
     def _hashed(self) -> Mapping[str, str]:
-        from dew.data.text import pin_files
-        from dew.interop.sources import METADATA_PATTERNS, snapshot
-
-        # Its snapshot's root, whatever folder within it the processor reads (`load_processor`).
         assert self.source is not None
-        root = snapshot(self.source.name, self.source.revision, weights=False)
-        patterns = (*METADATA_PATTERNS, *(("*.py",) if self.source.remote_code else ()))
-        pinned, _ = pin_files(str(root), patterns)
-        return {str(path): str(digest) for path, digest in _records.record(pinned["files"], "files").items()}
+        return source_files(self.source)
 
     @cached_property
     def _media_reference(self) -> HostProcessor:

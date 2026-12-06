@@ -65,6 +65,25 @@ def test_an_arm_of_the_cpu_lanes_options_is_built_by_where_its_calls_are_placed(
     assert on_a_gpu == plain != on_a_cpu
 
 
+def test_an_arm_the_gate_compiles_takes_the_options_of_where_each_call_is_placed():
+    """An arm the gate compiles without YNNPACK's fusions (`arm_forms._compiled`), built first for calls
+    placed on a GPU, is built again for calls placed on a CPU, with the CPU lane's options: kept for its
+    function alone, the CPU's calls ran the GPU's build, YNNPACK's fusions on (row 15596)."""
+    from arm_forms import _compiled, _Paired
+    from truths_ahead import arm_role
+
+    def scaled(x):
+        return x * 3.0
+
+    with jax.default_device("cpu"):
+        expected = arm_role("dew", without_ynn(scaled), "a scaled arm")
+    with jax.default_device("gpu"):
+        _compiled(scaled, without_ynn)
+    with jax.default_device("cpu"):
+        paired = _compiled(scaled, without_ynn)
+        assert isinstance(paired, _Paired) and arm_role("dew", paired.without, "a scaled arm") == expected
+
+
 def _summed(x, w):
     """A loss whose gradient an arm takes (the library-function arm witness's)."""
     return jnp.sum(x @ w)
@@ -243,6 +262,30 @@ def test_compiled_once_compiles_a_program_two_workers_ask_for_at_once_once():
     with pytest.raises(Refused):
         holder.compiled("another", refused)
     assert holder.compiled("another", lambda: done) is done
+
+
+def test_a_function_check_1_made_forms_of_is_released_with_them():
+    """A function whose forms check 1 made (`arm_arithmetic.once`: its truth, its twin as written) is released
+    with them once `SHARED` later functions had forms made, as `shared` releases the functions it hands out:
+    its forms hold it (`Truth.fn`), so a cache weakly keyed by it and strongly holding them kept it, its
+    closed-over arrays and its compiled programs for the rest of the process."""
+    import gc
+    import weakref
+
+    from arm_arithmetic import SHARED, Truth, once
+
+    def scaled(factor):
+        weights = jnp.full((256,), factor)
+        return lambda x: x * weights
+
+    first = scaled(2.0)
+    np.testing.assert_array_equal(once(Truth, first, None)(jnp.ones(256)), np.full(256, 2.0))
+    held = weakref.ref(first)
+    del first
+    for factor in range(SHARED):
+        once(Truth, scaled(float(factor)), None)
+    gc.collect()
+    assert held() is None
 
 
 def test_an_arm_held_for_a_store_is_traced_once_through_its_check_and_first_compile():

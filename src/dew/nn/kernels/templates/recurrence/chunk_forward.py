@@ -38,7 +38,6 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     family_of,
     padded_widths,
     per_key_refusal,
-    stacks_parts,
 )
 from dew.nn.kernels.templates.recurrence.output import Normed, output_launch
 from dew.nn.kernels.templates.recurrence.states import _states
@@ -66,24 +65,84 @@ def _record_observed(call: Call) -> None:
         calls.append(call)
 
 
+RESET = -1024.0
+"""The log decay a token where a document starts in a packed row laid on its own chunks (`resets`): its
+memory before the token decays to zero (base-2 exponents past -127 are `algebra.between`'s and `raised`'s
+exact zero), so every pair, memory read and carry across the start is zero as a chunk's launches form them,
+none masked: mamba_ssm's chunked scan masks its `seq_idx` pairs alike (`_chunk_scan_fwd`)."""
+
+
+def resets(starts, length: int, chunk: int, *, decays: bool, forked: bool) -> bool:
+    """Whether a packed call's rows keep their own chunks (`_layout`'s aligned runs), each document start a
+    reset of its token's log decay (`RESET`) rather than a chunk of its own: its rows whole chunks, its
+    decay a token's own (`decays`, a decay a head given a token: a decay a key dimension's own pairs factor
+    their decays, which a reset's would overflow, `intra`), and no forked table, which loads and stores its
+    documents' memories at chunks' edges (`chunked_launch.ForkedChunks`). Laid from each document's chunk
+    edge, Qwen3.5-9B's rows of 12,288 tokens took 225 chunks for 192 (+17%) and gathered every operand in
+    and out, 28 ms of an 8xB300 step (row 15426)."""
+    return starts is not None and decays and not forked and length % chunk == 0
+
+
+def _aligned_runs(starts, bound: int, chunk: int) -> jax.Array:
+    """The walks' table (`Walked`, `[B * N, 7]`) of a packed call laid on its rows' own chunks, its documents
+    started by resets (`resets`): each row's runs, a run from a chunk a document starts in (and the row's
+    first) to the chunk before the next such chunk, at most `N = min(bound + 1, chunks a row)` a row (a later
+    start chunk walked through, its reset a decay). A reset kills the memory a chunk enters, so a run's
+    walk need not take the memory the chunk before it left: it starts from none. Where its first chunk's
+    first start lies past its first token, that chunk's rows before it read the memory the run before it
+    leaves, which that run stores, walking the chunk as its last (`quiet_last`), and this run stores nothing
+    there (`quiet_first`); its own memory at the chunk's end is the same either way, the reset having
+    killed what entered. The row's first run takes its memory and its last gives it."""
+    batch, length = starts.shape
+    per_row = length // chunk
+    count = min(bound + 1, per_row)
+    by_chunk = jnp.asarray(starts, bool).reshape(batch, per_row, chunk)
+    starting = jnp.any(by_chunk, axis=-1)
+    # A chunk a document starts in past its first token: its rows before the start continue a document.
+    split = jnp.concatenate((starting & ~by_chunk[..., 0], jnp.zeros((batch, 1), bool)), axis=1)
+    heads = starting.at[:, 0].set(True)
+    order = jnp.cumsum(heads, axis=1) - 1
+    heads = heads & (order < count)
+    rows = jnp.arange(batch)[:, None]
+    placed = jnp.where(heads, order, count + 1)
+    found = jnp.full((batch, count + 1), per_row, jnp.int32).at[rows, placed].set(
+        jnp.broadcast_to(jnp.arange(per_row, dtype=jnp.int32), (batch, per_row)), mode="drop")
+    first, after = found[:, :-1], found[:, 1:]
+    live = first < per_row
+    tail = jnp.take_along_axis(split, after, axis=1)
+    last = jnp.where(after < per_row, after - 1 + tail, per_row - 1)
+    index = jnp.arange(count)[None, :]
+    return tables.packed(Walked(
+        *(x.reshape(-1) for x in (
+            jnp.where(live, rows * per_row + first, 0), jnp.where(live, last - first + 1, 0),
+            jnp.broadcast_to(rows, first.shape), live & (index == 0), live & (after >= per_row),
+            live & (index > 0) & jnp.take_along_axis(split, jnp.minimum(first, per_row), axis=1),
+            live & tail))))
+
+
 def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=None, *, chunk: int,
-            forked: bool = False):
-    """A call's tokens `chunk` at a time: `(chunks, taken [chunks], sequences [N, 5], laid, unlaid)`, each
+            forked: bool = False, aligned: bool = False):
+    """A call's tokens `chunk` at a time: `(chunks, taken [chunks], sequences [N, 7], laid, unlaid)`, each
     chunk's tokens, each sequence's walk (`Walked`; `_states`), and the maps from `[B, T, ...]` to the
     chunks' rows
     `[chunks * C, ...]` (a chunk's rows past its tokens zero) and back. An aligned call's chunks are its
-    rows' own, unmoved. A `forked` call's documents are laid as a packed call's are, each from a chunk's
-    edge, and each row walks its documents' chunks in turn, one sequence a row, its documents taking their
-    memories up from its table (`chunked_launch.ForkedChunks`)."""
+    rows' own, unmoved: one sequence a row, or, a packed call's whose starts are resets (`aligned`,
+    `resets`), its rows' runs (`_aligned_runs`). A `forked` call's documents are laid as a packed call's
+    are, each from a chunk's edge, and each row walks its documents' chunks in turn, one sequence a row, its
+    documents taking their memories up from its table (`chunked_launch.ForkedChunks`)."""
     tokens = batch * length
-    if starts is None and length % chunk == 0:
+    if (starts is None or aligned) and length % chunk == 0:
         chunks = tokens // chunk
-        # Each row one sequence, entering its memory and leaving it.
-        sequences = tables.packed(Walked(np.arange(batch) * (length // chunk),
-                                                 np.full(batch, length // chunk), np.arange(batch),
-                                                 np.ones(batch), np.ones(batch)), np)
-
-        return (chunks, jnp.full((chunks,), chunk, jnp.int32), jnp.asarray(sequences, jnp.int32),
+        if aligned:
+            bound = length if max_segments is None else max_segments
+            sequences = _aligned_runs(starts, bound, chunk)
+        else:
+            # Each row one sequence, entering its memory and leaving it.
+            none = np.zeros(batch)
+            sequences = jnp.asarray(tables.packed(Walked(
+                np.arange(batch) * (length // chunk), np.full(batch, length // chunk), np.arange(batch),
+                np.ones(batch), np.ones(batch), none, none), np), jnp.int32)
+        return (chunks, jnp.full((chunks,), chunk, jnp.int32), sequences,
                 lambda x: x.reshape(tokens, *x.shape[2:]), lambda x: x.reshape(batch, length, *x.shape[1:]))
     if starts is None:
         spans = chunked_launch.sequences(batch, length, chunk=chunk)
@@ -95,8 +154,9 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
     chunks, taken = table.taken.shape[0], table.taken
     sizes = -(-span.tokens // chunk)
     live = span.tokens > 0
+    none = jnp.zeros_like(sizes)
     sequences = tables.packed(Walked(jnp.cumsum(sizes) - sizes, sizes, span.memory,
-                                             live & (span.takes == 1), live & (span.gives == 1)))
+                                     live & (span.takes == 1), live & (span.gives == 1), none, none))
     if forked:
         # A row's documents' chunks follow one another (`cu_seqlens`' order): its walk their first's on.
         row = jnp.clip(span.memory, 0, batch - 1)
@@ -104,7 +164,8 @@ def _layout(batch: int, length: int, starts, max_segments: int | None, firsts=No
                                       num_segments=batch)
         walked = jax.ops.segment_sum(jnp.where(live, sizes, 0), row, num_segments=batch)
         sequences = tables.packed(Walked(opening, walked, jnp.arange(batch), jnp.ones(batch, jnp.int32),
-                                         jnp.ones(batch, jnp.int32)))
+                                         jnp.ones(batch, jnp.int32), jnp.zeros(batch, jnp.int32),
+                                         jnp.zeros(batch, jnp.int32)))
     place = jnp.arange(chunk)
     real = (place[None, :] < taken[:, None]).reshape(-1)
     index = jnp.where(real, (table.start[:, None] + place[None, :]).reshape(-1), tokens)
@@ -355,6 +416,9 @@ class _Run:
     reads: jax.Array | None = None
     """The reads the delta rule's keys erase along, laid as the keys are (`forward`'s `reads`), where the
     call takes them."""
+    resets: bool = False
+    """Whether its packed rows keep their own chunks, each document's start its token's decay's reset
+    (`resets`, `RESET`): the gradient of a start's decay, which scales a memory reset to none, is zero."""
 
     def shaped(self, memory: jax.Array) -> jax.Array:
         """Memories `[B * HV * Dk, Dv]` as the call's `[B, HV, Dk, Dv]`."""
@@ -425,6 +489,23 @@ def _reads_taken(reads, k, *, delta: bool) -> None:
                                   "under the delta rule alone: the portable math takes the rest")
 
 
+def _padded(q, k, v, g, beta, h0, reads, width: int, columns: int, *, dtype, delta: bool) -> tuple:
+    """`prepared`'s operands in the launches' dtypes and padded widths: `(q, k, v, g, beta, h0, reads)`, the
+    queries, keys and reads `width` wide and the values `columns` in `dtype`, a decay a key dimension's
+    `width` wide in fp32, the delta rule's write gate in the operands' dtype as fla's layer holds it (without
+    the delta rule the reference's own fp32, Mamba-2's `dt`), and the entering memory fp32 `[B, HV, width,
+    columns]` (zero where None); `reads` a list, empty where none are given."""
+    batch, heads = v.shape[0], v.shape[2]
+    given = () if reads is None else (reads,)
+    q, k, *reads = (zero_padded(x.astype(dtype), 3, width) for x in (q, k, *given))
+    v = zero_padded(v.astype(dtype), 3, columns)
+    g = zero_padded(g.astype(jnp.float32), 3, width) if g.ndim == 4 else g.astype(jnp.float32)
+    beta = (beta.astype(dtype) if delta else beta).astype(jnp.float32)
+    h0 = (jnp.zeros((batch, heads, width, columns), jnp.float32) if h0 is None
+          else zero_padded(zero_padded(h0.astype(jnp.float32), 2, width), 3, columns))
+    return q, k, v, g, beta, h0, reads
+
+
 def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles, family, interpret,
              firsts=None, inverse=None, kept=None, keeps: bool = True, rounded: bool = False, apart: int = 0,
              values_gated: bool = False, unit_pairs: bool = False,
@@ -448,22 +529,20 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     heads, value_width = v.shape[2:]
     scale = key_width ** -0.5 if scale is None else scale
     width, columns = padded_widths(family, key_width, value_width, kept=keeps, per_key=per_key, tiles=tiles)
-    given_reads = () if reads is None else (reads,)
-    q, k, *reads = (zero_padded(x.astype(dtype), 3, width) for x in (q, k, *given_reads))
-    v = zero_padded(v.astype(dtype), 3, columns)
-    g = zero_padded(g.astype(jnp.float32), 3, width) if per_key else g.astype(jnp.float32)
-    # The delta rule's write gate in the operands' dtype, as fla's layer holds it; without the delta rule the
-    # reference's own fp32 (Mamba-2's `dt`).
-    beta = (beta.astype(dtype) if delta else beta).astype(jnp.float32)
-    h0 = (jnp.zeros((batch, heads, width, columns), jnp.float32) if h0 is None
-          else zero_padded(zero_padded(h0.astype(jnp.float32), 2, width), 3, columns))
+    q, k, v, g, beta, h0, reads = _padded(q, k, v, g, beta, h0, reads, width, columns, dtype=dtype,
+                                          delta=delta)
     if starts is not None:
         starts = jnp.asarray(starts, bool)
         h0 = jnp.where(starts[:, 0, None, None, None], 0.0, h0)
+    aligned = resets(starts, length, tiles.chunk, decays=g.ndim == 3, forked=forked is not None)
+    if aligned:
+        # Each document's start a reset of its token's decay (`RESET`), its rows their own chunks.
+        g = jnp.where(starts[..., None], RESET, g)
     chunks, taken, sequences, laid, unlaid = _layout(batch, length, starts, max_segments, firsts,
-                                                     chunk=tiles.chunk, forked=forked is not None)
+                                                     chunk=tiles.chunk, forked=forked is not None,
+                                                     aligned=aligned)
     rows = chunks * tiles.chunk
-    given = Operand(rows, _parts(dtype, family, rounded), dtype, stacked=stacks_parts(family))
+    given = Operand(rows, _parts(dtype, family, rounded), dtype, stacked=family.copies_in_pieces)
     # What the launches pass between them: the delta rule's in the operands' dtype, as fla's rounds it (the
     # port is its reference). Without it, a `rounded` call's (the SSD's under the run's fast forms, which its
     # route resolves, `recurrence_chunk.fast_rounding`) in the operands' dtype too, as mamba_ssm rounds its
@@ -475,7 +554,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     # the portable math holds them (a 16-bit call's rounded put the output 1.7 times and the final memory up
     # to 540 times the portable math's distance from float64).
     held = given if delta or rounded else Operand(rows, product.bf16_part_count(), jnp.dtype(jnp.float32),
-                                                  stacked=stacks_parts(family))
+                                                  stacked=family.copies_in_pieces)
     if apart and (delta or per_key or tiles.chunk % apart):
         raise NotImplementedError("the mainloop reads a token's state apart from its group's writes under a "
                                   "decay a head without the delta rule alone, its chunk whole groups: the "
@@ -487,7 +566,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
                 unit_pairs=unit_pairs, decay_bound=decay_bound, producers=tiles.producers,
                 residents=tiles.residents, keys=tiles.keys, rate_boundary=tiles.rate_boundary,
                 local_scores=tiles.local_scores, head_slope=g.ndim == 1, unit_write=unit_write,
-                grouped_terms=tiles.grouped_terms, alone=not keeps)
+                grouped_terms=tiles.grouped_terms, alone=not keeps, runs=aligned)
     _record_observed(call)
     table = None if forked is None else tabled(forked, width, columns)
     # A skip reads the values a launch holds as given (`Call.gated_keys`); else it is added after them.
@@ -537,7 +616,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     h0 = h0.reshape(-1, columns)
     run = _Run(call, tiles, dtype, scale, key_width, value_width, batch, q, k, v, prefix, beta, a,
                w, keys, scores, None, None, None, taken, sequences, laid, unlaid, u=u, h0=h0,
-               table=table, landed=landed, reads=reads)
+               table=table, landed=landed, reads=reads, resets=aligned)
     if kept is not None:
         # The forward's saved states, with the delta rule's weights or without them (`w` None).
         (w, h, corrected, stored, _) = kept

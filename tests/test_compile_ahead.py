@@ -371,8 +371,7 @@ def test_a_gated_delta_steps_mosaic_kernels_compile_ahead_for_the_gpu_it_targets
     rule runs its Mosaic GPU recurrence, lowered for the architecture its trace's abstract device states,
     the A100's 8.0 (row 3885): a mesh's abstract device stated none, so Mosaic lowered for an H100's, and
     its `nvvm.elect.sync` failed sm80's LLVM instruction selection and aborted the process, every A100
-    prepare of a model with a Mosaic route among them. A process of its own, as Mosaic compiles for one
-    capability a process (`kernel_compile.compile_mosaic_kernels`)."""
+    prepare of a model with a Mosaic route among them. A process of its own, which such an abort ends."""
     found = process_support.fresh(GATED_DELTA_AHEAD, str(tmp_path), platforms="cpu")
     assert found["generation"] == "sm80"
     assert ("gated_delta_rule", "mosaic_gpu") in {tuple(kernel) for kernel in found["kernels"]}, found
@@ -421,13 +420,14 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
     compiles there. A derivation, a selector or a rewrite that
     computes a constant eagerly under the step's mesh places it on devices that run nothing here and fails
     the compile ("'Executable' has no 'local_devices'": the balanced tail's walk, 6be12fce5b1; the
-    algebra's masks, b520fda9c59). Its own process, as Mosaic compiles for one capability a process."""
+    algebra's masks, b520fda9c59)."""
     found = process_support.fresh(EVERY_TEMPLATE_AHEAD, generation, platforms="cpu")
     kernels = {tuple(kernel) for kernel in found["kernels"]}
     assert {("attention", "template"), ("gated_delta_rule", "mosaic_gpu"),
             ("grouped_matmul", "mosaic")} <= kernels, kernels
 
 
+@pytest.mark.usefixtures("libtpu_shared")
 @pytest.mark.parametrize("implementation", ["auto", "template"])
 @pytest.mark.parametrize("generation", gate_generations(
     scoped=True, tpu=True, needs=lambda family, architecture: family.issues_in_consumers))
@@ -454,6 +454,7 @@ def test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_r
         assert {route.kernel for route in taken if route.choice == "attention"} == {"template"}
 
 
+@pytest.mark.usefixtures("libtpu_shared")
 def test_a_configured_run_compiles_its_step_ahead_for_a_tpu_topology_with_its_stated_links(tmp_path):
     """`AheadTarget.generation` names a TPU topology as well as a CUDA generation: the run
     compiles its first step for that topology's compile-only devices here, through the plan a run takes,

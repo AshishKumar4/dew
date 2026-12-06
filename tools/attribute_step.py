@@ -191,7 +191,43 @@ def program_runs(rows: list, step: str, steps: int, ops: dict[str, HloInstructio
     return counts.most_common(1)[0][0] if counts else 0.0
 
 
-def program_window(capture: Path, step: str) -> dict[str, float] | None:
+@dataclass(frozen=True)
+class Capture:
+    """A profiled capture read once: its directory, XProf's hlo_stats rows, its accelerator timeline's
+    kernel events by device plane (None where it holds none, a CPU's) and the step program they name
+    (`step_program`), which the attribution and the dump it reads share."""
+
+    path: Path
+    rows: list[dict]
+    planes: dict[str, list] | None
+    step: str | None
+
+
+def read_capture(trace: Path) -> Capture:
+    """`trace`'s capture (`capture_of`), its reports and timeline each read once."""
+    capture = capture_of(trace)
+    rows = report_table(capture / "reports" / "hlo_stats.json")[1]
+    planes = device_events(capture)[0] if any(capture.rglob("*.xplane.pb")) else None
+    return Capture(capture, rows, planes, step_program(planes, rows))
+
+
+def step_program(planes: dict[str, list] | None, rows: list[dict]) -> str | None:
+    """The program the profiled step ran: the one whose kernels took the most device time on the capture's
+    accelerator timeline `planes` (`dew.telemetry.trace.program_of`), else, with no timeline (a CPU's), the
+    one XProf's hlo_stats `rows` sum the most self time for. A step XProf's table attributes in part, as a
+    decision trainer's under command buffers, reads there as less than its bookkeeping programs (row
+    15703)."""
+    timed: dict[str, float] = {}
+    for events in (planes or {}).values():
+        for event in events:
+            program = program_of(event)
+            if program is not None:
+                timed[program] = timed.get(program, 0) + event.end_ns - event.start_ns
+    programs = timed or program_times(rows)
+    return max(programs, key=programs.__getitem__) if programs else None
+
+
+def program_window(planes: dict[str, list] | None, step: str) -> dict[str, float] | None:
     """The step program's own device time, in nanoseconds, from the capture's kernel intervals
     (`dew.telemetry.trace`), averaged over the devices that ran it: the window from its first
     kernel's start to its last one's end; `busy`, their union, where concurrent kernels count once;
@@ -199,9 +235,8 @@ def program_window(capture: Path, step: str) -> dict[str, float] | None:
     into the time other programs' kernels ran in them (`other_programs`) and the device's own
     `idle`. A host transfer, which no program launches, counts where it falls in the window. None
     where the capture holds no accelerator timeline (a CPU's)."""
-    if not any(capture.rglob("*.xplane.pb")):
+    if planes is None:
         return None
-    planes, _ = device_events(capture)
     found = []
     for events in planes.values():
         mine = [(event.name, event.start_ns, event.end_ns) for event in events if program_of(event) == step]
@@ -334,13 +369,18 @@ def _utilization(model_flops: float, timeline: dict[str, float] | None, steps: i
     return found
 
 
-def attribute_time(trace: Path, steps: int, model_flops: float | None,
+def attribute_time(read: Capture, steps: int, model_flops: float | None,
                    ops: dict[str, HloInstruction] | None = None, device: str | None = None) -> dict:
-    capture = capture_of(trace)
+    capture, rows, step = read.path, read.rows, read.step
     reports = capture / "reports"
-    rows = report_table(reports / "hlo_stats.json")[1]
     if not rows:
         return {"capture": str(capture), "error": COMMAND_BUFFERS}
+    if step is None or not any(str(row.get("program_id")) == step for row in rows):
+        # The step its timeline names has no row of XProf's table, whose kinds and self times it would be
+        # attributed by: a split of none, refused (row 15703's review).
+        return {"capture": str(capture), "step_program": step,
+                "error": f"the step program {step} has no rows in XProf's hlo_stats, which attributes only "
+                         f"programs {sorted({str(row.get('program_id')) for row in rows})}: no kind split"}
     roofline = json.loads((reports / "roofline_model.json").read_text())
     roofline = roofline[0] if isinstance(roofline, list) else roofline
     # Dew's dense bf16 peak, the MFU denominator every run reports. XProf's roofline peak is a
@@ -349,10 +389,9 @@ def attribute_time(trace: Path, steps: int, model_flops: float | None,
     peak, fp8_peak, peak_source = _peaks(device)
     xprof_peak = float(roofline.get("p", {}).get("peak_flop_rate", 0) or 0) or None
     programs = program_times(rows)
-    step = max(programs, key=programs.__getitem__)
     attributed = _attributed(rows, step, steps, ops, peak, fp8_peak)
     gemms = attributed.gemms
-    timeline = program_window(capture, step)
+    timeline = program_window(read.planes, step)
     figure = {} if timeline is None else {key: round(ns / steps / 1e6, 3) for key, ns in timeline.items()}
     judged_us = sum(record["us"] for record in gemms)
     judged = sum(record["us"] * record["fraction_of_peak"] for record in gemms)
@@ -554,13 +593,12 @@ def main(argv: list[str] | None = None) -> int:
         entry = json.loads(args.entry.read_text())
         flops, device = entry.get("model_flops_per_step"), device or entry.get("device")
     result = {}
-    rows = report_table(capture_of(args.trace) / "reports" / "hlo_stats.json")[1] if args.trace else []
-    programs = program_times(rows)
-    program = max(programs, key=programs.__getitem__) if programs else None
+    read = read_capture(args.trace) if args.trace else None
+    program = read.step if read else None
     with dump_files(args.hlo, args.module, program) if args.hlo else contextlib.nullcontext({}) as files:
-        if args.trace:
+        if read:
             ops = hlo_instructions(lines(files[".txt"])) if ".txt" in files else None
-            result["time"] = attribute_time(args.trace, args.steps, flops, ops, device)
+            result["time"] = attribute_time(read, args.steps, flops, ops, device)
             result["time"]["hlo_module"] = files.get("module_number")
         if files:
             result["memory"] = attribute_memory(files)

@@ -193,6 +193,10 @@ class Tiles:
     """The key block its launches of their own key block walk where a compile found them spilling with
     their producers' and residents' ladders run out (`template.Mosaic._narrowed`), every other one the
     call's."""
+    split_keys: bool = dataclasses.field(default=False, kw_only=True)
+    """Whether the states walk takes a key block a program of a write gated on its keys (`Call.gated_keys`,
+    `states._split_keys`): derived where the walk's whole-head grid runs in one wave, at its value block
+    (`template.Mosaic._split`), never with its value blocks regrouped."""
 
     @property
     def output_block(self) -> int:
@@ -256,7 +260,7 @@ class Operand:
     """A launch's operand in global memory, `[parts * rows, columns]`: its parts (`product.formed`) stacked
     `rows` apart, each `[rows, columns]`, and `dtype` its value's (fp32 where three parts). `stacked`: its
     parts stream as one, a tile of them stacked and one full and one consumed barrier a stage over a copy a
-    part (`stacks_parts`, `stream_blocks`), where its family's rings load pieces."""
+    part, where its family copies a step's block in pieces (`Transport.copies_in_pieces`, `parted`)."""
 
     rows: int
     parts: int
@@ -268,11 +272,16 @@ class Operand:
         """The dtype its parts are stored in."""
         return jnp.dtype(jnp.bfloat16 if self.parts > 1 else self.dtype)
 
+    def parted(self, name: str) -> rings.Parted:
+        """Its parts as streams under `name` (`rings.Parted`): their names, blocks, views, a step's tiles and
+        swizzles."""
+        return rings.Parted(name, self.parts, self.stacked)
+
     def views(self, ref, row, rows: int, column, columns: int) -> "PartViews":
-        """Its parts' views `[rows, columns]` from `row` and `column`, marked as it streams them
-        (`PartViews`)."""
+        """Its parts' views `[rows, columns]` from `row` and `column`, beside the operand they stream as
+        (`PartViews`, its stream named by the launch's `stream_views`)."""
         return PartViews((ref.at[pl.ds(p * self.rows + row, rows), pl.ds(column, columns)]
-                          for p in range(self.parts)), self.stacked and self.parts > 1)
+                          for p in range(self.parts)), self)
 
     def vectors(self, ref, row, column, columns: int) -> list:
         """Its parts' views of row `row`, `[columns]` from `column`."""
@@ -483,6 +492,9 @@ class Call:
     """Whether it is a forward no gradient follows, keeping nothing (`chunk_forward.kept_forward`'s `keeps`):
     its launches named apart (`named`), so a compile's refusal of one is the forward's alone and not a
     training call's at its tiles, whose forward runs launches of the same work (row 10559)."""
+    runs: bool = False
+    """Whether its walks walk a packed row's runs (`chunk_forward._aligned_runs`), its rows their own chunks:
+    a walk stores nothing at a run's chunk the run beside it stores (`Walked.quiet_first`, `quiet_last`)."""
 
     def producer(self, launching: Callable) -> int | None:
         """The registers the producer of the launch `launching` makes (`launch_kernel`'s, named for it)
@@ -544,7 +556,7 @@ class Call:
         """A value its chunks' boundaries pass, `rows` of them: in `LIMBS` bf16 limbs where they pass so
         (`limbed`), else as `held`."""
         if self.limbed:
-            return Operand(rows, LIMBS, jnp.dtype(jnp.float32), stacked=stacks_parts(self.family))
+            return Operand(rows, LIMBS, jnp.dtype(jnp.float32), stacked=self.family.copies_in_pieces)
         return dataclasses.replace(self.held, rows=rows)
 
     @property
@@ -611,17 +623,17 @@ class Call:
 
 
 class PartViews(list):
-    """An operand's parts' views (`Operand.views`), a list of them, and whether they stream as one stacked
-    tile (`Operand.stacked`), which `stream_views` reads."""
+    """An operand's parts' views (`Operand.views`), a list of them, and the `operand` they are, whose
+    layout (`Operand.parted`) `stream_views` streams them by."""
 
-    def __init__(self, views, stacked: bool):
+    def __init__(self, views, operand: Operand):
         super().__init__(views)
-        self.stacked = stacked
+        self.operand = operand
 
 
 class Block(tuple):
     """A stream's block `(shape, dtype)` as `Family.streams` takes it, and the copies a step's tile arrives
-    in (`rings.Pieces`: an operand's stacked parts, `stream_blocks`), which `shared_allocation` passes on."""
+    in (`rings.Parted.copies`: an operand's stacked parts), which `shared_allocation` passes on."""
 
     copies: int
 
@@ -631,40 +643,15 @@ class Block(tuple):
         return block
 
 
-def stacks_parts(family) -> bool:
-    """Whether `family`'s rings load an operand's parts as one stream (`Operand.stacked`): a TMA ring's,
-    which takes a step's tile in pieces, one copy a part on one full barrier (`rings.Pieces`, as an fp32
-    attention call's keys); not an A100's cp.async pipeline (a step's block in one copy) nor a tcgen05 pair's
-    (each CTA its half of a block). An fp32 call's accurate output held about 40 barriers a part each, whose
-    addresses spilled its producer's drain on an H100 (row 15347)."""
-    from dew.nn.kernels.templates import mosaic_sm100, ring_family
-
-    paired = isinstance(family, mosaic_sm100.Tcgen05Rings) and family.topology.paired
-    return isinstance(family, ring_family.RingFamily) and not paired
-
-
-def stream_names(name: str, operand: "Operand") -> tuple[str, ...]:
-    """The streams operand `operand`'s parts take under `name`: one, `name0`, where it streams them stacked
-    (`Operand.stacked`), else a part each (`part_names`)."""
-    return part_names(name, 1 if operand.stacked and operand.parts > 1 else operand.parts)
-
-
-def part_names(name: str, parts: int) -> tuple[str, ...]:
-    """A stream's parts' names, `name0`, `name1`, ...: every launch's blocks, views and slots by part
-    (`stream_blocks`, `stream_views`, `stream_tile`) and any set of them a launch picks out by name."""
-    return tuple(f"{name}{p}" for p in range(parts))
-
-
 def stream_blocks(**blocks) -> dict:
-    """Each named stream's parts' blocks (`stream_names`): `blocks[name]` its tile's shape and its `Operand`;
-    a stacked operand's parts one block of them above one another, a copy a part (`Block`)."""
+    """Each named stream's parts' blocks (`Operand.parted`): `blocks[name]` its tile's shape and its
+    `Operand`; a stacked operand's parts one block of them above one another, a copy a part (`Block`)."""
     found = {}
     for name, (shape, operand) in blocks.items():
-        if operand.stacked and operand.parts > 1:
-            found[part_names(name, 1)[0]] = Block((operand.parts * shape[0], *shape[1:]), operand.stored,
-                                                  operand.parts)
-        else:
-            found.update((part, Block(shape, operand.stored)) for part in part_names(name, operand.parts))
+        parted = operand.parted(name)
+        copies = parted.copies()
+        found.update((stream, Block(block, dtype, copies.get(stream, 1)))
+                     for stream, (block, dtype) in parted.blocks(shape, operand.stored).items())
     return found
 
 
@@ -698,30 +685,19 @@ def stream_tile(slots, name: str, operand: Operand, rows=None, columns=None) -> 
             ref = ref.at[rows, :]
         return ref if columns is None else ref.at[:, columns]
 
-    if operand.stacked and operand.parts > 1:
-        # One slot of its parts stacked, each its share of the rows (`stream_blocks`).
-        slot = slots[part_names(name, 1)[0]]
-        share = slot.shape[0] // operand.parts
-        refs = (slot.at[pl.ds(p * share, share), :] for p in range(operand.parts))
-    else:
-        refs = (slots[part] for part in part_names(name, operand.parts))
-    return Parts((view(ref) for ref in refs), operand.dtype)
+    return Parts((view(ref) for ref in operand.parted(name).tiles(slots)), operand.dtype)
 
 
-def stream_views(index_map=None, /, **parted) -> dict:
+def stream_views(index_map=None, /, **parted: PartViews) -> dict:
     """A launch's streams' views by stream part name (`Family.opened`'s `(ref, index_map)`, `rings.viewed`),
-    `parted[name]` a list of an operand's parts' views: step `i` the `i`-th tile of the stream's rows down
-    its view, as wide as the view (the whole view where the stream's tile is), or the tile `index_map(i)`
-    names."""
+    `parted[name]` an operand's parts' views (`Operand.views`): step `i` the `i`-th tile of the stream's rows
+    down its view, as wide as the view (the whole view where the stream's tile is), or the tile
+    `index_map(i)` names; streamed by the operand's layout under `name` (`Operand.parted`), a stacked
+    operand's one stream (`rings.Parted.views`)."""
     index = _down if index_map is None else index_map
     found = {}
     for name, views in parted.items():
-        if isinstance(views, PartViews) and views.stacked:
-            # A stacked operand's parts one stream, a copy a part (`rings.Pieces`, `stream_blocks`).
-            found[part_names(name, 1)[0]] = (rings.Pieces(views), index)
-        else:
-            found.update((part, (view, index)) for part, view in zip(part_names(name, len(views)), views,
-                                                                       strict=True))
+        found.update(views.operand.parted(name).views(views, index))
     return found
 
 
@@ -777,13 +753,13 @@ def vector_views(chunk, head, **refs) -> dict:
     """The streams of a chunk's vectors (`refs[name]`, a decay a head's `[HV, R]` prefix halves or write
     gates), each its own stream `{name}0` of the head's row at the chunk (`vector_blocks`), where the
     family's copies move a one-dimensional block (`Family.copies_vectors`), none where they do not."""
-    return {part_names(name, 1)[0]: (ref.at[head], lambda i: (chunk,)) for name, ref in refs.items()}
+    return {f"{name}0": (ref.at[head], lambda i: (chunk,)) for name, ref in refs.items()}
 
 
 def vector_blocks(call: Call, *names, rows: int | None = None) -> dict:
     """The streamed blocks of `vector_views`' streams, `rows` fp32 each (a chunk's where None), where the
     family copies them."""
-    return ({part_names(name, 1)[0]: ((call.chunk if rows is None else rows,), jnp.float32) for name in names}
+    return ({f"{name}0": ((call.chunk if rows is None else rows,), jnp.float32) for name in names}
             if call.family.copies_vectors else {})
 
 
@@ -853,7 +829,7 @@ def _merged(call: Call) -> Operand:
     """The form the doubling's merges take the inverse and its power in (`_merges`, `merge_parts`)."""
     parts = merge_parts(call.family, call.held.dtype, held=call.held.parts, ranged=call.ranged)
     if parts:
-        return Operand(call.rows, parts, jnp.dtype(jnp.float32), stacked=stacks_parts(call.family))
+        return Operand(call.rows, parts, jnp.dtype(jnp.float32), stacked=call.family.copies_in_pieces)
     return Operand(call.rows, 1, jnp.dtype(jnp.float16))
 
 
@@ -1161,6 +1137,21 @@ def _inverse_flops(chunk: int) -> float:
     return 4 * chunk ** 3 * (int(math.log2(chunk)) - 1)
 
 
+def stored_unless(call: Call, quiet: Callable[[], jax.Array], *, only: jax.Array | bool = True
+                  ) -> Callable[[Callable[[], None]], None]:
+    """A walk step's stores, the function decorated, run where `only` holds (a split key head's first key
+    block, `states._split_keys`) unless `quiet()` holds where the call walks a packed row's runs
+    (`Call.runs`: a run's chunk the run beside it stores, `Walked.quiet_first`, `quiet_last`); every other
+    walk stores each step where `only` holds, `only` True its program as before."""
+    def run(stores: Callable[[], None]) -> None:
+        if call.runs:
+            pl.when(jnp.logical_and(only, jnp.logical_not(quiet())))(stores)
+        else:
+            pl.when(only)(stores)
+
+    return run
+
+
 def walk_stores(family: mosaic.Family, stores: int):
     """A walk step's `stores` stores, each through its own landing tile and left in flight (`wait=False`):
     `before()` ahead of each waits until at most `stores - 1` of the thread's stores still read their tiles,
@@ -1272,7 +1263,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                   name: str | None = None, issues: bool = True, ringed: bool = False,
                   together: tuple[int, ...] = (), sums: tuple[int, ...] = (), reducing: bool = False,
                   after_walks: tuple = (), read: dict[int, jax.ShapeDtypeStruct] | None = None,
-                  block: int | None = None, most_programs: int | None = None):
+                  block: int | None = None, holds: int = 0):
     """`program(at, *refs, streams, staging, landing)` as a kernel over `grid`, `at` a tile's indices by the
     grid's axis names, run where `live(at, refs)` holds (a laid call's chunks and sequences are as many as its
     worst case, most of them empty): its streams' allocations (of `blocks`, `stages` deep, and of `once`'s
@@ -1289,7 +1280,8 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     `Call.entered`); `model` is the model's FLOPs a tile, which it declares to Dew's FLOP count apart
     (`Family.kernel`'s `model_flops`). Its producer lowers to the registers its call's tiles certified for
     it (`Call.producers`, by its name; `resources.producer_floor` where none), and its programs launch with
-    the registers its products assemble at least (`Held.entry`, `resources.Launch.entry`).
+    the registers its products assemble at least (`Held.entry`, `resources.Launch.entry`), or the registers
+    its program `holds` where those are more, the planner's residency read from them.
 
     A `persistent` launch runs `grid`'s tiles on as many programs as the device's multiprocessors hold at
     once, its streams' rings running on across them (`_planned_launch`): the family's `persist` takes each
@@ -1331,8 +1323,8 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     # assembler's to certify (`template.Mosaic._raised`), not the model's.
     found, programs, planning, registers = _walk_laid(call, scope, registers, grid, persistent=persistent,
                                                       stages=stages, consumers=consumers,
-                                                      entry=held.entry(family),
-                                                      most_programs=_most_programs(call, name, most_programs))
+                                                      entry=max(held.entry(family), holds),
+                                                      most_programs=call.residents.of(name))
     # Where no multiprocessor holds the launch, its record says so (`Launch.resident` zero), which the
     # template's legality refuses, and it builds at its shallowest depth, as a probe of the config compiles
     # it.
@@ -1475,24 +1467,23 @@ def widest_layout(call: Call) -> mosaic.Family:
     return max((call.family, *layouts), key=lambda layout: layout.programs(1))
 
 
-def _most_programs(call: Call, name: str, most: int | None) -> int | None:
-    """The most programs a multiprocessor plans of launch `name`: its tiles' cap (`Tiles.residents`, a
-    compile's rung) and the launch's own (`launch_kernel`'s `most_programs`), the fewer; None where neither
-    caps."""
-    caps = [cap for cap in (call.residents.of(name), most) if cap is not None]
-    return min(caps) if caps else None
+SOLVE_KEPT_REGISTERS = 250
+"""The registers a thread of tcgen05's chunked solve keeping its inverse without applying it holds (ptxas
+12.9, its role selector live across its producer's and consumers' common join): split across a producer and
+its consumers at two programs, a B200's 4B training solve spilled it at every rung of its producer's ladder
+(20 bytes at 24/232, 8 at 32/224, 120 at 64/192 with its consumers' own) and held at one program's 250
+spilling none (REC-certdbg-solve-a100, 8f17c2856d). A change to the solve's program measures it again."""
 
 
-def _solve_programs(call: Call, *, keeps: bool, applies: bool) -> int | None:
-    """The most programs a multiprocessor holds of the solve (`_solved`) where two do not hold: on tcgen05's
-    chunked family keeping its inverse without applying it, one. Split across a producer and its consumers at
-    two programs, a B200's 4B training solve spilled its role selector across the split's common join at
-    every rung of its producer's ladder (20 bytes at 24/232, 8 at 32/224, 120 at 64/192 with its consumers'
-    own) and held at one program's 250 registers spilling none (ptxas 12.9; post9's cold start certified it
-    three times)."""
+def _solve_entry(call: Call, *, keeps: bool, applies: bool) -> int:
+    """The registers a thread of the solve (`_solved`) launches with at least beyond its products' (0 where
+    those are its need): on tcgen05's chunked family keeping its inverse without applying it, what its
+    program holds (`SOLVE_KEPT_REGISTERS`), so the planner holds the programs a multiprocessor's registers
+    give that (`resources.plan`, `entry_registers`: one on a B200, row 15510)."""
     from dew.nn.kernels.templates import mosaic_sm100
 
-    return 1 if keeps and not applies and isinstance(call.family, mosaic_sm100.Tcgen05Chunks) else None
+    kept = keeps and not applies and isinstance(call.family, mosaic_sm100.Tcgen05Chunks)
+    return SOLVE_KEPT_REGISTERS if kept else 0
 
 
 def _solved_resources(call: Call, *, keeps: bool, applies: bool, narrow: bool) -> tuple:
@@ -1653,7 +1644,7 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
                            stages=1, live=chunk_liveness(len(inputs) - 1), steps=1, model=model,
                            held=held_tiles, staging=staging, landing=landing,
                            persistent=solve_persistent(call), reduces=False,
-                           most_programs=_solve_programs(call, keeps=keeps, applies=applies))(*inputs)
+                           holds=_solve_entry(call, keeps=keeps, applies=applies))(*inputs)
     return solved if keeps else (None, *solved)
 
 
@@ -1805,17 +1796,30 @@ def product_results(call: Call) -> str:
 
 
 class Walked[C: tables.Column](NamedTuple):
-    """A sequence's row of the template's walks' table `[N, 5]` (`chunk_forward._layout`), its one
-    declaration: its first chunk and its chunks, the row whose memory it enters and leaves, and whether it
+    """A sequence's row of the template's walks' table `[N, 7]` (`chunk_forward._layout`), its one
+    declaration: its first chunk and its chunks, the row whose memory it enters and leaves, whether it
     takes that memory and gives it back (1 or 0; `chunked_launch.Span`'s `takes` and `gives`, its row's
-    where it begins and ends its row). `C` is its columns' arrays: the host's table, or a kernel's scalar
-    loads of its row (`tables.unpacked`)."""
+    where it begins and ends its row), and whether the walk stores nothing at its first chunk
+    (`quiet_first`) or, walked back, at its last (`quiet_last`): a run of a packed row's aligned chunks
+    (`chunk_forward._aligned_runs`) begins at a chunk a document starts in past its first token, whose
+    memory and values the run before it stores, and ends a chunk past its last where the next run so
+    begins. `C` is its columns' arrays: the host's table, or a kernel's scalar loads of its row
+    (`tables.unpacked`)."""
 
     first: C
     chunks: C
     row: C
     takes: C
     gives: C
+    quiet_first: C
+    quiet_last: C
+
+    def quiet_at(self, n, *, back: bool = False):
+        """Whether its walk stores nothing at chunk `n`: its first, the run before it storing it
+        (`quiet_first`); or, walked `back`, its last, the run after it storing it (`quiet_last`)."""
+        if back:
+            return (n == self.first + self.chunks - 1) & (self.quiet_last > 0)
+        return (n == self.first) & (self.quiet_first > 0)
 
 
 def sequence_live(table: int) -> Callable:
@@ -2069,12 +2073,12 @@ def _weighted_swizzles(call: Call, keyed: int) -> dict:
         walked["values"] = call.value_block
     return {part: resources.widest_swizzle(operand.stored, walked[name])
             for name, (_, operand) in _weighted_blocks(call, keyed).items() if name in walked
-            for part in stream_names(name, operand)}
+            for part in operand.parted(name).names}
 
 
 def _weighted_split(call: Call, keyed: int, once: tuple[str, ...]) -> tuple[dict, dict]:
     """`_weighted`'s streams' blocks at key block `keyed` (`_weighted_streamed`) split into those its walk
-    steps through and those loaded `once`, its names its streams' own (`part_names`, `vector_blocks`, as
+    steps through and those loaded `once`, its names its streams' own (`Operand.parted`, `vector_blocks`, as
     `_weighted_once` builds them)."""
     streamed = _weighted_streamed(call, keyed)
     return ({name: block for name, block in streamed.items() if name not in once},
@@ -2088,7 +2092,7 @@ def _weighted_once(call: Call) -> tuple[str, ...]:
     if not (call.per_key and call.delta and call.family.walks_once):
         return ()
     held = dataclasses.replace(call.held, rows=call.rows)
-    return (*stream_names("inverse", held), *vector_blocks(call, "write"))
+    return (*held.parted("inverse").names, *vector_blocks(call, "write"))
 
 
 def _weighted_blocks(call: Call, keyed: int) -> dict:

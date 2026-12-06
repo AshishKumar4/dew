@@ -887,6 +887,24 @@ def test_a_construct_built_outside_its_owner_module_is_reported(tmp_path, code, 
     assert found(tmp_path / "suite", {"tests/test_site.py": site, "tools/site.py": site}) == []
 
 
+def test_a_binders_statement_names_its_contract_written_in_place_or_by_name(tmp_path):
+    """SLOP028: the binder's call (`bind`) declares the contract its statement names, the statement written
+    as its first argument or a name the module binds to one; a statement naming no contract test is
+    reported where it is bound, and a primitive's `bind` makes no derivative."""
+    site = ("from sparx.nn.derivatives import Realization, Statement, bind\n"
+            "HELD = Statement('test_held', meaning=abs)\n"
+            "UNHELD = Statement('test_absent', meaning=abs)\n"
+            "held = bind(HELD, Realization(abs))\n"
+            "unheld = bind(UNHELD, Realization(abs))\n"
+            "inline = bind(Statement('test_absent', meaning=abs), Realization(abs))\n"
+            "def traced(primitive, x):\n"
+            "    return primitive.bind(x)\n")
+    found = linted(tmp_path, {"src/sparx/nn/site.py": site,
+                              "tests/test_contracts_site.py": "def test_held():\n    pass\n"})
+    assert [entry for entry in found if entry[2] == "SLOP028"] == [
+        ("src/sparx/nn/site.py", 5, "SLOP028"), ("src/sparx/nn/site.py", 6, "SLOP028")]
+
+
 def test_a_module_rebound_for_every_caller_is_reported_outside_the_suite(tmp_path):
     """SLOP012: a script that replaces or deletes the package's own functions,
     by any assignment or `setattr`, and a library that does so to anything it

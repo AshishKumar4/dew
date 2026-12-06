@@ -413,7 +413,7 @@ class AheadOfTime:
     its weights (`dew.training.distributed.start_compiled`, the narrowed copies), compiled for the target
     beside the step, by their programs' digests (`program_digest`): a run handed the step runs each of
     these as compiled here (`taking`), so its devices compile nothing before and at its first step, its
-    placement included (Main, 11-07: an attention step compiled ahead still compiled its placement on the
+    placement included (an attention step compiled ahead once still compiled its placement on the
     GPU, 5-7 s)."""
 
     def taking(self) -> contextlib.AbstractContextManager[None]:
@@ -1264,7 +1264,7 @@ def compiled_for[LossT, EffectsT](target: AheadTarget, trainer: Trainer[LossT, E
     from dew.training.phase_passes import phase_of
 
     with bound_rules(trainer.layout.axis_rules):
-        partition = trainer._stream_partition()
+        partition = trainer._stream_partition(loader)
     if target.phases:
         phased: Iterable[tuple[int, Batch | None]] = ((phase, phase_batch(loader, partition, phase))
                                                       for phase in target.phases)
@@ -1348,7 +1348,7 @@ def first_step_batch[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader:
     # The shares fit reads by, its layout placing the rows, the saved one's among them, read on from or
     # started again as the run's data resume decides (`Trainer.data_resume`, `data_resumed`).
     with bound_rules(trainer.layout.axis_rules):
-        partition = trainer._stream_partition()
+        partition = trainer._stream_partition(loader)
         if checkpoints is None or resumed is None:
             batch = first_batch(loader, partition)
         else:
@@ -1896,7 +1896,7 @@ def prepare_host_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch:
     fresh state's and `batch`'s shapes as its run's startup does (`StepCompiler._compile_host`), its CPU
     companion this process's CPUs: JAX's persistent cache, keyed by what each program lowers to under its
     options and target, then holds each, and the run's startup on those GPUs reads them, compiling none
-    (training.md's warm start; Main's choice for row 7908: no file, the shared cache). Its GPU programs are
+    (training.md's warm start; row 7908: no file, the shared cache). Its GPU programs are
     compiled for the devices to run (`compiling.for_devices`), each taking the tuned choices a run of the GPU
     left, `compiling.Untuned` where none has and the run tunes. What the pass compiled, by backend
     (`HostStartup`)."""

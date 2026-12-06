@@ -177,6 +177,24 @@ def test_the_hopper_grouped_matmuls_lower_for_an_h100_at_their_tile_and_a_narrow
                 lowering_platforms=("cuda",))
 
 
+def test_a_gh200_sums_exactly_only_the_grouped_forms_its_ab_qualified():
+    """A GH200's launch sums a bf16 call's fp32 output exactly where its exactly summed walk prices no slower
+    (row 15359), on the forms its paired A/B qualified alone (GEMM-H52: a grouped call's one product into one
+    output). At that A/B's cell (six groups of 0, 70, 1, 129, 100 and 0 rows, 128 deep into 128 columns),
+    traced on this CPU, its plain call sums exactly, and the same call paired with a second matrix or beside
+    one sums as its tensor cores do: their walks, priced for the first output alone, were never qualified
+    (row 15493)."""
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    tokens, kernel, sizes = bf16((300, 128)), bf16((6, 128, 128)), jax.ShapeDtypeStruct((6,), jnp.int32)
+    summed = {}
+    with generation.assumed(generation.gpu_target("NVIDIA GH200 480GB")):
+        for form, extra in (("plain", {}), ("paired", {"paired": kernel}), ("beside", {"beside": (kernel,)})):
+            _, arguments, options = grouped_matmul.gmm_call(tokens, kernel, sizes, out_dtype="float32",
+                                                            trans_rhs=False, interpret=False, **extra)
+            summed[form] = grouped_matmul.MosaicGmm().bind(*arguments, **options).arguments["exact_sums"]
+    assert summed == {"plain": True, "paired": False, "beside": False}, summed
+
+
 def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
     """A dense float16 product through Dew's selector's portable arm (`gemm.gemm`, `grouped_matmul` chosen
     `xla`, on this CPU) stating an explicit dot algorithm multiplies by it, as XLA's own dot does, where a
@@ -513,6 +531,49 @@ def halved(acc, bias):
 def twice(acc, bias):
     del bias
     return (acc * 2).astype(jnp.bfloat16)
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_ragged_products_portable_route_places_its_output_on_an_explicit_mesh():
+    """XLA's ragged products on a CPU (`gemm.gemm` and its reverse pass, `gemm.gemm_t`, the portable route a
+    fused producer's analysis replays) of rows an Explicit data axis splits, as a device step's are
+    (test_device_image_augmentation): JAX infers no placement for a ragged dot, so each states its own
+    (`xla_products.ragged_placement`): the forward's and the input gradient's rows split as the tokens'
+    are, the kernel gradient's sum over the split rows whole; a replicated operand on that mesh, placed too.
+    Integers, so each value is the unplaced program's bit for bit; and of no rows, each the empty product,
+    the kernel gradient each group's zeros."""
+    from dew.distributed.placement import MeshSpec
+
+    rng = np.random.default_rng(23)
+    tokens = jnp.asarray(rng.integers(-3, 4, size=(64, 32)), jnp.float32)
+    kernel = jnp.asarray(rng.integers(-3, 4, size=(2, 32, 16)), jnp.float32)
+    cotangent = jnp.asarray(rng.integers(-3, 4, size=(64, 16)), jnp.float32)
+
+    def products(tokens, cotangent, sizes):
+        forward, pull = jax.vjp(lambda t, k: gemm.gemm(t, k, sizes, out_dtype=jnp.float32), tokens, kernel)
+        return (forward, *pull(cotangent), gemm.gemm_t(tokens, cotangent, sizes, out_dtype=jnp.float32))
+
+    sizes = jnp.asarray([40, 24], jnp.int32)
+    expected = jax.jit(products)(tokens, cotangent, sizes)
+    mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:8])
+    with jax.set_mesh(mesh):
+        rows = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None))
+        split = jax.jit(products)(jax.device_put(tokens, rows), jax.device_put(cotangent, rows), sizes)
+        forward, input_gradient, kernel_gradient, gradient = split
+        assert jax.typeof(forward).sharding.spec[0] == "data"
+        assert jax.typeof(input_gradient).sharding.spec[0] == "data"
+        for whole_sum in (kernel_gradient, gradient):
+            assert all(entry is None for entry in jax.typeof(whole_sum).sharding.spec)
+        whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+        replicated = jax.jit(products)(jax.device_put(tokens, whole), jax.device_put(cotangent, whole), sizes)
+    for found in (split, replicated):
+        for got, want in zip(found, expected, strict=True):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    empty = jax.jit(products)(tokens[:0], cotangent[:0], jnp.zeros((2,), jnp.int32))
+    for got, want in zip(empty, (cotangent[:0], tokens[:0], jnp.zeros_like(kernel), jnp.zeros_like(kernel)),
+                         strict=True):
+        assert got.dtype == want.dtype
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
 @pytest.mark.parametrize(("name", "layered"), [("sm90", False), ("sm90", True), ("sm100", True)],

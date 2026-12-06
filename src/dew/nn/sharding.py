@@ -1312,9 +1312,9 @@ def ruled_boxes(table: Mapping[Suffix, LogicalAxes], rules: LogicalAxisRules) ->
             if named.intersection(names) or all(name is None for name in names)}
 
 
-STATED: frozenset[contextvars.ContextVar] = frozenset({_SCHEDULE, _LINKS, _BOXED})
-"""The context variables a step's entry sets anew, stated by what a trace reads of them (`trace_context`, and
-the declared axes' table frozen, `current_boxes`)."""
+STATED: frozenset[contextvars.ContextVar] = frozenset({_SCHEDULE, _LINKS, _BOXED, _STAGE_SITES})
+"""The context variables a step's entry sets anew, stated by what a trace reads of them (`trace_context`, the
+declared axes' table frozen, `current_boxes`, and the stage-local sites, `stage_sites`)."""
 
 
 def current_boxes() -> Mapping[Suffix, LogicalAxes]:

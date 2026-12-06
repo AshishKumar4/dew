@@ -15,6 +15,7 @@ from model_support import allocated_cache, attending, steps_from
 from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording, widened
 
 from dew.interop import Pretrained
+from dew.interop.hf_decoders import translate_config
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'hf'
 TINY = FIXTURES / 'inkling2-tiny'
@@ -46,14 +47,16 @@ def decoded(model, variables, ids):
 
 @attending("reference")
 @pytest.mark.parametrize('leaf', ['logits', 'stepped_logits'])
-@pytest.mark.parametrize('fixture', ['inkling2-tiny', 'inkling2-tiny-nvfp4'])
+@pytest.mark.parametrize('fixture', ['inkling2-tiny', 'inkling2-tiny-nvfp4', 'inkling2-small-tiny'])
 def test_its_logits_are_on_par_with_transformers(fixture, leaf):
     """The release-layout load's fp32 logits, whole (`logits`) and through its cache (`stepped_logits`: 24
     ids prefilled, then one a call through the loop's per-pass caches, the depth reads' blocks and the
     short convolutions' histories), on par with transformers' fp32 run from its float64 twin (check 1),
     over its recording's seeds: Dew's own float64 whole forward is the truth, held at every seed to the
     recording's sketch. The head scores the release's unpadded rows alone; the NVFP4 and MXFP8 experts
-    decode as transformers dequantizes them (`codecs.inkling2_experts`)."""
+    decode as transformers dequantizes them (`codecs.inkling2_experts`). Inkling 2 Small's
+    (`inkling2-small-tiny`, its own code, models/inkling2, which builds no first layer's attention input and
+    a head of its unpadded rows alone) is read as Mini's release is (`INKLING2_SMALL`)."""
     loaded = load(fixture)
     wide = loaded.model.clone(dtype=jnp.float64)
     path = FIXTURES / fixture / 'recorded_logits.npz'
@@ -123,3 +126,102 @@ def test_a_source_whose_loop_changed_is_refused_its_save():
         dataclasses.replace(loaded, model=loaded.model.clone(loop=passes)).export()
 
 
+@pytest.mark.parametrize(('section', 'change'), [
+    ('text_config', {'local_layer_ids': [0, 1, 2, 3, 4, 5]}), ('text_config', {'rope_theta': 10000.0}),
+    ('text_config', {'loop_config': {**RELEASE['text_config']['loop_config'], 'core_step': 1}}),
+    ('text_config', {'scoring_func': 'softmax'}), ('mtp_config', {'markov_head_type': 'bigram'}),
+    ('mtp_config', {'q_bias': True}), ('mtp_config', {'hidden_size': 32}),
+    ('mtp_config', {'dflare_mode': 'mean'}), ('mtp_config', {'max_position_embeddings': 64}),
+], ids=['kinds-disagreeing', 'unknown-field', 'unknown-loop-field', 'softmax-router', 'draft-bigram-head',
+        'draft-query-bias', 'draft-narrower', 'draft-unknown-field', 'draft-short-reach'])
+def test_a_config_it_cannot_compute_is_refused(section, change):
+    """A text config whose layers' kinds transformers and the release's own fields state apart, stating a
+    field the release states none of, or scoring its router otherwise, or a draft (`mtp_config`, row 12945)
+    whose head, biases, width or reach the release's states otherwise, or stating a field it states none
+    of, is refused rather than read as some other model; the fixture's own config, which each changes one
+    field of, reads (the logits' test)."""
+    translate_config(RELEASE)
+    with pytest.raises(ValueError):
+        translate_config({**RELEASE, section: {**RELEASE[section], **change}})
+
+
+def test_an_edit_inside_an_mxfp8_group_whose_scale_is_nan_is_refused():
+    """A finite value edited into an MXFP8 group whose E8M0 scale is 0xff, whose every code decodes to NaN,
+    is refused rather than written back as NaN (audit 2026-11-27 P04); the same edit in a finite group is
+    written, and the NaN group left as loaded keeps its codes."""
+    import ml_dtypes
+
+    from dew.interop.codecs import inkling2_experts
+
+    name = 'model.llm.layers.2.mlp.experts.down_proj'
+    codes = np.full((1, 2, 32), 1.0, ml_dtypes.float8_e4m3fn)
+    stored = {name: codes, name + '_scale': np.asarray([[[0xff], [127]]], np.uint8)}
+    codec = inkling2_experts(stored, {name: 'float32'})
+    held = np.asarray(codec.decode(stored, name), np.float32)
+    edited = held.copy()
+    edited[0, 0, 0] = 1.0
+    with pytest.raises(ValueError):
+        codec.encode(name, edited)
+    finite = held.copy()
+    finite[0, 1, 0] = 2.0
+    written = codec.encode(name, finite)[name].view(np.uint8)
+    np.testing.assert_array_equal(written[0, 0], codes.view(np.uint8)[0, 0])
+    assert written[0, 1, 0] == np.asarray(ml_dtypes.float8_e4m3fn(2.0)).view(np.uint8)
+
+
+def test_a_release_and_its_vision_tower_load_without_their_weights_at_their_shapes():
+    """A load without its weights (`Pretrained.load(..., weights=False)`, how tools/lineage_reference.py
+    reads a release) builds the model the full load builds, every variable at its shape and dtype: the
+    vision tower's patch map and class position laid out by their shapes alone, no value asked."""
+    full = load('inkling2-vision-tiny')
+    shapes = Pretrained.load(FIXTURES / 'inkling2-vision-tiny', weights=False, dtype='float32')
+    assert shapes.model == full.model
+    assert jax.tree.map(lambda leaf: (leaf.shape, leaf.dtype), shapes.variables) == jax.tree.map(
+        lambda leaf: (leaf.shape, leaf.dtype), full.variables)
+
+
+def test_its_expert_banks_are_read_by_their_layout_whatever_type_or_format_states_them():
+    """Inkling 2's expert banks are read by their tensor layout, fused `w13_weight` and `w2_weight` beside
+    their scales (`codecs.with_expert_banks`), not by the release's model_type: a release of another type
+    storing them under ModelOpt NVFP4 (Inkling-2-Small), or its MXFP8 banks alone under fp8 `[1, 32]` ue8m0
+    blocks (Inkling-2-Small-MXFP8), names and decodes each bank as Inkling 2's own codec does."""
+    from dew.interop import codecs
+    from dew.interop.sources import load_shards
+
+    tensors = load_shards(FIXTURES / 'inkling2-tiny-nvfp4')
+    own = codecs.inkling2_experts()
+    banks = own.names(tensors)
+    nvfp4 = [name for name in banks if name + '_amax' in tensors]
+    mxfp8 = [name for name in banks if name not in nvfp4]
+    assert nvfp4 and mxfp8
+    mxfp8_only = {name: tensor for name, tensor in tensors.items()
+                  if not any(name.startswith(bank) for bank in nvfp4)}
+    stated = ((tensors, banks, {'quant_method': 'modelopt', 'quant_algo': 'NVFP4'}),
+              (mxfp8_only, mxfp8, {'quant_method': 'fp8', 'activation_scheme': 'dynamic',
+                                   'weight_block_size': [1, 32], 'scale_fmt': 'ue8m0',
+                                   'modules_to_not_convert': ['model.llm.unembed',
+                                                              'model.llm.layers.*.attn.*']}))
+    for held, named, quantization in stated:
+        codec = codecs.source_quantization({'model_type': 'inkling2', 'quantization_config': quantization})
+        assert codec is not None and codec.names(held) == tuple(named)
+        for name in named:
+            np.testing.assert_array_equal(codec.decode(held, name), own.decode(held, name))
+
+
+def test_a_release_stating_a_variable_pass_count_loads_as_its_reference_computes(tmp_path):
+    """A release stating fields its reference reads nowhere (TML-d24-varloop-research's
+    `tool_call_author_name_mode`, and `loop_config.is_varloop`, a pass count chosen at inference) loads as
+    transformers computes it: its loop at the fixed passes, the model and every variable the release's
+    without them, and both named unread in its record (`Pretrained.lineage`)."""
+    import shutil
+
+    directory = Path(shutil.copytree(FIXTURES / 'inkling2-tiny', tmp_path / 'varloop'))
+    config = json.loads((directory / 'config.json').read_text())
+    text = config['text_config']
+    config['text_config'] = {**text, 'tool_call_author_name_mode': 'tool',
+                             'loop_config': {**text['loop_config'], 'is_varloop': True}}
+    (directory / 'config.json').write_text(json.dumps(config))
+    stated, own = Pretrained.load(directory, dtype='float32'), load('inkling2-tiny')
+    assert stated.model == own.model
+    jax.tree.map(np.testing.assert_array_equal, stated.variables, own.variables)
+    assert stated.lineage['unread'] == ['loop_config.is_varloop', 'tool_call_author_name_mode']

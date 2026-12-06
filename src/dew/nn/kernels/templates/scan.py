@@ -41,6 +41,35 @@ def blocked(positions: int) -> plgpu_core.SomeLayout:
     return plgpu.Layout.WG_STRIDED((positions,), vec_size=positions // THREADS)
 
 
+def release_states(a, b, entering, exchanged, *, interpret):
+    """mamba_ssm's float2 block scan (SSMScanOp under cub's BlockScan): each position's state from its decay
+    `a`, write `b` and the state `entering` the block, every thread's running pairs held in its registers
+    across the warp exchange, as cub's thread_data, the next pair taking the place of the decay and write it
+    reads."""
+    if interpret:
+        return _interpreted(a, b, entering, reverse=False, exclusive=False)[0]
+    layout, scalar = blocked(a.size), plgpu.Layout.WG_SPLAT(())
+
+    def emit(_ctx, aa, bb, h, scratch):
+        av, bv = aa.registers.flat[0], bb.registers.flat[0]
+        count = ir.VectorType(av.type).shape[0]
+        f32 = ir.F32Type.get()
+        identity = arith.constant(f32, 1.), arith.constant(f32, 0.)
+        running, pairs = identity, []
+        for i in range(count):
+            running = _pair(running, (vector.extract(av, [], [i]), vector.extract(bv, [], [i])))
+            pairs.append(running)
+        prefix, _, _ = _warpgroup_prefix(running, scratch, combine=_pair, identity=identity, settled=True)
+        before = _fused(prefix[0], h.registers.flat[0], prefix[1])
+        regs = aa.registers.copy()
+        regs.flat[0] = vector.from_elements(av.type, [_fused(left, before, right) for left, right in pairs])
+        return fa.FragmentedArray(_registers=regs, _layout=aa.layout, _is_signed=None)
+
+    return plgpu.inline_mgpu(arg_types=(layout, layout, scalar, plgpu.RefType()),
+                             return_type=plgpu.ShapeDtypeStruct(a.shape, a.dtype, layout=layout))(
+                                 emit)(a, b, entering, exchanged)
+
+
 def scratch():
     """The shared memory a scan's warps exchange their aggregates through: a decay and a write each warp."""
     return plgpu.SMEM((2, THREADS // WARP), jnp.float32)
@@ -50,6 +79,22 @@ def log_scratch():
     """The shared memory `log_linear_scan`'s warps exchange their aggregates through: a compensated
     log-decay pair `(hi, lo)` and a two-bucket write `(small, big)` each warp."""
     return plgpu.SMEM((4, THREADS // WARP), jnp.float32)
+
+def checkpoint(states, at: int, destination, *, interpret: bool):
+    """Store one intermediate state of a release-sized forward chunk for a smaller backward block.
+    Only the lane owning that token writes; no broadcast of the value is required."""
+    if interpret:
+        destination[()] = states[at]
+        return
+    per_thread = states.shape[0] // THREADS
+    def write(_ctx, values, ref):
+        thread = arith.remui(utils.thread_idx(), arith.constant(ir.IntegerType.get_signless(32), THREADS))
+        owner, pos = divmod(at, per_thread)
+        with utils.when(arith.cmpi(arith.CmpIPredicate.eq, thread, arith.constant(thread.type, owner))):
+            memref.store(vector.extract(values.registers.flat[0], [], [pos]), ref, [])
+    plgpu.inline_mgpu(arg_types=(blocked(states.shape[0]), plgpu.RefType()), return_type=())(write)(
+        states, destination)
+
 
 def linear_scan(decays: jax.Array, writes: jax.Array, carried: jax.Array, exchanged, *,
                 reverse: bool = False, exclusive: bool = False,
@@ -88,6 +133,28 @@ def log_linear_scan(log_decays: jax.Array, writes: jax.Array, carried: jax.Array
                      plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.float32), layout=scalar)),
     )(lambda ctx, g, b, h, ref: _log_scanned(g, b, h, ref, exclusive))
     return scanned(log_decays, writes, carried, exchanged)
+
+
+def log_states(log_decays, writes, carried, exchanged, *, final_ref=None, exclusive=False, interpret=False):
+    """Per-position log scan without broadcasting its final state to all 128 threads.
+
+    Where given, only the last thread stores the ending value in the caller's shared scalar.
+    The caller synchronizes once before any thread reads it, not once per state dimension.
+    """
+    if interpret:
+        states, last = _log_interpreted(log_decays, writes, carried, exclusive)
+        if final_ref is not None:
+            final_ref[()] = last
+        return states
+    positions = log_decays.shape[0]
+    layout, scalar = blocked(positions), plgpu.Layout.WG_SPLAT(())
+    refs = () if final_ref is None else (final_ref,)
+    args = (layout, layout, scalar, plgpu.RefType(), *(plgpu.RefType() for _ in refs))
+    returned = plgpu.ShapeDtypeStruct((positions,), jnp.dtype(jnp.float32), layout=layout)
+    outlined = plgpu.inline_mgpu(arg_types=args, return_type=returned)(
+        lambda ctx, g, b, h, scratch, *dest: _log_scanned(g, b, h, scratch, exclusive,
+                                                         last_to=dest, broadcast=False))
+    return outlined(log_decays, writes, carried, exchanged, *refs)
 
 
 BANKS = 32
@@ -362,7 +429,7 @@ def _shuffled(pair, distance: int, reverse: bool):
 
 
 def _warpgroup_prefix(thread_total: tuple, exchanged, *, combine, identity: tuple, reverse: bool = False,
-                      rebase=None, cross=None):
+                      rebase=None, cross=None, settled: bool = False):
     """Shared warpgroup-wide exclusive prefix exchange over `thread_total` (warp shuffles + shared-memory
     warp exchange across 4 warps). Returns `(before_thread, whole_block, thread)`."""
     i32, index = ir.IntegerType.get_signless(32), ir.IndexType.get()
@@ -381,7 +448,9 @@ def _warpgroup_prefix(thread_total: tuple, exchanged, *, combine, identity: tupl
     warp = arith.divui(thread, arith.constant(i32, WARP))
     warps = THREADS // WARP
     order_warp = arith.subi(arith.constant(i32, warps - 1), warp) if reverse else warp
-    utils.warpgroup_barrier()
+    # In the dedicated float2 path the preceding state's exchange ends with the read barrier.
+    if not settled:
+        utils.warpgroup_barrier()
     last_lane = arith.cmpi(arith.CmpIPredicate.eq, order_lane, arith.constant(i32, WARP - 1))
     column = arith.index_cast(index, order_warp)
     with utils.when(last_lane):
@@ -390,6 +459,9 @@ def _warpgroup_prefix(thread_total: tuple, exchanged, *, combine, identity: tupl
     utils.warpgroup_barrier()
     before_warp, total = identity, identity
     width = len(identity)
+    # The warps' summaries joined in the scan's order, each onto the prefix of those before it: a regrouping
+    # (w0 + (w1 + w2), two shuffles) lost a write cancellation leaves to the warps after it, which the joined
+    # small bucket's one rounding drops (+2^26, -2^26 and +1 a warp apart summed to 0).
     for w in range(warps):
         aggregate = tuple(memref.load(exchanged, [arith.constant(index, row), arith.constant(index, w)])
                           for row in range(width))
@@ -537,6 +609,7 @@ def _log_interpreted(log_decays: jax.Array, writes: jax.Array, carried: jax.Arra
 
     totals = jax.tree.map(lambda x: x[:, -1], inside)
     zero = jnp.zeros((), jnp.float32)
+
     def across(first, then):
         # Retain the roundoff of adding the *two high words*, not just of re-bucketing their sum.
         s, b = _log_apply_pair_jax(first[1], first[2], then[0], zero, zero)
@@ -547,6 +620,7 @@ def _log_interpreted(log_decays: jax.Array, writes: jax.Array, carried: jax.Arra
         return rebased((_log_add_jax(first[0], then[0]), small, total))
 
     def crossing(prefix, warp):
+        # The warps joined in order, as the kernel's `_warpgroup_prefix` joins them.
         return across(prefix, rebased(warp)), prefix
 
     _, before = lax.scan(crossing, ((zero, zero), zero, zero), totals)
@@ -663,7 +737,7 @@ def _cross_warp_pair(first, then):
 
 
 def _log_scanned(g: fa.FragmentedArray, b: fa.FragmentedArray, carried: fa.FragmentedArray, exchanged,
-                 exclusive: bool):
+                 exclusive: bool, *, last_to=(), broadcast: bool = True):
     """`log_linear_scan` in Mosaic GPU's terms: sums compensated log decays and two-bucket writes across
     `_warpgroup_prefix` and steps each thread's own positions in the same range-safe two-bucket arithmetic."""
     f32, i32, index = ir.F32Type.get(), ir.IntegerType.get_signless(32), ir.IndexType.get()
@@ -701,15 +775,21 @@ def _log_scanned(g: fa.FragmentedArray, b: fa.FragmentedArray, carried: fa.Fragm
         s_state, h_state = token_step(s_state, h_state, element(g_vector, i), element(b_vector, i))
         if not exclusive:
             states.append(_recombine_mlir(s_state, h_state))
+    registers = g.registers.copy()
+    registers.flat[0] = vector.from_elements(g_vector.type, states)
+    scanned = fa.FragmentedArray(_registers=registers, _layout=g.layout, _is_signed=None)
+    if not broadcast and not last_to:
+        return scanned
     final_state = _recombine_mlir(s_state, h_state) if exclusive else states[-1]
     last_thread = arith.cmpi(arith.CmpIPredicate.eq, thread, arith.constant(i32, THREADS - 1))
+    if last_to:
+        with utils.when(last_thread):
+            memref.store(final_state, last_to[0], [])
+        return scanned
     zero_idx = arith.constant(index, 0)
     with utils.when(last_thread):
         memref.store(final_state, exchanged, [zero_idx, zero_idx])
     utils.warpgroup_barrier()
     last = memref.load(exchanged, [zero_idx, zero_idx])
     utils.warpgroup_barrier()
-    registers = g.registers.copy()
-    registers.flat[0] = vector.from_elements(g_vector.type, states)
-    return (fa.FragmentedArray(_registers=registers, _layout=g.layout, _is_signed=None),
-            fa.FragmentedArray.splat(last, ()))
+    return scanned, fa.FragmentedArray.splat(last, ())

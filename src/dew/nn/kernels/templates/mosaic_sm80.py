@@ -1244,8 +1244,9 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                                                      self, consumers, registers, shared=shared,
                                                      target=generation.gpu_target()))),
                                 cost_estimate=emission.built_with(cost))
-        return mosaic.checked(emission.costed(built, cost), name or self.name, resident, model_flops,
-                              out_type=out_type)
+        # An interpreted launch's cost is counted by none, as `mosaic.kernel`'s.
+        return mosaic.checked(built if interpret else emission.costed(built, cost), name or self.name,
+                              resident, model_flops, out_type=out_type)
 
     def program_scoped(self, body, *allocations, streams):
         # Collective where its pipelines (`streams`, one or a tree of them) run on two consumers; a tree of

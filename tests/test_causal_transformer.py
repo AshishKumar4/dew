@@ -484,3 +484,13 @@ def a_bf16_decoder_trains_and_serves_through_its_gpu_kernels():
 
     assert_as_exact(ours, stepped_reference, drawn(model), "a bf16 decoder on its GPU kernels",
                     seeds=SEEDS['gpu kernels'], truth_fn=full(wide))
+
+
+@attending("reference")
+def test_learned_positions_continue_from_the_models_own_count_whatever_its_first_layer(rng):
+    """Learned positions read a cached call's places from the model's own count of each row's real
+    tokens (`DecodeCursor`), whatever mixer its first layer runs: Qwen3.5's stack, whose first layers
+    are gated delta nets that keep no cursor, decodes on par with its full pass (check 1), where every
+    cached step read position 0 off a first layer with no cursor (audit NN-A5)."""
+    model = hybrid(position_embedding='learned', partial_rotary_factor=None)
+    decoded_against_full(model, 4, "learned hybrid decode", SEEDS['learned hybrid decode'], batch=16)

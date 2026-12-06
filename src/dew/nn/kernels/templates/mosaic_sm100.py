@@ -988,6 +988,8 @@ class Tcgen05PairRings(Tcgen05Rings):
     widest_product = PRODUCT_COLUMNS // PAIRED.ctas
     block_formats = ()
     gathers_rows = False
+    # A step's block is its CTAs' halves, each copied whole (`PairedRing`): an operand's parts stream apart.
+    copies_in_pieces = False
 
 
 RINGS = Tcgen05Rings()

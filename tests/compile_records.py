@@ -5,7 +5,8 @@ XLA's compile, certification's of each launch alone 48 s of it).
 A compile record is what a compile-only client's compile of one lowered program yields that a gate reads, as
 the compiler states it: its executable's thunks (each kernel's binary in its custom call's state, which
 every reader decodes afresh each run, `assembled.carried_entries`), the PTX Mosaic printed as it compiled
-them, and for a program its route. Each is a function of exactly what `key` digests, so it is kept
+them, and for a routed program its compiled module, which its route is read from (`kernel_compile._route`)
+each run. Each is a function of exactly what `key` digests, so it is kept
 in the shared test cache (tools/armada/records.py's store, beside compile_evidence's) by that digest:
 
 - the lowered program's text (`jax.stages.Lowered.as_text`), which holds every kernel's Mosaic module (its
@@ -23,25 +24,31 @@ so a change to a reader judges kept records again without compiling. A record th
 that cannot be reached, or a run with no cache configured is a miss, compiled as before, never a failure.
 """
 
+import base64
 import contextlib
 import functools
 import hashlib
 import importlib.metadata
 import json
 import os
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import compile_evidence
 import jax
 import jaxlib
 
-SCHEMA = 2
+from dew.nn.kernels.templates import assembled
+
+SCHEMA = 3
 """The form of a kept record's body: a change to it takes the next, so no reader reads another's."""
 PREFIX = f"{compile_evidence.records.CACHE_PREFIX}/compile-records/"
 """Where the test cache keeps compile records, beside compile evidence's."""
 DUMPS = "MOSAIC_GPU_DUMP_TO"
 """Where Mosaic GPU prints a module's PTX as it compiles it, which a gate reads (`kernel_compile._dumped`)."""
+PTX_ENTRY = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
+"""A PTX module's kernel function, `<kernel>_mosaic_gpu_kernel` (`assembled.KERNEL_FUNCTION`)."""
 STORE: list[Callable] = []
 """A store in place of the test cache's, `[read, write]` (a witness's own); the test cache's where empty."""
 
@@ -76,10 +83,11 @@ def key(lowered: jax.stages.Lowered, options: object, devices: object, ptxas: Pa
         arch: str) -> str:
     """The test cache's key of the record of `lowered`'s compile under `options` for `devices` (their kinds),
     its kernels assembled by `ptxas` for `arch`: the digest of the schema, the builds (`builds`), the
-    process's compile settings (`settings`), ptxas's version, the target, the options and the program's text
-    (the module's docstring)."""
+    process's compile settings (`settings`), ptxas's version, the target, the options, whether its reader
+    prints Mosaic GPU's PTX (`DUMPS`: a record whose compile printed it holds it, `printed_for`) and the
+    program's text (the module's docstring)."""
     stated = json.dumps([SCHEMA, builds(), settings(), compile_evidence.version(ptxas), arch, repr(options),
-                         repr(devices)])
+                         repr(devices), DUMPS in os.environ])
     return PREFIX + hashlib.sha256(stated.encode() + b"\0" + lowered.as_text().encode()).hexdigest()
 
 
@@ -92,18 +100,18 @@ def printed(directory: str | None) -> dict[str, tuple[int, int]]:
             for path in Path(directory).glob("*.ptx")}
 
 
-def kept(stated_key: str, made: Callable[[], dict], covers: Callable[[dict], bool] = lambda record: True
-         ) -> dict:
+def kept(stated_key: str, made: Callable[[], dict], *, printing: bool = False) -> dict:
     """The record `stated_key` names (a JSON object, its `dumps` the PTX files the compile printed by name),
     read where it is kept, its PTX printed again where Mosaic GPU prints now (`DUMPS`), as the compile would
     have printed it; else `made`, its printing read off the dumps' directory, and kept where this run may
-    write. A record that does not hold what its reader reads of it (`covers`: a program's, each of its
-    kernels' PTX) is neither read nor kept: a process prints a module's PTX once, so a compile of a module
-    it compiled before prints none, and a record of it served every later process none (train 1653)."""
+    write. A `printing` compile's record (a launch compiled alone, or a program, beside whose own dumps its
+    compile writes the PTX its process printed before, `kernel_compile._held_printed`) is read and kept only
+    where it holds its kernels' PTX where the process prints (`printed_for`): a program's that held none of a
+    kernel its process compiled before served every later process none (train 1653)."""
     found = _read(stated_key)
     directory = os.environ.get(DUMPS)
     if (isinstance(found, dict) and found.get("schema") == SCHEMA and isinstance(found.get("dumps"), dict)
-            and covers(found)):
+            and (not printing or printed_for(found, directory))):
         if directory is not None:
             for name, text in found["dumps"].items():
                 Path(directory, name).write_text(text)
@@ -114,9 +122,36 @@ def kept(stated_key: str, made: Callable[[], dict], covers: Callable[[dict], boo
     fresh["dumps"] = {name: Path(directory, name).read_text() for name, stamp in after.items()
                       if before.get(name) != stamp}
     fresh["schema"] = SCHEMA
-    if covers(fresh):
+    if not printing or printed_for(fresh, directory):
         _write(stated_key, fresh)
     return fresh
+
+
+def printed_for(body: dict, directory: str | None) -> bool:
+    """Whether the record `body` holds the PTX its reader needs: any where it prints none (`directory`, its
+    `DUMPS`, None), else a module of each Mosaic GPU kernel its thunks run (`assembled.carried_entries`,
+    each kernel by its name and launch). A compile in a process whose Mosaic GPU compiled a module before,
+    outside the gate, prints none of it (Mosaic compiles a module once a process); kept, it served every
+    later reader no PTX to judge (the kernels audit of 2026-12-05, row 15492)."""
+    if directory is None:
+        return True
+    thunks = [(name, base64.b64decode(proto)) for name, proto in body.get("thunks", ())]
+    wanted = {assembled.launch_name(binary.kernel, binary.launch)
+              for binary, _ in assembled.carried_entries(thunks) if binary.kind == "mosaic_gpu"}
+    return wanted <= usable_dumps(body["dumps"]).keys()
+
+
+def usable_dumps[K](dumps: Mapping[K, str]) -> dict[str, K]:
+    """Each PTX dump of `dumps` (by its key: a file, a record's name of it) its reader binds, by the name and
+    launch its first entry names (`assembled.kernel_of`, any uniquification index kept): one dump a name, a
+    name two dumps share bound to neither, no name telling their modules apart. The gate's binder reads
+    these (`kernel_compile._read_printed`), and a kept record holds them for each kernel it runs
+    (`printed_for`), so no record passes whose PTX the gate cannot bind (row 15662)."""
+    found: dict[str, list[K]] = {}
+    for key, text in dumps.items():
+        if (entry := PTX_ENTRY.search(text)) is not None:
+            found.setdefault(assembled.launch_name(*assembled.kernel_of(entry.group(1))), []).append(key)
+    return {name: keys[0] for name, keys in found.items() if len(keys) == 1}
 
 
 def _read(stated_key: str) -> object:

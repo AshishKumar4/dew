@@ -8,6 +8,7 @@ import io
 import itertools
 import json
 import math
+import os
 import threading
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
@@ -295,6 +296,22 @@ def _tokenizer_held(settings: "DecideSettings", run: str) -> "Tokenizer | str | 
         return None
     found = tokenizer_for(settings.tokenizer, files=settings.tokenizer_files, held=run)
     return found if isinstance(found, HFTokenizer) else settings.tokenizer
+
+
+def _processor_identity(settings: "DecideSettings") -> tuple[Mapping[str, str], str, bool] | None:
+    """What the media processor of a run is, which runs compare by: its source's files by their hashes,
+    as its record states them (`processor_files`) or, a run saved before records did, as its source holds
+    them (`dew.interop.processors.source_files`), the folder within them it reads (its snapshot's files
+    hashed whole, whichever folder it reads) and whether it runs its source's own code
+    (`SourceReference.remote_code`); where its source is (its name and revision) aside, so runs of
+    byte-identical processors at other paths or commits average. None for a run with no processor."""
+    from dew.interop.processors import source_files
+
+    if settings.processor is None:
+        return None
+    recorded = settings.processor_files
+    return (recorded if recorded is not None else source_files(settings.processor),
+            os.path.normpath(settings.processor.subfolder or "."), settings.processor.remote_code)
 
 
 def _same_tokenizer(one: "Tokenizer | str | None", other: "Tokenizer | str | None") -> bool:
@@ -714,15 +731,19 @@ class Decide(SavedRunTask, InItsForm):
         settings = [saved_settings(saved, DecideSettings) for saved in recorded]
         # A setting its data derives (its padding, `metadata["derived"]`) may differ between the runs, and
         # their heads by how they run or train alone (`_head_changes`).
-        # Their tokenizers by what they are (`_same_tokenizer`), wherever each found it (`_tokenizer_held`).
+        # Their tokenizers by what they are (`_same_tokenizer`), wherever each found it (`_tokenizer_held`),
+        # and their processors' files alike (`_processor_identity`), a run saved before records stated them
+        # by its source's.
         tokenizers = [_tokenizer_held(own, run.directory) for own, run in zip(settings, pinned, strict=True)]
-        for directory, own, held in zip(runs, settings, tokenizers, strict=True):
+        processors = [_processor_identity(own) for own in settings]
+        compared_apart = ("head", "tokenizer", "tokenizer_files", "processor", "processor_files")
+        for directory, own, held, processor in zip(runs, settings, tokenizers, processors, strict=True):
             differing = [entry.name for entry in fields(DecideSettings)
-                         if entry.metadata.get("derived") != "data"
-                         and entry.name not in ("head", "tokenizer", "tokenizer_files")
+                         if entry.metadata.get("derived") != "data" and entry.name not in compared_apart
                          and getattr(own, entry.name) != getattr(settings[0], entry.name)]
             differing += _head_changes(settings[0].head, own.head)
             differing += [] if _same_tokenizer(held, tokenizers[0]) else ["tokenizer"]
+            differing += [] if processor == processors[0] else ["processor"]
             if differing:
                 raise NotOneModel(f"the run in {directory} differs from {runs[0]} in its "
                                   f"{', '.join(differing)}, so their weights are not one task's to average")
@@ -1028,22 +1049,16 @@ class Decide(SavedRunTask, InItsForm):
                     None if held is None else max(shape.length, held), trained=False), bins=shape.rows)
             for shape in self.pass_shapes}
 
-    def compile_scoring(self, variables: Variables | None = None, rows: Sequence[Encoded] | None = None
-                        ) -> tuple[PassShape, ...]:
+    def compile_scoring(self, variables: Variables | None = None) -> tuple[PassShape, ...]:
         """Compile every text pass's program (`pass_shapes`) over `variables` (the task's own by
-        default), or with `rows`, the programs the passes over them run, as a server takes them in that
-        order (`planned_passes`), so a scorer compiles none while it serves; returns the shapes compiled. A
-        call over rows compiles the programs its passes take as each first comes (`logits`), each in turn;
-        one compiled here first, over the same rows shortest first, compiles them at once. Each is a pass
+        default), so a scorer compiles none while it serves; returns the shapes compiled. Each is a pass of
+        the layout's shortest row at its shape, its options the budget's where it declares them (`Budget`),
         traced and lowered on the calling thread, under every context its caller holds (a mesh, JAX's and
         Dew's own thread-local settings), which the program its serving calls read is keyed by, and compiled
-        by XLA at once with the others (`dew.nn.kernels.options.compiled_together`): over `rows`, each pass's
-        own rows, its options and question slots theirs, a pass widening them a program of its own
-        (`_widths`); with none, the layout's shortest row at each shape, its options the budget's, where it
-        declares them (`Budget`). Unknown traffic over a budget declaring none has no program to know: a
-        pass's own options decide its program, which it compiles as it comes."""
-        if rows is not None:
-            return self._compiled(variables, self.planned_passes(rows))
+        by XLA at once with the others (`dew.nn.kernels.options.compiled_together`). Unknown traffic over a
+        budget declaring none has no program to know: a pass's own options decide its program, which it
+        compiles as it comes; a known workload's passes compile as a server plans them
+        (`dew.inference.scoring.ScoringServer.compile_waiting`, `compile_passes`)."""
         if self.budget.options is None:
             return ()
         # A layout that keeps a schema whole lays the probe out past a window, or its schema past the
@@ -1053,10 +1068,19 @@ class Decide(SavedRunTask, InItsForm):
         return self._compiled(variables, [(shape, self._probe) for shape in self.pass_shapes if fits_context
                                           and shape.length >= max(len(row.tokens) for row in self._probe)])
 
+    def compile_passes(self, variables: Variables | None, passes: Sequence[Sequence[Encoded]]
+                       ) -> tuple[PassShape, ...]:
+        """Compile the program each of `passes` (each a pass's text rows, as a server's plan takes them,
+        `dew.inference.scoring.ScoringServer.compile_waiting`) runs over `variables`: its shape and its own
+        rows' options and question slots, a pass widening them a program of its own (`_widths`), each
+        program once, all at once (`_compiled`); the shapes compiled."""
+        return self._compiled(variables, [(self._shape(rows), rows) for rows in passes])
+
     def _compiled(self, variables: Variables | None, passes: Sequence[tuple[PassShape, Sequence[Encoded]]]
                   ) -> tuple[PassShape, ...]:
-        """`compile_scoring` of `passes`, each a shape and the rows a pass of it holds: each program they
-        run (`_widths`) compiled together, once; the shapes compiled, in `pass_shapes`' order."""
+        """`passes`, each a shape and the rows a pass of it holds: each program they run (`_widths`)
+        compiled together, once; each program's shape, its options and question slots its own (two passes
+        of one shape and other widths are two programs), in `pass_shapes`' order."""
         mesh = mesh_of(self.variables if variables is None else variables)
         programs = {}
         for shape, rows in passes:
@@ -1064,8 +1088,12 @@ class Decide(SavedRunTask, InItsForm):
         with contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh), compiled_together():
             for shape, rows in programs.values():
                 self._forwarded(rows, variables, shape)
-        taken = {shape for shape, _ in programs.values()}
-        return tuple(shape for shape in self.pass_shapes if shape in taken)
+        at = {shape: index for index, shape in enumerate(self.pass_shapes)}
+        held = sorted((key for key in programs if key[0] in at),
+                      key=lambda key: (at[key[0]], key[1], key[2] or 0))
+        return tuple(replace(shape, options=options,
+                             questions=shape.questions if questions is None else questions)
+                     for shape, options, questions in held)
 
     def _widths(self, shape: PassShape, rows: Sequence[Encoded]) -> tuple[int, int | None]:
         """The options a pass of `shape` over `rows` pads its questions to and the question slots it widens
@@ -1076,29 +1104,6 @@ class Decide(SavedRunTask, InItsForm):
         options = shape_bucket(offered, 1) if shape.options is None else max(shape.options, offered)
         questions = max(len(row.questions) for row in rows)
         return options, questions if questions > (shape.questions or 0) else None
-
-    def planned_shapes(self, rows: Sequence[Encoded]) -> tuple[PassShape, ...]:
-        """The shapes the passes over `rows` take (`planned_passes`), each once, in `pass_shapes`' order."""
-        taken = {shape for shape, _ in self.planned_passes(rows)}
-        return tuple(shape for shape in self.pass_shapes if shape in taken)
-
-    def planned_passes(self, rows: Sequence[Encoded]) -> list[tuple[PassShape, Sequence[Encoded]]]:
-        """The passes over `rows`, each its shape and its rows, in a server's order (`dew.inference.scoring.
-        ScoringServer`): each pass growing over them while its plan holds them (`planned`), running as many
-        as it takes (`PassPlan.taken`), the rest opening the next, and a row no plan holds a pass of its
-        own."""
-        passes = []
-        start = 0
-        while start < len(rows):
-            plan, end = self.planned(), start
-            while end < len(rows) and (plan.add(rows[end]) or end == start):
-                end += 1
-            # Those the plan runs now (`PassPlan.taken`), the first always, the rest first in the next.
-            run = max(plan.taken(), 1)
-            held = rows[start:start + run]
-            passes.append((self._shape(held), held))
-            start += run
-        return passes
 
     @functools.cached_property
     def _probe(self) -> list[Encoded]:
@@ -1531,8 +1536,8 @@ class Decide(SavedRunTask, InItsForm):
         answered.update({index: future.result() for index, future in futures.items()})
         return [answered[index] for index in range(len(requests))]
 
-    def scoring(self, *, details: bool = False, strict: bool = False, whole: bool = False,
-                known: Sequence[Mapping[str, object]] | None = None) -> tuple["WireScoring", Variables]:
+    def scoring(self, *, details: bool = False, strict: bool = False, whole: bool = False
+                ) -> tuple["WireScoring", Variables]:
         """This task as a scoring task of Jev request bodies (`dew.inference.scoring.Scoring`),
         answering each as `systemone` does with these options, and the weights it scores with. The
         scoring task holds none of them: a server holds them resident and hands them to each pass,
@@ -1540,30 +1545,12 @@ class Decide(SavedRunTask, InItsForm):
         task's calibration with the weights it was fitted to.
 
         A server over it compiles every text pass's program up front (`ScoringServer.from_task`,
-        `pass_shapes`), as unknown online traffic may take any; one of a known offline workload, `known`'s
-        bodies in the order it submits them to a server taking every waiting request, compiles the shapes
-        their text passes take (`planned_shapes`, each run of text bodies between bodies of images, whose
-        passes take no text) alone, not the whole ladder (row 15396)."""
+        `pass_shapes`), as unknown online traffic may take any; one of a known offline workload, built
+        directly and its bodies submitted whole, compiles the programs their passes run alone, as its own
+        steps take them (`ScoringServer.compile_waiting`, row 15396), before it runs them."""
         if strict and details:
             raise ValueError("strict answers hold Jev's fields alone, so they carry no details")
-        held = WireScoring(self._weightless, details=details, strict=strict, whole=whole)
-        if known is None:
-            return held, self.variables
-        # Each known body's rows as the server admits them, through an admission of their own (the server's
-        # `counts` its own submissions'); a body it refuses takes no pass, so it holds no shape.
-        runs: list[list[Encoded]] = [[]]
-        for body in known:
-            try:
-                admitted = held.admit(body).rows
-            except ValueError:
-                continue
-            if any(row.media is not None for row in admitted):
-                runs.append([])
-            else:
-                runs[-1].extend(row.encoded for row in admitted)
-        passes = tuple(each for rows in runs if rows for each in self.planned_passes(rows))
-        fresh = WireScoring(self._weightless, details=details, strict=strict, whole=whole, known=passes)
-        return fresh, self.variables
+        return WireScoring(self._weightless, details=details, strict=strict, whole=whole), self.variables
 
     def _read_wire(self, request: Mapping[str, object], *, strict: bool
                    ) -> tuple[JSON, dict[str, Question], list[Image.Image], JSON | None]:
@@ -1841,10 +1828,6 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
     decide: Decide
     passes: PassTokens = field(default_factory=PassTokens, compare=False)
     """The tokens each pass shape's text passes computed and their rows held (`PassTokens.metrics`)."""
-    known: tuple[tuple[PassShape, Sequence[Encoded]], ...] | None = field(default=None, compare=False,
-                                                                           repr=False)
-    """A known workload's text passes (`Decide.scoring`'s `known`), each its shape and rows, whose programs
-    alone `compile` compiles; None for unknown traffic, every shape's (`Decide.pass_shapes`)."""
 
     @property
     def model(self) -> DecisionModel:
@@ -1868,11 +1851,13 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                                       variables)
 
     def compile(self, variables: Variables) -> tuple[PassShape, ...]:
-        # The text passes' programs (`Decide.pass_shapes`), those a known workload's passes run where it
-        # holds them (`known`); a pass of images compiles on its first.
-        if self.known is None:
-            return self.decide.compile_scoring(variables)
-        return self.decide._compiled(variables, self.known)
+        # The text passes' programs (`Decide.pass_shapes`); a pass of images compiles on its first.
+        return self.decide.compile_scoring(variables)
+
+    def compile_passes(self, variables: Variables, passes: Sequence[Sequence[_Row]]) -> tuple[PassShape, ...]:
+        # Each text pass's program (`Decide.compile_passes`); a pass of images compiles on its first.
+        return self.decide.compile_passes(variables, [[row.encoded for row in rows] for rows in passes
+                                                      if rows[0].media is None])
 
 
 @dataclass(frozen=True)

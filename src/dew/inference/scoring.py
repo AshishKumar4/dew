@@ -19,10 +19,11 @@ waits.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import itertools
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -83,6 +84,11 @@ class Scoring[Request, Row, Payload, Output, Answer](Protocol):
     def compile(self, variables: Variables) -> Sequence[object]:
         """Compile every program the task's passes run with `variables`, up front, so a server
         compiles none while it serves; returns the shapes it serves at, one program each."""
+        ...
+
+    def compile_passes(self, variables: Variables, passes: Sequence[Sequence[Row]]) -> Sequence[object]:
+        """Compile the program each of `passes` (each a pass's rows, as a server's plan takes them) runs with
+        `variables`, each once; returns their shapes, one program each (`ScoringServer.compile_waiting`)."""
         ...
 
     def answer(self, payload: Payload, outputs: Sequence[Output]) -> Answer:
@@ -160,7 +166,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         """Whether its weights' mesh spans several processes (`Kind.pooled`), which an `Engine`, stepping a
         kind of one process, refuses."""
         self.programs: tuple[object, ...] = ()
-        """The shapes of the programs compiled up front (`from_task`), one each."""
+        """The shapes of the programs compiled ahead of the passes that run them, one each: every pass's up
+        front (`from_task`), and those the requests waiting run (`compile_waiting`)."""
 
     @classmethod
     def from_task(cls, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables, *,
@@ -245,39 +252,99 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             settled(request.future, answer)
 
     def _chosen(self) -> list[tuple[_Request[Row, Payload, Output, Answer], int]]:
-        """The rows of one pass, each with its request, oldest first: while the task says they fit,
-        from requests of one pair, a request's rows in order, as many of them as the plan runs now
-        (`PassPlan.taken`), the rest first in the next pass; at most `rows` requests looked at, a
-        cancelled one dropped as it is looked at."""
+        """The rows of one pass, each with its request, oldest first (`_selected`), at most `rows` requests
+        looked at: a request runs from its first row's pass on, and one cancelled before then leaves the
+        queue as it is looked at."""
+        now = time.perf_counter()
+
+        def admitted(request: _Request[Row, Payload, Output, Answer]) -> bool:
+            if request.future.running():
+                return True
+            if not request.future.set_running_or_notify_cancel():
+                self._waiting.queue.remove(request)
+                return False
+            request.future.admitted = now
+            return True
+
+        taken: dict[_Request[Row, Payload, Output, Answer], int] = {}
+        placed = self._selected(list(itertools.islice(self._waiting.queue, self.rows)), taken, admitted)
+        for request, count in taken.items():
+            request.taken = count
+        return placed
+
+    def compile_waiting(self) -> None:
+        """Compile the program each pass over the requests waiting now runs, as the steps would take them
+        (`_selected`: oldest first, at most `rows` requests looked at a pass), each once and before any
+        step, so serving them compiles none: a known offline workload, submitted whole, then run
+        (`run`), compiles its own passes' programs alone, not every shape the task serves at (row
+        15396). The task says which (`Scoring.compile_passes`): a decision's text passes', a pass of images
+        compiling on its first. `programs` holds their shapes beside those compiled up front."""
+        # The queue as each step finds it, over counts of its own: a request leaves it when its rows are all
+        # taken (a step answers it), and one cancelled as a step drops it, at its first row.
+        left = collections.deque(self._waiting.queue)
+        taken: dict[_Request[Row, Payload, Output, Answer], int] = {}
+        dropped: list[_Request[Row, Payload, Output, Answer]] = []
+
+        def admitted(request: _Request[Row, Payload, Output, Answer]) -> bool:
+            if request.future.cancelled():
+                dropped.append(request)
+                return False
+            return True
+
+        # Each pair's passes, a task's and the weights it scores with, by the pair (one a request keeps), the
+        # passes of a pair whose requests a reload's interleaved compiled together.
+        passes: dict[int, tuple[tuple[Scoring, Variables], list[list[Row]]]] = {}
+        while left:
+            placed = self._selected(itertools.islice(left, self.rows), taken, admitted)
+            for request in dropped:
+                left.remove(request)
+            dropped.clear()
+            while left and taken.get(left[0], left[0].taken) == len(left[0].scored.rows):
+                left.popleft()
+            if placed:
+                served = placed[0][0].served
+                passes.setdefault(id(served), (served, []))[1].append(
+                    [request.scored.rows[index] for request, index in placed])
+        with self._context():
+            for (task, variables), rows in passes.values():
+                for program in task.compile_passes(variables, rows):
+                    # Matched by equality, as a task states them (`Scoring.compile`), hashable or not.
+                    if program not in self.programs:
+                        self.programs += (program,)
+
+    def _selected(self, requests: Iterable[_Request[Row, Payload, Output, Answer]],
+                  taken: dict[_Request[Row, Payload, Output, Answer], int],
+                  admitted: Callable[[_Request[Row, Payload, Output, Answer]], bool]
+                  ) -> list[tuple[_Request[Row, Payload, Output, Answer], int]]:
+        """The rows of one pass over `requests`, each with its request, oldest first: while the task says
+        they fit, from requests of one pair, a request's rows in order from the `taken` it has taken so
+        far, as many of them as the plan runs now (`PassPlan.taken`), the rest first in the next pass;
+        `taken` advanced past the pass's (a request's own `taken` where it holds none yet). A request is
+        `admitted` at its first row (False drops it, the plan made again without it). The one selection of a
+        pass, a step's (`_chosen`) and a warm-up's (`compile_waiting`)."""
         # Each row the plan holds, with its request, in the order the plan took them.
         placed: list[tuple[_Request[Row, Payload, Output, Answer], int]] = []
         plan: PassPlan[Row] | None = None
-        now = time.perf_counter()
-        # The bounded prefix alone: a turn looks at no more than `rows` requests of the queue.
-        for request in list(itertools.islice(self._waiting.queue, self.rows)):
+        for request in requests:
             if placed and request.served is not placed[0][0].served:
                 break
             task = request.served[0]
-            while request.taken < len(request.scored.rows):
+            taken.setdefault(request, request.taken)
+            while taken[request] < len(request.scored.rows):
                 # The pass grows a row at a time, each placed once (`Scoring.planned`); its first row
                 # runs whatever the plan says of it, a pass of its own.
                 plan = task.planned() if plan is None else plan
-                if not plan.add(request.scored.rows[request.taken]) and placed:
-                    return self._kept(placed, plan)
-                # A request runs from its first row's pass on (one whose first row a pass left to the next,
-                # `_kept`, is running already); one cancelled before it leaves the queue, and the plan is
-                # made again over the rows placed without its row, so the pass is costed as it runs
-                # (`PassPlan.taken`) and, where none is placed, the next request, perhaps another task's
-                # after a reload, starts a plan of its own.
-                if request.taken == 0 and not request.future.running():
-                    if not request.future.set_running_or_notify_cancel():
-                        self._waiting.queue.remove(request)
-                        plan = self._replanned(task, placed)
-                        break
-                    request.future.admitted = now
-                placed.append((request, request.taken))
-                request.taken += 1
-        return self._kept(placed, plan)
+                if not plan.add(request.scored.rows[taken[request]]) and placed:
+                    return self._kept(placed, plan, taken)
+                # A request dropped at its first row: the plan made again over the rows placed without its
+                # row, so the pass is costed as it runs (`PassPlan.taken`) and, where none is placed, the
+                # next request, perhaps another task's after a reload, starts a plan of its own.
+                if taken[request] == 0 and not admitted(request):
+                    plan = self._replanned(task, placed)
+                    break
+                placed.append((request, taken[request]))
+                taken[request] += 1
+        return self._kept(placed, plan, taken)
 
     @staticmethod
     def _replanned(task: Scoring[Request, Row, Payload, Output, Answer],
@@ -291,14 +358,16 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
             plan.add(request.scored.rows[index])
         return plan
 
-    def _kept(self, placed: list[tuple[_Request[Row, Payload, Output, Answer], int]],
-              plan: PassPlan[Row] | None) -> list[tuple[_Request[Row, Payload, Output, Answer], int]]:
+    @staticmethod
+    def _kept(placed: list[tuple[_Request[Row, Payload, Output, Answer], int]], plan: PassPlan[Row] | None,
+              taken: dict[_Request[Row, Payload, Output, Answer], int]
+              ) -> list[tuple[_Request[Row, Payload, Output, Answer], int]]:
         """`placed`'s rows the plan runs now (`PassPlan.taken`: the first it added, the first always): a
-        request whose row the pass leaves takes it and its rows after first in the next pass, running
-        already (its first row's pass may be the next)."""
+        request whose row the pass leaves takes it and its rows after first in the next pass (`taken`),
+        running already (its first row's pass may be the next)."""
         run = len(placed) if plan is None else max(plan.taken(), 1)
         for request, index in placed[run:]:
-            request.taken = min(request.taken, index)
+            taken[request] = min(taken[request], index)
         return placed[:run]
 
     def run(self) -> None:

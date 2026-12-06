@@ -26,7 +26,7 @@ import hashlib
 import itertools
 import math
 import weakref
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
 import jax
@@ -309,11 +309,11 @@ def _binds(equation: jcore.JaxprEqn, primitives: Sequence[jcore.Primitive]) -> b
 def _read_as(equation: jcore.JaxprEqn) -> jcore.Primitive | None:
     """The operation `equation` is where it is one of Dew's, read as the normal form reads it
     (`normal_form.stated_primitive`): a marked span stating it, or Dew's own declaration of it, a declared
-    derivative whose primal is a single span of the operation and tangent declared by Dew's logistic
-    (`activations.LOGISTIC_KIND`), whose rule is no barrier (`BARRIERS`): the call written in its place
-    differentiates it alike (`precision.logistic_and_slope`). None for any other equation, one declared
-    with another rule among them: a fused call would drop that rule. Train 1026's review: Dew's silu hid a
-    SwiGLU's sigmoid from its anchor and barred its region."""
+    derivative whose primal is a single span of the kind the binder binds Dew's logistic in
+    (`activations.LOGISTIC_KIND`, `derivatives.bound_kind`), whose rule is no barrier (`BARRIERS`): the call
+    written in its place differentiates it alike (`precision.logistic_and_slope`). None for any other
+    equation, one declared with another rule among them: a fused call would drop that rule. Train 1026's
+    review: Dew's silu hid a SwiGLU's sigmoid from its anchor and barred its region."""
     if (stated := normal_form.stated_primitive(equation)) is not None:
         return stated
     if equation.primitive is not jcore.primitives.custom_jvp_call_p:
@@ -1738,3 +1738,13 @@ RECURRENCES = (Family(jax.lax.scan_p, _recurrences),)
 NORMS = (Family(jax.lax.rsqrt_p, _norms), Family(jax.lax.logistic_p, _swiglus))
 """The norms, after the products, so an epilogue's norm is the product's; a gated norm before a SwiGLU, so its
 activation is the norm's."""
+
+ANCHORS = frozenset(family.anchor for family in (*ATTENTION, *RECURRENCES, *NORMS))
+"""Every family's anchor: a body binding none of them at any depth holds no region `recognized` writes, as
+`recognized` asks of its families before it reads the body."""
+
+
+def binds_any(jaxpr: jcore.Jaxpr, primitives: Collection[jcore.Primitive]) -> bool:
+    """Whether `jaxpr` binds one of `primitives` at any depth of the programs it nests (`_bound`, held a
+    program)."""
+    return not _bound(jaxpr).isdisjoint(primitives)

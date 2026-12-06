@@ -578,6 +578,29 @@ def test_a_quantized_wrapper_loads_text_only_as_its_quantized_text_checkpoint(tm
     jax.tree.map(np.testing.assert_array_equal, taken.variables, expected.variables)
 
 
+def test_a_wrappers_glob_selection_resolves_over_its_modules_into_its_text_names():
+    """A wrapper's quantization selection stated as globs (Inkling-2-Small-MXFP8's
+    `model.llm.layers.*.attn.*`) resolves over the wrapper's own modules, `*` across dots, as a `re:` pattern
+    does: into the text names of the language model's modules it matches, a tower's left out
+    (`language_model_quantization`)."""
+    from safetensors import safe_open
+
+    from dew.interop.hf_decoders import language_model_quantization
+
+    source = FIXTURES / "qwen35-native-tiny"
+    with safe_open(source / "model.safetensors", "np") as held:
+        names = list(held.keys())
+    config = json.loads((source / "config.json").read_text())
+    config["quantization_config"] = {
+        "quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [16, 16],
+        "modules_to_not_convert": ["model.language_model.layers.*.mlp.down_proj", "model.visual.*"]}
+    record = translate_wrapper_config(config)
+    resolved = language_model_quantization(config, record, lambda: names)
+    downs = {name.removeprefix("model.language_model.").removesuffix(".weight") for name in names
+             if name.startswith("model.language_model.layers.") and name.endswith(".mlp.down_proj.weight")}
+    assert downs and set(resolved["modules_to_not_convert"]) == {f"model.{down}" for down in downs}
+
+
 def modelopt_fp8(directory, layers: list[str], *, table: dict | None = None, nested: bool = False):
     """The checkpoint at `directory` with the weight of each module of `layers` stored as ModelOpt's FP8
     exporter writes it (E4M3 codes under one float32 `weight_scale`, beside a static `input_scale`), as

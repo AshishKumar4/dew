@@ -802,6 +802,8 @@ def the_attention_witness_refuses_its_faults_natively(generation_name):
 
 GENERATIONS = ("sm80", "sm90")
 """The lanes' GPU generations, each cell run under its own (`gpu_flow.Cell`)."""
+RECURRENCE_GENERATIONS = (*GENERATIONS, "sm100")
+"""The recurrence template's: the lanes' and a B200's, whose tcgen05 launches a native window certifies."""
 SIGNED = (True, False)
 SIGNS = {True: "gaussian", False: "same sign"}
 
@@ -811,7 +813,7 @@ def cell(check, *args) -> Cell:
     generation among them (`gpu_flow.Cell`), its kernels Mosaic GPU's but where it forces Triton's (every
     other check certifies the Mosaic GPU template's)."""
     shown = [SIGNS[arg] if isinstance(arg, bool) else getattr(arg, "__name__", str(arg)) for arg in args]
-    generation = next((arg for arg in args if arg in GENERATIONS), None)
+    generation = next((arg for arg in args if arg in RECURRENCE_GENERATIONS), None)
     return Cell(f"{check.__name__.replace('_', ' ')}: {' '.join(shown)}", functools.partial(check, *args),
                 generation, mosaic="triton" not in args)
 
@@ -853,29 +855,34 @@ FLOWS = {
     # a train, then past the cap's 794 s at main 44d36fe6a06, its task 1524 interrupted with no report).
     "recurrence records": lambda: [
         cell(the_recurrence_templates_records_certify_natively_a_step_at_a_time, g, r)
-        for g in GENERATIONS for r in rw.REGIMES],
+        for g in RECURRENCE_GENERATIONS for r in rw.REGIMES],
     "recurrence witnesses": lambda: [
         *(cell(the_recurrence_step_witness_refuses_a_dropped_carry_and_a_state_rounded_to_bf16_natively, g)
-          for g in GENERATIONS),
+          for g in RECURRENCE_GENERATIONS),
         *(cell(the_recurrence_witness_refuses_rounded_cumulative_sums_and_an_off_by_one_boundary, g)
-          for g in GENERATIONS),
-        *(cell(the_recurrence_witness_holds_a_decay_a_key_dimension_natively, g, w) for g in GENERATIONS
-          for w in (64, 128)),
-        *(cell(the_recurrence_witness_holds_a_write_gate_on_the_keys_side_natively, g) for g in GENERATIONS),
-        *(cell(the_recurrence_witness_holds_values_passed_in_parts_natively, g) for g in GENERATIONS)],
+          for g in RECURRENCE_GENERATIONS),
+        *(cell(the_recurrence_witness_holds_a_decay_a_key_dimension_natively, g, w)
+          for g in RECURRENCE_GENERATIONS for w in (64, 128)),
+        *(cell(the_recurrence_witness_holds_a_write_gate_on_the_keys_side_natively, g)
+          for g in RECURRENCE_GENERATIONS),
+        *(cell(the_recurrence_witness_holds_values_passed_in_parts_natively, g)
+          for g in RECURRENCE_GENERATIONS)],
     "recurrence passes": lambda: [
-        *(cell(the_recurrence_witness_holds_the_inference_forward_natively, g) for g in GENERATIONS),
-        *(cell(the_recurrence_witness_holds_the_delta_rules_fast_backward_natively, g) for g in GENERATIONS),
+        *(cell(the_recurrence_witness_holds_the_inference_forward_natively, g)
+          for g in RECURRENCE_GENERATIONS),
+        *(cell(the_recurrence_witness_holds_the_delta_rules_fast_backward_natively, g)
+          for g in RECURRENCE_GENERATIONS),
         *(cell(the_recurrence_witness_holds_a_decay_a_key_dimensions_fast_backward_natively, g, heads)
-          for g in GENERATIONS for heads in (1, 2))],
+          for g in RECURRENCE_GENERATIONS for heads in (1, 2))],
     "attention": lambda: [
         *(cell(the_attention_templates_states_certify_natively_a_step_at_a_time, g, form)
           for g in GENERATIONS for form in FORMS),
         *(cell(the_attention_witness_refuses_its_faults_natively, g)
           for g in GENERATIONS),
-        *(cell(the_attention_backwards_gradients_certify_natively, g, form, backward)
-          for g in GENERATIONS for form in FORMS
-          for backward in ("fast", *(("accurate",) if form in ACCURATE_FORMS else ()))),
+        *(cell(the_attention_backwards_gradients_certify_natively, g, form, "fast")
+          for g in GENERATIONS for form in FORMS),
+        *(cell(the_attention_backwards_gradients_certify_natively, g, form, "accurate")
+          for g in GENERATIONS for form in ACCURATE_FORMS),
         *(cell(the_attention_backward_witness_refuses_its_faults_natively, g)
           for g in GENERATIONS),
         *(cell(the_attention_backward_holds_its_logits_past_their_maximum_natively, g)

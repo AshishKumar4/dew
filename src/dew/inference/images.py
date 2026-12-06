@@ -998,6 +998,10 @@ class ImageScoring:
         prompts, as a lone call's do at its first settings and count of prompts."""
         return ()
 
+    def compile_passes(self, variables: Variables, passes: Sequence[Sequence[_Drawn]]) -> Sequence[object]:
+        """Nothing ahead, as `compile`: a walk's programs compile at its first settings."""
+        return ()
+
     def answer(self, payload: None, outputs: Sequence[Images]) -> Images:
         (images,) = outputs
         return images

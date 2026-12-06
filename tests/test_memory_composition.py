@@ -13,19 +13,19 @@ from flax import linen as nn, traverse_util
 from memory_support import HEADS, LENGTH, ROWS, STEP, WIDTH, decoded, drawn, head_of, inner_sites, layer
 from model_support import attending, scanning, unrolled
 from port_support import row_names_port
-from reference_error import as_given, assert_as_exact, dew_path, widened
+from reference_error import as_given, assert_as_exact, dew_path, equations, widened
 
 from dew.batch import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.memory import CARRY, CHUNK, Gate, InContextMemory, MLPMemory
 
 SEEDS = {"scanned memory decoder gradient": 32, "rematted memory decoder gradient": 64,
-         "memory decoder decode": 16, "adapted memory": 8, "rows split": 256, "rows split cms": 512,
+         "adapted memory": 8, "rows split": 256, "rows split cms": 512,
          "served memory moving": 8, "served memory projections": 8, "served memory convolved": 8,
          "served quantized memory": 128, "served quantized memory alone": 128}
 """The sites' declared seeds where `seeds_for` on armada sizes them apart from `MEMORY_SEEDS`, each
 reference compared with itself: the continuum-memory level's rows split over a data axis at 512, the other
-memories' at 256, the decoder's last logits after a cached decode at 16, an adapted memory decoder at 8;
+memories' at 256, an adapted memory decoder at 8;
 and paired with the arm judged (`seeds_for(..., dew_fn=)`): each served memory (`SERVED`) at 8 with
 quantized training, the scanned memory decoder's gradients, every parameter's leaf, at 32 and the rematted
 one's at 64, and the quantized memory decoder served and alone against its full forward at 128 each
@@ -519,3 +519,82 @@ def test_a_rung_recomputing_the_delta_memory_holds_less_at_the_steps_peak(scan, 
     assert temporaries("all_but_delta_memory") < temporaries(None)
 
 
+@pytest.mark.parametrize("memory", [None, "delta_rule"])
+def test_a_served_memory_rounds_its_moving_gradients_from_its_requests_stream(memory):
+    """A memory decoder served quantized (`TextGeneration.quantized`) under a spec that rounds the
+    backward stochastically (`bwd_qtype`, `bwd_stochastic_rounding`) draws its inner steps' rounding
+    from its request's own key (`dew.sampling.text.rounding_keys`), Titans' MLP and a linear memory
+    whose cache holds the recurrence's state alike: a task call and one live server each repeat a
+    request alike, and another key moves its likelihoods though greedy decoding draws nothing. The
+    server is built with RBG the default and serves outside that context, its streams of the
+    implementation its cache was opened with (3943). A row's stream is its own
+    (`test_a_cached_memorys_rounding_is_each_rows_own`). Without the stream the decode raised in Qwix's
+    make_rng (ledger 2020)."""
+    pytest.importorskip("qwix")
+    from model_support import Digits
+
+    from dew.inference import RunProcessor, TextGeneration
+    from dew.inference.serving import Server
+    from dew.quantization import Quantization
+    from dew.sampling import Sampling
+
+    model = decoder(None if memory is None else layer(memory)).clone(max_seq_len=64)
+    params = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    task = TextGeneration(model, params, RunProcessor(Digits()),
+                          sampling=Sampling(temperature=0, eos_token_ids=12))
+    bound = task.quantized(Quantization(patterns=(INNER,), bwd_qtype="int8",
+                                        bwd_stochastic_rounding="uniform"))
+    with jax.default_prng_impl("rbg"):
+        server = Server.from_task(bound, slots=2, capacity=64)
+
+    def likelihoods(result) -> np.ndarray:
+        return np.asarray(result.raw_log_probs)
+
+    for generate in (lambda prompts, key: [bound(prompt, 4, key=key) for prompt in prompts],
+                     lambda prompts, key: server(prompts, 4, key=key)):
+        (first,), (again,), (moved,) = generate(["12"], 3), generate(["12"], 3), generate(["12"], 4)
+        np.testing.assert_array_equal(likelihoods(again), likelihoods(first))
+        assert not np.array_equal(likelihoods(moved), likelihoods(first))
+
+
+def test_a_rung_keeping_a_delta_nets_projections_recomputes_none_of_their_products():
+    """A gated delta net's decoder climbs from 'all_but_delta_memory' to the rung that keeps the net's
+    projections' outputs (`Residual.DELTA_PROJ`) beside 'minimal_with_scan_and_conv''s saves, whose backward
+    recomputes none of the projections that rung's recomputes; an attention decoder, which marks no such
+    output, never stands on it (row 15472: a step that fit with them recomputed every delta-net layer's
+    projections)."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.registry import mixers
+
+    fields = {"linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 8,
+              "linear_value_head_dim": 8}
+
+    def decoder(remat: str | None = None, *, delta: bool = True) -> CausalTransformer:
+        return CausalTransformer(vocab_size=64, emb_features=64, num_layers=2, num_heads=2, mlp_features=128,
+                                 max_seq_len=32, **({"mixer": mixers.build("gated_delta_net", **fields)}
+                                                    if delta else {}),
+                                 **({} if remat is None else {"remat": remat}))
+
+    def ladder(model: CausalTransformer) -> list:
+        climbed = [model]
+        while (stronger := climbed[-1].recompute_more()) is not None:
+            climbed.append(stronger)
+        return [rung.recompute_record() for rung in climbed]
+
+    rung = "minimal_with_delta_proj_scan_and_conv"
+    assert ladder(decoder("all_but_delta_memory"))[:3] == ["all_but_delta_memory", rung,
+                                                            "minimal_with_scan_and_conv"]
+    assert rung not in ladder(decoder(delta=False))
+
+    def products(remat: str) -> int:
+        """The products the step's gradient forms, its backward's recomputed ones among them."""
+        model = decoder(remat)
+        ids = jnp.asarray(np.arange(2 * 16).reshape(2, 16) % 64, jnp.int32)
+        variables = nn.unbox(model.init(jax.random.key(0), ids))
+        traced = jax.make_jaxpr(jax.grad(lambda params: jnp.sum(
+            model.apply({**variables, "params": params}, ids))))(variables["params"])
+        return sum(equation.primitive.name == "dot_general" for equation in equations(traced, platform="cpu"))
+
+    # Each of the two layers' five projections (queries, keys and values as one; its output gate; its two
+    # gates, apart on a CPU; its output) formed once, where the next rung's backward forms each again.
+    assert products("minimal_with_scan_and_conv") - products(rung) == 2 * 5

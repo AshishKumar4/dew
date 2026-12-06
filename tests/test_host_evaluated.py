@@ -68,16 +68,25 @@ def test_an_attention_masks_constants_fold_on_the_host_with_no_program_compiled(
     np.testing.assert_array_equal(np.asarray(folded), np.asarray(bound))
 
 
-def test_an_arrays_entries_fold_at_once_as_the_scalars_exact_rules_fold_each():
-    """Each elementwise primitive an array folds at once (`programs._WHOLE`), over arrays of every integer
-    width and booleans holding each width's least, greatest, zero and minus one beside random entries,
-    folds every entry as the scalars' exact rule (`scalar_folded`) folds it alone: a width's wrap included,
-    a boolean's sum its or. An array was folded scalar by scalar, 93 of test_algebra_recognize's 588 s."""
+ELEMENTWISE = (lax.add_p, lax.sub_p, lax.mul_p, lax.neg_p, lax.max_p, lax.min_p, lax.clamp_p, lax.lt_p,
+               lax.le_p, lax.gt_p, lax.ge_p, lax.eq_p, lax.ne_p, lax.and_p, lax.or_p, lax.xor_p, lax.not_p)
+"""The elementwise primitives an integer or boolean array's constants hold (an attention mask's, a
+position's), each evaluated on the host over an array at once."""
+
+
+def test_an_arrays_constants_evaluate_on_the_host_as_jax_computes_them_compiling_nothing():
+    """Each elementwise primitive over arrays of every integer width and booleans, holding each width's
+    least, greatest, zero and one beside random entries, and each conversion between them: the host's
+    evaluation (`host_evaluated`) is JAX's own, value for value and dtype for dtype, a width's wrap
+    included, and compiles no program; JAX refusing an operation (a boolean's difference or negation), the
+    host refuses it alike. An array was folded scalar by scalar, 93 of test_algebra_recognize's 588 s."""
     import jax.numpy as jnp
 
+    from dew.telemetry.compiles import Compiles
+
     rng = np.random.default_rng(2611)
-    for dtype in map(np.dtype, (np.bool_, np.int8, np.uint8, np.int16, np.uint16, np.int32, np.uint32,
-                                np.int64, np.uint64)):
+    widths = map(np.dtype, (np.bool_, np.int8, np.uint8, np.int16, np.uint16, np.int32, np.uint32))
+    for dtype in widths:
         if dtype == np.bool_:
             edges = np.array([False, True])
             drawn = rng.integers(0, 2, 64).astype(np.bool_)
@@ -85,21 +94,49 @@ def test_an_arrays_entries_fold_at_once_as_the_scalars_exact_rules_fold_each():
             limits = jnp.iinfo(dtype)
             edges = np.array([limits.min, limits.max, 0, 1, limits.max - 1, limits.min + 1], dtype)
             drawn = rng.integers(limits.min, limits.max, 64, dtype=dtype, endpoint=True)
-        values = np.concatenate([edges, drawn])
         # Every edge against every edge, and the drawn entries against themselves turned.
-        a = np.concatenate([np.repeat(edges, len(edges)), drawn])
-        b = np.concatenate([np.tile(edges, len(edges)), drawn[::-1]])
-        compared = (lax.lt_p, lax.le_p, lax.gt_p, lax.ge_p, lax.eq_p, lax.ne_p)
-        for primitive in programs._WHOLE:
-            # A clamp between the two's lesser and greater, about a third drawn apart from both.
-            unary = primitive in (lax.neg_p, lax.not_p)
-            operands = ([np.minimum(a, b), values[np.arange(len(a)) % len(values)], np.maximum(a, b)]
-                        if primitive is lax.clamp_p else [a] if unary else [a, b])
-            out = np.dtype(np.bool_) if primitive in compared else dtype
-            whole = programs._whole(primitive, operands, {}, out)
-            if whole is None:
-                assert dtype == np.bool_ and primitive in (lax.sub_p, lax.neg_p)
+        a = jnp.asarray(np.concatenate([np.repeat(edges, len(edges)), drawn]))
+        b = jnp.asarray(np.concatenate([np.tile(edges, len(edges)), drawn[::-1]]))
+        cases = [(primitive, [a] if primitive in (lax.neg_p, lax.not_p)
+                  else [jnp.minimum(a, b), a, jnp.maximum(a, b)] if primitive is lax.clamp_p else [a, b], {})
+                 for primitive in ELEMENTWISE]
+        cases += [(lax.convert_element_type_p, [a], {"new_dtype": np.dtype(target), "weak_type": False,
+                                                    "sharding": None})
+                  for target in (np.bool_, np.int8, np.uint16, np.int32)]
+        for primitive, operands, params in cases:
+            try:
+                expected = primitive.bind(*operands, **params)
+            except TypeError:
+                with pytest.raises(TypeError):
+                    programs.host_evaluated(primitive, operands, params)
                 continue
-            each = [programs.scalar_folded(primitive, scalars, {}, out)
-                    for scalars in zip(*operands, strict=True)]
-            np.testing.assert_array_equal(whole, np.asarray(each, out), err_msg=f"{primitive} {dtype}")
+            with Compiles(None) as compiles:
+                (made,) = programs.host_evaluated(primitive, operands, params)
+            assert not [program for program in compiles.programs if program.kind == "compiled"], primitive
+            assert np.asarray(made).dtype == np.asarray(expected).dtype, (primitive, dtype)
+            np.testing.assert_array_equal(made, expected, err_msg=f"{primitive} {dtype}")
+
+
+REFUSED_UNREAD = """
+import jax, jax.numpy as jnp
+from jax import lax
+from dew.nn import programs
+# A float operand, and an integer one past the fold's entries, on the only device: each the fold refuses.
+for operand in (jnp.ones(8, jnp.float32), jnp.ones(programs.FOLDED_ELEMENTS + 1, jnp.int32)):
+    with jax.transfer_guard_device_to_host("disallow"):
+        (made,) = programs.host_evaluated(lax.add_p, (operand, operand), {})
+    assert made.devices() == operand.devices(), made.devices()
+"""
+
+
+def an_operand_the_fold_refuses_is_never_read_to_the_host():
+    """On a host whose one device is a GPU (`JAX_PLATFORMS=cuda`, `on_host`'s device the GPU), an
+    operand the array fold refuses (a float, an integer array past FOLDED_ELEMENTS) is bound on the GPU as
+    it lies, never read back to the host (the fold decides from its types first; the 06:00 audit's #14:
+    each was copied and synchronized, then refused): no device-to-host transfer, which JAX's guard refuses."""
+    import os
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-c", REFUSED_UNREAD], env={**os.environ, "JAX_PLATFORMS": "cuda"},
+                   check=True, timeout=600)

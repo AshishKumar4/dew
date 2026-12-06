@@ -20,6 +20,7 @@ from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.inputs import counted_places
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import chosen
 from dew.nn.local_attention import local_attention
@@ -187,3 +188,105 @@ def packed_windowed_bf16_attention_runs_its_band_on_par(without_deterministic_op
         return tuple(traced_attention_terms(query, key, value, cotangent, keep)[:4])
 
     assert_as_exact(band("auto"), band("xla"), draw, "packed windowed band", seeds=FEWEST_SEEDS, terms=terms)
+
+
+@pytest.mark.parametrize("implementation", ["xla", "template"])
+@pytest.mark.parametrize("span", [{"window": 5}, {"chunk": 4}, {"window": 16}, {"chunk": 16}])
+def test_packed_documents_restart_their_windows_and_chunks(span, implementation):
+    """Chunks count each document's tokens from its first, as it would alone;
+    windows count the tokens inside the document; an invalid slot among them
+    counts in neither, as the cache counts them. Padding keys (segment 0 and
+    invalid) are never read by a real query, one of a document and valid; a
+    padding query's output is no token's. The template takes the whole call as
+    its spans, a chunk each query's run of its keys (`chunk_runs`)."""
+    length = 29
+    segments = packed(length, (7, 18, 26))
+    valid = np.ones((2, length), bool)
+    valid[1, 3] = False
+    rows = np.arange(length)
+    keep = (
+        (rows[None, :] <= rows[:, None]) & (segments[:, None] == segments[None, :]) & (segments[:, None] != 0)
+    )
+    # Each slot's index among its row's real tokens, and among its document's.
+    rank = np.cumsum(valid, axis=1) - 1
+    starts = np.concatenate([[True], segments[1:] != segments[:-1]])
+    places = rank - np.maximum.accumulate(np.where(starts[None], rank + 1 - valid, 0), axis=1)
+    if "window" in span:
+        keep = keep[None] & (rank[:, :, None] - rank[:, None, :] < span["window"])
+    else:
+        keep = keep[None] & (places[:, :, None] // span["chunk"] == places[:, None, :] // span["chunk"])
+    keep = keep & valid[:, None, :]
+    segment_ids = jnp.broadcast_to(segments, (2, length))
+    real = (segments != 0) & valid & keep.any(-1)
+
+    def band(q, k, v):
+        places = counted_places(segment_ids, jnp.asarray(valid))
+        return on_rows(local_attention(q, k, v, **span, places=places, segment_ids=segment_ids,
+                                       valid=jnp.asarray(valid), implementation=implementation), real)
+
+    assert_as_exact(jax.jit(band), jax.jit(masked(keep, real)), drawn(length),
+                    f"{implementation} packed {span}", seeds=SEEDS['packed'])
+
+
+@pytest.mark.parametrize("implementation", ["xla", "template"])
+@pytest.mark.parametrize("given", ["origin", "repeated", "wide", "narrow"])
+@pytest.mark.parametrize("length", [12, 8], ids=["banded", "dense"])
+def test_chunks_count_tokens_from_the_place_a_caller_gives_their_first(given, length, implementation):
+    """A chunk is cut at each token's place counted from the place its
+    document's first token is given (`counted_places`): places given from 2
+    put the first boundary after two tokens, as a continuation's whole pass
+    cuts it; places that do not count the tokens (every one 0, as tokens
+    sharing a place give) still chunk the tokens by their count. The band (12
+    tokens, chunks of 4) and the dense call (8) read the same keys, where the
+    band once read the given places within its two blocks and missed a
+    chunk's earlier keys. Places given from 2^32 + 1 (64-bit), chunks of 3,
+    cut where their own integers say: narrowed to 32 bits first, they would
+    move every boundary; int8 places in chunks of 128, past their largest,
+    are all one chunk (the template's runs, `chunk_runs`)."""
+    chunk, origin = {"wide": (3, 2 ** 32 + 1), "narrow": (128, 0)}.get(given, (4, 2))
+    rows = np.arange(length)
+    places = rows + origin if given in ("origin", "wide") else rows
+    keep = (rows[None, :] <= rows[:, None]) & (places[:, None] // chunk == places[None, :] // chunk)
+
+    def band(q, k, v):
+        if given == "narrow":
+            return local_attention(q, k, v, chunk=chunk, places=jnp.arange(length, dtype=jnp.int8),
+                                   implementation=implementation)
+        positions = (jnp.arange(length) + origin if given in ("origin", "wide")
+                     else jnp.zeros((length,), jnp.int32))
+        places = counted_places(positions=positions)
+        return local_attention(q, k, v, chunk=chunk, places=places, implementation=implementation)
+
+    with jax.enable_x64(given == "wide"):
+        assert_as_exact(jax.jit(band), jax.jit(masked(np.broadcast_to(keep, (2, length, length)))),
+                        drawn(length), f"{implementation} {given} places over {length}",
+                        seeds=SEEDS['given places'])
+
+
+@pytest.mark.parametrize("implementation", ["xla", "template"])
+@pytest.mark.parametrize("span", [{"window": 6}, {"chunk": 8}])
+def test_gradients_match_the_dense_masked_kernel(span, implementation):
+    """The band's output and its gradients under a drawn readout, its cotangent, for the query, key and
+    value, on par with the dense masked kernel's (check 1)."""
+    length = 40
+    rows = np.arange(length)
+    keep = rows[None, :] <= rows[:, None]
+    if "window" in span:
+        keep &= rows[:, None] - rows[None, :] < span["window"]
+    else:
+        keep &= rows[:, None] // span["chunk"] == rows[None, :] // span["chunk"]
+
+    def draw(seed):
+        query, key, value = inputs(length, seed=seed)
+        readout = jax.random.normal(jax.random.fold_in(jax.random.key(0xC07), seed), query.shape)
+        return query, key, value, readout
+
+    def gradients(fn):
+        return jax.jit(with_gradients(fn))
+
+    def band(q, k, v):
+        return local_attention(q, k, v, **span, implementation=implementation)
+
+    assert_as_exact(gradients(band),
+                    gradients(masked(np.broadcast_to(keep, (2, length, length)))), draw,
+                    f"{implementation} {span} gradients", seeds=SEEDS['gradients'])

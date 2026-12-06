@@ -1016,9 +1016,10 @@ def test_sm90_d256_forward_fits_single_launch_without_spills(gen, label, residua
     """Rows 5272, 11965, 11990: narrow 32-col TMA epilogue staging lets d256 bf16 causal forward
     (inference and training) compile at its derived tiles with 0 spills, and an H100's inference forward at
     whole-width `columns=None` (including 2-consumer FA3 ping-pong) with 1 primary launch, physical scope
-    verified from typed emitted/certification records. An H100's training forward (its output kept) walks
-    its values in blocks of columns, whole width not legal: there it spilled 16 bytes under ptxas 13 and 8
-    under ptxas 12.9 (main 83c622ee9)."""
+    verified from typed emitted/certification records. An H100's training forward (its output kept) is held
+    by its derived launch's certificate alone, spill-free: whole width there spilled 16 bytes under ptxas 13
+    and 8 under ptxas 12.9 (main 83c622ee9), which no legality rule refuses ahead of its certificate
+    (row 15609)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import Report, compile_mosaic_kernels, mosaic_failures
 
@@ -1041,8 +1042,6 @@ def test_sm90_d256_forward_fits_single_launch_without_spills(gen, label, residua
         whole_cfg = whole if residuals is template.Kept.NONE else None
         if whole_cfg is not None:
             assert op.takes(ba, whole_cfg, target), (gen, whole_cfg)
-        elif whole is not None:
-            assert not op.takes(ba, whole, target) and cfg.columns is not None, (gen, whole, cfg)
 
         def forward(query, key, value):
             if whole_cfg is not None:

@@ -30,7 +30,7 @@ import types
 import typing
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, NoReturn, Self, Union
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, NoReturn, Self, Union
 
 import jax
 import numpy as np
@@ -113,6 +113,7 @@ from dew.training.targets import AheadTarget, LowerFor
 from dew.training.tracker import LocalTracker, Tracker, Trackers, WandbTracker
 
 if TYPE_CHECKING:
+    import flax.linen as nn
     from _typeshed import DataclassInstance
 
     from dew.inference.tasks import ResumedStep
@@ -1961,14 +1962,16 @@ class DecoderRunConfig(RunConfig):
     (`CausalTransformer.loop`) and the pass counts its steps take, each the run's choice over the
     checkpoint's own. The language-model and the decision runs take it."""
 
-    loop: Annotated[Loop | None, tyro.conf.Suppress] = None
+    loop: Annotated[Loop | Literal["removed"] | None, tyro.conf.Suppress] = None
     """The loop the decoder runs (`dew.nn.backbones.decoder_stack.Loop`: its block, passes, recompute, exits,
     θ and messages), in place of the checkpoint's own: a pretrained decoder with no loop gains it over its
     own layers, as Qwen 3.5's middle block repeated twice (`Loop(2, layers=(8, 16), step_norm=False)`),
     and a looped one's loop is replaced whole (`dataclasses.replace(its_loop, exit_gate=True)` changes
     one of its choices). A loop that gives its layers parameters of their own (an implicit loop's θ, an exit
     gate, the messages' merges) draws them at their zeros beside the loaded weights, so the decoder
-    starts as the one loaded computes (`Pretrained.with_model`). None keeps the checkpoint's own."""
+    starts as the one loaded computes (`Pretrained.with_model`). "removed" (REMOVED) runs a looped
+    checkpoint's stack once, the parameters its loop alone declares dropped (`_unlooped`), so the
+    run trains, and exports, the decoder the loop repeats. None keeps the checkpoint's own."""
     _earlier_loop: Annotated[_LoopChange | None, tyro.conf.Suppress] = dataclasses.field(
         default=None, kw_only=True)
     """A saved run's changes to its checkpoint's loop, a choice at a time, as a Dew before the run stated its
@@ -1995,6 +1998,9 @@ class DecoderRunConfig(RunConfig):
         if self.loop is not None and self._earlier_loop is not None:
             raise ValueError("a run states its loop whole (loop), or a saved run's record its changes to its "
                              "checkpoint's (_earlier_loop), not both")
+        if self.loop == REMOVED and self.passes is not None:
+            raise ValueError("a run that removes its decoder's loop (loop='removed') runs its stack once, so "
+                             "it runs no passes: state a loop beside them, or leave passes out")
         if isinstance(self.passes, tuple) and self.data is not None:
             # Refused before anything loads: a count a phase the data reads in.
             phases = self.data.phase_count
@@ -2060,8 +2066,8 @@ class DecoderRunConfig(RunConfig):
         (a hazard of one half every pass), trained by nothing. None where the run states no gated loop."""
         from dew.nn.backbones.looping import EXIT_ENTROPY
 
-        held = self.loop if self.loop is not None else self._earlier_loop
-        if held is None or not held.exit_gate:
+        held = self._earlier_loop if self.loop is None else self.loop
+        if held is None or held == REMOVED or not held.exit_gate:
             return {}
         stated = {} if self.objective is None else self.objective.fields
         if "exit_entropy" not in stated:
@@ -2074,9 +2080,11 @@ class DecoderRunConfig(RunConfig):
 
     def _resumed_as(self) -> Self:
         """`RunConfig._resumed_as`: its loop's passes recomputed in its backward or held (`Loop.remat`),
-        memory alone, read as held; and a saved run's change to its checkpoint's loop (`_earlier_loop`) so,
-        none where it changed that alone."""
-        loop = None if self.loop is None else dataclasses.replace(self.loop, remat=False)
+        memory alone, read as held, and its θ's start (`Loop.theta_init`), which the checkpoint's θ replaces,
+        as the default; and a saved run's change to its checkpoint's loop (`_earlier_loop`) so, none where it
+        changed that alone."""
+        loop = (dataclasses.replace(self.loop, remat=False, theta_init=0.0) if isinstance(self.loop, Loop)
+                else self.loop)
         earlier = (None if self._earlier_loop is None
                    else dataclasses.replace(self._earlier_loop, remat=False))
         return dataclasses.replace(self, loop=loop,
@@ -2084,9 +2092,10 @@ class DecoderRunConfig(RunConfig):
 
     def looped(self, start: "Pretrained") -> "Pretrained":
         """`start` with its block run as the run asks: under the run's loop (`loop`), at the run's pass
-        count (`handed_passes`), each over the checkpoint's own where the run states none; as loaded where
-        it asks nothing. A run's loop with a θ row a later pass (`Loop.theta_passes`) over a checkpoint
-        holding one θ reads that θ in every row, so the loop computes what the checkpoint's did."""
+        count (`handed_passes`), each over the checkpoint's own where the run states none; its stack once,
+        its loop's own parameters dropped, where the run removes its loop (REMOVED, `Pretrained.unlooped`);
+        as loaded where it asks nothing. A run's loop with a θ row a later pass (`Loop.theta_passes`) over a
+        checkpoint holding one θ reads that θ in every row, so the loop computes what the checkpoint's did."""
         if not self.loops:
             return start
         from dew.nn.protocols import Looped, Looping
@@ -2098,6 +2107,8 @@ class DecoderRunConfig(RunConfig):
         if not isinstance(model, Looping):
             raise ValueError(f"this {type(model).__name__} runs no loop: a run's loop or passes need a "
                              "decoder that loops its layers")
+        if self.loop == REMOVED:
+            return _unlooped(start)
         if self.loop is not None:
             model = model.with_loop(self.loop)
             if self.loop.theta_passes is not None:
@@ -2111,15 +2122,82 @@ class DecoderRunConfig(RunConfig):
         return start.with_model(counted, key=self.trainer.key)
 
 
+REMOVED = "removed"
+"""A decoder run's loop (`DecoderRunConfig.loop`) that removes its checkpoint's: the decoder runs its stack
+once, the parameters its loop alone declares dropped (`_unlooped`)."""
+
+
+def _unlooped(start: "Pretrained") -> "Pretrained":
+    """`start` with its model's loop removed (`Looping.with_loop(None)`), its stack run once: every parameter
+    its loop alone declares (one the looped model declares and the model without its loop does not: an
+    implicit loop's θ, an exit gate, the messages' merges) dropped, every other weight as loaded, so a run
+    started from a looped checkpoint trains, and exports, the decoder its loop repeats; what was drawn fresh
+    kept where the model without its loop declares it. Refused for a model that runs no loop."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    from dew.batch import FROZEN, thaw
+    from dew.interop.drawn import initialized
+    from dew.nn.protocols import Looping
+
+    if not isinstance(start.model, Looping):
+        raise ValueError(f"this {type(start.model).__name__} runs no loop to remove")
+    model = _base_changed(start.model, lambda base: base.with_loop(None))
+
+    def declared(each) -> set[tuple[str, ...]]:
+        shapes = thaw(jax.eval_shape(functools.partial(initialized, each), jax.random.key(0)))
+        return set(flatten_dict(dict(shapes.get("params", {}))))
+
+    kept_paths = declared(model)
+    loops_alone = declared(start.model) - kept_paths
+
+    def without_loops(collection) -> dict:
+        flat = flatten_dict(dict(collection))
+        return unflatten_dict({path: leaf for path, leaf in flat.items() if path not in loops_alone})
+
+    # The trained and the frozen parameters each kept apart as loaded (`dew.batch.freeze`: an adapter's
+    # factors under `params`, its base under `FROZEN`), the loop's own dropped from either: merged, a
+    # checkpoint's frozen base would train whole (train 1654's review). A packed group's frozen flags as
+    # they are.
+    variables = {name: without_loops(collection) if name in ("params", FROZEN) else collection
+                 for name, collection in start.variables.items()}
+    # What was drawn fresh, by its path under `params`, kept where the model without its loop declares it.
+    named = {"/".join(path) for path in kept_paths}
+    fresh = tuple(name for name in start.fresh
+                  if name in named or any(path.startswith(f"{name}/") for path in named))
+    unlooped = dataclasses.replace(start, model=model, variables=variables, fresh=fresh)
+    # Its adapter, where it holds one, bound to the model without the loop (`Pretrained.bound`).
+    return unlooped if start.adapter is None else unlooped.bound(model, variables)
+
+
+def _base_changed(model: "nn.Module", change: Callable[["nn.Module"], "nn.Module"]) -> "nn.Module":
+    """`model` with `change` made to the model its wrappers wrap, each wrapper applied again over the result
+    (`registry.wrapper_layers`), as a recorded run's model is rebuilt (`ModelConfig.build`): an adapter reads
+    its store and counts as the base it was applied to (`dew.lora._View`), so a base whose parameters change
+    under it (its loop removed) is adapted anew. A model no wrapper wraps is changed itself."""
+    from dew.registry import rebuilt, wrapper_layers
+
+    base, layers = wrapper_layers(type(model))
+    changed = change(rebuilt(base, model) if layers else model)
+    for layer in reversed(layers):
+        changed = layer._dew_wrapper().apply(changed)
+    return changed
+
+
 def _theta_rows(variables, passes: int):
     """`variables` with each implicit loop's one θ (`loop_theta` `[d]`) a row for each later pass of
-    `passes` (`[passes - 1, d]`), every row that θ, which computes what the one θ did (`Loop.theta_passes`);
-    a θ that holds rows already, as it is."""
+    `passes` (`[passes - 1, d]`), every row that θ, which computes what the one θ did (`Loop.theta_passes`),
+    and its rule's parameters beside it (`loop_rule_<name>`, `Loop.rule`) so; a θ that holds rows already, and
+    its rule's, as they are."""
     import jax.numpy as jnp
 
+    def key(path) -> str:
+        return path[-1].key if isinstance(path[-1], jax.tree_util.DictKey) else ""
+
+    once = {path[:-1] for path, leaf in jax.tree_util.tree_flatten_with_path(variables)[0]
+            if key(path) == "loop_theta" and len(leaf.shape) == 1}
+
     def rowed(path, leaf):
-        named = isinstance(path[-1], jax.tree_util.DictKey) and path[-1].key == "loop_theta"
-        if not named or len(leaf.shape) != 1:
+        if path[:-1] not in once or not (key(path) == "loop_theta" or key(path).startswith("loop_rule_")):
             return leaf
         shape = (passes - 1, *leaf.shape)
         # A source held as shapes alone (`weights=False`, a resume's) rows its shape, its channels placed as

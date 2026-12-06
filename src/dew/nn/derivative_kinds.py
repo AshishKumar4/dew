@@ -11,7 +11,7 @@ and not the declarations' (`dew._code`)."""
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 
 from jax.extend.core import create_call_primitive
 
@@ -22,12 +22,13 @@ class Protected:
     residual a reassociation would cancel; or, where it names what it `computes`, one operation of Dew's
     in at least float32 and rounded once to its operand's dtype (`dew.nn.precision.logistic_value`, Dew's
     one logistic, `dew.nn.activations.logistic`), which the algebra's normal form reads as that operation
-    (`dew.algebra.normal_form`), its arithmetic Dew's wherever it is fused. Such a span declared with a
-    derivative of its own (`declared_tangent`) is `declared` with that rule, set there alone, so a reader
-    that takes the span for its operation takes its derivative for the operation's only where the rule is
-    the one Dew's own declaration of it is declared with (`dew.algebra.recognize`)."""
+    (`dew.algebra.normal_form`), its arithmetic Dew's wherever it is fused. Such a span bound with a
+    derivative of its own is `declared` with that derivative's statement (`dew.nn.derivatives.bound_kind`,
+    set there alone), so a reader that takes the span for its operation takes its derivative for the
+    operation's only where the statement is the one Dew's own binding of it states (`dew.algebra.recognize`:
+    `dew.nn.activations.LOGISTIC`)."""
     computes: Callable | None = None
-    declared: Callable | None = None
+    declared: Hashable | None = None
 
 
 def stated_operation(equation) -> Callable | None:

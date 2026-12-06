@@ -414,9 +414,15 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
     Qwen 3.5's chat backbone, its image processor with it) holds that processor's files as it holds its
     tokenizer's, so with the release gone it resumes and trains its second step, and its task loads, its
     processor read from the run's copy (row 15383: the processor was read from the release it recorded,
-    which a resume and a load needed in place)."""
+    which a resume and a load needed in place). Its weights average with a copy of it saved as runs were
+    before they recorded the processor's files (`processor_files` absent), and with a copy recording the
+    processor at another path holding the same files: one processor, its files read from the source the copy
+    records, wherever that is (row 15501: the records differed, the soup refused them as two models); a
+    copy recording another folder of those files is another processor, refused.
+    """
     from run_kinds import QWEN_TINY
 
+    from dew.checkpoints import NotOneModel
     from dew.decision import Decide
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
@@ -429,6 +435,28 @@ def test_a_media_decision_run_resumes_and_serves_with_its_release_gone(tmp_path,
                                 default=decision(tmp_path, drawn=False))
     trained(run, tmp_path, "media", trainer={"name": "media", "checkpoint_final": True})
     assert Decide.from_run(str(tmp_path / "runs" / "media")).processor is not None
+    earlier = tmp_path / "runs" / "earlier"
+    shutil.copytree(tmp_path / "runs" / "media", earlier)
+    [metadata] = earlier.glob("*/_CHECKPOINT_METADATA")
+    stated = json.loads(metadata.read_text())
+    assert stated["custom_metadata"]["artifact"].pop("processor_files")
+    metadata.write_text(json.dumps(stated))
+    # And with a copy whose processor is the same files at another path, as a run started from a copy of
+    # the release records it: one processor, wherever its source is.
+    elsewhere = tmp_path / "runs" / "elsewhere"
+    shutil.copytree(tmp_path / "runs" / "media", elsewhere)
+    copied = shutil.copytree(release, tmp_path / "copied-release")
+    [metadata] = elsewhere.glob("*/_CHECKPOINT_METADATA")
+    stated = json.loads(metadata.read_text())
+    stated["custom_metadata"]["artifact"]["processor"]["name"] = str(copied)
+    metadata.write_text(json.dumps(stated))
+    soup = Decide.averaged([str(tmp_path / "runs" / "media"), str(earlier), str(elsewhere)])
+    assert soup.processor is not None
+    # A copy recording the processor of another folder of the same files is another processor.
+    stated["custom_metadata"]["artifact"]["processor"]["subfolder"] = "other"
+    metadata.write_text(json.dumps(stated))
+    with pytest.raises(NotOneModel):
+        Decide.averaged([str(tmp_path / "runs" / "media"), str(elsewhere)])
     shutil.move(release, tmp_path / "moved")
     trained(run, tmp_path, "media", trainer={"name": "media", "steps": 2, "checkpoint_final": True})
     task = Decide.from_run(str(tmp_path / "runs" / "media"))
@@ -756,7 +784,43 @@ def test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen(tmp_pat
     assert 0 < sum(leaf.size for leaf in jax.tree.leaves(from_adapted.variables["params"])) == factors
 
 
-def test_a_decision_run_whose_backbone_loops_starts_the_next_from_its_loop_and_refuses_its_export(
+def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, monkeypatch):
+    """A language model's run that trained an adapter over a looped decoder starts another that removes the
+    loop (REMOVED) and names no adapter of its own: its base stays frozen, the loop's θ dropped from it and
+    every other base weight as the adapter run left it, and it trains the adapter's factors alone (train
+    1654's review: the removal merged the frozen base into what trains)."""
+    from dew.config import REMOVED
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    # A fresh decoder states its loop in its model (a run's loop runs a checkpoint's block).
+    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                           dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
+    first = dataclasses.replace(lm(tmp_path, drawn=False), model=looped)
+    adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
+                         lora=LoRA(rank=2, modules=("q_proj",)))
+    plain = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
+                                source=SourceOptions(step="latest"), loop=REMOVED,
+                                model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
+    unlooped, _ = trained(plain, tmp_path, "unlooped")
+    assert FROZEN in adapter.variables and FROZEN in unlooped.variables, (adapter.variables.keys(),
+                                                                          unlooped.variables.keys())
+
+    def leaves(tree) -> dict[str, np.ndarray]:
+        return {jax.tree_util.keystr(path): np.asarray(leaf)
+                for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
+
+    factors = leaves(adapter.variables["params"])
+    assert set(leaves(unlooped.variables["params"])) == set(factors)
+    base = {name: leaf for name, leaf in leaves(adapter.variables[FROZEN]).items()
+            if "loop_theta" not in name}
+    held = leaves(unlooped.variables[FROZEN])
+    assert set(held) == set(base), sorted(set(held) ^ set(base))[:8]
+    for name, leaf in base.items():
+        np.testing.assert_array_equal(held[name], leaf, err_msg=name)
+
+
+def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its_loop_and_refuses_its_export(
         tmp_path, monkeypatch):
     """A decision run whose backbone runs a loop no family's layout holds (an implicit loop over its whole
     stack, its θ a parameter of its own, which Laya's config cannot state) starts a run naming it
@@ -765,7 +829,12 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_from_its_loop_and_r
     release bundle is laid out as the decoder the loop repeats, carrying the looped model
     (`PretrainedDecoder.carrying`), and its export, which would write that decoder without its loop, is
     refused, the decoder alone being one a family writes. A bundle of a looped backbone was refused as it
-    was built, so no run could start from such a run."""
+    was built, so no run could start from such a run. A run that removes the loop (REMOVED) starts from the
+    decoder it repeats, the loop's θ dropped and every other parameter the first run's, trains, and exports
+    as that decoder: no setting removed it, `loop=None` keeping it and one pass keeping its θ."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    from dew.config import REMOVED
     from dew.decision.sources import PretrainedDecision
     from dew.inference.tasks import saved_model
     from dew.interop import Pretrained
@@ -794,3 +863,61 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_from_its_loop_and_r
     with pytest.raises(ExportRefused):
         released.export()
     assert not isinstance(source_layout(released.model.with_loop(None)), Unwritable)
+    # A run that removes the loop: its record keeps the choice, and its backbone runs its stack once.
+    plain = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"],
+                                  default=dataclasses.replace(first, loop=REMOVED))
+    started = plain.prepare()
+    assert started.objective.model.backbone.loop is None
+    kept = {path: leaf for path, leaf in flatten_dict(dict(state.variables["params"])).items()
+            if "loop_theta" not in path}
+    leaves_alike(started.objective.init(jax.random.key(0))["params"], unflatten_dict(kept))
+    trained(plain, tmp_path, "unlooped", trainer={"checkpoint_final": True})
+    assert DecisionRunConfig.load(str(tmp_path / "runs" / "unlooped")).loop == REMOVED
+    unlooped = Pretrained.load(str(tmp_path / "runs" / "unlooped"))
+    assert unlooped.model.loop is None and unlooped.export()
+
+
+@pytest.mark.shared_setup("native_release_run")
+def test_a_run_exported_to_a_store_is_refused_before_anything_is_written(native_release_run, tmp_path,
+                                                                        monkeypatch):
+    """`dew export <run> <store URI>` is refused before anything is written, the store and this host's disk
+    alike, as a store has no rename to publish a release whole; a local destination exports (row 14124:
+    `gs://bucket/x` taken as a path was written under `gs:/bucket/x` on the local disk, the export reported
+    as published in the store)."""
+    import uuid
+
+    from dew._cli.main import main
+    from dew.data.storage import Store
+
+    root, _, source, _ = native_release_run
+    monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
+    monkeypatch.chdir(tmp_path)
+    remote = f"memory://export-{uuid.uuid4().hex}"
+    with pytest.raises(ValueError):
+        main(["export", str(source), remote])
+    fs, path = Store(remote).resolve()
+    assert not fs.exists(path) and not list(tmp_path.iterdir())
+    assert main(["export", str(source), str(tmp_path / "local")]) == 0
+    assert (tmp_path / "local").is_dir()
+
+
+@pytest.mark.parametrize("record", [
+    {"run": "/runs/first", "step": "latest", "ema": None},
+    {"run": "/runs/first", "step": True, "ema": None},
+    {"run": "/runs/first", "step": 3, "ema": "false"},
+    {"run": "/runs/first", "step": 3},
+    {"run": "/runs/first", "step": None, "ema": None},
+    {"run": "/runs/first", "step": [3], "ema": None},
+    {"run": "/runs/first", "step": {"function": "dew.registry:to_record"}, "ema": None},
+])
+def test_a_release_record_of_another_shape_is_refused(record):
+    """A cache release's record of the saved run it holds (`Held`) is a run's directory, a step (never a
+    moving selection) and an EMA choice (a boolean or none): any other is refused, as a record its own
+    write never makes; one of its shape reads back as written."""
+    from dew.interop.saved_sources import Held
+
+    with pytest.raises(ValueError):
+        Held.read(record)
+    held = Held("/runs/first", 3, None)
+    assert held.record() == {"run": "/runs/first", "step": 3, "ema": None}
+    assert Held.read(held.record()) == held

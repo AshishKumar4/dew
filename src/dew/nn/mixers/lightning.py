@@ -200,12 +200,10 @@ class LightningAttention(nn.Module):
                         state=state, query=query[:, 0], key=key[:, 0], value=value[:, 0],
                         log_decay=log_decay[:, 0], active=None if valid is None else valid[:, 0]))
                     return out[:, None], final
-                # A full live row takes one slope per head, as FLA's g_gamma. Rows carrying a
-                # valid-token mask retain their token-specific zero decays.
-                from dew.nn.kernels.templates.recurrence.template import measured_lightning_slope
-
-                constant = (valid is None and admitted is None and generation.backend() == 'gpu'
-                            and measured_lightning_slope(generation.gpu_target(), value.shape, value.dtype))
+                # A full live row takes one slope per head, as FLA's g_gamma (each route broadcasts it
+                # where it takes none, `recurrence_chunk._on_kernels`). Rows carrying a valid-token mask
+                # retain their token-specific zero decays.
+                constant = valid is None and admitted is None and generation.backend() == 'gpu'
                 decay = -rates if constant else log_decay
                 return chunk(LIGHTNING, Chunk(query, key, value, log_decay=decay, state=state,
                                               starts=None if admitted else tokens.starts,

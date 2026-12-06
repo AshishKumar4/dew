@@ -342,17 +342,18 @@ class MosaicStepScaledTgmm(MosaicTgmm):
         # Bound as a kernel gradient states its operands, rows first: the rows-contiguous operands' transposes
         # (`gemm.blockwise_fp8_kernel_gradient`), which XLA folds into the kernel's own operands, read back as
         # they lie (`mosaic_gpu.tgmm`'s `k_major`); its scales (`step_scales`, the binding's operand) its
-        # mainloop's `step_scales`. Its layout's steps are whole by the caller's (`k_major`), unsplit.
+        # mainloop's `step_scales`. Its layout's steps are whole by the caller's (`k_major`), unsplit. A dense
+        # call's walk is its planner's and its kernel's alike (`dense`, row 15668).
         from .templates.gemm import mosaic_gpu
 
-        del prologue_operands, gather, hooks, dense, return_residuals, whole_steps
+        del prologue_operands, gather, hooks, return_residuals, whole_steps
         target = generation.gpu_target()
         bound = self.bind(tokens, cotangent, sizes, out_dtype=out_dtype, interpret=interpret,
-                          exact_sums=exact_sums, step_scales=step_scales)
+                          exact_sums=exact_sums, dense=dense, step_scales=step_scales)
         out = mosaic_gpu.tgmm(tokens.T, cotangent.T, sizes, tiles=config, out_dtype=out_dtype,
                               multiprocessors=self._launched(config, interpret, target),
                               interpret=INTERPRETED if interpret else False, exact_sums=exact_sums,
-                              k_major=True, step_scales=tuple(step_scales),
+                              dense=dense, k_major=True, step_scales=tuple(step_scales),
                               **self._stated(bound, config, target))
         return out, None
 

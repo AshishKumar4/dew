@@ -5,12 +5,13 @@ real tokens before it (`linear.sequence_conv`), and Mamba-1, Mamba-2 and lightni
 layer on one device (row 1437)."""
 
 
+import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from kernel_matrix import product_params
-from sequence_split_support import assert_as_on_one_device, assert_split_as_whole
+from sequence_split_support import SPLIT_BATCH, SPLIT_ROWS, assert_as_on_one_device, assert_split_as_whole
 
 from dew.nn.inputs import MixerCall
 from dew.nn.kda import KimiDeltaAttention
@@ -19,6 +20,7 @@ from dew.nn.mixers.lightning import LightningAttention
 from dew.nn.mixers.mamba import Mamba
 from dew.nn.mixers.mamba2 import Mamba2
 from dew.nn.mixers.mamba3 import Mamba3
+from dew.training import MeshSpec
 
 WIDTH = 32
 """The hidden width every mixer here reads and writes."""
@@ -150,3 +152,97 @@ def test_a_slices_transfer_matches_closed_form_value_and_vjp(per_key):
     np.testing.assert_array_equal(np.asarray(dg).reshape(-1), want_g)
     np.testing.assert_array_equal(np.asarray(dbeta).reshape(-1), np.asarray([-0.25], np.float32))
 
+
+SPLIT_HEADS = {
+    "mamba": Mamba(emb_features=WIDTH, intermediate_size=64, state_size=64, time_step_rank=2, chunk_size=4),
+    "mamba2": Mamba2(emb_features=WIDTH, num_heads=4, head_dim=32, state_size=64, n_groups=2, chunk_size=4,
+                     dtype=jnp.float32),
+    "lightning": LightningAttention(emb_features=WIDTH, num_heads=4, head_dim=32,
+                                    slopes=(0.5, 0.25, 0.125, 0.0625), layers=4, chunk_size=4),
+}
+"""The other recurrent mixers that split a training call over the sequence, each with heads (Mamba-1's
+channels) its scan's work dwarfs its projections' on, Mamba-2's B and C in two groups a tensor axis of 2
+divides."""
+
+
+HEADED_MIXERS = {
+    "mamba": Mamba(emb_features=WIDTH, intermediate_size=16, state_size=4, time_step_rank=2, chunk_size=4),
+    "mamba2": Mamba2(emb_features=WIDTH, num_heads=4, head_dim=8, state_size=8, n_groups=2, chunk_size=4,
+                     dtype=jnp.float32),
+}
+"""Mamba-1 and -2 at a small geometry whose heads (channels) and groups a tensor axis of 2 divides."""
+
+
+def _called(name: str) -> MixerCall:
+    """A training call of `SPLIT_HEADS[name]` over two rows of 32 tokens: a lightning layer's the second of
+    its stack's (`MixerCall.depth`)."""
+    return MixerCall(depth=jnp.ones((2, 32), jnp.int32)) if name == "lightning" else MixerCall()
+
+
+def split_work(module, call: MixerCall, rules: tuple, *, tensor: int) -> float:
+    """The work each device's compiled forward and backward of `module` called with `call` does under a
+    sequence axis of 2 beside a tensor axis of `tensor`, on the host's devices, which take the portable
+    math, whose every dot XLA's count holds."""
+    hidden = jnp.asarray(np.random.default_rng(0).standard_normal((2, 32, WIDTH)), jnp.float32)
+    variables = module.init(jax.random.key(7), hidden, call)
+
+    def step(params, hidden):
+        out, pull = jax.vjp(lambda params, hidden: module.apply(params, hidden, call), params, hidden)
+        return out, pull(jnp.ones_like(out))
+
+    mesh = MeshSpec(sequence=2, tensor=tensor).build(jax.devices("cpu")[:2 * tensor])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(heads_rules(rules)):
+        return jax.jit(step).lower(variables, hidden).compile().cost_analysis()["flops"]
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("name", sorted(SPLIT_HEADS))
+def test_a_recurrent_mixer_split_over_the_sequence_divides_its_heads_work_over_a_tensor_axis(name):
+    """Under a sequence axis of 2, a tensor axis of 2 beside it divides Mamba-1's channels and Mamba-2's and
+    a lightning layer's heads (`linear.over_sequence`'s `Heads`), as it divides a delta rule's: each
+    device's compiled forward and backward does under three quarters of the work it does with no tensor
+    axis, where each ran every head (train 1108's F1)."""
+    module, call = SPLIT_HEADS[name], _called(name)
+    assert split_work(module, call, (), tensor=2) < 0.75 * split_work(module, call, (), tensor=1)
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("row", ["packed", "empty_shard_packed"])
+@pytest.mark.parametrize("name", sorted(HEADED_MIXERS))
+def test_a_mamba_layer_split_over_the_sequence_and_its_heads_runs_its_rows_as_whole_ones(name, row):
+    """Under a sequence axis of 2 beside a tensor axis of 2, which splits Mamba-1's channels and Mamba-2's
+    heads and groups (each device its share of the conv's channels and taps and of the scan's, `Heads`),
+    the layer runs packed rows as on one device (`assert_split_as_whole`): one starting a document at the
+    cut, one carrying a document's conv and state across it past padding."""
+    module = HEADED_MIXERS[name]
+    hidden = jnp.zeros((1, 32, WIDTH), jnp.float32)
+    variables = jax.tree.map(lambda leaf: np.asarray(leaf), module.init(jax.random.key(7), hidden))
+    assert_split_as_whole(module, variables, row, SEEDS[row],
+                          f"{name} split over the sequence and its heads, {row}", width=WIDTH, shards=2,
+                          tensor=2)
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("row", ["packed", "empty_shard_packed"])
+def test_a_lightning_layer_split_over_the_sequence_and_its_heads_runs_its_rows_as_whole_ones(row):
+    """Under a sequence axis of 2 beside a tensor axis of 2, which splits a lightning layer's heads (each
+    device its share of the queries', keys', values' and decays' heads, `Heads`), the layer runs packed rows
+    as on one device, each shard and head from the memory the earlier shards leave it."""
+    from dew.batch import coordinates
+    from dew.nn.inputs import AttentionMetadata
+
+    valid, segments = SPLIT_ROWS[row]
+    tokens = coordinates(valid=jnp.asarray(np.broadcast_to(valid, (SPLIT_BATCH, 32))),
+                         segments=jnp.asarray(np.broadcast_to(segments, (SPLIT_BATCH, 32)), jnp.int32))
+    call = MixerCall(AttentionMetadata(coordinates=tokens), depth=jnp.ones((SPLIT_BATCH, 32), jnp.int32))
+    on_one_device(LIGHTNING, call, (SPLIT_BATCH, 32), SEEDS[row],
+                  f"lightning split over the sequence and its heads, {row}", shards=2, tensor=2)
+
+
+def heads_rules(rules: tuple) -> tuple:
+    """`rules` before the default table, the heads' own alone where `rules` give them any: no fallback of the
+    defaults' to a tensor split of their own."""
+    from dew.mesh import DEFAULT_RULES
+
+    given = {name for name, _ in rules}
+    return (*rules, *(rule for rule in DEFAULT_RULES if rule[0] not in given))

@@ -806,8 +806,8 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
                          held=_key_own_held(call, keys, reads=reading), staging=staging, landing=landing,
                          name="recurrence_key_pairs_own", issues=False,
                          # The bands read a row at a time, at a traced offset: staged plain.
-                         swizzles={f"{name}{p}": swizzling.UNSWIZZLED for name in ("scores", "system")
-                                   for p in range(fp32_operand(call).parts)})(
+                         swizzles={stream: swizzle for name in ("scores", "system") for stream, swizzle in
+                                   fp32_operand(call).parted(name).swizzled(swizzling.UNSWIZZLED).items()})(
         *inputs, *factored, *memory, *decays, *(() if ending is None else (ending,)),
         *(() if clamp is None else (clamp,)), *read_grads)
 

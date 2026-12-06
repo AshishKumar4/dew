@@ -8,6 +8,7 @@ import dataclasses
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from dew.batch import coordinates
 from dew.nn.attention_masks import alibi_slopes
@@ -15,6 +16,7 @@ from dew.nn.documents import CrossDocuments
 from dew.nn.inputs import counted_places
 from dew.nn.kernels.templates import attention as template
 from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.visibility import windowed
 
 QUERIES, KEYS = 100, 96
 """A call's query and key counts, neither a multiple of a tile, so the block map's edges pad; a call of
@@ -396,3 +398,13 @@ def _state_mean(query, key, value, spans, m, total):
     return template.reference(query, key, value, spans, hooks, scale=1.0)
 
 
+@pytest.mark.parametrize(("dtype", "query", "key", "kept"), [
+    (jnp.uint32, 2, 1, True), (jnp.uint32, 1, 2, True), (jnp.uint32, 2, 2, True), (jnp.uint32, 4, 1, False),
+    (jnp.uint32, 1, 4, False), (jnp.int8, 127, -2, False), (jnp.int8, -2, 127, False),
+    (jnp.int32, 2**31 - 1, -2, False), (jnp.int32, -2, 2**31 - 1, False), (jnp.int32, -1, 0, True)])
+def test_a_two_sided_window_keeps_its_neighbours_and_no_wrapped_distance(dtype, query, key, kept):
+    """A two-sided window of two (`windowed`) keeps the keys one place either side and the query's own,
+    and none further, over unsigned coordinates and signed ones at their extremes alike: no distance
+    wraps."""
+    found = windowed(jnp.asarray(query, dtype), jnp.asarray(key, dtype), 2, causal=False)
+    assert bool(found) == kept

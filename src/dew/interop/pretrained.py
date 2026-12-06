@@ -185,7 +185,7 @@ def site_norms_started(added: Variables, loaded: Variables) -> Variables:
 
 
 @dataclass(frozen=True)
-class Pretrained:
+class Pretrained(decoders.ReleaseRecord):
     """A native model with explicit variables and its checkpoint's host processor.
 
     `Pretrained.load` returns a subclass for the kind of source it read, with the
@@ -1439,6 +1439,7 @@ def _wrapper_text_fields(config: Mapping[str, object], record: decoder_parts.Wra
     vision block whole on every attention layer; Qwen3.5 splits its rotary
     into the three mrope sections its wrapper positions rows with.
     """
+    config = decoders.release_view(config)
     family = config.get("model_type")
     text_config = decoders.text_scope(config)
     text_fields = record["text"].copy()
@@ -1456,9 +1457,9 @@ def _wrapper_text_fields(config: Mapping[str, object], record: decoder_parts.Wra
 
 def _wrapper_model(config: Mapping[str, object], record: decoder_parts.WrapperFields,
                    language_model: CausalTransformer, *, dtype: str) -> MultimodalTransformer:
-    """Build the wrapper its record describes: the decoder above, the towers and
-    projectors it names, and the placeholder ids its prompts carry."""
-    family = _records.text(config["model_type"], "model_type")
+    """Build the wrapper its record describes: the decoder above, the towers and projectors it names, the
+    placeholder ids its prompts carry, and its family the type it was read under (`dew._lineage.read_as`)."""
+    family = _records.text(record["model_type"], "model_type")
     text_config = decoders.text_scope(config)
     audio_record = record["audio"]
     audio_projector = record["audio_projector"]

@@ -338,7 +338,8 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 operands[at][...] = added
             return jax.tree.unflatten(structure, written[:len(outputs)])
 
-        costed = emission.costed(launched, cost)
+        # An interpreted launch's cost is counted by none, as `mosaic.kernel`'s.
+        costed = launched if interpret else emission.costed(launched, cost)
         if not (declared := mosaic.model_declared(model_flops)):
             return costed
 

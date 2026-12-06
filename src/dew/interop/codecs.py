@@ -59,7 +59,7 @@ import math
 import re
 import threading
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache, partial
 from types import MappingProxyType
 from typing import Literal, overload
@@ -834,6 +834,123 @@ def fp8_blocks(block: Block = BLOCK, *, ue8m0: bool = False) -> SourceQuantizati
         lambda tensors, name: dequantize_fp8_blocks(tensors[name], tensors[name + SCALE_SUFFIX], block),
         lambda name, weight: dict(zip((name, name + SCALE_SUFFIX),
                                       quantize_fp8_blocks(weight, block, ue8m0=ue8m0), strict=True)))
+
+
+_TABLE_SHARD = re.compile(r"\.shard_(\d+)\.weight$")
+"""A row shard of an embedding table (`<m>.shard_<i>.weight`, Qwen 4's n-gram tables)."""
+
+TABLE_SCALE = ".weight_scale"
+"""An FP8 embedding table's one per-tensor scale, `<m>.weight_scale` (`FP8Embedding`)."""
+
+
+def _table(name: str) -> tuple[str, bool] | None:
+    """The embedding module a tensor `name` stores a table of, `<m>.weight` or a row shard of it, and
+    whether it is the table's first tensor (its scale's partner); None for any other name."""
+    if (shard := _TABLE_SHARD.search(name)) is not None:
+        return name[:shard.start()], shard.group(1) == "0"
+    return (name.removesuffix(".weight"), True) if name.endswith(".weight") else None
+
+
+def fp8_tables(modules: tuple[str, ...], rest: SourceQuantization, grid: Mapping[str, Stored] | None,
+               loaded: Mapping[str, str | None] | None) -> SourceQuantization:
+    """`rest`, a checkpoint's FP8 format, beside the embedding tables transformers stores in float8_e4m3fn
+    under one per-tensor scale (`FP8Embedding`, integrations/finegrained_fp8.py at fbdb715c41eb: the
+    embeddings whose names end with one its config's `modules_to_convert` names; a linear so named stays
+    an `FP8Linear`, block-scaled, `rest`'s). Each table's tensor, `<m>.weight` or each of its row shards,
+    is its codes times the table's `<m>.weight_scale`, rounded to the scale's dtype as the module reads a
+    row (`rows.to(scale.dtype) * scale`), unscaled where the table stores no scale (the module's own
+    `ones(1)`). The scale is the table's first tensor's partner alone, every shard reading it. A write-back
+    keeps each code whose value is the one the load decoded (in the dtype it decoded it into, `loaded`),
+    whatever the scale rounds (a zero scale's among them), against the scale and codes the load kept
+    (`grid`); a value changed under a zero scale, which no code holds, is refused."""
+    claimed: set[str] = set()
+    """The table tensors this codec's `names` found, which every later call reads as tables."""
+
+    def scale_of(name: str, held: Mapping[str, Stored] | None = None) -> str | None:
+        """The table scale's name for a table tensor of `modules`', else None: one whose block partners
+        `held` holds is a linear's (`rest`); else one `names` found, or whose codes a write-back's `grid`
+        kept (a block-scaled weight keeps none)."""
+        table = _table(name)
+        if table is None or not table[0].endswith(modules):
+            return None
+        if held is not None:
+            linear = any(part in held for part in rest.partners(name))
+        else:
+            linear = name not in claimed and (grid is None or name not in grid)
+        return None if linear else table[0] + TABLE_SCALE
+
+    def names(tensors: Mapping[str, Stored]) -> tuple[str, ...]:
+        tables = {name: key for name in tensors
+                  if (key := scale_of(name, tensors)) is not None and _encoded(name, tensors[name])}
+        claimed.update(tables)
+        return (*tables, *rest.names({name: tensor for name, tensor in tensors.items()
+                                      if name not in tables and name not in tables.values()}))
+
+    def partners(name: str) -> tuple[str, ...]:
+        key, table = scale_of(name), _table(name)
+        if key is None or table is None:
+            return rest.partners(name)
+        return (key,) if table[1] else ()
+
+    def scaled(codes: Stored, key: str, held: Mapping[str, Stored]) -> Stored:
+        """`codes` times the table's scale as `held` stores it, rounded to the scale's dtype, as float32
+        (unscaled where it stores none); a load without its weights its shape alone (`unread.held`)."""
+        rows = unread.held(codes).astype(np.float32)
+        if (stored := held.get(key)) is None:
+            return rows
+        scale = unread.held(stored)
+        # An E4M3 code holds 4 significant bits and a 16-bit scale 8 or 11, so their product is exact in
+        # float32 and rounds once to the scale's dtype, as the module's product in that dtype rounds.
+        return (rows * scale.astype(np.float32)).astype(scale.dtype).astype(np.float32)
+
+    def decode(tensors: Mapping[str, Stored], name: str) -> Stored:
+        key = scale_of(name, tensors)
+        return rest.decode(tensors, name) if key is None else scaled(tensors[name], key, tensors)
+
+    def encode(name: str, weight: np.ndarray) -> dict[str, np.ndarray]:
+        key = scale_of(name)
+        if key is None:
+            return rest.encode(name, weight)
+        if grid is None or name not in grid or loaded is None or name not in loaded:
+            raise ValueError(f"{name}: a table's write-back reads the codes, scale and dtype its load kept")
+        kept = {part: grid[part] for part in (name, key) if part in grid}
+        given = np.asarray(weight)
+        kept_as = np.dtype(np.float32 if loaded[name] is None else loaded[name])
+        # Each value as given against its code's decode as the load kept it, bit for bit in one dtype.
+        common = np.dtype(np.float64 if np.float64 in (kept_as, given.dtype) else np.float32)
+        bits = np.dtype(f"uint{8 * common.itemsize}")
+        as_loaded = np.asarray(scaled(kept[name], key, kept)).astype(kept_as).astype(common)
+        unchanged = as_loaded.view(bits) == given.astype(common).view(bits)
+        codes = np.asarray(unread.held(kept[name]))
+        if not unchanged.all():
+            factor = np.asarray(scaled(np.ones(1, np.float32), key, kept), np.float64)
+            wide = given.astype(np.float64)
+            if factor[0] == 0 and np.any(~unchanged & (wide != 0)):
+                raise ValueError(f"{name} has a zero scale and values its training changed, which no code "
+                                 "holds")
+            # A zero scale's quotient a zero of the value's sign, its code that zero's.
+            quotients = np.divide(wide, factor, out=np.where(np.signbit(wide), -0.0, 0.0), where=factor != 0)
+            if np.any(~unchanged & (np.abs(quotients) > E4M3_MAX)):
+                raise ValueError(f"{name}'s values pass float8_e4m3fn's range at its table's scale, which "
+                                 "the load kept and its write-back reuses")
+            codes = np.where(unchanged, codes, quotients.astype(E4M3))
+        written = {name: codes.astype(E4M3)}
+        if partners(name) and key in kept:
+            written[key] = np.asarray(unread.held(kept[key]))
+        return written
+
+    def kept_decoded(tensors: Mapping[str, Stored], name: str, dtype: str) -> Stored:
+        if scale_of(name, tensors) is None:
+            assert rest.decode_kept is not None
+            return rest.decode_kept(tensors, name, dtype)
+        return np.asarray(decode(tensors, name)).astype(dtype)
+
+    def kept_parts(name: str) -> tuple[str, ...]:
+        # A table's own codes kept with its scale, so its write-back keeps each code left as loaded.
+        return (name, *partners(name)) if scale_of(name) is not None else rest.grid(name)
+
+    return replace(rest, names=names, partners=partners, decode=decode, encode=encode, grid=kept_parts,
+                   decode_kept=None if rest.decode_kept is None else kept_decoded)
 
 
 # --------------------------------------------------------------------------
@@ -1914,7 +2031,7 @@ weights they name and refuses a format it cannot, before a family translator see
 
 
 # --------------------------------------------------------------------------
-# Inkling 2's experts (quant_method modelopt under model_type inkling2_loop)
+# Inkling 2's experts (fused banks under modelopt NVFP4 or fp8 [1, 32] ue8m0, read by their layout)
 # --------------------------------------------------------------------------
 #
 # thinkingmachines/Inkling-2-Mini states `{quant_method: modelopt, quant_algo: NVFP4}` and stores its
@@ -1926,10 +2043,45 @@ weights they name and refuses a format it cannot, before a family translator see
 # (core_model_loading.py `Inkling2LoopDequantizeExperts` at 3a96649): every product in float32, the
 # group's scale first and the expert's factor after.
 
-INKLING2_TYPES = ("inkling2_loop", "inkling2_loop_text")
-"""The model types whose `modelopt` quantization is Inkling 2's own expert storage."""
-
 _INKLING2_PARTS = ("_scale", "_amax", "_outer_scale_denominator")
+
+_INKLING2_BANKS = (".w13_weight", ".w2_weight")
+"""An Inkling 2 expert bank's name ends so (`_inkling2_names`): its fused gate and up, or its down, banks
+`[experts, rows, columns]`, a tensor layout no other format stores under these names."""
+
+
+def _inkling2_bank(name: str) -> bool:
+    return name.endswith(_INKLING2_BANKS)
+
+
+def with_expert_banks(banks: SourceQuantization, rest: SourceQuantization) -> SourceQuantization:
+    """`rest`, a checkpoint's format as its quantization_config states it, beside Inkling 2's expert banks
+    (`inkling2_experts`) wherever the checkpoint stores them (`_inkling2_bank`): the codec is chosen by the
+    tensors' layout, not the release's model_type, so a release of another type that stores its experts
+    so (Inkling-2-Small's NVFP4 under modelopt, its MXFP8 under fp8 `[1, 32]` ue8m0 blocks) reads them as
+    Inkling 2's do, and every other weight as `rest` reads it."""
+
+    def names(tensors: Mapping[str, Stored]) -> tuple[str, ...]:
+        held = _inkling2_names(tensors)
+        parted = {name + part for name in held for part in ("", *_INKLING2_PARTS)}
+        return (*held, *rest.names({name: tensor for name, tensor in tensors.items() if name not in parted}))
+
+    def chosen(name: str) -> SourceQuantization:
+        return banks if _inkling2_bank(name) else rest
+
+    def kept_decoded(tensors: Mapping[str, Stored], name: str, dtype: str) -> Stored:
+        if _inkling2_bank(name):
+            return banks.decode(tensors, name).astype(dtype)
+        assert rest.decode_kept is not None
+        return rest.decode_kept(tensors, name, dtype)
+
+    return replace(rest, names=names, partners=lambda name: chosen(name).partners(name),
+                   decode=lambda tensors, name: chosen(name).decode(tensors, name),
+                   encode=lambda name, weight: chosen(name).encode(name, weight),
+                   grid=lambda name: chosen(name).grid(name),
+                   decode_kept=None if rest.decode_kept is None else kept_decoded,
+                   as_nvfp4=lambda tensors, name: (banks.as_nvfp4(tensors, name) if _inkling2_bank(name)
+                                                   else rest.as_nvfp4(tensors, name)))
 
 
 def _inkling2_names(tensors: Mapping[str, Stored]) -> tuple[str, ...]:
@@ -2114,7 +2266,14 @@ def source_quantization(config: Mapping[str, object], *, scale_dtype: str | None
         return mxfp4_store(side, None if heads is None else _records.integer(heads, "num_key_value_heads"))
     if method == "fp8":
         block, ue8m0 = fp8_format(quantization)
-        return fp8_blocks(block, ue8m0=ue8m0)
+        if block == (1, 32) and ue8m0:
+            # MXFP8: E4M3 values under one power-of-two exponent per 32 inputs, Inkling 2's MXFP8 banks among
+            # them (Inkling-2-Small-MXFP8), read by their layout.
+            return with_expert_banks(inkling2_experts(grid, loaded), fp8_blocks(block, ue8m0=ue8m0))
+        tables = _records.strings(quantization.get("modules_to_convert") or [], "modules_to_convert")
+        # The embedding tables it stores in FP8 under one scale each (Qwen4-35B-A3B-FP8's n-gram tables).
+        blocks = fp8_blocks(block, ue8m0=ue8m0)
+        return fp8_tables(tuple(tables), blocks, grid, loaded) if tables else blocks
     if method == "mxfp4":
         return MXFP4
     if method == "compressed-tensors":
@@ -2132,13 +2291,9 @@ def source_quantization(config: Mapping[str, object], *, scale_dtype: str | None
     if method == "gptq":
         return gptq(_integer_bits(quantization, "gptq"),
                     v1=quantization.get("checkpoint_format", "gptq") == "gptq", grid=grid)
-    if method == "modelopt" and config.get("model_type") in INKLING2_TYPES:
-        if quantization.get("quant_algo") != "NVFP4":
-            raise ValueError(f"Inkling 2's release states quant_algo 'NVFP4' over its experts, got "
-                             f"{quantization.get('quant_algo')!r}")
-        return inkling2_experts(grid, loaded)
     if method == "modelopt":
-        return modelopt_nvfp4(config, quantization, grid)
+        # Inkling 2's expert banks wherever a checkpoint stores them, by their layout (`with_expert_banks`).
+        return with_expert_banks(inkling2_experts(grid, loaded), modelopt_nvfp4(config, quantization, grid))
     raise ValueError(
         f"quantization_config names quant_method {method!r}; this loader reads fp8 (DeepSeek's "
         f"blocks and V4 `.scale` storage), mxfp4 (GPT OSS), compressed-tensors "

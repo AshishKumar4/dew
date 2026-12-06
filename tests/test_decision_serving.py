@@ -15,6 +15,7 @@ from tool_support import load
 from dew.checkpoints import Checkpoints
 from dew.decision import Choice, Decide, Example
 from dew.decision.objective import DecisionObjective
+from dew.decision.task import PassShape
 from dew.inference import ScoringServer
 from dew.training import Trainer
 
@@ -189,10 +190,10 @@ def test_a_release_stating_no_sharing_serves_its_questions_over_one_copy_of_its_
 
 @attending("xla")
 def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(decide):
-    """A scoring server of a known offline workload (`Decide.scoring`'s `known`) compiles the programs of the
-    shapes its bodies' passes take (`planned_shapes`), none of the rest of the default ladder, which a
-    server of unknown traffic compiles whole (`pass_shapes`); it answers each body as that server does
-    (row 15396)."""
+    """A scoring server of a known offline workload, its bodies submitted whole, compiles the programs of the
+    shapes its passes take as its own steps would take them (`ScoringServer.compile_waiting`), none of the
+    rest of the default ladder, which a server of unknown traffic compiles whole (`pass_shapes`); it answers
+    each body as that server does (row 15396)."""
     from dataclasses import replace
 
     from dew.decision import Question
@@ -202,12 +203,12 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
              for body in bodies]
     options = max(len(question.options) for _, questions in asked for question in questions.values())
     task = replace(decide, budget=replace(decide.budget, options=options))
-    rows = [row for rows in task.rows(asked) for row in rows]
     online = ScoringServer.from_task(*task.scoring())
-    known = ScoringServer.from_task(*task.scoring(known=bodies))
-    assert online.programs == task.pass_shapes
-    assert known.programs == task.planned_shapes(rows) and set(known.programs) < set(online.programs)
+    known = ScoringServer(*task.scoring())
     futures = [[server.submit(body) for body in bodies] for server in (online, known)]
+    known.compile_waiting()
+    assert online.programs == task.pass_shapes
+    assert known.programs and set(known.programs) < set(online.programs)
     for server in (online, known):
         server.run()
     for each, again in zip(*futures, strict=True):
@@ -215,21 +216,33 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
 
 
 @attending("xla")
-def test_a_server_of_a_known_workload_compiles_every_program_its_passes_run_whatever_its_budget(decide):
-    """A scoring server of a known offline workload (`Decide.scoring`'s `known`) compiles each program its
-    bodies' passes run, by their own rows (`planned_passes`): over a budget declaring no options, a
-    release's default, each pass's own width (its rows' widest, rounded up to a power of two), so serving
-    them compiles nothing; one that compiled one-option probes of the declared width alone, or none where
-    none is declared, compiled its passes as each first came (row 15411)."""
+@pytest.mark.parametrize("rows", [None, 1])
+def test_a_server_of_a_known_workload_compiles_every_program_its_passes_run_whatever_its_budget(decide, rows):
+    """A scoring server of a known offline workload compiles each program its passes run as its own steps
+    take them (`ScoringServer.compile_waiting`, one planner of a pass), so serving them compiles nothing:
+    over a budget declaring no options, a release's default, each pass's own width (its rows' widest,
+    rounded up to a power of two) (row 15411), and under a server's bound on the requests a step looks at
+    (`rows`), the passes that bound makes, which a warm-up planning the workload apart from the server's
+    steps did not compile (the 06:00 audit's #9). Two bodies of four and two options: one pass and one
+    program of four unbounded, a pass each of its own width bounded to one request, each warmed by its
+    own width. Every executable an earlier test compiled is released first, so none of them serves a pass
+    the warm-up left out."""
     from dataclasses import replace
 
+    from dew.nn.kernels.options import release
     from dew.telemetry.compiles import Compiles
 
-    bodies = [REQUEST, {**REQUEST, "state": "Is the site down?"}]
+    billing = {"type": "choice", "instructions": "Is this about billing?",
+               "criteria": {"yes": "a charge or a refund", "no": "anything else"}}
+    bodies = [REQUEST, {"state": "Is the site down?", "questions": {"billing": billing}}]
     task = replace(decide, budget=replace(decide.budget, options=None))
-    known = ScoringServer.from_task(*task.scoring(known=bodies))
-    assert known.programs
+    release()
+    jax.clear_caches()
+    known = ScoringServer(*task.scoring(), rows=rows)
     futures = [known.submit(body) for body in bodies]
+    known.compile_waiting()
+    widths = [program.options for program in known.programs if isinstance(program, PassShape)]
+    assert len(widths) == len(known.programs) and sorted(widths) == ([4] if rows is None else [2, 4])
     with Compiles(None) as compiles:
         known.run()
     assert [program.name for program in compiles.programs if program.kind == "compiled"] == []

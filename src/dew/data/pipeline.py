@@ -1806,6 +1806,12 @@ class Pipeline(Dataset):
     def _then(self, *stages: Stage) -> Pipeline:
         return dataclasses.replace(self, stages=(*self.stages, *stages))
 
+    @property
+    def writes_workers(self) -> bool:
+        """Whether it writes its workers (`.workers(n)`), which no run's step keeps
+        (`dew.data.Loading.kept_up`)."""
+        return any(isinstance(stage, Workers) for stage in self.stages)
+
     def _chain(self) -> Pipeline:
         return self
 

@@ -281,12 +281,15 @@ def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENG
                   beta=hosted(beta) if reads_beta else None, skip=hosted(skip) if hooks.skip else None,
                   state=hosted(state), starts=starts, **gates, **epilogue, **own, **turned),)
 
-def token_by_token(hooks: recurrence.Hooks, operands: Chunk):
+def token_by_token(hooks: recurrence.Hooks, operands: Chunk, *, segment: int | None = None):
     """The sequence a token at a time through the decode step's reference, a packed document's first
     token starting from a zero memory: `(output, final memory)`, the output in the operands' dtype. A
     token's updates (`Hooks.substeps`) its keys', values' and write gates' in turn, the step's own axis. Host
     operands are taken as JAX arrays: a float64 truth's first call runs on the gate's widened host arrays,
-    which the scan's traced token can't index."""
+    which the scan's traced token can't index. Where `segment` is given, the walk runs that many tokens at a
+    time, each run rematerialized (`jax.checkpoint`) and its memory the next's: the same steps in the same
+    order, the gradient keeping a memory a segment rather than one a token (a model's widths' truth,
+    `recurrence_matrix._truth`)."""
     operands = jax.tree.map(jnp.asarray, operands)
     work = jnp.promote_types(operands.value.dtype, jnp.float32)
     state = operands.state.astype(work)
@@ -316,8 +319,17 @@ def token_by_token(hooks: recurrence.Hooks, operands: Chunk):
         out, _, state = recurrence.step_reference(hooks, token)
         return state, out
 
-    state, out = jax.lax.scan(one_token, state, jnp.arange(length))
-    return jnp.moveaxis(out, 0, 1), state
+    def walked(state, tokens):
+        return jax.lax.scan(one_token, state, tokens)
+
+    if segment is None:
+        state, out = walked(state, jnp.arange(length))
+        return jnp.moveaxis(out, 0, 1), state
+    pieces = []
+    for begin in range(0, length, segment):
+        state, piece = jax.checkpoint(walked)(state, jnp.arange(begin, min(begin + segment, length)))
+        pieces.append(piece)
+    return jnp.moveaxis(jnp.concatenate(pieces), 0, 1), state
 
 
 def release(hooks: recurrence.Hooks) -> str | None:
@@ -998,6 +1010,82 @@ def test_the_templates_gradient_without_the_delta_rule_is_as_exact_as_the_portab
 """The rounding sites' hooks: a write gate without a decay, which only the portable math takes, and the delta
 rule with a decay, with and without the norm, which the port takes too."""
 
+
+
+ALIGNED_DOCUMENTS = ((0, 23, 24, 40), (9, 48))
+"""Packed rows of `ALIGNED_LENGTH` tokens' documents' first tokens: two starting in one chunk, one a token
+long, one past a chunk's first token, a row's first continuing its given memory past its first token, and
+one on a chunk's first token."""
+
+ALIGNED_LENGTH = 4 * CHUNK
+"""Rows of whole chunks, which a packed call lays on its own chunks (`chunk_forward.resets`)."""
+
+
+def documents_alone(hooks, kernel: str, documents):
+    """`chunk_on(kernel, hooks, ...)` of packed rows with each of `documents`' documents (and a row's tokens
+    before its first, which continue its given memory) a row of its own, unpacked, padded with tokens that
+    leave a memory as it is (`stacked_documents`, `_neutral`): each document from a chunk's first token, the
+    layout a packed call took before its rows kept their own chunks. Returns the rows' outputs in bf16, each
+    row's final memory its last document's."""
+    def run(operands):
+        rows, length = operands.query.shape[:2]
+        pieces = [(row, begin, end) for row in range(rows)
+                  for begin, end in itertools.pairwise((*sorted({0, *documents[row]}), length))]
+        longest = max(end - begin for _, begin, end in pieces)
+        laid = {name: stacked_documents(getattr(operands, name), pieces, longest, _neutral(hooks, name))
+                for name in ('query', 'key', 'value', 'log_decay', 'gate', 'beta')
+                if getattr(operands, name) is not None}
+        entering = jnp.stack([operands.state[row] if begin == 0 and 0 not in documents[row]
+                              else jnp.zeros_like(operands.state[row]) for row, begin, _ in pieces])
+        alone = dataclasses.replace(operands, **laid, state=entering, starts=None)
+        out, final = chunk_on(kernel, hooks, alone, chunk_size=CHUNK, dtype=jnp.bfloat16)
+        placed = [[i for i, (held, _, _) in enumerate(pieces) if held == row] for row in range(rows)]
+        return (jnp.stack([jnp.concatenate([out[i, :pieces[i][2] - pieces[i][1]] for i in row])
+                           for row in placed]),
+                jnp.stack([final[row[-1]] for row in placed]))
+
+    return run
+
+
+@pytest.mark.parametrize(('hooks', 'seeds'), [
+    pytest.param(HOOKS[4], 8, id='gated-delta', marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(FORMED[0], 8, id='gated-delta-net', marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+    pytest.param(HOOKS[6], 8, id='decayed-write', marks=pytest.mark.check1_shards(seeds=8, per_task=8)),
+])
+def test_a_packed_call_of_whole_chunks_runs_on_its_rows_own_chunks_interpreted(hooks, seeds):
+    """A 16-bit packed call of whole-chunk rows through the recurrence template interpreted, a decay a head,
+    with and without the delta rule: laid on its rows' own chunks, each document's start its decay's reset,
+    no chunk a document of its own (`chunk_forward.resets`, row 15426: Qwen3.5-9B's rows of 12,288 tokens
+    took 225 chunks for 192 and gathered every operand), its walks the rows' runs; and its output, final
+    memory and every operand's gradient on par from float64 (check 1) with the template's over each document
+    alone from a chunk's first token (`documents_alone`, the layout it replaces, whose 16-bit arithmetic,
+    the delta rule's fla's rounding, it keeps), the truth the recurrence a token at a time in float64, over
+    documents starting mid-chunk, two in one chunk, one a token long and one on a chunk's first token
+    (`ALIGNED_DOCUMENTS`). A decay a head's write through a rate (Mamba2's SSD) lays out as the decayed
+    write does, its launches the same."""
+    from dew.nn.kernels.templates.recurrence import chunk_forward
+
+    starts = marked(ALIGNED_DOCUMENTS, ALIGNED_LENGTH)
+
+    def drawn(seed):
+        (operands,) = draw(hooks, packed=False, seed=seed, length=ALIGNED_LENGTH)
+        operands = dataclasses.replace(operands, **{
+            name: getattr(operands, name).astype(jnp.bfloat16) for name in ('query', 'key', 'value')})
+        return operands, cotangents(operands, seed)
+
+    def restarted(fn):
+        return jax.jit(with_gradients(lambda operands: fn(dataclasses.replace(operands, starts=starts))))
+
+    # The output in the call's 16 bits, as a layer takes it: a write without the delta rule whose output is
+    # wider takes no fast backward on a GPU (`mainloop_backward.fast_backward_form`'s `wide`).
+    aligned = restarted(
+        functools.partial(chunk_on, 'mosaic_gpu', hooks, chunk_size=CHUNK, dtype=jnp.bfloat16))
+    with chunk_forward.observed() as calls:
+        jax.block_until_ready(aligned(*drawn(0)))
+    assert calls and all(call.runs and call.rows == 2 * ALIGNED_LENGTH for call in calls), calls
+    assert_as_exact(aligned, restarted(documents_alone(hooks, 'mosaic_gpu', ALIGNED_DOCUMENTS)), drawn,
+                    f'{hooks} over whole-chunk packed rows, against each document alone', seeds=seeds,
+                    truth_fn=restarted(functools.partial(token_by_token, hooks)))
 
 
 RATED = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)

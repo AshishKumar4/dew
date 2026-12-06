@@ -104,6 +104,7 @@ Tolerances and the differences actually observed, fp32 on CPU:
 
 import contextlib
 import json
+import os
 import subprocess
 import sys
 from dataclasses import replace
@@ -909,3 +910,57 @@ def test_a_nemotron_h_prediction_step_loads_computes_the_reference_and_trains(tm
     assert all(jax.tree.leaves(moved)), moved
 
 
+def test_a_decoder_of_the_default_feed_forward_width_exports(tmp_path):
+    """A decoder that leaves its feed-forward width unstated computes four times its residual's, which its
+    export states, so the export reads back the model it was (`refuse_lossy_export`, ledger 3065): its
+    logits after a round trip are its own."""
+    from dew.interop.pretrained import Pretrained, PretrainedDecoder
+    from dew.registry import models
+
+    model = models.build("causal_transformer", vocab_size=64, emb_features=32, num_layers=2, num_heads=4,
+                         max_seq_len=16, dtype="float32")
+    assert model.mlp_features is None
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
+    PretrainedDecoder.from_model(model, variables).save(tmp_path)
+    back = Pretrained.load(tmp_path, dtype="float32")
+    ids = jnp.arange(8, dtype=jnp.int32)[None]
+    np.testing.assert_array_equal(np.asarray(back.model.apply(back.variables, ids)),
+                                  np.asarray(model.apply(variables, ids)))
+
+
+@pytest.mark.parametrize("fixture", ["qwen2-tiny", "qwen3-tiny"])
+def test_a_qwen_configs_layers_are_its_transformers_class_layers_without_importing_it(fixture):
+    """Dew reads a Qwen config's layer kinds by its own rule (`native_layer_types`, ledger 2746), the
+    rule its transformers class builds them by, over every way a config states its window: on or off,
+    a window stated, null or left to the class, a first windowed layer stated or left to it."""
+    from transformers import AutoConfig
+
+    from dew.interop import decoder_parts
+
+    config = json.loads((FIXTURES / fixture / "config.json").read_text())
+    base = {name: value for name, value in config.items()
+            if name not in ("layer_types", "max_window_layers", "use_sliding_window", "sliding_window")}
+    for windowed in (False, True):
+        for window in ({}, {"sliding_window": None}, {"sliding_window": 8}):
+            for first in ({}, {"max_window_layers": 2}, {"max_window_layers": 30}):
+                stated = {**base, "num_hidden_layers": 32, "use_sliding_window": windowed, **window, **first}
+                expected = AutoConfig.for_model(stated["model_type"], **{
+                    name: value for name, value in stated.items() if name != "model_type"}).layer_types
+                read = decoder_parts.native_layer_types(stated, set(), stated["model_type"])
+                assert read == tuple(expected), (windowed, window, first)
+
+
+def test_an_export_of_a_qwen_model_imports_no_transformers(tmp_path):
+    """`PretrainedDecoder.from_model` writes a Dew Qwen model's config from Dew's own rules, so an export
+    imports no transformers, whose import alone takes most of the call's time (ledger 2746)."""
+    script = (
+        "import sys\n"
+        "from dew.interop import Pretrained, PretrainedDecoder\n"
+        f"loaded = Pretrained.load({str(FIXTURES / 'qwen3-tiny')!r}, dtype='float32')\n"
+        "before = {name for name in sys.modules if name.split('.')[0] == 'transformers'}\n"
+        f"PretrainedDecoder.from_model(loaded.model, loaded.variables).save({str(tmp_path / 'export')!r})\n"
+        "after = {name for name in sys.modules if name.split('.')[0] == 'transformers'}\n"
+        "assert after <= before, sorted(after - before)[:3]\n")
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                          env={**os.environ, "JAX_PLATFORMS": "cpu"})
+    assert done.returncode == 0, done.stderr[-2000:]

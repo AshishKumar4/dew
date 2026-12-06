@@ -1,7 +1,7 @@
 """The records of a compile gate's tests run in a pytest process of their own
 (`kernel_compile.compiled_apart`), and each test's outcome there: a test's records are admitted only where it
-passed (row 1877). Light, for the conftest's hooks: the session's tests (`SESSION`), and in a process of its
-own each test's outcome beside its records (`reported`)."""
+passed (row 1877). Light, for the conftest's hook: in a process of its own each test's outcome beside its
+records (`reported`)."""
 
 import hashlib
 import json
@@ -10,10 +10,6 @@ from pathlib import Path
 
 RECORDS = "DEW_MOSAIC_RECORDS"
 """The directory a process of its own writes its tests' records and outcomes to."""
-
-SESSION: list = []
-"""This session's tests (the conftest's `pytest_collection_finish`)."""
-
 
 def _named(test: str) -> str:
     """`test`'s node id as a file name."""
@@ -39,11 +35,6 @@ def reported(report) -> None:
         outcome.write_text(json.dumps({"passed": True}))
     elif report.when == "teardown" and not outcome.exists():
         outcome.write_text(json.dumps({"passed": False, "when": "call", "report": "no call of it passed"}))
-
-
-def ran(directory: Path, test: str) -> bool:
-    """Whether `test` finished in the process of its own that wrote `directory`."""
-    return (directory / f"{_named(test)}.outcome").exists()
 
 
 def read(directory: Path, test: str, call: int) -> list[dict]:

@@ -193,6 +193,17 @@ def test_log_linear_scan_preserves_deep_decay_and_cancellation(exclusive):
     np.testing.assert_array_equal(np.asarray(b_states)[-4:], tail)
     np.testing.assert_array_equal(np.asarray(b_last), np.float32(1.0))
 
+    # Writes of +2^26, -2^26 and +1 a warp apart (tokens 0, 32 and 64) under no decay: the warps' summaries
+    # joined in order cancel the first two before the third joins, every state from token 64 on exactly 1;
+    # joined as w0 + (w1 + w2), -2^26 + 1 rounded to -2^26 and token 96 read 0 (theme M0's review).
+    warps_g = np.zeros((positions,), np.float32)
+    warps_b = np.zeros((positions,), np.float32)
+    warps_b[[0, 32, 64]] = 2.0 ** 26, -2.0 ** 26, 1.0
+    w_states, w_last = _log_scanned(warps_g, warps_b, 0.0, exclusive=exclusive,
+                                    interpret=plgpu.InterpretGPUParams())
+    np.testing.assert_array_equal(np.asarray(w_states)[65 if exclusive else 64:], np.float32(1.0))
+    np.testing.assert_array_equal(np.asarray(w_last), np.float32(1.0))
+
     # Reset at position 64 clears carried state even when it was 2^120.
     reset_g = log_decays.copy()
     reset_g[64] = -1e9

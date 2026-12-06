@@ -185,6 +185,77 @@ print(json.dumps({"verdicts": verdicts, "compiles": counts}))
 
 
 @COMPILES_ON_CPU
+def test_a_trees_refusal_published_as_a_launch_compiles_alone_is_never_its_kernels_own(tmp_path):
+    """An H100 forward certified (`report.certified`) while another process's program compile publishes a
+    refusal under its tree's key, after its tree's and its kernels' lookups missed: the launch takes the
+    tree's refusal, and its kernels' key holds the acceptance its compile alone measured, so another tree of
+    those kernels is not refused a working config unassembled (`report._published`, row 15489's fix; its
+    witness through certification, row 15526). In a process of its own, whose Mosaic compiles are the
+    H100's alone."""
+    from process_support import fresh
+
+    found = fresh(TREE_REFUSED_MEANWHILE, cache_dir=tmp_path / "cache")
+    assert found["measured"] == [False], found
+    assert found["taken"] and set(found["taken"]) == {True}, found
+    assert found["kernels"] == [False], found
+
+
+TREE_REFUSED_MEANWHILE = """
+import dataclasses
+import json
+import tempfile
+import jax
+import jax.numpy as jnp
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
+from dew.nn.kernels import generation, tuning
+from dew.nn.kernels.templates import attention as a, attention_mosaic as am, report
+
+device = generation.compile_only_gpus("sm90")[0]
+placed = NamedSharding(Mesh([device], ("x",)), PartitionSpec())
+q, k = [jax.ShapeDtypeStruct((1, 640, heads, 128), jnp.bfloat16, sharding=placed) for heads in (4, 2)]
+storing, written = tuning.store_verdict, []
+
+
+def recorded(target, key, verdict):
+    written.append(key)
+    return storing(target, key, verdict)
+
+
+tuning.store_verdict = recorded
+with generation.assumed("sm90"), report.certifying(device):
+    op, args = am._forward_call(q, k, k, a.spans(640, 640, 1, causal=True), None, scale=None,
+                                natural=am.NATURAL, bounded=True)
+    ba = op.bind(*args, interpret=False, residuals=a.Kept.NONE)
+    config = op.derived(ba, generation.gpu_target())
+    target = report.verdict_target(device)
+    identity = report._identity(op, ba, generation.gpu_target())
+    tree = report._verdict_key(identity, config, report._reversed(op), report.op_provenance(op, ba.arguments),
+                               target)
+    with tempfile.TemporaryDirectory() as kept, tuning.verdicts_kept_in(kept), report.refusals():
+        report.certified(op, ba, config)
+        accepted = tuning.stored_verdict(target, tree)
+    refusal = {name: (module, dataclasses.replace(binary, blocked=1))
+               for name, (module, binary) in accepted.items()}
+
+    def alone(lowered, compiled):
+        # Another process's program compile refused its tree meanwhile.
+        storing(target, tree, refusal)
+        return compiled(lowered)
+
+    report._CERTIFIED.clear()
+    written.clear()
+    with (tempfile.TemporaryDirectory() as kept, tuning.verdicts_kept_in(kept), report.refusals(),
+          report.compiling_alone(alone)):
+        taken = report.certified(op, ba, config)
+        (own,) = {key for key in written if key != tree}
+        held = tuning.stored_verdict(target, own)
+print(json.dumps({"measured": sorted({binary.refused for _, binary in accepted.values()}),
+                  "taken": [binary.refused for binary in taken],
+                  "kernels": sorted({binary.refused for _, binary in held.values()})}))
+"""
+
+
+@COMPILES_ON_CPU
 def test_a_launch_is_certified_once_a_machine(tmp_path):
     """A launch certified by one process (`report.certified`: compiled alone, its verdict stored with the
     kernel picks) is certified in the next on the same machine by its stored verdict, nothing compiled, the

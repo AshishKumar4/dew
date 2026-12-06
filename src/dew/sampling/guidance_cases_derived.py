@@ -40,9 +40,8 @@ def _guided_0(x1, x2, x3):
     v18 = _generated.bound(lax.mul_p, x3, v17, out_dtype=None)
     v19 = _generated.bound(lax.add_p, v14, v18)
     v20 = _generated.bound(lax.div_p, v19, v13)
-    v21 = _generated.bound(
-        lax.eq_p, x3, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')))
-    v22 = _generated.bound(lax.eq_p, x3, np.array(float.fromhex('0x0.0p+0'), dtype=jnp.dtype('float32')))
+    v21 = _generated.bound(lax.eq_p, x3, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype))
+    v22 = _generated.bound(lax.eq_p, x3, np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype))
     v23 = lax.broadcast_in_dim_p.bind(
         v22, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0, 1), sharding=None)
     v24 = _generated.bound(lax.select_n_p, v23, v20, x2)
@@ -53,11 +52,9 @@ def _guided_0(x1, x2, x3):
 
 
 def _guided_tangent_0(x1, x2, x3, x4, x5, x6, x7):
-    v8 = _generated.bound(
-        lax.eq_p, x3, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')))
+    v8 = _generated.bound(lax.eq_p, x3, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype))
     v9 = _generated.bound(lax.mul_p, x3, x4, out_dtype=None)
-    v10 = _generated.bound(
-        lax.sub_p, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=jnp.dtype('float32')), x3)
+    v10 = _generated.bound(lax.sub_p, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype), x3)
     v11 = _generated.bound(lax.mul_p, v10, x5, out_dtype=None)
     v12 = _generated.bound(lax.add_p, v9, v11)
     v13 = _generated.bound(lax.sub_p, x4, x5)

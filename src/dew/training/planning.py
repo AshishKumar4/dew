@@ -379,7 +379,13 @@ def walked(candidates: Sequence[int], first: int, fits: Callable[[int], bool],
 SEARCHED = "the step's search compiled %s at a split of %d (%d rows a microbatch) in %.0f s: %s"
 """What the search logs of each compile as it judges it (`FitSearch.fits_here`): the rung, the split, its
 microbatch's rows, the compile's seconds and its `Verdict` (a search stopped before its end said nothing of
-the rungs it had refused, 2026-12-03)."""
+the rungs it had refused, 2026-12-03); a miss as a warning, as every compile it costs is said, a fit as
+information."""
+
+
+def gib(value: int | None) -> str:
+    """`value` bytes in GiB as the search says them, "unknown" for none."""
+    return "unknown" if value is None else f"{value / 2**30:.2f} GiB"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -410,9 +416,6 @@ class Verdict:
                    probe.argument, probe.beside, probe.admitted)
 
     def __str__(self) -> str:
-        def gib(value: int | None) -> str:
-            return "unknown" if value is None else f"{value / 2**30:.2f} GiB"
-
         if self.kind == "fits":
             return f"fits, {gib(self.headroom)} to spare"
         if self.kind == "refused":
@@ -527,8 +530,11 @@ class PlanRefused(RuntimeError):
 
     def __init__(self, probes: Sequence[Probe], allocators: Sequence[Mapping[str, int]] = (),
                  candidates: Sequence[int] = (), variants: bool = True,
-                 asked: Sequence[Mapping[str, JSON]] = (), jump: Mapping[str, JSON] | None = None):
+                 asked: Sequence[Mapping[str, JSON]] = (), jump: Mapping[str, JSON] | None = None,
+                 alone: Mapping[int, int] | None = None):
         self.probes, self.allocators = tuple(probes), tuple(allocators)
+        # The splits its arguments alone ruled out, and by how much (`FitSearch.alone`).
+        self.alone = dict(alone or {})
         # Each rung the search asked past its start, in order, with what it found there (`FitSearch.said`).
         self.asked = tuple(asked)
         # What its jump read off the start's schedule, or why it read none (`FitSearch.jump`).
@@ -547,6 +553,13 @@ class PlanRefused(RuntimeError):
             names = ('bytes_limit', 'bytes_in_use', 'largest_free_block_bytes', 'pool_bytes')
             said = " Its tightest device's allocator: " + ", ".join(
                 f"{name} {tightest[name] / gib:.2f} GiB" for name in names if name in tightest) + "."
+        for split, over in sorted(self.alone.items()):
+            said += (f" At a split of {split}, its arguments alone (its state"
+                     f"{' and what its update window keeps' if split > 1 else ''}, at no temporary, narrow "
+                     f"copy or batch) took {over / gib:.2f} GiB past the devices' room, which no remat "
+                     f"frees{'' if split > 1 else ', nor any split'}; hold its optimizer state on the host "
+                     "(Layout(host=('opt_state',))), keep narrower optimizer state, or spread it over more "
+                     "devices.")
         super().__init__(unplanned(self.probes) + said)
 
 
@@ -999,6 +1012,11 @@ def spill_record(miss: report.Miss) -> dict[str, JSON]:
     return {**record, "config": None if miss.config is None else repr(miss.config)}
 
 
+class _NoneFits(Exception):
+    """A search ended where the whole batch's arguments alone were read past the devices' room
+    (`FitSearch.ruled_out`): no rung or split fits."""
+
+
 @dataclasses.dataclass
 class Parting:
     """Where a climb asks a rung with its joined Newton-Schulz stacks parted (`released(1)`), as each rung
@@ -1160,6 +1178,13 @@ class FitSearch[LossT, EffectsT]:
     misses: dict[tuple[str, int], MemoryMiss] = dataclasses.field(default_factory=dict)
     """What each compile that did not fit read, by its rung and split (`MemoryMiss`), which names the split
     the search asks next (`after`)."""
+    alone: dict[int, int] = dataclasses.field(default_factory=dict)
+    """What the arguments a step holds whatever it recomputes take past the devices' room at no temporary,
+    narrow copy or batch (`held_alone`), by the split it was read at, each split's from its own arguments (a
+    split step holds its update window's sums beside its state, and an objective that keeps each
+    microbatch's records holds more of them the finer its split): a split so ruled out is compiled at no
+    rung (`fits_here`), the whole batch's ruling out every split, which holds at least its state; absent
+    where none was read over."""
     outcomes: list[dict[str, JSON]] = dataclasses.field(default_factory=list)
     """Each rung its climb asked, its start's first, in the order asked, with what it found there: fitting at
     a split, short by bytes, or refused with no shortfall measured (`said`), which its refusal states
@@ -1313,7 +1338,8 @@ class FitSearch[LossT, EffectsT]:
         if split is None:
             allocators = [device_memory(device) for device in local_devices(self.mesh)]
             raise PlanRefused(self.probes, allocators, candidates, self.unmeasured_lighter(),
-                              self.outcomes, self.jump) from (self.refusals[-1] if self.refusals else None)
+                              self.outcomes, self.jump, self.alone
+                              ) from (self.refusals[-1] if self.refusals else None)
         return self.found(split), tuple(self.probes)
 
     def above(self, candidates: Sequence[int], split: int) -> tuple[Probe, ...]:
@@ -1561,6 +1587,9 @@ class FitSearch[LossT, EffectsT]:
         return options, candidate, executable, probe, judged
 
     def fits_here(self, split: int) -> bool:
+        if self.ruled_out(split):
+            # Its arguments alone are past the devices' room at every rung: no compile asks it again.
+            return False
         key = (split, self.rung())
         if key not in self.lowered:
             # A step compiled ahead, its first compile, is lowered as its own compile lowered it (`handed`):
@@ -1572,9 +1601,11 @@ class FitSearch[LossT, EffectsT]:
         self.lowered[key] = candidate
         fit, headroom = probe.fits, probe.headroom
         self.probes.append(probe)
-        # Each candidate's verdict as it is reached, its refusal this compile's own where it raised one.
-        _log.info(SEARCHED, self.rung(), split, probe.rows, probe.compile_seconds,
-                  Verdict.judged(probe, judged, self.refusals[-1] if len(self.refusals) > refused else None))
+        # Each candidate's verdict as it is reached, its refusal this compile's own where it raised one: a
+        # miss, which costs the start another compile, said as a warning with the evidence it was refused on.
+        _log.log(logging.INFO if fit else logging.WARNING, SEARCHED, self.rung(), split, probe.rows,
+                 probe.compile_seconds,
+                 Verdict.judged(probe, judged, self.refusals[-1] if len(self.refusals) > refused else None))
         if not fit and headroom is not None and probe.temp is not None:
             # The live set of the executable its probe's memory is (`measured`'s `judged`), as its shortfall
             # (row 11833: the step's own, beside its sampled twin's miss).
@@ -1592,11 +1623,41 @@ class FitSearch[LossT, EffectsT]:
             assert executable is not None
             self.fits_at[self.rung()] = (split, (candidate, executable, self.chosen), self.sampled)
             return True
+        self.held_alone(split, candidate)
         if self.resumed is not None:
             _log.warning("the step does not fit the devices at the rung its checkpoint trained on (%s); from "
                          "here the resumed run computes otherwise than the run it continues", self.resumed)
             self.resumed = None
         return False
+
+    def held_alone(self, split: int, candidate: Candidate) -> None:
+        """Rule out `split`, a compile of which missed, where some process's devices cannot hold its arguments
+        alone (`alone`): the bytes its prepared state places on a device (`placed_bytes` of the state's own
+        placed leaves: its trees and the update window this split keeps, no narrow copy, which a rung may
+        drop, and no batch), past that device's allocator limit (`bytes_limit`), what it can give a step
+        whatever else it holds now: buffers a start frees as it places its state (`Start.freed`) and every
+        other reading of the devices aside, so a search before the state is placed rules out only what no
+        later reading can fit. No remat or parting of its stacks frees an argument, so no rung fits at
+        that split, and, read over at the whole batch, at no split (row 15669: a split step short by its
+        arguments alone, compiled again at every rung). Another split holds other arguments, an objective's
+        microbatch records among them, so each is ruled out by its own. Every process reads every miss, so
+        each rules out the same splits."""
+        over = None
+        devices = local_devices(self.mesh)
+        limits = [(device, limit) for device in devices
+                  if (limit := device_memory(device).get("bytes_limit")) is not None]
+        if devices and len(limits) == len(devices):
+            state = apart(dataclasses.replace(candidate.prepared, compute=None))
+            over = max(placed_bytes(state, device=device, memory="device") - limit
+                       for device, limit in limits)
+        read = [value for value in self.gather(over) if value is not None]
+        if read and max(read) > 0:
+            self.alone[split] = max(read)
+
+    def ruled_out(self, split: int) -> bool:
+        """Whether `split` is ruled out by arguments alone (`alone`): its own read over, or the whole batch's,
+        which every split holds at least."""
+        return 1 in self.alone or split in self.alone
 
 
     def told(self, admitted: Planned) -> None:
@@ -1680,16 +1741,34 @@ class FitSearch[LossT, EffectsT]:
         start's finer splits (`start_walked`), else past them. No rung is asked twice; every process asks the
         same."""
         start = self.rung_now()
-        after = functools.partial(self.after, candidates)
         split, resumed = self.start_walked(candidates, first)
         if split is not None:
             return split
         # The rungs walked already, all missed: none is asked again; and each as its record names it.
         self.asked = [start]
         named = [self.rung()]
+        try:
+            if self.ruled_out(1):
+                raise _NoneFits
+            return self.climbed(candidates, start, resumed, named)
+        except _NoneFits:
+            # The whole batch's arguments alone past the devices' room (`ruled_out`): no rung or split fits,
+            # and the search ends, every rung it asked recorded.
+            self.said(named)
+            return None
+
+    def climbed(self, candidates: Sequence[int], start: Rung, resumed: tuple[int, int] | None,
+                named: list[str]) -> int | None:
+        """`searched`'s climb past its start's walk, which missed (`start_walked`: where it stopped,
+        `resumed`), each rung it asks named in `named` as its record names it; `_NoneFits` where the whole
+        batch's arguments alone are read past the devices' room as it climbs (`ruled_out`)."""
+        after = functools.partial(self.after, candidates)
 
         def ask(rung: Rung, said: str, first: int = 0) -> int | None:
-            # From `candidates[first]`, a split its pricing read, past a fit down to the batch whole.
+            # From `candidates[first]`, a split its pricing read, past a fit down to the batch whole; the
+            # search ended where the whole batch's arguments alone were read past the devices' room.
+            if self.ruled_out(1):
+                raise _NoneFits
             self.asked.append(rung)
             self.at(rung)
             named.append(self.rung())
@@ -1706,11 +1785,16 @@ class FitSearch[LossT, EffectsT]:
             # so; a miss of it measures what parting freed against the joined rung's at the same split
             # (`Parting.measured`), none where either measured nothing there.
             at = named[self.asked.index(rung)]
-            variant = parting.after(rung, *self.missed_with_update(at))
+            short, updating = self.missed_with_update(at)
+            variant = parting.after(rung, short, updating)
             if variant is None or variant in self.asked:
                 return None
-            split = ask(variant, "the step does not fit the devices with its Newton-Schulz stacks joined; "
-                        "compiling it again joining one at a time (%s)")
+            # Said with what it was asked on: the miss, what parting frees by count (or as a parted rung
+            # measured it) and what the miss's peak held of the update's own values.
+            split = ask(variant, f"the step does not fit the devices with its Newton-Schulz stacks joined, "
+                        f"short by {gib(short)}, within the {gib(parting.estimate)} they hold and the "
+                        f"{gib(updating)} its miss's peak holds of the update; compiling it again joining "
+                        "one at a time (%s)")
             if split is None and (last := self.last_shortfall(named[-1])) is not None:
                 parting.measured(self.shortfall_at(at, last[0]), last[1])
             return split
@@ -2022,7 +2106,15 @@ class FitSearch[LossT, EffectsT]:
             return None, None
         live = self.live.get((rung, joined[0]))
         # Both a device's bytes: the miss is read per device already (`shortfall_at`), as a live set is.
-        return joined[1], None if live is None else live.updating()
+        # Parting frees temporaries alone, at most what the miss held of them: a miss its arguments made, a
+        # compile XLA stopped holding none, is none of parting's (row 15669: a split step short by its
+        # arguments alone parted its stacks at once).
+        temporaries = next(probe.temp for probe in reversed(self.probes)
+                           if json.dumps(probe.rung, sort_keys=True) == rung and probe.split == joined[0])
+        held = None if live is None else live.updating()
+        if temporaries is not None:
+            held = temporaries if held is None else min(held, temporaries)
+        return joined[1], held
 
     def shortfall_at(self, rung: str, split: int) -> int | None:
         """What the search fell short by at `rung` at `split`, None where it measured no miss there."""
@@ -2080,8 +2172,9 @@ class FitSearch[LossT, EffectsT]:
             bank = (0 if candidate is None or candidate.prepared.compute is None
                     else placed_bytes(candidate.prepared.compute) // self.factor)
             # Each split as fine as the profile's or finer, by the whole times as many microbatches.
+            # None its arguments alone rule out (`ruled_out`).
             finer = [(index, finer // split) for index, finer in enumerate(candidates)
-                     if finer >= split and finer % split == 0]
+                     if finer >= split and finer % split == 0 and not self.ruled_out(finer)]
             for at, place in enumerate(places):
                 for index, ratio in finer:
                     frees = priced(place, start, profile, bank, tiled_at[candidates[index]], ratio)
@@ -2094,10 +2187,12 @@ class FitSearch[LossT, EffectsT]:
         read = self.gather(fitting if profiles else None)
         if any(verdict is None for verdict in read):
             self.jump = {"jumped": False, "why": "a process's start states no schedule", **missed}
+            _log.warning("the start's schedule prices no place for its next compile: %s", self.jump["why"])
             return None
         common = sorted(set.intersection(*({(at, index) for at, index, _ in verdict} for verdict in read)))
         if not common:
             self.jump = {"jumped": False, "why": "no place every process reads as fitting", **missed}
+            _log.warning("the start's schedule prices no place for its next compile: %s", self.jump["why"])
             return None
         if start.tile is None:
             # A head's route the run left to the search: among the places of one recomputation (the same

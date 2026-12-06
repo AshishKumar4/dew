@@ -25,7 +25,9 @@ class Residual(enum.StrEnum):
     its queries, keys and values for a delta rule), `delta_decay`,
     `delta_inverse` and `delta_memory` the rule's cumulated decay, chunk inverse
     and memory (with `w` and the corrected values) the port saves for its
-    backward (`dew.nn.kernels.fla_gdn`), `memory_carry` an in-context memory's
+    backward (`dew.nn.kernels.fla_gdn`), `delta_proj` a gated delta net's projections' outputs, its input
+    projections' (the conv's input, its output gate's and its gates') and its output projection's
+    (`dew.nn.linear.GatedDeltaNet`), `memory_carry` an in-context memory's
     network and momentum as each chunk of its scan hands them on
     (`dew.nn.memory.CARRY`), `memory_chunk` the values a chunk of its scan
     computes for its backward (each token's inner gradients and steps), which a
@@ -46,6 +48,7 @@ class Residual(enum.StrEnum):
     DELTA_DECAY = 'delta_decay'
     DELTA_INVERSE = 'delta_inverse'
     DELTA_MEMORY = 'delta_memory'
+    DELTA_PROJ = 'delta_proj'
     MEMORY_CARRY = 'memory_carry'
     MEMORY_CHUNK = 'memory_chunk'
     GATE_PROJ = 'gate_proj'

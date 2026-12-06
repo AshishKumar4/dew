@@ -18,8 +18,8 @@ from __future__ import annotations
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.algebra import tangents
+from dew.nn.derivatives import contracted
 from dew.nn.precision import at_least_fp32, broadcast_summed, l2norm
 
 from . import recurrence
@@ -33,18 +33,10 @@ def _squash_value(r):
     return r / (1.0 + jnp.abs(r))
 
 
-def _squash_tangent(primals, tangents):
-    """`_squash`'s derivative `dr / (1 + |r|)^2`, divided twice, never the quotient rule's `(1 + |r| - |r|)`,
-    which cancels to zero where `1 + |r|` rounds to `|r|` (a center of -2^25: fla's ATK backward's 2^-50),
-    nor squared past the range where `|r|` passes 2^64; its primal `_squash` itself, so a derivative of a
-    derivative takes this rule again rather than the quotient rule's."""
-    (r,), (dr,) = primals, tangents
-    held = 1.0 + jnp.abs(r)
-    return _squash(r), dr / held / held
-
-
-_squash = contracted("test_the_squash_holds_every_order")(
-    declared_tangent(Protected(), _squash_value, _squash_tangent))
+_squash = contracted("test_the_squash_holds_every_order")(tangents.derived(_squash_value, "squash"))
+"""The squash, its derivative the engine's (`dew.algebra.tangent_cases`' `squash`): its quotient rule's
+numerator cancelled over the reals, `dr / (1 + |r|) / (1 + |r|)`, never `(1 + |r| - |r|)`, which cancels to
+zero where `1 + |r|` rounds to `|r|` (a center of -2^25: fla's ATK backward's 2^-50)."""
 
 
 def _squashed(key, moment, center, x: float, eps: float):

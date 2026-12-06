@@ -279,6 +279,75 @@ def test_a_declared_derivative_holds_every_order(declare, edge):
 
 
 @pytest.mark.parametrize("edge", EDGES)
+def test_a_bound_meaning_holds_every_order(edge):
+    """`dew.nn.derivatives.bind` of a meaning realized otherwise: a cube's value rounded to bfloat16 (its
+    realization, bit for bit), its every derivative JAX's of the float32 cube (its meaning), forward mode
+    too, a static argument out of order reaching both in place; every order finite wherever float64 is a
+    normal float32 and the cube is, and a second derivative the meaning's, never the rounding's (zero)."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    def rounded_cube(scale, x, dtype):
+        return (scale * x * x * x).astype(dtype).astype(x.dtype)
+
+    cube = bind(Statement("test_a_bound_meaning_holds_every_order",
+                          meaning=lambda scale, x, dtype: scale * x * x * x, nondiff_argnums=(2, 0)),
+                Realization(rounded_cube))
+    (x,) = normal_draw(3281, (5,), scale=EDGES[edge] ** (1 / 3))
+    (direction,) = normal_draw(3282, (5,), scale=EDGES[edge] ** (1 / 3))
+    (cotangent,) = normal_draw(3283, (5,))
+    np.testing.assert_array_equal(np.asarray(cube(2.0, x, jnp.bfloat16)),
+                                  np.asarray(rounded_cube(2.0, x, jnp.bfloat16)))
+    second = jax.grad(lambda x: jax.grad(lambda x: cube(2.0, x, jnp.bfloat16).sum())(x).sum())(x)
+    # Its second order JAX's of its meaning, the same program.
+    np.testing.assert_array_equal(np.asarray(second), np.asarray(jax.grad(
+        lambda x: jax.grad(lambda x: (2.0 * x * x * x).sum())(x).sum())(x)))
+    assert_contract(lambda x: cube(2.0, x, jnp.bfloat16), (x,), (direction,), cotangent,
+                    f"a bound meaning {edge}", truth_fn=lambda x: 2.0 * x * x * x,
+                    plain_fn=lambda x: 2.0 * x * x * x)
+
+
+@pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])
+def test_a_bound_meaning_of_a_pair_differentiates_its_moving_leaf_alone(jitted):
+    """`dew.nn.derivatives.bind` of a meaning whose one operand is a pair, one leaf of it frozen (an argument
+    no tangent reaches, under `jax.jit` too): its gradient in the moving leaf the meaning's (`x * y`'s in `x`,
+    `y` itself), its realization's rounding to bfloat16 never differentiated; the frozen leaf's symbolic zero
+    stays its primal, where an operand differentiated whole handed `jax.jvp` a symbolic zero beside a moving
+    leaf."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    def rounded_product(pair):
+        x, y = pair
+        return (x * y).astype(jnp.bfloat16).astype(x.dtype)
+
+    product = bind(Statement("test_a_bound_meaning_holds_every_order",
+                             meaning=lambda pair: pair[0] * pair[1]), Realization(rounded_product))
+    x, y = normal_draw(3284, (5,), (5,))
+    staged = jax.jit if jitted else (lambda function: function)
+    in_x = staged(lambda x, y: jax.grad(lambda moving: product((moving, y)).sum())(x))
+    in_y = staged(lambda x, y: jax.grad(lambda moving: product((x, moving)).sum())(y))
+    np.testing.assert_array_equal(np.asarray(in_x(x, y)), np.asarray(y))
+    np.testing.assert_array_equal(np.asarray(in_y(x, y)), np.asarray(x))
+
+
+def test_the_binder_binds_the_span_kind_its_arm_binds_or_refuses_another():
+    """`dew.nn.derivatives.bind` binds each arm's value in the span kind it reports (`bound_kind`): a
+    launch's `KernelGlue` and a straight-through law's `Surrogate`, refusing a protected one asked of
+    either, never dropping it; a meaning's the kind its realization asks."""
+    from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
+    from dew.nn.derivatives import Realization, Statement, StraightThrough, bind, bound_kind
+
+    rounded = Statement("test_a_surrogate_holds_every_order", law=StraightThrough())
+    launch = Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=jnp.sin)
+    for statement, realization in ((rounded, Realization(jnp.round, kind=Protected())),
+                                   (launch, Realization(jnp.sin, kind=Protected(), launch=True))):
+        with pytest.raises(ValueError):
+            bind(statement, realization)
+    assert bound_kind(rounded, Realization(jnp.round)) == Surrogate()
+    assert bound_kind(launch, Realization(jnp.sin, launch=True)) == KernelGlue()
+    assert bound_kind(launch, Realization(jnp.sin, kind=Protected())) == Protected()
+
+
+@pytest.mark.parametrize("edge", EDGES)
 def test_a_surrogate_holds_every_order(edge):
     """`dew.nn.derivatives.surrogate` (a custom JVP: the value one function's, the derivative a declared
     rule's): a cube rounded to bfloat16, differentiated as the cube's float32 derivative, every order finite

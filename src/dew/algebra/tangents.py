@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import functools
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import jax
@@ -251,52 +250,34 @@ def _forms(name: str) -> _generated.Forms:
 def derived(primal: Callable, name: str | Callable[..., str], *, layout: str = "elementwise",
             axes: Callable[..., int | Sequence[int] | None] | None = None,
             nondiff_argnums: Sequence[int] = (), kind=None) -> Callable:
-    """`primal` with the tangent the engine derived for it (`derived_rule`), declared
-    (`dew.nn.derivatives.declared_tangent`) with its rule an `Algebra` span, which the program pass rewrites
-    as any math, and its primal's span `kind` (`Protected` by default: an accurate primal's error-free
-    transforms are kept as written). The numerics in force where the primal is called (`numerics`) are its
-    first static argument, its rule run under them wherever it runs (`derived_rule`'s `policed`): a scan's
-    or a checkpoint's body is traced in the scope a call is written in and differentiated past it, where a
-    rule reading the numerics when it ran took the default slope under an accurate scope."""
-    from dew.nn.derivative_kinds import Algebra, Protected
-    from dew.nn.derivatives import contracted, declared_tangent
+    """`primal` with the tangent the engine derived for it, the declaration `name` of
+    `dew.algebra.tangent_cases`, bound by the one binder (`dew.nn.derivatives.bind`): its rule an `Algebra`
+    span, which the program pass rewrites as any math, in the primal's span `kind` (`Protected` by default:
+    an accurate primal's error-free transforms are kept as written), its operands laid out in `layout`
+    (`Realization.layout`, `axes`), under the numerics in force where the primal is called
+    (`derived_rule`)."""
+    from dew.nn.derivatives import Realization, Statement, bind
 
-    def value(*arguments):
-        return declared(*arguments)
-
-    def at_policy(chosen: str, *arguments):
-        del chosen
-        return primal(*arguments)
-
-    declared = contracted("test_every_derived_tangent_holds_every_order")(
-        declared_tangent(Protected() if kind is None else kind, at_policy,
-                         derived_rule(value, name, layout=layout, axes=axes, policed=True),
-                         nondiff_argnums=(0, *(index + 1 for index in nondiff_argnums)),
-                         rule_kind=Algebra()))
-
-    @functools.wraps(primal)
-    def bound(*arguments):
-        return declared(numerics(), *arguments)
-
-    return bound
+    return bind(Statement("test_every_derived_tangent_holds_every_order", derived=name,
+                          nondiff_argnums=tuple(nondiff_argnums)),
+                Realization(primal, kind=kind, layout=layout, axes=axes))
 
 
 def derived_rule(primal: Callable, name: str | Callable[..., str], *, layout: str = "elementwise",
-                 axes: Callable[..., int | Sequence[int] | None] | None = None,
-                 policed: bool = False) -> Callable:
-    """The tangent rule (`jax.custom_jvp.defjvp`'s, `(*fixed, primals, directions)`) the engine derived
-    for `primal`, the declared function itself (its value read through its own declaration, so a second
-    order differentiates the rule again, never the value's implementation, whose own derivative overflows
-    where it does not: `1 / (1 + e^-x)` past `e^-x`'s range): `dew.algebra.tangent_cases`' declaration
-    `name` (or `name(*fixed)`, of the values of the primal's static arguments), its value `primal`'s and its
-    tangent the generated form for the run's numerics (`policy`) over its operands laid out in `layout`
-    (`tangent`), a rows layout reducing `axes(*fixed)` (every axis where None); `policed`, the run's numerics
-    the first static argument, as `derived` binds them where the primal is called (`numerics`), the rule
-    run under them (its form theirs, and each call it makes, a logistic's in a softplus's form, bound under
-    them too), else under the run's as the rule runs."""
+                 axes: Callable[..., int | Sequence[int] | None] | None = None) -> Callable:
+    """The tangent rule (`jax.custom_jvp.defjvp`'s, `(numerics, *fixed, primals, directions)`) the engine
+    derived for `primal`, the declared function itself (its value read through its own declaration, so a
+    second order differentiates the rule again, never the value's implementation, whose own derivative
+    overflows where it does not: `1 / (1 + e^-x)` past `e^-x`'s range), as the binder binds it
+    (`dew.nn.derivatives.bind`): `dew.algebra.tangent_cases`' declaration `name` (or `name(*fixed)`, of the
+    values of the primal's static arguments), its value `primal`'s and its tangent the generated form for
+    the numerics its first static argument holds, those in force where the primal was called (`numerics`),
+    the rule run under them (its form theirs, and each call it makes, a logistic's in a softplus's form,
+    bound under them too), over its operands laid out in `layout` (`tangent`), a rows layout reducing
+    `axes(*fixed)` (every axis where None)."""
     def rule(*arguments):
         *fixed, primals, directions = arguments
-        bound, *rest = fixed if policed else (numerics(), *fixed)
+        bound, *rest = fixed
         with _cache.NUMERICS(bound):
             value = primal(*fixed, *primals)
             named = name(*rest) if callable(name) else name
@@ -334,8 +315,8 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     with `axes` (every axis where None) moved last, the form over the last kept axis (one of extent one
     where none is kept) and the reduced ones, however many (a rows form is printed over its operands' rank,
     `_generated.reduced`), each value of the primals' shape laid alike and each other
-    one (the reduction's, its reduced dims kept or not) at the kept axes. Float64's tangent, the precision
-    truths are taken in, is the truth's own (`_truth`); a narrower float's is worked in float32 by its rule
+    one (the reduction's, its reduced dims kept or not) at the kept axes. A float64 call with no form of its
+    own, its meaning's own JAX derivative (`_derivative`); a narrower float's is worked in float32 by its rule
     (`derived_rule`). The form is `chosen`'s, the policy its primal was called under, else the run's."""
     values, structure = jax.tree.flatten(value)
     forms = _forms(name)
@@ -347,7 +328,7 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
         if (entry := forms.cases.get((chosen, TARGET, _generated.key(forms, operands)))) is not None:
             return tuple(entry(*operands))
         if any(jnp.dtype(operand.dtype) == jnp.float64 for operand in operands):
-            return _truth(name, operands, len(values), chosen)
+            return _derivative(name, operands, len(values))
         raise KeyError(f"no generated form of {name} for operands of {_generated.dtypes_of(operands)}")
 
     if layout == "elementwise":
@@ -387,20 +368,16 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
     return jax.tree.unflatten(structure, [back(leaf, of) for leaf, of in zip(found, values, strict=True)])
 
 
-def _truth(name: str, operands: Sequence, values: int, chosen: str) -> tuple:
+def _derivative(name: str, operands: Sequence, values: int) -> tuple:
     """The derived tangent `name`'s float64 tangent at `(*primals, *directions, *values)` laid as its form
-    reads them: its meaning's own JAX derivative, or under the accurate policy (`chosen`) its stated truth
-    where that rounds the tangent away (`dew.algebra.tangent_meanings`)."""
+    reads them, where its declaration generates none for float64: its meaning's own JAX derivative
+    (`dew.algebra.tangent_meanings`), a declaration whose meaning's derivative rounds its tangent away or has
+    a pole generating its float64 form (`tangent_cases.WIDE`)."""
     from dew.algebra import tangent_meanings
 
     count = (len(operands) - values) // 2
     primals, directions = tuple(operands[:count]), tuple(operands[count:2 * count])
-    # The stated truth under the accurate policy; the meaning's own derivative under the fast one, as its
-    # float32 forms are (a logistic's `s (1 - s)`, BIBLE §6).
-    if chosen == "accurate" and (stated := tangent_meanings.TRUTHS.get(name)) is not None:
-        found = stated(*primals, *directions)
-    else:
-        found = jax.jvp(tangent_meanings.MEANINGS[name], primals, directions)[1]
+    _, found = jax.jvp(tangent_meanings.MEANINGS[name], primals, directions)
     return tuple(jax.tree.leaves(found))
 
 

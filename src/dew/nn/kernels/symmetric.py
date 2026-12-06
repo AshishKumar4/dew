@@ -14,7 +14,7 @@ import numpy as np
 from flax.typing import PrecisionLike
 
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted
+from dew.nn.derivatives import Realization, Statement, bind, contracted
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.precision import at_least_fp32, exact_products
@@ -199,56 +199,23 @@ def _syrk_run(x: jax.Array, coeffs: jax.Array | None, *, transpose: bool, conjug
         return xla_products.dispatched(kernel, portable, interpret_on_cpu, x, coeffs)
 
 
-def _symmetric_gram_value(x: jax.Array, transpose: bool, conjugate: bool, precision: PrecisionLike,
-                          out_dtype, interpret_on_cpu: bool) -> jax.Array:
-    return _syrk_run(x, None, transpose=transpose, conjugate=conjugate, precision=precision,
-                     out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
-
-
-def _symmetric_gram_bwd(transpose: bool, conjugate: bool, precision: PrecisionLike, operand: jax.Array,
-                        dy: jax.Array) -> jax.Array:
-    """The Gram's pullback at `operand`: `dy @ x + dy^H @ x` (its transposed form's mirror), summed wide."""
-    x = operand
-    last, batch = x.ndim - 1, tuple(range(x.ndim - 2))
-    wide = at_least_fp32(x.dtype)
-    dyw, xw = dy.astype(wide), x.astype(wide)
-    hermitian = conjugate and jnp.iscomplexobj(xw)
-    held = xw.conj() if hermitian else xw
-    dyt = jnp.swapaxes(dyw, -1, -2)
-    if hermitian:
-        dyt = dyt.conj()
-    dims = (((last,), (last - 1,)), (batch, batch))
-    dx = (jax.lax.dot_general(held, dyw, dims, precision=precision)
-          + jax.lax.dot_general(held, dyt, dims, precision=precision) if transpose
-          else jax.lax.dot_general(dyw, held, dims, precision=precision)
-          + jax.lax.dot_general(dyt, held, dims, precision=precision))
-    return dx.astype(x.dtype)
-
-
-def _symmetric_gram_rule(transpose: bool, conjugate: bool, precision: PrecisionLike, out_dtype,
-                         interpret_on_cpu: bool):
-    """The native Gram as one function of its operand differentiated at every order through its portable
-    formula (`generation.linear_tangent`): the kernel's forward, its pullback the first reverse order's, and
-    every higher order XLA's, which moves the cotangent a nonlinear loss makes of the output with it (row
-    15563: a forward that held its operand still made that cotangent a constant, and a second derivative of
-    `sum(gram**2)` read a third of its value)."""
-    def forward(x):
-        return _symmetric_gram_value(x, transpose, conjugate, precision, out_dtype, interpret_on_cpu), ()
-
-    def backward(saved, operands, cotangent):
-        del saved
-        (x,) = operands
-        return (_symmetric_gram_bwd(transpose, conjugate, precision, x, cotangent),)
-
+def _launched_gram(transpose: bool, conjugate: bool, precision: PrecisionLike, out_dtype,
+                   interpret_on_cpu: bool):
+    """The native Gram, its value the SYRK launch's and its every derivative XLA's of its portable formula
+    over its operand widened (the binder's launch, `derivatives.bind`): a derivative sums its two products'
+    contributions wide and narrows once, where a 16-bit product's transpose formed each in 16 bits, whose
+    cancelling halves overflowed apart, and a nonlinear loss's cotangent moves with the operand at every
+    order (row 15563: a forward that held its operand still made it a constant)."""
     def portable(x):
-        # Over the operand widened, so a derivative sums its two products' contributions wide and narrows
-        # once, as the pullback does: a 16-bit product's transpose formed each in 16 bits, whose cancelling
-        # halves overflowed apart.
         return _syrk_portable(x.astype(at_least_fp32(x.dtype)), None, transpose=transpose,
                               conjugate=conjugate, precision=precision, out_dtype=out_dtype)
 
-    return contracted("test_a_symmetric_gram_and_polynomial_hold_every_reverse_order")(
-        generation.linear_tangent(forward, backward, portable, kind=KernelGlue()))
+    def value(x):
+        return _syrk_run(x, None, transpose=transpose, conjugate=conjugate, precision=precision,
+                         out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
+
+    return bind(Statement("test_a_symmetric_gram_and_polynomial_hold_every_order", meaning=portable),
+                Realization(value, launch=True))
 
 
 def symmetric_gram(x: jax.Array, *, transpose: bool = False, conjugate: bool = True,
@@ -262,19 +229,13 @@ def symmetric_gram(x: jax.Array, *, transpose: bool = False, conjugate: bool = T
                         interpret_on_cpu=interpret_on_cpu):
         return _syrk_portable(x, None, transpose=transpose, conjugate=conjugate, precision=precision,
                               out_dtype=out)
-    return _symmetric_gram_rule(transpose, conjugate, precision, out, interpret_on_cpu)(x)
-
-
-def _symmetric_poly_value(a: jax.Array, coeffs: jax.Array, precision: PrecisionLike, out_dtype,
-                          interpret_on_cpu: bool) -> jax.Array:
-    return _syrk_run(a, coeffs, transpose=False, conjugate=False, precision=precision,
-                     out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
+    return _launched_gram(transpose, conjugate, precision, out, interpret_on_cpu)(x)
 
 
 def _symmetric_poly_bwd(precision: PrecisionLike, a: jax.Array, coeffs: jax.Array,
                         dy: jax.Array) -> tuple[jax.Array, jax.Array]:
     """The polynomial's pullback at `(a, coeffs)`: the matrix's and the coefficients' cotangents, summed
-    wide."""
+    wide, each product formed before its coefficient scales it."""
     last, batch = a.ndim - 1, tuple(range(a.ndim - 2))
     wide = at_least_fp32(a.dtype)
     aw, dpw, cw = a.astype(wide), dy.astype(wide), coeffs.astype(wide)
@@ -289,11 +250,17 @@ def _symmetric_poly_bwd(precision: PrecisionLike, a: jax.Array, coeffs: jax.Arra
     return da.astype(a.dtype), jnp.stack([dc0, dc1, dc2]).astype(coeffs.dtype)
 
 
-def _symmetric_poly_rule(precision: PrecisionLike, out_dtype, interpret_on_cpu: bool):
-    """The native polynomial as one function of its operands differentiated at every order through its
-    portable formula, as the Gram's is (`_symmetric_gram_rule`, row 15563)."""
+def _launched_polynomial(precision: PrecisionLike, out_dtype, interpret_on_cpu: bool):
+    """The native polynomial, its value the SYRK launch's, its first reverse order its pullback
+    (`_symmetric_poly_bwd`) and every other order XLA's of its portable formula over its matrix widened
+    (`generation.linear_tangent`). Its pullback is declared, not bound to a meaning (`derivatives.bind`):
+    it forms each product before the square's coefficient scales it, exact at both ends of the range, where
+    any formula's own reverse mode scales first, the cotangent (`c2 (A @ A)`: `c2 = 2^100` under a cotangent
+    of `2^40 I` made `2^140`, the gradient `2^81 I`) or an operand (`(c2 A) @ A`: `c2 A` of a bf16
+    `2^-60 I` at `c2 = 2^-100` flushed to zero, half of the gradient `2^-59 I` lost)."""
     def forward(a, coeffs):
-        return _symmetric_poly_value(a, coeffs, precision, out_dtype, interpret_on_cpu), ()
+        return _syrk_run(a, coeffs, transpose=False, conjugate=False, precision=precision,
+                         out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu), ()
 
     def backward(saved, operands, cotangent):
         del saved
@@ -301,11 +268,10 @@ def _symmetric_poly_rule(precision: PrecisionLike, out_dtype, interpret_on_cpu: 
         return _symmetric_poly_bwd(precision, a, coeffs, cotangent)
 
     def portable(a, coeffs):
-        # Over the matrix widened, its derivative's contributions summed wide, as the Gram's are.
         return _syrk_portable(a.astype(at_least_fp32(a.dtype)), coeffs, transpose=False, conjugate=False,
                               precision=precision, out_dtype=out_dtype)
 
-    return contracted("test_a_symmetric_gram_and_polynomial_hold_every_reverse_order")(
+    return contracted("test_a_symmetric_gram_and_polynomial_hold_every_order")(
         generation.linear_tangent(forward, backward, portable, kind=KernelGlue()))
 
 
@@ -324,4 +290,4 @@ def symmetric_polynomial(a: jax.Array, coeffs, *, precision: PrecisionLike = Non
     if not _syrk_select(a, c, transpose=False, precision=precision, out_dtype=out,
                         interpret_on_cpu=interpret_on_cpu, symmetric=symmetric):
         return _syrk_portable(a, c, transpose=False, conjugate=False, precision=precision, out_dtype=out)
-    return _symmetric_poly_rule(precision, out, interpret_on_cpu)(a, c.astype(at_least_fp32(a.dtype)))
+    return _launched_polynomial(precision, out, interpret_on_cpu)(a, c.astype(at_least_fp32(a.dtype)))
