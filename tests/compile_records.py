@@ -92,14 +92,18 @@ def printed(directory: str | None) -> dict[str, tuple[int, int]]:
             for path in Path(directory).glob("*.ptx")}
 
 
-def kept(stated_key: str, made: Callable[[], dict]) -> dict:
+def kept(stated_key: str, made: Callable[[], dict], covers: Callable[[dict], bool] = lambda record: True
+         ) -> dict:
     """The record `stated_key` names (a JSON object, its `dumps` the PTX files the compile printed by name),
     read where it is kept, its PTX printed again where Mosaic GPU prints now (`DUMPS`), as the compile would
     have printed it; else `made`, its printing read off the dumps' directory, and kept where this run may
-    write."""
+    write. A record that does not hold what its reader reads of it (`covers`: a program's, each of its
+    kernels' PTX) is neither read nor kept: a process prints a module's PTX once, so a compile of a module
+    it compiled before prints none, and a record of it served every later process none (train 1653)."""
     found = _read(stated_key)
     directory = os.environ.get(DUMPS)
-    if isinstance(found, dict) and found.get("schema") == SCHEMA and isinstance(found.get("dumps"), dict):
+    if (isinstance(found, dict) and found.get("schema") == SCHEMA and isinstance(found.get("dumps"), dict)
+            and covers(found)):
         if directory is not None:
             for name, text in found["dumps"].items():
                 Path(directory, name).write_text(text)
@@ -110,7 +114,8 @@ def kept(stated_key: str, made: Callable[[], dict]) -> dict:
     fresh["dumps"] = {name: Path(directory, name).read_text() for name, stamp in after.items()
                       if before.get(name) != stamp}
     fresh["schema"] = SCHEMA
-    _write(stated_key, fresh)
+    if covers(fresh):
+        _write(stated_key, fresh)
     return fresh
 
 
