@@ -102,7 +102,7 @@ from dew.data.mixing import (
     mix_end,
     mixed_indexed,
 )
-from dew.data.ordering import Skipping, place_of
+from dew.data.ordering import Places, Skipping, place_of
 from dew.data.passes import Passes
 from dew.data.pipeline import (
     ACCOUNTS,
@@ -1258,11 +1258,11 @@ class _Build:
     """The keys of its mix's members that later phases read on, read on their own streams (`StepPhases`):
     each draw of them says which it is (`DRAWN`, `dew.data.mixing.Stamping`), so the phase that reads one
     next continues it from the draws the run trained. Empty for any other read."""
-    skipped: Mapping[tuple[int, ...], tuple[int, ...]] = dataclasses.field(default_factory=dict)
+    skipped: Mapping[tuple[int, ...], tuple[int, Places]] = dataclasses.field(default_factory=dict)
     """A phase of a global order's corpora, each by its place among its mixes (`corpus`: a name a store's
     preparation may change), it continues from where an earlier phase read it out of order (a shuffle after
-    its mix: `dew.data.compile`'s continuation): the places past where it starts its corpus (the slice after
-    its first repeat) the run trained already, sorted, which it draws past (`dew.data.ordering.Skipping`)."""
+    its mix: `dew.data.compile`'s continuation): where it starts its corpus (the slice after its first repeat)
+    and the places past it the run trained already, which it draws past (`dew.data.ordering.Skipping`)."""
     spans: dict[tuple[tuple[int, ...], int, TokenSplit, int], list[tuple[int, int, int]]] = dataclasses.field(
         default_factory=dict, compare=False, hash=False, repr=False)
     """Each token split's spans (`_TokenSplit`), resolved once for every copy of this build (row 9011)."""
@@ -1895,9 +1895,9 @@ class _Build:
     def skipping(self, rows: pygrain.MapDataset, pipeline: Pipeline, at: int) -> pygrain.MapDataset:
         """`rows` at `pipeline`'s stage `at`, past the places of its corpus the run trained already where the
         stage is the slice a phase continues it from (`skipped`, written after its first repeat)."""
-        skips = self.skipped.get(self.corpus, ())
-        repeat = place_of(pipeline) if skips else None
-        return Skipping(rows, skips) if repeat is not None and at == repeat + 1 else rows
+        skips = self.skipped.get(self.corpus)
+        repeat = None if skips is None else place_of(pipeline)
+        return rows if skips is None or repeat is None or at != repeat + 1 else Skipping(rows, *skips)
 
     def hand_off(self, pipeline: Pipeline, consumed: int, carried: int, rows: Rows, *,
                  marked: bool) -> tuple[int, bool]:

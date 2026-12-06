@@ -7,17 +7,16 @@ on past it (`_continued`)."""
 
 from __future__ import annotations
 
-import bisect
 import dataclasses
 import functools
 import json
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 
 from dew._records import JSON, json_value
 from dew.data.analysis import _drops, _member_keys, _members, _name, _until, same_stage
 from dew.data.lowering import _member_key
 from dew.data.mixing import Proportions, _weights
-from dew.data.ordering import place_of
+from dew.data.ordering import Places, place_of
 from dew.data.pipeline import (
     BatchStage,
     Combined,
@@ -211,31 +210,30 @@ class _Coordinates:
 
     def chain(self, trained: _Trained) -> _Trained:
         """`trained`, places of the whole, as this chain's places: its first place whose whole's place they
-        hold not, and those past it they hold, each a record its passes read."""
+        hold not, and those past it they hold, each a record its passes read (`Places.kept`)."""
         limit = self.limit
-        if limit is None or (trained.low <= limit and all(held < limit for held in trained.past)):
+        if limit is None or (trained.low <= limit and not trained.past.above(limit)):
             return trained
         length = self._whole()
         if length <= limit:
             return trained
         passes, record = divmod(trained.low, length)
-        held = {place // length * limit + place % length for place in trained.past if place % length < limit}
-        low = passes * limit + min(record, limit)
-        while low in held:
-            low += 1
-        return _Trained(low, frozenset(place for place in held if place > low))
+        return _Trained(passes * limit + min(record, limit)).joined(trained.past.kept(limit, of=length))
 
     def drawn(self, before: _Trained, count: int) -> _Trained:
         """`before`, places of the whole, and the next `count` rows this chain draws reading on in order from
-        where they leave it (`_Trained.drawn`), as places of the whole."""
+        where they leave it (`_Trained.drawn`), as places of the whole: past the bound's first pass, its
+        places from where `before` leaves it to where the draw does, the first `limit` records of each pass
+        of the whole they reach, as one row of passes (`Places.kept`), those `before` held among them."""
         mine = self.chain(before)
         after = mine.drawn(count)
         limit = self.limit
-        if mine is before and (limit is None or after.low <= limit or self._whole() <= limit):
+        # A chain that bounds none places its records as the whole does (`chain`).
+        if limit is None or (mine is before and (after.low <= limit or self._whole() <= limit)):
             # The whole's own places, read in order within the bound's first pass or a bound holding it all.
             return after
-        drew = (place for place in range(mine.low, after.low) if place not in mine.past)
-        return before.joined(map(self.whole, drew))
+        drew = Places.of([(mine.low, after.low)], limit)
+        return before.joined(drew.kept(self._whole(), of=limit))
 
 
 def _view(chain: Pipeline) -> tuple[Stage, ...]:
@@ -377,38 +375,33 @@ def _placed(pipeline: Pipeline, place: tuple[int, ...] = ()) -> Iterator[tuple[t
 class _Trained:
     """What the phases before one trained of a corpus, by its places, where its whole's first repeat reads
     it (its rows where it repeats nothing; a chain bounding it places its rows among them, `_Coordinates`):
-    every place before `low`, and `past`, each past it."""
+    every place before `low`, and `past`, each past it, by runs of passes (`Places`): a phase that read a
+    bound prefix pass after pass one row for them all."""
 
     low: int = 0
-    past: frozenset[int] = frozenset()
+    past: Places = dataclasses.field(default_factory=Places)
 
     def drawn(self, count: int) -> _Trained:
         """These and the next `count` places not among them, as a phase that reads on in order draws them."""
-        skipped = sorted(place - self.low for place in self.past)
-        # The fewest places from `low` that hold `count` not trained already.
-        reach = count
-        while (moved := count + bisect.bisect_left(skipped, reach)) != reach:
-            reach = moved
-        return _Trained(self.low + reach).joined(place for place in self.past if place >= self.low + reach)
+        reach = self.past.free(self.low, count)
+        return _Trained(reach).joined(self.past.above(reach))
 
-    def joined(self, places: Iterable[int]) -> _Trained:
-        """These and `places` (none before `low`)."""
-        held, low = set(self.past).union(places), self.low
-        while low in held:
-            held.discard(low)
-            low += 1
-        return _Trained(low, frozenset(held))
+    def joined(self, places: Places) -> _Trained:
+        """These and `places` (none before `low`): `low` on past those they hold from it."""
+        held = self.past.union(places)
+        low = held.free(self.low, 1) - 1
+        return _Trained(low, held.above(low))
 
     def union(self, other: _Trained) -> _Trained:
         """These and `other`'s places: what two reads of one corpus trained, each from where the phases
         before left it (two members of a mix reading it under two names)."""
         low = max(self.low, other.low)
-        return _Trained(low).joined(place for place in (*self.past, *other.past) if place >= low)
+        return _Trained(low).joined(self.past.union(other.past).above(low))
 
-    def skipped(self) -> tuple[int, ...]:
-        """The places past `low` a phase continuing the corpus draws past, counted from `low`
-        (`_Build.skipped`)."""
-        return tuple(sorted(place - self.low for place in self.past))
+    def skipped(self) -> tuple[int, Places]:
+        """Where a phase continuing the corpus starts it, and the places past it it draws past
+        (`_Build.skipped`, `dew.data.ordering.Skipping`)."""
+        return self.low, self.past
 
 
 def _continued(pipeline: Pipeline, consumed: Mapping[str, _Trained], key: _OrderKeys) -> Pipeline:

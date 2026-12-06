@@ -178,7 +178,6 @@ def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
     recorded model's tree is (`Objective._recorded_part`), beside any part its record leaves out, and
     the frozen leaves back in `params` (`thaw`). What the merge holds goes as this returns."""
     from dew.batch import part, thaw
-    from dew.checkpoints import Checkpoints
     from dew.inference.tasks import saved_model
     from dew.lora import Adapter, AdapterRecord, recorded_adapter
     from dew.objectives.base import joined
@@ -196,12 +195,9 @@ def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
         else:
             others = {key for collection in tree.values() for key in collection} - {name}
             tree = joined({name: merged, **{other: part(tree, other) for other in sorted(others)}})
-    with Checkpoints(directory) as checkpoints:
-        kept = checkpoints.stored(pinned).get("ema") is not None
     base = dataclasses.replace(config, wrappers=tuple(
         wrapper for wrapper in config.wrappers if not isinstance(wrapper, AdapterRecord)))
-    return thaw(tree), base, (directory, pinned, not objective.ema_is_reference and (
-        kept if ema is None else bool(ema)))
+    return thaw(tree), base, (directory, pinned, run.averaged(ema))
 
 
 def _on_host(leaf) -> np.ndarray:

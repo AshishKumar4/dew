@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import bisect
 import copy
+import dataclasses
+import functools
+import itertools
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from typing import overload
 
 import grain.python as grain
@@ -231,17 +234,189 @@ class _WindowShuffled(grain.DatasetIterator[Batch]):
             self._window.pop()
 
 
-class Skipping(grain.MapDataset):
-    """`rows` with the places `skipped` (sorted) left out, its `index`th row the `index`th of `rows` that
-    is not among them: a corpus a phase of a global order continues past the places the run trained already
-    (`dew.data.lowering._Build.skipped`)."""
+type Spans = tuple[tuple[int, int], ...]
+"""Records of a pass as half-open `(start, end)` spans, sorted and apart (`_spans`)."""
 
-    def __init__(self, rows: grain.MapDataset, skipped: Sequence[int]):
-        super().__init__(rows)
-        self._rows, self._skipped = rows, skipped
+type Row = tuple[int, int, Spans]
+"""A run of passes, from its first to before its stop, holding the records of its spans in each (`Places`)."""
+
+
+def _spans(pairs: Iterable[tuple[int, int]]) -> Spans:
+    """`pairs`, half-open, as spans sorted and apart: those that touch or overlap one, empty ones none."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(pair for pair in pairs if pair[0] < pair[1]):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return tuple(merged)
+
+
+@dataclasses.dataclass(frozen=True)
+class Places:
+    """A set of a corpus's places held by runs of passes (`rows`): each `(first, stop, spans)` holds, in every
+    pass from `first` to before `stop`, the place `pass * length + record` of each record its spans hold,
+    `length` its whole's records a pass; where `length` is None, one row `(0, 1, spans)` of places. A phase
+    that reads a bound prefix pass after pass trains one row for every pass it read whole (row 15589: a set
+    entry per record, ten million of them where a phase read ten million records from a prefix of a hundred);
+    a draw out of order holds a span of its own. Its rows are sorted and apart, none empty, and neighbours of
+    the same spans one (`_made`), so a set by passes of one length is one value however it was made."""
+
+    length: int | None = None
+    rows: tuple[Row, ...] = ()
+
+    @classmethod
+    def of(cls, pairs: Iterable[tuple[int, int]], length: int | None = None) -> Places:
+        """The places of `pairs` (half-open), by passes of `length` records where given."""
+        if length is None:
+            return cls._made(None, [(0, 1, _spans(pairs))])
+        rows: list[Row] = []
+        for start, end in _spans(pairs):
+            (first, head), (last, tail) = divmod(start, length), divmod(end, length)
+            if first == last:
+                rows.append((first, first + 1, ((head, tail),)))
+                continue
+            if head:
+                rows.append((first, first + 1, ((head, length),)))
+                first += 1
+            rows.append((first, last, ((0, length),)))
+            rows.append((last, last + 1, ((0, tail),)))
+        return cls._made(length, rows)
+
+    @classmethod
+    def _made(cls, length: int | None, rows: Iterable[Row]) -> Places:
+        """Places of `rows`, which may overlap: each pass's spans those of every row that holds it, and
+        neighbours of the same spans one; no places at all are `Places()` whatever their passes."""
+        held = [row for row in rows if row[0] < row[1] and row[2]]
+        edges = sorted({edge for first, stop, _ in held for edge in (first, stop)})
+        held.sort()
+        made: list[Row] = []
+        active: list[Row] = []
+        taken = 0
+        for first, stop in itertools.pairwise(edges):
+            while taken < len(held) and held[taken][0] <= first:
+                active.append(held[taken])
+                taken += 1
+            active = [row for row in active if row[1] > first]
+            spans = _spans(pair for _, _, kept in active for pair in kept)
+            if not spans:
+                continue
+            if made and made[-1][1] == first and made[-1][2] == spans:
+                made[-1] = (made[-1][0], stop, spans)
+            else:
+                made.append((first, stop, spans))
+        return cls(length, tuple(made)) if made else cls()
+
+    def __bool__(self) -> bool:
+        return bool(self.rows)
+
+    def passes(self, length: int) -> Places:
+        """These places by passes of `length` records, refused where they are by passes of another."""
+        if self.length == length or not self.rows:
+            return self
+        if self.length is not None:
+            raise ValueError(f"places by passes of {self.length} records read by passes of {length}")
+        return Places.of(self.rows[0][2], length)
+
+    def union(self, other: Places) -> Places:
+        """These places and `other`'s."""
+        if not self or not other:
+            return self or other
+        length = other.length if self.length is None else self.length
+        if length is None:
+            return Places._made(None, (*self.rows, *other.rows))
+        return Places._made(length, (*self.passes(length).rows, *other.passes(length).rows))
+
+    def kept(self, length: int, of: int) -> Places:
+        """These places, by passes of `of` records, as those of a read of the first `length` records of each
+        pass: the place `pass * length + record` of each record before `length`, by passes of `length`."""
+        return Places._made(length, ((first, stop, _spans((start, min(end, length)) for start, end in spans))
+                                     for first, stop, spans in self.passes(of).rows))
+
+    def above(self, place: int) -> Places:
+        """These places from `place` on."""
+        if self.length is None:
+            return Places.of(((max(start, place), end) for start, end in self.rows[0][2]) if self else ())
+        passes, record = divmod(place, self.length)
+        rows: list[Row] = []
+        for first, stop, spans in self.rows:
+            if stop > passes + 1:
+                rows.append((max(first, passes + 1), stop, spans))
+            if first <= passes < stop:
+                rows.append((passes, passes + 1, _spans((max(start, record), end) for start, end in spans)))
+        return Places._made(self.length, rows)
+
+    @functools.cached_property
+    def _counted(self) -> tuple[list[int], list[int], list[tuple[list[int], list[int]]]]:
+        """Each row's first pass, the places of the rows before each (and of them all, last), and each row's
+        spans' starts beside the records a pass of the spans before each holds (and of them all, last): what
+        `below` reads a place's rank off, halving, as a read draws past them once a row."""
+        firsts, before, spans = [], [0], []
+        for first, stop, held in self.rows:
+            counted = list(itertools.accumulate((end - start for start, end in held), initial=0))
+            firsts.append(first)
+            before.append(before[-1] + (stop - first) * counted[-1])
+            spans.append(([start for start, _ in held], counted))
+        return firsts, before, spans
+
+    def below(self, place: int) -> int:
+        """How many of these places lie before `place`."""
+        passes, record = (0, place) if self.length is None else divmod(place, self.length)
+        firsts, before, spans = self._counted
+        row = bisect.bisect_right(firsts, passes) - 1
+        if row < 0:
+            return 0
+        first, stop, held = self.rows[row]
+        if passes >= stop:
+            return before[row + 1]
+        starts, counted = spans[row]
+        span = bisect.bisect_right(starts, record) - 1
+        within = 0 if span < 0 else counted[span] + min(held[span][1], record) - held[span][0]
+        return before[row] + (passes - first) * counted[-1] + within
 
     def __len__(self) -> int:
-        return len(self._rows) - bisect.bisect_left(self._skipped, len(self._rows))
+        return self._counted[1][-1]
+
+    @functools.cached_property
+    def _end(self) -> int:
+        """The place past the last of these, 0 where there are none."""
+        if not self.rows:
+            return 0
+        _, stop, spans = self.rows[-1]
+        return spans[-1][1] if self.length is None else (stop - 1) * self.length + spans[-1][1]
+
+    def free(self, start: int, count: int) -> int:
+        """Where a read drawing past these places in order from `start` has drawn `count` places: the least
+        place before which `count` places from `start` on are not among them. `y - below(y)` grows by one at
+        each place not among them and by none at one, so the least `y` it grows to `count` past `start` at is
+        found by halving, between `count` places on and those with every one of these past `start` beside."""
+        wanted = start - self.below(start) + count
+        if wanted + len(self) > self._end:
+            # Past the last of them it draws every place: as many on as it wants beside all of them.
+            return wanted + len(self)
+        low, high = start + count, start + count + len(self) - self.below(start)
+        while low < high:
+            middle = (low + high) // 2
+            if middle - self.below(middle) < wanted:
+                low = middle + 1
+            else:
+                high = middle
+        return low
+
+
+class Skipping(grain.MapDataset):
+    """`rows`, the places of a corpus from `start` on, with the places `skipped` left out, its `index`th row
+    the `index`th of `rows` that is not among them: a corpus a phase of a global order continues past the
+    places the run trained already (`dew.data.lowering._Build.skipped`), each counted by its rank among them,
+    no place held for each."""
+
+    def __init__(self, rows: grain.MapDataset, start: int, skipped: Places):
+        super().__init__(rows)
+        self._rows, self._skipped, self._start = rows, skipped, start
+
+    def __len__(self) -> int:
+        end = self._start + len(self._rows)
+        return len(self._rows) - (self._skipped.below(end) - self._skipped.below(self._start))
 
     @overload
     def __getitem__(self, index: slice) -> grain.MapDataset: ...
@@ -252,12 +427,8 @@ class Skipping(grain.MapDataset):
     def __getitem__(self, index):
         if isinstance(index, slice):
             return self.slice(index)
-        # The least place with `index` places before it not skipped: the fixed point of counting the skipped
-        # places up to it, which no skipped place is.
-        place = index
-        while (moved := index + bisect.bisect_right(self._skipped, place)) != place:
-            place = moved
-        return self._rows[place]
+        # The place before which `index + 1` places from `start` are not skipped is the one past it.
+        return self._rows[self._skipped.free(self._start, index + 1) - 1 - self._start]
 
 
 def place_of(pipeline: Pipeline) -> int | None:

@@ -8,6 +8,7 @@ import dataclasses
 import itertools
 import json
 import threading
+import tracemalloc
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -927,6 +928,27 @@ def test_a_corpus_read_through_prefixes_spelled_otherwise_continues_at_the_pass_
                             DataPhase(Pipeline(rows, name="a").repeat().batch(2))), read=read, loading=READ)
     rest = [[1002, 1003], [1004, 1005], [1006, 1007]]
     assert taken(loader.train(DataPartition()), 13) == [[1000, 1001]] * 3 + rest * 3 + [[1000, 1001]]
+
+
+def test_a_prefix_read_pass_after_pass_is_continued_from_one_run_of_its_passes():
+    """One corpus of a thousand records its first phase reads through its first hundred pass after pass
+    (`take(100).repeat()`), then whole: what the compile holds of the first phase's places, to continue the
+    second from, takes no more memory over ten million records than over ten thousand, one run of passes
+    for them all (row 15589: a place apiece, ten million of them, built and sorted where the compile staged
+    the second phase)."""
+    rows = Memory(Indexed(1, 1000))
+
+    def held(steps: int) -> int:
+        tracemalloc.start()
+        try:
+            compile(phases(DataPhase(Pipeline(rows, name="a").take(100).repeat().batch(10), Steps(steps)),
+                           DataPhase(Pipeline(rows, name="a").repeat().batch(10))),
+                    read="indexed", loading=READ)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    assert held(1_000_000) < held(1_000) + 2**20
 
 
 @pytest.mark.parametrize(("bounds", "steps", "expected"), [
