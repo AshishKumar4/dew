@@ -395,16 +395,29 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         raise ValueError(f"{statement.contract}: a bound tangent differentiates its meaning")
 
     def differentiated(*arguments):
-        # The value through the bound function, so a second order differentiates the meaning again.
+        # The value through the bound function, so a second order differentiates the meaning again; the
+        # meaning differentiated over the operands a tangent reaches alone, a frozen one's symbolic zero never
+        # formed: tied to a moving direction in one formation barrier (`with_tangents_formed`), a zero
+        # transposes not (a frozen bias's gradient of `precision.biased`).
         *static, primals, tangents = arguments
+        value = bound(*_placed(static, primals, fixed))
+        live = [index for index, along in enumerate(tangents) if not isinstance(along, SymbolicZero)]
+        if not live:
+            return value, jax.tree.map(jnp.zeros_like, value)
+
+        def over_live(*moving):
+            operands = list(primals)
+            for index, operand in zip(live, moving, strict=True):
+                operands[index] = operand
+            return meaning(*_placed(static, operands, fixed))
+
         jvp = jax.jvp if realization.intercepted else _cache.unintercepted(jax.jvp)
-        return (bound(*_placed(static, primals, fixed)),
-                jvp(lambda *operands: meaning(*_placed(static, operands, fixed)), primals,
-                    scheduled(*tangents))[1])
+        return value, jvp(over_live, tuple(primals[index] for index in live),
+                          scheduled(*(tangents[index] for index in live)))[1]
 
     bound = contracted("test_a_bound_meaning_holds_every_order")(
         declared_tangent(_tangent_kind(statement, realization), realization.value, differentiated,
-                         nondiff_argnums=fixed))
+                         nondiff_argnums=fixed, symbolic_zeros=True))
     return bound
 
 
