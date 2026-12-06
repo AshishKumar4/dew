@@ -5,18 +5,19 @@ the places a phase's run trained already (`Skipping`)."""
 from __future__ import annotations
 
 import bisect
+import copy
 import threading
 from collections.abc import Mapping, Sequence
 from typing import overload
 
 import grain.python as grain
 import numpy as np
-from grain._src.python.dataset.transformations.shuffle import _reshuffle_window, _WindowShuffleDatasetIterator
 
+from dew._records import integer, record
 from dew.batch import Batch
 from dew.data.dataset import Ranges
 from dew.data.pipeline import Pipeline, Repeat
-from dew.data.shards import Window, passed, served, shuffled
+from dew.data.shards import Window, passed, permuted, served, shuffled
 
 
 class BlockShuffle(grain.MapDataset[Batch]):
@@ -102,13 +103,32 @@ class WindowShuffle(grain.IterDataset[Batch]):
         return _WindowShuffled(self._rows.__iter__(), window=self._window, seed=self._seed)
 
 
-class _WindowShuffled(_WindowShuffleDatasetIterator[Batch]):
-    """Grain's window shuffle (`_WindowShuffleDatasetIterator`: its permutation, `_reshuffle_window`, and
-    the position it saves), each window after the first read as the one before is given, a record of it
-    for each record given (`_read_ahead`); Grain's own reads a window whole as its first record is asked."""
+def _reshuffled(records: list[Batch], seed: int) -> list[Batch]:
+    """`records` in Grain's window shuffle's order under `seed` (`WindowShuffleIterDataset`'s: each place's
+    record at its place in `index_shuffle`'s permutation, four rounds, `shuffled`)."""
+    return [records[permuted(place, len(records) - 1, seed)] for place in range(len(records))]
+
+
+class _WindowShuffled(grain.DatasetIterator[Batch]):
+    """Grain's window shuffle (`grain.experimental.WindowShuffleIterDataset`: its permutation, `_reshuffled`,
+    and the state it saves, the parent's state at its window's start, the window's index and the position
+    in it, so a checkpoint of either restores in the other), over Grain's public iterator, each window after
+    the first read as the one before is given, a record of it for each record given (`_read_ahead`);
+    Grain's own reads a window whole as its first record is asked (row 15461: this subclassed its private
+    iterator). Over the public base it states no element spec and carries none of Grain's private per-stage
+    timing decorators, so Grain's pipeline statistics read it as a stage of its own, untimed."""
 
     def __init__(self, parent: grain.DatasetIterator[Batch], *, window: int, seed: int):
-        super().__init__(parent, window_size=window, seed=seed)
+        super().__init__(parent)
+        self._rows: grain.DatasetIterator[Batch] = parent
+        self._window_size, self._global_seed = window, seed
+        # Grain's own position: the window's index, the records it gave of it, the records it holds still
+        # (given from its last), the parent's state at its start, and whether the parent ended within it.
+        self._window_index = 0
+        self._pos_in_window = 0
+        self._window: list[Batch] = []
+        self._parent_window_start_iter_state = self._rows.get_state()
+        self._parent_exhausted = False
         # The next window's start, captured once the current one is read, and its records read so far, one
         # a record given; None where the parent ended or no window was read yet.
         self._next: Mapping[str, object] | None = None
@@ -123,12 +143,12 @@ class _WindowShuffled(_WindowShuffleDatasetIterator[Batch]):
         it read ahead; None where it serves none so."""
         if self._next is not None or self._ahead:
             return None
-        return served(self._parent, self._window_size)
+        return served(self._rows, self._window_size)
 
     def _read_ahead(self, count: int) -> None:
         while count > 0 and not self._ended:
             try:
-                self._ahead.append(next(self._parent))
+                self._ahead.append(next(self._rows))
             except StopIteration:
                 self._ended = True
             count -= 1
@@ -147,12 +167,12 @@ class _WindowShuffled(_WindowShuffleDatasetIterator[Batch]):
         records, self._ahead = self._ahead, []
         # As Grain's: the parent exhausted where this window holds its last records.
         self._parent_exhausted = self._ended
-        self._window = _reshuffle_window(window=records, seed=self._global_seed + self._window_index)
-        self._next = None if self._ended else self._parent.get_state()
+        self._window = _reshuffled(records, self._global_seed + self._window_index)
+        self._next = None if self._ended else self._rows.get_state()
 
     def _place(self, given: int) -> int:
-        """The place in the served window of the record it gives `given`th: Grain's (`_reshuffle_window`'s
-        list of the window's places by `index_shuffle`, given from its last), drawn alone."""
+        """The place in the served window of the record it gives `given`th: Grain's (`_reshuffled`'s list of
+        the window's places by `index_shuffle`, given from its last), drawn alone."""
         held = self._served.held if self._served is not None else 0
         return shuffled(held - 1 - given, held - 1, self._global_seed + self._window_index)
 
@@ -160,35 +180,55 @@ class _WindowShuffled(_WindowShuffleDatasetIterator[Batch]):
         while True:
             if self._served is not None:
                 if self._pos_in_window < self._served.held:
-                    # Grain's own step through a window (`_WindowShuffleDatasetIterator.__next__`), its
-                    # record read by index first: its position moves on once it is read.
-                    record = self._served[self._place(self._pos_in_window)]
-                    self._pos_in_window += 1
-                    if self._pos_in_window == self._served.held:
-                        self._window_index += 1
-                    return record
+                    # Its record read by index first: its position moves on once it is read.
+                    given = self._served[self._place(self._pos_in_window)]
+                    return self._stepped(given, last=self._pos_in_window + 1 == self._served.held)
                 # A window served by index given whole: its parent stands past its records, none read.
-                passed(self._parent, self._served)
+                passed(self._rows, self._served)
                 self._served = None
             elif self._window:
-                given = super().__next__()
+                given = self._window.pop()
+                self._stepped(given, last=not self._window)
                 if self._next is not None:
                     self._read_ahead(1)
                 return given
             if self._parent_exhausted:
                 raise StopIteration
             # The next window, started where the parent stands, as Grain starts one.
-            self._parent_window_start_iter_state = self._parent.get_state()
+            self._parent_window_start_iter_state = self._rows.get_state()
             self._fill_and_shuffle_window()
             self._pos_in_window = 0
             if not (self._served.held if self._served is not None else self._window):
                 raise StopIteration
 
+    def _stepped(self, given: Batch, *, last: bool) -> Batch:
+        """`given`, the window's next record, its position moved on, Grain's way: the window's index past it
+        as its `last` record is given."""
+        self._pos_in_window += 1
+        if last:
+            self._window_index += 1
+        return given
+
+    def get_state(self) -> Mapping[str, object]:
+        return {"parent_window_start_state": copy.deepcopy(self._parent_window_start_iter_state),
+                "window_index": self._window_index, "pos_in_window": self._pos_in_window}
+
+    def __str__(self) -> str:
+        return "WindowShuffleDatasetIterator"
+
     def set_state(self, state: Mapping[str, object]) -> None:
         self._ended, self._ahead, self._next = False, [], None
         # Grain's own restore: its window filled again from its start (`_fill_and_shuffle_window`), the
         # records it gave dropped; a served one gives on from its position (`_place`).
-        super().set_state(state)
+        self._parent_window_start_iter_state = copy.deepcopy(
+            record(state["parent_window_start_state"], "parent_window_start_state"))
+        self._rows.set_state(self._parent_window_start_iter_state)
+        self._window_index = integer(state["window_index"], "window_index")
+        self._pos_in_window = integer(state["pos_in_window"], "pos_in_window")
+        self._parent_exhausted = False
+        self._fill_and_shuffle_window()
+        for _ in range(min(self._pos_in_window, len(self._window))):
+            self._window.pop()
 
 
 class Skipping(grain.MapDataset):

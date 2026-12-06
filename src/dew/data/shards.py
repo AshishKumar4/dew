@@ -192,6 +192,13 @@ def _shards(manifest: ShardManifest, *, partition: DataPartition, loading: Loadi
     return tuple(shards)
 
 
+def permuted(index: int, max_index: int, seed: int) -> int:
+    """Grain's place of `index` in its shuffle of `range(max_index + 1)` under `seed` (`index_shuffle`, four
+    rounds), drawn afresh: a window shuffle's, whose places a one-pass stream asks once each
+    (`dew.data.ordering._reshuffled`), which `shuffled`'s cache would only evict others for."""
+    return experimental.index_shuffle(index, max_index=max_index, seed=seed, rounds=4)
+
+
 @functools.lru_cache(maxsize=1 << 16)
 def shuffled(index: int, max_index: int, seed: int) -> int:
     """Grain's place of `index` in its shuffle of `range(max_index + 1)` under `seed` (`index_shuffle`, four
@@ -199,7 +206,7 @@ def shuffled(index: int, max_index: int, seed: int) -> int:
     places, 4 us over a million), and a many-corpus mixture asks the same few of it over and over, each
     corpus's places of its few shards alike under one seed (row 12842: 5,225 calls, 184 of them distinct,
     43 of a 200-corpus mixture's 45 s to its first batch)."""
-    return experimental.index_shuffle(index, max_index=max_index, seed=seed, rounds=4)
+    return permuted(index, max_index, seed)
 
 
 class _Shuffled(ShuffleMapDataset):
