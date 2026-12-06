@@ -48,6 +48,9 @@ from dew import _facts
 from dew.algebra import tangents
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import (
+    Realization,
+    Statement,
+    bind,
     bound_span,
     contracted,
     declared_derivative,
@@ -285,31 +288,11 @@ def biased_value(product: jax.Array, bias: jax.Array) -> jax.Array:
     return product.astype(dtype) + spread_bias
 
 
-def _biased_tangent(primals, tangents):
-    """`biased`'s tangent: the product's and the bias's directions added as the value adds them, both
-    through the rule's dual where both move, so reverse mode, its transpose, sums the bias's gradient at fp32
-    (`broadcast_summed`) and returns the product's cotangent only with it."""
-    from jax.custom_derivatives import SymbolicZero
-
-    from dew._cache import unintercepted
-
-    product, bias = primals
-    d_product, d_bias = tangents
-    d_product, d_bias = with_tangents_formed(d_product, d_bias)
-    value = biased_value(product, bias)
-    dtype = value.dtype
-    leading = product.ndim - bias.ndim
-    terms = ([] if isinstance(d_product, SymbolicZero) else [d_product.astype(dtype)]) + (
-        [] if isinstance(d_bias, SymbolicZero)
-        # The spread is Dew's own arithmetic, no model's product for a quantization rule to take: its
-        # transpose, reverse mode's, has no custom VJP to meet (`unintercepted`).
-        else [unintercepted(broadcast_summed)(d_bias, product.shape, tuple(range(leading, product.ndim)),
-                                              dtype=dtype)])
-    return value, sum(terms[1:], terms[0]) if terms else jnp.zeros_like(value)
-
-
-_biased = contracted("test_a_biased_sum_holds_every_order")(
-    declared_tangent(Protected(), biased_value, _biased_tangent, symbolic_zeros=True))
+_biased = bind(Statement("test_a_biased_sum_holds_every_order", meaning=biased_value),
+               Realization(biased_value, kind=Protected(), schedule=with_tangents_formed, intercepted=False))
+"""`biased`, its derivatives JAX's of its value (`biased_value`): the product's and the bias's directions
+added as it adds them, formed together (`with_tangents_formed`), the bias's gradient summed at fp32
+(`broadcast_summed`'s transpose); its spread Dew's own arithmetic, which no model's interception takes."""
 
 
 def broadcast_summed(value: jax.Array, shape: tuple[int, ...], dimensions: tuple[int, ...], *,

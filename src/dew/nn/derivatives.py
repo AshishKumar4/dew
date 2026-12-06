@@ -286,7 +286,8 @@ class Realization:
     inputs' cotangents with the parameters' gradients formed, each only where live: `_launched`);
     `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
     (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
-    values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`)."""
+    values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`);
+    `intercepted` whether a model's interception takes its derivative."""
 
     value: Callable
     kind: Kind | None = None
@@ -296,14 +297,41 @@ class Realization:
     layout: str = "elementwise"
     axes: Callable[..., int | Sequence[int] | None] | None = None
     schedule: Callable[..., tuple] | None = None
+    intercepted: bool = True
+    """Whether a model's interception (a quantization provider's custom rules, `dew._cache.unintercepted`)
+    may take its meaning's derivative: False for Dew's own arithmetic, which no model's product is (a bias's
+    spread, `precision.biased`)."""
 
 
 def bound_kind(statement: Statement, realization: Realization) -> Kind:
-    """The kind of the span `bind` binds `realization`'s value in: its own, else its statement's (a law's
-    `Surrogate`, any other `Protected`); a protected span that states its operation (`Protected.computes`)
-    declared with `statement`, so a reader that takes the span for that operation takes its derivative only
-    where it is this statement's (`dew.algebra.recognize`, `dew.nn.activations.LOGISTIC`)."""
-    kind = realization.kind or (Surrogate() if statement.law is not None else Protected())
+    """The kind of the span `bind` binds `realization`'s value in, as its arm binds it, stated once here: a
+    launch's `KernelGlue` and a straight-through law's `Surrogate` (its value exact), each its arm's alone; a
+    reverse law's its realization's, else `Surrogate`; a meaning's or a derived tangent's its realization's,
+    else `Protected`, a tangent's span (`Protected`, `KernelGlue`, `Algebra`). A kind an arm does not bind
+    is refused (`ValueError`), never dropped. A protected span that states its operation
+    (`Protected.computes`) is declared with `statement`, so a reader that takes the span for that operation
+    takes its derivative only where it is this statement's (`dew.algebra.recognize`,
+    `dew.nn.activations.LOGISTIC`)."""
+    law, given = statement.law, realization.kind
+    if realization.launch or isinstance(law, StraightThrough):
+        own = KernelGlue() if realization.launch else Surrogate()
+        if given is not None and given != own:
+            raise ValueError(f"{statement.contract}: its arm binds its value in a {type(own).__name__} span, "
+                             f"not {given}")
+        return own
+    if isinstance(law, Reverse):
+        return given or Surrogate()
+    return _tangent_kind(statement, realization)
+
+
+def _tangent_kind(statement: Statement, realization: Realization) -> TangentKind:
+    """`bound_kind` of a meaning's or a derived tangent's arm: its realization's kind, else `Protected`, a
+    tangent's span (`TangentKind`), refused (`ValueError`) where it is another; a protected one that states
+    its operation declared with `statement`."""
+    kind = realization.kind or Protected()
+    if not isinstance(kind, (Protected, KernelGlue, Algebra)):
+        raise ValueError(f"{statement.contract}: a meaning's or a derived tangent's value is a tangent's "
+                         f"span, not {kind}")
     if isinstance(kind, Protected) and kind.computes is not None:
         return dataclasses.replace(kind, declared=statement)
     return kind
@@ -335,10 +363,6 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     if statement.derived is not None:
         from dew.algebra.tangents import derived_rule, numerics
 
-        if not isinstance(kind, (Protected, KernelGlue, Algebra)):
-            raise ValueError(f"{statement.contract}: a derived tangent's value is a tangent's span, "
-                             f"not {kind}")
-
         # The numerics in force where the value is called its first static argument, its rule run under them
         # wherever it runs (`derived_rule`'s): a scan's or a checkpoint's body is traced in the scope a call
         # is written in and differentiated past it, where a rule reading the numerics when it ran took the
@@ -357,8 +381,8 @@ def bind(statement: Statement, realization: Realization) -> Callable:
             return derived(*static, primals, scheduled(*tangents))
 
         declared = contracted("test_every_derived_tangent_holds_every_order")(
-            declared_tangent(kind, at_policy, tangent, nondiff_argnums=(0, *(index + 1 for index in fixed)),
-                             rule_kind=Algebra()))
+            declared_tangent(_tangent_kind(statement, realization), at_policy, tangent,
+                             nondiff_argnums=(0, *(index + 1 for index in fixed)), rule_kind=Algebra()))
 
         @functools.wraps(realization.value)
         def bound_at(*arguments):
@@ -366,19 +390,29 @@ def bind(statement: Statement, realization: Realization) -> Callable:
 
         return bound_at
     meaning = statement.meaning
-    if meaning is None or not isinstance(kind, (Protected, KernelGlue, Algebra)):
-        raise ValueError(f"{statement.contract}: a bound tangent differentiates its meaning, in a "
-                         "tangent's span")
+    if meaning is None:
+        raise ValueError(f"{statement.contract}: a bound tangent differentiates its meaning")
 
     def differentiated(*arguments):
-        # The value through the bound function, so a second order differentiates the meaning again.
+        # The value through the bound function, so a second order differentiates the meaning again. Its
+        # tangents formed together, a frozen leaf's symbolic zero among them, which the schedule ties to
+        # nothing (`with_tangents_formed`: a zero formed beside a moving direction shares a barrier its
+        # transpose refuses, a frozen bias's gradient of `precision.biased`); the meaning differentiated over
+        # the leaves a tangent reaches alone, each frozen leaf its primal (`jax.jvp` takes no symbolic zero).
         *static, primals, tangents = arguments
-        return (bound(*_placed(static, primals, fixed)),
-                jax.jvp(lambda *operands: meaning(*_placed(static, operands, fixed)), primals,
-                        scheduled(*tangents))[1])
+        value = bound(*_placed(static, primals, fixed))
+        formed = _leaves(scheduled(*tangents))
+        live = [not isinstance(along, SymbolicZero) for along in formed]
+        if not any(live):
+            return value, jax.tree.map(jnp.zeros_like, value)
+        moving, fill = programs.holes(tuple(primals), live)
+        jvp = jax.jvp if realization.intercepted else _cache.unintercepted(jax.jvp)
+        return value, jvp(lambda *leaves: meaning(*_placed(static, fill(leaves), fixed)), tuple(moving),
+                          tuple(along for along, keep in zip(formed, live, strict=True) if keep))[1]
 
     bound = contracted("test_a_bound_meaning_holds_every_order")(
-        declared_tangent(kind, realization.value, differentiated, nondiff_argnums=fixed))
+        declared_tangent(_tangent_kind(statement, realization), realization.value, differentiated,
+                         nondiff_argnums=fixed, symbolic_zeros=True))
     return bound
 
 
