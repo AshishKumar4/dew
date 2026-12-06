@@ -222,7 +222,8 @@ def test_collected_prepare_groups_run_each_real_variant_node_exactly_once(ci, tm
     assert sorted(Path("ran").read_text().splitlines()) == ["normal0", "normal1", "normal2", "users"]
 
 
-def test_legacy_merging_cut_boundaries_cannot_borrow_the_last_group_of_another_layout(ci, tmp_path, monkeypatch):
+def test_legacy_merging_cut_boundaries_cannot_borrow_the_last_group_of_another_layout(
+        ci, tmp_path, monkeypatch):
     import time
 
     name = 'tests/test_layout.py'
