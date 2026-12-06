@@ -146,8 +146,9 @@ def _classes(directory: Path) -> tuple[dict, type, type]:
         return TEXT, configuration.Inkling2LoopTextConfig, modeling.Inkling2LoopForCausalLM
     from transformers.models.inkling2 import configuration_inkling2, modeling_inkling2
 
-    text = {**{key: value for key, value in TEXT.items() if key != 'loop_config'}, 'model_type': 'inkling2_text',
-            'pre_norm_pre_affine': False, 'final_norm_pre_affine': False}
+    unlooped = {key: value for key, value in TEXT.items() if key != 'loop_config'}
+    text = {**unlooped, 'model_type': 'inkling2_text', 'pre_norm_pre_affine': False,
+            'final_norm_pre_affine': False}
     return text, configuration_inkling2.Inkling2TextConfig, modeling_inkling2.Inkling2ForCausalLM
 
 
