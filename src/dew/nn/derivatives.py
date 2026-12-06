@@ -322,7 +322,14 @@ def bound_kind(statement: Statement, realization: Realization) -> Kind:
         return own
     if isinstance(law, Reverse):
         return given or Surrogate()
-    kind = given or Protected()
+    return _tangent_kind(statement, realization)
+
+
+def _tangent_kind(statement: Statement, realization: Realization) -> TangentKind:
+    """`bound_kind` of a meaning's or a derived tangent's arm: its realization's kind, else `Protected`, a
+    tangent's span (`TangentKind`), refused (`ValueError`) where it is another; a protected one that states
+    its operation declared with `statement`."""
+    kind = realization.kind or Protected()
     if not isinstance(kind, (Protected, KernelGlue, Algebra)):
         raise ValueError(f"{statement.contract}: a meaning's or a derived tangent's value is a tangent's "
                          f"span, not {kind}")
@@ -375,8 +382,8 @@ def bind(statement: Statement, realization: Realization) -> Callable:
             return derived(*static, primals, scheduled(*tangents))
 
         declared = contracted("test_every_derived_tangent_holds_every_order")(
-            declared_tangent(kind, at_policy, tangent, nondiff_argnums=(0, *(index + 1 for index in fixed)),
-                             rule_kind=Algebra()))
+            declared_tangent(_tangent_kind(statement, realization), at_policy, tangent,
+                             nondiff_argnums=(0, *(index + 1 for index in fixed)), rule_kind=Algebra()))
 
         @functools.wraps(realization.value)
         def bound_at(*arguments):
@@ -396,7 +403,8 @@ def bind(statement: Statement, realization: Realization) -> Callable:
                     scheduled(*tangents))[1])
 
     bound = contracted("test_a_bound_meaning_holds_every_order")(
-        declared_tangent(kind, realization.value, differentiated, nondiff_argnums=fixed))
+        declared_tangent(_tangent_kind(statement, realization), realization.value, differentiated,
+                         nondiff_argnums=fixed))
     return bound
 
 
