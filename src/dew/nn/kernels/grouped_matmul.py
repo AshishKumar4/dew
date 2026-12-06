@@ -342,9 +342,12 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     else:
         found = next((each for each in (formed_by, epilogued_by) if each is not None), None) or timed()
         matrix_of = matrix if found is not None else None
+    # A promoted call's sums are its precision's (`Kind.promoted`): no receipt's route decides it.
+    promoted = options['exact_sums'] is True
     kind = Kind(bool(options['dense']), made, fp8=fp8, gathered=gathered, scattered=scattered,
-                matrix=matrix_of, formed=formed_by is not None, epilogued=epilogued_by is not None,
-                together=together is not None, span=None if found is None else found.span)
+                matrix=None if promoted else matrix_of, formed=formed_by is not None,
+                epilogued=epilogued_by is not None, together=together is not None,
+                span=None if found is None or promoted else found.span, promoted=promoted)
     cuda = targets.capability(call.target.generation)
     floor = cuda is not None and cuda[0] * 10 + cuda[1] >= generation.BF16_GPU
     placed = targets.tpu(call.target) or floor
