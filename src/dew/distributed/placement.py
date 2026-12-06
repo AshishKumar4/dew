@@ -12,7 +12,7 @@ import fnmatch
 import json
 import math
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import jax
 import numpy as np
@@ -43,6 +43,9 @@ from dew.mesh import (
 )
 from dew.nn.sharding import boxed, boxed_axes, current_boxes, declared_axes, ruled_boxes
 from dew.state import VARIABLE_FIELDS
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 
 # The role axes no parameter splits over: diloco holds DiLoCo's replica
 # groups, each with its own copy, data holds a batch's replicas, and stage a
@@ -357,7 +360,7 @@ HOST_RESIDENT = ("variables", "opt_state", "ema")
 steps. Naming variables selects a CPU-owned complete transaction state, including
 optimizer, EMA and accumulation. The accelerator scan fetches parameter rows
 and rematerialization refetches them in backward. Naming only opt_state or
-ema retains accelerator execution with pinned-host storage."""
+ema retains accelerator execution with pinned-host storage (`Layout.hosted`)."""
 
 
 def _variable_path(path) -> str:
@@ -528,6 +531,18 @@ class Layout:
         if unknown:
             raise ValueError(f"the rules name the axes {unknown}, which this mesh, with axes "
                              f"{list(mesh.axis_names)}, does not have")
+
+    def hosted[StateT: DataclassInstance](self, placement: StateT, state) -> StateT:
+        """`placement`, the shardings of a train state (`state`'s, its arrays or their shapes), with each
+        field `host` names in pinned host memory but its leaves of no dimensions: an update count, a
+        schedule's rate and horizons, a hyperparameter, which the run's own code reads as a value outside the
+        step (a fresh or restored state's rate, `dew.optim_schedules.with_horizons`), computed on where it
+        lies, and which XLA computes on in device memory alone (row 15761: E1200
+        CompileTimeHostOffloadOutputLocationMismatch before a GH200's first step). Their bytes are none worth
+        keeping off the device; the moments, one value a parameter's element, are."""
+        return dataclasses.replace(placement, **{field: jax.tree.map(
+            lambda sharding, leaf: sharding.with_memory_kind("pinned_host") if getattr(leaf, "shape", ())
+            else sharding, getattr(placement, field), getattr(state, field)) for field in self.host})
 
     def shardings[TreeT](self, mesh: Mesh, tree: TreeT) -> Placement[TreeT]:
         """Return a NamedSharding for each leaf of `tree`, from the axes its module declared.
