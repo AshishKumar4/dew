@@ -406,3 +406,54 @@ def test_a_modelopt_sources_w4a16_experts_served_packed_stack_each_members_tenso
 
 EXPERT_SEEDS = 8
 """The draws check 1 declares for the packed mixture's logits (`seeds_for`'s, sized on armada)."""
+
+
+def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_writes_them_back():
+    """A table an FP8 config names in `modules_to_convert` (transformers' `FP8Embedding`, Qwen4-35B-A3B-FP8's
+    n-gram tables) is stored in float8_e4m3fn under one per-tensor `weight_scale`, in row shards: each shard
+    decodes as transformers' module reads it (`rows.to(scale.dtype) * scale`, unscaled where it stores no
+    scale), a linear of the same name ending its block format's, as transformers keeps it an FP8Linear; its
+    write-back is the stored bytes (`requantize`), under a zero scale too, and a change under a zero scale,
+    which no code holds, is refused."""
+    import ml_dtypes
+    import torch
+
+    from dew.interop import codecs
+
+    rng = np.random.default_rng(15635)
+    table = "model.layers.1.ple.ple_embedding.ngram_embedding"
+    codes = [rng.normal(0, 40, (6, 4)).astype(ml_dtypes.float8_e4m3fn) for _ in range(3)]
+    shards = {f"{table}.shard_{index}.weight": shard for index, shard in enumerate(codes)}
+    # A product of a code and this scale that bfloat16 does not hold (1.125 times 1.0078125), which the
+    # module rounds to the scale's dtype.
+    shards[f"{table}.shard_0.weight"][0, 0] = 1.125
+    linear = "model.layers.2.ple.ple_embedding.ngram_embedding"
+    weight = rng.normal(0, 1, (128, 128)).astype(np.float32)
+    blocks = dict(zip((f"{linear}.weight", f"{linear}.weight_scale_inv"), codecs.quantize_fp8_blocks(weight),
+                      strict=True))
+    config = {"quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128],
+                                      "modules_to_convert": ["ple.ple_embedding.ngram_embedding"]}}
+    for scale in (np.asarray([1.0078125], ml_dtypes.bfloat16), np.asarray([0.0], ml_dtypes.bfloat16), None):
+        stored = {**shards, **({} if scale is None else {f"{table}.weight_scale": scale}), **blocks}
+        codec = codecs.source_quantization(config)
+        assert codec is not None and set(codec.names(stored)) == {*shards, f"{linear}.weight"}
+        multiplier = None if scale is None else torch.from_numpy(scale.view(np.uint16)).view(torch.bfloat16)
+        for name, shard in shards.items():
+            rows = torch.from_numpy(shard.view(np.uint8)).view(torch.float8_e4m3fn)
+            read = rows.float() if multiplier is None else (rows.to(torch.bfloat16) * multiplier).float()
+            np.testing.assert_array_equal(codec.decode(stored, name), read.numpy())
+        np.testing.assert_array_equal(codec.decode(stored, f"{linear}.weight"),
+                                      codecs.dequantize_fp8_blocks(*blocks.values()))
+        decoded = codec.dequantize(stored, names=codec.names(stored))
+        kept = {part: stored[part] for name in codec.names(stored) for part in codec.grid(name)
+                if part in stored}
+        loaded = dict.fromkeys(codec.names(stored), "float32")
+        export = codecs.source_quantization(config, grid=kept, loaded=loaded)
+        written = export.requantize({name: decoded[name] for name in shards}, tuple(shards),
+                                    {part: stored[part] for part in stored})
+        assert_same_stored_tensors(written, {name: stored[name] for name in written})
+        if scale is not None and float(scale[0]) == 0:
+            changed = {name: np.ones_like(decoded[name]) for name in shards}
+            # The write-back encodes each tensor as it is read (`LazyTensors`): refused at the read.
+            with pytest.raises(ValueError):
+                dict(export.requantize(changed, tuple(shards), {part: stored[part] for part in stored}))
