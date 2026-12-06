@@ -190,10 +190,19 @@ def coordinator_port() -> int:
     is handed it meanwhile, as one released at once (`free_port`) may be: two pools on one host could take
     one port between its release and their coordinators' binds, and a coordinator see another pool's task
     connect. Row 6856's abort ("1 unexpectedly tried to connect with a different incarnation") is such a
-    connection; that this race made it is not proven."""
-    held = socket.socket()
+    connection; that this race made it is not proven. Held where the coordinator binds, on every address of
+    both families (`[::]`, dual-stack): a hold on 127.0.0.1 alone left the port free to another process's
+    bind of it on any other address, which the coordinator's bind of `[::]` then met (EADDRINUSE, then a
+    segfault; test_multiprocess's four-process topology). A host with no IPv6 holds it on every IPv4
+    address."""
+    try:
+        held = socket.socket(socket.AF_INET6)
+        held.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        address: tuple = ("::", 0)
+    except OSError:
+        held, address = socket.socket(), ("0.0.0.0", 0)
     held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-    held.bind(("127.0.0.1", 0))
+    held.bind(address)
     _COORDINATORS.append(held)
     return held.getsockname()[1]
 

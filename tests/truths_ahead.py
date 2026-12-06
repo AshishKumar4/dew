@@ -44,13 +44,16 @@ import types
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jax
 import numpy as np
 from store_wire import COMPILED, SITE_IN_PROGRESS
 from tier_wire import UNPREPARED, PastCap
 from tool_support import load
+
+if TYPE_CHECKING:
+    from dew.training.ahead import AheadPrograms, Executable
 
 
 class SiteCollision(ValueError):
@@ -273,7 +276,9 @@ class CompiledTruths:
 
     def compile_site(self, label: str, programs: Mapping[str, tuple[Callable, Sequence]],
                      held: Mapping[str, dict], *, compiled: Callable | None = None, arms: bool = False,
-                     host: bool = False, at_run: str | None = None) -> None:
+                     host: bool = False, at_run: str | None = None,
+                     ready: Mapping[str, tuple[Executable, AheadPrograms]] | None = None
+                     ) -> AheadPrograms | None:
         """The site's `programs` (each a function of its constants and inputs, flat, and their shapes, by
         its name, `named`) compiled for the store's target and written with what each `held`; refused for a
         label this store compiled already, whose programs a second site of it would replace. `compiled` makes
@@ -285,7 +290,10 @@ class CompiledTruths:
         with no programs and each one's memory read offline (`compile_programs`' `memory_only`), by which
         the lane sizes its worker (`compiled_memory`). A site its target's compile refuses
         (`compiling.CompiledOnDevice`: a choice its GPU makes at run time) is left unbegun, its refusal raised
-        for its caller to place it otherwise."""
+        for its caller to place it otherwise. The programs `ready` names are another site's executables of
+        the same program (`arm_store.shared_compile`: each an executable and the build it came from), written
+        as their own with none of them lowered or compiled again. Returns what it wrote (`AheadPrograms`),
+        None where none is compiled ahead."""
         from dew._cache import uncached
         from dew.nn.kernels.selection import Unlowerable
         from dew.nn.kernels.templates import compiling
@@ -322,24 +330,32 @@ class CompiledTruths:
                           if executable.memory is not None}
             (site / SITE).write_text(json.dumps({"stamp": self.stamp, "label": label, "memory": memory,
                                                  "arms": arms, "host": host, "at_run": at_run}))
-            return
+            return None
+        ready = ready or {}
+        fresh = {name: program for name, program in programs.items() if name not in ready}
         # Compiled here, never loaded from JAX's persistent cache, whose executables serialize without their
         # kernels (`dew.training.ahead.keeping`).
         try:
-            with uncached():
-                built = self._compiled(programs, compiled, host)
+            if ready and not fresh:
+                built = dataclasses.replace(next(iter(ready.values()))[1], programs={})
+            else:
+                with uncached():
+                    built = self._compiled(fresh, compiled, host)
         except (compiling.CompiledOnDevice, Unlowerable):
             # The site undone, its label free for the compile its caller retries (the site's arms at run,
             # or its others ahead, `arm_store._compile_arms`).
             self.begun.discard(label)
             shutil.rmtree(site)
             raise
+        shared = {name: executable for name, (executable, _) in ready.items()}
+        built = dataclasses.replace(built, programs={**built.programs, **shared})
         built.save(site / PROGRAMS)
         (site / HELD).write_bytes(_held_bytes(dict(held)))
         memory = {name: executable.memory._asdict() for name, executable in built.programs.items()
                   if executable.memory is not None}
         (site / SITE).write_text(json.dumps({"stamp": self.stamp, "label": label, "memory": memory,
                                              "arms": arms, "host": host}))
+        return built
 
     def _compiled(self, programs: Mapping[str, tuple[Callable, Sequence]], compiled: Callable | None,
                   host: bool = False, *, memory_only: bool = False):

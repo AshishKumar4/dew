@@ -677,12 +677,12 @@ def test_the_backward_compiles_spill_free_as_its_model_decides(generation_name, 
 
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("kept", [template.Kept.SPLIT, template.Kept.NONE], ids=["training", "inference"])
-@pytest.mark.parametrize("rows", [2, 1], ids=["step", "decision"])
+@pytest.mark.parametrize("rows", [2, 1], ids=["two-rows", "one-row"])
 def test_the_4b_steps_forward_compiles_spill_free_on_tensor_memory_for_a_b200(rows, kept):
-    """Qwen3.5-4B's attention forward (16 query heads over 4, 256 wide, 12,288 causal tokens: the step's two
-    rows and the planner's one-row decision) at the config its derivation gives on a compile-only B200: every
-    launch compiled by ptxas spilling nothing (`mosaic_failures`). A B200's 4B step stepped through 19
-    spilling chunks forwards for 42 minutes and landed on the Ampere family's."""
+    """Qwen3.5-4B's attention forward (16 query heads over 4, 256 wide, 12,288 causal tokens, two rows and
+    one) at the config its derivation gives on a compile-only B200: every launch compiled by ptxas spilling
+    nothing (`mosaic_failures`), where a derivation stepping through spilling chunk forwards landed on the
+    Ampere family's."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -1425,8 +1425,7 @@ def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on
     causal, its 4096 tokens packed as four documents (segment ids), derived and compiled by ptxas for a
     compile-only H100: its one launch of shared keys (`attention_dkv_shared`), spilling nothing, where its
     documents' bounds and ids, read ahead of S's product beside its register operand, spilled 68 bytes at
-    255 and it stepped down to a launch of dQ and one of dK and dV, each in two column halves (2xH100 4x12288:
-    its backward 6.4 times its forward)."""
+    255 and it stepped down to a launch of dQ and one of dK and dV, each in two column halves."""
     import numpy as np
 
     tokens, width = 4096, 256

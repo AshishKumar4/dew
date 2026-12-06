@@ -213,7 +213,7 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
         if not walk.scaled:
             # Read ahead of the products; where its queries' power takes them into registers (`scaled`),
             # after them: the documents' bounds and ids read ahead were held across S's issue beside its
-            # register operand, and Qwen3.5-4B's packed d256 backward spilled 68 bytes at 255 (row 12844).
+            # register operand, and a packed d256 backward spilled at a thread's every register (row 12844).
             coords = _read(coords)
     if masked is not None and _splits_scores(walk):
         stages_weights = on_weights is not None or after_weights is not None

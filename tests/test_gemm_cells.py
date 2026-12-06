@@ -25,10 +25,12 @@ def consumed(tile, *sides):
 
 
 def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[int, int], rows: int,
-                dtype=jnp.bfloat16, stored=None, precision=None) -> grouped_matmul.GroupedCase:
+                dtype=jnp.bfloat16, stored=None, precision=None, epilogue=None) -> grouped_matmul.GroupedCase:
     """The `GroupedCase` of a dense product of `dtype` operands on `generation_name` making `made` of `matrix`
     `[in, out]` over `rows` tokens into `stored` (the receipts' own output dtype, `grouped_cells.STORED`,
-    where None), its product declared at `precision` (the configured one where None)."""
+    where None), its product declared at `precision` (the configured one where None), a forward's or an input
+    gradient's output written through an `epilogue` stating those consumers (`grouped_cells.CONVERTED`,
+    `ADDED`), each fp32 side it adds the product's own extents, where given."""
     from dew.nn.kernels.templates.product import declared
 
     width_in, width_out = matrix
@@ -43,8 +45,17 @@ def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[in
         else:
             transposed = made == grouped_cells.Made.INPUT_GRADIENT
             tokens = shaped((rows, width_out if transposed else width_in))
+            stated = {}
+            if epilogue is not None:
+                from dew.nn.kernels.templates.gemm.hooks import Hooks, StatedEpilogue
+
+                width = width_in if transposed else width_out
+                sides = (jax.ShapeDtypeStruct((rows, width), jnp.float32),) * residuals(epilogue)
+                stated = {"epilogue_operands": sides,
+                          "hooks": Hooks(epilogue=StatedEpilogue(consumed, epilogue),
+                                         epilogue_axes=(("rows", "columns"),) * len(sides))}
             call = grouped_matmul.gmm_call(tokens, shaped((1, width_in, width_out)), sizes, out_dtype=stored,
-                                           trans_rhs=transposed, interpret=False, dense=True)
+                                           trans_rhs=transposed, interpret=False, dense=True, **stated)
         return grouped_matmul.grouped_case(*call, product=product, whole=True)
 
 
@@ -75,3 +86,44 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
 RECEIPTS = {f"{matrix[0]}x{matrix[1]} at {timed.fewest}": (timed, matrix)
             for timed in grouped_cells.EPILOGUED for matrix in sorted(timed.matrices)}
 """Each product M-AL-7 timed with its epilogue fused (`grouped_cells.EPILOGUED`), its receipt and matrix."""
+
+
+def test_an_epilogued_product_runs_its_receipts_winner_or_else_its_bare_products_route():
+    """A GH200's epilogued forwards (sm90): each M-AL-7 and AL-EPILOGUED-CELLS timed with its epilogue,
+    convert or two fp32 residuals' adds then a convert, the route that won its receipt
+    (`grouped_cells.EPILOGUED`, `EPILOGUED_GH200`); each no receipt timed with its epilogue, the route its
+    bare product takes, whichever cell gives it: the 4B's 2560 -> 1024 at 24,576 tokens its matrix's (FOUR_B,
+    the template), a 4096 -> 2560 at 12,288 its kind's (M-NG-27, XLA), and a B200's 2560 -> 64 at 24,576 its
+    matrix's (the B200 grid, XLA) where its kind declares none."""
+    forward = grouped_cells.Made.FORWARD
+    for name, (timed, matrix) in RECEIPTS.items():
+        case = _dense_case("sm90", forward, matrix, timed.fewest, epilogue=timed.epilogue)
+        assert (case.kind.epilogued, _route(case)) == (True, "mosaic"), name
+    # The 4B's MLP up at 12,288 tokens with its convert fused: the template 0.909x XLA's, whose bare dot its
+    # kind's scoreboard has XLA's.
+    up = _dense_case("sm90", forward, (2560, 9216), 12288, epilogue=grouped_cells.CONVERTED)
+    assert _route(up) == "mosaic", up.cell
+    for rows, epilogue, matrix, ratio in grouped_cells.EPILOGUED_GH200:
+        case = _dense_case("sm90", forward, matrix, rows, epilogue=epilogue)
+        winner = "mosaic" if ratio <= 1 else "xla"
+        assert (case.kind.epilogued, _route(case)) == (True, winner), (rows, matrix)
+    for generation_name, matrix, rows, route in (("sm90", (2560, 1024), 24576, "mosaic"),
+                                                ("sm90", (4096, 2560), 12288, "xla"),
+                                                ("sm100", (2560, 64), 24576, "xla")):
+        bare = _dense_case(generation_name, forward, matrix, rows)
+        untimed = _dense_case(generation_name, forward, matrix, rows, epilogue=grouped_cells.CONVERTED)
+        assert (_route(bare), _route(untimed), untimed.kind.epilogued) == (route, route, False), matrix
+
+
+def test_an_epilogued_receipt_agreeing_with_its_kind_resolves_to_its_kinds_cell():
+    """Each epilogued receipt whose winner is its kind's (XLA's, on sm90's dense forwards: the 4B's 2560 -> 64
+    converts past 12,288 tokens, its residual adds), elided from the declared cells as its kind's own route:
+    its case keyed by that receipt (its matrix and rows, epilogued) resolves to its kind's cell
+    (`GroupedCase.cell`), the receipt's winner, never a bare matrix cell's route, whatever its bare product's
+    cell holds."""
+    forward = grouped_cells.Made.FORWARD
+    kind = ("sm90", grouped_cells.Kind(dense=True, made=forward))
+    for rows, epilogue, matrix, ratio in grouped_cells.EPILOGUED_GH200:
+        if ratio > 1:
+            case = _dense_case("sm90", forward, matrix, rows, epilogue=epilogue)
+            assert (case.kind.matrix, case.kind.epilogued, case.cell) == (matrix, True, kind), case.kind

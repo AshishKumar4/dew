@@ -340,7 +340,8 @@ class Loop:
     partial sums are added where they lie, and their total is reduced once, after the loop (one reduce-scatter
     where each pass reduced its own); a vector's (a norm's scale, a bias), held replicated, is reduced each
     pass, as without it. The copy held whole over those axes throughout the loop, which the block's memory
-    must allow (an opt-in for a block that fits). The gradient is the same sum, summed in another order. It
+    must allow (an opt-in for a block that fits). A loop passing messages takes none (`looping.gatherable`).
+    The gradient is the same sum, summed in another order. It
     gathers the parameters as the step reads them: a run's narrow copies (`dew.training.narrow`), the compute
     dtype's, where it holds them, else the stored dtype, a quantized stored kernel's as it is stored. The
     decoder's own parameters the passes read (its step and reinjection norms) are gathered with the block's,
@@ -493,6 +494,10 @@ class Loop:
         if self.messages is not None and self.layers is not None and self.layers[0] == self.layers[1]:
             raise ValueError(f"a loop passing messages banks its block's summaries, and the block "
                              f"{self.layers} holds no layer")
+        if self.messages is not None and self.gathered:
+            raise ValueError("a loop passing messages takes no gathered copy: each merge's depth query is a "
+                             "product of two of its parameters alone, which a gathered copy cannot type "
+                             "(`looping.gatherable`)")
         if self.blocks is not None:
             self._check_blocks()
         if self.euler and (self.step_norm or self.reinject or self.implicit or self.messages is not None

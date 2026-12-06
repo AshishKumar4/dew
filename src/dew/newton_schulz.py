@@ -19,7 +19,7 @@ import numpy as np
 import optax
 
 from dew import _cache
-from dew.mesh import DATA_AXIS, DILOCO_AXIS, STAGE_AXIS
+from dew.mesh import DATA_AXIS, DILOCO_AXIS, STAGE_AXIS, spec_axes
 from dew.nn.precision import configured_precision, iteration_dtype
 
 Preconditioning = Literal["frobenius", "spectral", "aol", "schatten"]
@@ -74,6 +74,29 @@ _JOINED: contextvars.ContextVar[list[int] | None] = _cache.untraced(
     contextvars.ContextVar("dew_newton_schulz_joined", default=None))
 """Where a trace within `joining` notes the bytes a device's share of the stacks it joined, which a release
 could part, holds at most at once (`joining`)."""
+
+
+@contextlib.contextmanager
+def spread_on(placement) -> Iterator[None]:
+    """Within the block, `orthogonalized` spreads its updates as the mesh's links decide, `placement` the
+    tree of `NamedSharding`s its updates lie as (the native commit's gradient placement,
+    `dew.training.transaction.Transaction.placed`): where the replicas of a replica axis (`REPLICA_AXES`)
+    sit on hosts apart (`crosses_granules`) and no update lies over that axis, so every replica holds each
+    alike, each replica iterates every update alike, spread over its other axes, and no matrix crosses the
+    slow network; else every set spreads as without it. A two-host 9B's update would send each device about
+    half its replicas' matrices over the hosts' network, against the products a device's spread computes
+    twice (row 15427); within a host the exchange is the cheaper. None places nothing, as no block does."""
+    from dew.distributed.placement import crosses_granules
+
+    shardings = [sharding for sharding in jax.tree.leaves(placement)
+                 if isinstance(sharding, jax.sharding.NamedSharding)]
+    mesh = shardings[0].mesh if shardings else None
+    held = set().union(*(spec_axes(sharding.spec) for sharding in shardings))
+    apart = () if not isinstance(mesh, jax.sharding.Mesh) else tuple(
+        axis for axis in REPLICA_AXES
+        if axis in mesh.axis_names and axis not in held and crosses_granules(mesh, (axis,)))
+    with _cache.REPLICAS_APART(new_value=apart):
+        yield
 
 
 @contextlib.contextmanager
@@ -215,8 +238,14 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
     """`orthogonalized`'s iteration over the mesh's Auto axes but a pipeline's stages: each replica's matrices
     (`REPLICA_AXES`, as a stack's first axis lies over them) joined, padded and split across that replica's
     devices, every other axis, each device iterating its own share within a `jax.shard_map`, so the
-    iteration exchanges nothing and no matrix leaves its replica; a set whose stacks the replicas do not
-    divide spreads over every axis as one. Over a two-host pool's data 2 x fsdp 8, stacks joined and padded
+    iteration exchanges nothing and no matrix leaves its replica. A set whose stacks the replicas do not
+    divide, which every replica holds alike (a layer's own matrix, replicated over the data axis as fully
+    sharded data parallelism holds it), is spread over every device where the replicas share a host's links,
+    and where they sit on hosts apart (`spread_on`) is iterated whole by each replica, spread over its other
+    axes: no matrix moves across the hosts, whose replicas compute it alike, where the spread exchanged each
+    device's share across them (an all-gather within each fsdp group and an all-to-all and permutes between
+    the replicas, 4.8 MB a device of a 1.8 MB update over data 2 x fsdp 4, against 1.2 MB over fsdp 8;
+    row 15427). Over a two-host pool's data 2 x fsdp 8, stacks joined and padded
     across the replicas were replicated on every device of both hosts (XLA's involuntary full
     rematerialization of a 9B's [28, 512, 4096], 235 MB a device, 2026-12-02), and a narrow iteration's
     polynomial, mapped over the batch (`symmetric_polynomial`), gathered each step's Gram products across them
@@ -225,17 +254,31 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
     mesh = jax.sharding.get_abstract_mesh()
     axes = () if mesh.empty else tuple(axis for axis in mesh.auto_axes
                                        if mesh.shape[axis] > 1 and axis != STAGE_AXIS)
-    devices = math.prod(mesh.shape[axis] for axis in axes)
     outer = tuple(axis for axis in axes if axis in REPLICA_AXES)
+    replicas = math.prod(mesh.shape[axis] for axis in outer)
+    inner = tuple(axis for axis in axes if axis not in outer)
+    # The replica axes this trace spreads over whose replicas sit on hosts apart (`spread_on`): a replica axis
+    # a caller's `shard_map` made manual (DiLoCo's) is none of this trace's.
+    distant = set(_cache.REPLICAS_APART.value) & set(axes)
 
-    def iterated(mine: jax.Array, outer: tuple[str, ...]) -> jax.Array:
-        """`mine`, `[replicas, matrices, rows, columns]`, each of the replicas `outer` makes its matrices,
-        orthogonalized: each replica's padded and split across its own devices, the rest of `axes`."""
+    def placed(parts: Sequence[jax.Array]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """The replica axes `parts` lie over and the axes each replica's matrices spread over: where replicas
+        sit on hosts apart, which hold every update alike (`spread_on`), every axis but theirs, those
+        replicas computing it alike; else the replicas' own split where they divide every stack's first
+        axis, every axis where they do not."""
+        if distant:
+            return (), tuple(axis for axis in axes if axis not in distant)
+        lying = outer if all(not part.shape[0] % replicas for part in parts) else ()
+        return lying, inner if lying else axes
+
+    def iterated(mine: jax.Array, lying: tuple[str, ...], over: tuple[str, ...]) -> jax.Array:
+        """`mine`, `[replicas, matrices, rows, columns]`, each of the replicas `lying` makes its matrices
+        (one, every replica's alike, where `lying` is none), orthogonalized: each replica's padded and split
+        across the devices of the axes `over`."""
         if algorithm is not None and jnp.iscomplexobj(mine):
             raise ValueError(f"ns_precision={algorithm.name} states real products, which a complex update's "
                              f"Newton-Schulz cannot take: state none, so it multiplies in complex64")
-        inner = tuple(axis for axis in axes if axis not in outer)
-        within = math.prod(mesh.shape[axis] for axis in inner)
+        within = math.prod(mesh.shape[axis] for axis in over)
         work = ns_operands(mine.dtype, preconditioning, algorithm)
         count = mine.shape[1]
         padded = mine if not count % within else jnp.pad(mine, ((0, 0), (0, -count % within), (0, 0), (0, 0)))
@@ -249,7 +292,7 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
             return done.astype(mine.dtype).reshape(share.shape)
 
         if axes:
-            spec = jax.sharding.PartitionSpec(outer or None, inner or None)
+            spec = jax.sharding.PartitionSpec(lying or None, over or None)
             own = jax.shard_map(own, in_specs=spec, out_specs=spec, axis_names=set(axes), check_vma=False)
         done = own(shared).reshape(padded.shape)
         return done if padded is mine else done[:, :count]
@@ -263,31 +306,34 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
         stacks.append((heads, lambda done, back=back, apart=apart: back(apart(done))))
     done: list[jax.Array | None] = [None] * len(leaves)
     sets = spread_stacks([stack for stack, _ in stacks], group)
-    if not stated and (joined := _JOINED.get()) is not None and any(len(members) > 1 for members in sets):
-        joined.append(sum(joined_bytes([stacks[index][0] for index in members], devices,
-                                       ns_operands(stacks[members[0]][0].dtype, preconditioning, algorithm))
-                          for members in sets if len(members) > 1))
-    replicas = math.prod(mesh.shape[axis] for axis in outer)
+    joined = None if stated else _JOINED.get()
+    sizes: list[int] = []
     for members in sets:
         parts = [stacks[index][0] for index in members]
-        kept = outer if all(not part.shape[0] % replicas for part in parts) else ()
-        apart = math.prod(mesh.shape[axis] for axis in kept)
+        lying, over = placed(parts)
+        if joined is not None and len(members) > 1:
+            # A joined set's share a device of the devices it spreads over: its replicas' and theirs.
+            sizes.append(joined_bytes(parts, math.prod(mesh.shape[axis] for axis in (*lying, *over)),
+                                      ns_operands(parts[0].dtype, preconditioning, algorithm)))
+        apart = math.prod(mesh.shape[axis] for axis in lying)
         starts = np.cumsum([0, *(part.shape[0] // apart for part in parts)])
         if apart == 1:
             # One replica's stacks joined along their first axis, as a stack of layers is read row by row
             # (a stage-local run's update, `dew.training.stages`), and cut back along it.
             whole = parts[0] if len(parts) == 1 else jnp.concatenate(parts)
-            orthogonal = iterated(whole.reshape(1, *whole.shape), kept).reshape(whole.shape)
+            orthogonal = iterated(whole.reshape(1, *whole.shape), lying, over).reshape(whole.shape)
             taken = [orthogonal[start:end] for start, end in itertools.pairwise(starts)]
         else:
             # Each replica's own matrices joined beside each other (`[replicas, matrices]`), so the join
             # moves none across replicas.
             mine = [part.reshape(apart, -1, *part.shape[1:]) for part in parts]
-            orthogonal = iterated(jnp.concatenate(mine, axis=1), kept)
+            orthogonal = iterated(jnp.concatenate(mine, axis=1), lying, over)
             taken = [orthogonal[:, start:end].reshape(part.shape)
                      for part, start, end in zip(parts, starts[:-1], starts[1:], strict=True)]
         for index, matrices in zip(members, taken, strict=True):
             done[index] = stacks[index][1](matrices)
+    if joined is not None and sizes:
+        joined.append(sum(sizes))
     return jax.tree.unflatten(structure, done)
 
 

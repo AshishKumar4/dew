@@ -91,6 +91,7 @@ if TYPE_CHECKING:
     from dew.interop.releases import ReleasePlan
     from dew.nn.autoencoders import AutoEncoder
     from dew.nn.backbones.decoder_stack import DecoderBank
+    from dew.nn.protocols import LoopGathering
     from dew.sampling.guidance import Guidance
     from dew.state import TrainState
 
@@ -2076,6 +2077,15 @@ class Objective(ABC, Generic[Loss, Effects]):
     def recorded_model(self) -> nn.Module:
         """The model a saved step's record names (`inference_record`): the objective's own."""
         return self.model
+
+    def looped(self, variables: Variables) -> tuple[LoopGathering, Variables] | None:
+        """The decoder whose one-block loop this objective's step runs, as the step runs it (every pass
+        leaving through the coda where the loss scores each pass's exit, `dew.objectives.passes.exiting`),
+        and its own variables cut from `variables`, the objective's tree whatever its leaves (arrays, their
+        shardings or shapes): what a plan prices the loop's gathered passes by (`dew.training.plan`,
+        `LoopGathering`). None where the step runs no one-block loop, as an objective over none says here."""
+        del variables
+        return None
 
     def run_tokenizer(self) -> Tokenizer | None:
         """The tokenizer the objective's task encodes text with (its processor's), which a checkpoint holds

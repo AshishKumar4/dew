@@ -128,9 +128,10 @@ FORMS = {"chunked": (normalised_chunked, torch_chunked), "portable": (normalised
 math it runs where no kernel takes it (at the upstream's chunk of 64), and the recurrent rule."""
 
 
-PACKED_RULE_SEEDS = {(1, False): 32, (1, True): 128, (8, False): 16, (8, True): 128}
-"""Declared seeds for check 1, sized by `seeds_for` on armada, 2026-10-20: the separate documents'
-chunked rule against the float64 recurrence, for each decay width and strength."""
+PACKED_RULE_SEEDS = {(1, False): 8, (1, True): 8, (8, False): 8, (8, True): 8}
+"""Declared seeds for check 1, sized by `seeds_for` (DEW_CHECK1_QUALIFY on armada at 77138132fd: 8 at
+each, where 2026-10-20's sizing gave 32, 128, 16 and 128): the separate documents' chunked rule against
+the float64 recurrence, for each decay width and strength."""
 
 
 @pytest.mark.parametrize("strong", [False, True], ids=["drawn decay", "strong decay"])

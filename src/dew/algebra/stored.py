@@ -49,6 +49,7 @@ import hashlib
 import importlib.metadata
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -250,17 +251,24 @@ def entry(path: str | os.PathLike) -> bool:
     return True
 
 
-def _record(name: str, text: bytes) -> dict:
+def _record(name: str, text: bytes, layout: int = FORMAT) -> dict:
     """The record an entry `name` of `text` holds, its digest checked before its body is parsed (`_summed`: a
-    text not its own is never read) and its format this one's; `ValueError` otherwise (`RecursionError`
+    text not its own is never read) and its format `layout`; `ValueError` otherwise (`RecursionError`
     where a body of its own nests past Python's depth)."""
     summed, _, body = text.decode().partition("\n")
     if summed != _summed(name, body):
         raise ValueError("an entry whose digest is not its own")
     record = json.loads(body)
-    if not isinstance(record, dict) or record.get("format") != FORMAT:
+    if not isinstance(record, dict) or record.get("format") != layout:
         raise ValueError("an entry of another layout")
     return record
+
+
+def _framed(name: str, record: Mapping) -> str:
+    """`record` as the text of the entry `name`: its body's digest (`_summed`), then its body, as `_record`
+    reads it."""
+    body = json.dumps(record, sort_keys=True)
+    return f"{_summed(name, body)}\n{body}"
 
 
 def _summed(name: str, body: str) -> str:
@@ -314,11 +322,57 @@ def encoded_parameter(primitive: Primitive, params: Mapping) -> list:
 def written(name: str, record: Mapping) -> None:
     """`record` written as the entry `name` in Dew's cache; `Unstated` where Dew's cache is the read-only
     store, `OSError` where it cannot be written."""
-    body = json.dumps(record, sort_keys=True)
+    text = _framed(name, record)
     if _one_directory(directory(), shipped()):
         raise Unstated("Dew's cache is the read-only store (`DEW_DERIVATIONS`), never written")
     os.makedirs(directory(), exist_ok=True)
-    _files.write_atomically(os.path.join(directory(), f"{name}.json"), f"{_summed(name, body)}\n{body}")
+    _files.write_atomically(os.path.join(directory(), f"{name}.json"), text)
+
+
+VERDICTS = "verdicts"
+"""The oracle's verdicts' directory within the store's (`directory`): each an integer program's solution
+(`dew.algebra.extract._Program._least`), named by the program and its solver's identity."""
+
+VERDICT_FORMAT = 1
+"""The layout of a verdict's record (`keep_verdict`): its optimum and each variable's value."""
+
+
+def verdict(name: str, width: int) -> tuple[float, np.ndarray] | None:
+    """The oracle's verdict `name` as `keep_verdict` wrote it, its optimum and its `width` variables' values;
+    None where none is held, its text is not its own (`_record`) or its record is of another layout or
+    width."""
+    path = _verdict_path(name)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as file:
+            record = _record(name, file.read(), VERDICT_FORMAT)
+        optimum, chosen = float(record["optimum"]), np.asarray(record["chosen"], float)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+        _log.debug("the oracle's verdict %s not read: %s", name, error)
+        return None
+    if chosen.shape != (width,) or not math.isfinite(optimum):
+        _log.debug("the oracle's verdict %s is of another program's width or holds no finite optimum", name)
+        return None
+    return optimum, chosen
+
+
+def keep_verdict(name: str, optimum: float, chosen: np.ndarray) -> None:
+    """The oracle's verdict `name`, `optimum` at `chosen`, written where the store is written (`written`);
+    none where it is the read-only store or cannot be written, the program solved again where next asked."""
+    try:
+        if _one_directory(directory(), shipped()):
+            return
+        path = _verdict_path(name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _files.write_atomically(path, _framed(name, {"format": VERDICT_FORMAT, "optimum": float(optimum),
+                                                     "chosen": np.asarray(chosen, float).tolist()}))
+    except OSError as error:
+        _log.debug("the oracle's verdict %s not kept: %s", name, error)
+
+
+def _verdict_path(name: str) -> str:
+    return os.path.join(directory(), VERDICTS, f"{name}.json")
 
 
 def _appended(region: terms.Region, literals_from: int, shapes_from: int) -> None:
