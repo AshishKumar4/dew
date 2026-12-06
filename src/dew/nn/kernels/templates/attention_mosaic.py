@@ -2005,7 +2005,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         (`_cheaper`): each launch at its own residency, where one stage count cost the dQ launch its second
         program for the dK/dV launch's depth (an A100's width 256: 102,416 bytes at two stages, 69,648 at
         one); None where none does."""
-        launches = () if config.fused or config.dkv_stages else self._launch_models(ba, config, target)
+        budgeted = bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers
+        launches = self._launch_models(ba, config, target) if budgeted and not (
+            config.fused or config.dkv_stages) else ()
         for stages in range(config.stages - 1, 0, -1) if launches else ():
             candidate = dataclasses.replace(config, stages=stages, dkv_stages=config.stages)
             if (self.takes(ba, candidate, target)
@@ -2080,13 +2082,17 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
+            issued = getattr(target.architecture.multiprocessor, "issue_interval", None) is not None
             latency = cost.step_latency(target, device=False)
             total = 0.0
             for kernel, launched in found:
                 work = launched.work
                 dq = assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(DQ_KERNEL)
+                # Its programs' warps hiding each other's issue intervals (`emission.warps_of`), so a launch's
+                # second resident program is priced where it hides the first's waits.
                 total += cost.launch_seconds(work, emission.launch_programs(kernel), target,
-                                             resident=emission.resident_at(kernel, residency[dq], target))
+                                             resident=emission.resident_at(kernel, residency[dq], target),
+                                             warps=launched.warps if issued else 0.0)
                 unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total
