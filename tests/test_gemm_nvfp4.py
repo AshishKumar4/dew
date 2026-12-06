@@ -1422,11 +1422,11 @@ DENSE_BANDS = (
     ((1.0, 1.0, -1.0), None, (2.0 ** -85, 2.0 ** -126, 2.0 ** -126, 2.0 ** 126), (2.0 ** 33, np.inf)),
 )
 """The dense rescue's products each kept through its band (`factored`'s), at a tensor scale of 2**118 (a
-factor of 2**126): a case's codes at one depth in three columns (the third's block scale its own where given),
-a +1 at the next depth in a fourth, the four columns' cotangents, and the gradient at the two depths. A
-cancelling pair of 2**130 beside 2**101 (2**100s and 2**79 at a tensor scale of 2**22); 2**-8 of 2**-126
-beside cancelling 2**244s, the fourth past fp32's largest; 2**9 of 2**-99 through an entry of 2**-18 (a code of
-0.5 at a block scale of 2**-9) beside cancelling 2**244s; and 2**33 of 2**-85 beside cancelling 2**-126s
+factor of 2**126): a case's codes at one depth in three columns (the third's block scale its own where
+given), a +1 at the next depth in a fourth, the four columns' cotangents, and the gradient at the two depths.
+A cancelling pair of 2**130 beside 2**101 (2**100s and 2**79 at a tensor scale of 2**22); 2**-8 of 2**-126
+beside cancelling 2**244s, the fourth past fp32's largest; 2**9 of 2**-99 through an entry of 2**-18 (a code
+of 0.5 at a block scale of 2**-9) beside cancelling 2**244s; and 2**33 of 2**-85 beside cancelling 2**-126s
 (row 1464)."""
 
 
@@ -1435,14 +1435,14 @@ def test_an_nvfp4_products_dense_rescue_holds_each_case_in_its_own_row():
     """An NVFP4 product's input gradient past fp32's largest, its rescue's cases (`factored`'s range-safe
     transpose, rows 1464, 12403) side by side in one matrix at a tensor scale of 2**118, each its own
     cotangent row, columns and depths (the rescue decides and grids each row, and keeps each coordinate the
-    plain transpose holds, alone): row 0, codes +1, -1, +1 under 2**10, 2**10 and 2**-116 (2**126, 2**126 and 1
-    at a tensor scale of 4) reads 4, beside a NaN block scale whose coordinates are IEEE's NaN in every row;
-    row 1, +1 and -1 under 2**12s (2**20s at 2**110), each product past fp32's largest, reads 0, not inf - inf;
-    rows 2 to 5, `DENSE_BANDS`; row 6, an infinite cotangent's entries IEEE's (inf through its +1 code, NaN
-    through every 0 one) beside 2**244; row 7, a subnormal cotangent's product, 2**-149 times the factor through
-    a 2**-8 entry, 2**-31, read from its bits where a process flushes subnormal operands, beside 2**244. Apart,
-    a cotangent of 3 * 2**126 at a factor of 3 (a tensor scale of 3/256) against a +1 code reads 9 * 2**118,
-    its product with the factor's significand moved, not overflowed."""
+    plain transpose holds, alone): row 0, codes +1, -1, +1 under 2**10, 2**10 and 2**-116 (2**126, 2**126
+    and 1 at a tensor scale of 4) reads 4, beside a NaN block scale whose coordinates are IEEE's NaN in every
+    row; row 1, +1 and -1 under 2**12s (2**20s at 2**110), each product past fp32's largest, reads 0, not
+    inf - inf; rows 2 to 5, `DENSE_BANDS`; row 6, an infinite cotangent's entries IEEE's (inf through its +1
+    code, NaN through every 0 one) beside 2**244; row 7, a subnormal cotangent's product, 2**-149 times the
+    factor through a 2**-8 entry, 2**-31, read from its bits where a process flushes subnormal operands,
+    beside 2**244. Apart, a cotangent of 3 * 2**126 at a factor of 3 (a tensor scale of 3/256) against a +1
+    code reads 9 * 2**118, its product with the factor's significand moved, not overflowed."""
     depth, width = 256, 32
     codes = np.zeros((depth, width), np.float32)
     blocks = np.ones((depth // 16, width), np.float32)
@@ -1494,17 +1494,17 @@ GATHERED_RESCUED = (
      ((0, ((0, 2.0 ** 57),)), (1, ((0, 2.0 ** 56),)), (2, ((0, 2.0 ** 17),)), (3, ((1, 2.0 ** 126),))),
      ((0, 2.0 ** 125), (1, np.inf))),
 )
-"""The gathered rescue's cases (`factored`'s range-safe transpose, row 1464), each one token's: the routes it
-runs through (the CPU's own decoded route, `cpu`, or each kernel on an H100, interpreted), its experts (their
-codes and block scales by depth and column, and tensor scale), its routes (each its expert, of the case's, and
-its cotangent by column) and its gradient by depth. One route cancelling 2**100s at 2**110 beside a second's
-2**-30 at 2**-8: 2**-38. The same cancelling route beside two routes of 256 and -255.5 through a 2**-8 value:
-2**-9, summed before it rounds. Two routes far apart, one cancelling at 2**240, the other's products peaking at
-2**97 and giving depth 0 2**-28, each summed exactly. One route cancelling at 2**252 beside a third product,
-2**-126 times its factor, on the same depth: each band pulled back apart, the third's 2**-8. Four routes at a
-factor of 2**126: 2**165 just above a band's seam (2**183 through 2**-18), -2**165 just below it (2**182
-through -2**-17), 2**125 below it too and 2**244 at depth 1: 2**125, every band's routes summed exactly before
-one rounding, not each band rounded apart."""
+"""The gathered rescue's cases (`factored`'s range-safe transpose, row 1464), each one token's: the routes
+it runs through (the CPU's own decoded route, `cpu`, or each kernel on an H100, interpreted), its experts
+(their codes and block scales by depth and column, and tensor scale), its routes (each its expert, of the
+case's, and its cotangent by column) and its gradient by depth. One route cancelling 2**100s at 2**110
+beside a second's 2**-30 at 2**-8: 2**-38. The same cancelling route beside two routes of 256 and -255.5
+through a 2**-8 value: 2**-9, summed before it rounds. Two routes far apart, one cancelling at 2**240, the
+other's products peaking at 2**97 and giving depth 0 2**-28, each summed exactly. One route cancelling at
+2**252 beside a third product, 2**-126 times its factor, on the same depth: each band pulled back apart, the
+third's 2**-8. Four routes at a factor of 2**126: 2**165 just above a band's seam (2**183 through 2**-18),
+-2**165 just below it (2**182 through -2**-17), 2**125 below it too and 2**244 at depth 1: 2**125, every
+band's routes summed exactly before one rounding, not each band rounded apart."""
 
 
 def _gathered_cases(cases, depth: int, width: int):
