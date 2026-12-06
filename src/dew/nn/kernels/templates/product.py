@@ -19,6 +19,7 @@ from dew.nn import programs
 from dew.nn.float_bits import widened_exactly
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates.product_modes import eight, half
+from dew.nn.nested import nested
 from dew.nn.precision import accumulated, exact_products, float64_sum, products_dtype
 from dew.nn.precision_values import asks_default_precision
 
@@ -153,7 +154,7 @@ depth, 8 of TF32's and 32 of FP8's, at every generation the families issue (wgmm
 k)."""
 
 
-@jax.jit
+@nested
 def stepped_sum(lhs: jax.Array, rhs: jax.Array, acc: jax.Array | None = None) -> jax.Array:
     """`acc + lhs @ rhs` (`[M, K]` by `[K, N]`, fp32; `lhs @ rhs` where `acc` is None) as a tensor core's
     instructions sum it, the product an interpreted launch's register families issue in their place
@@ -163,9 +164,10 @@ def stepped_sum(lhs: jax.Array, rhs: jax.Array, acc: jax.Array | None = None) ->
     XLA:CPU's dot sums in an order it chooses by shape, instruction set and flags: the recurrence template's
     initial memory's gradient, its products' sums over a chunk's tokens, read 2.32 times the portable math's
     distance from float64 under XLA's own dot (`import dew`'s policy, JAX 0.12.1.post6) and 1.41 times under
-    YNNPACK's, 0.93 times so stated (scratch jsf10-probe3, the pin's last red). One program a shape, traced
-    and lowered once, not inline at every product of an interpreted kernel (about 1,700 of an sm80 backward's
-    18k equations); it reads no context, so its jit keys hold every fact its sum depends on."""
+    YNNPACK's, 0.93 times so stated (scratch jsf10-probe3, the pin's last red). A nested program
+    (`dew.nn.nested.nested`): within a staged kernel one program a shape, traced and lowered once, not inline
+    at every product of an interpreted kernel (about 1,700 of an sm80 backward's 18k equations); it reads no
+    context, so its jit keys hold every fact its sum depends on."""
     rows, depth = lhs.shape
     step = STEP_BYTES // max(jnp.dtype(lhs.dtype).itemsize, jnp.dtype(rhs.dtype).itemsize)
     steps = -(-depth // step)
