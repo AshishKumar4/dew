@@ -94,6 +94,13 @@ class Temperatures:
         """
         return self._held(self.buckets.get(_bucket(kind, count), self.types.get(kind, self.default)))
 
+    def table(self, kinds: Sequence[str], options: int) -> np.ndarray:
+        """Each temperature as `of` gives it, `[len(kinds), options + 1]`: row `k` a question of type
+        `kinds[k]` (a laid-out row's numbering of them, `dew.decision.questions.KINDS`), column `c` one of
+        `c` options, so a pass reads its questions' temperatures off their types and option counts."""
+        return np.asarray([[self.of(kind, count) for count in range(options + 1)] for kind in kinds],
+                          np.float32)
+
     def applied(self) -> "Temperatures":
         """Return these temperatures as `of` applies them, each held within [`lowest`, `highest`].
 

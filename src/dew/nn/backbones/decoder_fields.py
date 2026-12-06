@@ -154,6 +154,20 @@ def _ngpt(model: CausalTransformer, kinds: Mapping[str, ResolvedKind]):
             raise ValueError(f"nGPT's gains and unit norms are the attention's and the dense gated "
                              f"feed-forward's; {layer_type!r} runs {mixer!r}")
 
+def early_exits_refused(model: CausalTransformer) -> str | None:
+    """Why no pass of `model`'s loop before its last leaves a state its head reads (an exit, `Loop.exits`),
+    None where each may: under attention residuals a loop passing messages carries the depth state, which
+    only the last pass collapses through the output site. The one statement of it: the decoder refuses an
+    exiting loop by it (`_messaged_blocks`), and a call's own stop, which hands on a pass's exit
+    (`looping.RowStop`), as well."""
+    loop = model.loop
+    if loop is None or loop.messages is None or model.attention_residuals is None:
+        return None
+    return ("under attention residuals a pass's state is the depth state, which only the last pass "
+            "collapses through the output site: a loop passing messages over them exits at its last pass "
+            "alone (no exit gate, exits or row stop)")
+
+
 def _messaged_blocks(model: CausalTransformer, messages: CrossPass) -> None:
     """Refuse a loop passing messages (`Loop.messages`) where its blocks' summaries are not one stream's:
     hyper-connections and AltUp carry several, a normed residual makes each sublayer's normed input the
@@ -167,10 +181,8 @@ def _messaged_blocks(model: CausalTransformer, messages: CrossPass) -> None:
                          "and AltUp carry several, and a normed residual makes the normed input the stream")
     residuals, loop = model.attention_residuals, model.loop
     assert loop is not None
-    if residuals is not None and loop.exiting:
-        raise ValueError("under attention residuals a pass's state is the depth state, which only the last "
-                         "pass collapses through the output site: a loop passing messages over them exits at "
-                         "its last pass alone (no exit gate or exits)")
+    if loop.exiting and (refused := early_exits_refused(model)) is not None:
+        raise ValueError(refused)
     first, _ = loop.span(model.num_layers)
     if residuals is not None and (first % residuals.block_size
                                   or messages.block_size != residuals.block_size):
