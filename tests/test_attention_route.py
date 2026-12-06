@@ -67,8 +67,7 @@ the fewest, doubling from `FEWEST_SEEDS`, that resolve the factor)."""
 WIDE_SEEDS = {6: 64, 8: 8}
 """The partly split and gathered key heads' sites' draws by their key heads, sized by `seeds_for` paired,
 the split run against each arm it is compared with (the shares on one device and the reference path): 16
-and 64 over six key heads, 8 and 8 over eight either way (ET-WIDESEEDS, row 2195: at 512 each site took
-117 to 120 s of a CPU task)."""
+and 64 over six key heads, 8 and 8 over eight either way (at 512 each site took minutes of a CPU task)."""
 
 
 CASES = {
@@ -940,7 +939,7 @@ def test_a_step_over_a_key_cache_takes_cudnn_where_it_measured_more_than_15_perc
     """A bf16 step over a full key cache (a query a row over key lengths, 32 query heads over 8), as an A100,
     an H100 and an RTX PRO 6000 serve it by default: cuDNN's whole call infers at each cell where it measured
     more than 15% faster than the default route (`attention_kernels._CACHE_CELLS`: one and eight rows over
-    4096 keys, one row over 32768, widths 64 and 128; M-NA-119b, M-NA-38), the template within 15% of it
+    4096 keys, one row over 32768, widths 64 and 128), the template within 15% of it
     (eight rows over 32768, an H100's at width 64 apart) and at a cell none timed (2048 keys, fp16),
     row 15442. A cross-attention of the grouped step's own shape, four queries of 8 heads over 8
     without key lengths, is no step over a cache: the template (row 15679)."""
@@ -973,8 +972,8 @@ def test_a_step_over_a_key_cache_takes_cudnn_where_it_measured_more_than_15_perc
 
 def test_a_b200_takes_cudnn_at_the_calls_it_timed_and_the_template_beside_them():
     """A bf16 causal call on a B200 takes cuDNN at a shape its receipts timed (`attention_kernels._B200`):
-    ET-GRID2-b200's 8 x 2048 at 16/4 d128, ET-CUDNNROWS-b200's Qwen3.5-4B 2 x 4096 at 16/4 d256, and
-    ET-PACKED-b200's packed documents over 12288 tokens a row at one row and four. Beside them, each axis
+    its grid's 8 x 2048 at 16/4 d128, its model call Qwen3.5-4B's 2 x 4096 at 16/4 d256, and its packed
+    documents over 12288 tokens a row at one row and four. Beside them, each axis
     within the timed ranges but at a shape none timed, the template: 2 x 2048 at 8/2 d64, three rows of 257
     queries over 513 keys, the packed call at two rows, and the timed packed shape over another sequence's
     documents aligned to their last keys (`CrossDocuments`), which cuDNN takes as their mask, not its packed

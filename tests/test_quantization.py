@@ -944,7 +944,7 @@ def _whole_product_kernels() -> set[str]:
 @pytest.mark.parametrize("target", ["sm100", "sm90"])
 def test_an_int8_attention_blocks_auto_attention_is_its_rules_where_a_cell_declares_a_fused_kernel(target):
     """A causal bf16 attention block of 32 query heads over 8, 64 wide, over 1024 tokens at rows each device's
-    receipts timed (`attention_kernels.MEASURED`: 16 on a B200, ET-GRID2-b200's; 4 on an H100, M-NA-44's),
+    receipts timed (`attention_kernels.MEASURED`: 16 on a B200, 4 on an H100),
     its attention 'auto', traced for a B200 and an H100: plain, its attention runs the kernel its call's cell
     declares (`attention_kernels.DECLARED`, a fused kernel of whole products on both today); under Qwix's
     int8 rule (`Quantization`), which owns its products (`attention_quantized.owner`), no kernel forming its
