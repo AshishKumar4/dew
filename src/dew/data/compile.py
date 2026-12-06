@@ -1677,11 +1677,7 @@ def _compile_phases(
     stages = () if tokens or per_share else phase_stages(
         batches, (0, *(end for _, end in staged[:-1] if end is not None)))
     # A read of phases each on its own stream states its own (`StepPhases.stages`).
-    # Whether each phase's batch or device steps differ from the one before's, as an earlier Dew staged
-    # phases by (`PhaseStaging.earlier`).
-    devices = [DeviceStep.identity_of(loaded.device) for loaded, _ in built]
-    changed = (True, *(batches[index] != batches[index - 1] or devices[index] != devices[index - 1]
-                       for index in range(1, len(built))))
+    changed = _changed(batches, [loaded for loaded, _ in built])
 
     def training(partition: DataPartition) -> Iterator[Batch]:
         # Refused before its first batch where a phase begins inside an update (`PhaseStaging.aligned`).
@@ -1816,6 +1812,14 @@ def _own_streams(source: Phases, first: _Staged, shared: Sequence[Mapping[str, s
             phase = dataclasses.replace(phase, build=dataclasses.replace(phase.build, grouped=grouped))
         staged.append((phase, until))
     return staged
+
+
+def _changed(batches: Sequence[int], loaders: Sequence[Loader]) -> tuple[bool, ...]:
+    """Whether each phase's batch or device steps (`loaders`' own) differ from the one before's, the first's
+    True: where an earlier Dew began a stage of a read in one global order (`PhaseStaging.earlier`)."""
+    devices = [DeviceStep.identity_of(loader.device) for loader in loaders]
+    return (True, *(batches[index] != batches[index - 1] or devices[index] != devices[index - 1]
+                    for index in range(1, len(loaders))))
 
 
 def _stamped(staged: _Staged, members: Mapping[str, str]) -> _Staged:
