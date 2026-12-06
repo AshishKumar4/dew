@@ -811,3 +811,31 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its
     assert DecisionRunConfig.load(str(tmp_path / "runs" / "unlooped")).loop == REMOVED
     unlooped = Pretrained.load(str(tmp_path / "runs" / "unlooped"))
     assert unlooped.model.loop is None and unlooped.export()
+
+
+def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, monkeypatch):
+    """A run that trained an adapter over a looped backbone starts another that removes the loop (REMOVED) and
+    names no adapter of its own: its base stays frozen, the loop's θ dropped from it, and one step trains as
+    many factors as the adapter it starts from, its base's every leaf as loaded (train 1654's review: the
+    removal merged the frozen base into what trains)."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    from dew.config import REMOVED
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    first = dataclasses.replace(decision(tmp_path, drawn=False), loop=Loop(2, implicit=True, step_norm=False),
+                                calibrate=False)
+    adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
+                         lora=LoRA(rank=2, modules=("q_proj",)))
+    plain = DecisionRunConfig.cli(["--pretrained", str(tmp_path / "runs" / "adapted"),
+                                   "--source.step", "latest"], default=dataclasses.replace(first, loop=REMOVED))
+    unlooped, _ = trained(plain, tmp_path, "unlooped")
+    assert FROZEN in adapter.variables and FROZEN in unlooped.variables
+    assert not any("loop_theta" in jax.tree_util.keystr(path)
+                   for path, _ in jax.tree_util.tree_leaves_with_path(unlooped.variables))
+    factors = sum(leaf.size for leaf in jax.tree.leaves(adapter.variables["params"]))
+    assert 0 < sum(leaf.size for leaf in jax.tree.leaves(unlooped.variables["params"])) == factors
+    base = {path: leaf for path, leaf in flatten_dict(dict(adapter.variables[FROZEN])).items()
+            if "loop_theta" not in path}
+    leaves_alike(unlooped.variables[FROZEN], unflatten_dict(base))

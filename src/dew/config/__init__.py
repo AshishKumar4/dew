@@ -2134,7 +2134,7 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
     kept where the model without its loop declares it. Refused for a model that runs no loop."""
     from flax.traverse_util import flatten_dict, unflatten_dict
 
-    from dew.batch import thaw
+    from dew.batch import FROZEN, thaw
     from dew.interop.drawn import initialized
     from dew.nn.protocols import Looping
 
@@ -2148,14 +2148,22 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
 
     kept_paths = declared(model)
     loops_alone = declared(start.model) - kept_paths
-    variables = dict(thaw(start.variables))
-    params = flatten_dict(dict(variables.get("params", {})))
-    kept = unflatten_dict({path: leaf for path, leaf in params.items() if path not in loops_alone})
+
+    def without_loops(collection) -> dict:
+        flat = flatten_dict(dict(collection))
+        return unflatten_dict({path: leaf for path, leaf in flat.items() if path not in loops_alone})
+
+    # The trained and the frozen parameters each kept apart as loaded (`dew.batch.freeze`: an adapter's
+    # factors under `params`, its base under `FROZEN`), the loop's own dropped from either: merged, a
+    # checkpoint's frozen base would train whole (train 1654's review). A packed group's frozen flags as
+    # they are.
+    variables = {name: without_loops(collection) if name in ("params", FROZEN) else collection
+                 for name, collection in start.variables.items()}
     # What was drawn fresh, by its path under `params`, kept where the model without its loop declares it.
     named = {"/".join(path) for path in kept_paths}
     fresh = tuple(name for name in start.fresh
                   if name in named or any(path.startswith(f"{name}/") for path in named))
-    return dataclasses.replace(start, model=model, variables={**variables, "params": kept}, fresh=fresh)
+    return dataclasses.replace(start, model=model, variables=variables, fresh=fresh)
 
 
 def _theta_rows(variables, passes: int):
