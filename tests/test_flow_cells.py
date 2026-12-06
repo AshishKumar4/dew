@@ -54,6 +54,26 @@ def test_a_cell_compiling_at_its_run_names_its_arms_compiled_at_run_not_unprepar
     assert [(name, len(reasons)) for name, reasons in records[None].items()] == [(UNPREPARED, 1)]
 
 
+def test_a_second_site_of_one_label_fails_its_prepare_never_passing_on_its_zeros(tmp_path):
+    """A prepare meeting a second check-1 site of a label its store compiled (`SiteCollision`) is a red, never
+    a check of its zeros passed for its run to judge (`CompiledTruths.judged_its_zeros`, tests/conftest.py's
+    `judged_on_zeros`): its run would read the first site's programs as the second's truths. Both sites
+    finished their prepare's bookkeeping (each label tried and done once), which alone would pass it."""
+    import jax
+    import numpy as np
+    from truths_ahead import SiteCollision, compiled_truths, named
+
+    inputs = np.ones(3, np.float32)
+    programs = {named("truth", inputs): (lambda x: x * 2, [jax.ShapeDtypeStruct((3,), np.float32)])}
+    held = {name: {"constants": []} for name in programs}
+    with compiled_truths(tmp_path / "store", prepare=True, stamp="a") as store:
+        with store.preparing("a site"):
+            store.compile_site("a site", programs, held)
+        with pytest.raises(SiteCollision) as collision, store.preparing("a site"):
+            store.compile_site("a site", programs, held)
+        assert not store.judged_its_zeros(collision.value)
+
+
 def test_a_native_mma_sync_fused_backward_is_prepared_only_where_its_copies_lower(tmp_path, monkeypatch):
     """The actual retained 32×32 sm80 cell, not a surrogate: its GPU-only fault stays in the covering,
     its A100 prepare can enter the check, and Hopper never asks to compile that instruction-family pin."""
