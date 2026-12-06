@@ -533,7 +533,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
     model = local + 2 * chunk * width * value_width
     staging = _normed_staging(normed, pair, bv, value_width, staging)
     swizzle = None if call.per_key else _output_swizzle(call, bv, staging, landing, normed=normed)
-    keys = None if swizzle is None else {f"keys{p}": swizzle for p in range(call.given.parts)}
+    keys = None if swizzle is None else call.given.parted("keys").swizzled(swizzle)
     # Its kernel named `recurrence_output` as the profiles and the gate know it (`launch_kernel` names a
     # launch for the function its program is defined in, here `output_launch`).
     inputs = (q, k if scores is None else scores, h, corrected, *prefixes, taken)

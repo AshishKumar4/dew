@@ -256,7 +256,7 @@ class Operand:
     """A launch's operand in global memory, `[parts * rows, columns]`: its parts (`product.formed`) stacked
     `rows` apart, each `[rows, columns]`, and `dtype` its value's (fp32 where three parts). `stacked`: its
     parts stream as one, a tile of them stacked and one full and one consumed barrier a stage over a copy a
-    part (`stacks_parts`, `stream_blocks`), where its family's rings load pieces."""
+    part, where its family copies a step's block in pieces (`Transport.copies_in_pieces`, `parted`)."""
 
     rows: int
     parts: int
@@ -268,11 +268,16 @@ class Operand:
         """The dtype its parts are stored in."""
         return jnp.dtype(jnp.bfloat16 if self.parts > 1 else self.dtype)
 
+    def parted(self, name: str) -> rings.Parted:
+        """Its parts as streams under `name` (`rings.Parted`): their names, blocks, views, a step's tiles and
+        swizzles."""
+        return rings.Parted(name, self.parts, self.stacked)
+
     def views(self, ref, row, rows: int, column, columns: int) -> "PartViews":
         """Its parts' views `[rows, columns]` from `row` and `column`, marked as it streams them
         (`PartViews`)."""
         return PartViews((ref.at[pl.ds(p * self.rows + row, rows), pl.ds(column, columns)]
-                          for p in range(self.parts)), self.stacked and self.parts > 1)
+                          for p in range(self.parts)), self.stacked)
 
     def vectors(self, ref, row, column, columns: int) -> list:
         """Its parts' views of row `row`, `[columns]` from `column`."""
@@ -544,7 +549,7 @@ class Call:
         """A value its chunks' boundaries pass, `rows` of them: in `LIMBS` bf16 limbs where they pass so
         (`limbed`), else as `held`."""
         if self.limbed:
-            return Operand(rows, LIMBS, jnp.dtype(jnp.float32), stacked=stacks_parts(self.family))
+            return Operand(rows, LIMBS, jnp.dtype(jnp.float32), stacked=self.family.copies_in_pieces)
         return dataclasses.replace(self.held, rows=rows)
 
     @property
@@ -611,8 +616,8 @@ class Call:
 
 
 class PartViews(list):
-    """An operand's parts' views (`Operand.views`), a list of them, and whether they stream as one stacked
-    tile (`Operand.stacked`), which `stream_views` reads."""
+    """An operand's parts' views (`Operand.views`), a list of them, and whether its parts stream stacked
+    (`Operand.stacked`), which `stream_views` reads."""
 
     def __init__(self, views, stacked: bool):
         super().__init__(views)
@@ -621,7 +626,7 @@ class PartViews(list):
 
 class Block(tuple):
     """A stream's block `(shape, dtype)` as `Family.streams` takes it, and the copies a step's tile arrives
-    in (`rings.Pieces`: an operand's stacked parts, `stream_blocks`), which `shared_allocation` passes on."""
+    in (`rings.Parted.copies`: an operand's stacked parts), which `shared_allocation` passes on."""
 
     copies: int
 
@@ -631,40 +636,15 @@ class Block(tuple):
         return block
 
 
-def stacks_parts(family) -> bool:
-    """Whether `family`'s rings load an operand's parts as one stream (`Operand.stacked`): a TMA ring's,
-    which takes a step's tile in pieces, one copy a part on one full barrier (`rings.Pieces`, as an fp32
-    attention call's keys); not an A100's cp.async pipeline (a step's block in one copy) nor a tcgen05 pair's
-    (each CTA its half of a block). An fp32 call's accurate output held about 40 barriers a part each, whose
-    addresses spilled its producer's drain on an H100 (row 15347)."""
-    from dew.nn.kernels.templates import mosaic_sm100, ring_family
-
-    paired = isinstance(family, mosaic_sm100.Tcgen05Rings) and family.topology.paired
-    return isinstance(family, ring_family.RingFamily) and not paired
-
-
-def stream_names(name: str, operand: "Operand") -> tuple[str, ...]:
-    """The streams operand `operand`'s parts take under `name`: one, `name0`, where it streams them stacked
-    (`Operand.stacked`), else a part each (`part_names`)."""
-    return part_names(name, 1 if operand.stacked and operand.parts > 1 else operand.parts)
-
-
-def part_names(name: str, parts: int) -> tuple[str, ...]:
-    """A stream's parts' names, `name0`, `name1`, ...: every launch's blocks, views and slots by part
-    (`stream_blocks`, `stream_views`, `stream_tile`) and any set of them a launch picks out by name."""
-    return tuple(f"{name}{p}" for p in range(parts))
-
-
 def stream_blocks(**blocks) -> dict:
-    """Each named stream's parts' blocks (`stream_names`): `blocks[name]` its tile's shape and its `Operand`;
-    a stacked operand's parts one block of them above one another, a copy a part (`Block`)."""
+    """Each named stream's parts' blocks (`Operand.parted`): `blocks[name]` its tile's shape and its
+    `Operand`; a stacked operand's parts one block of them above one another, a copy a part (`Block`)."""
     found = {}
     for name, (shape, operand) in blocks.items():
-        if operand.stacked and operand.parts > 1:
-            found[part_names(name, 1)[0]] = Block((operand.parts * shape[0], *shape[1:]), operand.stored,
-                                                  operand.parts)
-        else:
-            found.update((part, Block(shape, operand.stored)) for part in part_names(name, operand.parts))
+        parted = operand.parted(name)
+        copies = parted.copies()
+        found.update((stream, Block(block, dtype, copies.get(stream, 1)))
+                     for stream, (block, dtype) in parted.blocks(shape, operand.stored).items())
     return found
 
 
@@ -698,30 +678,19 @@ def stream_tile(slots, name: str, operand: Operand, rows=None, columns=None) -> 
             ref = ref.at[rows, :]
         return ref if columns is None else ref.at[:, columns]
 
-    if operand.stacked and operand.parts > 1:
-        # One slot of its parts stacked, each its share of the rows (`stream_blocks`).
-        slot = slots[part_names(name, 1)[0]]
-        share = slot.shape[0] // operand.parts
-        refs = (slot.at[pl.ds(p * share, share), :] for p in range(operand.parts))
-    else:
-        refs = (slots[part] for part in part_names(name, operand.parts))
-    return Parts((view(ref) for ref in refs), operand.dtype)
+    return Parts((view(ref) for ref in operand.parted(name).tiles(slots)), operand.dtype)
 
 
 def stream_views(index_map=None, /, **parted) -> dict:
     """A launch's streams' views by stream part name (`Family.opened`'s `(ref, index_map)`, `rings.viewed`),
     `parted[name]` a list of an operand's parts' views: step `i` the `i`-th tile of the stream's rows down
     its view, as wide as the view (the whole view where the stream's tile is), or the tile `index_map(i)`
-    names."""
+    names; a stacked operand's parts one stream (`rings.Parted.views`)."""
     index = _down if index_map is None else index_map
     found = {}
     for name, views in parted.items():
-        if isinstance(views, PartViews) and views.stacked:
-            # A stacked operand's parts one stream, a copy a part (`rings.Pieces`, `stream_blocks`).
-            found[part_names(name, 1)[0]] = (rings.Pieces(views), index)
-        else:
-            found.update((part, (view, index)) for part, view in zip(part_names(name, len(views)), views,
-                                                                       strict=True))
+        stacked = isinstance(views, PartViews) and views.stacked
+        found.update(rings.Parted(name, len(views), stacked).views(views, index))
     return found
 
 
@@ -777,13 +746,13 @@ def vector_views(chunk, head, **refs) -> dict:
     """The streams of a chunk's vectors (`refs[name]`, a decay a head's `[HV, R]` prefix halves or write
     gates), each its own stream `{name}0` of the head's row at the chunk (`vector_blocks`), where the
     family's copies move a one-dimensional block (`Family.copies_vectors`), none where they do not."""
-    return {part_names(name, 1)[0]: (ref.at[head], lambda i: (chunk,)) for name, ref in refs.items()}
+    return {f"{name}0": (ref.at[head], lambda i: (chunk,)) for name, ref in refs.items()}
 
 
 def vector_blocks(call: Call, *names, rows: int | None = None) -> dict:
     """The streamed blocks of `vector_views`' streams, `rows` fp32 each (a chunk's where None), where the
     family copies them."""
-    return ({part_names(name, 1)[0]: ((call.chunk if rows is None else rows,), jnp.float32) for name in names}
+    return ({f"{name}0": ((call.chunk if rows is None else rows,), jnp.float32) for name in names}
             if call.family.copies_vectors else {})
 
 
@@ -853,7 +822,7 @@ def _merged(call: Call) -> Operand:
     """The form the doubling's merges take the inverse and its power in (`_merges`, `merge_parts`)."""
     parts = merge_parts(call.family, call.held.dtype, held=call.held.parts, ranged=call.ranged)
     if parts:
-        return Operand(call.rows, parts, jnp.dtype(jnp.float32), stacked=stacks_parts(call.family))
+        return Operand(call.rows, parts, jnp.dtype(jnp.float32), stacked=call.family.copies_in_pieces)
     return Operand(call.rows, 1, jnp.dtype(jnp.float16))
 
 
@@ -2069,12 +2038,12 @@ def _weighted_swizzles(call: Call, keyed: int) -> dict:
         walked["values"] = call.value_block
     return {part: resources.widest_swizzle(operand.stored, walked[name])
             for name, (_, operand) in _weighted_blocks(call, keyed).items() if name in walked
-            for part in stream_names(name, operand)}
+            for part in operand.parted(name).names}
 
 
 def _weighted_split(call: Call, keyed: int, once: tuple[str, ...]) -> tuple[dict, dict]:
     """`_weighted`'s streams' blocks at key block `keyed` (`_weighted_streamed`) split into those its walk
-    steps through and those loaded `once`, its names its streams' own (`part_names`, `vector_blocks`, as
+    steps through and those loaded `once`, its names its streams' own (`Operand.parted`, `vector_blocks`, as
     `_weighted_once` builds them)."""
     streamed = _weighted_streamed(call, keyed)
     return ({name: block for name, block in streamed.items() if name not in once},
@@ -2088,7 +2057,7 @@ def _weighted_once(call: Call) -> tuple[str, ...]:
     if not (call.per_key and call.delta and call.family.walks_once):
         return ()
     held = dataclasses.replace(call.held, rows=call.rows)
-    return (*stream_names("inverse", held), *vector_blocks(call, "write"))
+    return (*held.parted("inverse").names, *vector_blocks(call, "write"))
 
 
 def _weighted_blocks(call: Call, keyed: int) -> dict:

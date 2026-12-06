@@ -52,7 +52,6 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     masks,
     product_fragments,
     shared_allocation,
-    stacks_parts,
     staging_tiles,
     stream_blocks,
     stream_tile,
@@ -776,6 +775,6 @@ def pairing_parts(held: int) -> int:
 def _pairing_operand(call: Call) -> Operand:
     """The form the factored pairs' fp32 operands take (`pairing_parts`)."""
     return Operand(call.rows, pairing_parts(call.held.parts), jnp.dtype(jnp.float32),
-                   stacked=stacks_parts(call.family))
+                   stacked=call.family.copies_in_pieces)
 
 
