@@ -58,7 +58,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [12465]
 - CI time: every test within 120 seconds. [15125, 15163, 15241, 15252, 15255, 15256, 15268, 15272]
-- P1 findings. [15240, 15257]
+- P1 findings. [15240, 15257, 15749]
 - Distributed and memory training modes. [156, 873, 1306, 617]
 - The first compile fits. [4090]
 - P2 findings. [6646, 6698, 15537]
@@ -85,7 +85,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - P0 findings. [15741]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- P1 findings. [15264, 15743]
+- P1 findings. [15264]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - Dew's CI, test cache and compile-ahead tests. [5670, 14356]
 - P2 findings. [15659, 15694]
