@@ -829,7 +829,8 @@ def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, 
     adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
                          lora=LoRA(rank=2, modules=("q_proj",)))
     plain = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
-                                source=SourceOptions(step="latest"), loop=REMOVED)
+                                source=SourceOptions(step="latest"), loop=REMOVED,
+                                model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
     unlooped, _ = trained(plain, tmp_path, "unlooped")
     assert FROZEN in adapter.variables and FROZEN in unlooped.variables, (adapter.variables.keys(),
                                                                           unlooped.variables.keys())
