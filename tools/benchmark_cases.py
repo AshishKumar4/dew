@@ -261,10 +261,12 @@ def first_layers(fields: Mapping[str, object], layers: object) -> dict[str, obje
     if not isinstance(layers, int) or not isinstance(depth, int) or not 0 < layers < depth:
         return dict(fields)
 
-    def per_layer(name: str, value: object) -> bool:
-        return name in PER_LAYER and isinstance(value, list | tuple) and len(value) == depth
+    def cut(name: str, value: object) -> object:
+        if name in PER_LAYER and isinstance(value, list | tuple) and len(value) == depth:
+            return value[:layers]
+        return value
 
-    return {name: value[:layers] if per_layer(name, value) else value for name, value in fields.items()}
+    return {name: cut(name, value) for name, value in fields.items()}
 
 
 def mesh_label(mesh: Mapping[str, int | tuple[str, ...]]) -> str:
