@@ -210,6 +210,52 @@ def test_a_range_the_pool_reads_past_is_held_to_every_hard_rule(tmp_path, monkey
         assert {found_rule for _, found_rule, _ in found(failed.value)} == {rule}
 
 
+def test_a_ruled_worst_row_read_past_leaves_a_deferring_site_undecided(tmp_path, monkeypatch):
+    """A site that defers to its weighed check (`Verdict.defers_to`), its pool clean, whose worst row on a
+    range its judge's pool reads past alone (one drawn again) is past its factor with one element ruling it,
+    is left undecided (Inconclusive), the judge then weighing it (`judged_from_records`), as the pool's own
+    judgement leaves such a row (`_judgement`'s `deferring`); undeclared, the row fails it. It passed unread,
+    the weighed check never run (row 15670)."""
+    import pickle
+
+    import numpy as np
+    from check1_judge import Verdict, _judged_pooled
+    from check1_wire import DRAWS, POOL, RECORDS
+
+    from dew.parity import ELEMENT, Inconclusive
+
+    def site():
+        assert_as_exact(jnp.matmul, jnp.matmul, a_product_draw, "ruled past", seeds=16)
+
+    for index, (start, stop) in enumerate([(0, 16), (16, 80), (16, 80)]):
+        monkeypatch.setenv(DRAWS, f"{start}:{stop}")
+        monkeypatch.setenv(RECORDS, str(tmp_path / str(index)))
+        site()
+    monkeypatch.delenv(DRAWS)
+    monkeypatch.delenv(RECORDS)
+
+    def ruled(draws):
+        worst, shares = draws.worst.copy(), draws.held_shares().copy()
+        worst[0, 0, 0] = float(np.max(draws.worst[:, 0, 1])) + float(np.log(10.0))
+        shares[0, 0, ELEMENT, 0] = 1.0
+        return dataclasses.replace(draws, worst=worst, shares=shares)
+
+    references = 0
+    for path in (tmp_path / "2").glob("*.pkl"):
+        if ".manifest." not in path.name:
+            record = pickle.loads(path.read_bytes())
+            references = len(record["payload"]["draws"])
+            record["payload"]["draws"] = [ruled(draws) for draws in record["payload"]["draws"]]
+            path.write_bytes(pickle.dumps(record))
+    monkeypatch.setenv(POOL, str(tmp_path))
+    verdict = Verdict(16, tuple(f"ruled past, {index}" for index in range(references)), (1,) * references,
+                      False)
+    with pytest.raises(GateFailure):
+        _judged_pooled("ruled past", verdict)
+    with pytest.raises(Inconclusive):
+        _judged_pooled("ruled past", dataclasses.replace(verdict, defers_to="ruled past, conditioned"))
+
+
 def test_a_judge_judges_a_tests_sites_from_its_map_tasks_records_alone(tmp_path, monkeypatch):
     """A sharded test's judge (POOL) judges the sites its map tasks' manifests name from their records,
     none of its body run (`judged_from_records`): a product on par passes and a bfloat16 one fails with the
