@@ -143,8 +143,8 @@ print(json.dumps([programs, str(form), price.value]))
 
 
 def _extracted_in_a_process(store, *arguments, seed: str = "1") -> list:
-    """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`: the digests of
-    the programs it solved, the form it took and its price."""
+    """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`: the digests
+    of the programs it solved, the form it took and its price."""
     done = subprocess.run([sys.executable, "-c", EXTRACTED_IN_A_PROCESS, *arguments], capture_output=True,
                           text=True, check=False, env={**os.environ, "PYTHONHASHSEED": seed,
                                                        "JAX_PLATFORMS": "cpu", "DEW_DERIVED_DIR": str(store)})

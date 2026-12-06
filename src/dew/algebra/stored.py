@@ -332,14 +332,19 @@ def verdict(name: str) -> dict | None:
     try:
         with open(_verdict_path(name), "rb") as file:
             text = file.read()
-    except OSError:
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        _log.debug("the oracle's verdict %s not read: %s", name, error)
         return None
     summed, _, body = text.decode(errors="replace").partition("\n")
     if summed != _summed(name, body):
+        _log.debug("the oracle's verdict %s is not its own", name)
         return None
     try:
         record = json.loads(body)
-    except ValueError:
+    except ValueError as error:
+        _log.debug("the oracle's verdict %s holds no record: %s", name, error)
         return None
     return record if isinstance(record, dict) else None
 
