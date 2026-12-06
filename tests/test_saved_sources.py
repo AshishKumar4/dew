@@ -756,7 +756,7 @@ def test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen(tmp_pat
     assert 0 < sum(leaf.size for leaf in jax.tree.leaves(from_adapted.variables["params"])) == factors
 
 
-def test_a_decision_run_whose_backbone_loops_starts_the_next_from_its_loop_and_refuses_its_export(
+def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its_loop_and_refuses_its_export(
         tmp_path, monkeypatch):
     """A decision run whose backbone runs a loop no family's layout holds (an implicit loop over its whole
     stack, its θ a parameter of its own, which Laya's config cannot state) starts a run naming it
@@ -765,7 +765,12 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_from_its_loop_and_r
     release bundle is laid out as the decoder the loop repeats, carrying the looped model
     (`PretrainedDecoder.carrying`), and its export, which would write that decoder without its loop, is
     refused, the decoder alone being one a family writes. A bundle of a looped backbone was refused as it
-    was built, so no run could start from such a run."""
+    was built, so no run could start from such a run. A run that removes the loop (REMOVED) starts from the
+    decoder it repeats, the loop's θ dropped and every other parameter the first run's, trains, and exports
+    as that decoder: no setting removed it, `loop=None` keeping it and one pass keeping its θ."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    from dew.config import REMOVED
     from dew.decision.sources import PretrainedDecision
     from dew.inference.tasks import saved_model
     from dew.interop import Pretrained
@@ -794,6 +799,18 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_from_its_loop_and_r
     with pytest.raises(ExportRefused):
         released.export()
     assert not isinstance(source_layout(released.model.with_loop(None)), Unwritable)
+    # A run that removes the loop: its record keeps the choice, and its backbone runs its stack once.
+    plain = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"],
+                                  default=dataclasses.replace(first, loop=REMOVED))
+    started = plain.prepare()
+    assert started.objective.model.backbone.loop is None
+    kept = {path: leaf for path, leaf in flatten_dict(dict(state.variables["params"])).items()
+            if "loop_theta" not in path}
+    leaves_alike(started.objective.init(jax.random.key(0))["params"], unflatten_dict(kept))
+    trained(plain, tmp_path, "unlooped", trainer={"checkpoint_final": True})
+    assert DecisionRunConfig.load(str(tmp_path / "runs" / "unlooped")).loop == REMOVED
+    unlooped = Pretrained.load(str(tmp_path / "runs" / "unlooped"))
+    assert unlooped.model.loop is None and unlooped.export()
 
 
 @pytest.mark.shared_setup("native_release_run")

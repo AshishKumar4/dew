@@ -1375,12 +1375,14 @@ class GatedDeltaNet(nn.Module):
         B, S, _ = x.shape
 
         def projected(dense, axes=RESIDUAL):
-            return constrain(dense(x), axes)
+            # Each output named (`Residual.DELTA_PROJ`), which a rung keeps rather than recompute the GEMM.
+            return checkpoint_name(constrain(dense(x), axes), Residual.DELTA_PROJ)
 
         if not self.fused_in_proj:
             gates = (self.in_proj_b, self.in_proj_a)
             if joins(gates, Choice.DELTA_GATES):
-                b, a = jnp.moveaxis(constrain(joined_dense(x, gates, axis=-1), HEADS), -1, 0)
+                joined = constrain(joined_dense(x, gates, axis=-1), HEADS)
+                b, a = jnp.moveaxis(checkpoint_name(joined, Residual.DELTA_PROJ), -1, 0)
             else:
                 b, a = (projected(dense, HEADS[:3]) for dense in gates)
             return projected(self.in_proj_qkv), projected(self.in_proj_z), b, a
@@ -1550,7 +1552,7 @@ class GatedDeltaNet(nn.Module):
                             named=not normed)
         if token is not None:
             # The fused step gated and normalized its output (`_fused_hooks`), in its epilogue's dtype.
-            return self.out_proj(out.astype(mixed.dtype))
+            return checkpoint_name(self.out_proj(out.astype(mixed.dtype)), Residual.DELTA_PROJ)
 
         if not normed:
             if valid is not None:
@@ -1563,7 +1565,7 @@ class GatedDeltaNet(nn.Module):
             # query's); the norm scales, then the activation gates.
             out = self.norm(out.astype(mixed.dtype), gate)
         out = out.reshape(B, S, self.value_features)
-        return self.out_proj(out)
+        return checkpoint_name(self.out_proj(out), Residual.DELTA_PROJ)
 
 
 class DepthwiseConv1d(nn.Module):
