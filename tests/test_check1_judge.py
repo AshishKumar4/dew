@@ -248,8 +248,8 @@ def test_a_ruled_worst_row_read_past_leaves_a_deferring_site_undecided(tmp_path,
             record["payload"]["draws"] = [ruled(draws) for draws in record["payload"]["draws"]]
             path.write_bytes(pickle.dumps(record))
     monkeypatch.setenv(POOL, str(tmp_path))
-    verdict = Verdict(16, tuple(f"ruled past, {index}" for index in range(references)), (1,) * references,
-                      False)
+    verdict = Verdict(seeds=16, labels=tuple(f"ruled past, {index}" for index in range(references)),
+                      powers=(1,) * references, library=False)
     with pytest.raises(GateFailure):
         _judged_pooled("ruled past", verdict)
     with pytest.raises(Inconclusive):
