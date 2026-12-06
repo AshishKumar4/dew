@@ -6,7 +6,7 @@ cases the CPU does not interpret, run in one process (`gpu_flow`), each cell its
 - The portable backward as a GPU compiles it, and the SSD port's forward and gradient, finite and on par
   under every regime (test_recurrence_stability).
 - An A100's Nemotron-H 30B SSD training on the template, natively as exact as interpreted at its production
-  widths, forward and every gradient: its cutover's check (BIBLE section 7; test_mamba_ssd).
+  widths, forward and every gradient: its cutover's check (testing.md, GPU landing; test_mamba_ssd).
 - A Mamba layer under the template's selective scan, packed and from a held state, as exact as under the
   portable scan, on an H100; the template against mamba_ssm run live, one sequence, packed documents and its
   backward's hardest regimes, and over a forked call against the portable scan, on an H100 and an A100
@@ -334,7 +334,7 @@ def ssd_port_cells() -> list[Cell]:
              "interpreted on an A100",
              mamba_ssd.the_template_at_nemotron_h_30bs_widths_is_as_exact_natively_as_interpreted_on_an_a100,
              "sm80", mosaic=True, native={"launch": "ssd template"},
-             fault="an A100's Nemotron-H 30B SSD training cut over to the template (BIBLE section 7, "
+             fault="an A100's Nemotron-H 30B SSD training cut over to the template ("
                    "row 13995)"),
         *(Cell(f"the SSD port's gradient is as exact as the recurrence's: {regime}",
                functools.partial(stability.the_ssd_ports_gradient_is_as_exact_as_the_recurrences, regime),

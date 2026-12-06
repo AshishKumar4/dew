@@ -898,7 +898,7 @@ def _computed_here(program, *trees):
     GPU where the process computes on one, every array placed there that does not live on one already
     (a host's NumPy truth, a CPU array), whose float64 arithmetic keeps subnormals as numpy does (IEEE's),
     so a draw's statistics over a model's every parameter run on the GPU's float64 units, not on the host
-    (bible §8: a float64 truth's array math is a GPU's where one is booked; on a GPU host they ran its
+    (testing.md: a float64 truth's array math is a GPU's where one is booked; on a GPU host they ran its
     sites' statistics in NumPy for half an hour, ledger 6795); else in numpy, on a CPU (XLA:CPU reads a
     subnormal float64 as zero, `1e-310 != 0` false there, and a TPU has no float64)."""
     arrays = [leaf for leaf in jax.tree.leaves(trees) if leaf is not None]

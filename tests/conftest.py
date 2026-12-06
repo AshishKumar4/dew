@@ -357,7 +357,7 @@ def compiled_ahead(request):
     only kind the part runs (`tier_wire.GPU_TIER`), but a flow's, which opens its own
     (tests/model_flows.py): its prepare, on the node's CPU, compiles each site's truths and arms for the
     node's GPU with that GPU's compile-only device this process's default, on which nothing computes, so a
-    test computing more than its draws before its sites fails there (bible §8: no dense math on a node's
+    test computing more than its draws before its sites fails there (testing.md: no dense math on a node's
     CPU), recorded where (`truths_ahead.UNPREPARED`), and files its programs' needs under the part's unit
     (`tier_wire.unit_needs`), by which the lane sizes its worker; its run reads them, tracing, lowering and
     compiling none, and runs a test so recorded unprepared, every site judged, named in its summary. Outside

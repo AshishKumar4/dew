@@ -286,8 +286,8 @@ def _attention_step(rows: int):
 PER_SHARD_STEPS = {"expert layer": _expert_layer_step, "rms norm": _norm_step, "swiglu": _swiglu_step,
                    "short conv": _short_conv_step, "selective scan": _selective_step,
                    "attention": _attention_step}
-"""Each op whose kernels run per shard (row 1923, bible §7), its step at a number of rows. Each lane adds its
-ops here."""
+"""Each op whose kernels run per shard (row 1923; testing.md, Scenarios), its step at a number of rows. Each
+lane adds its ops here."""
 
 
 PER_SHARD_KERNELS = {"selective scan": ("selective_scan",), "packed recurrence": ("recurrence", "short_conv")}
@@ -321,7 +321,7 @@ def _kernel_launches(loss, args, generation: str, devices: int,
 @pytest.mark.parametrize(("generation", "op"),
                          [(generation, op) for generation in ("sm80", "sm90") for op in PER_SHARD_STEPS])
 def test_every_kernel_launch_takes_its_own_devices_rows_on_a_two_device_mesh(generation, op):
-    """Bible §7, row 1923: an op's forward and backward, lowered for the GPU on an abstract two-device mesh
+    """Row 1923: an op's forward and backward, lowered for the GPU on an abstract two-device mesh
     that splits its rows, launches the kernels it launches on one device, each reading fewer elements than
     there (its device's rows, its replicated parameters whole), never the whole batch; and the program's
     only collective is the reduction of its replicated parameters' gradients over the data axis."""
@@ -551,8 +551,8 @@ def test_a_packed_recurrence_runs_on_each_devices_own_rows():
     the batch's `Coordinates.firsts`, a sort of each row's slots); and its only collectives are its
     parameters' gradients' sums. On the whole batch every device of a 2xH100 FSDP run ran the
     template on the global rows, and each layer's offsets took 97 loops of a token an iteration (row 1897,
-    bible 7's multi-device lowering). The final executable's loops need a GPU's compile; this proves their
-    cause absent from the program it compiles."""
+    CONTRIBUTING's multi-device lowering). The final executable's loops need a GPU's compile; this proves
+    their cause absent from the program it compiles."""
     (sharded, parameters), (local, _) = _packed_step(rows=2, devices=2), _packed_step(rows=1, devices=1)
     operations = _operations(sharded)
 

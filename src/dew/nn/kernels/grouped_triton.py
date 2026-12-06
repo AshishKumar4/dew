@@ -27,8 +27,8 @@ class _Triton(_GroupedLaunch[Tile]):
         return targets.capability(target.generation) is not None and self.derived(ba, target) is not None
 
     def derived(self, ba, target) -> Tile | None:
-        """The one tile the launch runs on `target`, from facts (the ranked set and its cost model deleted,
-        bible §6): eight warps, CUTLASS's and cuBLAS's Ampere block; the widest output tile from 128 x 256,
+        """The one tile the launch runs on `target`, from facts (the ranked set and its cost model deleted):
+        eight warps, CUTLASS's and cuBLAS's Ampere block; the widest output tile from 128 x 256,
         halved columns first then rows, whose fp32 accumulator (two with exact sums) its threads hold
         (`legal`); the first contraction step the launch takes (`steps`) at which a block holds three stages,
         two loading ahead of the one consumed, else two; and the most stages that step's block holds

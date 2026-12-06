@@ -1,5 +1,5 @@
 """A receipt's paths as it records them: relative to the checkout inside it, by name outside it, so no
-receipt names the directories of the host that ran it (bible §2; rows 2785, 2864, 2872)."""
+receipt names the directories of the host that ran it (rows 2785, 2864, 2872)."""
 
 from dataclasses import asdict
 from pathlib import Path

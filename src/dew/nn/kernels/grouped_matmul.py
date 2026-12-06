@@ -17,7 +17,7 @@ lowering, CUDA's or a TPU's (`xla_products._on_platform`), chosen where the call
 explicit request interprets them on the CPU, as the CPU suite checks them.
 
 Each launch's config is the one it derives for the GPU from facts, the same on every run; nothing ranks
-configs (bible §6). JAX's one tile for every shape left a wide expert's products at half an A100's cuBLAS
+configs. JAX's one tile for every shape left a wide expert's products at half an A100's cuBLAS
 rate (a 4096 by 14336 expert's forward 10.4 ms where 5.3 ms is the derived tile's, the kernel gradient 18.3
 against 8.4).
 """

@@ -173,7 +173,7 @@ def test_a_dropping_template_call_is_on_par_with_the_reference_path_forward_and_
 
 def test_a_dropping_call_runs_and_a_chosen_template_runs_it():
     """A dropping call runs, and `generation.chosen(attention='template')` runs it on the template, which
-    takes it (bible §6: every kernel honours `generation.chosen()`)."""
+    takes it (every kernel honours `generation.chosen()`)."""
     query = jnp.zeros((ROWS, QUERIES, HEADS, WIDTH), jnp.bfloat16)
     key = jnp.zeros((ROWS, KEYS, KV_HEADS, WIDTH), jnp.bfloat16)
     rng = jax.random.PRNGKey(0)

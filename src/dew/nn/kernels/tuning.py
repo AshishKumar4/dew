@@ -13,7 +13,7 @@ carries its derivative (`KernelOp.CARRIES_DERIVATIVE`).
 A launch's space, heuristic and measurement are read at its key's shapes
 (`KernelOp.keyed`), so one pick serves every shape the key covers. At trace
 time a launch takes a config pinned for its kernel (`pinned`), else its own
-shapes' heuristic, its derived config (bible §6: the tuner is off by default,
+shapes' heuristic, its derived config (kernel-templates.md §7: the tuner is off by default,
 and users tune nothing). Only within an opt-in tuning run (`tune`, which
 `TrainerAdvanced(tune_kernels=True)` and tools/kernel_picks.py call) does it take the
 pick stored for its own key on its target GPU model (Dew's picks,
@@ -512,8 +512,8 @@ def _described(ba: tokamax.BoundArguments) -> dict[str, JSON]:
 @dataclasses.dataclass(frozen=True)
 class Gap:
     """A stored launch whose fastest config is not its derived one: a gap in the derivation, which a
-    maintainer fixes for the whole family (bible §6). `derived_ms` is None where the derived config did
-    not run."""
+    maintainer fixes for the whole family (kernel-templates.md §7). `derived_ms` is None where the derived
+    config did not run."""
 
     kernel: str
     key: str
@@ -572,7 +572,7 @@ def reads_picks() -> bool:
 @contextlib.contextmanager
 def reading() -> Iterator[None]:
     """Launches traced within take the picks stored for their keys, as an opt-in tuning run's do (`tune`,
-    `settled`); outside, the tuner is off and each takes its derived config (bible §6)."""
+    `settled`); outside, the tuner is off and each takes its derived config (kernel-templates.md §7)."""
     token = _READING.set(True)
     try:
         yield
@@ -2083,7 +2083,7 @@ class Tuned(NamedTuple):
 
 
 def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False) -> Tuned:
-    """An opt-in tuning run's program (bible §6: off by default), and what a run of it may launch (its
+    """An opt-in tuning run's program (off by default), and what a run of it may launch (its
     `reach`, its last lowering's, which a caller counting its launches reads rather than lowering it again):
     what `lower()` lowers with every launch's config settled across the pool. The
     lowering records its launches as it traces them (`seen`); process 0 takes

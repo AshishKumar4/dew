@@ -78,7 +78,7 @@ def _merged_pick(kind: str, ba, timings: tuning.Timings) -> None:
 
 
 def test_a_pick_measured_under_another_jax_is_not_read(tmp_path, monkeypatch):
-    """Picks persist per device, shape and JAX version (bible §6): Pallas lowers a kernel in jax itself,
+    """Picks persist per device, shape and JAX version: Pallas lowers a kernel in jax itself,
     which a release moves without jaxlib, so a launch measured under another jax is read by none here,
     kept in its own jax's store for its own checkout, and measured anew here into this jax's, which holds
     no copy of the other's (row 3837: one store for every jax kept each fork's copy, parsed by every read)."""

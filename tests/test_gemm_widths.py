@@ -19,8 +19,8 @@ width padded (a 100-wide bf16 row is 200 bytes), 200 x 72's both partial (rows o
 
 def unaligned_widths_run_on_the_template(widths: list, *, interpret: bool) -> None:
     """At each of `widths`' depth and width, which no tile of the family divides, a grouped forward, its input
-    gradient and its kernel gradient, and a dense forward, all one program (traced and compiled once, bible
-    §8, in a tier's prepare: `ahead_arm`), the template's launch named (`'mosaic'`): over integers from -1 to
+    gradient and its kernel gradient, and a dense forward, all one program (traced and compiled once,
+    in a tier's prepare: `ahead_arm`), the template's launch named (`'mosaic'`): over integers from -1 to
     1, every product and sum exact, bitwise numpy's, groups of rows no tile divides and one empty; on a GPU
     itself too (tests/test_gpu_gemm.py's cell), where a TMA family runs a product's last step and column
     tile partial (`mosaic_gpu.partial_runs`), its loads past the call zero-filled, interpreted padded to

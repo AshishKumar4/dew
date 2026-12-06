@@ -1,4 +1,4 @@
-"""The derived forms' stability (bible §6; docs/design/testing.md, a template's stability suite): every
+"""The derived forms' stability (docs/design/testing.md, a template's stability suite): every
 derived form under the stability families that broke derived forms before, generated over the template
 suites' own families and the edges each pass found:
 

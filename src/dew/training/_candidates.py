@@ -447,7 +447,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     if tuned:
         lowered, kernels = tuning.tune(lower, measure=True), lower.report()
     else:
-        # The tuner is off (bible §6): each launch takes its derived config, nothing settled or read.
+        # The tuner is off: each launch takes its derived config, nothing settled or read.
         made, found = routed(lambda: noted(lambda: jitted.trace(*apart(prepared), given, part)))
         lowered = made.lower(lowering_platforms=platforms)
         kernels = kernel_report(found, lowered)

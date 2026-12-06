@@ -335,7 +335,7 @@ def _repae_task(tmp_path: Path, dtype) -> SimpleNamespace:
 def _repae_batch(built: SimpleNamespace, drawn: dict) -> tuple[dict, dict]:
     """A draw's batch and tape: its pixels and labels, and train_repae's own posterior draw, times, noise
     and dropped labels, which the step reads by name (`Step.tape`), the floats tools/repae_reference.py
-    replayed, as it recorded them: a float drawn again here may round otherwise (bible: floats through a
+    replayed, as it recorded them: a float drawn again here may round otherwise (testing.md: floats through a
     rounding chain are not bit-identical across programs), and the float64 rule would see one ulp of a
     draw."""
     dtype = jax.tree.leaves(built.params)[0].dtype

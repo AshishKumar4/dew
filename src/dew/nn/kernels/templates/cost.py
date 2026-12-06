@@ -7,7 +7,7 @@ longest unit's at its rate (`walked`, ties broken by the units in series, `dew.a
 cores' rate is the generation's (`GpuTarget.tensor_rate`), the vector and special-function rates its
 architecture's (`targets.Architecture.vector_per_clock`, `exponentials_per_clock`), shared memory's its
 multiprocessor's (`Multiprocessor.shared_bytes_per_clock`). Nothing ranks a launch's configs by it
-(bible §6: configs are derived); the derivation prices a form a template's algebra takes by it
+(kernel-templates.md §7: configs are derived); the derivation prices a form a template's algebra takes by it
 (`dew.algebra.derive`, `dew.algebra.carry`)."""
 
 

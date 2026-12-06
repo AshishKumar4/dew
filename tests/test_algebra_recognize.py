@@ -234,7 +234,7 @@ def test_a_plain_programs_attention_under_each_form_runs_the_kernel_dews_own_cal
     drawn = (1, 32 if form == "a causal window" else 16, 1, 32)
     draw = normal_drawn(41, *(drawn,) * 4, dtype=jnp.bfloat16)
     # The draw's rows by its declared shape, no draw computed: a GPU tier part's prepare computes nothing on
-    # its compile-only device (bible §8).
+    # its compile-only device (testing.md, GPU landing).
     queries = keys = drawn[1]
     # Size the structured masks' singleton rows by the terms the fast backward subtracts (dP and D),
     # not by the written softmax's already-cancelled gradient. The causal window's finite fill contributes

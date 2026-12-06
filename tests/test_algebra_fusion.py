@@ -19,8 +19,8 @@ from dew.nn.numerics import Numerics
 
 def draw(seed: int = 7):
     """Integer operands whose sums pass bf16's 256, so a dot's own rounding to bf16 matters, every product
-    and fp32 sum exact: host arrays, NumPy's, which a GPU tier part's prepare places nowhere (bible §8: a
-    draw of JAX's ran on its compile-only device, rows 10096 on)."""
+    and fp32 sum exact: host arrays, NumPy's, which a GPU tier part's prepare places nowhere (testing.md, GPU
+    landing: a draw of JAX's ran on its compile-only device, rows 10096 on)."""
     rng = np.random.default_rng(seed)
     return (rng.integers(-7, 8, (256, 512)).astype(jnp.bfloat16),
             rng.integers(-7, 8, (512, 256)).astype(jnp.bfloat16),

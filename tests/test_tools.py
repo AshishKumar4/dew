@@ -1041,7 +1041,7 @@ def test_the_disk_bank_and_host_offload_receipts_name_none_of_their_hosts_direct
 
 def test_a_data_scaling_receipt_names_no_directory_of_the_host_that_ran_it(tmp_path):
     """The scaling receipt records its config's paths by their names outside the checkout (relative to it
-    within), so a receipt written on a CI host or a workstation names none of its directories (bible §2: a
+    within), so a receipt written on a CI host or a workstation names none of its directories (a
     receipt recorded /home/ci/work/... and /armada/task/... paths)."""
     tool = load("benchmark_data")
     tool.run_scaling(tool.Scaling(output=tmp_path / "scaling.json", work=tmp_path / "work", shards=2,
