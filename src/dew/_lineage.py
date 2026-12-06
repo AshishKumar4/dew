@@ -26,10 +26,11 @@ import functools
 import hashlib
 import json
 import logging
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+
+from dew import _environment
 
 _log = logging.getLogger(__name__)
 
@@ -38,7 +39,8 @@ type Json = None | bool | int | float | str | list[Json] | dict[str, Json]
 
 VERIFIED = Path(__file__).with_name("lineage.json")
 """The verified releases (`Lineage`), written by tools/lineage_reference.py alone. This module imports
-nothing of Dew's, so the lowest tables (`dew._model_types.wrapper`) read it."""
+nothing of Dew's but `dew._environment`, which imports none, so the lowest tables
+(`dew._model_types.wrapper`) read it."""
 
 FILE = "DEW_LINEAGE"
 """The environment variable naming another file of verified releases in place of `VERIFIED`: a test's own,
@@ -95,7 +97,7 @@ class Lineage:
 def entries() -> tuple[Lineage, ...]:
     """Every verified release structure in lineage.json, or the file `FILE` names; none where it holds
     none."""
-    return _read(Path(os.environ.get(FILE) or VERIFIED))
+    return _read(Path(_environment.read(FILE) or VERIFIED))
 
 
 @functools.cache
