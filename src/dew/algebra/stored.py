@@ -157,10 +157,10 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
     shapes replayed once the whole entry reads (`assembled(record, decoded=..., ...)` its forms, each decoded
     term checked against the region, `_Decoded`, a rescale reading an exponential of `rescaled`, those its
     declaration's own rescale reads, `_operated`); None where none is stored or the entry is not its own
-    (`Torn`: a write a crash cut short, which no writer wrote). Read from Dew's cache where it holds the entry,
-    else from the read-only ones (`shipped`). An entry that fails to open, or of its own text fails to decode,
-    raises, its path named: entries are keyed by the code, egglog and JAX that read them (`key`), so such an
-    entry is no state a run leaves, and none is ever read in its region's place."""
+    (`Torn`: a write a crash cut short, which no writer wrote). Read from Dew's cache where it holds the
+    entry, else from the read-only ones (`shipped`). An entry that fails to open, or of its own text fails to
+    decode, raises, its path named: entries are keyed by the code, egglog and JAX that read them (`key`), so
+    such an entry is no state a run leaves, and none is ever read in its region's place."""
     for held in (directory(), shipped()):
         path = os.path.join(held, f"{name}.json")
         try:
