@@ -2000,11 +2000,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
 
     def _shallower(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                    target: targets.GpuTarget) -> BackwardTiles | None:
-        """The two launches at `config` with the dQ launch's ring shallower where that holds more of its
-        programs a multiprocessor, the dK/dV launch's kept (`BackwardTiles.dkv_stages`), priced beside it
-        (`_cheaper`): each launch at its own residency, where one stage count cost the dQ launch its second
-        program for the dK/dV launch's depth (an A100's width 256: 102,416 bytes at two stages, 69,648 at
-        one); None where none does."""
+        """The two launches at `config`, the dQ ring shallower where that holds more of its programs, the dK/dV
+        launch's kept (`BackwardTiles.dkv_stages`), priced beside it (`_cheaper`); None where none does."""
         budgeted = bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers
         launches = self._launch_models(ba, config, target) if budgeted and not (
             config.fused or config.dkv_stages) else ()
@@ -2083,6 +2080,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
             issued = getattr(target.architecture.multiprocessor, "issue_interval", None) is not None
+            serial = {dq: not bundle_of(config if dq else config.dkv, ba.arguments["query"].dtype,  # in series
+                                        target=target).products_overlap for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
             total = 0.0
             for kernel, launched in found:
@@ -2090,7 +2089,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 dq = assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(DQ_KERNEL)
                 total += cost.launch_seconds(work, emission.launch_programs(kernel), target,
                                              resident=emission.resident_at(kernel, residency[dq], target),
-                                             warps=launched.warps if issued else 0.0)
+                                             warps=launched.warps if issued else 0.0, serial=serial[dq])
                 unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total
