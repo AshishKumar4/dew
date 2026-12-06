@@ -30,6 +30,7 @@ from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
 from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
+from dew.nn.sharding import automatic_axes
 from dew.quantization import packed_values
 
 
@@ -647,15 +648,10 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
     (_, p_bf) = normal_draw(11951, (1,), (3,), scale=EDGES[edge])
     (_, dp_bf) = normal_draw(11952, (1,), (3,), scale=EDGES[edge])
 
-    import contextlib
-
-    from dew.nn.sharding import automatic_axes
-
     def native_gram_bf(operand):
-        choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
-        with generation.assumed("sm90"), choose:
+        with _native_syrk():
             return symmetric_gram(operand.astype(jnp.bfloat16), out_dtype=jnp.bfloat16,
-                                       interpret_on_cpu=True)
+                                  interpret_on_cpu=True)
 
     def plain_gram_bf(operand):
         x = operand.astype(jnp.bfloat16)
@@ -670,8 +666,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
     (d_rect,) = normal_draw(11954, (1, 128, 64), scale=EDGES[edge])
 
     def native_gram_t32(operand):
-        choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
-        with generation.assumed("sm90"), choose:
+        with _native_syrk():
             return symmetric_gram(operand.astype(jnp.bfloat16), transpose=True, out_dtype=jnp.float32,
                                   interpret_on_cpu=True)
 
@@ -684,38 +679,40 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
                     plain_fn=plain_gram_t32, without=INTERPRETED_REMAT)
 
     def native_poly_bf(operand, poly):
-        choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
-        with generation.assumed("sm90"), choose:
+        with _native_syrk():
             return symmetric_polynomial(operand.astype(jnp.bfloat16), poly, out_dtype=jnp.bfloat16,
-                                             interpret_on_cpu=True)
-
-    def plain_poly_bf(operand, poly):
-        x = operand.astype(jnp.bfloat16)
-        sq = jax.lax.dot_general(x, x, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
-        p = poly.astype(jnp.float32)
-        return (p[0] * jnp.eye(64, dtype=jnp.float32) + p[1] * x.astype(jnp.float32) + p[2] * sq).astype(
-            jnp.bfloat16)
+                                        interpret_on_cpu=True)
 
     assert_contract(native_poly_bf, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
-                    f"symmetric_polynomial native mosaic bf16 {edge}",
-                    truth_fn=plain_poly, plain_fn=plain_poly_bf, without=INTERPRETED_REMAT)
+                    f"symmetric_polynomial native mosaic bf16 {edge}", truth_fn=plain_poly,
+                    plain_fn=lambda operand, poly: _poly_wide(operand, poly).astype(jnp.bfloat16),
+                    without=INTERPRETED_REMAT)
 
     # The polynomial stored as float32, its float32 coefficients moving with it (row 15626).
     def native_poly_32(operand, poly):
-        choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
-        with generation.assumed("sm90"), choose:
+        with _native_syrk():
             return symmetric_polynomial(operand.astype(jnp.bfloat16), poly.astype(jnp.float32),
                                         out_dtype=jnp.float32, interpret_on_cpu=True)
 
-    def plain_poly_32(operand, poly):
-        x = operand.astype(jnp.bfloat16)
-        sq = jax.lax.dot_general(x, x, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
-        p = poly.astype(jnp.float32)
-        return p[0] * jnp.eye(64, dtype=jnp.float32) + p[1] * x.astype(jnp.float32) + p[2] * sq
-
     assert_contract(native_poly_32, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
                     f"symmetric_polynomial native mosaic f32 {edge}",
-                    truth_fn=plain_poly, plain_fn=plain_poly_32, without=INTERPRETED_REMAT)
+                    truth_fn=plain_poly, plain_fn=_poly_wide, without=INTERPRETED_REMAT)
+
+
+@contextlib.contextmanager
+def _native_syrk():
+    """The native SYRK launch named on an H100, interpreted, where no automatic mesh axis keeps XLA's dot."""
+    named = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
+    with generation.assumed("sm90"), named:
+        yield
+
+
+def _poly_wide(operand, poly):
+    """`c0 I + c1 A + c2 (A @ A)` of `operand` rounded to bf16 and `poly` in float32, summed in float32."""
+    x = operand.astype(jnp.bfloat16)
+    sq = jax.lax.dot_general(x, x, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
+    p = poly.astype(jnp.float32)
+    return p[0] * jnp.eye(x.shape[-1], dtype=jnp.float32) + p[1] * x.astype(jnp.float32) + p[2] * sq
 
 
 @pytest.mark.parametrize("edge", EDGES)
