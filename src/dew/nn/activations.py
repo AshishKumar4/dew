@@ -37,7 +37,7 @@ from dew.algebra import tangents
 
 from . import derivative_kinds
 from .derivative_kinds import Protected
-from .derivatives import contracted, declared_tangent, marked
+from .derivatives import Realization, Statement, bind, bound_kind, contracted, marked
 from .precision import at_least_fp32, capped_logits, divided, logistic_value, rounded_to, softplus
 
 
@@ -98,23 +98,19 @@ def logistic_meaning(x):
     return jax.nn.sigmoid(wide).astype(x.dtype)
 
 
-def _logistic_at(numerics, x: jax.Array) -> jax.Array:
-    """`_logistic` under the run's `numerics`, which its value does not read and its rule does."""
-    del numerics
-    return _logistic(x)
+LOGISTIC = Statement("test_silu_holds_every_order", derived="logistic")
+"""Dew's one logistic's derivative: the engine's tangent (`dew.algebra.tangent_cases`' `logistic`), under
+the numerics in force where it is called."""
 
+_LOGISTIC_REALIZATION = Realization(_logistic, kind=Protected(computes=logistic_value))
+"""The logistic's value (`_logistic`), in a span stating it computes `precision.logistic_value`, which the
+algebra's normal form reads as that operation."""
 
-_logistic_rule = tangents.derived_rule(lambda numerics, x: _policed_logistic(numerics, x), "logistic",
-                                       policed=True)
-"""Dew's one logistic's tangent rule, the engine's (`dew.algebra.tangent_cases`' `logistic`), under the
-numerics it was called under (`tangents.derived_rule`'s `policed`)."""
+LOGISTIC_KIND = bound_kind(LOGISTIC, _LOGISTIC_REALIZATION)
+"""The span kind the binder binds the logistic in (`bound_kind`), which the algebra's recognizer takes for
+the logistic and its derivative (`dew.algebra.recognize`)."""
 
-LOGISTIC_KIND = Protected(computes=logistic_value, declared=_logistic_rule)
-"""The operation and tangent the algebra recognizer may read through logistic's protected span."""
-
-_policed_logistic = contracted("test_silu_holds_every_order")(
-    declared_tangent(LOGISTIC_KIND, _logistic_at, _logistic_rule, nondiff_argnums=(0,),
-                     rule_kind=derivative_kinds.Algebra()))
+_bound_logistic = bind(LOGISTIC, _LOGISTIC_REALIZATION)
 
 
 def logistic(x: jax.Array) -> jax.Array:
@@ -126,7 +122,7 @@ def logistic(x: jax.Array) -> jax.Array:
     (`precision.logistic_value`). Its slope is the numerics' in force where it is called
     (`tangents.numerics`), wherever the rule runs: a scan's or a checkpoint's body is differentiated past the
     scope it was traced in."""
-    return _policed_logistic(tangents.numerics(), x)
+    return _bound_logistic(x)
 
 
 def silu(x: jax.Array) -> jax.Array:

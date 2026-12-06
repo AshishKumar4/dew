@@ -309,11 +309,11 @@ def _binds(equation: jcore.JaxprEqn, primitives: Sequence[jcore.Primitive]) -> b
 def _read_as(equation: jcore.JaxprEqn) -> jcore.Primitive | None:
     """The operation `equation` is where it is one of Dew's, read as the normal form reads it
     (`normal_form.stated_primitive`): a marked span stating it, or Dew's own declaration of it, a declared
-    derivative whose primal is a single span of the operation and tangent declared by Dew's logistic
-    (`activations.LOGISTIC_KIND`), whose rule is no barrier (`BARRIERS`): the call written in its place
-    differentiates it alike (`precision.logistic_and_slope`). None for any other equation, one declared
-    with another rule among them: a fused call would drop that rule. Train 1026's review: Dew's silu hid a
-    SwiGLU's sigmoid from its anchor and barred its region."""
+    derivative whose primal is a single span of the kind the binder binds Dew's logistic in
+    (`activations.LOGISTIC_KIND`, `derivatives.bound_kind`), whose rule is no barrier (`BARRIERS`): the call
+    written in its place differentiates it alike (`precision.logistic_and_slope`). None for any other
+    equation, one declared with another rule among them: a fused call would drop that rule. Train 1026's
+    review: Dew's silu hid a SwiGLU's sigmoid from its anchor and barred its region."""
     if (stated := normal_form.stated_primitive(equation)) is not None:
         return stated
     if equation.primitive is not jcore.primitives.custom_jvp_call_p:

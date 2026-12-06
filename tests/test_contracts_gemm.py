@@ -30,6 +30,7 @@ from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
 from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
+from dew.nn.sharding import automatic_axes
 from dew.quantization import packed_values
 
 
@@ -590,11 +591,13 @@ def test_a_native_gram_derivatives_cancelling_halves_sum_wide():
 
 
 @pytest.mark.parametrize("edge", EDGES)
-def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
+def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
     """`symmetric_gram` (`X @ X^T` and `X^T @ X`) and `symmetric_polynomial`
-    (`c0 * I + c1 * A + c2 * (A @ A)`), their custom VJPs declared through
-    `derivatives.declared_derivative`: every reverse order, under a nested jit and a scan, finite wherever
-    float64 is a normal float32 and wherever the plain formula is (row 11941)."""
+    (`c0 * I + c1 * A + c2 * (A @ A)`): XLA's route every reverse order, and the native SYRK launch, its
+    derivatives bound to its portable formula (`derivatives.bind`), every order, forward and mixed among
+    them, a rectangular transposed Gram and a float32 output's polynomial of moving float32 coefficients
+    with them, under a nested jit and a scan, finite wherever float64 is a normal float32 and wherever the
+    plain formula is (rows 11941, 15626)."""
     (x_fat,) = normal_draw(11941, (2, 6, 10), scale=EDGES[edge])
     (d_fat,) = normal_draw(11942, (2, 6, 10), scale=EDGES[edge])
     (c_gram,) = normal_draw(11943, (2, 6, 6))
@@ -635,8 +638,8 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
         (dx_big,) = pull(big_dy)
         np.testing.assert_array_equal(np.asarray(dx_big), np.asarray([[[2.0 ** 126]]], jnp.float32))
 
-    # Native Mosaic SYRK VJP contract (row 12036): bf16 under assumed sm90 + chosen mosaic + interpret_on_cpu,
-    # directly exercising `_symmetric_gram_bwd` and `_symmetric_poly_bwd`.
+    # The native Mosaic SYRK launch (row 12036): bf16 under assumed sm90 + chosen mosaic + interpret_on_cpu,
+    # every order through the binder's launch (`symmetric._launched_gram`, `_launched_polynomial`).
     (x_bf,) = normal_draw(11948, (1, 64, 64), scale=EDGES[edge])
     (d_bf,) = normal_draw(11949, (1, 64, 64), scale=EDGES[edge])
     (c_bf,) = normal_draw(11950, (1, 64, 64))
@@ -645,15 +648,10 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
     (_, p_bf) = normal_draw(11951, (1,), (3,), scale=EDGES[edge])
     (_, dp_bf) = normal_draw(11952, (1,), (3,), scale=EDGES[edge])
 
-    import contextlib
-
-    from dew.nn.sharding import automatic_axes
-
     def native_gram_bf(operand):
-        choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
-        with generation.assumed("sm90"), choose:
+        with _native_syrk():
             return symmetric_gram(operand.astype(jnp.bfloat16), out_dtype=jnp.bfloat16,
-                                       interpret_on_cpu=True)
+                                  interpret_on_cpu=True)
 
     def plain_gram_bf(operand):
         x = operand.astype(jnp.bfloat16)
@@ -661,24 +659,67 @@ def test_a_symmetric_gram_and_polynomial_hold_every_reverse_order(edge):
                                    preferred_element_type=jnp.float32).astype(jnp.bfloat16)
 
     assert_contract(native_gram_bf, (x_bf,), (d_bf,), c_bf, f"symmetric_gram native mosaic bf16 {edge}",
-                    truth_fn=plain_gram, plain_fn=plain_gram_bf, without=FORWARD_ORDERS)
+                    truth_fn=plain_gram, plain_fn=plain_gram_bf, without=INTERPRETED_REMAT)
+
+    # A rectangular transposed Gram, bf16 operands stored as float32 (row 15626).
+    (x_rect,) = normal_draw(11953, (1, 128, 64), scale=EDGES[edge])
+    (d_rect,) = normal_draw(11954, (1, 128, 64), scale=EDGES[edge])
+
+    def native_gram_t32(operand):
+        with _native_syrk():
+            return symmetric_gram(operand.astype(jnp.bfloat16), transpose=True, out_dtype=jnp.float32,
+                                  interpret_on_cpu=True)
+
+    def plain_gram_t32(operand):
+        x = operand.astype(jnp.bfloat16)
+        return jax.lax.dot_general(x, x, (((1,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
+
+    assert_contract(native_gram_t32, (x_rect,), (d_rect,), c_bf,
+                    f"symmetric_gram native transposed f32 {edge}", truth_fn=plain_gram_t,
+                    plain_fn=plain_gram_t32, without=INTERPRETED_REMAT)
 
     def native_poly_bf(operand, poly):
-        choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
-        with generation.assumed("sm90"), choose:
+        with _native_syrk():
             return symmetric_polynomial(operand.astype(jnp.bfloat16), poly, out_dtype=jnp.bfloat16,
-                                             interpret_on_cpu=True)
-
-    def plain_poly_bf(operand, poly):
-        x = operand.astype(jnp.bfloat16)
-        sq = jax.lax.dot_general(x, x, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
-        p = poly.astype(jnp.float32)
-        return (p[0] * jnp.eye(64, dtype=jnp.float32) + p[1] * x.astype(jnp.float32) + p[2] * sq).astype(
-            jnp.bfloat16)
+                                        interpret_on_cpu=True)
 
     assert_contract(native_poly_bf, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
-                    f"symmetric_polynomial native mosaic bf16 {edge}",
-                    truth_fn=plain_poly, plain_fn=plain_poly_bf, without=FORWARD_ORDERS)
+                    f"symmetric_polynomial native mosaic bf16 {edge}", truth_fn=plain_poly,
+                    plain_fn=lambda operand, poly: _poly_wide(operand, poly).astype(jnp.bfloat16),
+                    without=INTERPRETED_REMAT)
+
+    # The polynomial stored as float32, its float32 coefficients moving with it (row 15626).
+    def native_poly_32(operand, poly):
+        with _native_syrk():
+            return symmetric_polynomial(operand.astype(jnp.bfloat16), poly.astype(jnp.float32),
+                                        out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    assert_contract(native_poly_32, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
+                    f"symmetric_polynomial native mosaic f32 {edge}",
+                    truth_fn=plain_poly, plain_fn=_poly_wide, without=INTERPRETED_REMAT)
+    # Mixed scales, bf16 A = 2^-60 I: c = (0, 0, 2^100) under a cotangent 2^40 I pulls back 2^81 I (the
+    # cotangent scaled by c2 first was 2^140), c = (1, 0, 2^-100) under 2^100 I 2^-59 I (c2 A first, 2^-160).
+    eye = np.eye(64, dtype=np.float32)[None]
+    for coeffs, scale, want in (((0.0, 0.0, 2.0 ** 100), 2.0 ** 40, 2.0 ** 81),
+                                ((1.0, 0.0, 2.0 ** -100), 2.0 ** 100, 2.0 ** -59)):
+        _, pull = jax.vjp(native_poly_32, jnp.asarray(2.0 ** -60 * eye, jnp.bfloat16), jnp.asarray(coeffs))
+        np.testing.assert_array_equal(np.asarray(pull(jnp.asarray(scale * eye))[0], np.float32), want * eye)
+
+
+@contextlib.contextmanager
+def _native_syrk():
+    """The native SYRK launch named on an H100, interpreted, where no automatic mesh axis keeps XLA's dot."""
+    named = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
+    with generation.assumed("sm90"), named:
+        yield
+
+
+def _poly_wide(operand, poly):
+    """`c0 I + c1 A + c2 (A @ A)` of `operand` rounded to bf16 and `poly` in float32, summed in float32."""
+    x = operand.astype(jnp.bfloat16)
+    sq = jax.lax.dot_general(x, x, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
+    p = poly.astype(jnp.float32)
+    return p[0] * jnp.eye(x.shape[-1], dtype=jnp.float32) + p[1] * x.astype(jnp.float32) + p[2] * sq
 
 
 @pytest.mark.parametrize("edge", EDGES)
@@ -739,8 +780,6 @@ def _check_ternary_weight_product_contract(edge: str) -> None:
     (x,) = normal_draw(8549, (64, depth), scale=EDGES[edge])
     (dx,) = normal_draw(8550, (64, depth), scale=EDGES[edge])
     (cotangent,) = normal_draw(8551, (64, 64))
-
-    from dew.nn.sharding import automatic_axes
 
     def product(rows):
         choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(grouped_matmul="mosaic")
@@ -1311,8 +1350,6 @@ def test_an_fp8_codes_product_holds_every_order():
     (dx,) = normal_draw(8553, (64, 256), scale=1.0)
     (cotangent,) = normal_draw(8554, (64, 128))
 
-    from dew.nn.sharding import automatic_axes
-
     def product(rows):
         choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(grouped_matmul="mosaic")
         with choose:
@@ -1336,7 +1373,6 @@ def test_a_window_product_holds_every_order(edge):
     template's route, and grouped on XLA's (`xla_products.decoded_dot`'s ragged dot and its declared
     transpose; its frozen weights take no tangent)."""
     from dew.nn.kernels import formats
-    from dew.nn.sharding import automatic_axes
 
     depth = 256
     weights = normal_draw(5387, (depth, 64), scale=0.02)[0].astype(jnp.bfloat16)
