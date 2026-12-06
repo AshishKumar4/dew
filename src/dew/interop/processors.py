@@ -82,8 +82,7 @@ def _inkling_processor(tokenizer: PreTrainedTokenizerBase, config: Mapping[str, 
 
 
 OWN_PROCESSORS: Mapping[str, Callable[[PreTrainedTokenizerBase, Mapping[str, object]], HostProcessor]] = {
-    "mimo_v2": _mimo_processor,
-    **dict.fromkeys(("inkling2_loop", "inkling2_loop_text", "inkling2", "inkling2_text"), _inkling_processor)}
+    "mimo_v2": _mimo_processor, "inkling2_loop": _inkling_processor, "inkling2_loop_text": _inkling_processor}
 """The processor Dew runs, by a source's model type, whatever processor files its release ships: one whose
 release ships none and states its processing in its config.json, MiMo-V2.6's (`processor_config`, as
 vLLM's MiMo processor runs it: `dew.interop.mimo_media`), and one whose release names a processor no

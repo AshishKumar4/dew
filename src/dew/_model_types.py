@@ -46,8 +46,7 @@ WRAPPERS: dict[str, Wrapper] = {
     'muse_glimmer': Wrapper(packed_media=True, video=True, head_tied_by_default=False),
     'lfm3_vl': _PACKED, 'mimo_v2': _PACKED, 'kimi_k25': _PACKED, 'kimi_k3': _PACKED,
     'gemma4': _GEMMA4, 'gemma4_unified': _GEMMA4,
-    **dict.fromkeys(('inkling2_loop', 'inkling2_loop_text', 'inkling2', 'inkling2_text'),
-                    Wrapper(packed_media=True, merged_blocks=True)),
+    **dict.fromkeys(('inkling2_loop', 'inkling2_loop_text'), Wrapper(packed_media=True, merged_blocks=True)),
 }
 """Each multimodal wrapper type whose kind a reader asks of (`wrapper`)."""
 
