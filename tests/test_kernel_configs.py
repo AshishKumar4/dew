@@ -1850,9 +1850,9 @@ def test_each_triton_call_needs_a_launch_of_its_own():
 
 
 def test_records_a_failed_process_of_their_own_wrote_are_refused():
-    """A test that compiles Mosaic GPU kernels after another capability's runs again in a pytest process of
-    its own (`kernel_compile.compiled_apart`), whose records are written before its own checks and teardown:
-    a test that wrote them there and then failed gives none (row 1877)."""
+    """A test whose Mosaic GPU modules this process compiled before its gate, printing no PTX of them, runs
+    again in a pytest process of its own (`kernel_compile.compiled_apart`), whose records are written before
+    its own checks and teardown: a test that wrote them there and then failed gives none (row 1877)."""
     import apart_records
     from kernel_compile import compiled_apart
 
@@ -1861,7 +1861,7 @@ def test_records_a_failed_process_of_their_own_wrote_are_refused():
         apart_records.written(Path(os.environ[apart_records.RECORDS]), test, 0, [])
         pytest.fail("this test failed after it wrote its records, as a failed teardown does")
     with pytest.raises(RuntimeError):
-        compiled_apart((9, 0), test, 0)
+        compiled_apart(test, 0)
 
 
 @COMPILES_ON_CPU

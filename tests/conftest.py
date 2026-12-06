@@ -99,12 +99,6 @@ def pytest_runtestloop(session):
         jax.jit(lambda x: x + 1)(0).block_until_ready()
 
 
-def pytest_collection_finish(session):
-    """The session's tests, of which a compile gate's process of its own runs those of one capability
-    (`kernel_compile.compiled_apart`)."""
-    apart_records.SESSION[:] = session.items
-
-
 def pytest_runtest_logreport(report):
     """In a compile gate's process of its own, each test's outcome beside its records
     (`apart_records.reported`)."""

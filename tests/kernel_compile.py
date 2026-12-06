@@ -736,20 +736,6 @@ def dumps(directory: str, suffix: str) -> str:
     return "".join(path.read_text() for path in sorted(Path(directory).glob(f"*{suffix}")))
 
 
-_BINARY_CAPABILITY: list[tuple[int, int]] = []
-"""The compute capability this process's Mosaic GPU binary pass is registered with: the first kernel's it
-compiled. jaxlib registers the pass once a process and assembles every later kernel for that capability
-(custom_call.cc's GetPassPipeline; an sm_90a kernel after an sm80 one fails in ptxas, 'SM version
-specified by .target is higher than default SM version assumed', and an sm80 kernel after an sm90 one is
-assembled for sm90). Production compiles for one GPU a process; the gates compile for several."""
-
-
-class Gated(str):
-    """A generation a compile gate's cell compiles for (`gate_generations`): the typed fact a process of its
-    own gathers the session's cells of one capability by (`compiled_apart`)."""
-
-
-
 def stated_outputs(lowered: jax.stages.Lowered, target: str | None = None) -> list[tuple[int, list | None]]:
     """Each custom call of `lowered` (of the call target `target`, every one where None), in the order JAX
     lowered them, a call no run reaches among them (`_read`'s `unrun`: XLA compiles it all the same): the
@@ -772,7 +758,7 @@ def stated_outputs(lowered: jax.stages.Lowered, target: str | None = None) -> li
     return [call for call, _ in reading._read_calls(lowered, read, unrun=True)]
 
 def gate_generations(dtype=jnp.bfloat16, *, stated: bool = False, scoped: bool = False, tpu: bool = False,
-                     needs: Callable[[Any, Any], bool] | None = None) -> tuple[Gated, ...]:
+                     needs: Callable[[Any, Any], bool] | None = None) -> tuple[str, ...]:
     """The generations a compile gate's cells take for a template's launches of `dtype` (its launch's
     `stated`, `scoped` and `tpu`, as it asks `bundles.of`): one for each CUDA architecture Dew names a device
     of whose bundles serve the launch (`bundles.of` not None), the earliest named, so its launches are
@@ -792,7 +778,7 @@ def gate_generations(dtype=jnp.bfloat16, *, stated: bool = False, scoped: bool =
             continue
         if needs is None or needs(family, architecture):
             found.append((architecture, name))
-    return tuple(Gated(name) for _, name in found)
+    return tuple(name for _, name in found)
 
 
 def compile_mosaic_kernels(cases, generation: str, builds: tuple[str, ...] | None = None) -> list[dict]:
@@ -800,24 +786,20 @@ def compile_mosaic_kernels(cases, generation: str, builds: tuple[str, ...] | Non
     `compile_kernels` compiles Triton's, for a compile-only device of the CUDA `generation`, with Mosaic's
     own reports dumped (`_dumped`): its name, the generation's shared-memory and tensor-memory limits
     (`GpuTarget.tmem_columns`, 0 where it has none), and each of its kernels' report (`mosaic_kernels`),
-    or the error. In a process that compiled Mosaic kernels for another capability
-    (`_BINARY_CAPABILITY`) these are the records its process of its own gives (`compiled_apart`), and so where
-    a module of its kernels was compiled in this process before the gate's, outside it, so that no PTX of
-    it was dumped (`_undumped`: an earlier test certified the same launch; Mosaic compiles a module once a
-    process): the test's own process, which compiles it first (train 957's red, the B200 gathered cells'
-    producer read as None)."""
-    wanted = capability(generation)
+    or the error. A process compiles for every capability, each module's PTX assembled for the target its
+    module names (jaxlib's binary pass, `ObjectCapability`), so a gate's cells of several GPUs share one
+    process. Where a module of its kernels was compiled in this process before the gate's, outside it, so
+    that no PTX of it was dumped (`_undumped`: an earlier test certified the same launch; Mosaic compiles a
+    module once a process), they are the records the test's own process gives, which compiles it first
+    (`compiled_apart`; train 957's red, the B200 gathered cells' producer read as None)."""
     test = os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" ", 1)[0]
     call = _CALLS[test]
     _CALLS[test] += 1
-    if _BINARY_CAPABILITY and _BINARY_CAPABILITY[0] != wanted and apart_records.RECORDS not in os.environ:
-        return compiled_apart(wanted, test, call)
-    _BINARY_CAPABILITY[:] = _BINARY_CAPABILITY or [wanted]
     found = _compiled_here(cases, generation, builds, test=test)
     if apart_records.RECORDS in os.environ:
         apart_records.written(Path(os.environ[apart_records.RECORDS]), test, call, found)
     elif _undumped(found):
-        return compiled_apart(wanted, test, call, alone=True)
+        return compiled_apart(test, call)
     return found
 
 
@@ -833,39 +815,17 @@ _CALLS: Counter[str] = Counter()
 """Each test's `compile_mosaic_kernels` calls so far, by node id: a process of its own keeps a test's records
 by their order."""
 
-_APART: dict[tuple[int, int] | str, Path] = {}
-"""The directory each process of its own wrote, by the capability whose cells it ran, or by the one test it
-ran where that test states no capability of the gate's (`compiled_apart`)."""
+_APART: dict[str, Path] = {}
+"""The directory each test's process of its own wrote, by the test (`compiled_apart`)."""
 
 
-def compiled_apart(wanted: tuple[int, int], test: str, call: int, *, alone: bool = False) -> list[dict]:
-    """The records of `test`'s `call`-th Mosaic GPU compile, for a capability other than the one this process
-    compiles for, from a pytest process of its own: one a capability, the first test to ask it starting it
-    with every test of the session whose cells state it (`_stated`), so a test of another capability costs
-    no process of its own; a test it did not run (one that states no capability of the gate's) its own.
-    Read only where the test passed there, as its records are written before its own checks and teardown
-    (row 1877). With `alone`, the test's own process, which runs it and nothing before it."""
-    if alone:
-        if test not in _APART:
-            _APART[test] = _ran_apart([test])
-        return apart_records.read(_APART[test], test, call)
-    if wanted not in _APART:
-        _APART[wanted] = _ran_apart([test, *(item.nodeid for item in apart_records.SESSION
-                                             if item.nodeid != test and _stated(item) == wanted)])
-    directory = _APART[wanted]
-    if not apart_records.ran(directory, test):
-        if test not in _APART:
-            _APART[test] = _ran_apart([test])
-        directory = _APART[test]
-    return apart_records.read(directory, test, call)
-
-
-def _stated(item) -> tuple[int, int] | None:
-    """The capability a session's test compiles for, where its cell states one generation of the gate's
-    (`Gated`); None for any other test."""
-    stated = {capability(value) for value in getattr(getattr(item, "callspec", None), "params", {}).values()
-              if isinstance(value, Gated)}
-    return stated.pop() if len(stated) == 1 else None
+def compiled_apart(test: str, call: int) -> list[dict]:
+    """The records of `test`'s `call`-th Mosaic GPU compile from the test's own pytest process, which runs it
+    and nothing before it: read only where the test passed there, as its records are written before its own
+    checks and teardown (row 1877)."""
+    if test not in _APART:
+        _APART[test] = _ran_apart([test])
+    return apart_records.read(_APART[test], test, call)
 
 
 def _ran_apart(tests: list[str]) -> Path:

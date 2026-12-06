@@ -113,8 +113,6 @@ flags and qualification)."""
 
 
 @COMPILES_ON_CPU
-# Named by its GPU first, so the plan's runs of a file's nodes in their order hold one GPU's cells together, a
-# process compiling them all (`kernel_compile.compiled_apart` takes a process of its own for each other GPU).
 @pytest.mark.parametrize(("generation_name", "cell"),
                          [(name, cell) for cell, (_, names) in CELLS.items() for name in names])
 def test_a_launch_at_its_deepest_ring_compiles_within_its_resources(generation_name, cell):
