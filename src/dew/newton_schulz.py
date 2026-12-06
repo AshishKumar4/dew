@@ -7,6 +7,7 @@ chunk of matrices at a time (`orthogonalized`), in the run's numerics or a state
 import contextlib
 import contextvars
 import functools
+import inspect
 import itertools
 import math
 from collections.abc import Callable, Iterator, Sequence
@@ -25,9 +26,9 @@ Preconditioning = Literal["frobenius", "spectral", "aol", "schatten"]
 """How optax's Newton-Schulz scales a matrix before it iterates (`optax.contrib.muon`'s `preconditioning`)."""
 
 
-NEWTON_SCHULZ = (3.4445, -4.7750, 2.0315)
-"""Muon's quintic Newton-Schulz coefficients, Jordan's (modded-nanogpt): optax's default
-(`optax.contrib.muon`'s `ns_coeffs`)."""
+NEWTON_SCHULZ = tuple(inspect.signature(optax.contrib.scale_by_muon).parameters["ns_coeffs"].default)
+"""Muon's quintic Newton-Schulz coefficients, Jordan's (modded-nanogpt): optax's default, read off its public
+`optax.contrib.scale_by_muon`'s signature."""
 
 
 POLAR_EXPRESS_TABLE = (
