@@ -19,6 +19,7 @@ from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
+from jax.typing import DTypeLike
 
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels.templates import axes, swizzling
@@ -59,7 +60,7 @@ class Parted:
         """Whether its parts stream as one, a copy a part (`stacked`, past one part)."""
         return self.stacked and self.parts > 1
 
-    def blocks(self, shape: Sequence[int], dtype) -> dict[str, tuple[tuple[int, ...], Any]]:
+    def blocks(self, shape: Sequence[int], dtype: DTypeLike) -> dict[str, tuple[tuple[int, ...], DTypeLike]]:
         """Its streams' blocks (`Family.streams`' `blocks`) of a part's tile `shape` in `dtype`: stacked, one
         of its parts above one another."""
         if self.joined:
