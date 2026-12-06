@@ -365,6 +365,23 @@ def test_a_launchs_second_order_is_as_exact_as_its_twins():
                     seeds=seeds_for(orders(eager), draw, label, dew_fn=orders(bound)))
 
 
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64], ids=["float32", "float64"])
+def test_a_generated_body_takes_its_float_literal_at_its_operands_width(dtype):
+    """One emitted body run at float32 and at float64 (the logistic's tangent, `s (1 - s) dx`, whose literal
+    one is written over its operand's dtype): its output in the operands' dtype, and its value exact on
+    operands its arithmetic holds exactly at either width. A literal fixed at float32 meets a float64
+    operand in a primitive that takes one dtype, and the body refuses it."""
+    from dew.algebra import tangent_cases_derived
+
+    with jax.enable_x64(new_val=dtype == jnp.float64):
+        x = jnp.zeros((4,), dtype)
+        direction = jnp.asarray([1.0, -2.0, 4.0, 0.5], dtype)
+        value = jnp.asarray([0.5, 0.25, 0.75, 0.125], dtype)
+        (found,) = tangent_cases_derived._logistic_0(x, direction, value)
+    assert found.dtype == dtype
+    np.testing.assert_array_equal(np.asarray(found, np.float64), [0.25, -0.375, 0.75, 0.0546875])
+
+
 def test_a_decayed_pair_holds_its_derivatives():
     keys = jnp.asarray([[2.0, 0.0], [0.0, 0.0]], jnp.float32)
     decay = jnp.zeros((2, 2, 2), jnp.float32).at[1, 0, 0].set(0.5)
