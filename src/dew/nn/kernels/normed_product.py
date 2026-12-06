@@ -14,16 +14,15 @@ their dtype, the row factor applied to the fp32 sums, where the norm rounds the 
 its weight, or before it as well, `scale_after_cast`); test_normed_product holds each form to check 1
 against the norm and the projection as the layers run them.
 
-Its derivative is the norm's and the projection's own (`generation.linear_tangent` over `eager`): every
-order JAX's of the two as the layers compose them, their products bf16 as theirs are."""
+Its derivative is the norm's and the projection's own: the fused launch is bound as a launch of its eager
+twin's meaning, the norm then the product as the layers compose them (`derivatives.bind`'s launch), every
+order JAX's of the twin, their products bf16 as theirs are."""
 
-import jax
 import jax.numpy as jnp
 
 from dew.nn import norms
-from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted
-from dew.nn.kernels import gemm, generation
+from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.kernels import gemm
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.precision import rms_statistics
 
@@ -59,24 +58,21 @@ def normed_product(x, scale, matrix, *, epsilon: float, scale_offset: bool, scal
     the product's."""
     dtype = x.dtype
 
-    def eager(x, scale, matrix):
+    def eager(x, parameters):
+        scale, matrix = parameters
         normed = norms.rms_normalized(x, scale, epsilon, dtype, scale_offset, scale_after_cast,
                                       fp32_statistics=True, implementation='xla')
         return gemm.gemm(normed, matrix, None, out_dtype=out_dtype, transpose_rhs=transpose_rhs)
 
-    def forward(x, scale, matrix):
+    def fused(x, parameters):
+        scale, matrix = parameters
         power, remainder = split_inverse(rms_statistics(x, epsilon)[1][:, 0])
         weight = (1.0 + scale if scale_offset else scale).astype(dtype)
-        out = gemm.gemm(x, matrix, None, out_dtype=out_dtype, transpose_rhs=transpose_rhs,
-                        prologue=Hook(depth_scaled, (Side(power.astype(dtype), ("rows",)),
-                                                     Side(weight, ("depth",)))),
-                        epilogue=Hook(row_scaled, (Side(remainder, ("rows",)),)))
-        return out, ()
+        return gemm.gemm(x, matrix, None, out_dtype=out_dtype, transpose_rhs=transpose_rhs,
+                         prologue=Hook(depth_scaled, (Side(power.astype(dtype), ("rows",)),
+                                                      Side(weight, ("depth",)))),
+                         epilogue=Hook(row_scaled, (Side(remainder, ("rows",)),)))
 
-    def backward(saved, operands, cotangent):
-        del saved
-        return jax.vjp(eager, *operands)[1](cotangent)
-
-    rule = contracted("test_a_normed_product_holds_every_order")(
-        generation.linear_tangent(forward, backward, eager, kind=KernelGlue()))
-    return rule(x, scale, matrix)
+    # The fused launch's value, its meaning the eager norm then product, whose derivatives JAX takes.
+    return bind(Statement("test_a_normed_product_holds_every_order", meaning=eager),
+                Realization(fused, launch=True))(x, (scale, matrix))

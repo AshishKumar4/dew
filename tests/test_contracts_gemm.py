@@ -74,9 +74,10 @@ def test_a_grouped_gemm_holds_every_order(edge):
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_normed_product_holds_every_order(edge):
     """A pre-norm's RMS norm and its projection as one product (`normed_product`, its derivative the norm's
-    and the projection's through `generation.linear_tangent`), each family's rounding order: every order
-    runs in the rows, the norm's weight and the matrix, finite wherever float64 is a normal float32 and
-    wherever the plain norm times the matrix is, at values whose products near float32's ends."""
+    and the projection's, its eager twin's through the binder's launch, `derivatives.bind`), each family's
+    rounding order: every order runs in the rows, the norm's weight and the matrix, finite wherever float64
+    is a normal float32 and wherever the plain norm times the matrix is, at values whose products near
+    float32's ends."""
     from dew.nn.kernels.normed_product import normed_product
 
     def inputs(seed: int, scale: float) -> tuple:
