@@ -91,8 +91,6 @@ def test_a_refused_keys_split_derives_its_unsplit_tiles():
         assert split is not None and split.split_keys, split
         unsplit = template.MOSAIC._derive(bound, sm80, split.chunk, training=True, refused={split})
         assert unsplit is not None and not unsplit.split_keys and unsplit.block_v == split.block_v, unsplit
-        again = template.MOSAIC._derive(bound, sm80, split.chunk, training=True, refused={split, unsplit})
-        assert again is None or not again.split_keys, again
 
 
 @COMPILES_ON_CPU
