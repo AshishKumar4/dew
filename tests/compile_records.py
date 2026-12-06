@@ -104,9 +104,10 @@ def kept(stated_key: str, made: Callable[[], dict], *, printing: bool = False) -
     """The record `stated_key` names (a JSON object, its `dumps` the PTX files the compile printed by name),
     read where it is kept, its PTX printed again where Mosaic GPU prints now (`DUMPS`), as the compile would
     have printed it; else `made`, its printing read off the dumps' directory, and kept where this run may
-    write. A `printing` compile's record (a launch compiled alone, whose compile prints its kernels' PTX) is
-    read and kept only where it holds that PTX where the process prints (`printed_for`); a program's, whose
-    kernels its launches' compiles printed first, holds none of it."""
+    write. A `printing` compile's record (a launch compiled alone, or a program, beside whose own dumps its
+    compile writes the PTX its process printed before, `kernel_compile._held_printed`) is read and kept only
+    where it holds its kernels' PTX where the process prints (`printed_for`): a program's that held none of a
+    kernel its process compiled before served every later process none (train 1653)."""
     found = _read(stated_key)
     directory = os.environ.get(DUMPS)
     if (isinstance(found, dict) and found.get("schema") == SCHEMA and isinstance(found.get("dumps"), dict)

@@ -993,6 +993,17 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
         key: value for key, value in fill.items() if key != "made"}
     for other in (ran("ptxas"), ran("flag", "--xla_gpu_enable_command_buffer=")):
         assert other["made"] == fill["made"], other["made"]
+    # A program's record whose dumps lack a kernel's PTX (a process that compiled its module before prints
+    # none) is no record of what the gate reads: read, it compiles again, its kernels' evidence whole (train
+    # 1653, an H100 write gate's kernel stating no registers or spills from such a record).
+    records = json.loads(store.read_text())
+    for body in records.values():
+        if body.get("program"):
+            body["dumps"] = dict(list(body["dumps"].items())[1:])
+    store.write_text(json.dumps(records))
+    lacking = ran("hit")
+    assert lacking["made"] == {"launches": 0, "programs": fill["made"]["programs"]}, lacking["made"]
+    assert lacking["kernels"] == fill["kernels"]
 
     stated, body = next((key, each) for key, each in json.loads(store.read_text()).items() if each["dumps"])
     printing, written, compiles = tmp_path / "dumps", {}, []

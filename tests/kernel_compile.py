@@ -507,6 +507,8 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
 
     def compiled() -> dict:
         executable = lowered.compile()
+        if compiling is not None:
+            _held_printed(compiling, modules)
         # Its compiled module, the facts its route is read from by each run's readers (`_route`).
         (module,) = executable.runtime_executable().hlo_modules()
         serialized = None if mesh is None else module.as_serialized_hlo_module_proto()
@@ -517,7 +519,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
 
     try:
         with printing:
-            made = compile_records.kept(_record_key(lowered, generation, mesh), compiled)
+            made = compile_records.kept(_record_key(lowered, generation, mesh), compiled, printing=True)
     except jax.errors.JaxRuntimeError as error:
         asked = report.shared_asked(error)
         if asked is None:
@@ -1275,6 +1277,17 @@ def _ordered_builds(generation: str) -> tuple[str, ...]:
     return tuple(sorted(judged_builds(generation), key=lambda build: build not in cuda_builds()))
 
 
+def _held_printed(directory: Path, modules: Mapping[str, str]) -> None:
+    """Into `directory`, beside a program's compile's dumps, the PTX this process printed before of each of
+    `modules`' kernels that compile printed none the gate binds (`PTX`; `compile_records.usable_dumps`:
+    Mosaic compiles a module once a process), so its record (`compile_records.printed_for`) holds every
+    kernel's, whichever process reads it."""
+    printed = compile_records.usable_dumps({path: path.read_text() for path in directory.glob("*.ptx")})
+    for name, module in modules.items():
+        if name not in printed and module in PTX:
+            Path(directory, f"{name}_held.ptx").write_text(PTX[module])
+
+
 def _read_printed(dumps: Iterable[Path], modules: Mapping[str, str]) -> None:
     """Each PTX module Mosaic GPU dumped (`_dumped`) of `dumps` whose kernel's name and launch (its entry's,
     `assembled.kernel_of`) `modules` names, kept by the module `modules` gives it (`PTX`): a program's
@@ -1282,11 +1295,10 @@ def _read_printed(dumps: Iterable[Path], modules: Mapping[str, str]) -> None:
     own compile wrote, `_Bound.compiling`), each dump read again only once it changes (`_READ`: Mosaic
     numbers each compile's dumps afresh, so a later module may be written over an earlier one's file); two
     fresh dumps of one name bound to neither (`compile_records.usable_dumps`, which a kept record's PTX is
-    held to). A module's dumps share no
-    name of its own, so its resource estimate, dumped as it lowers, and its PTX, as it compiles, are not
-    paired by their files; nor is a module's PTX ever another's of its name: Mosaic compiles a module once a
-    process, so a later run's certification of it prints none and reads the PTX its first compile printed,
-    by its module (`_Rebuilt`)."""
+    held to). A module's dumps share no name of its own, so its resource estimate, dumped as it lowers, and
+    its PTX, as it compiles, are not paired by their files; nor is a module's PTX ever another's of its name:
+    Mosaic compiles a module once a process, so a later run's certification of it prints none and reads the
+    PTX its first compile printed, by its module (`_Rebuilt`)."""
     fresh: dict[Path, tuple[tuple[int, int], str]] = {}
     for path in sorted(dumps):
         stamp = (status := path.stat()).st_mtime_ns, status.st_size
