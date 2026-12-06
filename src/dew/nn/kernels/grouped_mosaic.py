@@ -539,13 +539,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         `mosaic.Issuer.serial_sums`). Exact sums cost such a call nothing and bring its fp32 sums within
         check 1 of XLA's, whose ragged product sums each group apart (row 15359: a GH200's six-group
         forward at 128 x 128, 1.945x XLA's error at tensor-core sums). A call given its tile (a config, a
-        pin) sums so where that tile runs its exact sums, as given. Only on the forms that A/B qualified, a
-        grouped call's one product into one output (GEMM-H52): a dense call, or one of several products or
-        outputs (paired, joined, side by side or chained), whose walk `_walk_seconds` prices in part, sums as
-        its tensor cores do until its own A/B qualifies it (row 15493)."""
+        pin) sums so where that tile runs its exact sums, as given. Only on the forms qualified, a grouped
+        call's one product into one output (GEMM-H52's A/B; 15359's witness a scaled epilogue's): a dense
+        call, or one of several products or outputs (paired, joined, side by side, chained, or an epilogue's
+        several), whose walk `_walk_seconds` prices in part, sums as its tensor cores do until its own A/B
+        qualifies it (row 15493)."""
         target, call = self.launch_target(), ba.arguments
-        if (not target.summed_walks or call.get('dense') or call.get('paired') is not None
-                or call.get('joined') is not None or call.get('beside') or call.get('chained')):
+        if (not target.summed_walks or call.get('dense') or len(_stored_dtypes(ba)) > 1
+                or call.get('paired') is not None or call.get('joined') is not None or call.get('beside')
+                or call.get('chained')):
             return False
         exact, plain = (type(ba)(ba.op, {**ba.arguments, 'exact_sums': summed}) for summed in (True, False))
         summed, tensor = self.derived(exact, target), self.derived(plain, target)

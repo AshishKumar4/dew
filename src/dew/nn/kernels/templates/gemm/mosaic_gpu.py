@@ -1899,7 +1899,12 @@ def tgmm_gather(gather: tuple | None) -> tuple | None:
     """`tgmm`'s `gather` as every reader of a kernel gradient's call takes it (`tgmm`'s own, and its launch's
     binding, `grouped_launch._GroupedLaunch.bind`): its pair of tables, or None where it has no table for
     either operand, an empty pair of them gathering no rows (row 15607)."""
-    return None if gather is None or all(table is None for table in gather) else tuple(gather)
+    if gather is None:
+        return None
+    if len(gather) != 2:
+        raise ValueError(f"a kernel gradient's gather is a table or None for each of its two operands, not "
+                         f"{len(gather)} of them")
+    return None if all(table is None for table in gather) else tuple(gather)
 
 
 def tgmm_row_multiple(tiles: Tiles, family: mosaic.Family, *, unstaged: bool, interpret: bool) -> int:
