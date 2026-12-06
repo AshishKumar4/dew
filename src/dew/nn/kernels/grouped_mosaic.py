@@ -736,7 +736,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         from .templates.gemm import mosaic_gpu, pricing
 
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-        steps = self._steps(ba, config, tailed=tailed)
+        steps = self._steps(ba, config, family, tailed=tailed)
         scope = self._scope(ba, config, family, steps, target)
         shared = resources.program_shared(targets.shared_budget(target), config.programs)
         most = shared // ((config.block_m + config.block_n) * config.block_k)
@@ -777,11 +777,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         role prepares."""
         from .templates.gemm import mosaic_gpu
 
-        tabled = ba.arguments.get('gather') is not None or ba.arguments.get('scatter') is not None
+        if not self.STAGED_ROWS or self.K_MAJOR:
+            return False
+        # Its tables as its kernel reads them (`tgmm_tabled`: an empty pair of them gathers no rows).
         whole = bool(ba.arguments.get('dense')) or bool(ba.arguments.get('whole_steps'))
-        return (self.STAGED_ROWS and not self.K_MAJOR
-                and mosaic_gpu.rows_unstaged(dense=whole,
-                                             prologue=ba.arguments['hooks'].prologue, tabled=tabled))
+        return mosaic_gpu.rows_unstaged(dense=whole, prologue=ba.arguments['hooks'].prologue,
+                                        tabled=mosaic_gpu.tgmm_tabled(ba.arguments.get('gather')))
 
     def _admits(self, ba, config, target):
         return self.candidate(ba, config, target) and self.dense_hook_geometry(ba, config, target)
@@ -997,7 +998,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
         ran, tile = self._ran(ba, config, target)
         ran_family = pricing.family_of(tile, ran.arguments['tokens'].dtype, target)
-        steps = self._steps(ran, tile, tailed=self.balanced(ba, config, target))
+        steps = self._steps(ran, tile, ran_family, tailed=self.balanced(ba, config, target))
         scope = self._scope(ran, tile, ran_family, steps, target)
         return resources.shared_bytes(family, scope(config.stages))
 
@@ -1018,11 +1019,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                      epilogue_scratch=scratch)
         return scope
 
-    def _steps(self, ba, config: tiling.Tiles, *, tailed: bool) -> int | None:
-        """The steps the call as it runs (`_ran`) takes at `config`, its last wave balanced where `tailed`:
-        none where an exactly summed walk's are a traced count (`mosaic_gpu._gmm_scheduled`'s `traced`),
-        whose pipeline allocates its whole ring however few steps the call has."""
-        del tailed
+    def _steps(self, ba, config: tiling.Tiles, family: mosaic.Family, *, tailed: bool) -> int | None:
+        """The steps the call as it runs (`_ran`) takes at `config` on `family`, its last wave balanced where
+        `tailed`: none where an exactly summed walk's are a traced count (`mosaic_gpu._gmm_scheduled`'s
+        `traced`), whose pipeline allocates its whole ring however few steps the call has."""
+        del family, tailed
         depth = self._generated_extents(ba)[1]
         return None if depth is None or ba.arguments.get('exact_sums') else -(-depth // config.block_k)
 
@@ -1744,13 +1745,24 @@ class MosaicTgmm(_Mosaic):
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m))
 
-    def _steps(self, ba, config: tiling.Tiles, *, tailed: bool) -> int | None:
-        # A dense call's walk states its steps, its rows' whole ones, where no balanced tail splits its last
-        # wave and no table gathers its rows (`mosaic_gpu.tgmm`'s `dense`), so its ring holds no more slots
-        # than those (`mosaic_sm80._depth`); every other's trips are traced, its ring whole.
-        stated = (bool(ba.arguments.get('dense')) and not tailed and ba.arguments.get('gather') is None
-                  and ba.arguments.get('scatter') is None)
-        return -(-ba.arguments['tokens'].shape[0] // config.block_k) if stated else None
+    def _steps(self, ba, config: tiling.Tiles, family: mosaic.Family, *, tailed: bool) -> int | None:
+        # The steps its kernel states its ring by, by its kernel's own rule and walk (`mosaic_gpu.tgmm`'s:
+        # `tgmm_states_steps`, `tgmm_walked`): a dense call's walk's, unsplit, its last wave unbalanced and no
+        # table gathering its rows, its ring no deeper than them (`mosaic_sm80._depth`); every other's trips
+        # traced, its ring whole (row 15607: a rule of the planner's own read an empty pair of tables as a
+        # gather and a split's runs as stating their steps).
+        from .templates.gemm import mosaic_gpu
+
+        call = ba.arguments
+        dense, whole_steps = bool(call.get('dense')), bool(call.get('whole_steps'))
+        if not mosaic_gpu.tgmm_states_steps(config, dense=dense, tailed=tailed, gather=call.get('gather')):
+            return None
+        groups = call['sizes'].shape[0]
+        m, _, n = self._generated_extents(ba)
+        return mosaic_gpu.tgmm_walked(config, family, rows=walked_rows(ba.args, gradient=True), m=m, n=n,
+                                      groups=groups, per=None if self.K_MAJOR or whole_steps else groups,
+                                      dense=dense, whole_steps=whole_steps, unstaged=self.unstaged(ba),
+                                      interpret=bool(call['interpret'])).steps
 
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A gradient tile's rows are the tokens' width; its steps run over a group's rows, padded to whole

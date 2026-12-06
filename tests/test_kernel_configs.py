@@ -168,6 +168,39 @@ def test_the_cooperative_grouped_matmul_compiles_for_hopper_within_its_resources
     assert not failed, "\n".join(failed)
 
 
+@COMPILES_ON_CPU
+@lowers("sm90")
+def test_a_kernel_gradients_planner_sizes_the_ring_its_kernel_allocates():
+    """The GEMM template's dense kernel gradient of 128 rows, two steps of a 64-row tile, compiled by Mosaic
+    for a compile-only H100 on this CPU through ptxas at four stages: split two ways (each run's steps
+    traced, its ring whole), and called with an empty pair of gather tables (no table: its two steps
+    stated, its ring two slots deep and its stage read as loaded). Its planner sizes each launch's shared
+    memory as its kernel asks for it (`mosaic_failures`: the planner's model against the kernel's binary),
+    the planner's ring by its kernel's own rule and walk (row 15607: it stated a split's steps, and read the
+    empty pair as a gather)."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn.kernels.templates.gemm import tiling
+
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    launch = grouped_matmul.MosaicTgmm()
+    tokens, cotangent, sizes = bf16((128, 512)), bf16((128, 512)), jax.ShapeDtypeStruct((1,), jnp.int32)
+    cases = []
+    for name, gather, splits in (("split", None, 2), ("no tables", (None, None), 1)):
+        tiles = tiling.Tiles(128, 128, 64, 4, 1, family="wgmma", splits=splits)
+        with generation.assumed("sm90"):
+            ba = launch.bind(tokens, cotangent, sizes, (), *(() if gather is None else (gather,)),
+                             out_dtype="float32", interpret=False, dense=True)
+            model = _model(launch, ba, tiles)
+        cases.append(support.KernelCase(f"tgmm {name} {tiles}",
+                                        lambda ba=ba, tiles=tiles: launch.lowering(ba, tiles),
+                                        {"dew_tgmm": model}))
+    found = compile_mosaic_kernels(cases, "sm90")
+    assert len(found) == 2 and all(record.get("kernels") for record in found), found
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+
+
 def _spilling_forward(launch, rows: int, devices):
     """A paired SwiGLU forward of `launch` at `rows` rows, its abstract operands placed on `devices`."""
     placed = jax.sharding.NamedSharding(devices, PartitionSpec())
