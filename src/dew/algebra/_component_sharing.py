@@ -60,6 +60,13 @@ class _Fragment:
         self.statics.add(len(self.arguments))
         return self.argument(value)
 
+    def anchor(self, value: Ref) -> Ref:
+        """A literal's dtype anchor (`DtypeOf`): a value the span binds where it does, else an input at a
+        static slot of its own whatever other slot holds it, so two copies match whether or not the anchor
+        is also an operand they compute with (a mask's selected value), and `shared` joins the slots every
+        copy fills alike (`_coalesced`)."""
+        return self.bound.get(value.name) or self.static(value)
+
     def integer(self, value: int) -> Ref:
         """A call's integer argument at a static slot of its own, baked into the helper where every copy
         passes it alike (`_shared_integer_arguments`)."""
@@ -80,10 +87,8 @@ class _Fragment:
         if isinstance(value, StaticTuple) and all(type(n) is int for n in value.values):
             return self.static(value)
         if isinstance(value, Literal) and isinstance(value.dtype, DtypeOf):
-            # Its dtype an input's: the helper reads it off the operand it binds there.
-            dtype = self.operand(value.dtype.operand)
-            assert isinstance(dtype, Ref)
-            return dataclasses.replace(value, dtype=DtypeOf(dtype))
+            # Its dtype an input's: the helper reads it off the operand it binds there (`anchor`).
+            return dataclasses.replace(value, dtype=DtypeOf(self.anchor(value.dtype.operand)))
         if isinstance(value, Literal) and value.integer is not None:
             original = value.integer
             integer = self.operand(original) if isinstance(original, Ref) else self.static(original)

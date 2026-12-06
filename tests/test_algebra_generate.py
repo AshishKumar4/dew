@@ -54,6 +54,30 @@ def test_the_written_modules_are_what_generation_writes(on_its_platform):
     assert {name for found in made for name in found.declarations} == set(generate.DECLARATIONS)
 
 
+def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects():
+    """Component sharing (`_component_sharing.shared`) factors one helper of two forms whose operations are
+    the same: one whose float literals are written over the dtype of the value it selects (`printed.DtypeOf`
+    of that operand) and one over another operand. A literal's dtype anchor is a slot of its own, joined
+    with another only where every copy fills them alike (row 15684: a second helper repeated a positive
+    mask's whole body where its anchor was its selected value)."""
+    from dew.algebra import _component_sharing, printed
+
+    def masked(gate, value):
+        spread = jax.lax.broadcast_in_dim(gate, (4, 3), (0,))
+        return jnp.where(spread > 0, value, 0.0)
+
+    def body(function, *operands):
+        found, _ = printed.formed(jax.make_jaxpr(function)(*operands))
+        return found
+
+    gate, value = jnp.zeros((4,), jnp.float32), jnp.zeros((4, 3), jnp.float32)
+    # Each form's literals take the dtype of its first float operand: the gate, else the selected value.
+    apart = body(masked, gate, value)
+    alike = body(lambda value, gate: masked(gate, value), value, gate)
+    found = _component_sharing.shared({"apart": apart, "alike": alike})
+    assert [name for name in found if name.startswith("shared_component")] == ["shared_component_0"]
+
+
 def exponentials(x):
     """`exp(x)`, a stable form's declaration in miniature."""
     return jnp.exp(x)
