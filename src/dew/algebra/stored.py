@@ -329,11 +329,12 @@ VERDICTS = "verdicts"
 def verdict(name: str) -> dict | None:
     """The oracle's verdict `name` as `keep_verdict` wrote it, None where none is held, or its text is not
     its own (`_summed`) or no record."""
-    try:
-        with open(_verdict_path(name), "rb") as file:
-            text = file.read()
-    except FileNotFoundError:
+    path = _verdict_path(name)
+    if not os.path.isfile(path):
         return None
+    try:
+        with open(path, "rb") as file:
+            text = file.read()
     except OSError as error:
         _log.debug("the oracle's verdict %s not read: %s", name, error)
         return None
