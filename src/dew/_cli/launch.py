@@ -257,17 +257,19 @@ class Launch:
             # --gpus-per-node reads `[type:]count`, several types separated by commas.
             gpus = (sum(int(part.rsplit(":", 1)[-1]) for part in per_node.split(","))
                     if per_node else local_gpu_count())
-        tasks = self.processes_per_host
-        if tasks is None and "SLURM_NTASKS_PER_NODE" in os.environ:
-            # The allocation's own count, which srun takes as it is.
-            refuse_idle_gpus(int(os.environ["SLURM_NTASKS_PER_NODE"]), gpus, allocation, node=gpus)
-        else:
-            tasks = 1 if tasks is None else tasks
-            refuse_idle_gpus(tasks, gpus, allocation, node=gpus)
+        # The allocation's own count, which srun takes as it is, else the run's, else one: one count the
+        # idle-GPU refusal and a lone task's CPUs both read (row 15500).
+        stated = os.environ.get("SLURM_NTASKS_PER_NODE")
+        tasks = (self.processes_per_host if self.processes_per_host is not None
+                 else int(stated) if stated is not None else 1)
+        refuse_idle_gpus(tasks, gpus, allocation, node=gpus)
         argv = ["srun", "--kill-on-bad-exit=1", "--export=ALL", "--label"]
-        if tasks is not None:
+        if self.processes_per_host is not None or stated is None:
             argv.append(f"--ntasks-per-node={tasks}")
-        if tasks == 1 and "SLURM_CPUS_PER_TASK" not in os.environ and (cpus := slurm_node_cpus()):
+        # A lone task's CPUs where neither the run nor the allocation sizes them (srun reads either from its
+        # environment, the run's `--env` among it, and its command line's flag over both).
+        sized = {"SLURM_CPUS_PER_TASK", "SLURM_CPUS_PER_GPU"} & {*os.environ, *self.extra_env()}
+        if tasks == 1 and not sized and (cpus := slurm_node_cpus()):
             argv.append(f"--cpus-per-task={cpus}")
         emit(f"{allocation}: starting the program with srun")
         return self.execute((*argv, *self.command))
@@ -562,7 +564,9 @@ class StackWatch:
     def __init__(self, processes: Sequence[Process]):
         self.processes = processes
         self.readers: dict[int, int] = {}
-        self.asked = threading.Event()
+        self.stuck = False
+        """Whether a rank's line said the pool may be stuck, its readers asked: under `lock` with `readers`,
+        so each reader is asked once, by the stuck line where it was ready before it, else as it says so."""
         self.lock = threading.Lock()
 
     def line(self, rank: int, text: str) -> None:
@@ -572,18 +576,20 @@ class StackWatch:
             if reader.isdigit():
                 with self.lock:
                     self.readers[rank] = int(reader)
+                    late = self.stuck
                 # A reader ready only after the pool's stuck line (a rank's own, its reader still starting)
                 # is asked as it says so.
-                if self.asked.is_set():
+                if late:
                     threading.Thread(target=self.ask, args=(self.processes[rank], int(reader)),
                                      daemon=True).start()
             return
-        if STUCK in text and not self.asked.is_set():
-            self.asked.set()
+        if STUCK in text:
+            with self.lock:
+                if self.stuck:
+                    return
+                self.stuck, readers = True, dict(self.readers)
             emit(f"rank {rank}'s XLA waits on a device thread and may be stuck: asking every rank for its "
                  "stacks")
-            with self.lock:
-                readers = dict(self.readers)
             silent = [process.rank for process in self.processes if process.rank not in readers]
             if silent:
                 emit(f"ranks {silent} have said no reader of their stacks yet; each is asked as it says one")

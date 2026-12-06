@@ -229,6 +229,23 @@ def test_a_slurm_allocation_starts_one_task_a_node_with_the_nodes_cpus():
     assert started.returncode == 0 and "--ntasks-per-node=1 --cpus-per-task=64 " in said, said
 
 
+def test_an_allocation_stating_one_task_a_node_starts_it_with_the_nodes_cpus():
+    """A Slurm allocation that states one task a node itself (`--ntasks-per-node=1`, which srun takes as it
+    is) starts its lone task with every CPU the allocation gives each node, as one the launcher counts does
+    (row 15500: it kept srun's one CPU); a run that sizes its tasks' CPUs itself (`--env
+    SLURM_CPUS_PER_TASK=8`) keeps its own, srun's flag never overriding it."""
+    allocation = {**GPU_HOST, "SLURM_JOB_ID": "1", "SLURM_GPUS_PER_NODE": "4",
+                  "SLURM_NTASKS_PER_NODE": "1", "SLURM_JOB_CPUS_PER_NODE": "64(x2)"}
+    started = launcher("--dry-run", "--", sys.executable, "-c", "pass", env=allocation)
+    said = output(started, timeout=120)
+    assert started.returncode == 0, said
+    assert " --cpus-per-task=64 " in said and "--ntasks-per-node" not in said, said
+    sized = launcher("--dry-run", "--env", "SLURM_CPUS_PER_TASK=8", "--", sys.executable, "-c", "pass",
+                     env=allocation)
+    said = output(sized, timeout=120)
+    assert sized.returncode == 0 and "--cpus-per-task" not in said, said
+
+
 def test_a_slurm_step_of_one_task_a_node_runs_in_place_and_joins_with_every_gpu(tmp_path, monkeypatch):
     """A Slurm step of one task on each of two nodes of four GPUs runs its program in place, and the task
     joins its pool with all four of its node's GPUs (`prepare_process`), where JAX's own detection would give

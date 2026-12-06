@@ -43,6 +43,7 @@ from dew.data.compile import compile
 from dew.data.dataset import DataPartition, Loader, StepPhases
 from dew.data.pipeline import DeviceStep
 from dew.data.plan import DataResume
+from dew.data.staging import PhaseStaging
 from dew.objectives.base import Aux, Objective
 from dew.training import Checkpoints, Layout, Trainer, TrainerAdvanced
 
@@ -313,8 +314,10 @@ def made_where_entered(loader: Loader, ends: list[int | None], made: list[int]) 
             return loader.phases[index].train(partition)
 
         stated = [functools.partial(phase.stated, partition) for phase in loader.phases if phase.stated]
+        staging = PhaseStaging.of(loader.batches, ends, (True,) * len(ends), window=partition.window,
+                                  one_order=False)
         return StepPhases([functools.partial(make, index) for index in range(len(loader.phases))], ends,
-                          batches=loader.batches, stated=stated)
+                          batches=loader.batches, stated=stated, staging=staging)
 
     return dataclasses.replace(loader, train=training)
 

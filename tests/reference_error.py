@@ -963,7 +963,7 @@ def _drawn(dew_fn, reference_fn, draw, seeds, truth_fn=None, reference_seeds=Non
     # its executable is no library's (row 14096).
     truth_or_reference = truth_fn or _unchecked(reference_fn)
     truth_and_terms = functools.partial(_truth_and_terms, truth_or_reference, terms_fn)
-    clock = ArmClock() if timed is None else timed.setdefault("clock", ArmClock())
+    clock = ArmClock.of(timed)
     def rows_at(at, seed):
         """Every arm's evidence on the draw at `seed`, the `at`th, its orders' worst rows the larger."""
         nonlocal names, widths

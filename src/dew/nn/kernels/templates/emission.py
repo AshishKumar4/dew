@@ -58,7 +58,6 @@ from dew.nn.kernels.templates.cost import (
     Stated,
     Work,
     by_buffer,
-    followed,
     issued as issue_slots,
     most,
     repeated,
@@ -673,11 +672,11 @@ class _Counting:
         self.slots: dict[_Barrier | jax_core.Var, set[tuple]] = {}
 
     def add(self, work: Work) -> None:
-        # The warpgroup's work in its order: its paths followed one by the next (`_then`).
+        # The warpgroup's work in its order: its paths followed one by the next (`Work.then`).
         if self.loops:
-            self.loops[-1].work = _then(self.loops[-1].work, work)
+            self.loops[-1].work = self.loops[-1].work.then(work)
         else:
-            self.fixed = _then(self.fixed, work)
+            self.fixed = self.fixed.then(work)
 
     def waited(self, equation, values: list) -> None:
         """A wait the warpgroup's path runs through: products drained (`wgmma_wait`, the oldest past the `n`
@@ -768,8 +767,8 @@ class _Counting:
         last = {owner(atom): at for at, equation in enumerate(equations) if at not in merged
                 for atom in equation.invars if isinstance(atom, jax_core.Var)}
         last.update((owner(atom), len(equations)) for atom in jaxpr.outvars if isinstance(atom, jax_core.Var))
-        words = functools.partial(liveness.words, laid=self.scope, threads=self.threads,
-                                  indexed=self.shared.indexed)
+        words = functools.cache(functools.partial(liveness.words, laid=self.scope, threads=self.threads,
+                                                  indexed=self.shared.indexed))
         around, enclosing = self.around, self.scope
         # The values it holds itself (its own refs, its equations' outputs, the inputs its caller hands it,
         # `owned`): its other inputs are its caller's, held there, which no reading of them here frees.
@@ -1461,7 +1460,7 @@ class _Counting:
         and however often); outside every loop, its path's own, beside the rest of its work (under a
         conditional's arms' envelope, a call's at each call)."""
         if not self.loops:
-            self.fixed = _then(self.fixed, work)
+            self.fixed = self.fixed.then(work)
         else:
             self.hoisted.setdefault(tuple(self.sites), work)
 
@@ -1826,12 +1825,6 @@ def _static(equation, given: Sequence[bool]) -> bool:
         # An iota's, and the platform its program's compile chooses for (`_platform_branch`).
         return True
     return equation.primitive in _PURE and bool(given) and all(given)
-
-
-def _then(first: Work, then: Work) -> Work:
-    """`first`'s work followed by `then`'s on one warpgroup: their units' sum, their paths followed
-    (`cost.followed`)."""
-    return dataclasses.replace(first + then, chains=followed(first.chains, then.chains))
 
 
 def _shared(arms: Sequence[Work], issued: float) -> Work:

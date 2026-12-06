@@ -45,6 +45,13 @@ PER_SHARE = ("a per-share read resumes only on the shares, workers and cycle len
 the provisioned lowering)."""
 
 
+STAGES = "every phase"
+"""The rule a run of phases on the step clock stages its updates by, which a position this Dew writes records
+(`Global.stages`, `dew.data.dataset.StepPhases`' envelope): every phase begins a stage, where an update
+begins (`dew.data.staging.PhaseStaging`). A position that records none an earlier Dew wrote, which began one
+only at a phase of other batch or device steps (row 15638)."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Global:
     """`records` records of `order` have been read, by every process together.
@@ -73,6 +80,9 @@ class Global:
     count less its phase's start, less the order's own records, so a stream opened at its own start
     partway through a phase (a resume that starts its data again) keeps the run's count; 0 for one opened
     where its phase starts, as every stream opens but a restart's."""
+    stages: str | None = STAGES
+    """The rule the run staged its phases by, this Dew's (`STAGES`); None in a position an earlier Dew wrote
+    (`decode`)."""
 
 
 def encode(place: Global) -> bytes:
@@ -131,10 +141,13 @@ def decode(position: bytes) -> Global | None:
     plan = envelope.get("plan")
     # A position of plan 13, which knew no restart, holds no origin: its streams opened where their phases
     # start.
+    # A position written before its run's stages were recorded (row 15638) names none: an earlier Dew's,
+    # which staged a phase only where its batch or device steps changed (`STAGES`).
+    stages = envelope.get("stages")
     return Global(records=int(envelope["records"]), order=str(envelope["order"]),
                   completed=completed, plan=None if plan is None else record(plan, "data plan"),
                   tokens=tuple(int(end) for end in envelope["tokens"]),
-                  origin=int(envelope.get("origin", 0)))
+                  origin=int(envelope.get("origin", 0)), stages=None if stages is None else str(stages))
 
 
 def read(position: bytes) -> Global:

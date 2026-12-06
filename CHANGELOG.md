@@ -10,6 +10,13 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - Editing documentation strings in CI's Python tools no longer invalidates every test result.
   Changing an executable constant still triggers a cold plan.
 
+- Every phase on the step clock begins a stage where an update begins, and a phase that would begin
+  inside an update is refused at the read's first batch. A data position records this rule. A run of
+  phases an earlier Dew saved, whose position records none, resumes as that Dew staged it: in one global
+  order a stage began only at a phase of another batch or other device steps, and only such a phase was
+  refused inside an update. One position is ambiguous: one written between the phase rule and its record
+  (December 5, 2026) reads as an earlier Dew's, which keeps an update open across a global-order phase of
+  the same batch and device steps that the writer dropped there after a rejected step.
 - `dew launch` starts one process per host, driving every GPU the host has, where it started one per GPU;
   `--processes-per-host` with the host's GPU count still starts a process per GPU. Inside a Slurm allocation
   it runs one task per node with the node's CPUs, and a node's one task joins its pool with every GPU of

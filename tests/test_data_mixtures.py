@@ -37,6 +37,7 @@ from dew.data import Files, Loading, Memory, Phase, Steps, Tokens, from_grain, p
 from dew.data.compile import compile, held, iterate, publish, validation
 from dew.data.dataset import (
     CAPTION,
+    Closeable,
     DataPartition,
     GlobalStream,
     Loader,
@@ -1329,13 +1330,16 @@ def test_a_fit_over_phases_of_other_batches_steps_each_in_updates_of_its_own():
         chained = accumulating().fit(compile(corpus.batch(batch), read="memory", loading=READ), steps=end,
                                      state=chained)
     assert_same(parameters(state), parameters(chained), "phases fitted one after another")
-    # A phase of another batch begins where an update does, at step 4 of updates of 2, and not at step 3.
+    # A phase of another batch begins where an update does, at step 4 of updates of 2, and not at step 3:
+    # refused at the read's first batch.
     for end, refused in ((4, False), (3, True)):
         loader = compile(phases(Phase(corpora[0].batch(16), Steps(end)), Phase(corpora[0].batch(8))),
                          read="memory",
                          loading=READ)
-        with pytest.raises(ValueError) if refused else contextlib.nullcontext():
-            loader.train(DataPartition(window=2)).close()
+        stream = loader.train(DataPartition(window=2))
+        assert isinstance(stream, Closeable)
+        with contextlib.closing(stream), pytest.raises(ValueError) if refused else contextlib.nullcontext():
+            next(stream)
 
 
 def test_an_epoch_over_phases_of_other_batches_counts_each_phases_steps_in_its_own_rows():
