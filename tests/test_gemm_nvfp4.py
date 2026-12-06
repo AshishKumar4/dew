@@ -1398,13 +1398,15 @@ def test_the_rescues_rounding_reads_a_leading_limb_past_one_digit():
     2**30 at a unit of 2**-40 is 2**-10 (rows 1464, 12403)."""
     from dew.nn.kernels.templates.gemm import factored
 
-    def rounded(digits, unit):
-        limbs = jnp.zeros((8, 1, 1), jnp.int32).at[:len(digits), 0, 0].set(jnp.asarray(digits, jnp.int32))
-        return float(factored._rounded(limbs, jnp.full((1, 1), unit, jnp.int32))[0, 0])
-
-    assert np.isposinf(rounded([128], 162)) and np.isneginf(rounded([-128], 162))
-    assert rounded([128, 1], 0) == 128.0 + 2.0 ** -6
-    assert rounded([2 ** 30], -40) == 2.0 ** -10
+    # Each case a column of one call: its limbs, its unit and the value it rounds to.
+    cases = (([128], 162, np.inf), ([-128], 162, -np.inf), ([128, 1], 0, 128.0 + 2.0 ** -6),
+             ([2 ** 30], -40, 2.0 ** -10))
+    limbs = np.zeros((8, 1, len(cases)), np.int32)
+    for column, (digits, _, _) in enumerate(cases):
+        limbs[:len(digits), 0, column] = digits
+    units = jnp.asarray([[unit for _, unit, _ in cases]], jnp.int32)
+    got = jax.jit(factored._rounded)(jnp.asarray(limbs), units)
+    np.testing.assert_array_equal(np.asarray(got)[0], np.float32([value for _, _, value in cases]))
 
 
 def _pulled_back(product, rows, cotangent):
