@@ -258,10 +258,12 @@ def _attend_forward(config: _Config, query: jax.Array, key: jax.Array, value: ja
                     hooks: Hooks) -> tuple[jax.Array, Residuals]:
     """The forward of a differentiated call, which keeps the residuals its backward reads, named
     (`Residual.ATTENTION_KEPT`) so a remat policy saving them skips this forward's replay in the backward:
-    `H (4 Dv + 12)` bytes a token, its split sums fp32 (`Split`)."""
+    `H (4 Dv + 12)` bytes a token, its split sums fp32 (`Split`); and its output, which an output hook taken
+    past the call reads in its own backward (`attend`'s `output_hooked_rows`, a gated layer's gate), `H Dv`
+    of its dtype's (fp32 where a hook takes it, `_Config.out_dtype`)."""
     out, peak, total, anchors, split = _forward(*config.narrowed(query, key, value), spans, hooks, config,
                                                 residuals=True)
-    return out, checkpoint_name((peak, total, anchors, split), Residual.ATTENTION_KEPT)
+    return checkpoint_name((out, (peak, total, anchors, split)), Residual.ATTENTION_KEPT)
 
 
 @overload

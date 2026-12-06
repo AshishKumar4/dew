@@ -1010,12 +1010,16 @@ def test_a_b200_takes_cudnn_at_the_calls_it_timed_and_the_template_beside_them()
 
 def test_a_differentiated_calls_residuals_are_what_a_policy_saving_their_name_keeps():
     """A differentiated call's residuals, those its backward reads (its rows' maxima, denominators and anchor
-    keys and its split sums), carry `Residual.ATTENTION_KEPT` at the rule's own forward, so a remat policy
-    saving that name keeps them, its split sums among them (`[B, H, Q, Dv]` fp32), and the gradients under it
-    are the plain call's bit for bit."""
+    keys and its split sums) and its output, which its output hook's own backward reads past the call (a
+    gated layer's gate), carry `Residual.ATTENTION_KEPT` at the rule's own forward, so a remat policy saving
+    that name keeps them, its output and split sums among them (`[B, Q, H, Dv]`, `[B, H, Q, Dv]` fp32), its
+    backward replays no forward kernel (its marked spans the plain call's, where saving none replays one), and
+    the gradients under it are the plain call's bit for bit."""
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
+    from reference_error import equations
 
+    from dew.nn.derivative_kinds import marked_call_p
     from dew.nn.residuals import Residual
 
     rows, tokens, heads, width = 1, 64, 2, 32
@@ -1029,9 +1033,17 @@ def test_a_differentiated_calls_residuals_are_what_a_policy_saving_their_name_ke
 
     name = Residual.ATTENTION_KEPT
     saving = jax.checkpoint(attended, policy=jax.checkpoint_policies.save_only_these_names(name))
+    replaying = jax.checkpoint(attended, policy=jax.checkpoint_policies.nothing_saveable)
     held = [aval.shape for aval, source in saved_residuals(saving, query, key, value)
             if isinstance(aval, ShapedArray) and str(name) in source]
+    assert {(rows, heads, tokens, width), (rows, tokens, heads, width)} <= set(held) and len(held) == 5, held
+
+    def spans_of_backward(form):
+        pull = jax.vjp(form, query, key, value)[1]
+        return sum(eqn.primitive is marked_call_p for eqn in equations(jax.make_jaxpr(pull)(dout).jaxpr))
+
+    plain, kept, replayed = map(spans_of_backward, (attended, saving, replaying))
+    assert kept == plain < replayed, (plain, kept, replayed)
     grads = [jax.vjp(form, query, key, value)[1](dout) for form in (attended, saving)]
-    assert (rows, heads, tokens, width) in held and len(held) == 4, held
     for kept_grad, plain_grad in zip(*grads, strict=True):
         np.testing.assert_array_equal(np.asarray(kept_grad), np.asarray(plain_grad))

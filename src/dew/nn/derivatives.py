@@ -781,7 +781,7 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
         # which the enclosing remat policy reads: inside the call, no policy sees it.
         names = _named_outputs(closed)
         outputs = iter([checkpoint_name(value, names[index]) if index in names else value
-                        for index, value in enumerate(bound)])
+                        for index, value in enumerate(bound)] if names else bound)
         zeros = returned["zeros"]
         return jax.tree.unflatten(returned["structure"], [
             zeros[index] if index in zeros else next(outputs)
@@ -789,6 +789,7 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
     return call
 
 
+@jax_util.weakref_lru_cache
 def _named_outputs(closed) -> dict[int, str]:
     """The name of each output of `closed` a top-level `checkpoint_name` makes, by the output's position."""
     named = {eqn.outvars[0]: eqn.params["name"] for eqn in closed.jaxpr.eqns if eqn.primitive is name_p}
