@@ -605,11 +605,11 @@ calls (tools/lint_slop.py's SLOP030); a kernel's body, which differentiates noth
 def iteration_dtype() -> jnp.dtype:
     """The dtype an optimizer's matrix iteration (Muon's and M3's Newton-Schulz, `dew.newton_schulz`)
     multiplies in under the run's numerics: in its fast forms, bfloat16 for any 16-bit compute dtype (the
-    measured default under bf16-mixed: a Qwen3.5-4B decision step 844 ms against 1287 at TF32 and 4641 at
-    IEEE float32 on an H100) and its compute dtype otherwise; at least float32 of it in its accurate ones;
-    a float64 run iterates in float64. Never float16, whose range holds neither the iteration's Frobenius
-    norm past 256 nor optax's 1e-8 under it, which rounds to zero there, so a zero update (a zero-initialized
-    output projection's upstream matrices at the first step) divides zero by zero."""
+    measured default under bf16-mixed, faster than TF32 and IEEE float32) and its compute dtype otherwise;
+    at least float32 of it in its accurate ones; a float64 run iterates in float64. Never float16, whose
+    range holds neither the iteration's Frobenius norm past 256 nor optax's 1e-8 under it, which rounds to
+    zero there, so a zero update (a zero-initialized output projection's upstream matrices at the first
+    step) divides zero by zero."""
     from dew.nn.kernels.generation import numerics
 
     held = numerics()

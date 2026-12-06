@@ -1392,8 +1392,8 @@ class StepCompiler[L, E]:
         by their objects), the trace's context (`options.trace_context`) and the state's and batch's types;
         read again by the run's fit check and its plan's candidates (a
         candidate lowered again past a spilled kernel, `Relowered`, or at its narrow copies). Kept until the
-        next plan is made (`_planned`). Row 6320: nine identical traces, 61.6 s, of a 4B decision step's
-        start (LF-PROMO3); the fit check's and the plan's were two of a CPU start's. Each trace is kept with
+        next plan is made (`_planned`). Row 6320: nine identical traces of one start (LF-PROMO3); the fit
+        check's and the plan's were two of a CPU start's. Each trace is kept with
         what it told the `schedule` it ran under, whether a pipeline ran (`Schedule.pipelined`), which a read
         of it tells the schedule it is read under: a stage axis is refused where no pipeline ran
         (`StageLocal.refuse_unpipelined`), and a kept trace runs nothing."""

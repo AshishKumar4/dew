@@ -556,8 +556,8 @@ def unrecorded() -> Iterator[None]:
     """A block whose traces record into none of a trace's collections (`RECORDING`): a nested trace whose
     launches and routes are its caller's to record (a portable walk under its dispatch's receipt) keys alike
     under every receipt around it, so one cached trace serves them all, where each receipt's identity traced
-    it again (row 6740: a decision step's walk traced twice, 0.84 s against 0.30). A trace that records
-    launches or routes of its own is not one to run here: its records would be dropped."""
+    it again (row 6740). A trace that records launches or routes of its own is not one to run here: its
+    records would be dropped."""
     with KERNEL_SEEN(None), KERNEL_ROUTES(()):
         yield
 
