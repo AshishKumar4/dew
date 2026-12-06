@@ -85,7 +85,7 @@ class Parted:
         share = slot.shape[0] // self.parts
         return tuple(slot.at[pl.ds(part * share, share), :] for part in range(self.parts))
 
-    def swizzled(self, swizzle: int | None) -> dict[str, int | None]:
+    def swizzled(self, swizzle: int) -> dict[str, int]:
         """Its streams' swizzles (`Family.streams`' `swizzles`), each at `swizzle`."""
         return dict.fromkeys(self.names, swizzle)
 

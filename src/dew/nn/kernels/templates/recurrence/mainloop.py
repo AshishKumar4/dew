@@ -690,7 +690,8 @@ def stream_views(index_map=None, /, **parted) -> dict:
     index = _down if index_map is None else index_map
     found = {}
     for name, views in parted.items():
-        layout = views.parted if isinstance(views, PartViews) else rings.Parted(name, len(views), False)
+        layout = (views.parted if isinstance(views, PartViews)
+                  else rings.Parted(name, len(views), stacked=False))
         found.update(dataclasses.replace(layout, name=name).views(views, index))
     return found
 
