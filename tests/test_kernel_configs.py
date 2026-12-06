@@ -168,6 +168,38 @@ def test_the_cooperative_grouped_matmul_compiles_for_hopper_within_its_resources
     assert not failed, "\n".join(failed)
 
 
+@COMPILES_ON_CPU
+@lowers("sm80")
+def test_a_kernel_gradients_planner_sizes_the_ring_its_kernel_allocates():
+    """The GEMM template's dense kernel gradient of 128 rows called with an empty pair of gather tables, two
+    steps of a 64-row tile at three stages, compiled by Mosaic for a compile-only A100 on this CPU through
+    ptxas: no table, so its kernel states its two steps (its cp.async ring two slots deep, not three,
+    `mosaic_sm80._depth`) and reads its stage as loaded. The launch takes the call on an A100, whose bundle
+    gathers no rows beside a matrix's loads, and its planner sizes its shared memory as its kernel asks for it
+    (`mosaic_failures`: the planner's model against the kernel's binary), its ring by its kernel's own rule
+    and walk (row 15607: its planner read the empty pair as a gather: no A100 bundle took the call, and its
+    ring was whole and its stage rewritten)."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn.kernels.templates.gemm import tiling
+
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    launch = grouped_matmul.MosaicTgmm()
+    tokens, cotangent, sizes = bf16((128, 128)), bf16((128, 128)), jax.ShapeDtypeStruct((1,), jnp.int32)
+    tiles = tiling.Tiles(128, 128, 64, 3, 1, warpgroups=2, family="mma.sync")
+    with generation.assumed("sm80"):
+        ba = launch.bind(tokens, cotangent, sizes, (), (None, None), out_dtype="float32", interpret=False,
+                         dense=True)
+        assert launch.eligible(ba, generation.gpu_target())
+        model = _model(launch, ba, tiles)
+    case = support.KernelCase(f"tgmm no tables {tiles}", lambda: launch.lowering(ba, tiles),
+                              {"dew_tgmm": model})
+    found = compile_mosaic_kernels([case], "sm80")
+    assert len(found) == 1 and found[0].get("kernels"), found
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+
+
 def _spilling_forward(launch, rows: int, devices):
     """A paired SwiGLU forward of `launch` at `rows` rows, its abstract operands placed on `devices`."""
     placed = jax.sharding.NamedSharding(devices, PartitionSpec())

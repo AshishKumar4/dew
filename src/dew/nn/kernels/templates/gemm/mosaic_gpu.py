@@ -56,7 +56,7 @@ from jax import lax, numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, grouped_launch, tuning
 from dew.nn.kernels.templates import axes, bodies, mosaic, outputs, rings, stores, swizzling, tail as tail_of
 from dew.nn.kernels.templates.gemm import (
     no_depth,
@@ -99,6 +99,7 @@ from dew.nn.kernels.templates.gemm.chained import (
 )
 from dew.nn.kernels.templates.gemm.hooks import NO_READ_OUT, read_out
 from dew.nn.kernels.templates.gemm.pricing import (
+    Walk,
     dense_tail,
     family_of,
     fixes_up,
@@ -1782,7 +1783,8 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
                          f"scales an exact {SCALE_DEPTH}-row step, not {tiles}")
     if prologue is not None and not family.issues_in_consumers:
         raise ValueError(f"a kernel gradient's prologue requires consumer-issued products, not {tiles}'s")
-    tables = (None, None) if gather is None else tuple(gather)
+    gather = grouped_launch.tgmm_gather(gather)
+    tables = (None, None) if gather is None else gather
     _tgmm_tables_refused(tables, tiles, family, dense=dense, k_major=k_major,
                          step_scaled=step_scales is not None)
     m, k = lhs.shape if k_major else lhs.shape[::-1]
@@ -1798,7 +1800,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         raise ValueError(f"a [{k}, {m}] by [{k2}, {n}] kernel gradient does not take {tiles}")
     # A stage read as loaded (`rows_unstaged`), or rewritten by the family's own role (`rewrites`).
     unstaged = not k_major and rows_unstaged(dense=dense or whole_steps, prologue=prologue,
-                                             tabled=any(table is not None for table in tables))
+                                             tabled=gather is not None)
     _pingpong_refused(tiles, unstaged)
     _pair_refused(tiles, family, transpose_lhs=False, exact_sums=exact_sums, scaled=step_scales is not None,
                   parts=(prologue, gather), rewritten=rewrites(family, k_major, unstaged))
@@ -1821,8 +1823,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     # A rows-contiguous call's stages are read whole as ever (`_whole_stages`).
     # A stage read as loaded (`rows_unstaged`) zeroes no rows past the call's, so its rows are padded to whole
     # steps wherever its loads past them do not read zeros (an interpreted slice clamps).
-    bounds = family_of(tiles, lhs.dtype).bounded_loads and not (unstaged and interpret)
-    multiple = 8 if bounds else math.lcm(8, block_k)
+    multiple = tgmm_row_multiple(tiles, family, unstaged=unstaged, interpret=bool(interpret))
     row_axis = 1 if k_major else 0
     lhs, rhs = (rows_padded(operand, row_axis, multiple) if table is None else operand
                 for operand, table in zip((lhs, rhs), tables, strict=True))
@@ -1836,9 +1837,9 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     # a step, else at most one more for each group starting after the first and no more groups nonempty than
     # the call's rows (`pricing.walked_tiles`), a split's runs of a group none. A group's steps from its own
     # first row (`group_blocks` at `origin`) are no more than the block grid's steps over its rows.
-    rows, k = k, axes.whole(k, multiple)
-    walk = tgmm_walk(tiles, family, rows=m, width=n, depth=k, called=rows, groups=g,
-                     per=None if k_major or whole_steps else g // runs, bounded=not (dense or whole_steps))
+    walk = tgmm_walked(tiles, family, rows=k, m=m, n=n, groups=g,
+                       per=None if k_major or whole_steps else g // runs, dense=dense,
+                       whole_steps=whole_steps, unstaged=unstaged, interpret=bool(interpret))
     prologue_operands = sides_padded(prologue_operands, prologue_axes, multiple)
     prologue, prologue_operands = _sector_read(family, prologue, prologue_operands, prologue_axes, 'rows')
     bounded = family_of(tiles, lhs.dtype).bounded_loads and not interpret and tables[0] is None
@@ -1849,14 +1850,14 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         lhs = rows_padded(lhs, 1, block_m)
     walk_tables = row_tiles.walk_tables(sizes, block_k, origin)
     # A tile summed across programs adds their exact partials by IEEE adds (`Family.fixed_up`), as a split's.
-    tail = _dense_tail(tiles, lhs.dtype, (m, n, rows), (lhs.dtype.itemsize, rhs.dtype.itemsize),
+    tail = _dense_tail(tiles, lhs.dtype, (m, n, k), (lhs.dtype.itemsize, rhs.dtype.itemsize),
                        multiprocessors, balanced=balanced if dense else False, stored=out_dtype.itemsize,
                        gradient=True, plain=unstaged and not exact_sums)
     # Its tiles' CTAs: a pair's tile (`tile_rows`, `tile_columns`) each of its cluster's multiprocessors'.
     programs = launched(family, multiprocessors, walk.slots * tiles.cluster, tail)
     return _tgmm_streamed(
-        (lhs, rhs, *tables), walk_tables, (rows, m, n, g), tiles=tiles, out_dtype=out_dtype,
-        dense=dense and tail is None and all(table is None for table in tables),
+        (lhs, rhs, *tables), walk_tables, (k, m, n, g), tiles=tiles, out_dtype=out_dtype,
+        dense=tgmm_states_steps(dense=dense, tailed=tail is not None, gather=gather),
         multiprocessors=programs, interpret=interpret, prologue=prologue, prologue_operands=prologue_operands,
         prologue_axes=prologue_axes, exact_sums=exact_sums, tail=tail, k_major=k_major,
         step_scales=step_scales, unstaged=unstaged, registers=registers, shared=shared, walk=walk,
@@ -1892,6 +1893,33 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
                     exact_sums=exact_sums, gather=gather, whole_steps=dense, registers=registers,
                     shared=shared, runs=tiles.splits)
     return partials.reshape(g, tiles.splits, m, n).sum(axis=1).astype(out_dtype)
+
+
+def tgmm_row_multiple(tiles: Tiles, family: mosaic.Family, *, unstaged: bool, interpret: bool) -> int:
+    """The multiple `tgmm` pads its rows to: 8 where its family's loads past an operand read zeros
+    (`bounded_loads`), else whole steps, as where a stage read as loaded (`unstaged`) is an interpreted
+    slice's, which clamps."""
+    bounds = family.bounded_loads and not (unstaged and interpret)
+    return 8 if bounds else math.lcm(8, tiles.block_k)
+
+
+def tgmm_walked(tiles: Tiles, family: mosaic.Family, *, rows: int, m: int, n: int, groups: int,
+                per: int | None, dense: bool, whole_steps: bool, unstaged: bool, interpret: bool) -> Walk:
+    """`tgmm`'s walk (`pricing.tgmm_walk`) of `groups` outputs `m` by `n` over its `rows` padded as it pads
+    them (`tgmm_row_multiple`), each group past the first of `per` starting a step more at most: the walk its
+    kernel states, and its planner sizes its ring by (`grouped_matmul.MosaicTgmm._steps`, row 15607)."""
+    depth = axes.whole(rows, tgmm_row_multiple(tiles, family, unstaged=unstaged, interpret=interpret))
+    return tgmm_walk(tiles, family, rows=m, width=n, depth=depth, called=rows, groups=groups, per=per,
+                     bounded=not (dense or whole_steps))
+
+
+def tgmm_states_steps(*, dense: bool, tailed: bool, gather: tuple | None) -> bool:
+    """Whether `tgmm` states its walk's steps to its schedule, its ring holding no more slots than them
+    (`_tgmm_streamed`'s `dense_steps`, `mosaic_sm80._depth`): a dense call's, its last wave unbalanced
+    (`tailed`) and no table gathering its rows (`gather`, as `tgmm_gather` states it); else its trips are
+    traced and its ring whole. Its planner sizes its ring by the same rule
+    (`grouped_matmul.MosaicTgmm._steps`, row 15607)."""
+    return dense and not tailed and gather is None
 
 
 def rows_unstaged(*, dense: bool, prologue, tabled: bool) -> bool:
