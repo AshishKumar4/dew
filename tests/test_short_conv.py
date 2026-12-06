@@ -229,20 +229,22 @@ def test_xlas_grouped_conv_is_as_exact_as_the_portable_conv(dtype, out):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
 
 
-def test_the_backward_runs_a_b300_rows_spans_in_one_wave():
+def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least():
     """The short conv backward's spans (`conv.span`) for a row of Qwen3.5-9B's 12,288 tokens and its 8,192
-    bf16 channels on a B300 (sm103, 148 multiprocessors, each holding two of its warpgroups at a thread's
-    most registers): every program in one wave, at least half of it filled, no tail wave walking each span
-    again (row 15422: ten spans of 32 programs for its 296-program wave, 0.89 TB/s against the forward's
-    2.9)."""
+    bf16 channels on a B300 (sm103: 148 multiprocessors, each holding two of its warpgroups at a thread's
+    most registers, a 296-program wave): its waves, each walking a span, within a tenth of the least any
+    split of the row's walk takes over that wave (its programs' tokens over the wave's). Its spans the fewest
+    programs that filled a wave once, rounded up, ten spans of 32 programs took two waves of a span each,
+    nearly twice the least (row 15422: 0.89 TB/s against the forward's 2.9)."""
     from dew.nn.kernels.targets import TARGETS
     from dew.nn.kernels.templates.recurrence import conv
 
     target = TARGETS["sm103"]
+    wave = 2 * target.multiprocessors
     programs = 8192 // conv.lanes(((8192, None),), jnp.bfloat16)
     tokens = conv.span(12288, 1, programs, target)
-    launched = -(-12288 // tokens) * programs
-    assert target.multiprocessors <= launched <= 2 * target.multiprocessors, (tokens, launched)
+    walked = -(-(-(-12288 // tokens) * programs) // wave) * tokens
+    assert walked <= 1.1 * 12288 * programs / wave, (tokens, walked)
 
 
 FORKED_GRADIENT_SEEDS = {"permuted": 32, "one token each": 32, "tree": 32}
