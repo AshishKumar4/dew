@@ -50,7 +50,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import traverse_util as flax_traverse
 
-from dew import _records
+from dew import _lineage, _records
 from dew._code import whole_digest
 from dew._isolated import Isolated, prepared_script
 from dew.interop import codecs, decoder_config, decoder_parts, hf_decoders as decoders, parts, sources
@@ -768,8 +768,9 @@ def _reference_config(
 def _built(model_type: str, convention: str, family: decoder_parts.DecoderFamily,
            fields: Mapping[str, object]) -> tuple[nn.Module, decoder_parts.DecoderFields, set[str], int]:
     """A candidate's model at the probe's sizes, its record, the fields it
-    left unread and its parameter count."""
-    record, inert = _translate({**fields, 'model_type': model_type}, convention, family)
+    left unread and its parameter count: a release of a lineage under verification read as its candidate
+    (`_lineage.read_as`), its reference the release's own class."""
+    record, inert = _translate(_lineage.read_as({**fields, 'model_type': model_type}), convention, family)
     model = models.build("causal_transformer", {**record, "dtype": "float32"})
     # The model's own record (`to_record`), the one codec of a configuration, as its key.
     key = json.dumps(to_record(model, type(model)), sort_keys=True)
@@ -1048,7 +1049,15 @@ def _trained(source: _Source, assembly: parts.Assembly, family: decoder_parts.De
                         "zeroed, a training behavior Dew's decoder does not have")
     with tempfile.TemporaryDirectory() as folder:
         reference.save_pretrained(folder)
-        variables = decoders.translate_weights(sources.load_shards(Path(folder)), record, family)
+        _backward(source, family, record, name, Path(folder))
+
+
+def _backward(source: _Source, family: decoder_parts.DecoderFamily, record: decoder_parts.DecoderFields,
+              name: str, checkpoint: Path) -> None:
+    """Dew's float64 gradients over the reference's saved `checkpoint` against its float64 twin's within
+    its float32 rounding (`gradients_mapped`): no backward the forward does not show. `_Mismatch` names
+    what departs."""
+    variables = decoders.translate_weights(sources.load_shards(checkpoint), record, family)
     departed = gradients_mapped(source, family, record, variables)
     if departed:
         raise _Mismatch(f"Dew's float64 gradients depart from {name}'s float64 twin's past {name}'s own "
@@ -1238,8 +1247,8 @@ def _registered(source: ModelSource, config: PretrainedConfig) -> tuple[type, ob
 def _candidates(model_type: str, name: str, reasons: dict[str, str], sized: list, probed: _Source,
                 fields: Mapping[str, object], *, assembled: bool = True) -> VerifiedMapping | Unmapped:
     """The probe's candidates against its reference and twin (`_verified`), parts first where `assembled`
-    (not for a lineage's one family): the first whose mapping tier 2's verdict holds, or `Unmapped` with
-    every candidate's reason."""
+    (not for a lineage's one family, whose gradients are held as an assembly's are, `_backward`): the first
+    whose mapping tier 2's verdict holds, or `Unmapped` with every candidate's reason."""
     reference = probed.reference
     # The row the source's table pads, nn.Embedding's notion (Gemma's scaled table is one); a lookup
     # of another kind has no padding_idx to pad by. The reference ran, so torch is installed.
@@ -1275,6 +1284,10 @@ def _candidates(model_type: str, name: str, reasons: dict[str, str], sized: list
                     if convention == PARTS:
                         assert assembly is not None
                         _trained(probed, assembly, family, record, name)
+                    elif not assembled:
+                        # A lineage's one candidate, recorded for every load of its releases: its backward
+                        # held too, as an assembly's is.
+                        _backward(probed, family, record, name, Path(scratch))
                 except _Mismatch as mismatch:
                     reasons[convention] = str(mismatch)
                     continue

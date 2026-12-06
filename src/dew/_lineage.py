@@ -13,10 +13,11 @@ the release's class against Dew's load through the family, forward and backward 
 that passes is written to lineage.json, generated and rechecked in CI, never edited by hand.
 
 At load, a release whose model_type the file names is read through its candidate family exactly where its
-structure (`structure`, its fields' names, its categorical values, its numbers by type) is one the file
-verified; any other release of that type is refused, naming the candidate and the command that verifies it
-(`unverified`). A release of a type the file does not name loads as before: through a registered family,
-tier 2 or tier 3.
+config is one a verified release states (`exact`: every value, the `auto_map` naming a repository's own
+code among them, how it is stored and which library wrote it aside), as a copy of a verified release
+saved by Dew is, which writes its config as published; any other release of that type, its code or its
+settings unverified, is refused, naming the candidate and the command that verifies it (`unverified`). A
+release of a type the file does not name loads as before: through a registered family, tier 2 or tier 3.
 """
 
 from __future__ import annotations
@@ -38,32 +39,32 @@ nothing of Dew's, so the lowest tables (`dew._model_types.wrapper`) read it."""
 
 FILE = "DEW_LINEAGE"
 """The environment variable naming another file of verified releases in place of `VERIFIED`: a test's own,
-and tools/lineage_reference.py's candidate under verification, whose structure is `ANY` (its probe's
+and tools/lineage_reference.py's candidate under verification, whose configs are `ANY` (its probe's
 shrunken configs are the release's type at other sizes and defaults), which `VERIFIED` never holds."""
 
 ANY = "*"
-"""A candidate's structure while tools/lineage_reference.py verifies it: every config of its types."""
+"""A candidate's configs while tools/lineage_reference.py verifies it: every config of its types."""
 
 COMMAND = "python tools/lineage_reference.py {repo} --transformers <commit holding its class>"
 """The command that verifies a release's lineage, run on the fleet (tools/lineage_reference.py)."""
 
-_UNSTRUCTURAL = frozenset({"quantization_config", "transformers_version", "torch_dtype", "dtype",
-                           "_name_or_path", "auto_map"})
+_STORAGE = frozenset({"quantization_config", "transformers_version", "torch_dtype", "dtype", "_name_or_path"})
 """Fields that say how a release is stored or which library wrote it, not what it computes: a release's
-FP8 sibling shares its verdict (Qwen4-35B-A3B-FP8's with Qwen4-35B-A3B's)."""
+FP8 sibling shares its verdict (Qwen4-35B-A3B-FP8's with Qwen4-35B-A3B's). A repository's own code
+(`auto_map`) is what it computes, and counts."""
 
 
 @dataclass(frozen=True)
 class Lineage:
     """One verified release structure: its model types (the wrapper's and its language model's), the
     registered family types that read it (`candidate`, `candidate_text`), the transformers commit whose
-    class for it was the reference, the digests of its structure and its text config's (`structure`), the
-    fields the family does
-    not read and the release's code reads nowhere (`unread`, admitted and named in the load's record), the
-    digest of the probe's evidence, a warning its load logs once where the release states a behaviour
-    its reference does not compute (`warning`), and each of the wrapper's other sections whose own type the
-    release states (`vision_config`'s) with the candidate's type for it (`sections`, as `section_types`
-    names them)."""
+    class for it was the reference, the digests of its structure and its text config's (`structure`, which
+    groups a release's siblings), each verified release's config and text config (`configs`, `exact`: the
+    configs a load admits), the fields the family does not read and the release's code reads nowhere
+    (`unread`, admitted and named in the load's record), the digest of the probe's evidence, a warning its
+    load logs once where the release states a behaviour its reference does not compute (`warning`), and
+    each of the wrapper's other sections whose own type the release states (`vision_config`'s) with the
+    candidate's type for it (`sections`, as `section_types` names them)."""
 
     model_type: str
     text_model_type: str | None
@@ -72,6 +73,7 @@ class Lineage:
     transformers: str
     structure: str
     text_structure: str | None = None
+    configs: tuple[str, ...] = ()
     unread: tuple[str, ...] = ()
     evidence: str = ""
     repos: tuple[str, ...] = ()
@@ -95,12 +97,12 @@ def entries() -> tuple[Lineage, ...]:
 def _read(path: Path) -> tuple[Lineage, ...]:
     if not path.is_file():
         return ()
-    held = tuple(Lineage(**{**entry, "unread": tuple(entry.get("unread", ())),
-                            "repos": tuple(entry.get("repos", ())),
+    listed = ("unread", "repos", "configs")
+    held = tuple(Lineage(**{**entry, **{key: tuple(entry.get(key, ())) for key in listed},
                             "sections": tuple(sorted(entry.get("sections", {}).items()))})
                  for entry in json.loads(path.read_text())["releases"])
-    if path == VERIFIED and any(ANY in (entry.structure, entry.text_structure) for entry in held):
-        raise ValueError(f"{path} holds a structure under verification ({ANY!r}); it records verified ones")
+    if path == VERIFIED and any(ANY in entry.configs for entry in held):
+        raise ValueError(f"{path} holds a candidate under verification ({ANY!r}); it records verified ones")
     return held
 
 
@@ -116,14 +118,15 @@ def aliases() -> Mapping[str, str]:
 
 
 def structure(config: Mapping[str, object]) -> str:
-    """The digest of what a release's config says it computes: every field's name, every string and flag,
-    each list of strings as the set of its values (a layer schedule's kinds, not its depth), and every
-    number by its type alone, nested sections alike; storage and provenance fields (`_UNSTRUCTURAL`) out.
-    Two releases of one structure differ only in sizes, which tier 2's probe shrinks anyway."""
+    """The digest of what a release's config says it computes, its sizes aside: every field's name, every
+    string and flag, each list of strings as the set of its values (a layer schedule's kinds, not its
+    depth), and every number by its type alone, nested sections alike; storage and provenance fields
+    (`_STORAGE`) out. A release's siblings share it, and one entry records them (tools/lineage_reference.py);
+    a load admits a config by `exact`."""
 
     def shape(value: object) -> object:
         if isinstance(value, Mapping):
-            return {key: shape(item) for key, item in sorted(value.items()) if key not in _UNSTRUCTURAL}
+            return {key: shape(item) for key, item in sorted(value.items()) if key not in _STORAGE}
         if isinstance(value, bool) or value is None or isinstance(value, str):
             return value
         if isinstance(value, int | float):
@@ -137,18 +140,31 @@ def structure(config: Mapping[str, object]) -> str:
     return hashlib.sha256(json.dumps(shape(config), sort_keys=True).encode()).hexdigest()
 
 
+def exact(config: Mapping[str, object]) -> str:
+    """The digest of a config's every value, nested sections alike, its storage and provenance fields
+    (`_STORAGE`) out: a verified release's (`Lineage.configs`), and a load's, which is admitted where they
+    are one."""
+
+    def kept(value: object) -> object:
+        if isinstance(value, Mapping):
+            return {key: kept(item) for key, item in value.items() if key not in _STORAGE}
+        return [kept(item) for item in value] if isinstance(value, list | tuple) else value
+
+    return hashlib.sha256(json.dumps(kept(config), sort_keys=True).encode()).hexdigest()
+
+
 def admitted(config: Mapping[str, object], repo: str | None = None) -> Lineage | None:
-    """The verified lineage `config` (a release's, or a wrapper's text config) loads through, its structure
-    one lineage.json holds at its level; None for a config of a type the file does not name. One of a named
-    type whose structure no entry verified is refused (`unverified`): its family reads it, but nothing
-    showed it computes the same."""
+    """The verified lineage `config` (a release's, or a wrapper's text config) loads through, the config one
+    a verified release states (`exact`); None for a config of a type the file does not name. One of a named
+    type no entry verified is refused (`unverified`): its family reads it, but nothing showed its code
+    computes the same at its settings."""
     model_type = config.get("model_type")
     if not isinstance(model_type, str) or model_type not in aliases():
         return None
-    digest = structure(config)
+    digest = exact(config)
     for entry in entries():
-        if ((entry.model_type == model_type and entry.structure in (digest, ANY))
-                or (entry.text_model_type == model_type and entry.text_structure in (digest, ANY))):
+        if (model_type in (entry.model_type, entry.text_model_type)
+                and (digest in entry.configs or ANY in entry.configs)):
             if entry.warning is not None:
                 _warned(entry.warning, repo or entry.model_type)
             return entry

@@ -26,8 +26,10 @@ For each release, no weight downloaded: its config and its weight index's names 
    A wrapper's tower and projector are the candidate's where the release's modeling module defines them in
    the same source as the candidate's does, class names aside (`towers_alike`); else it is refused.
 
-A release that passes every step is written with `--write`, its structure digest, the commit, the fields
-admitted unread and the digest of its evidence; its load then reads it through the candidate as tier 2.
+A release that passes every step is written with `--write`: its configs' exact digests (`_lineage.exact`,
+the configs a load admits), its structure digest (its siblings', at other sizes or storage, one entry), the
+commit, the fields admitted unread and the digest of its evidence; its load then reads it through the
+candidate as tier 2.
 A release whose pass count the reference fixes where its config states a variable one (`VARIABLE`) is
 recorded with the warning its load logs.
 """
@@ -189,22 +191,26 @@ def main() -> None:
         text = config.get("text_config")
         found = candidates(repo, config)
         for entry in found:
+            # The release's configs, which a load admits exactly (`_lineage.exact`), and its structure, which
+            # groups its siblings into one entry.
             entry = {**entry, "transformers": arguments.transformers, "structure": _lineage.structure(config),
                      "text_structure": _lineage.structure(text) if isinstance(text, dict) else None,
+                     "configs": sorted({_lineage.exact(config),
+                                        *([_lineage.exact(text)] if isinstance(text, dict) else [])}),
                      "repos": [repo]}
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as provisional:
                 # Every config of its types while it is verified: the probe's shrunken ones among them.
-                json.dump({"releases": [{**entry, "structure": _lineage.ANY,
-                                         "text_structure": _lineage.ANY}]}, provisional)
+                json.dump({"releases": [{**entry, "configs": [_lineage.ANY]}]}, provisional)
             run = subprocess.run([sys.executable, __file__, repo, "--transformers", arguments.transformers,
                                   "--verify", json.dumps(entry)],
                                  env={**os.environ, _lineage.FILE: provisional.name}, capture_output=True,
                                  text=True, check=False)
             if run.returncode:
                 # Its traceback's last lines, each cut short: a refusal naming hundreds of tensors keeps its
-                # head.
+                # head; a process killed (a signal, its return code negative) states nothing more.
                 shown = "\n".join(line[:600] for line in run.stderr.splitlines()[-12:])
-                print(f"{repo}: {entry['candidate']} refused:\n{shown}", file=sys.stderr)
+                print(f"{repo}: {entry['candidate']} refused (exit {run.returncode}):\n{shown}",
+                      file=sys.stderr)
                 continue
             evidence = json.loads(run.stdout.strip().splitlines()[-1])
             verified = {**entry, "evidence": evidence["digest"]}
@@ -213,6 +219,7 @@ def main() -> None:
                     and held_entry["model_type"] == verified["model_type"]]
             if same:
                 same[0]["repos"] = sorted({*same[0]["repos"], repo})
+                same[0]["configs"] = sorted({*same[0]["configs"], *verified["configs"]})
             else:
                 held.append(verified)
             break

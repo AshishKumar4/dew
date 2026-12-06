@@ -9,6 +9,8 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
+import torch
+from transformers import LlamaConfig, LlamaForCausalLM
 
 from dew import _lineage
 from dew.interop import Pretrained
@@ -18,12 +20,44 @@ FIXTURES = Path(__file__).parent / "fixtures" / "hf"
 SOURCE = FIXTURES / "qwen35-native-tiny"
 
 
-def renamed(tmp_path: Path, **text_fields) -> Path:
-    """The Qwen 3.5 fixture released under a type no family registers, `qwen9_test`, its text config
-    `qwen9_test_text` with `text_fields` over its own and its vision config `qwen9_test_vision` (as
-    Qwen4-MoE states `qwen4_moe_vision` where Qwen4-Exp states `qwen4_exp_vision`)."""
+class BackwardHalved(torch.autograd.Function):
+    """The identity forward whose backward halves what it is handed."""
+
+    @staticmethod
+    def forward(ctx, logits):
+        return logits.clone()
+
+    @staticmethod
+    def backward(ctx, gradient):
+        return gradient * 0.5
+
+
+class HalvedConfig(LlamaConfig):
+    """Llama's config under a type of its own, registered at runtime by a test."""
+
+    model_type = "tier2-backward-halved"
+
+
+class HalvedLlama(LlamaForCausalLM):
+    """Llama whose logits are Llama's and whose gradients are half of Llama's (`BackwardHalved`): a release
+    whose forward a family computes and whose backward it does not."""
+
+    config_class = HalvedConfig
+
+    def forward(self, *arguments, **keywords):
+        output = super().forward(*arguments, **keywords)
+        output.logits = BackwardHalved.apply(output.logits)
+        return output
+
+
+def renamed(tmp_path: Path, wrapper_fields: dict | None = None, **text_fields) -> Path:
+    """The Qwen 3.5 fixture released under a type no family registers, `qwen9_test`, with `wrapper_fields`
+    over its own, its text config `qwen9_test_text` with `text_fields` over its own and its vision config
+    `qwen9_test_vision` (as Qwen4-MoE states `qwen4_moe_vision` where Qwen4-Exp states
+    `qwen4_exp_vision`)."""
     directory = Path(shutil.copytree(SOURCE, tmp_path / "release"))
     config = json.loads((directory / "config.json").read_text())
+    config.update(wrapper_fields or {})
     config["model_type"] = "qwen9_test"
     config["text_config"] = {**config["text_config"], "model_type": "qwen9_test_text", **text_fields}
     config["vision_config"] = {**config["vision_config"], "model_type": "qwen9_test_vision"}
@@ -32,12 +66,13 @@ def renamed(tmp_path: Path, **text_fields) -> Path:
 
 
 def verified(tmp_path: Path, monkeypatch, release: Path) -> None:
-    """A lineage file holding `release`'s structure as Qwen 3.5's code under a new name, the process's."""
+    """A lineage file holding `release` as Qwen 3.5's code under a new name, the process's."""
     config = json.loads((release / "config.json").read_text())
     entry = {"model_type": "qwen9_test", "text_model_type": "qwen9_test_text", "candidate": "qwen3_5",
              "candidate_text": "qwen3_5_text", "transformers": "a commit", "evidence": "a digest",
              "structure": _lineage.structure(config),
              "text_structure": _lineage.structure(config["text_config"]),
+             "configs": [_lineage.exact(config), _lineage.exact(config["text_config"])],
              "sections": section_types(config, "qwen3_5")}
     path = tmp_path / "lineage.json"
     path.write_text(json.dumps({"releases": [entry]}))
@@ -56,20 +91,45 @@ def test_a_release_whose_lineage_nothing_verified_is_refused_with_its_candidate_
 
 
 def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_published(tmp_path, monkeypatch):
-    """A release whose structure a lineage file verified as Qwen 3.5's code under a new type loads through
-    Qwen 3.5's family: the model and every variable the fixture's own, its record tier 2 through that
-    family, and a save writes its config as published, under its own type; the same type with another
-    structure (an activation its code may not compute) is refused."""
+    """A release a lineage file verified as Qwen 3.5's code under a new type loads through Qwen 3.5's
+    family, whole and its language model alone: the model and every variable the fixture's own, its record
+    tier 2 through that family, and a save writes its config as published, under its own type, which loads
+    again. The same type stating anything else is refused, nothing verified of it: another activation,
+    another number its structure reads by type alone, or a repository's own code (`auto_map`)."""
     release = renamed(tmp_path)
     verified(tmp_path, monkeypatch, release)
     loaded, own = (Pretrained.load(directory, dtype="float32") for directory in (release, SOURCE))
     assert loaded.model == own.model
     jax.tree.map(np.testing.assert_array_equal, loaded.variables, own.variables)
     assert (loaded.lineage["tier"], loaded.lineage["lineage"]) == (2, "qwen3_5")
+    text, own_text = (Pretrained.load(directory, dtype="float32", text_only=True)
+                      for directory in (release, SOURCE))
+    assert text.model == own_text.model
     loaded.save(tmp_path / "saved")
     saved = json.loads((tmp_path / "saved" / "config.json").read_text())
     types = (saved["model_type"], saved["text_config"]["model_type"], saved["vision_config"]["model_type"])
     assert types == ("qwen9_test", "qwen9_test_text", "qwen9_test_vision")
-    other = renamed(tmp_path / "other", hidden_act="gelu")
-    with pytest.raises(ValueError):
-        Pretrained.load(other, dtype="float32")
+    assert Pretrained.load(tmp_path / "saved", dtype="float32").model == own.model
+    code = {"auto_map": {"AutoConfig": "configuration_qwen9.Qwen9Config"}}
+    for name, wrapper_fields, text_fields in (("activation", {}, {"hidden_act": "gelu"}),
+                                              ("setting", {}, {"rms_norm_eps": 0.125}), ("code", code, {})):
+        with pytest.raises(ValueError):
+            Pretrained.load(renamed(tmp_path / name, wrapper_fields, **text_fields), dtype="float32")
+
+
+def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_is_not_verified():
+    """Tier 2's probe of a release against its lineage's one candidate (tools/lineage_reference.py's
+    `verify`) holds its gradients as well as its logits: Llama's family computes `HalvedLlama`'s logits
+    and not its backward, so no lineage of it is recorded."""
+    from interop_support import tiny_config
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    from dew.interop import verify
+    from dew.interop.hf_decoders import families
+
+    AutoConfig.register(HalvedConfig.model_type, HalvedConfig, exist_ok=True)
+    AutoModelForCausalLM.register(HalvedConfig, HalvedLlama, exist_ok=True)
+    config = {**tiny_config("llama").to_dict(), "model_type": HalvedConfig.model_type}
+    verdict = verify._verified(config, verify.ModelSource(HalvedConfig.model_type),
+                               conventions=(("llama", families()["llama"]),))
+    assert isinstance(verdict, verify.Unmapped), verdict

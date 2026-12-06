@@ -694,7 +694,7 @@ def translate_wrapper_config(hf_config: Mapping[str, object]) -> WrapperFields:
     embedders also embed their hard vocabulary ranges.
     """
     # A release verified to be a registered wrapper's code under a new type reads as that wrapper reads its
-    # own (`_lineage.read_as`), its structure one lineage.json verified (`_lineage.admitted` refuses others).
+    # own (`_lineage.read_as`), its config one lineage.json verified (`_lineage.admitted` refuses others).
     hf_config = _lineage.read_as(hf_config)
     model_type = hf_config.get("model_type")
     read = None
@@ -1742,9 +1742,11 @@ def decoder_config(config: Mapping[str, object],
     overrides over its text_config (`language_model_config`), a quantized wrapper's module selection
     renamed with its tensors (`language_model_quantization`, over `inventory`'s tensor names); and any
     other config, a registered family's that reads its whole record among them (kimi_k25's), as it is.
-    DiffusionGemma's decoder is its whole model, refused (`WHOLE_DECODER`)."""
+    DiffusionGemma's decoder is its whole model, refused (`WHOLE_DECODER`). A release of a verified lineage
+    is read as its candidate first (`_lineage.read_as`), the config whole being the one its lineage admits."""
     from dew.interop.codecs import source_quantization
 
+    config = _lineage.read_as(config)
     if bundles(config):
         return bundle_text_config(config)
     if config.get("model_type") == "diffusion_gemma":
@@ -1772,7 +1774,9 @@ def bundle_text_config(config: Mapping[str, object]) -> Mapping[str, object]:
     """A media bundle's config as its family's text checkpoint states it: the same record without its
     towers' sections (`_BUNDLE_MEDIA`), the keys its towers alone read (`DecoderFamily.wrapper_placeholders`)
     and its folders' configs (`DecoderFamily.wrapper_folders`), which its decoder family reads as text
-    alone."""
+    alone; a release of a verified lineage read as its candidate first (`_lineage.read_as`), the config
+    whole being the one its lineage admits."""
+    config = _lineage.read_as(config)
     family = _bundled(_records.text(config["model_type"], "model_type"))
     own = () if family is None else (*family.wrapper_placeholders,
                                      *(folder_config(folder) for folder in family.wrapper_folders))
