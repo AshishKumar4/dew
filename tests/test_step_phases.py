@@ -595,6 +595,26 @@ def test_a_phase_inside_an_update_an_earlier_dew_saved_resumes_staged_as_it_trai
     assert staged == [[0] if read_as == "global" else [0, 8]] * 2
 
 
+def test_a_single_orders_position_an_earlier_dew_saved_resumes_into_phases_by_this_dews_rule():
+    """A position of one global order an earlier Dew saved, which records no staging rule (an earlier Dew's
+    phases' would), resumed into the global phases of `unaligned`, the second beginning inside an update:
+    refused at its first batch, as a fresh read is, its phases staged each its own; the earlier Dew staged
+    no phases of it to go on from (review of row 15638)."""
+    first = Pipeline(Memory(Indexed(1, 64))).shuffle(1).repeat().batch(8)
+    single = compile(first, read="memory", loading=READ).train(DataPartition())
+    assert isinstance(single, Checkpointable) and isinstance(single, Closeable)
+    next(single)
+    saved = json.loads(single.get_state())
+    single.close()
+    del saved[_position.ENVELOPE]["stages"]
+    stream = unaligned("global", 1).train(DataPartition(window=2))
+    assert isinstance(stream, PhasedStream)
+    stream.set_state(json.dumps(saved).encode())
+    with contextlib.closing(stream), pytest.raises(ValueError):
+        next(stream)
+    assert [stage.records for stage in stream.stages] == [0, 8]
+
+
 def test_a_run_an_earlier_dew_saved_inside_an_update_at_a_phase_start_resumes_the_update_whole(tmp_path):
     """A run over the global phases of `unaligned`, updates of two steps, saved after its first step at the
     boundary of its phases (the position main e22056aa1ae saved there, beside the step's state, its update

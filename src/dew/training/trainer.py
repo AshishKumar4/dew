@@ -1640,11 +1640,12 @@ class Trainer(Generic[Loss, Effects]):
         from its start, the replacement plan unchecked)."""
         partition = self._stream_partition()
         stream = dataset.train(partition)
-        run.stages = stages_of(stream)
         try:
             if saved is not None and isinstance(stream, Checkpointable):
                 run.restarting(restored_or_restarted(stream, saved, resume=self.data_resume,
                                                      step=run.current))
+            # Its stages as its restore left them (`dew.data.staging.PhaseStaging.earlier`).
+            run.stages = stages_of(stream)
             batch = next(iter(stream), None)
             position = stream.get_state() if isinstance(stream, Checkpointable) else None
         except BaseException:
@@ -1760,6 +1761,9 @@ class Trainer(Generic[Loss, Effects]):
                 # stops its peers before any of them places one. The prefetcher places it at the first step.
                 with run.startup.phase("read", "reading the first batch"):
                     first = waited_read(run, interval, agree=True, peek=True)
+                # Its stages as its restore, done as it read its first batch, left them, before its fit check
+                # and first compile key on them (`dew.data.staging.PhaseStaging.earlier`).
+                self._shape = staged(self._shape, stages_of(opened))
                 if first is not None:
                     # The phase it was read in, which its fit check and fresh compile read (`PhasePasses.at`).
                     self.phase_passes.at(first)
@@ -1780,9 +1784,7 @@ class Trainer(Generic[Loss, Effects]):
                 # Its first batch read, so its worker has restored the stream or started it again
                 # (`_prefetched`), which the run reports as it starts (`DataRestarted`).
                 waited_read(run, interval, agree=True, peek=True)
-            # Its stages as its restore, done once its first batch was read, left them: a run of phases an
-            # earlier Dew saved stages as that Dew did (`dew.data.staging.PhaseStaging.earlier`).
-            self._shape = staged(self._shape, stages_of(opened))
+                self._shape = staged(self._shape, stages_of(opened))
         with run.startup.phase("place", "placing the state"):
             state, shardings = placed(begun)
         if begun is not None:

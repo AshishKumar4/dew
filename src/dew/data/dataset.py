@@ -1805,8 +1805,10 @@ class PhasedStream(Cursored):
         self._records = saved.records
         self._origin = (phase, saved.origin) if saved.origin else None
         if self._staging is not None:
-            # Staged by the rule it was saved under: an earlier Dew's where none (`_position.STAGES`).
-            self._staging.earlier = saved.stages is None
+            # Staged by the rule it was saved under: an earlier Dew's where a run of phases names none
+            # (`_position.STAGES`), a single order's resumed into phases by this Dew's.
+            phased = saved.plan is not None and "phases" in saved.plan
+            self._staging.restored(saved.stages is None and phased)
 
     def restarted(self, steps: int, saved: bytes | None) -> bytes:
         """This run's position where a resume starts its data again at step `steps`, the run's, from `saved`,
@@ -1816,7 +1818,10 @@ class PhasedStream(Cursored):
         places it. On the step clock the progress is `steps`, the records this stream's own batches
         make of them; on the token clock the phases the run's commits ended, at the records `saved`
         states, or none where nothing of `saved` is readable, its committed tokens then ending them
-        from the start (`dew.training._fit.stage_reached`)."""
+        from the start (`dew.training._fit.stage_reached`). Its data started again by this Dew, it stages
+        by this Dew's rule (`_position.STAGES`)."""
+        if self._staging is not None:
+            self._staging.restored(False)
         if self._tokens is None:
             records = 0
             for phase, batch in enumerate(self.batches):
@@ -2144,8 +2149,11 @@ class StepPhases(Forwarding):
         """This run's position where a resume starts its data again at step `steps`, the run's: the phase
         that step stands in, its own stream opened at its start, and the run's steps, so each later phase
         ends at the step it was written to; on the token clock the first, which the run's commits then end
-        where they reached (`dew.training._fit.phases_ended`)."""
+        where they reached (`dew.training._fit.phases_ended`). Its data started again by this Dew, it
+        stages by this Dew's rule (`_position.STAGES`)."""
         self._steps = steps
+        if self._staging is not None:
+            self._staging.restored(False)
         return self.get_state()
 
     def set_state(self, state: bytes) -> None:
@@ -2192,9 +2200,6 @@ class StepPhases(Forwarding):
                               f"{self.CONTINUES if any(self._shared) else None!r} "
                               "(docs/design/data.md, the rules): resume it by the data plan version it was "
                               "saved under, as a run config's resume does")
-        if self._staging is not None:
-            # Staged by the rule it was saved under: an earlier Dew's where none (`_position.STAGES`).
-            self._staging.earlier = "stages" not in saved
         # What a position saved before phases shared corpora holds of them: none.
         from dew.data.mixing import Left
 
@@ -2221,13 +2226,16 @@ class StepPhases(Forwarding):
             # corpora it carries carried into it: the phases before it are all a resume holds the run to.
             self._left(carry=False)
         self._steps = steps
-        if own is None:
-            return
-        stream = self._stream(phase, carry=False)
-        if not isinstance(stream, Checkpointable):
-            raise TypeError(f"phase {phase}'s stream keeps no position")
-        encoded = boolean(saved["encoded"], "the saved position's encoding")
-        stream.set_state(own if encoded else json.loads(own))
+        if own is not None:
+            stream = self._stream(phase, carry=False)
+            if not isinstance(stream, Checkpointable):
+                raise TypeError(f"phase {phase}'s stream keeps no position")
+            encoded = boolean(saved["encoded"], "the saved position's encoding")
+            stream.set_state(own if encoded else json.loads(own))
+        if self._staging is not None:
+            # Staged by the rule it was saved under, once restored: an earlier Dew's where none
+            # (`_position.STAGES`).
+            self._staging.restored("stages" not in saved)
 
     def _held_ends(self, ends: list[int], steps: int, tokens: list[int]) -> list[int | None]:
         """The ends a restore of a position that finished phases at `ends`, in steps, having read `steps`,
