@@ -123,7 +123,7 @@ from dew.quantization import (
     decoded_frozen_fp8,
     measured_fp8_sites,
 )
-from dew.registry import Wrapper, rebuilt, wrapper_layers
+from dew.registry import Wrapper, rebuilt, rewrapped, wrapper_layers
 
 PEFT_CONFIG = "adapter_config.json"
 PEFT_WEIGHTS = "adapter_model.safetensors"
@@ -1853,14 +1853,10 @@ def unadapted(model: nn.Module) -> nn.Module:
     """`model` without its adapter: its base class over the same fields, in
     every other wrapper its class wraps that base in (a quantization), in
     order. A model no adapter wraps is itself."""
-    base, layers = wrapper_layers(type(model))
+    _, layers = wrapper_layers(type(model))
     if not any("_dew_lora_interceptor" in vars(layer) for layer in layers):
         return model
-    model = rebuilt(base, model)
-    for layer in reversed(layers):
-        if "_dew_lora_interceptor" not in vars(layer):
-            model = layer._dew_wrapper().apply(model)
-    return model
+    return rewrapped(model, kept=lambda record: None if isinstance(record, AdapterRecord) else record)
 
 
 __all__ = ["Adapter", "AdapterRecord", "AdapterSet", "LoRA", "Target", "adapter_names",

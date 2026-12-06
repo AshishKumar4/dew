@@ -1702,6 +1702,23 @@ def wrapper_layers(model_type: type) -> tuple[type, tuple[WrapperClass, ...]]:
     return model_type, tuple(layers)
 
 
+def rewrapped(model: nn.Module, changed: Callable[[nn.Module], nn.Module] = lambda base: base,
+              kept: Callable[[Wrapper], Wrapper | None] = lambda record: record) -> nn.Module:
+    """`model`'s base (the class its wrappers wrap, `wrapper_layers`) with `changed` made to it, each of its
+    wrappers' records as `kept` gives it (None leaves that wrapper off) applied over the result again, the
+    innermost first, as a recorded run's model is built (`ModelConfig.build`): a wrapper reads the base it
+    was applied to (an adapter its targets' sites), so a base that changes is wrapped anew. A model no
+    wrapper wraps is `changed(model)`."""
+    base, layers = wrapper_layers(type(model))
+    if not layers:
+        return changed(model)
+    result = changed(rebuilt(base, model))
+    for layer in reversed(layers):
+        if (record := kept(layer._dew_wrapper())) is not None:
+            result = record.apply(result)
+    return result
+
+
 def recorded_names(owner: type) -> tuple[str, ...]:
     """The fields a record of the dataclass `owner` holds (`record_fields` writes them, `from_record`
     reads them): its constructor's, none marked unrecorded (`_recorded`)."""
