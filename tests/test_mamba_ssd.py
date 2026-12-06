@@ -372,31 +372,6 @@ def test_the_templates_ssd_training_at_the_4bs_widths_is_as_exact_as_the_ports(r
                         truth_fn=jax.jit(truth))
 
 
-def test_the_grouped_ssd_read_is_the_default_of_its_timed_form_alone():
-    """GH200 30B's grouped dB/dC read (`template._rate_schedule`) is the default of the form its timing
-    qualified alone: 128-token chunks, a skip and a bf16 output on a GH200 (row 15308); each neighbour, a
-    64-token chunk, no skip, an fp32 output or an A100, keeps entered alone."""
-    import types
-
-    from dew.nn.kernels.templates.recurrence import template
-
-    shape = jax.ShapeDtypeStruct
-    q = shape((1, 4096, 8, 128), jnp.bfloat16)
-    v = shape((1, 4096, 64, 64), jnp.bfloat16)
-    g = shape((1, 4096, 64), jnp.float32)
-    gh200, a100 = (types.SimpleNamespace(device_kind=kind)
-                   for kind in ('NVIDIA GH200 480GB', 'NVIDIA A100-SXM4-40GB'))
-
-    def schedule(target, chunk=128, skip=True, wide=False):
-        bound = template.MOSAIC.bind(q, q, v, g, g, None, None, delta=False, rounded=True, scale=1.0,
-                                     skip=shape((64,), jnp.float32) if skip else None, wide=wide)
-        return template._rate_schedule(bound, target, training=True, chunk=chunk)
-
-    assert schedule(gh200) == ('entered', True)
-    for neighbour in (schedule(gh200, chunk=64), schedule(gh200, skip=False), schedule(gh200, wide=True),
-                      schedule(a100)):
-        assert neighbour == ('entered', False), neighbour
-
 
 @pytest.mark.parametrize('form', ['grouped-dB-dC', 'fused-score'])
 def test_a_readout_apart_from_its_own_write_has_no_diagonal_gradient_on_a_measured_read(form):

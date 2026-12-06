@@ -125,8 +125,9 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
     """`mamba_selective_scan` (modeling_mamba.py:175-282) after the softplus.
 
     `x` and `dt` `[B, S, D]`, `A` `[D, N]`, `B` and `C` `[B, S, N]`, `D` `[D]`;
-    returns `(output [B, S, D], state [B, D, N])` computed in `at_least_fp32`
-    and cast back. `starts` `[B, S]` marks packed documents' first tokens,
+    returns `(output [B, S, D], state [B, D, N])` computed in `at_least_fp32`,
+    the output cast back and the state left so (a decode cache holds it
+    unrounded). `starts` `[B, S]` marks packed documents' first tokens,
     whose entering state drops. A call shorter than a chunk scans its own
     length, so a decode step is the recurrence's one step. A forked call
     (`forked`, `recurrence_chunk.Chunk.loads`; `state` `[B, S', D, N]` its
@@ -183,7 +184,7 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
         out, last = jax.vmap(walk)(rowed(x), rowed(dt), rowed(B), rowed(C), loads, stores,
                                    jnp.asarray(state, work))
         out = out.reshape(batch, length + pad, channels)[:, :length] + skip
-        return out.astype(dtype), last.astype(dtype)
+        return out.astype(dtype), last
     steps = tuple(chunks(t) for t in (x, dt, B, C, resets))
     carried = (rows_like(jnp.zeros((batch, channels, A.shape[-1]), work), x) if state is None
                else jnp.asarray(state, work))
@@ -195,7 +196,7 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
     else:
         final, out = jax.lax.scan(scanned, carried, steps)
     out = jnp.moveaxis(out, 0, 1).reshape(batch, length + pad, channels)[:, :length] + skip
-    return out.astype(dtype), final.astype(dtype)
+    return out.astype(dtype), final
 
 
 def _forked_row(scanned, x, dt, B, C, loads, stores, given, *, documents: int, held: int, segments,
@@ -369,8 +370,10 @@ class Mamba(nn.Module):
         valid = tokens.valid
         shards = sequence_split(decode, tokens)
         mixed, gate = jnp.split(self.in_proj(x), 2, axis=-1)
-        # The conv and the scan run in fp32, as the reference's torch path
-        # casts them, or in the model's own dtype where it is wider.
+        # The conv and the scan run in fp32, as the reference's torch path casts them, or in the model's own
+        # dtype where it is wider: the conv's output rounded to a 16-bit layer's dtype under the fast forms,
+        # as mamba_ssm's fast path gives it, held its cotangent past its layer in a trainer's step
+        # (test_step_memory_2's mamba case, train 1655).
         wide = at_least_fp32(mixed.dtype)
         taps, bias = self.conv1d()
         if shards > 1:
@@ -409,7 +412,7 @@ class Mamba(nn.Module):
         `recurrence_chunk.selective_scan`). It reads no operand of a token's beside them (`sides`)."""
         del valid, sides
         xs, step, B, C = projected
-        wide = xs.dtype
+        wide = at_least_fp32(xs.dtype)
         # The scan on the kernel its selector gives each product (`recurrence_chunk.SELECTIVE`).
         rate = -accurate_exp(jnp.asarray(self.A_log, wide))
         return recurrence_chunk.selective_scan(

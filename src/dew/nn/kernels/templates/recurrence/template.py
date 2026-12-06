@@ -18,7 +18,7 @@ import functools
 import math
 import threading
 from collections.abc import Hashable, Iterable, Iterator, Sequence, Set
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 import jax
 import jax.numpy as jnp
@@ -45,54 +45,39 @@ def _widths(ba: tokamax.BoundArguments, family: mosaic.Family, *, training: bool
     return (*widths, jnp.dtype(dtype))
 
 
-# Native forward + backward, dA and every other leaf at B1, BF16, unpacked, live scalar rate.
-# REC-P0-SSD-{a100,gh200}-bd008a3eb: use only the measured SKUs and extents.
-_ENTERED_RATE_CELLS = {
-    ('NVIDIA A100-SXM4-40GB', 2048, 8, 96, 128, 80),
-    ('NVIDIA A100-SXM4-40GB', 4096, 8, 96, 128, 80),
-    ('NVIDIA A100-SXM4-40GB', 4096, 8, 64, 128, 64),
-    ('NVIDIA GH200 480GB', 2048, 8, 96, 128, 80),
-    ('NVIDIA GH200 480GB', 4096, 8, 96, 128, 80),
-    ('NVIDIA GH200 480GB', 4096, 8, 64, 128, 64),
-}
-
-
-def _rate_schedule(ba, target, training, chunk: int):
+def _rate_schedule(ba, training) -> tuple[Literal['both', 'entered'], bool]:
+    """A bf16 SSD training call's boundary schedule (`Tiles.rate_boundary`, `Tiles.grouped_read`): its
+    entered memories alone in two limbs ('entered'), the rate's gradient reading both of each boundary's
+    (`mainloop.Call.gradient_memories`), and its dB/dC read group-major over the state planes in place
+    (`ssd_grouped`, where its kernels take the call's widths, `mainloop_backward._grouped_takes`); every
+    other call both limbs, no grouped read. On par with mamba_ssm wherever timed, every leaf and dA as both
+    limbs' (REC-P0-SSD-{a100,gh200}-bd008a3eb: Nemotron-H 4B and 30B, A100 and GH200), a property of the
+    call's form, not of a device or a shape (bible §6: only a measured loss keeps a route off). The grouped
+    read took Nemotron-H 30B's training from entered alone's 1.0265 to 0.8712 ms on a GH200 (mamba_ssm
+    0.8651) and from 2.2653 to 1.9348 on an A100 (1.9387), its live bytes 461.5 MB there against entered's
+    404.9 (REC-P0-SSD30-peak-{a100,gh200}-58d07e93), far under mamba_ssm's own training peak (765 MB to the
+    template's entered 426 at T4096, REC-parity-a100-5f87578b; kernel-templates.md's bar: time and peak
+    against the best existing kernel)."""
     args = ba.arguments
-    q, v = args['query'], args['value']
-    if (not training or _dtype(ba) != jnp.bfloat16 or q.shape[0] != 1 or args.get('delta', True)
+    if (not training or _dtype(ba) != jnp.bfloat16 or args.get('delta', True)
             or not args.get('rounded') or args.get('apart') or args.get('values_gated')
             or not args.get('decayed', True) or args['g'].ndim != 3
             or any(args.get(n) is not None for n in ('starts', 'forked', 'state', 'firsts', 'reads',
                                                      'normed', 'gate'))):
         return 'both', False
-    cell = (target.device_kind, q.shape[1], q.shape[2], v.shape[2], q.shape[-1], v.shape[-1])
-    if cell not in _ENTERED_RATE_CELLS:
-        return 'both', False
-    # GH200 30B at its 128-token chunks, a skip and its bf16 output (the timed training form): the grouped
-    # dB/dC programs reading the state planes in place took training from entered alone's 1.0265 to 0.8712
-    # ms (mamba_ssm 0.8651), its live bytes 364,007,272 to 318,918,232, every leaf and dA as entered's. An
-    # A100's, as fast (1.9348 against 2.2653, mamba_ssm 1.9387), held 461,540,952 against 404,918,120 bytes at
-    # its 64-token chunks and keeps entered alone (REC-P0-SSD30-peak-{a100,gh200}-58d07e93).
-    grouped = (cell == ('NVIDIA GH200 480GB', 4096, 8, 64, 128, 64) and args.get('scale') == 1.
-               and chunk == 128 and args.get('skip') is not None and not args.get('wide', False))
-    return 'entered', grouped
+    return 'entered', True
 
 
-def measured_lightning_slope(target, shape, dtype):
-    """Explicit release slope and rectangular state walk qualified at this exact live cell."""
-    if jnp.dtype(dtype) != jnp.bfloat16 or shape[2:] != (64, 128):
-        return False
-    batch, length = shape[:2]
-    if target.device_kind == 'NVIDIA GH200 480GB':
-        return batch in (1, 8) and length in (256, 2048, 4096, 8192)
-    return target.device_kind == 'NVIDIA A100-SXM4-40GB' and (batch, length) == (1, 4096)
-
-
-def _local_score_head(ba, target, training):
+def _local_score_head(ba, training) -> bool:
+    """Whether a training call's tiles fuse its scores' gradient into its local backward
+    (`Tiles.local_scores`, `mainloop.Call.fuse_scores`): a lightning head's, its decay a constant of the
+    layer (no gradient reaches it), each head one slope (`dew.nn.mixers.lightning`'s full rows), bf16 under
+    the fast forms, a full readout without the delta rule. MiniMax-Text-01's heads took training from 1.33x
+    fla's to 0.979x on an A100 and 0.795x on a GH200 at lower peaks (REC-P0-Lightning-same-slope,
+    6d930c109); a call whose fused launches do not hold takes the unfused ones (`Mosaic._staged`)."""
     a = ba.arguments
     q, v = a['query'], a['value']
-    return (training and measured_lightning_slope(target, v.shape, _dtype(ba)) and q.shape == v.shape
+    return (training and _dtype(ba) == jnp.bfloat16 and q.shape == v.shape and a['g'].ndim == 1
             and a.get('unit_write') and not a.get('decayed', True) and not a.get('delta', True)
             and a.get('rounded') and not a.get('apart') and a.get('starts') is None
             and a.get('forked') is None)
@@ -469,7 +454,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
 def _refused_backward(dtype, delta: bool, g) -> NotImplementedError:
     """The refusal of a call's gradient the fast backward does not take (`mosaic_rule`'s)."""
     form = (f"{dtype.name}, {'the delta rule' if delta else 'no delta rule'}, a decay a "
-            f"{'head' if g.ndim == 3 else 'key dimension'}")
+            f"{'key dimension' if g.ndim == 4 else 'head'}")
     return NotImplementedError(
         f"the recurrence template's fast backward takes no gradient of this call ({form}, or its launches "
         "past the device's at these tiles): the delta rule's selector gives a training call it refuses the "
@@ -1232,23 +1217,26 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # Widest first: the first legal width whose output launch hides latency, else the first legal, each
         # width's launches planned once, for its fit, its output's latency and its rings alike.
         widest = shallowest = None
-        boundary, grouped = _rate_schedule(ba, target, training, chunk)
-        local_scores = _local_score_head(ba, target, training)
+        boundary, grouped = _rate_schedule(ba, training)
         # An accurate call's three-part products by order, an accumulator an order (`Tiles.grouped_terms`):
         # six fresh sums a product held an fp32 output's registers past its cap on an H100 (row 15347).
         terms = not ba.arguments.get('rounded', False)
-        for width in widths:
-            tiles = mainloop.Tiles(block, 1, None if width == block else width, walkers, chunk=chunk,
-                                   rate_boundary=boundary, grouped_read=grouped, local_scores=local_scores,
-                                   grouped_terms=terms)
-            if tiles in refused:
-                continue
-            launches = self._product_launches(ba, tiles, target, training=training)
-            if not self._product_holds(ba, tiles, target, training=training, launches=launches):
-                continue
-            widest = widest or (tiles, launches)
-            if _output_hides(launches, target):
-                shallowest = (tiles, launches)
+        # A fused scores' gradient where its launches hold at some width, else the unfused launches.
+        for local_scores in (True, False) if _local_score_head(ba, training) else (False,):
+            for width in widths:
+                tiles = mainloop.Tiles(block, 1, None if width == block else width, walkers, chunk=chunk,
+                                       rate_boundary=boundary, grouped_read=grouped,
+                                       local_scores=local_scores, grouped_terms=terms)
+                if tiles in refused:
+                    continue
+                launches = self._product_launches(ba, tiles, target, training=training)
+                if not self._product_holds(ba, tiles, target, training=training, launches=launches):
+                    continue
+                widest = widest or (tiles, launches)
+                if _output_hides(launches, target):
+                    shallowest = (tiles, launches)
+                    break
+            if widest is not None:
                 break
         shallowest = shallowest or widest
         if shallowest is None:
@@ -1317,7 +1305,9 @@ class Mosaic(base.Template[mainloop.Tiles]):
         dtype = jnp.result_type(*(arguments[name].dtype for name in ("query", "key", "value")))
         if dtype not in (jnp.bfloat16, jnp.float16, jnp.float32):
             return False
-        taken = (arguments["g"].ndim == 3
+        # A decay a head's, a token's or a head's constant (rank 3 or 1), every form; a key dimension's
+        # (rank 4) where its refusal passes.
+        taken = (arguments["g"].ndim != 4
                  or mainloop.per_key_refusal(dtype, rounded=arguments.get("rounded", False)) is None)
         family = bundle(target, dtype)
         if not (taken and family is not None and target.tensor_rate("16bit") is not None):
