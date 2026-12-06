@@ -247,6 +247,31 @@ def test_the_peak_is_dews_dense_bf16_figure_for_a_named_device(tmp_path):
     assert time["device_busy_ms_per_step"] == 1.0
 
 
+def test_the_step_program_is_the_one_the_device_timeline_spent_most_on(tmp_path):
+    """The step is the program whose kernels took the device's time, though XProf's table, which attributes
+    a step under command buffers in part, sums more self time to a bookkeeping program (a decision trainer's,
+    row 15703): the split is the step's. Where the table holds no row of that step, its split would be
+    empty: the run fails, naming it, rather than reporting a split of nothing."""
+    gemm = "%custom-call.1 = bf16[8,8]{1,0} custom-call()"
+    step = ("15", "custom-call", "custom-call.1", gemm, "jit(step)/dot_general", "1", 400.0, "")
+    bookkeeping = ("99", "fusion", "fusion.1", "%fusion.1 = f32[] fusion()", "jit(bookkeep)/add", "1", 900.0,
+                   "")
+    out, command = tmp_path / "attribution.json", ["--trace", str(tmp_path / "profile")]
+    captured(tmp_path, [step, bookkeeping], 1e6)
+    traced(tmp_path, [("Stream #14(Compute)", "cublas_gemm", 0, 3, 15),
+                      ("Stream #14(Compute)", "add", 3, 3.1, 99)])
+    assert attribute.main([*command, "--out", str(out)]) == 0
+    time = json.loads(out.read_text())["time"]
+    assert time["step_program"] == "15" and time["device_busy_ms_per_step"] == 3.0, time
+    assert time["by_kind_ms"], time
+    for report in (tmp_path / "profile" / "capture-a" / "reports").iterdir():
+        report.unlink()
+    (tmp_path / "profile" / "capture-a" / "reports").rmdir()
+    captured(tmp_path, [bookkeeping], 1e6)
+    assert attribute.main([*command, "--out", str(out)]) == 1
+    assert json.loads(out.read_text())["time"]["step_program"] == "15"
+
+
 @pytest.mark.gpu(reason="a profiled case reads its device timeline, which a CPU trace holds none of")
 def test_a_profiled_benchmark_case_writes_the_reports_attribute_step_reads(tmp_path):
     """tools/benchmark_step.py's `--profile-dir` captures the case's steps as a `dew.Profiler` capture with
