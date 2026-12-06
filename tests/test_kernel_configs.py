@@ -185,10 +185,11 @@ def test_a_kernel_gradients_planner_sizes_the_ring_its_kernel_allocates():
 
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     launch = grouped_matmul.MosaicTgmm()
-    tokens, cotangent, sizes = bf16((64, 128)), bf16((64, 64)), jax.ShapeDtypeStruct((1,), jnp.int32)
+    tokens, cotangent, sizes = bf16((64, 128)), bf16((64, 128)), jax.ShapeDtypeStruct((1,), jnp.int32)
     cases = []
     for name, gather, splits in (("split", None, 2), ("no tables", (None, None), 1)):
-        tiles = tiling.Tiles(128, 64, 32, 3, 1, warpgroups=2, family="mma.sync", splits=splits)
+        # 128 columns, so two consumers share each 32-row block's by whole swizzled rows (`mosaic_sm80`).
+        tiles = tiling.Tiles(128, 128, 32, 3, 1, warpgroups=2, family="mma.sync", splits=splits)
         with generation.assumed("sm80"):
             ba = launch.bind(tokens, cotangent, sizes, (), *(() if gather is None else (gather,)),
                              out_dtype="float32", interpret=False, dense=True)
