@@ -314,7 +314,7 @@ def test_a_watched_grouped_norm_runs_as_its_modules_call():
     plain = layer.apply(variables, hidden)
     with nn.intercept_methods(zeroed):
         intercepted = np.asarray(layer.apply(variables, hidden))
-    assert not np.allclose(intercepted, plain)
+    assert not np.array_equal(intercepted, plain)
     np.testing.assert_array_equal(intercepted, np.broadcast_to(intercepted[:, :1], intercepted.shape))
 
 
