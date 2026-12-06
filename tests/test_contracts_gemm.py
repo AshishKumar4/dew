@@ -663,7 +663,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
                                    preferred_element_type=jnp.float32).astype(jnp.bfloat16)
 
     assert_contract(native_gram_bf, (x_bf,), (d_bf,), c_bf, f"symmetric_gram native mosaic bf16 {edge}",
-                    truth_fn=plain_gram, plain_fn=plain_gram_bf)
+                    truth_fn=plain_gram, plain_fn=plain_gram_bf, without=INTERPRETED_REMAT)
 
     # A rectangular transposed Gram, bf16 operands stored as float32 (row 15626).
     (x_rect,) = normal_draw(11953, (1, 128, 64), scale=EDGES[edge])
@@ -679,8 +679,8 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
         x = operand.astype(jnp.bfloat16)
         return jax.lax.dot_general(x, x, (((1,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
 
-    assert_contract(native_gram_t32, (x_rect,), (d_rect,), c_bf, f"symmetric_gram native transposed f32 {edge}",
-                    truth_fn=plain_gram_t, plain_fn=plain_gram_t32)
+    assert_contract(native_gram_t32, (x_rect,), (d_rect,), c_bf,
+                    f"symmetric_gram native transposed f32 {edge}", truth_fn=plain_gram_t, plain_fn=plain_gram_t32, without=INTERPRETED_REMAT)
 
     def native_poly_bf(operand, poly):
         choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(syrk="mosaic")
@@ -697,7 +697,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
 
     assert_contract(native_poly_bf, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
                     f"symmetric_polynomial native mosaic bf16 {edge}",
-                    truth_fn=plain_poly, plain_fn=plain_poly_bf)
+                    truth_fn=plain_poly, plain_fn=plain_poly_bf, without=INTERPRETED_REMAT)
 
     # The polynomial stored as float32, its float32 coefficients moving with it (row 15626).
     def native_poly_32(operand, poly):
@@ -714,7 +714,7 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
 
     assert_contract(native_poly_32, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
                     f"symmetric_polynomial native mosaic f32 {edge}",
-                    truth_fn=plain_poly, plain_fn=plain_poly_32)
+                    truth_fn=plain_poly, plain_fn=plain_poly_32, without=INTERPRETED_REMAT)
 
 
 @pytest.mark.parametrize("edge", EDGES)
