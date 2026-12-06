@@ -61,11 +61,16 @@ class Kind(NamedTuple):
     """The fewest and most rows the receipt timing its `matrix` timed (`Timed.span`): one matrix's products
     over another receipt's rows are a cell of their own (the 4B's up input gradient: the template's at 24,576
     tokens, M-EM-36, XLA's at 8,192, M-NG-45b), None where no receipt timed it."""
+    promoted: bool = False
+    """Whether its call asks each depth step's partial added apart (a promoted product's `exact_sums`: an
+    fp32 output asked above the default precision): a cell no declaration holds, its route its precision's,
+    the template's wherever it takes the call (XLA's dot sums 16-bit products as the tensor cores do), never
+    a receipt's speed (row 15757)."""
 
     def __str__(self) -> str:
         parts = (('fp8',) * self.fp8 + ('gathered',) * self.gathered + ('scattered',) * self.scattered
                  + ('formed',) * self.formed + ('epilogued',) * self.epilogued
-                 + ('together',) * self.together)
+                 + ('together',) * self.together + ('promoted',) * self.promoted)
         rows = () if self.span is None else (f'at {self.span[0]}-{self.span[1]} rows',)
         timed = () if self.matrix is None else ('x'.join(map(str, self.matrix)), *rows)
         return ' '.join(('dense' if self.dense else 'grouped', self.made.value, *parts, *timed))
