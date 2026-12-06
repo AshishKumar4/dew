@@ -299,10 +299,8 @@ def selected[C](op: Op[C], case: C, named: str | None = None, *, preference: tup
                 ) -> Kernel[C]:
     """The kernel `select` runs for `case`, reporting nothing: what a caller reads ahead of the dispatch
     that reports it (the kernel a call that built its mask names, a projection's choice between XLA's
-    program and the GEMM template's launches, which select their own), raising as `select` does. A
-    declared cell's kernel is read without the kernel the op would prefer there, which only a report names
-    (`_old_route`): deriving that one's plan for no report cost a decode's trace a second a projection."""
-    return _lowered(op, _decided(op, case, named, preference, reported=False)[0])
+    program and the GEMM template's launches, which select their own), raising as `select` does."""
+    return _lowered(op, _decided(op, case, named, preference)[0])
 
 
 def _lowered[C](op: Op[C], kernel: Kernel[C]) -> Kernel[C]:
@@ -312,11 +310,11 @@ def _lowered[C](op: Op[C], kernel: Kernel[C]) -> Kernel[C]:
     return kernel
 
 
-def _decided[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ...], *,
-                reported: bool = True) -> tuple[Kernel[C], str, Refusal | None, str | None]:
+def _decided[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ...]
+                ) -> tuple[Kernel[C], str, Refusal | None, str | None]:
     """`select`'s kernel for `case`, the kernel preferred, the preferred one's refusal and the kernel that
-    forced the choice (the call, its own `chosen`, then `named_from`), None where nothing did; a declared
-    cell's preference only where `reported` (`selected` reads the kernel alone). Within a model's draw of
+    forced the choice (the call, its own `chosen`, then `named_from`), None where nothing did, each kernel
+    asked of the call once (`_eligibility`) and none past the one it runs. Within a model's draw of
     its variables, the op's first generic kernel capable of the case (`generation.drawing`): its measured
     requirements, a device's memory and speed, are no draw's, which runs nothing (a compile-only GPU's
     memory read raised where it was asked)."""
@@ -328,18 +326,19 @@ def _decided[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ..
         return generic, generic.name, None, None
     insisted = _named(op, named)
     soft = insisted is None and bool(preference)
+    refused = _eligibility(case)
     if soft:
         # The call's own order, exactly: its first the call's pick, the rest its fallbacks in turn.
         preferred = preference[0]
         candidates = [op.kernel(name) for name in preference]
         first = candidates[0]
     else:
-        old = None if insisted is not None else _old_route(op, case, reported=reported)
+        old = None if insisted is not None else _old_route(op, case, refused)
         if old is not None:
             return (*old, None)
         preferred = insisted if insisted is not None else _stated(op, case)
         if preferred is None:
-            return _ordered(op, case)
+            return _ordered(op, refused)
         first = op.kernel(preferred)
         # An insisted kernel hands a call a handoff turns down first, to the op's next kernels in turn; a
         # generic one to the next generic ones.
@@ -351,9 +350,12 @@ def _decided[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ..
     for kernel in candidates:
         # A kernel a call names or picks passes what the targets measured of it; its requirements are
         # evaluated up to the first that refuses, which decides (a handoff's call is outside the kernel, so
-        # it goes on to the next).
-        refusals = kernel.refusals(case, forced=insisted is not None or (soft and kernel is first))
-        found = next(refusals, None)
+        # it goes on to the next). One no call forces is asked once a decision (`_eligibility`).
+        if insisted is not None or (soft and kernel is first):
+            refusals = kernel.refusals(case, forced=True)
+            found = next(refusals, None)
+        else:
+            refusals, found = iter(()), refused(kernel)
         if found is None:
             return kernel, preferred, refusal, insisted
         if kernel is first:
@@ -363,12 +365,13 @@ def _decided[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ..
     raise ValueError(f"no {op.choice} kernel takes this call ({refusal})")
 
 
-def _old_route[C](op: Op[C], case: C, *, reported: bool = True
+def _old_route[C](op: Op[C], case: C, refused: Callable[[Kernel[C]], Refusal | None]
                   ) -> tuple[Kernel[C], str, Refusal | None] | None:
-    """The kernel a declared cell runs (`Op.declared`): its kernel where it takes the call, the kernel the
-    op would prefer otherwise, and that one's refusal naming the receipt (where `reported`: else the
-    declared kernel as its own preference); None where the call's cell is not declared or its kernel cannot
-    run it."""
+    """The kernel a declared cell runs (`Op.declared`): its kernel where it takes the call (`refused`, the
+    decision's one asking of each kernel), the op's preference its receipt measured against, named by the
+    op's rule or its order alone (`_preferred`), and a refusal naming the receipt where the two differ;
+    None where the call's cell is not declared or its kernel cannot run it, the op's order then asking that
+    kernel no more."""
     if not op.declared or not isinstance(case, Celled):
         return None
     cell = case.cell
@@ -376,9 +379,9 @@ def _old_route[C](op: Op[C], case: C, *, reported: bool = True
         return None
     kernel, receipt = op.declared[cell]
     name = kernel.name
-    if kernel.refused(case) is not None:
+    if refused(kernel) is not None:
         return None
-    preferred = _preferred(op, case) if reported else name
+    preferred = _preferred(op, case)
     if preferred == name:
         return kernel, name, None
     return kernel, preferred, Refusal(
@@ -388,14 +391,27 @@ def _old_route[C](op: Op[C], case: C, *, reported: bool = True
 
 
 def _preferred[C](op: Op[C], case: C) -> str:
-    """The kernel `op` prefers for `case`: its measured preference where it states one for the case
-    (`_stated`); else the first non-generic kernel that takes it, no kernel after it asked, else the first of
-    them, whose refusal the route then names."""
+    """The kernel a declared cell's receipt measured against (`Op.declared`): the op's rule's (`_stated`),
+    else its first non-generic kernel, the one its order tries first. No kernel is asked of the call for it:
+    a report's counterfactual asked past the cell's kernel derived plans no run takes (row 15605's review:
+    an A100's declared CUTLASS forward asked Mosaic's and Triton's requirements to name one)."""
     if (stated := _stated(op, case)) is not None:
         return stated
-    natives = [kernel for kernel in op.kernels if not kernel.generic]
-    taking = next((kernel for kernel in natives if kernel.refused(case) is None), None)
-    return (taking or (natives or list(op.kernels))[0]).name
+    return next((kernel for kernel in op.kernels if not kernel.generic), op.kernels[0]).name
+
+
+def _eligibility[C](case: C) -> Callable[[Kernel[C]], Refusal | None]:
+    """Each kernel's first refusal of `case` (`Kernel.refused`), asked once a decision however many of its
+    steps reach it (a declared cell's kernel, then the op's order): a requirement may derive a launch's
+    plan."""
+    asked: dict[str, Refusal | None] = {}
+
+    def refused(kernel: Kernel[C]) -> Refusal | None:
+        if kernel.name not in asked:
+            asked[kernel.name] = kernel.refused(case)
+        return asked[kernel.name]
+
+    return refused
 
 
 def _stated[C](op: Op[C], case: C) -> str | None:
@@ -403,25 +419,26 @@ def _stated[C](op: Op[C], case: C) -> str | None:
     return None if op.preferred is None else op.preferred(case)
 
 
-def _ordered[C](op: Op[C], case: C) -> tuple[Kernel[C], str, Refusal | None, None]:
+def _ordered[C](op: Op[C], refused: Callable[[Kernel[C]], Refusal | None]
+                ) -> tuple[Kernel[C], str, Refusal | None, None]:
     """`_decided`'s choice where neither the call nor the op names a kernel: one pass in the op's order, each
-    kernel's requirements evaluated once, up to its first refusal (`Kernel.refused`), its non-generic kernels
-    first. The first taking the call is both preferred and run; where none does, the first of them (else the
-    op's first kernel) is preferred, its refusal the route's, and the first generic kernel taking the call
-    runs. A requirement may derive a launch's plan, so no kernel past the one taking the call is asked, and
-    the one taking it is asked once (row 15605: an ordinary grouped GEMM's Triton and CUTLASS requirements
-    evaluated where Mosaic GPU's took it, and the winner's twice)."""
+    kernel asked once (`refused`, the decision's `_eligibility`), its non-generic kernels first. The first
+    taking the call is both preferred and run; where none does, the first of them (else the op's first
+    kernel) is preferred, its refusal the route's, and the first generic kernel taking the call runs. A
+    requirement may derive a launch's plan, so no kernel past the one taking the call is asked, and the one
+    taking it is asked once (row 15605: an ordinary grouped GEMM's Triton and CUTLASS requirements evaluated
+    where Mosaic GPU's took it, and the winner's twice)."""
     natives = [kernel for kernel in op.kernels if not kernel.generic]
     refusal = None
     for kernel in natives:
-        if (found := kernel.refused(case)) is None:
+        if (found := refused(kernel)) is None:
             return kernel, kernel.name, None, None
         refusal = refusal or found
     preferred = (natives or list(op.kernels))[0]
     for kernel in op.kernels:
         if not kernel.generic:
             continue
-        if (found := kernel.refused(case)) is None:
+        if (found := refused(kernel)) is None:
             return kernel, preferred.name, refusal, None
         if kernel is preferred:
             refusal = found
