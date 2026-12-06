@@ -342,11 +342,9 @@ def newton_schulz(x: jax.Array, coeffs, steps: int, eps: float,
     step; `coeffs` one triple, `steps` times, or a schedule of them, rounded to the iteration's dtype as optax
     rounds them: constants of the program where the caller's are (`dew.optim.scale_by_muon`'s, not its
     state's), which a product's scaling may fold into (with them read from the state at run time, the
-    scalings ran as passes of their own, 50 ms of row 5669's step). A step is one product applied,
+    scalings ran as passes of their own, row 5669). A step is one product applied,
     `(a I + b A + c A²) X`: the iterate's own term added to the polynomial on the Gram side, the short one,
-    where `a X + B X` summed after the product read and wrote the whole stack once more (row 5669: on a
-    GH200 the 4B's stacks' Newton-Schulz 330.5 to 305.9 ms, its decision step at four rows 3,768 to
-    3,753 ms, its peak 84.5 to 84.7 GB)."""
+    where `a X + B X` summed after the product read and wrote the whole stack once more (row 5669)."""
     # The kernels' products load where an update orthogonalizes, not with the optimizer (row 5556).
     from dew.nn.kernels.gemm import batched_product
     from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial

@@ -1195,7 +1195,7 @@ def _walk_once(facts: tuple, *, width: int, recomputed: bool, held: int, context
     training step 5.2 s, 1 layer's 0.63 s). Run unrecorded (`dew._cache.unrecorded`): the walk is portable
     math, launching nothing and dispatching no op of its own, its routes its caller's, so it traces once under
     every receipt its caller records into, where each receipt's identity keyed it a trace of its own (row
-    6740: a decision step's walk traced twice, 0.84 s against 0.30)."""
+    6740)."""
     del context
     walked = _walk(_delta_forms(**dict(facts)), width, recomputed, held, documents, added, turned)
 
