@@ -38,6 +38,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src import util as jax_util
+from jax._src.ad_checkpoint import name_p
+from jax.ad_checkpoint import checkpoint_name
 from jax.core import Tracer, eval_context, eval_jaxpr
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero
 from jax.extend import core as jax_core
@@ -769,17 +771,29 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
             flat = [*lifted, *flat]
         plan = _forwarded(closed) if saving else None
         if plan is None:
-            outputs = iter(marked_call_p.bind(*flat, call_jaxpr=closed, kind=kind))
+            bound = list(marked_call_p.bind(*flat, call_jaxpr=closed, kind=kind))
         else:
             pruned, forwarded = plan
             made = iter(marked_call_p.bind(*flat, call_jaxpr=pruned, kind=kind))
-            outputs = iter([flat[forwarded[index]] if index in forwarded else next(made)
-                            for index in range(len(closed.outvars))])
+            bound = [flat[forwarded[index]] if index in forwarded else next(made)
+                     for index in range(len(closed.outvars))]
+        # A value the span names at its top level (`checkpoint_name`) is named again as the call's output,
+        # which the enclosing remat policy reads: inside the call, no policy sees it.
+        names = _named_outputs(closed)
+        outputs = iter([checkpoint_name(value, names[index]) if index in names else value
+                        for index, value in enumerate(bound)])
         zeros = returned["zeros"]
         return jax.tree.unflatten(returned["structure"], [
             zeros[index] if index in zeros else next(outputs)
             for index in range(returned["structure"].num_leaves)])
     return call
+
+
+def _named_outputs(closed) -> dict[int, str]:
+    """The name of each output of `closed` a top-level `checkpoint_name` makes, by the output's position."""
+    named = {eqn.outvars[0]: eqn.params["name"] for eqn in closed.jaxpr.eqns if eqn.primitive is name_p}
+    return {index: named[var] for index, var in enumerate(closed.jaxpr.outvars)
+            if not isinstance(var, jax_core.Literal) and var in named}
 
 
 @jax_util.weakref_lru_cache
