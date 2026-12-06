@@ -183,11 +183,15 @@ def _data(value) -> str:
 
 
 def _reader(name: str, args: tuple) -> Callable | None:
-    """The facts the shape-only trace may save; an unknown reader remains process-local."""
+    """The facts the shape-only trace may save, JAX's settings a launch's derivation reads among them
+    (`base.SETTINGS`, row 15691: since they were facts, a price reading them was never kept); an unknown
+    reader remains process-local."""
     from dew.nn import precision
+    from dew.nn.kernels.templates import base
 
     for reader, arg in ((report.refusals_of, str), (precision.wide_cpu_arithmetic, None),
-                        (generation.cutlass_built, None), (generation.gpu_placed, None)):
+                        (generation.cutlass_built, None), (generation.gpu_placed, None),
+                        *((setting, None) for setting in base.SETTINGS)):
         arity = (arg is None and not args) or (arg is str and len(args) == 1 and type(args[0]) is str)
         if name == f"{reader.__module__}.{reader.__qualname__}" and arity:
             return reader
