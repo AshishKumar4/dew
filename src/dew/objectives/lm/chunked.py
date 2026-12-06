@@ -46,6 +46,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
 from jax.sharding import PartitionSpec as P
 
+from dew import _cache
 from dew.mesh import logical_spec, mesh_axes, spec_axes
 from dew.nn.categorical import (
     kl_divergence,
@@ -142,8 +143,8 @@ def cotangent_operand_bytes(product: jax.lax.PrecisionLike, logits: jnp.dtype) -
     return 0 if counts is None else 4 + 2 * (counts[0] + (counts[0] > 1))
 
 
-_HEAD_PRODUCTS: contextvars.ContextVar[list[jax.lax.PrecisionLike | None] | None] = contextvars.ContextVar(
-    "head_products", default=None)
+_HEAD_PRODUCTS: contextvars.ContextVar[list[jax.lax.PrecisionLike | None] | None] = _cache.untraced(
+    contextvars.ContextVar("head_products", default=None))
 
 
 def head_products[T](trace: Callable[[], T]) -> tuple[T, jax.lax.PrecisionLike | None]:
