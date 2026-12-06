@@ -805,8 +805,7 @@ def test_a_standalone_glm5_exports_prediction_depths_whose_logits_are_its_own(va
     """A GLM-5 decoder with prediction depths (the dense variant has none), written standalone: its reload is
     the decoder bit for bit, depth logits and all (`interop_support.assert_restores`), and transformers'
     depth logits over the export are on par with Dew's over drawn ids, check 1 from the depths' float64
-    logits; that the reload drafts as the original decodes is the test beside it, where the two in one took
-    159 s (train 1003, row 7452)."""
+    logits; that the reload drafts as the original decodes is the test beside it (row 7452)."""
     import jax.numpy as jnp
 
     model, variables, ids, restored, directory = glm5_exports(variant)

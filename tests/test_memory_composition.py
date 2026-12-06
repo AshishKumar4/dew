@@ -20,12 +20,12 @@ from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.memory import CARRY, CHUNK, Gate, InContextMemory, MLPMemory
 
 SEEDS = {"scanned memory decoder gradient": 32, "rematted memory decoder gradient": 64,
-         "memory decoder decode": 16, "adapted memory": 8, "rows split": 256, "rows split cms": 512,
+         "adapted memory": 8, "rows split": 256, "rows split cms": 512,
          "served memory moving": 8, "served memory projections": 8, "served memory convolved": 8,
          "served quantized memory": 128, "served quantized memory alone": 128}
 """The sites' declared seeds where `seeds_for` on armada sizes them apart from `MEMORY_SEEDS`, each
 reference compared with itself: the continuum-memory level's rows split over a data axis at 512, the other
-memories' at 256, the decoder's last logits after a cached decode at 16, an adapted memory decoder at 8;
+memories' at 256, an adapted memory decoder at 8;
 and paired with the arm judged (`seeds_for(..., dew_fn=)`): each served memory (`SERVED`) at 8 with
 quantized training, the scanned memory decoder's gradients, every parameter's leaf, at 32 and the rematted
 one's at 64, and the quantized memory decoder served and alone against its full forward at 128 each

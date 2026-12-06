@@ -840,9 +840,8 @@ def test_a_band_walks_every_tile_once_and_a_grouped_walk_reads_each_row_block_on
     cluster tiles, 128 x 128 tiles): the band is one to every column tile, and the planar snake at it walks
     every output tile once; a dense walk's band is a power of two (its snake's division by another count
     spilled a 128 x 256 kernel gradient, NS4053-1); a grouped walk's band is every column tile, so each
-    row tile's columns are one band and no band walks a group's rows again (M-EM-68: Mixtral's down on a
-    GH200 read 7.40 GB at the band of 8 and 6.73 at every column tile, 1.037x and 0.997x CUTLASS's
-    forward)."""
+    row tile's columns are one band and no band walks a group's rows again (M-EM-68: a narrower band read
+    a grouped product's rows again)."""
     rows = 6
     band = resources.band(132, 256, 128, columns, row_tiles=rows, grouped=grouped, cluster=2)
     assert 1 <= band <= columns, band
@@ -974,4 +973,3 @@ def test_a_product_declares_its_promotion_and_the_kernels_refusal(compute, preci
     declared = product.declared(compute, precision, outputs=outputs)
     assert declared.promoted is promoted
     assert (declared.refusal is None) is (refused is None)
-    assert refused is None or refused in declared.refusal

@@ -573,16 +573,15 @@ def test_a_decoder_of_no_compute_dtype_over_bfloat16_weights_decodes(kind, resid
 
 @pytest.mark.check1_shards(seeds=256, per_task=64)
 def test_a_packed_row_of_deepseek_v4_computes_what_its_documents_compute_alone():
-    """`assert_packs_as_alone` over DeepSeek V4's attention, whose 256 seeds took 134 s in train 1460's CI
-    (main a10579a29) and 83 s alone cold on armada, 60 s of it the draws' arms and truth computing: CI draws
-    them in map tasks of 64 (row 14100)."""
+    """`assert_packs_as_alone` over DeepSeek V4's attention, its 256 seeds drawn in map tasks of 64
+    (row 14100)."""
     assert_packs_as_alone("deepseek_v4")
 
 
 @pytest.mark.check1_shards(seeds=512, per_task=128)
 def test_a_packed_row_of_gated_delta_net_computes_what_its_documents_compute_alone():
-    """`assert_packs_as_alone` over the gated delta net, whose 512 seeds took 39 s of 96 on armada's CI
-    CPU and 128 s in train 580's CI: CI draws them in map tasks of 128 (ledger 4039)."""
+    """`assert_packs_as_alone` over the gated delta net, its 512 seeds drawn in map tasks of 128
+    (ledger 4039)."""
     assert_packs_as_alone("gated_delta_net")
 
 

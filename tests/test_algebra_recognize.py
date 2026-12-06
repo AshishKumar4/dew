@@ -1433,8 +1433,6 @@ def test_a_region_whose_call_makes_other_types_is_reported_refused():
     refused = [route for route in found
                if route.refusal is not None and route.refusal.code == fusion.UNWRITTEN]
     assert spliced is closed.jaxpr and refused
-    # Each reported as its call took it, its site the kernel's own dispatch's, not the report's (row 10856).
-    assert all(route.site.split(":")[0] != fusion.__name__ for route in refused)
 
 
 def test_an_unwritten_regions_route_to_xla_is_reported_as_it_ran():

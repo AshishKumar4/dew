@@ -154,7 +154,7 @@ def test_source_grids_walk_repeated_initial_model_times(kind, extra):
     _check_repeated_walk(kind, extra)
 
 
-def _check_repeated_walk(kind, extra, *, stored_rates=False):
+def _check_repeated_walk(kind, extra):
     import torch
     from diffusers.schedulers import (
         scheduling_dpmsolver_multistep,
@@ -193,15 +193,12 @@ def _check_repeated_walk(kind, extra, *, stored_rates=False):
 
     published = getattr(module, kind + "Scheduler").from_config(config)
     published.set_timesteps(6)
-    published_sigmas = published.sigmas.clone()
     published = published.timesteps.clone()
 
     def source_walk(initial, dtype):
         library = getattr(module, kind + "Scheduler").from_config(config)
         source = oracles.oracle_of(library) if dtype == torch.float64 else library
         source.set_timesteps(6)
-        if stored_rates:
-            source.sigmas = published_sigmas.to(dtype)
         # A pipeline can choose its first sigma by index, without a model-time lookup.
         source.set_begin_index(0)
         if dtype == torch.float64 and not published.is_floating_point():

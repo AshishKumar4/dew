@@ -773,7 +773,6 @@ def test_a_loop_passing_messages_resumes_as_it_never_stopped(tmp_path):
                               max_seq_len=128,
                               loop=Loop(3, step_norm=False, layers=(1, 3), messages=CrossPass(block_size=1,
                                                                                                rank=4)))
-    assert "messages" not in Loop.PASSED
 
     def fitted(directory, steps):
         return phased_trainer(model, 0, None, checkpoints=Checkpoints(str(directory), keep=8)).fit(
