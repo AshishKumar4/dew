@@ -245,3 +245,17 @@ def test_a_layouts_empty_rule_table_splits_a_batchs_rows_over_no_axis():
     mesh = jax.make_mesh((8,), ("data",))
     assert "data" in Owner(Layout()).rows(mesh)
     assert Owner(Layout(rules=())).rows(mesh) == ()
+
+
+def test_a_function_traced_under_a_layouts_empty_rule_table_traces_again_under_none():
+    """One jitted function reading the rules in context (`axis_rules`), traced under a layout's empty table
+    (`bound_rules(())`), traces again where no layout's are bound (`bound_rules(None)`) and reads the default
+    table: both bind the same empty table in Flax's context, and whether a layout's are bound is part of
+    JAX's trace context (row 15511: the second call ran the first's program)."""
+    from dew.mesh import DEFAULT_RULES, axis_rules, bound_rules
+
+    counted = jax.jit(lambda value: value + len(axis_rules()))
+    with bound_rules(()):
+        assert int(counted(0)) == 0
+    with bound_rules(None):
+        assert int(counted(0)) == len(DEFAULT_RULES)

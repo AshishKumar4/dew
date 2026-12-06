@@ -115,7 +115,7 @@ from dew.training.tracker import LocalTracker, Tracker, Trackers, WandbTracker
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
-    from dew.inference.tasks import SavedRun
+    from dew.inference.tasks import ResumedStep
     from dew.interop import Pretrained
     from dew.training._fit import Resumed
     from dew.training.trainer import Trainer
@@ -595,6 +595,20 @@ def _holds(config: "RunConfig", path: str) -> bool:
         if held is None:
             return False
     return True
+
+
+def _resolves_to(path: str, given: str, held: str) -> bool:
+    """Whether the source pin `given` at `path` is one the record's `held` resolved at the run's start (a
+    `revision`'s, or a source's whole reference): `held` names a Hub commit (`names_commit`) and `given` names
+    a branch or a tag in its place, or the same repository under one or none. A pin of a source no commit
+    names (a directory's) is never replaced: its resume compares it as it is (`check_resume`)."""
+    from dew.interop.sources import SourceReference, names_commit
+
+    if path.endswith("revision"):
+        return names_commit(held) and not names_commit(given)
+    asked, pinned = SourceReference.parse(given), SourceReference.parse(held)
+    return (names_commit(pinned.revision) and not names_commit(asked.revision)
+            and dataclasses.replace(asked, revision=None) == dataclasses.replace(pinned, revision=None))
 
 
 def _recorded_at(config: "RunConfig", path: str, record: dict[str, JSON] | None = None) -> JSON:
@@ -1368,42 +1382,58 @@ class RunConfig:
         lora = None if self.lora is None else self.lora.resolved()
         return self if lora == self.lora else dataclasses.replace(self, lora=lora)
 
-    def resumed_own(self) -> "SavedRun | None":
-        """The step of its own this run resumes from, as a saved run (`SavedRun.at`), where it resumes one (a
-        named run its `resume` lets continue, whose directory holds a step, `TrainerConfig.resumes`): the
-        model that step built and the task it trains, its checkpoint's declaration
-        (`Objective.inference_record`), which a run that started from a source rebuilds its objective from,
-        that source neither pinned, read nor exported again (row 15383: a warm start's resume needed its
-        parent's record and step, and exported the parent whole on a cold cache). None where it starts
-        afresh."""
-        from dew.inference.tasks import SavedRun
+    def resumed_run(self) -> str | None:
+        """The directory of this run where it resumes a step of its own (a named run its `resume` lets
+        continue, whose directory holds a step its trainer restores, `Checkpoints.latest`, local tier or
+        persistent), whatever that step declares, and whose record states it (`RUN_FILE`); None where it
+        starts afresh or no record states it. Its source pins are its record's then (`pinned_as_resumed`), its
+        model its step's where the step declares one (`resumed_own`; row 15536: a step declaring none had its
+        source pins resolved afresh, and a moved branch refused the resume)."""
+        trainer = self.trainer
+        if trainer.name is None or trainer.resume == "never":
+            return None
+        directory = trainer.directory(trainer.name)
+        # A run its record does not state (one trained from Python, no `RUN_FILE`) pins as it starts.
+        if not (epath.Path(directory) / RUN_FILE).exists():
+            return None
+        with trainer.checkpoints(trainer.name) as checkpoints:
+            return None if checkpoints.latest is None else directory
+
+    def resumed_own(self) -> "ResumedStep | None":
+        """The step of its own this run resumes from, where it resumes one (a named run its `resume` lets
+        continue, whose directory holds a step its trainer restores), read through its trainer's own
+        checkpointer (`ResumedStep.of`, local tier and persistent): the model that step built and the task it
+        trains, its checkpoint's declaration (`Objective.inference_record`), which a run that started from a
+        source rebuilds its objective from, that source neither pinned, read nor exported again (row 15383: a
+        warm start's resume needed its parent's record and step, and exported the parent whole on a cold
+        cache). None where it starts afresh, or resumes a step that declares no model, which it resumes from
+        its source as it started."""
+        from dew.inference.tasks import ResumedStep
 
         trainer = self.trainer
-        if trainer.name is None or trainer.resume == "never" or not trainer.resumes():
+        if trainer.name is None or trainer.resume == "never":
             return None
-        return SavedRun.at(trainer.directory(trainer.name))
+        with trainer.checkpoints(trainer.name) as checkpoints:
+            return ResumedStep.of(checkpoints, trainer.directory(trainer.name))
 
-    def pinned_as_resumed(self, own: "SavedRun", *paths: str) -> Self:
-        """This run resuming its own step (`own`, `resumed_own`) with each source pin at `paths` it leaves to
-        resolve as the run's record resolved it at its start, which no read of its source repeats (row
-        15383): a step it names by a selection (`latest`, `best`), a revision it leaves unset, a source it
-        names by what its record names at a commit. A pin it states otherwise stays, for its resume to
-        refuse (`check_resume`)."""
-        from dew.interop.sources import SourceReference
-
+    def pinned_as_resumed(self, directory: str, *paths: str) -> Self:
+        """This run resuming its own step in `directory` (`resumed_run`) with each source pin at `paths` it
+        leaves to resolve as the run's record resolved it at its start, which no read of its source repeats
+        (row 15383): a step it names by a selection (`latest`, `best`), a revision it leaves unset or names by
+        a branch or a tag (`main`, row 15514), a source it names under such a revision. A pin it states
+        otherwise, a commit, stays, for its resume to refuse where it is not the recorded one
+        (`check_resume`)."""
         # The pins as its record holds them, read off the record alone: a run its record does not rebuild
         # whole (a validation built in Python) resumes all the same, or is refused by its resume as it is
         # (`PlanOrderChanged`, row 15434).
-        recorded = earlier_run(json.loads((epath.Path(own.directory) / RUN_FILE).read_text()))["fields"]
+        recorded = earlier_run(json.loads((epath.Path(directory) / RUN_FILE).read_text()))["fields"]
         if not isinstance(recorded, dict):
-            raise ValueError(f"{own.directory}'s {RUN_FILE} records no run's fields, which its resume reads")
+            raise ValueError(f"{directory}'s {RUN_FILE} records no run's fields, which its resume reads")
         resolved = {}
         for path in paths:
             given, held = _recorded_at(self, path), _recorded_at(self, path, copy.deepcopy(recorded))
-            if (given is None or (path.endswith("step") and not isinstance(given, int)) or (
-                    isinstance(given, str) and isinstance(held, str)
-                    and SourceReference.parse(given) == dataclasses.replace(
-                        SourceReference.parse(held), revision=None))):
+            named = isinstance(given, str) and isinstance(held, str) and _resolves_to(path, given, held)
+            if given is None or (path.endswith("step") and not isinstance(given, int)) or named:
                 resolved[path] = held
         return self.override(resolved) if resolved else self
 

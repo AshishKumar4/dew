@@ -9,13 +9,14 @@ models' layout (`dew.nn.sharding`) constrains and maps their arrays by these, an
 from __future__ import annotations
 
 import contextlib
-import contextvars
 import math
 from collections.abc import Callable, Iterator
 
 import jax
 from flax import linen as nn
 from flax.linen import spmd
+
+from dew import _cache
 
 DILOCO_AXIS = 'diloco'
 """The axis of DiLoCo's replica groups (`dew.training.diloco`), outermost: each group trains its own
@@ -178,30 +179,24 @@ def kept_axes(spec: jax.sharding.PartitionSpec, keep: Callable[[str], bool]) -> 
     return spec.update(partitions=tuple(map(kept, spec.partitions)))
 
 
-_BOUND: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_axis_rules_bound", default=False)
-"""Whether the rules in context are a layout's (`bound_rules`), an empty table among them, which Flax's
-context alone cannot tell from none."""
-
-
 @contextlib.contextmanager
 def bound_rules(rules: LogicalAxisRules | None) -> Iterator[None]:
     """Within the block, `rules` in context, Flax's (`flax.linen.logical_axis_rules`) and Dew's
     (`axis_rules`) alike, an empty table placing nothing (row 15454: it was read as none, and the
     default table placed a layout's rows); None, no rules, the default table's to Dew's readers and
-    none to Flax's (`dew.nn.sharding.abstract`). The one binder of a layout's rules."""
-    token = _BOUND.set(rules is not None)
-    try:
-        with nn.logical_axis_rules(() if rules is None else rules):
-            yield
-    finally:
-        _BOUND.reset(token)
+    none to Flax's (`dew.nn.sharding.abstract`). The one binder of a layout's rules. Whether rules are bound
+    is part of JAX's trace context (`dew._cache.RULES_BOUND`), so a function traced under one is traced again
+    under the other (row 15511)."""
+    with (_cache.RULES_BOUND(new_value=rules is not None),
+          nn.logical_axis_rules(() if rules is None else rules)):
+        yield
 
 
 def held_rules() -> LogicalAxisRules | None:
     """The rules in context as `bound_rules` binds them again elsewhere (a worker thread's, whose Flax
     context starts empty): a layout's, or ones a caller bound through Flax; None where none are."""
     rules = tuple(nn.get_logical_axis_rules())
-    return rules if rules or _BOUND.get() else None
+    return rules if rules or _cache.RULES_BOUND.value else None
 
 
 def axis_rules() -> LogicalAxisRules:

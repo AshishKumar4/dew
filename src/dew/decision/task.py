@@ -99,8 +99,10 @@ if TYPE_CHECKING:
     from dew.decision.objective import DecisionObjective
     from dew.decision.sources import PretrainedDecision
     from dew.distributed.placement import Layout as Placement, MeshSpec
+    from dew.inference.tasks import ResumedStep
     from dew.interop.layouts import Unwritable
     from dew.interop.releases import ReleasePlan
+    from dew.nn.backbones.decoder_block import RematPolicy
 
 TASK_FILE = "decide.json"
 """The file `Decide.save` writes into a run: its calibration, budget and name."""
@@ -547,16 +549,20 @@ class Decide(SavedRunTask, InItsForm):
                    derives_sharing=False, named_encoder=bundle.named_encoder)
 
     @classmethod
-    def resumed(cls, run: SavedRun) -> Self:
-        """The task a run's own step declares (`_recorded`) over its variables' shapes
-        (`SavedRun.stored_shapes`), every component computing as it recorded: what a decision run resuming
-        from that step trains (`DecisionObjective`'s backbone), the source it started from neither read nor
-        exported (row 15383), its tokenizer and media processor the copies the run holds."""
+    def resumed(cls, own: "ResumedStep", remat: "RematPolicy | None") -> Self:
+        """The task a run's own step declares (`_recorded`) over its variables' shapes (`ResumedStep`), every
+        component computing as it recorded, its backbone at the layer remat its run configures (`remat`,
+        `dew.training.memory.unclimbed`; row 15515: at the rung its planner climbed to, it stated a remat
+        beside the run's): what a decision run resuming from that step trains (`DecisionObjective`'s
+        backbone), the source it started from neither read nor exported (row 15383), its tokenizer and media
+        processor the copies the run holds."""
         from dew.inference.tasks import saved_model
+        from dew.training.memory import unclimbed
 
-        backbone = saved_model(run.record, None).build()
-        return cls._recorded(run.directory, run.record, backbone, run.stored_shapes(),
-                             Weights(run.step, ema=False), None)
+        run = own.run
+        backbone = unclimbed(saved_model(run.record, None).build(), remat)
+        return cls._recorded(run.directory, run.record, backbone, own.shapes, Weights(run.step, ema=False),
+                             None)
 
     @classmethod
     def _recorded(cls, directory: str, record: Mapping[str, object], backbone, variables: Variables,

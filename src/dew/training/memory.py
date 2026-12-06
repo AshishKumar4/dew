@@ -21,6 +21,7 @@ import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -38,11 +39,14 @@ from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
 from dew.nn.kernels.generation import backend, device_generation, gpu_target
 from dew.nn.kernels.options import Option, compiler_options, merged
 from dew.nn.kernels.templates import compiling, report
-from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, TritonGemm
+from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
 from dew.telemetry.instrumentation import CompiledMemory, compiled_memory
 from dew.training.live_buffers import UNPLACED, LiveInterval, assignment_of
+
+if TYPE_CHECKING:
+    from dew.nn.backbones.decoder_block import RematPolicy
 
 _log = logging.getLogger(__name__)
 
@@ -1293,6 +1297,21 @@ def remat_topmost[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> Non
     its lowering's alike."""
     while remat_more(objective):
         pass
+
+
+def unclimbed[Module: nn.Module](module: Module, policy: RematPolicy | None = None) -> Module:
+    """`module` at the remat its run configures, `policy` (None, its class's own): a decoder's layer policy
+    (`RematChoosing`), or its class's default where its recomputation is a field of its own (`remat`, a DiT's
+    `RematChoice`). A saved step's model records the rung its run's planner climbed it to (`remat_more`),
+    which a resume's plan takes back from its rung record (`remat_admits`), never as the model's own: a resume
+    that builds the model a step declares builds it here first (rows 14435, 15515: built as recorded, it
+    stated its remat beside the run's, which `Trainer` refuses)."""
+    if isinstance(module, RematChoosing):
+        return module.with_remat(policy)
+    field = {field.name: field for field in dataclasses.fields(module)}.get("remat")
+    if field is None or field.default is dataclasses.MISSING:
+        return module
+    return module.clone(remat=field.default)
 
 
 def remat_admits[LossT, EffectsT](objective: Objective[LossT, EffectsT], rung: Mapping[str, object],

@@ -115,6 +115,7 @@ if TYPE_CHECKING:
     from dew.data.text import HFTokenizer, Tokenizer
     from dew.distributed.host import HostPlacement
     from dew.distributed.placement import Layout, MeshSpec
+    from dew.interop.decoder_parts import MaskedWalk
     from dew.objectives.base import Objective
     from dew.quantization import Quantization
     from dew.registry import ModelConfig
@@ -442,12 +443,10 @@ class SavedRun:
         that opens the record's paths (a processor's, a tokenizer's) names them where this host holds them
         (`here`)."""
         from dew.checkpoints import Checkpoints
-        from dew.registry import import_trusted
         persist_compilations()
         with Checkpoints(directory) as checkpoints:
             step = checkpoints.pinned(step)
-            import_trusted(scanned_artifact(checkpoints.artifact(step)), trust)
-            record = saved_artifact(checkpoints, step)
+            record = saved_artifact(checkpoints, step, trust)
         if record is None:
             raise ValueError("this checkpoint's objective declares no inference record; declare "
                              "Objective.inference_record, or call objective.pipeline(state)")
@@ -535,15 +534,6 @@ class SavedRun:
             resolved = checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)
         return resolved.projected(self.objective.model_tree)
 
-    def stored_shapes(self) -> Variables:
-        """The model's variables at this step as their shapes and dtypes alone (`Checkpoints.stored`), its
-        frozen collections among them: the tree a run resuming from the step builds its state around, whose
-        restore then fills it (row 15383)."""
-        from dew.checkpoints import Checkpoints
-
-        with Checkpoints(self.directory) as checkpoints:
-            return self.objective.model_tree(checkpoints.stored(self.step)["variables"])
-
     def variables(self, *, ema: bool | None, mesh: MeshSpec | Mesh | None = None,
                   layout: Layout | None = None, param_dtype: DTypeLike | Storage | None = None,
                   parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS,
@@ -621,6 +611,77 @@ def traced_in_its_form[TaskT: InItsForm, **P, R](
     return traced
 
 
+@dataclass(frozen=True)
+class ResumedStep:
+    """A run's own step its resume rebuilds its objective from (`dew.config.RunConfig.resumed_own`): the step
+    its trainer restores (`Checkpoints.latest`, of its local tier or its persistent one), its declaration read
+    as a saved run's (`run`), its variables' shapes and dtypes (`shapes`), its frozen collections among them,
+    and what its loss computed beside its model (`training`, `Objective.training_record`), each through the
+    trainer's own checkpointer at that one step (row 15504: a persistent tier's latest model read alone found
+    none before a run's first persistent save, or another step than it restores)."""
+
+    run: SavedRun
+    shapes: Variables
+    training: JSON
+
+    @classmethod
+    def of(cls, checkpoints: Checkpoints, directory: str) -> ResumedStep | None:
+        """The step `checkpoints`, a run's in `directory` as its trainer opens them, restores; None where it
+        restores none, or where its step declares no model (no inference record, or one its objective could
+        not record): such a run resumes from its source as it started (row 15507)."""
+        step = checkpoints.latest
+        if step is None:
+            return None
+        record = saved_artifact(checkpoints, step)
+        if record is None or 'unrecorded' in record:
+            return None
+        run = SavedRun.declared(directory, record, step)
+        return cls(run, run.objective.model_tree(checkpoints.stored(step)["variables"]),
+                   checkpoints.training(step))
+
+    def source(self, model: nn.Module) -> ResumedSource:
+        """`model`, the one this step declares as a resume builds it, as the source a run resuming from the
+        step trains, naming the end-of-sequence ids its objective took from the source it started from
+        (`Ending`), as the step's training record states them (`training`), so a resume's task stops as its
+        start's did, whatever its preview's sampling states (row 15505: an LM resume built over the model
+        alone stopped at no id); a step written before its training record held them, as its masked or
+        block task recorded them, its objective's own (a causal preview's sampling may state its own). A
+        masked task's walk too (`Walking`: its solver, steps, block and the end of its grid), as its step
+        recorded it, which a resume whose run names no walk of its own walks by, as its start walked its
+        source's (row 15505: a release's walk was replaced by MDLM's)."""
+        from dew.interop.decoder_parts import MaskedWalk
+
+        stops = self.training.get("eos_token_ids") if isinstance(self.training, dict) else None
+        kind = self.run.objective.settings
+        settings = None if kind is None else saved_settings(self.run.record, kind)
+        match stops, settings:
+            case list() as listed, _:
+                eos = tuple(integer(stop, "eos_token_ids") for stop in listed)
+            case _, MaskedSettings(eos_token_ids=held) | BlockSettings(eos_token_ids=held):
+                eos = tuple(held)
+            case _:
+                eos = ()
+        match settings:
+            case MaskedSettings(solver=Unmask() | Confident() as solver):
+                walk = MaskedWalk(solver, settings.sampling_steps, settings.block, settings.process.endpoint)
+            case _:
+                walk = None
+        return ResumedSource(model, self.shapes, eos, walk)
+
+
+@dataclass(frozen=True)
+class ResumedSource:
+    """A run's own step's model as its resume trains it (`ResumedStep.source`): a loaded source
+    (`dew.objectives.base.Source`) over the step's shapes, which its restore fills, naming the
+    end-of-sequence ids (`Ending`) and masked walk (`Walking`) the run's start took from its source."""
+
+    model: nn.Module
+    variables: Variables
+    eos_token_ids: tuple[int, ...]
+    masked_walk: MaskedWalk | None
+    text_processor: None = None
+
+
 class SavedRunTask:
     """A task a saved run loads as (`dew.objectives.base.SavedTask`): `from_run` pins the run's checkpoint
     once (`SavedRun.pinned`) and builds the task from it with the class's `from_saved`, which
@@ -675,13 +736,19 @@ _EARLIER_AUTOENCODERS = {
 """The built-in autoencoders an earlier run recorded by name, each the wrapper's and its module's
 import paths the record names now (`earlier_shapes`)."""
 
-def saved_artifact(checkpoints: Checkpoints, step: int) -> Mapping[str, object] | None:
-    """The inference declaration `step` of `checkpoints` records, in the shapes Dew writes now
-    (`earlier_shapes`); None where its objective declares none. The one reader of a step's declaration:
-    a saved run's (`SavedRun.at`) and the option writing its run record reads from it
-    (`dew.decision.DecisionRunConfig.earlier_checkpointed`). The packages it trusts are imported first, by its
-    reader."""
+def saved_artifact(checkpoints: Checkpoints, step: int, trust: Sequence[str] = ()
+                   ) -> Mapping[str, object] | None:
+    """The inference declaration `step` of `checkpoints`, open as its reader opened them, records, read once,
+    in the shapes Dew writes now (`earlier_shapes`), the packages `trust` names and the modules of theirs it
+    names imported first (`dew.registry.import_trusted` over its eager scan, `scanned_artifact`); None where
+    its objective declares none. The one reader of a step's declaration: a saved run's (`SavedRun.at`), a
+    resume's (`ResumedStep.of`) and the option writing its run record reads from it
+    (`dew.decision.DecisionRunConfig.earlier_checkpointed`); row 15553: a resume read it twice beside its own
+    copy of the scan."""
+    from dew.registry import import_trusted
+
     record = checkpoints.artifact(step)
+    import_trusted(scanned_artifact(record), trust)
     return None if record is None else earlier_shapes(named_fields(record, 'checkpoint artifact'))
 
 

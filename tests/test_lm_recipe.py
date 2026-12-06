@@ -3,6 +3,7 @@
 import dataclasses
 import functools
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -89,6 +90,31 @@ def export_tiny_decoder(directory, *, tokenizer="byte", vocab_size=256):
     return directory
 
 
+class Undeclared(registry.objectives["lm"]):
+    """The LM objective (`lm`) declaring no task (`task_settings` None), as a research method may: its steps
+    restore their trained state, and record no model to rebuild."""
+
+    def task_settings(self) -> None:
+        return None
+
+
+UNDECLARED = """
+import functools
+import sys
+import types
+from test_lm_recipe import Undeclared, pretrained_config
+from dew.config import ObjectiveConfig
+
+train, val, steps = sys.argv[1:4]
+pretrained_config(types.SimpleNamespace(train=train, val=val), "local/decoder", "--trainer.steps", steps,
+                  "--max-new-tokens", "0", "--trainer.name", "undeclared",
+                  objective=ObjectiveConfig(functools.partial(Undeclared))).run()
+"""
+"""A named LM run over the Hub's `local/decoder` whose objective declares no task (`Undeclared`), trained to
+the steps named in a process of its own (which reads `HF_ENDPOINT` as it imports the Hub client): the token
+corpus's training and validation stores and the steps."""
+
+
 def recipe_run(kind, tokens, *args, model_config="{}", objective=None, objective_fields=MappingProxyType({}),
                default):
     """A run of `kind` from the recipe's command line over `default`, its model and its objective as
@@ -107,6 +133,44 @@ def pretrained_config(tokens, pretrained, *args, model_config="{}", **fields):
                                           pretrained=str(pretrained), **fields))
 
 
+def test_a_run_whose_steps_declare_no_task_resumes_at_the_commit_its_record_pinned(tmp_path):
+    """A named run over a Hub repo whose objective declares no task (its steps record no model to rebuild)
+    resumes after the repo's branch has moved past the commit it started at: it reads its source at the
+    commit its record pinned, and trains on from its step (row 15536: its source resolved afresh to the
+    moved branch's commit, which its resume refused as another source)."""
+    import subprocess
+    import sys
+
+    from local_hub import LocalHub, hub_environment
+    from tool_support import REPO_ROOT
+
+    from dew.checkpoints import Checkpoints
+
+    tokens = write_token_files(tmp_path / "tokens", 40 * SEQ, 8 * SEQ)
+    decoder = export_tiny_decoder(tmp_path / "decoder")
+    first = {path.name: path for path in decoder.iterdir() if path.is_file()}
+    (tmp_path / "README.md").write_text("a later commit on main")
+    moved = {**first, "README.md": tmp_path / "README.md"}
+
+    def trained(hub: LocalHub, steps: int) -> None:
+        environment = {**hub_environment(hub, tmp_path),
+                       "PYTHONPATH": os.pathsep.join([str(REPO_ROOT / "src"), str(REPO_ROOT / "tests")])}
+        done = subprocess.run([sys.executable, "-c", UNDECLARED, tokens.train, tokens.val, str(steps)],
+                              env=environment, capture_output=True, text=True, timeout=900)
+        assert done.returncode == 0, done.stderr[-3000:]
+
+    with LocalHub({"local/decoder": first}) as hub:
+        pinned = hub.commit("local/decoder")
+        trained(hub, 1)
+    with LocalHub({"local/decoder": moved}, earlier={"local/decoder": [first]}) as hub:
+        assert hub.commit("local/decoder") != pinned
+        trained(hub, 2)
+    run = Path(tokens.train).parents[1] / "runs" / "undeclared"
+    saved = Checkpoints(str(run))
+    assert saved.latest == 2 and saved.artifact(2) is None
+    assert json.loads((run / "run.json").read_text())["fields"]["pretrained"] == f"local/decoder@{pinned}"
+
+
 @pytest.mark.parametrize("lora", [False, True], ids=["full", "lora"])
 def test_a_pretrained_runs_record_trains_again(tmp_path, lora):
     """A fine-tune's own run.json goes through `dew train` a second time.
@@ -115,14 +179,22 @@ def test_a_pretrained_runs_record_trains_again(tmp_path, lora):
     and LoRA each train a step, then the recorded run resumes to two steps
     through its record set to them (`set_record`). The restored parameters
     move again, so the replay reaches training rather than only parsing.
+    Resumed, its objective stops at the end-of-sequence id its source's generation
+    config names, as its first step's did, whatever id its previews stop at (row
+    15505: built over its own step's model alone, it stopped at none, and the
+    trainer refused the resume as another computation).
     """
     from dew.checkpoints import Checkpoints
+    from dew.sampling import Sampling
 
     tokens = write_token_files(tmp_path / "tokens", 40 * SEQ, 8 * SEQ, eos_id=0)
     checkpoint = export_tiny_decoder(tmp_path / "checkpoint")
+    generation = checkpoint / "generation_config.json"
+    generation.write_text(json.dumps({**json.loads(generation.read_text()), "eos_token_id": 0}))
     adapter = ("--lora.rank", "4", "--lora.modules", "q_proj") if lora else ()
     config = pretrained_config(tokens, checkpoint, "--trainer.steps", "1", "--max-new-tokens", "0",
-                               "--trainer.name", "replayed", *adapter)
+                               "--trainer.name", "replayed", *adapter,
+                               sampling=Sampling(temperature=1.0, eos_token_ids=5))
     state = config.run()
     run = tmp_path / "runs" / "replayed"
 
@@ -132,6 +204,7 @@ def test_a_pretrained_runs_record_trains_again(tmp_path, lora):
 
     saved = Checkpoints(str(run))
     assert saved.latest == 2
+    assert [saved.training(step)["eos_token_ids"] for step in (1, 2)] == [[0], [0]]
     after = saved.variables(step=2)["params"]
     assert any(not np.array_equal(np.asarray(before), np.asarray(again))
                for before, again in zip(jax.tree.leaves(state.variables["params"]),

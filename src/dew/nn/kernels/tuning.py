@@ -532,7 +532,7 @@ def gaps(device_kind: str) -> list[Gap]:
     """The launches stored for GPUs of `device_kind` under this jax whose derived config lost
     (`Gap`), each named once."""
     found = []
-    ours, _ = _partitioned(_cache.kernel_picks_path(device_kind))
+    ours, _ = _looked_up(_cache.kernel_picks_path(device_kind))
     for _, entry, (ba, timings) in ours:
         derived, fastest = _key(decoded(entry["derived"])), timings.fastest_config
         if fastest == derived:
@@ -1618,16 +1618,23 @@ def _kernel_launches(launches: Keyed):
 
 
 def _read(path: str) -> tuple[Keyed, list]:
-    """The launches stored at `path` that this checkout's kernels read
-    (`_keyed`), and the stored entries they do not, as JSON: another
-    checkout's launches (a kernel another branch adds, another branch's
-    config fields, or another signature of a kernel, with an operand more or
-    one fewer), which a write keeps as they are. An entry is read only where its argument names are exactly
-    its kernel's parameters. Each launch is read alone, so one launch this
-    checkout cannot read leaves the others readable. A missing file, or one
+    """The launches stored at `path` that this checkout's kernels read (`_keyed`), and the stored entries they
+    do not, as JSON: another checkout's launches (a kernel another branch adds, another branch's config
+    fields, or another signature of a kernel, with an operand more or one fewer), which a write keeps as they
+    are. An entry is read only where its argument names are exactly its kernel's parameters. Each launch is
+    read alone, so one launch this checkout cannot read leaves the others readable. A missing file, or one
     that is not JSON, holds nothing."""
-    ours, foreign = _partitioned(path)
+    ours, foreign = _looked_up(path)
     return {key: launch for key, _, launch in ours}, foreign
+
+
+def _looked_up(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
+    """`_partitioned` as a lookup reads it: none where this process cannot read the store; `_store` raises."""
+    try:
+        return _partitioned(path)
+    except OSError as unread:
+        _log.warning("the kernel picks at %s cannot be read, so they are measured anew: %s", path, unread)
+        return [], []
 
 
 def _partitioned(path: str) -> tuple[list[tuple[tuple, dict, tuple[tokamax.BoundArguments, Timings]]], list]:
@@ -1726,8 +1733,8 @@ def verdicts_kept_in(directory: str) -> Iterator[None]:
 def _records_dir(target: str) -> str:
     """The directory of the per-key records of kernels assembled for `target` (a generation,
     `report.verdict_target`): certification's verdicts, each by what decides its compile
-    (`report._verdict_key`), and the derived choices beside them, under the compilation cache's picks for
-    this jaxlib and its plugins (`dew._cache.autotune_dir`), a directory a jax (whose Pallas lowers each
+    (`report._verdict_key`), and the derived choices beside them, among the compilation cache's records for
+    this jaxlib and its plugins (`dew._cache.records_root`), a directory a jax (whose Pallas lowers each
     kernel) of their own, apart from the GPU models' measured picks (`kernel_picks_path`, which a host may
     keep on its own disk), or in a directory a block names (`verdicts_kept_in`). An H100's, a GH200's and a
     compile-only H100's alike (row 6717). Read and written under deterministic ops too, which keep no picks
@@ -1742,8 +1749,7 @@ def _records_dir(target: str) -> str:
     if (kept := _KEPT_IN.get()) is not None:
         return os.path.join(kept, f"certified {target}")
     name = target.lower().replace(" ", "_").replace("/", "_")
-    return os.path.join(_cache.autotune_dir(_cache.default_compilation_cache_dir()), "certified",
-                        f"jax-{jax.__version__}", name)
+    return os.path.join(_cache.records_root(), "certified", f"jax-{jax.__version__}", name)
 
 
 def _record_path(directory: str, kind: str, key: str) -> str:
