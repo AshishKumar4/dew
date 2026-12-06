@@ -1295,4 +1295,5 @@ def _candidates(model_type: str, name: str, reasons: dict[str, str], sized: list
     # Every candidate's reason in the census's order, a lineage's one candidate (no convention of it) last.
     order = (PARTS, *dict(CONVENTIONS))
     ranked = sorted(reasons, key=lambda name: order.index(name) if name in order else len(order))
-    return Unmapped(model_type, {name: reasons[name] for name in ranked}, {**fields, 'model_type': model_type})
+    return Unmapped(model_type, {name: reasons[name] for name in ranked},
+                    {**fields, 'model_type': model_type})
