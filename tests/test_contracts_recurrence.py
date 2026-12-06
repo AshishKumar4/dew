@@ -685,6 +685,22 @@ def test_the_squash_holds_every_order(edge):
                     plain_fn=plain)
 
 
+def _squash_emitted(primals: jax.Array, along: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """ATK's squash's emitted tangent at `primals` along `along` and that form's transpose of `along`, as its
+    binding dispatches it (`tangents.tangent`, its generated form at the operands' width, under the
+    numerics in force)."""
+    from dew.algebra import tangents
+
+    value = preconditioned._squash(primals)
+
+    def emitted(moving):
+        found = tangents.tangent("squash", "elementwise", (primals,), (moving,), value)
+        return jax.tree.leaves(found)[0]
+
+    (transposed,) = jax.linear_transpose(emitted, along)(along)
+    return emitted(along), transposed
+
+
 @pytest.mark.parametrize("forms", ["fast", "accurate"])
 @pytest.mark.parametrize(("dtype", "r", "direction", "slope"), [
     (jnp.float32, 2.0 ** 80, 2.0 ** 100, 2.0 ** -60), (jnp.float64, 2.0 ** 60, 1.0, 2.0 ** -120)],
@@ -699,7 +715,6 @@ def test_the_squashs_derivative_divides_its_direction_where_it_saturates(forms, 
     `((1 + |r|) - |r|) dr / (1 + |r|)^2` cancels to zero."""
     import dataclasses
 
-    from dew.algebra import tangents
     from dew.nn.kernels import generation
 
     with (jax.enable_x64(new_val=jnp.dtype(dtype) == jnp.float64),
@@ -707,14 +722,7 @@ def test_the_squashs_derivative_divides_its_direction_where_it_saturates(forms, 
         primals, along = jnp.full((4,), r, dtype), jnp.full((4,), direction, dtype)
         _, tangent = jax.jvp(preconditioned._squash, (primals,), (along,))
         (pulled,) = jax.vjp(preconditioned._squash, primals)[1](along)
-        value = preconditioned._squash(primals)
-
-        def emitted(moving):
-            found = tangents.tangent("squash", "elementwise", (primals,), (moving,), value)
-            return jax.tree.leaves(found)[0]
-
-        formed = emitted(along)
-        (transposed,) = jax.linear_transpose(emitted, along)(along)
+        formed, transposed = _squash_emitted(primals, along)
     for found in (tangent, pulled, formed, transposed):
         np.testing.assert_array_equal(np.asarray(found), np.full((4,), slope, dtype))
 
@@ -730,7 +738,6 @@ def test_the_squashs_float64_tangent_holds_its_derivative_as_dispatched(forms, s
 
     from reference_error import assert_within_roundings
 
-    from dew.algebra import tangents
     from dew.nn.kernels import generation
 
     rng = np.random.default_rng(6731)
@@ -739,16 +746,8 @@ def test_the_squashs_float64_tangent_holds_its_derivative_as_dispatched(forms, s
     truth = direction / (1.0 + np.abs(r)) ** 2
     with (jax.enable_x64(new_val=True),
           generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms))):
-        primals, along = jnp.asarray(r, jnp.float64), jnp.asarray(direction, jnp.float64)
-        value = preconditioned._squash(primals)
-
-        def emitted(moving):
-            found = tangents.tangent("squash", "elementwise", (primals,), (moving,), value)
-            return jax.tree.leaves(found)[0]
-
-        formed = emitted(along)
-        (transposed,) = jax.linear_transpose(emitted, along)(along)
-    for found in (formed, transposed):
+        emitted = _squash_emitted(jnp.asarray(r, jnp.float64), jnp.asarray(direction, jnp.float64))
+    for found in emitted:
         assert_within_roundings(found, truth, roundings=6, dtype=np.float64)
 
 
