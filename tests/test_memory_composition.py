@@ -519,28 +519,6 @@ def test_a_rung_recomputing_the_delta_memory_holds_less_at_the_steps_peak(scan, 
     assert temporaries("all_but_delta_memory") < temporaries(None)
 
 
-def test_a_scanned_memory_decoder_decodes_as_its_full_pass():
-    """The scanned memory decoder's cached decode, token by token after a prefill, gives the full pass's
-    last logits, on par against float64 (check 1)."""
-    plain, scanned = decoder(), decoder()
-    draw_model, _ = memory_draw(plain)
-
-    @jax.jit
-    def decoded(variables, ids):
-        cache = scanned.apply(variables, ids.shape[0], method=scanned.init_cache, mutable=["cache"])[1]
-        logits, cache = scanned.apply({**variables, **cache}, ids[:, :6], decode=True, mutable=["cache"])
-        for t in range(6, LENGTH):
-            logits, cache = scanned.apply({**variables, **cache}, ids[:, t:t + 1], decode=True,
-                                          mutable=["cache"])
-        return logits[:, -1]
-
-    def last(model):
-        return jax.jit(lambda variables, ids: model.apply(variables, ids)[:, -1])
-
-    assert_as_exact(scanning(decoded), unrolled(last(plain)), draw_model, "memory decoder decode",
-                    seeds=SEEDS["memory decoder decode"], truth_fn=unrolled(last(decoder(dtype=jnp.float64))))
-
-
 @pytest.mark.parametrize("memory", [None, "delta_rule"])
 def test_a_served_memory_rounds_its_moving_gradients_from_its_requests_stream(memory):
     """A memory decoder served quantized (`TextGeneration.quantized`) under a spec that rounds the

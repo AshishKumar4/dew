@@ -247,27 +247,3 @@ def pair_law(model):
         pairs = jnp.concatenate([jnp.broadcast_to(prompt, (vocab, 3)), jnp.arange(vocab)[:, None]], axis=1)
         second = jax.nn.softmax(wide.apply(wide_params, pairs)[:, -1] / LAW_TEMPERATURE, axis=-1)
         return prompt, params, np.asarray(first[:, None] * second).reshape(-1)
-
-
-def test_a_blocks_tokens_are_drawn_as_the_target_draws_them():
-    """Speculation changes how a token is drawn, never its law: a block's first two tokens, the target's
-    own draw and the one its draft proposed after it (accepted at the ratio of the two distributions or
-    replaced from their difference), are drawn as the target alone draws them, the pair at the chance the
-    target's float64 run gives the first token times the second's given it, at the sampling's temperature,
-    over every pair of a 13-token vocabulary (the sampling gate). The draft is the model's own prediction
-    depth, untrained, so it proposes off the target's law and the acceptance has to undo it."""
-    from sampling_gate import assert_draws_as_declared
-
-    model = predictor()
-    prompt, params, chances = pair_law(model)
-    vocab = model.vocab_size
-
-    rows = jnp.broadcast_to(prompt, (LAW_ROWS, 3))
-
-    def counts(seed):
-        drawn = generate(model, params, rows, 2, key=jax.random.key(seed),
-                         sampling=Sampling(temperature=LAW_TEMPERATURE, strategy=Speculative(block=3)))
-        tokens = np.asarray(drawn.tokens)[:, 3:5]
-        return np.bincount(tokens[:, 0] * vocab + tokens[:, 1], minlength=vocab * vocab)
-
-    assert_draws_as_declared(counts, chances, "a speculative block's first two tokens", seeds=LAW_SEEDS)

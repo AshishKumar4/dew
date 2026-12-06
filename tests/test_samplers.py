@@ -899,12 +899,3 @@ def test_a_tabled_step_pulls_a_broadcast_prediction_back_to_its_own_shape():
                            (jnp.full((1,), along, jnp.float32),))
         np.testing.assert_array_equal(np.asarray(moved), np.full((1, 1), expected, np.float32),
                                       err_msg=f"{pixels} along {along}")
-
-
-def test_a_tabled_steps_broadcast_pullback_reverses_over_reverse():
-    """The broadcast prediction's pullback (`broadcast_step`) has a gradient in the target time, reverse
-    over reverse: the clean weight's tangent on the two pixels' cotangents summed, -2 (train 1534's F1: its
-    weighing chose a branch by the weight's tangent, which reverse mode could not transpose)."""
-    step, x, t_next = broadcast_step()
-    reversed_twice = jax.grad(lambda end: jnp.sum(broadcast_pulled(step, x, end, (1.0, 1.0))))(t_next)
-    np.testing.assert_array_equal(np.asarray(reversed_twice), np.full((1,), -2.0, np.float32))

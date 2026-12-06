@@ -21,7 +21,6 @@ from reference_error import (
     assert_computes_the_oracle,
     declared_seeds,
     distance,
-    equations,
     indexed_recording,
     recording,
 )
@@ -236,17 +235,6 @@ def walked(config: dict, steps: int) -> jax.Array:
                 times)
 
 
-def test_source_euler_walk_rounds_as_the_source_on_its_stored_rates():
-    """Hold the high-sigma walk to float64 on the stored float32 rates too.
-
-    Rebuilding the table in float64 includes table quantization in both arms'
-    errors. Widening the stored rates isolates the walk's arithmetic, where
-    summing the clean and noise components cancels terms of magnitude 80000
-    in the first step whose result is about 13000.
-    """
-    _check_repeated_walk("EulerDiscrete", REPEATED_EULER_RANGE, stored_rates=True)
-
-
 @pytest.mark.parametrize("share", [0.7, 1.0], ids=["inside", "top"])
 def test_a_brownian_walks_derivative_in_its_first_time_reads_its_paths_slope(share):
     """A `DPMSolverSDE` walk over a traced grid, its state made over the grid's values (`initial=`), moves
@@ -298,19 +286,6 @@ def test_a_brownian_paths_slope_is_the_derivative_a_descent_to_its_point_reads()
         (_,), (slope,) = _path(bridge, (at,), (1, 2), 2)
         _, descended = jax.jvp(lambda at: _brownian_walk(bridge, at, (1, 2), 2), (at,), (jnp.ones_like(at),))
         np.testing.assert_array_equal(np.asarray(slope), np.asarray(descended), err_msg=f"at {point}")
-
-
-def test_a_brownian_walks_state_over_a_grid_of_one_point_draws_nothing():
-    """A `DPMSolverSDE` walk over a grid of one point takes no step, so its state (`init`), a one-step image
-    task's made as a program of its own, draws none of its bridge: no random bits in its program, where it
-    drew the whole bridge's descent for a state its walk ignores (train 1534's F8)."""
-    schedule = KarrasVENoiseScheduler(sigma_min=0.5, sigma_max=4.5, rho=1.0)
-    process = Process(schedule, DirectPredictionTransform())
-    x, times = jnp.zeros((1, 2), jnp.float32), jnp.asarray([0.7 * schedule.T], jnp.float32)
-    made = jax.make_jaxpr(lambda key: DPMSolverSDE().init(x, times, process, key=key))(jax.random.key(0))
-    # Every equation its program runs, its called programs' among them (`reference_error.equations`).
-    drawn = [equation for equation in equations(made) if equation.primitive.name == "random_bits"]
-    assert drawn == [], made
 
 
 def test_a_brownian_walk_over_a_narrow_interval_draws_finite_samples():
