@@ -17,7 +17,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from optax.contrib import _muon
 
 from dew import _cache
 from dew.mesh import DATA_AXIS, DILOCO_AXIS, STAGE_AXIS
@@ -27,8 +26,9 @@ Preconditioning = Literal["frobenius", "spectral", "aol", "schatten"]
 """How optax's Newton-Schulz scales a matrix before it iterates (`optax.contrib.muon`'s `preconditioning`)."""
 
 
-NEWTON_SCHULZ = tuple(_muon._DEFAULT_NS_COEFFS)
-"""Muon's quintic Newton-Schulz coefficients, Jordan's (modded-nanogpt): optax's default, read from it."""
+NEWTON_SCHULZ = tuple(inspect.signature(optax.contrib.scale_by_muon).parameters["ns_coeffs"].default)
+"""Muon's quintic Newton-Schulz coefficients, Jordan's (modded-nanogpt): optax's default, read off its public
+`optax.contrib.scale_by_muon`'s signature."""
 
 
 POLAR_EXPRESS_TABLE = (
@@ -44,7 +44,7 @@ POLAR_EXPRESS_TABLE = (
 singular values in [1e-3, 1], before its safety factor."""
 
 
-_FIRST_STEP_EPS = inspect.signature(_muon._aol_first_newton_schulz_iteration).parameters["eps"].default
+_FIRST_STEP_EPS = 1e-8
 """The clamp optax's AOL and Schatten first steps take on their rescaling: their own default, which optax's
 iterators call them at, whatever the transform's `eps` (optax 0.2.8)."""
 
@@ -130,12 +130,43 @@ def headed(stack: jax.Array, width: int | None) -> tuple[jax.Array, Callable[[ja
         matrices.reshape(batch, output // width, reduction, width), (0, 2, 1, 3)).reshape(stack.shape)
 
 
+# `_axes`, `fans` and `as_matrices` port optax v0.2.8's `_normalize_axes`, `_get_shape_products` and
+# `_compute_muon_reshape` (optax/contrib/_muon.py at commit 107e9ad20ca62bcbee1a8c016daab71c690a678c,
+# Copyright 2025 DeepMind Technologies Limited), which optax does not export, licensed under the Apache
+# License 2.0: see licenses/optax-LICENSE. Deleted once optax exports the reshape, or its public Muon takes
+# an orthogonalizer of its own, which Dew's spread Newton-Schulz then is.
+def _axes(x: jax.Array, numbers: optax.contrib.MuonDimensionNumbers
+          ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """`numbers`' reduction axes and output axes of `x`, each counted from its first."""
+    def counted(axes: Sequence[int] | int) -> tuple[int, ...]:
+        return tuple(axis % x.ndim for axis in ((axes,) if isinstance(axes, int) else axes))
+    return counted(numbers.reduction_axis), counted(numbers.output_axis)
+
+
+def fans(x: jax.Array, numbers: optax.contrib.MuonDimensionNumbers) -> tuple[int, int]:
+    """The fan in and fan out of each of `x`'s matrices (`as_matrices`): its reduction axes' sizes' product
+    and its output axes'."""
+    reduction, output = _axes(x, numbers)
+    return math.prod(x.shape[axis] for axis in reduction), math.prod(x.shape[axis] for axis in output)
+
+
 def as_matrices(x: jax.Array, numbers: optax.contrib.MuonDimensionNumbers
                 ) -> tuple[jax.Array, Callable[[jax.Array], jax.Array]]:
-    """`x` as a stack of its matrices, `[batch, reduction, output]`, and the reshape back: optax's own layout
-    for its Newton-Schulz (`_compute_muon_reshape`), its other axes the batch's, in order."""
-    reshape, back = _muon._compute_muon_reshape(x, numbers)
-    return reshape(x), back
+    """`x` as a stack of its matrices, `[batch, reduction, output]`, and the reshape back: optax's layout for
+    its Newton-Schulz (optax 0.2.8's `_compute_muon_reshape`, which it does not export), the axes `numbers`
+    names neither reduction nor output the batch's, in order."""
+    if x.ndim < 2:
+        raise ValueError(f"Muon orthogonalizes matrices, and a leaf of rank {x.ndim} holds none")
+    reduction, output = _axes(x, numbers)
+    if set(reduction) & set(output):
+        raise ValueError(f"{numbers} reads axes {sorted(set(reduction) & set(output))} of a leaf of shape "
+                         f"{x.shape} as both reduction and output axes")
+    batch = tuple(sorted(set(range(x.ndim)) - set(reduction) - set(output)))
+    order = batch + reduction + output
+    laid = tuple(x.shape[axis] for axis in order)
+    flat = tuple(math.prod(x.shape[axis] for axis in axes) for axes in (batch, reduction, output))
+    back = tuple(sorted(range(x.ndim), key=order.__getitem__))
+    return x.transpose(order).reshape(flat), lambda matrices: matrices.reshape(laid).transpose(back)
 
 
 def orthogonalized(updates: optax.Updates, numbers, coeffs, steps: int, eps: float,
