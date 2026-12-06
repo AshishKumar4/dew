@@ -525,8 +525,8 @@ def weighed_widths(region: Region) -> contextlib.AbstractContextManager:
     """The x64 setting `region` is weighed under (`analyzed`), whatever the process's: on where any of its
     values is 64 bits wide, else off. A stored price's facts are re-asked under it (`fusion_prices.priced`),
     as its weighing read them."""
-    wide = any(shape.dtype.itemsize == 8 for shape in (*_shapes(region.inputs), *_shapes(region.outputs)))
-    return jax.enable_x64(new_val=wide)
+    return jax.enable_x64(new_val=any(isinstance(var.aval, ShapedArray) and var.aval.dtype.itemsize == 8
+                                      for var in (*region.inputs, *region.outputs)))
 
 
 def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | None = None
