@@ -878,12 +878,13 @@ def fp8_tables(modules: tuple[str, ...], rest: SourceQuantization,
             return rest.partners(name)
         return (key,) if table[1] else ()
 
-    def scaled(codes: Stored, key: str, held: Mapping[str, Stored]) -> np.ndarray:
-        """`codes` times the table's scale as `held` stores it, one where it stores none."""
+    def scaled(codes: Stored, key: str, held: Mapping[str, Stored]) -> Stored:
+        """`codes` times the table's scale as `held` stores it, one where it stores none; a load without its
+        weights its shape alone (`unread.held`)."""
         stored = held.get(key)
-        multiplier = np.ones(1, np.float32) if stored is None else np.asarray(unread.held(stored), np.float32)
+        multiplier = np.ones(1, np.float32) if stored is None else unread.held(stored).astype(np.float32)
         # Two bfloat16s' product is exact in float32, so its rounding to the scale's dtype is the module's.
-        return np.asarray(unread.held(codes), np.float32) * multiplier
+        return unread.held(codes).astype(np.float32) * multiplier
 
     def decode(tensors: Mapping[str, Stored], name: str) -> Stored:
         key = scale_of(name)
@@ -2027,14 +2028,17 @@ def with_expert_banks(banks: SourceQuantization, rest: SourceQuantization) -> So
     def chosen(name: str) -> SourceQuantization:
         return banks if _inkling2_bank(name) else rest
 
+    def kept_decoded(tensors: Mapping[str, Stored], name: str, dtype: str) -> Stored:
+        if _inkling2_bank(name):
+            return banks.decode(tensors, name).astype(dtype)
+        assert rest.decode_kept is not None
+        return rest.decode_kept(tensors, name, dtype)
+
     return replace(rest, names=names, partners=lambda name: chosen(name).partners(name),
                    decode=lambda tensors, name: chosen(name).decode(tensors, name),
                    encode=lambda name, weight: chosen(name).encode(name, weight),
                    grid=lambda name: chosen(name).grid(name),
-                   decode_kept=None if rest.decode_kept is None else (
-                       lambda tensors, name, dtype: (banks.decode(tensors, name).astype(dtype)
-                                                     if _inkling2_bank(name)
-                                                     else rest.decode_kept(tensors, name, dtype))),
+                   decode_kept=None if rest.decode_kept is None else kept_decoded,
                    as_nvfp4=lambda tensors, name: (banks.as_nvfp4(tensors, name) if _inkling2_bank(name)
                                                    else rest.as_nvfp4(tensors, name)))
 

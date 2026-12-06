@@ -56,6 +56,7 @@ from dew._isolated import Isolated, prepared_script
 from dew.interop import codecs, decoder_config, decoder_parts, hf_decoders as decoders, parts, sources
 from dew.interop.decoder_families import ENTRIES
 from dew.interop.probe import BATCH, LENGTH, probe_ids
+from dew.interop.unread import Stored
 from dew.nn.blocks import padded_row
 from dew.nn.kernels import generation
 from dew.nn.kernels.options import owned_program
@@ -808,7 +809,7 @@ abstractly once a process for a record: a census asks for each configuration's c
 order, and candidates of other types may state the same decoder."""
 
 
-def _read(tensors: Mapping[str, object], record: decoder_parts.DecoderFields,
+def _read(tensors: Mapping[str, Stored], record: decoder_parts.DecoderFields,
           family: decoder_parts.DecoderFamily, checkpoint: Path) -> Variables:
     """The candidate's variables of the reference's saved `checkpoint`, as a load reads them: its tensors
     through the family's tables and the constants the family derives beside them (Qwen4-Exp's n-gram token

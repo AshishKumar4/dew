@@ -732,8 +732,9 @@ def structural_candidates(hf_config: Mapping[str, object]) -> list[tuple[str, st
         text = hf_config.get("text_config")
         unread: set[str] = set()
         renamed = {**hf_config, "model_type": kind,
-                   **{key: {**hf_config[key], "model_type": model_type}
-                      for key, model_type in section_types(hf_config, kind).items()}}
+                   **{key: {**section, "model_type": model_type}
+                      for key, model_type in section_types(hf_config, kind).items()
+                      if isinstance(section := hf_config[key], Mapping)}}
         if isinstance(text, Mapping):
             if text_kind not in families():
                 continue
