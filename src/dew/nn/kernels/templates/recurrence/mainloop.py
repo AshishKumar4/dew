@@ -1272,7 +1272,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                   name: str | None = None, issues: bool = True, ringed: bool = False,
                   together: tuple[int, ...] = (), sums: tuple[int, ...] = (), reducing: bool = False,
                   after_walks: tuple = (), read: dict[int, jax.ShapeDtypeStruct] | None = None,
-                  block: int | None = None, most_programs: int | None = None):
+                  block: int | None = None, holds: int = 0):
     """`program(at, *refs, streams, staging, landing)` as a kernel over `grid`, `at` a tile's indices by the
     grid's axis names, run where `live(at, refs)` holds (a laid call's chunks and sequences are as many as its
     worst case, most of them empty): its streams' allocations (of `blocks`, `stages` deep, and of `once`'s
@@ -1289,7 +1289,8 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     `Call.entered`); `model` is the model's FLOPs a tile, which it declares to Dew's FLOP count apart
     (`Family.kernel`'s `model_flops`). Its producer lowers to the registers its call's tiles certified for
     it (`Call.producers`, by its name; `resources.producer_floor` where none), and its programs launch with
-    the registers its products assemble at least (`Held.entry`, `resources.Launch.entry`).
+    the registers its products assemble at least (`Held.entry`, `resources.Launch.entry`), or the registers
+    its program `holds` where those are more, the planner's residency read from them.
 
     A `persistent` launch runs `grid`'s tiles on as many programs as the device's multiprocessors hold at
     once, its streams' rings running on across them (`_planned_launch`): the family's `persist` takes each
@@ -1331,8 +1332,8 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     # assembler's to certify (`template.Mosaic._raised`), not the model's.
     found, programs, planning, registers = _walk_laid(call, scope, registers, grid, persistent=persistent,
                                                       stages=stages, consumers=consumers,
-                                                      entry=held.entry(family),
-                                                      most_programs=_most_programs(call, name, most_programs))
+                                                      entry=max(held.entry(family), holds),
+                                                      most_programs=call.residents.of(name))
     # Where no multiprocessor holds the launch, its record says so (`Launch.resident` zero), which the
     # template's legality refuses, and it builds at its shallowest depth, as a probe of the config compiles
     # it.
@@ -1475,24 +1476,23 @@ def widest_layout(call: Call) -> mosaic.Family:
     return max((call.family, *layouts), key=lambda layout: layout.programs(1))
 
 
-def _most_programs(call: Call, name: str, most: int | None) -> int | None:
-    """The most programs a multiprocessor plans of launch `name`: its tiles' cap (`Tiles.residents`, a
-    compile's rung) and the launch's own (`launch_kernel`'s `most_programs`), the fewer; None where neither
-    caps."""
-    caps = [cap for cap in (call.residents.of(name), most) if cap is not None]
-    return min(caps) if caps else None
+SOLVE_KEPT_REGISTERS = 250
+"""The registers a thread of tcgen05's chunked solve keeping its inverse without applying it holds (ptxas
+12.9, its role selector live across its producer's and consumers' common join): split across a producer and
+its consumers at two programs, a B200's 4B training solve spilled it at every rung of its producer's ladder
+(20 bytes at 24/232, 8 at 32/224, 120 at 64/192 with its consumers' own) and held at one program's 250
+spilling none (REC-certdbg-solve-a100, 8f17c2856d). A change to the solve's program measures it again."""
 
 
-def _solve_programs(call: Call, *, keeps: bool, applies: bool) -> int | None:
-    """The most programs a multiprocessor holds of the solve (`_solved`) where two do not hold: on tcgen05's
-    chunked family keeping its inverse without applying it, one. Split across a producer and its consumers at
-    two programs, a B200's 4B training solve spilled its role selector across the split's common join at
-    every rung of its producer's ladder (20 bytes at 24/232, 8 at 32/224, 120 at 64/192 with its consumers'
-    own) and held at one program's 250 registers spilling none (ptxas 12.9; post9's cold start certified it
-    three times)."""
+def _solve_entry(call: Call, *, keeps: bool, applies: bool) -> int:
+    """The registers a thread of the solve (`_solved`) launches with at least beyond its products' (0 where
+    those are its need): on tcgen05's chunked family keeping its inverse without applying it, what its
+    program holds (`SOLVE_KEPT_REGISTERS`), so the planner holds the programs a multiprocessor's registers
+    give that (`resources.plan`, `entry_registers`: one on a B200, row 15510)."""
     from dew.nn.kernels.templates import mosaic_sm100
 
-    return 1 if keeps and not applies and isinstance(call.family, mosaic_sm100.Tcgen05Chunks) else None
+    kept = keeps and not applies and isinstance(call.family, mosaic_sm100.Tcgen05Chunks)
+    return SOLVE_KEPT_REGISTERS if kept else 0
 
 
 def _solved_resources(call: Call, *, keeps: bool, applies: bool, narrow: bool) -> tuple:
@@ -1653,7 +1653,7 @@ def _solved(k, v, hi, lo, beta, taken, call: Call, *, keeps: bool = True, applie
                            stages=1, live=chunk_liveness(len(inputs) - 1), steps=1, model=model,
                            held=held_tiles, staging=staging, landing=landing,
                            persistent=solve_persistent(call), reduces=False,
-                           most_programs=_solve_programs(call, keeps=keeps, applies=applies))(*inputs)
+                           holds=_solve_entry(call, keeps=keeps, applies=applies))(*inputs)
     return solved if keeps else (None, *solved)
 
 
