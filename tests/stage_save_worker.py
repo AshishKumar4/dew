@@ -153,6 +153,20 @@ def _handled(mesh, directory) -> tuple[dict, bool]:
             "vector": ocp.ArrayRestoreArgs(sharding=placed["vector"])})
     held = {name: [np.asarray(shard.data).tolist() for shard in restored[name].addressable_shards][:1]
             for name in restored}
+    # The same checkpoint read by Orbax alone, as unmodified Orbax reads one (row 15462): the sharding record
+    # it holds of each array, and its values restored whole on every device of the pool, which each process
+    # addresses its own of.
+    from etils import epath
+
+    stock = ocp.PyTreeCheckpointHandler()
+    recorded = stock.metadata(epath.Path(f"{directory}/handled"))
+    everywhere = NamedSharding(jax.sharding.Mesh(np.asarray(jax.devices()), ("all",)), P())
+    with ocp.Checkpointer(stock) as checkpointer:
+        read = checkpointer.restore(f"{directory}/handled", args=ocp.args.PyTreeRestore(restore_args={
+            name: ocp.ArrayRestoreArgs(sharding=everywhere, global_shape=np.shape(values[name]),
+                                       dtype=np.float32) for name in values}))
+    stocked = {name: {"sharding": type(recorded[name].sharding).__name__,
+                      "value": np.asarray(read[name].addressable_shards[0].data).tolist()} for name in values}
     local = jax.pmap(lambda x: x * (jax.process_index() + 1))(np.ones((jax.local_device_count(), 2)))
     try:
         with ocp.Checkpointer(_handler()) as checkpointer:
@@ -160,7 +174,8 @@ def _handled(mesh, directory) -> tuple[dict, bool]:
         refused = False
     except ValueError:
         refused = True
-    return {name: {"shape": list(restored[name].shape), "held": held[name]} for name in held}, refused
+    return {name: {"shape": list(restored[name].shape), "held": held[name], "stock": stocked[name]}
+            for name in held}, refused
 
 
 def _stray(mesh, directory) -> bool:
@@ -189,11 +204,11 @@ def mode_pending_local(args) -> dict:
     """An array split over a tensor axis and copied over a data axis, and a typed key placed alike, on a
     2 x 2 mesh each of whose processes holds one diagonal (process 0 one tensor index on the first data
     row, the other on the second), saved asynchronously as the local tier writes (`SubmeshArrays` of no
-    primary host and no replica id: each index a process holds once, `held_slices`), its write held from
+    primary host and no replica id: each index a process holds once, `hosted`), its write held from
     landing: while it is held, how many arrays of the save's placement remain on this process's devices
     once the save has returned and the arrays it was handed are dropped; then, the write landed, whether
-    each shard this process holds reads back as written, the key under its own implementation (row 12132:
-    the held write kept every array it was handed on the devices until it landed)."""
+    each shard this process holds reads back as written, the key as its words (row 12132: the held write
+    kept every array it was handed on the devices until it landed)."""
     import asyncio
     import threading
 
@@ -201,10 +216,9 @@ def mode_pending_local(args) -> dict:
     import numpy as np
     import orbax.checkpoint as ocp
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-    from orbax.checkpoint._src.serialization import jax_array_handlers as handlers
     from orbax.checkpoint.options import MultiprocessingOptions
 
-    from dew.checkpoints import _handler
+    from dew.checkpoints import _handler, submesh
     from dew.checkpoints.submesh import SubmeshArrays, omitted_replicas
 
     own = [sorted((device for device in jax.devices() if device.process_index == rank), key=lambda d: d.id)
@@ -218,9 +232,9 @@ def mode_pending_local(args) -> dict:
     registry = ocp.type_handlers.create_type_handler_registry(
         (jax.Array, SubmeshArrays(primary_host=None, replica_id=None, use_replica_parallel=False)))
     handler = _handler(multiprocessing_options=multiprocessing, type_handler_registry=registry)
-    # The write of the held slices, Orbax's, held until it is let land.
+    # The write of the held slices, Dew's (`submesh._stored`), held until it is let land.
     reached, landing = threading.Event(), threading.Event()
-    write = handlers._async_serialize_replica_slices
+    write = submesh._stored
 
     async def held(*arguments, **keywords):
         reached.set()
@@ -232,7 +246,7 @@ def mode_pending_local(args) -> dict:
         return sum(1 for array in jax.live_arrays() if array.sharding == placed)
 
     path = f"{args.local_dir}/pending-{me}"
-    handlers._async_serialize_replica_slices = held
+    submesh._stored = held
     try:
         with ocp.AsyncCheckpointer(handler, multiprocessing_options=multiprocessing) as checkpointer:
             # A key's words placed as the array, each process its own shards, typed by its implementation.
@@ -242,7 +256,6 @@ def mode_pending_local(args) -> dict:
             tree = {"x": jax.make_array_from_callback(values.shape, placed, lambda index: values[index]),
                     "key": jax.random.wrap_key_data(jax.make_array_from_callback(
                         words.shape, placed, lambda index: words[index]), impl=jax.random.key_impl(source))}
-            impl = str(jax.random.key_impl(tree["key"]))
             indexed = [omitted_replicas(leaf) for leaf in tree.values()]
             before = ours()
             checkpointer.save(path, args=ocp.args.PyTreeSave(tree))
@@ -252,18 +265,17 @@ def mode_pending_local(args) -> dict:
             landing.set()
             checkpointer.wait_until_finished()
     finally:
-        handlers._async_serialize_replica_slices = write
+        submesh._stored = write
+    # The key read as the words it was written as (a step's key record types them, `dew.checkpoints._keyed`).
     with ocp.Checkpointer(handler, multiprocessing_options=multiprocessing) as checkpointer:
         restored = checkpointer.restore(path, args=ocp.args.PyTreeRestore(restore_args={
             "x": ocp.ArrayRestoreArgs(sharding=placed, global_shape=values.shape, dtype=np.float32),
-            "key": ocp.ArrayRestoreArgs(sharding=placed)}))
-    key = restored["key"]
+            "key": ocp.ArrayRestoreArgs(sharding=placed, global_shape=words.shape, dtype=words.dtype)}))
     return {"indexed": indexed, "pending": pending, "before": before, "remaining": remaining,
             "held": all(np.array_equal(np.asarray(shard.data), values[shard.index])
                         for shard in restored["x"].addressable_shards),
-            "key_impl": str(jax.random.key_impl(key)) == impl,
             "key_held": all(np.array_equal(np.asarray(shard.data), words[shard.index])
-                            for shard in jax.random.key_data(key).addressable_shards)}
+                            for shard in restored["key"].addressable_shards)}
 
 
 MODES = {"stage_save": mode_stage_save, "pending_local": mode_pending_local}

@@ -38,9 +38,13 @@ dependencies = [
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
-    # <0.13: dew.checkpoints.submesh reads Orbax's own internals (orbax.checkpoint._src's array handlers, its
-    # replica slices and futures), which a minor release may change (row 10833).
-    "orbax-checkpoint>=0.12.4,<0.13",
+    # dew.checkpoints.submesh writes the arrays Orbax refuses in Orbax's own step layout (the array spec its
+    # public get_json_tspec_write gives, its per-process OCDBT stores, its _sharding record): 0.12.9 on, that
+    # spec is its own write's from the array's SaveArgs (0.12.4's set no dtype and let a zero chunk go
+    # unwritten); <0.13, as a minor release may change the layout (rows 10833, 15462).
+    "orbax-checkpoint>=0.12.9,<0.13",
+    # dew.checkpoints.submesh writes those arrays and records through TensorStore; Orbax 0.12's floor.
+    "tensorstore>=0.1.84",
     "numpy>=2.0",
     "pillow>=10.1",
     # dew.data.images decodes, resizes and jitters every image record with it.
