@@ -972,7 +972,8 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     process whose ptxas states another version, or whose XLA flags differ, reads none and compiles each again
     (BIBLE §7: a gate compiled every unchanged launch again each train). A launch's compile alone that printed
     none of its kernels' PTX (Mosaic GPU compiles a module once a process, so after one outside the gate it
-    prints none) is kept by no run that prints it, and no such record serves one (row 15492)."""
+    prints none) is kept by no run that prints it, and no such record serves one (row 15492), nor one whose
+    PTX the gate's binder cannot bind (row 15662)."""
     import compile_records
 
     store = tmp_path / "store.json"
@@ -1011,6 +1012,13 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     assert compiles == [False] and not written, (compiles, written)
     compile_records.kept(stated, compiled(prints=True), printing=True)
     assert compiles == [False, True] and written[stated]["dumps"] == body["dumps"], compiles
+    # A record holding each kernel's PTX twice, two dumps of one name the gate binds neither of
+    # (`compile_records.usable_dumps`), serves no reader that prints: its compile runs again (row 15662).
+    doubled = {**body["dumps"], **{f"again-{name}": text for name, text in body["dumps"].items()}}
+    monkeypatch.setattr(compile_records, "STORE", [{stated: {**body, "dumps": doubled}}.get,
+                                                   written.__setitem__])
+    compile_records.kept(stated, compiled(prints=True), printing=True)
+    assert compiles == [False, True, True], compiles
 
 
 ROUTED_KEPT = """

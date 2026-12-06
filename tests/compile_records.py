@@ -32,7 +32,7 @@ import importlib.metadata
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import compile_evidence
@@ -135,11 +135,22 @@ def printed_for(body: dict, directory: str | None) -> bool:
     if directory is None:
         return True
     thunks = [(name, base64.b64decode(proto)) for name, proto in body.get("thunks", ())]
-    wanted = {(binary.kernel, binary.launch) for binary, _ in assembled.carried_entries(thunks)
-              if binary.kind == "mosaic_gpu"}
-    entries = {assembled.kernel_of(entry)[:2] for text in body["dumps"].values()
-               for entry in PTX_ENTRY.findall(text)}
-    return wanted <= entries
+    wanted = {assembled.launch_name(binary.kernel, binary.launch)
+              for binary, _ in assembled.carried_entries(thunks) if binary.kind == "mosaic_gpu"}
+    return wanted <= usable_dumps(body["dumps"]).keys()
+
+
+def usable_dumps[K](dumps: Mapping[K, str]) -> dict[str, K]:
+    """Each PTX dump of `dumps` (by its key: a file, a record's name of it) its reader binds, by the name and
+    launch its first entry names (`assembled.kernel_of`, any uniquification index kept): one dump a name, a
+    name two dumps share bound to neither, no name telling their modules apart. The gate's binder reads
+    these (`kernel_compile._read_printed`), and a kept record holds them for each kernel it runs
+    (`printed_for`), so no record passes whose PTX the gate cannot bind (row 15662)."""
+    found: dict[str, list[K]] = {}
+    for key, text in dumps.items():
+        if (entry := PTX_ENTRY.search(text)) is not None:
+            found.setdefault(assembled.launch_name(*assembled.kernel_of(entry.group(1))), []).append(key)
+    return {name: keys[0] for name, keys in found.items() if len(keys) == 1}
 
 
 def _read(stated_key: str) -> object:

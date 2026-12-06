@@ -1281,23 +1281,21 @@ def _read_printed(dumps: Iterable[Path], modules: Mapping[str, str]) -> None:
     calls' (`report.kernel_modules`, its compile's dumps) or a certification's own kernels' (the dumps its
     own compile wrote, `_Bound.compiling`), each dump read again only once it changes (`_READ`: Mosaic
     numbers each compile's dumps afresh, so a later module may be written over an earlier one's file); two
-    fresh dumps of one name bound to neither, no name telling two modules apart. A module's dumps share no
+    fresh dumps of one name bound to neither (`compile_records.usable_dumps`, which a kept record's PTX is
+    held to). A module's dumps share no
     name of its own, so its resource estimate, dumped as it lowers, and its PTX, as it compiles, are not
     paired by their files; nor is a module's PTX ever another's of its name: Mosaic compiles a module once a
     process, so a later run's certification of it prints none and reads the PTX its first compile printed,
     by its module (`_Rebuilt`)."""
-    fresh: dict[str, list[tuple[Path, tuple[int, int], str]]] = {}
+    fresh: dict[Path, tuple[tuple[int, int], str]] = {}
     for path in sorted(dumps):
         stamp = (status := path.stat()).st_mtime_ns, status.st_size
-        if _READ.get(path) == stamp:
-            continue
-        if (entry := compile_records.PTX_ENTRY.search(text := path.read_text())) is None:
-            continue
-        if (name := assembled.launch_name(*assembled.kernel_of(entry.group(1)))) in modules:
-            fresh.setdefault(name, []).append((path, stamp, text))
-    for name, ((path, stamp, text),) in ((name, dumps) for name, dumps in fresh.items() if len(dumps) == 1):
-        _READ[path] = stamp
-        PTX[modules[name]] = text
+        if _READ.get(path) != stamp:
+            fresh[path] = stamp, path.read_text()
+    usable = compile_records.usable_dumps({path: text for path, (_, text) in fresh.items()})
+    for name, path in usable.items():
+        if name in modules:
+            _READ[path], PTX[modules[name]] = fresh[path]
 
 
 def _certified_modules() -> dict[str, str]:
