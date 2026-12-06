@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, seeds_for
 
 from dew.algebra import (
     acceptance,
@@ -139,10 +139,18 @@ def _assert_tangent_case_on_par(name: str, form: generate.TangentForm, policy: s
     with generate._generating(policy, tangents.TARGET):
         for family, drawn in (("drawn", form.cases.draw), *form.cases.families.items()):
             draw = tangents.cotangents_drawn(tangents.drawn(form.meaning, drawn, count), len(results))
-            assert_as_exact(jax.jit(tangents.with_transpose(emitted, count, len(values))),
-                            jax.jit(tangents.with_transpose(written, count, len(values))),
-                            lambda seed, draw=draw: draw(seed, pulled), f"{name} ({policy}), {family}",
-                            seeds=form.cases.seeds, truth_fn=truth)
+            ours = jax.jit(tangents.with_transpose(emitted, count, len(values)))
+            reference = jax.jit(tangents.with_transpose(written, count, len(values)))
+            label = f"{name} ({policy}), {family}"
+
+            def drawn_at(seed, draw=draw):
+                return draw(seed, pulled)
+
+            # A baseline is the site's former arithmetic, as exact as the form to within its roundings'
+            # order: their paired ratio resolves at the seeds it takes (`seeds_for`).
+            seeds = (form.cases.seeds if form.baseline is None
+                     else seeds_for(reference, drawn_at, label, truth_fn=truth, dew_fn=ours))
+            assert_as_exact(ours, reference, drawn_at, label, seeds=seeds, truth_fn=truth)
 
 
 def nested(x, y):
