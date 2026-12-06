@@ -148,7 +148,8 @@ def test_a_scaled_residuals_tangent_is_its_difference_restored_once():
     along_mean = jnp.asarray([1.0, -3.0], jnp.float32)
     along_power = jnp.asarray([5.0, -2.0], jnp.float32)
     _, found = jax.jvp(flow._residual, (value, mean, power), (along_value, along_mean, along_power))
-    np.testing.assert_array_equal(np.asarray(found), np.asarray(flow._scaled(along_value - along_mean, power)))
+    restored = flow._scaled(along_value - along_mean, power)
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(restored))
 
 
 @pytest.mark.parametrize("edge", EDGES)
