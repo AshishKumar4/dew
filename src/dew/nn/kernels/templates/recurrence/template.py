@@ -52,12 +52,12 @@ def _rate_schedule(ba, training) -> tuple[Literal['both', 'entered'], bool]:
     (`ssd_grouped`, where its kernels take the call's widths, `mainloop_backward._grouped_takes`); every
     other call both limbs, no grouped read. On par with mamba_ssm wherever timed, every leaf and dA as both
     limbs' (REC-P0-SSD-{a100,gh200}-bd008a3eb: Nemotron-H 4B and 30B, A100 and GH200), a property of the
-    call's form, not of a device or a shape (bible §6: only a measured loss keeps a route off). The grouped
-    read took Nemotron-H 30B's training from entered alone's 1.0265 to 0.8712 ms on a GH200 (mamba_ssm
-    0.8651) and from 2.2653 to 1.9348 on an A100 (1.9387), its live bytes 461.5 MB there against entered's
-    404.9 (REC-P0-SSD30-peak-{a100,gh200}-58d07e93), far under mamba_ssm's own training peak (765 MB to the
-    template's entered 426 at T4096, REC-parity-a100-5f87578b; kernel-templates.md's bar: time and peak
-    against the best existing kernel)."""
+    call's form, not of a device or a shape (a template keeps a call unless a measurement shows it slower than
+    its reference). The grouped read took Nemotron-H 30B's training from entered alone's 1.0265 to 0.8712
+    ms on a GH200 (mamba_ssm 0.8651) and from 2.2653 to 1.9348 on an A100 (1.9387), its live bytes 461.5 MB
+    there against entered's 404.9 (REC-P0-SSD30-peak-{a100,gh200}-58d07e93), far under mamba_ssm's own
+    training peak (765 MB to the template's entered 426 at T4096, REC-parity-a100-5f87578b;
+    kernel-templates.md's bar: time and peak against the best existing kernel)."""
     args = ba.arguments
     if (not training or _dtype(ba) != jnp.bfloat16 or args.get('delta', True)
             or not args.get('rounded') or args.get('apart') or args.get('values_gated')

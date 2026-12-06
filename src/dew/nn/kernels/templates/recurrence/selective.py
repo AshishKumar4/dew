@@ -910,8 +910,8 @@ def _added(ref, value, *, layout, staged, plain: bool) -> None:
     one at a time), else atomically (mamba_ssm's atomicAdd), a block's tokens across the threads so a warp's
     adds are adjacent (`block_scan.to_striped`, cub's BlockedToStriped). The atomic adds land in whatever
     order the programs run, so a step repeated on the same schedule differs in B's and C's gradients' last
-    bits (row 4392), each run within check 1 of float64: speed over determinism (bible §1), as mamba_ssm's,
-    the default and a declared contract (row 4448). A run asking its reductions ordered
+    bits (row 4392), each run within check 1 of float64: the faster unordered sum is the default, as
+    mamba_ssm's, and a declared contract (row 4448). A run asking its reductions ordered
     (`--xla_gpu_deterministic_ops`, `deterministic_ops_requested`) takes the fixed order instead: a program
     owns a buffer and walks the channels it holds in their order, adding plainly, every run's bits the same,
     at 2.0 to 2.2 times the step on an A100 (rows x channels 1x5120: 2.31 ms atomic, 4.70 owned, 6.17 summed
@@ -1316,8 +1316,9 @@ def splits(dtype, target: targets.GpuTarget, *, forked: bool, training: bool) ->
     (2.645) forward, where its training's 17.3767 against 12.9722 lost to the channel walk's 16.156, which
     that call keeps; its compiled temporaries are the smaller at every cell. Training keeps the channel walk:
     an A100's single row trailed mamba_ssm by 1.057 and a GH200's eight rows by 1.104 (beside the walk's
-    7.7908), past parity's 5%, and a GH200's single row has no matched peak, so a whole step's A/B with its
-    time and peak qualifies each before it moves (bible §6)."""
+    7.7908), more than 5% behind, and a GH200's single row has no matched peak: a form becomes a call's
+    default only within 5% of its reference, a gap past that qualified by a whole step's A/B of its time
+    and peak first."""
     if forked or training or generation.numerics().forms != 'fast' or jnp.dtype(dtype) != jnp.bfloat16:
         return False
     return target.generation in ('sm80', 'sm90')
