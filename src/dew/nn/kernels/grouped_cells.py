@@ -464,7 +464,7 @@ EPILOGUED_GH200 = (
     (49152, CONVERTED, (2560, 8192), 0.879), (49152, CONVERTED, (2560, 9216), 0.848),
     (24576, CONVERTED, (2560, 64), 1.033), (49152, CONVERTED, (2560, 64), 1.056),
     (12288, ADDED, (1024, 2560), 1.158), (24576, ADDED, (1024, 2560), 1.249),
-    (49152, ADDED, (1024, 2560), 1.247),
+    (49152, ADDED, (1024, 2560), 1.263),
 )
 """Qwen3.5-4B's epilogued projection forwards AL-EPILOGUED-CELLS timed on a GH200 (`AL_EPILOGUED`):
 each its tokens, its epilogue (`CONVERTED`, `ADDED`), its matrix `[in, out]` and the template's median over
