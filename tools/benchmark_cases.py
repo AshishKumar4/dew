@@ -163,7 +163,7 @@ class Case:
 
     def trunk_fields(self) -> dict[str, object]:
         """The fields `trunk` is built from: the checkpoint's (`checkpoint_fields`) where the case names one
-        (`hf_config`), `config`'s fields over them."""
+        (`hf_config`), at the layers `config` states (`first_layers`), `config`'s fields over them."""
         if self.hf_config is None:
             return dict(self.config)
         from dew.interop.sources import SourceReference
@@ -174,7 +174,7 @@ class Case:
             raise ValueError(f"{self.hf_config} is no checkpoint's config.json; name its checkpoint's "
                              f"directory, or a Hub repo")
         source = SourceReference.parse(str(named.parent) if named.is_file() else self.hf_config)
-        return {**checkpoint_fields(source), **self.config}
+        return {**first_layers(checkpoint_fields(source), self.config.get("num_layers")), **self.config}
 
     def resolved(self) -> "Case":
         """The case with its checkpoint's fields in `config` (`trunk_fields`), naming no checkpoint: what a
@@ -246,6 +246,25 @@ def checkpoint_fields(source: "SourceReference") -> dict[str, object]:
     trunk = (diffusion_gemma.text_config(config) if config.get("model_type") == "diffusion_gemma"
              else decoder_config(config, inventory))
     return dict(translate_config(trunk))
+
+
+PER_LAYER = ("layer_types", "mlp_features", "activation_sparsity_pattern")
+"""A decoder's fields that state one value a layer (`CausalTransformer`'s: its pattern, a width a layer, a
+sparsity a layer), where they are lists."""
+
+
+def first_layers(fields: Mapping[str, object], layers: object) -> dict[str, object]:
+    """A checkpoint's decoder `fields` at its first `layers` where a case states fewer than it holds: each
+    per-layer list (`PER_LAYER`) cut to them, as a checkpoint truncated to those layers states it (row
+    15656: Qwen3-8B's 36-entry pattern beside a case's 3 layers was refused when its model was built)."""
+    depth = fields.get("num_layers")
+    if not isinstance(layers, int) or not isinstance(depth, int) or not 0 < layers < depth:
+        return dict(fields)
+
+    def per_layer(name: str, value: object) -> bool:
+        return name in PER_LAYER and isinstance(value, list | tuple) and len(value) == depth
+
+    return {name: value[:layers] if per_layer(name, value) else value for name, value in fields.items()}
 
 
 def mesh_label(mesh: Mapping[str, int | tuple[str, ...]]) -> str:
