@@ -225,7 +225,10 @@ def test_an_nvfp4_banks_gathered_rows_gradient_cancels_across_column_scales(kern
     (interpreted; the decoded arm's inner product XLA's), as a bank of one expert read by duplicate gather
     routes: the rows' gradient at that depth is 2^128 - 2^128 + 1 = 1 a route, a token's its routes' sum,
     each product scaled apart overflowing (train 1390's review of row 13743: the column factor's transpose
-    bypassed `factored`'s range-safe one; its dense case is `RESCUED`'s)."""
+    bypassed `factored`'s range-safe one; its dense case is `RESCUED`'s). And a token's two routes through
+    one +1 code at a tensor scale of 2^-8 (2^-8 decoded), cotangents 256 and -255.5: they sum to 2^-9 before
+    the token's gradient rounds, where each route rounded to bf16 first (1 and -1) sums to 0 (row 1464's
+    transpose, `factored`; row 15672: the routes above, 1 each, read alike either way)."""
     depth, width = 256, 128
     matrix = jax.tree.map(lambda leaf: leaf[None], _cancelling_columns(depth, width))
     routes, tokens = 8, 3
@@ -243,6 +246,18 @@ def test_an_nvfp4_banks_gathered_rows_gradient_cancels_across_column_scales(kern
     grad = np.asarray(grad)
     np.testing.assert_array_equal(grad[:, 0], expected)
     np.testing.assert_array_equal(grad[:, 1:], 0.0)
+
+    one = formats.NvFp4.of(jnp.zeros((1, depth, width), jnp.float32).at[0, 0, 0].set(1.0),
+                           jnp.ones((1, depth // 16, width), jnp.float8_e4m3fn), jnp.asarray([2.0 ** -8]))
+    cotangent = jnp.zeros((2, width), jnp.float32).at[0, 0].set(256.0).at[1, 0].set(-255.5)
+    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel, **inner):
+        _, pull = jax.vjp(lambda rows: gemm.nvfp4_product(
+            rows, one, jnp.asarray([2], jnp.int32), jnp.asarray([0, 0], jnp.int32), out_dtype=jnp.float32,
+            interpret_on_cpu=True), rows[:1])
+        (grad,) = pull(cotangent)
+    want = np.zeros((1, depth), np.float32)
+    want[0, 0] = 2.0 ** -9
+    np.testing.assert_array_equal(np.asarray(grad), want)
 
 
 @pytest.mark.parametrize("columned", [False, True], ids=["scale a matrix", "scale a column"])
