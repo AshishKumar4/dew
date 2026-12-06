@@ -153,8 +153,9 @@ declare(__name__, "softplus", _elementwise(softplus, FLOATS, (-8.0, 8.0), {
     "wide ranges": (-100.0, 100.0), "past float32's exponentials": (-1e4, 1e4)}))
 declare(__name__, "logistic", _elementwise(logistic, WIDE, (-8.0, 8.0), {
     "wide ranges": (-100.0, 100.0), "past float32's exponentials": (-1e4, 1e4),
-    # The tail where `s (1 - s)` rounds the slope to zero, which the accurate policy holds (BIBLE §6):
-    # float32's, and float64's past 37.
+    # The upper tails, where `s` rounds to 1 (past 17 in float32, past 37 in float64), so `s (1 - s)`
+    # computes a zero slope though the true one, about `e^-x`, stays a normal number (to 87 and 708): a
+    # form is judged there against the float64 truth, so one that rounds the slope away is not admitted.
     "the upper tail": (17.0, 85.0), "float64's upper tail": (85.0, 700.0)}, truth=logistic_truth))
 declare(__name__, "gelu_exact", _elementwise(gelu_exact, FLOATS, (-6.0, 6.0), {
     "wide ranges": (-30.0, 30.0), "far tails": (-1e4, 1e4)}))
