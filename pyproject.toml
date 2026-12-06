@@ -87,8 +87,10 @@ dependencies = [
     "protobuf>=5.26",
     # dew.nn.kernels.tuning: every Pallas launch is a tokamax Op, whose config
     # is measured per GPU model and shape. 0.0.13 and 0.0.14 pin
-    # typeguard==2.13.3, which tyro excludes.
-    "tokamax>=0.0.15",
+    # typeguard==2.13.3, which tyro excludes. Dew's build, 0.0.15.post1
+    # (pypi.dewml.dev), makes its JAX user contexts importable without its
+    # autotuner and ops, which `import dew` makes first (dew._cache).
+    "tokamax==0.0.15.post1",
     # The algebraic rewrite pass docs/design/algebra.md designs saturates an
     # e-graph of each outer program's jaxpr with egglog's rules; 14.0.0 is the
     # release it is written against. On Linux, Dew's build of it, which only
