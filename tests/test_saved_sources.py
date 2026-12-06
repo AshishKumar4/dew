@@ -822,7 +822,10 @@ def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, 
     from dew.nn.backbones.decoder_stack import Loop
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    first = dataclasses.replace(lm(tmp_path, drawn=False), loop=Loop(2, implicit=True, step_norm=False))
+    # A fresh decoder states its loop in its model (a run's loop runs a checkpoint's block).
+    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                           dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
+    first = dataclasses.replace(lm(tmp_path, drawn=False), model=looped)
     adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
                          lora=LoRA(rank=2, modules=("q_proj",)))
     plain = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
