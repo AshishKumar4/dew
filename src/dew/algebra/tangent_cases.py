@@ -74,6 +74,16 @@ def _uniform(low: float, high: float):
     return drawn
 
 
+def _by_width(wide: tuple[float, float], narrow: tuple[float, float]):
+    """Primals drawn uniform on `wide` for float64 operands and on `narrow` for the others: a family whose
+    range only a float64 case holds apart (a narrower float's own is another family's)."""
+    def drawn(seed: int, operands) -> tuple:
+        rng = np.random.default_rng(seed)
+        return tuple(np.asarray(rng.uniform(*(wide if np.dtype(operand.dtype) == np.float64 else narrow),
+                                            operand.shape), operand.dtype) for operand in operands)
+    return drawn
+
+
 def _normal(scale: float):
     """Primals drawn standard normal times `scale`."""
     def drawn(seed: int, operands) -> tuple:
@@ -106,8 +116,8 @@ def _elementwise(meaning, dtypes, domain: tuple[float, float], families: dict, *
     # A float64 case typed with 64-bit values on, which a type of float64 holds only then.
     with jax.enable_x64(new_val=jnp.float64 in dtypes):
         cases = tuple((jax.ShapeDtypeStruct((ELEMENTS,), dtype),) for dtype in dtypes)
-    return TangentForm(meaning, Cases(cases, _uniform(*domain), seeds=seeds, families={
-        label: _uniform(*bounds) for label, bounds in families.items()}), truth=truth,
+    drawn = {label: bounds if callable(bounds) else _uniform(*bounds) for label, bounds in families.items()}
+    return TangentForm(meaning, Cases(cases, _uniform(*domain), seeds=seeds, families=drawn), truth=truth,
         ranges={label: _uniform(*bounds) for label, bounds in (ranges or {}).items()}, baseline=baseline)
 
 
@@ -151,6 +161,7 @@ declare(__name__, "squash", _elementwise(squash, WIDE, (-8.0, 8.0), {
     "wide ranges": (-1e4, 1e4), "near zero": (-2.0 ** -20, 2.0 ** -20),
     # Where `1 + |r|` rounds to `|r|` (ATK's center of -2^25; float64's past 2^53), and past where
     # `(1 + |r|)^2` overflows.
-    "saturated": (-2.0 ** 30, 2.0 ** 30), "saturated in float64": (-2.0 ** 60, 2.0 ** 60)},
+    "saturated": (-2.0 ** 30, 2.0 ** 30),
+    "saturated in float64": _by_width((-2.0 ** 60, 2.0 ** 60), (-2.0 ** 30, 2.0 ** 30))},
     ranges={"past float32's squares": (-1e30, 1e30)},
     truth=squash_truth, baseline=squash_baseline))
