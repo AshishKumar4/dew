@@ -200,7 +200,10 @@ class ConfidenceExit:
     (`DecisionModel.row_stop`, `sure_rows`). A row is a laid-out row, one document of its window: rows packed
     into one window stop apart, and the window leaves the batch a later pass computes over once all of them
     have (`dew.nn.backbones.looping.compacted`). One pass, then the unsure rows again at every pass, answers
-    alike, each pass run once; it reads probabilities unrounded, where a response's are rounded to 4
+    alike, each pass run once, but for a row at the threshold's boundary: a row stops only where a stated
+    rounding bound proves its served probabilities clear the threshold (`sure_rows`), so a row whose served
+    top lies within float32's rounding of the threshold runs its full passes, never answering early where
+    the served one would not. It reads probabilities unrounded, where a response's are rounded to 4
     places."""
 
     threshold: float = 0.9
@@ -211,30 +214,54 @@ class ConfidenceExit:
             raise ValueError(f"a confidence exit reads a probability in (0, 1] after a pass from 1 on, not "
                              f"threshold={self.threshold} after={self.after}")
 
+    @property
+    def rest_bound(self) -> np.float32:
+        """The most the other options' mass `rest` (`sure_rows`) may reach with the served top still at least
+        `threshold`, in float32 rounded down: the served top is float64's 1 / (1 + rest), within 2^-52 of it
+        relatively, so it clears the threshold where rest is at most (1 - 2^-52) / threshold - 1. Below zero
+        at a threshold of 1, which only a top float64 computes exactly clears."""
+        bound = (1 - 2.0 ** -52) / self.threshold - 1
+        held = np.float32(bound)
+        return held if held <= bound else np.nextafter(held, np.float32(-np.inf))
+
     def sure_rows(self, logits: jax.Array, inputs: DecisionInputs, temperatures: jax.Array) -> jax.Array:
-        """Whether each token's row is sure `[B, L]`: every real question of the row (`question_segments`) has
-        its top probability at or above `threshold`, its option logits `logits` `[B, Q, K]` (-inf past its
-        options) divided by its type's and count's temperature (`temperatures`, `Temperatures.table` over
-        `KINDS`), decided as a response's float64 arithmetic decides it (`Calibration.probabilities`). The top
-        probability is 1 / (1 + rest), rest the other options' exp(z - max) summed, so it holds the threshold
-        exactly where rest is at most 1 / threshold - 1; rest is read apart from the 1 that float32 would
-        absorb it into, and one float64 absorbs (below half its unit in the last place of 1) counts as none,
-        so a threshold of 1 holds only where float64 rounds the top to 1. The two disagree only where
-        float32's rounding of rest (parts in 10^8) straddles the bound. An answer whose probability is not a
-        number (an option's logit NaN or +inf, or every option's -inf) is never sure; an option of logit -inf
-        has none. A row of no real question is sure, and so is a token of no row (a window's padding, which
-        no answer reads), so a window's padding never keeps its passes running."""
+        """Whether each token's row is sure `[B, L]`: every real question of the row (`question_segments`)
+        provably has its served top probability at or above `threshold`, as a response computes it
+        (`Calibration.probabilities`: float64 softmax of the question's logits over its options divided by
+        its type's and count's temperature). Here its option logits `logits` `[B, Q, K]` (-inf past its
+        options) are divided by `temperatures` (`Temperatures.table` over `KINDS`, the same temperature cast
+        to float32) and the other options' mass rest = sum of exp(z - max) taken in float32.
+
+        Conservative, not exact: a question is sure where rest, widened by a stated rounding bound, still
+        lies under `rest_bound`. The bound covers the float32 cast of the logits' quotient and of the
+        temperature, the difference to the maximum and its exponential (2^-21 of the largest |z| among the
+        question's real options), an exponential within 64 units in the last place and the sum's roundings
+        (2^-16 and 2^-23 an option), float64's own (far under these), and float32 flushing a term under
+        2^-126 to zero; every product and the comparison round the safe way by a factor of 4 on the bound.
+        A question whose served top lies within that bound of the threshold is unsure here though served
+        sure: its row runs its full passes. A question whose every other real option has logit -inf has a
+        served top of exactly 1 and is sure. A question whose served probabilities are NaN (an option's logit
+        NaN or +inf, or no real option of finite logit, as a one-option choice's -inf) is never sure. A row
+        of no real question is sure, and so is a token of no row (a window's padding, which no answer
+        reads), so a window's padding never keeps its passes running."""
+        width = logits.shape[-1]
         counts = jnp.sum(inputs.options, axis=-1)
         scaled = logits / temperatures[inputs.kinds, counts][..., None]
-        # A NaN or +inf logit makes the response's softmax NaN; every option -inf makes `rest` NaN here.
-        numbered = jnp.all(~(jnp.isnan(scaled) | (scaled == jnp.inf)) | ~inputs.options, axis=-1)
-        held = jnp.where(inputs.options & numbered[..., None], scaled, -jnp.inf)
+        real = inputs.options
+        held = jnp.where(real, scaled, -jnp.inf)
         likeliest = jnp.argmax(held, axis=-1)
-        others = inputs.options & (jnp.arange(held.shape[-1]) != likeliest[..., None])
-        largest = jnp.take_along_axis(held, likeliest[..., None], axis=-1)
-        rest = jnp.sum(jnp.where(others, jnp.exp(held - largest), 0.0), axis=-1)
-        bound = max(1 / self.threshold - 1, 2.0 ** -53)
-        unsure = inputs.questions & ~(numbered & (rest <= bound))
+        largest = jnp.take_along_axis(held, likeliest[..., None], axis=-1)[..., 0]
+        # The served softmax is a number where no real option is NaN or +inf and the largest is finite.
+        numbered = (jnp.all(~real | ~(jnp.isnan(scaled) | (scaled == jnp.inf)), axis=-1)
+                    & jnp.isfinite(largest))
+        others = real & (jnp.arange(width) != likeliest[..., None]) & (held > -jnp.inf)
+        apart = jnp.where(others & numbered[..., None], held - largest[..., None], -jnp.inf)
+        rest = jnp.sum(jnp.exp(apart), axis=-1)
+        magnitude = jnp.max(jnp.where(real & jnp.isfinite(held), jnp.abs(held), 0.0), axis=-1)
+        margin = 2.0 ** -21 * magnitude + 2.0 ** -16 + 2.0 ** -23 * width
+        bounded = rest * (1 + 4 * margin) + 2 * width * 2.0 ** -126 <= self.rest_bound
+        sure = numbered & (~jnp.any(others, axis=-1) | bounded)
+        unsure = inputs.questions & ~sure
         owned = inputs.question_segments[:, None, :] == inputs.segments[:, :, None]
         return ~jnp.any(owned & unsure[:, None, :], axis=-1)
 

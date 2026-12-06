@@ -19,7 +19,7 @@ from model_support import TINY_DECODER, attending, model_draw
 from reference_error import as_given, assert_as_exact, dew_path
 from test_decision_packing import LABELS, PACKED, SEVERITY, SPECIALS, TEAM, TOKENIZER, URGENT
 
-from dew.decision import Calibration, ConfidenceExit, Decide, DecisionObjective, Temperatures
+from dew.decision import Calibration, Choice, ConfidenceExit, Decide, DecisionObjective, Temperatures
 from dew.decision.head import JointSchemaHead, LabelReadout
 from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import SegmentLayout
@@ -345,32 +345,107 @@ def test_a_stopping_loop_compacts_its_rows_only_where_the_call_writes_nothing_be
     assert widths([EXIT_PASSES, "intermediates"]) == [4] * (STEPS - 1)
 
 
-@attending("xla")
-def test_a_confidence_exit_holds_a_row_sure_as_a_responses_float64_probability_does():
-    """A row is sure (`ConfidenceExit.sure_rows`) exactly where a response's float64 probabilities
-    (`Calibration.probabilities`) put its answer's top at or above the threshold: at a threshold of 1, a yes
-    or no of logits [0, -20], whose top float32 rounds to 1 and float64 does not, is unsure, and one of
-    [0, -40] or [0, -200], whose top float64 rounds to 1 too, sure; about 0.9, either side of it as float64
-    reads it; and an answer of a logit infinite or NaN is never sure."""
+ONLY = Choice("Is it this one?", {"only": "the one there is"})
+PAIR = Choice("Which side?", {"left": "the left one", "right": "the right one"})
+"""A choice of one option, which a choice may hold, and of two."""
+SERVED = Calibration(Temperatures(types={"choice": 1.3, "noul": 0.7, "score": 2.0},
+                                  buckets={"choice:2": 0.9, "choice:3-5": 1.7}))
+"""Temperatures apart by type and by option count, none exact in float32."""
+
+
+def _laid(asked):
+    """Each request of `asked` (its questions by name) as the labels arm lays it out, a row of its own, and
+    the rows' inputs."""
+    looped, _ = _tasks("labels", _variables("labels", 0))
+    rows = [row for laid in looped.rows([("the page is down", questions) for questions in asked])
+            for row in laid]
+    return rows, DecisionInputs.collate(rows, SPECIALS.pad)
+
+
+def _sure(asked, rows, inputs, logits: np.ndarray, threshold: float) -> tuple[list[bool], list[bool]]:
+    """Whether each row stops under a confidence exit at `threshold` (`ConfidenceExit.sure_rows`, read at
+    its first token), and whether its every answer's served top probability clears `threshold`, as a
+    response computes it (`Calibration.probabilities`, at the question's type and option count)."""
     from dew.decision.questions import KINDS
 
-    cases = [(1.0, (0.0, -20.0)), (1.0, (0.0, -40.0)), (1.0, (0.0, -200.0)), (0.9, (0.0, -2.0)),
-             (0.9, (0.0, -2.5)), (0.9, (np.nan, 0.0)), (0.9, (np.inf, 0.0)), (0.5, (0.0, -np.inf))]
-    looped, _ = _tasks("labels", _variables("labels", 0))
-    rows = [row for laid in looped.rows([("the page is down", {"urgent": URGENT})] * len(cases))
-            for row in laid]
-    inputs = DecisionInputs.collate(rows, SPECIALS.pad)
-    width = inputs.options.shape[-1]
-    logits = np.full((len(cases), 1, width), -np.inf, np.float32)
-    for index, (_, pair) in enumerate(cases):
-        logits[index, 0, :2] = pair
-    temperatures = Temperatures()
-    table = temperatures.table([kind.kind for kind in KINDS], width)
-    found = [bool(ConfidenceExit(threshold).sure_rows(jnp.asarray(logits), inputs, table)[index, 0])
-             for index, (threshold, _) in enumerate(cases)]
-    expected = [bool(Calibration(temperatures).probabilities(URGENT, np.asarray(pair)).max() >= threshold)
-                for threshold, pair in cases]
-    assert found == expected == [False, True, True, False, True, False, False, True]
+    table = SERVED.temperatures.table([kind.kind for kind in KINDS], inputs.options.shape[-1])
+    stops = np.asarray(ConfidenceExit(threshold).sure_rows(jnp.asarray(logits), inputs, table))[:, 0]
+    served = []
+    with np.errstate(all="ignore"):
+        for questions, row, held in zip(asked, rows, logits, strict=True):
+            tops = [SERVED.probabilities(questions[laid.name],
+                                         held[slot, :len(questions[laid.name].options)]).max()
+                    for slot, laid in enumerate(row.questions)]
+            served.append(bool(all(top >= threshold for top in tops)))
+    return stops.tolist(), served
+
+
+@attending("xla")
+def test_a_confidence_exit_stops_a_row_only_where_its_served_probability_provably_clears_the_threshold():
+    """A row stops (`ConfidenceExit.sure_rows`) only where its served top probability clears the threshold
+    (`Calibration.probabilities`, float64), and a row at the boundary runs its full passes: under a yes or
+    no's temperature of 0.7, at a threshold of 1 a top float32 rounds to 1 and float64 does not ([0, -20])
+    runs on, and so does one float64 rounds to 1 ([0, -40], at the boundary); a top of exactly 0.5 ([0, 0])
+    runs on under 0.5000000001 and under 0.5 (the boundary); about 0.9 either side as served; an option of
+    logit -inf takes no mass, a top of exactly 1 stops at 1; a NaN or +inf logit never stops, nor does a
+    one-option choice of logit -inf, whose served probability is NaN, while one of a finite logit stops at
+    1."""
+    cases = [(1.0, URGENT, (0.0, -20.0)), (1.0, URGENT, (0.0, -40.0)), (1.0, URGENT, (0.0, -np.inf)),
+             (0.9, URGENT, (0.0, -1.5)), (0.9, URGENT, (0.0, -1.75)), (0.5000000001, URGENT, (0.0, 0.0)),
+             (0.5, URGENT, (0.0, 0.0)), (0.9, URGENT, (np.nan, 0.0)), (0.9, URGENT, (np.inf, 0.0)),
+             (0.9, ONLY, (-np.inf,)), (1.0, ONLY, (3.0,))]
+    asked = [{"asked": question} for _, question, _ in cases]
+    rows, inputs = _laid(asked)
+    logits = np.full((len(cases), *inputs.options.shape[1:]), -np.inf, np.float32)
+    for index, (_, _, values) in enumerate(cases):
+        logits[index, 0, :len(values)] = values
+    found, served = [], []
+    for index, (threshold, _, _) in enumerate(cases):
+        stops, held = _sure(asked, rows, inputs, logits, threshold)
+        found.append(stops[index])
+        served.append(held[index])
+    assert served == [False, True, True, False, True, False, True, False, False, False, True]
+    assert found == [False, False, True, False, True, False, False, False, False, False, True]
+
+
+@attending("xla")
+def test_every_row_a_confidence_exit_stops_clears_its_served_threshold():
+    """Over calibrated rows of one to three questions of every type and of one to three options, each
+    answer's temperature its type's and option count's, some options masked to logit -inf and the logits'
+    scale drawn from a tenth to thirty, every row that stops (`ConfidenceExit.sure_rows`) has every served
+    top at or above the threshold (`Calibration.probabilities`), at thresholds drawn at random, at 1, and
+    at a row's served least top nudged by parts in 10^9 to 10^6 either side; and every row whose least
+    served top lies a part in 10^3 or more from the threshold stops exactly where it is served sure, so the
+    boundary alone runs on (the bound's widening, a few parts in 10^4 at the largest logits drawn, under a
+    part in 10^3)."""
+    pool = {"only": ONLY, "pair": PAIR, "team": TEAM, "urgent": URGENT, "severity": SEVERITY}
+    rng = np.random.default_rng(0x5E7)
+    names = list(pool)
+    asked = [{name: pool[name] for name in rng.choice(names, int(rng.integers(1, 4)), replace=False)}
+             for _ in range(48)]
+    rows, inputs = _laid(asked)
+    stopped = 0
+    for draw in range(48):
+        scale = float(np.exp(rng.uniform(np.log(0.1), np.log(30.0))))
+        logits = (scale * rng.standard_normal(inputs.options.shape)).astype(np.float32)
+        logits[~np.asarray(inputs.options) | (rng.random(inputs.options.shape) < 0.1)] = -np.inf
+        with np.errstate(all="ignore"):
+            # Each row's least served top, NaN where any is.
+            least = np.asarray([np.min([SERVED.probabilities(questions[laid.name],
+                                                             held[slot, :len(questions[laid.name].options)])
+                                        .max() for slot, laid in enumerate(row.questions)])
+                                for questions, row, held in zip(asked, rows, logits, strict=True)])
+        finite = least[np.isfinite(least)]
+        anchor = float(rng.choice(finite)) if len(finite) else 0.5
+        nudged = float(np.clip(anchor * (1 + rng.choice([-1e-6, -1e-9, 0.0, 1e-9, 1e-6])), 1e-6, 1.0))
+        for threshold in (float(rng.uniform(0.3, 1.0)), 1.0, nudged):
+            stops, served = _sure(asked, rows, inputs, logits, threshold)
+            assert all(held for stop, held in zip(stops, served, strict=True) if stop), (draw, threshold)
+            clear = np.abs(np.nan_to_num(least, nan=-1.0) - threshold) >= 1e-3 * threshold
+            assert [stop for stop, apart in zip(stops, clear, strict=True) if apart] == \
+                [held for held, apart in zip(served, clear, strict=True) if apart], (draw, threshold)
+            stopped += sum(stops)
+    assert stopped, "some row stops"
 
 
 @attending("xla")
