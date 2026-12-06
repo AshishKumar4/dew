@@ -149,6 +149,67 @@ def test_a_record_holding_fewer_draws_than_its_seeds_is_refused(tmp_path, monkey
     assert short.value.held == 0
 
 
+def _planted(draws, rule: str):
+    """`draws` (a map task's record of a site's one reference) with its first seed's first leaf failing
+    check 1's hard `rule` alone: a value not finite, Dew's worst row ten times the reference's worst, or a
+    residue on a row of float64 zero the reference holds exactly."""
+    import numpy as np
+
+    if rule == "not finite":
+        finite = draws.finite.copy()
+        finite[0, 0] = False
+        return dataclasses.replace(draws, finite=finite)
+    if rule == "row":
+        worst = draws.worst.copy()
+        worst[0, 0, 0] = float(np.max(draws.worst[:, 0, 1])) + float(np.log(10.0))
+        return dataclasses.replace(draws, worst=worst)
+    zero_rows = [list(seed) for seed in draws.zero_rows]
+    zero_rows[0][0] = (np.array([0]), np.array([1e-6]), np.array([0.0]))
+    return dataclasses.replace(draws, zero_rows=zero_rows)
+
+
+@pytest.mark.parametrize("rule", ["not finite", "row", "zero rows"])
+def test_a_range_the_pool_reads_past_is_held_to_every_hard_rule(tmp_path, monkeypatch, rule):
+    """A judge's pool reads each seed's ratio once (`map_judge.pooled`), past a range a map task drew again:
+    the same range twice, or a cell's own task's finer ranges beside its site's later wave's whole one. Every
+    hard rule still reads the ranges it reads past (`_hard_past`): a value not finite, a worst row past its
+    factor or a residue on a row the reference holds at float64's zero, planted on one, fails the site by
+    that rule, where it went unread (row 15551 and train 1634's review); drawn clean, they pass as the pool
+    passes."""
+    import pickle
+
+    from check1_wire import DRAWS, POOL, RECORDS
+
+    def site():
+        assert_as_exact(jnp.matmul, jnp.matmul, a_product_draw, "drawn again", seeds=16)
+
+    def judged(root, shards, planted: int | None):
+        for index, (start, stop) in enumerate(shards):
+            monkeypatch.setenv(DRAWS, f"{start}:{stop}")
+            monkeypatch.setenv(RECORDS, str(root / str(index)))
+            site()
+        monkeypatch.delenv(DRAWS)
+        monkeypatch.delenv(RECORDS)
+        for path in (root / str(planted)).glob("*.pkl") if planted is not None else ():
+            if ".manifest." not in path.name:
+                record = pickle.loads(path.read_bytes())
+                drawn = record["payload"]["draws"]
+                record["payload"]["draws"] = [_planted(draws, rule) for draws in drawn]
+                path.write_bytes(pickle.dumps(record))
+        monkeypatch.setenv(POOL, str(root))
+        try:
+            site()
+        finally:
+            monkeypatch.delenv(POOL)
+
+    again, finer = [(0, 16), (16, 80), (16, 80)], [(0, 16), (16, 80), (16, 48), (48, 80)]
+    judged(tmp_path / "clean", finer, None)
+    for name, shards in (("again", again), ("finer", finer)):
+        with pytest.raises(GateFailure) as failed:
+            judged(tmp_path / name, shards, 2)
+        assert {found_rule for _, found_rule, _ in found(failed.value)} == {rule}
+
+
 def test_a_judge_judges_a_tests_sites_from_its_map_tasks_records_alone(tmp_path, monkeypatch):
     """A sharded test's judge (POOL) judges the sites its map tasks' manifests name from their records,
     none of its body run (`judged_from_records`): a product on par passes and a bfloat16 one fails with the
@@ -323,6 +384,7 @@ def test_a_pool_of_two_host_classes_left_undecided_passes_where_each_class_passe
 
     def pooled(pieces):
         monkeypatch.setattr(check1_judge, "pooled_units", lambda label, units=None: pieces)
+        monkeypatch.setattr(check1_judge, "pool_records", lambda label: pieces)
         drawn_for, refused = _pooled_draws("two classes", 1)
         return lambda: _verdicts(drawn_for, verdict, [], lambda: refused)
 

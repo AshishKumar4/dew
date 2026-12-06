@@ -17,7 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import psutil
-from check1_wire import DRAWS, LATER, POOL, RECORDS
+from check1_wire import CELL, DRAWS, LATER, POOL, RECORDS
 from tool_support import load
 
 HOST = load("host", "tools/armada")
@@ -143,7 +143,7 @@ def record_units(label: str, payload: Callable[[int, int], object], upto: int | 
     seconds = {"site": site, "start": start, "stop": stop, "task_start": task_start, "task_stop": task_stop,
                "draws": time.perf_counter() - drawing, "before": began - psutil.Process().create_time(),
                "host": HOST.cpu_class(), "stored_hits": hits, "stored_misses": misses,
-               **(phases() if phases else {})}
+               **(phases() if phases else {}), **({"cell": cell} if (cell := os.environ.get(CELL)) else {})}
     path = Path(records) / f"{_file(site)}.{start}-{stop}.pkl"
     path.parent.mkdir(parents=True, exist_ok=True)
     _published(path.with_suffix(".seconds.json"), json.dumps(seconds).encode())
@@ -165,10 +165,11 @@ def sharded[P](label: str, payload: Callable[[int, int], P], units: int | None =
                 held: Callable[[int, int, P], object] | None = None) -> list[P] | None:
     """A site's units over armada's map tasks, each `payload(start, stop)`: a map task records its units'
     (`record_units`, cut at `upto` where a site takes at most that many) and gets None, the judge gets the
-    tasks' payloads in order (`pooled_units`, refused short of `units`), and a run whole gets
-    `[payload(0, units)]`. With `held`, each payload is held to the units it was drawn for
-    (`held(start, stop, payload)`, which raises where it is not): a map task's before it publishes it, and
-    each pooled one before the judge reads it, so no shard's surplus fills another's gap (row 9047)."""
+    tasks' payloads in order (`pooled_units`, refused short of `units`, the units it lacks asked of its
+    site's later map tasks, `ask_later`), and a run whole gets `[payload(0, units)]`. With `held`, each
+    payload is held to the units it was drawn for (`held(start, stop, payload)`, which raises where it is
+    not): a map task's before it publishes it, and each pooled one before the judge reads it, so no shard's
+    surplus fills another's gap (row 9047)."""
     def drawn(start: int, stop: int) -> P:
         found = payload(start, stop)
         if held is not None:
@@ -177,7 +178,15 @@ def sharded[P](label: str, payload: Callable[[int, int], P], units: int | None =
 
     if record_units(label, drawn, upto=upto):
         return None
-    pooled = pooled_units(label, units)
+    try:
+        pooled = pooled_units(label, units)
+    except PoolRefused as short:
+        # Units past its site's first wave (a test of check-1 cells drawn whole to their lowest stop,
+        # tools/armada/planning.py's `site_entries`; train 1642: a cell's fit held beside its last declared
+        # seed), which its later map tasks draw where its judge asks for them.
+        if units is not None and short.held < units:
+            ask_later(label, short.held, units)
+        raise
     if pooled is not None:
         if held is not None:
             for start, stop, found in pooled:
@@ -196,14 +205,21 @@ def _published(path: Path, data: bytes) -> None:
 
 
 def pooled_units(label: str, units: int | None = None) -> list[tuple[int, int, object]] | None:
-    """Where POOL names a directory, the site's records under it (`record_units`) as (start, stop, payload),
-    in order, a range recorded twice read once: refused (PoolRefused) unless they hold every unit from 0
-    on, once, without a gap, to `units` where it is given, each drawn at this judge's commit. None where POOL
-    is unset."""
+    """Where POOL names a directory, the site's records under it (`pool_records`) as (start, stop, payload),
+    each unit read once (`pooled`'s pieces), to `units` where it is given; None where POOL is unset."""
+    records = pool_records(label)
+    return None if records is None else pooled(label, records, units)[0]
+
+
+def pool_records(label: str) -> list[tuple[int, int, object]] | None:
+    """Where POOL names a directory, every record of the site's under it (`record_units`) as (start, stop,
+    payload), a range recorded twice (an attempt again, a cell's own task beside its site's later wave)
+    each time, refused (PoolRefused) where one was drawn at another commit than this judge's; None where
+    POOL is unset."""
     root = os.environ.get(POOL)
     if not root:
         return None
-    site, found = site_id(label), {}
+    site, found = site_id(label), []
     for path in sorted(Path(root).rglob(f"{_file(site)}.*.pkl")):
         record = pickle.loads(path.read_bytes())
         if record["site"] != site:
@@ -211,20 +227,38 @@ def pooled_units(label: str, units: int | None = None) -> list[tuple[int, int, o
         if record["commit"] != commit():
             raise PoolRefused(f"{label}: {path}, units {record['start']} to {record['stop']}, was drawn at "
                               f"commit {record['commit']}; this judge runs {commit()}")
-        found.setdefault((record["start"], record["stop"]), record["payload"])
-    held, pieces = 0, []
-    for (start, stop), payload in sorted(found.items()):
-        if start != held:
+        found.append((record["start"], record["stop"], record["payload"]))
+    return found
+
+
+def pooled(label: str, records: list[tuple[int, int, object]], units: int | None = None
+           ) -> tuple[list[tuple[int, int, object]], list[tuple[int, int, object]]]:
+    """`records` (`pool_records`) as their pieces, each unit read once, in order, and the records the pieces
+    read past: from unit 0 on, the longest range starting where the pieces read end, the first of those
+    recorded alike, so a range recorded twice is read once, as is a cell's own map task's range beside its
+    site's later wave's over the same units (tools/armada/planning.py's `cell_entries`). A judge reads the
+    records past as well as the pieces for what no draw may hold (check1_judge's `_judged_pooled`). Refused
+    (PoolRefused) unless the pieces hold every unit from 0 on without a gap, a record past them held only
+    in part by the rest none, to `units` where it is given."""
+    root = os.environ.get(POOL)
+    held, pieces, past = 0, [], []
+    left = list(records)
+    while starting := [record for record in left if record[0] == held]:
+        piece = max(starting, key=lambda record: record[1])
+        pieces.append(piece)
+        left.remove(piece)
+        held = piece[1]
+    for start, stop, payload in sorted(left, key=lambda record: record[:2]):
+        if stop > held:
             raise PoolRefused(f"{label}: the map tasks' records under {root} hold units 0 to {held}, and "
                               f"then {start} to {stop}; a pool holds every unit from 0 on, once", held)
-        pieces.append((start, stop, payload))
-        held = stop
+        past.append((start, stop, payload))
     if not pieces:
         raise PoolRefused(f"{label}: no map task's records under {root}")
     if units is not None and held < units:
         raise PoolRefused(f"{label}: the map tasks' records under {root} hold units 0 to {held} of {units}",
                           held)
-    return pieces
+    return pieces, past
 
 
 def judged_in_its_body(label: str) -> None:

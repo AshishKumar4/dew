@@ -437,11 +437,12 @@ packing = _sibling("packing")
     packing.at_commit, packing.borrowed)
 planning = _sibling("planning")
 (CLASSES, pinned_classes, reusable, stopped_sites, green_record, reused_classes, reused, fresh, STOPPED,
- rate, site_rate, site_costs, site_classes, site_entries, plan, keyed, collect_entries, KEPT_UNFOUND,
- stale_row, unbaselined, stale_cost, sited, afforded, collect) = (
+ CELL_STOPS, rate, site_rate, site_costs, site_classes, site_entries, plan, keyed, collect_entries,
+ KEPT_UNFOUND, stale_row, unbaselined, stale_cost, sited, afforded, collect) = (
     planning.CLASSES, planning.pinned_classes, planning.reusable, planning.stopped_sites,
     planning.green_record, planning.reused_classes, planning.reused, planning.fresh,
-    planning.STOPPED, planning.rate, planning.site_rate, planning.site_costs, planning.site_classes,
+    planning.STOPPED, planning.CELL_STOPS, planning.rate, planning.site_rate, planning.site_costs,
+    planning.site_classes,
     planning.site_entries, planning.plan, planning.keyed, planning.collect_entries, planning.KEPT_UNFOUND,
     planning.stale_row,
     planning.unbaselined, planning.stale_cost, planning.sited, planning.afforded, planning.collect)
