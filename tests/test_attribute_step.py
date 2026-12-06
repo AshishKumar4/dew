@@ -128,20 +128,27 @@ def captured(tmp_path, cells, peak: float, extra: tuple[str, ...] = ()):
 def traced(tmp_path, kernels):
     """The capture's trace beside its reports, as JAX writes it (plugins/profile/<run>/<host>.xplane.pb):
     `kernels`, each (stream, name, start ms, end ms, program id or None for a transfer no program
-    launches), on one GPU's plane, its events carrying XLA's program_id stat."""
-    names = sorted({name for _, name, *_ in kernels})
+    launches, and optionally the HLO op it ran), on one GPU's plane, its events carrying XLA's program_id
+    and hlo_op stats."""
+    names = sorted({kernel[1] for kernel in kernels})
     lines = []
-    for number, stream in enumerate(sorted({stream for stream, *_ in kernels}), 1):
+
+    def stats(program, op) -> str:
+        found = "" if program is None else f" stats {{ metadata_id: 1 int64_value: {program} }}"
+        return found + ("" if op is None else f' stats {{ metadata_id: 2 str_value: "{op}" }}')
+
+    for number, stream in enumerate(sorted({kernel[0] for kernel in kernels}), 1):
         events = "".join(
             f"events {{ metadata_id: {names.index(name) + 1} offset_ps: {round(start * 1e9)} "
-            f"duration_ps: {round((end - start) * 1e9)}"
-            + ("" if program is None else f" stats {{ metadata_id: 1 int64_value: {program} }}") + " } "
-            for each, name, start, end, program in kernels if each == stream)
+            f"duration_ps: {round((end - start) * 1e9)}{stats(program, op)} }} "
+            for each, name, start, end, program, op in ((*kernel, None)[:6] for kernel in kernels)
+            if each == stream)
         lines.append(f'lines {{ id: {number} name: "{stream}" timestamp_ns: 0 {events}}}')
     metadata = "".join(f'event_metadata {{ key: {index} value {{ id: {index} name: "{name}" }} }} '
                        for index, name in enumerate(names, 1))
     text = (f'planes {{ id: 1 name: "/device:GPU:0" {" ".join(lines)} {metadata}'
-            'stat_metadata { key: 1 value { id: 1 name: "program_id" } } }')
+            'stat_metadata { key: 1 value { id: 1 name: "program_id" } } '
+            'stat_metadata { key: 2 value { id: 2 name: "hlo_op" } } }')
     run = tmp_path / "profile" / "capture-a" / "plugins" / "profile" / "run"
     run.mkdir(parents=True)
     (run / "host.xplane.pb").write_bytes(ProfileData.text_proto_to_serialized_xspace(text))
@@ -175,6 +182,27 @@ def test_a_nameless_fusion_is_attributed_by_the_ops_it_fuses(tmp_path):
                                        NAMELESS))
     assert time["by_part_kind_ms"] == {"norm": {"reduce": 2.0}}
     assert time["by_part_ms"] == {"norm": {"backward": 2.0}}
+    # Its name and source its fused ops', so the op is found in the model's code from the split alone.
+    [record] = time["top_ops"]
+    assert "layers_3/input_layernorm" in record["framework"], record
+    assert record["source"] == "dew/nn/attention.py:292", record
+
+
+def test_a_nameless_fusions_name_and_frame_are_one_fused_ops_together(tmp_path):
+    """The name and frame a nameless fusion is reported by are one of its fused ops' together, whatever
+    frame XProf's row states beside them (another op's), each whole where it holds a space."""
+    fusion = ("%input_reduce_fusion.4 = (f32[8,3072]{1,0}, f32[8,3072,1024]{2,1,0}) "
+              "fusion(f32[8,3072,1024]{2,1,0} %p0)")
+    elsewhere = "<div class='source-info' title='/root/dew/src/dew/nn/mlp.py:7'>mlp.py:7</div>"
+    captured(tmp_path, [("15", "input fusion", "input_reduce_fusion.4", fusion, "", "1", 2000.0,
+                         elsewhere)], 311869.0)
+    spaced = NAMELESS.replace("input_layernorm/", "gate mixer/").replace("/root/dew/",
+                                                                         "/root/my project/dew/")
+    time = attributed(tmp_path, dumped(tmp_path, "module_0015.jit_step.sm_8.0_gpu_after_optimizations.txt",
+                                       spaced))
+    [record] = time["top_ops"]
+    assert record["framework"].endswith("layers_3/gate mixer/mul"), record
+    assert record["source"] == "dew/nn/attention.py:292", record
 
 
 UPDATE = "\n".join([
@@ -270,6 +298,40 @@ def test_the_step_program_is_the_one_the_device_timeline_spent_most_on(tmp_path)
     captured(tmp_path, [bookkeeping], 1e6)
     assert attribute.main([*command, "--out", str(out)]) == 1
     assert json.loads(out.read_text())["time"]["step_program"] == "15"
+
+
+def test_a_step_xprofs_table_holds_no_row_of_is_split_from_its_own_kernels(tmp_path):
+    """A decision trainer's step under command buffers has no row of XProf's table, which sums its time to
+    other programs; its kernels on the timeline name the HLO op each ran (XLA's hlo_op stat), so its split
+    is theirs, each op's kind its dumped instruction's: its cuBLAS GEMM a GEMM, at the work of its one call
+    a step though a bookkeeping program's op of the same name ran ten, and an op the dump does not hold
+    unattributed, its traffic unknown (row 15713)."""
+    gemm = "%custom-call.1589 = (bf16[1024,3584]{1,0}, s8[4194304]{0}) custom-call()"
+
+    def split(base, calls: str) -> dict:
+        # The step's split beside a bookkeeping program whose op of the same name ran `calls` times.
+        base.mkdir()
+        captured(base, [("99", "custom-call", "custom-call.1589", gemm, "jit(bookkeep)/dot_general", calls,
+                         900.0, "")], 1e6)
+        traced(base, [("Stream #14(Compute)", "gemm_kernel", 0, 2, 15, "custom-call.1589"),
+                      ("Stream #14(Compute)", "loop_add", 2, 2.5, 15, "fusion.999"),
+                      ("Stream #14(Compute)", "gemm_kernel", 3, 3.1, 99, "custom-call.1589")])
+        entry = base / "entry.json"
+        entry.write_text(json.dumps({"model_flops_per_step": 2.5e11,
+                                     "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition"}))
+        dump = dumped(base, "module_0015.jit_step.sm_8.0_gpu_after_optimizations.txt", MODULE)
+        return attributed(base, dump, "--entry", str(entry))
+
+    time, once = split(tmp_path / "ten", "10"), split(tmp_path / "one", "1")
+    assert time["step_program"] == "15" and time["by_kind_ms"] == {"gemm": 2.0, "unattributed": 0.5}, time
+    [record] = time["gemms_by_lost_time"]
+    # The GEMM's rate is its own program's calls', whatever another program's op of its name ran.
+    assert record["gflops"] == once["gemms_by_lost_time"][0]["gflops"] and record["hbm_mib"] is None, record
+    # The unattributed half millisecond may be any GEMM of any precision: what reads the GEMMs whole is
+    # unknown, the bf16 basis kept.
+    assert (time["gemm_fraction_of_peak"], time["gemm_lost_ms"], time["fp8_gemm_flops_per_step"],
+            time["mfu_mixed_of_device_time"]) == (None, None, None, None), time
+    assert time["mfu_bf16_of_device_time"] is not None, time
 
 
 @pytest.mark.gpu(reason="a profiled case reads its device timeline, which a CPU trace holds none of")

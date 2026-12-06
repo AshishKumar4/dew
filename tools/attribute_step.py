@@ -126,6 +126,9 @@ def kind_of(row: dict, ops: dict[str, HloInstruction] | None = None) -> str:
     holds."""
     name = str(row.get("hlo_op_name") or "")
     known = (ops or {}).get(name)
+    if known is None and row.get("category") == TIMELINE:
+        # A kernel's op the timeline names and no module given states: of no kind it can tell.
+        return "unattributed"
     if known is None:
         found = reported_instruction(str(row.get("hlo_op_expression") or ""))
         op, target = (found.op, found.target) if found else ("", "")
@@ -186,8 +189,10 @@ def program_runs(rows: list, step: str, steps: int, ops: dict[str, HloInstructio
     known = {row_name: found for row in rows if str(row.get("program_id")) == step
              and (found := (ops or {}).get(row_name := str(row.get("hlo_op_name") or ""))) is not None
              and found.runs}
+    # Its own rows' counts alone: another program's op of the same name runs other times.
     counts = Counter(round(float(row.get("occurrences") or 0) / steps / known[name].runs, 3)
-                     for row in rows if (name := str(row.get("hlo_op_name") or "")) in known)
+                     for row in rows if str(row.get("program_id")) == step
+                     and (name := str(row.get("hlo_op_name") or "")) in known)
     return counts.most_common(1)[0][0] if counts else 0.0
 
 
@@ -204,11 +209,40 @@ class Capture:
 
 
 def read_capture(trace: Path) -> Capture:
-    """`trace`'s capture (`capture_of`), its reports and timeline each read once."""
+    """`trace`'s capture (`capture_of`), its reports and timeline each read once. Where XProf's table holds
+    no row of the step program its timeline names (a decision trainer's step under command buffers, row
+    15713), the step's rows are its kernel events' (`timeline_rows`)."""
     capture = capture_of(trace)
     rows = report_table(capture / "reports" / "hlo_stats.json")[1]
     planes = device_events(capture)[0] if any(capture.rglob("*.xplane.pb")) else None
-    return Capture(capture, rows, planes, step_program(planes, rows))
+    step = step_program(planes, rows)
+    if planes is not None and step is not None and all(str(row.get("program_id")) != step for row in rows):
+        rows = [*rows, *timeline_rows(planes, step)]
+    return Capture(capture, rows, planes, step)
+
+
+TIMELINE = "timeline"
+"""The category of a row a capture's kernel events gave (`timeline_rows`), XProf's table holding none: its
+kind is its module instruction's or none it can tell ("unattributed", `kind_of`), its traffic unknown."""
+
+
+def timeline_rows(planes: dict[str, list], step: str) -> list[dict]:
+    """The step program's kernel events as rows of XProf's hlo_stats table, one an HLO op (each event's
+    `hlo_op` stat, which XLA's GPU runtime names its kernels' instruction by): its summed self time in
+    microseconds over every device that ran it, as the table sums it (concurrent kernels counted each), and
+    its events; its framework name and kind left to the module's instruction (`_attributed`, `kind_of`),
+    its category `TIMELINE`. An event naming no op is none of them."""
+    times: dict[str, float] = {}
+    counts: Counter[str] = Counter()
+    for events in planes.values():
+        for event in events:
+            stats = dict(event.stats)
+            op = stats.get("hlo_op")
+            if program_of(event) == step and isinstance(op, str):
+                times[op] = times.get(op, 0.0) + (event.end_ns - event.start_ns) / 1e3
+                counts[op] += 1
+    return [{"program_id": step, "hlo_op_name": op, "total_self_time": us, "occurrences": counts[op],
+             "tf_op_name": "", "category": TIMELINE, "hlo_op_expression": ""} for op, us in times.items()]
 
 
 def step_program(planes: dict[str, list] | None, rows: list[dict]) -> str | None:
@@ -300,9 +334,16 @@ def _attributed(rows: list, step: str, steps: int, ops: dict[str, HloInstruction
         part, direction, kind = part_of(f"{name} {source}"), direction_of(name), kind_of(row, ops)
         known = (ops or {}).get(str(row.get("hlo_op_name") or ""))
         if not name and known is not None and known.traced:
-            # A multi-output fusion carries no name of its own; its ops say what it computes.
+            # A multi-output fusion carries no name of its own, nor a row the timeline gave; its ops say
+            # what it computes, and where, the first traced in Dew's own source naming it.
             part = by_majority([part_of(each) for each in known.traced], "other")
             direction = by_majority([direction_of(each) for each in known.traced], "neither")
+            # Its parts as its metadata held them (`Traced`); the report's own frame stands only where the
+            # chosen op states none.
+            traced = sorted(known.traced)
+            chosen = next((each for each in traced if "/dew/" in each.frame), traced[0])
+            name = chosen.op_name
+            source = chosen.frame.split("/src/")[-1] if chosen.frame else source
         if known is not None and any(re.search(dict(PARTS)["optimizer"], each) for each in known.reads):
             # An update is named by its root, the parameter it writes narrowed for the next step's
             # compute (training/narrow.py); the optimizer state it reads says what it is.
@@ -320,10 +361,12 @@ def _attributed(rows: list, step: str, steps: int, ops: dict[str, HloInstruction
             found.unsized[kind] += 1
         gflops = flops * calls / (us * 1e-6) / 1e9 if flops is not None and us else None
         # XProf's HBM bandwidth is GiB/s over the op's own time, so the op moves that much a step.
-        hbm_mib = float(row.get("hbm_bw") or 0) * us * 1e-6 * 1024
+        # A row the timeline gave measured no traffic: unknown, not none.
+        hbm = None if row.get("category") == TIMELINE else float(row.get("hbm_bw") or 0)
+        hbm_mib = None if hbm is None else round(hbm * us * 1e-6 * 1024, 1)
         record = {"us": round(us, 1), "part": part, "direction": direction, "kind": kind,
                   "hlo": row.get("hlo_op_name"), "framework": name[:200], "count": row.get("occurrences"),
-                  "gflops": None if gflops is None else round(gflops, 1), "hbm_mib": round(hbm_mib, 1),
+                  "gflops": None if gflops is None else round(gflops, 1), "hbm_mib": hbm_mib,
                   "bound_by": row.get("bound_by"),
                   "source": source}
         found.everything.append(record)
@@ -376,11 +419,12 @@ def attribute_time(read: Capture, steps: int, model_flops: float | None,
     if not rows:
         return {"capture": str(capture), "error": COMMAND_BUFFERS}
     if step is None or not any(str(row.get("program_id")) == step for row in rows):
-        # The step its timeline names has no row of XProf's table, whose kinds and self times it would be
-        # attributed by: a split of none, refused (row 15703's review).
+        # The step its timeline names has no row of XProf's table nor a kernel naming its op, whose kinds
+        # and self times it would be attributed by: a split of none, refused (row 15703's review).
         return {"capture": str(capture), "step_program": step,
                 "error": f"the step program {step} has no rows in XProf's hlo_stats, which attributes only "
-                         f"programs {sorted({str(row.get('program_id')) for row in rows})}: no kind split"}
+                         f"programs {sorted({str(row.get('program_id')) for row in rows})}, and no kernel "
+                         "of its names its op: no kind split"}
     roofline = json.loads((reports / "roofline_model.json").read_text())
     roofline = roofline[0] if isinstance(roofline, list) else roofline
     # Dew's dense bf16 peak, the MFU denominator every run reports. XProf's roofline peak is a
@@ -395,6 +439,9 @@ def attribute_time(read: Capture, steps: int, model_flops: float | None,
     figure = {} if timeline is None else {key: round(ns / steps / 1e6, 3) for key, ns in timeline.items()}
     judged_us = sum(record["us"] for record in gemms)
     judged = sum(record["us"] * record["fraction_of_peak"] for record in gemms)
+    # Time a timeline row of no instruction the dump states could be any GEMM, of any precision: what
+    # reads the GEMMs whole (their loss and fraction of peak, the FP8 share of the work) is unknown.
+    whole = not attributed.by_kind.get("unattributed")
     result = {
         "capture": str(capture), "steps": steps, "peak_gflops": peak, "peak_source": peak_source,
         "xprof_peak_gflops": xprof_peak, "step_program": step,
@@ -412,8 +459,9 @@ def attribute_time(read: Capture, steps: int, model_flops: float | None,
         "by_kind_ms": ms(attributed.by_kind),
         "by_part_kind_ms": {part: ms(kinds) for part, kinds in heaviest(attributed.by_part_kind)},
         "unsized_by_kind": dict(attributed.unsized),
-        "gemm_fraction_of_peak": round(judged / judged_us, 3) if judged_us else None,
-        "gemm_lost_ms": round(sum(record["lost_us"] for record in gemms) / 1e3, 3) if peak else None,
+        "gemm_fraction_of_peak": round(judged / judged_us, 3) if judged_us and whole else None,
+        "gemm_lost_ms": (round(sum(record["lost_us"] for record in gemms) / 1e3, 3) if peak and whole
+                         else None),
         "gemms_by_lost_time": sorted(gemms, key=lambda record: -record["lost_us"])[:25],
         "layout_moves": sorted(attributed.layouts, key=lambda record: -record["us"])[:25],
         "top_ops": sorted(attributed.everything, key=lambda record: -record["us"])[:40],
@@ -421,6 +469,9 @@ def attribute_time(read: Capture, steps: int, model_flops: float | None,
     }
     if model_flops:
         result.update(_utilization(model_flops, timeline, steps, attributed.fp8_gflop, peak, fp8_peak))
+        if not whole:
+            # Its FP8 share unknown, so the mixed utilization is too; the bf16 figure names its own basis.
+            result.update(fp8_gemm_flops_per_step=None, mfu_mixed_of_device_time=None)
     return result
 
 
