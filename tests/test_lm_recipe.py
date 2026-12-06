@@ -21,6 +21,7 @@ from dew.config.lm import LMRunConfig
 from dew.data import Loading, presets
 from dew.data.dataset import Loader
 from dew.data.sources.tokens import TokenFiles
+from dew.objectives.lm.objective import LMObjective
 
 pytestmark = pytest.mark.mesh
 
@@ -90,9 +91,9 @@ def export_tiny_decoder(directory, *, tokenizer="byte", vocab_size=256):
     return directory
 
 
-class Undeclared(registry.objectives["lm"]):
-    """The LM objective (`lm`) declaring no task (`task_settings` None), as a research method may: its steps
-    restore their trained state, and record no model to rebuild."""
+class Undeclared(LMObjective):
+    """An LM objective declaring no task (`task_settings` None), as a research method may: its steps restore
+    their trained state, and record no model to rebuild."""
 
     def task_settings(self) -> None:
         return None
