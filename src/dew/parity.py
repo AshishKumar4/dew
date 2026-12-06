@@ -295,10 +295,15 @@ def _resampled_logs(counts: np.ndarray, logs: np.ndarray) -> np.ndarray:
     shift = np.where(top > -np.inf, top, 0.0)
     with np.errstate(under="ignore", divide="ignore"):
         summed = np.log(counts @ np.exp(logs - shift)) + shift
-        held = np.log(counts)
     least = np.min(np.where(logs > -np.inf, logs, np.inf), axis=0)
-    for leaf in np.nonzero(top - least > SCALED_SPAN)[0]:
-        summed[:, leaf] = logsumexp(logs[:, leaf] + held, axis=1)
+    wide = np.nonzero(top - least > SCALED_SPAN)[0]
+    if len(wide):
+        # The counts' logs only where a leaf is summed by its logs: they cost more than the product itself
+        # (a look of 2,560 seeds: 37 ms against its 24 ms), every resample chunk of every look.
+        with np.errstate(divide="ignore"):
+            held = np.log(counts)
+        for leaf in wide:
+            summed[:, leaf] = logsumexp(logs[:, leaf] + held, axis=1)
     return summed
 
 
