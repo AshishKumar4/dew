@@ -409,7 +409,8 @@ def test_a_marked_calls_top_level_names_reach_an_enclosing_remat_policy():
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import marked
 
-    x, y = (jnp.asarray(np.random.default_rng(seed).normal(size=8), jnp.float32) for seed in (1, 2))
+    x, y = (jnp.asarray(np.random.default_rng(seed).normal(size=size), jnp.float32)
+            for seed, size in ((1, 8), (2, 5)))
 
     def spanned(x, y):
         return y, SymbolicZero(jax.typeof(x)), checkpoint_name(jnp.sin(x), "kept")
@@ -419,7 +420,7 @@ def test_a_marked_calls_top_level_names_reach_an_enclosing_remat_policy():
 
     def loss(x, y):
         operand, _, kept = named(x, y)
-        return jnp.sum(jnp.cos(kept) * operand)
+        return jnp.sum(jnp.cos(kept)) * jnp.sum(operand)
 
     saving = jax.checkpoint(loss, policy=jax.checkpoint_policies.save_only_these_names("kept"))
     held = [aval.shape for aval, source in saved_residuals(saving, x, y) if "kept" in source]
