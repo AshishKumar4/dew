@@ -710,8 +710,8 @@ def test_the_squashs_derivative_divides_its_direction_where_it_saturates(forms, 
         value = preconditioned._squash(primals)
 
         def emitted(moving):
-            (found,) = jax.tree.leaves(tangents.tangent("squash", "elementwise", (primals,), (moving,), value))
-            return found
+            found = tangents.tangent("squash", "elementwise", (primals,), (moving,), value)
+            return jax.tree.leaves(found)[0]
 
         formed = emitted(along)
         (transposed,) = jax.linear_transpose(emitted, along)(along)
