@@ -52,6 +52,26 @@ def test_a_baseline_listing_never_returns_the_readable_part_of_an_unreadable_pre
         list(store.keys("baseline/"))
 
 
+def test_directory_prefixes_do_not_walk_class_contents(tmp_path, monkeypatch):
+    store = FileStore(tmp_path)
+    long_name = "x" * 210
+    for name in ("first", "quoted.v", long_name):
+        store.put(f"records/{name}/tests/unit/group", b"present")
+    store.put("records/direct", b"not a directory")
+    actual = os.scandir
+    def guarded(path):
+        if Path(path).name in {"first", "quoted%v"}:
+            pytest.fail("class discovery enumerated its contents")
+        return actual(path)
+    monkeypatch.setattr(os, "scandir", guarded)
+    assert list(store.prefixes("records/")) == sorted(["first/", "quoted.v/", long_name + "/"])
+    assert list(store.prefixes("absent/")) == []
+    def unavailable(path):
+        raise OSError(errno.EIO, "storage unavailable")
+    monkeypatch.setattr(os, "scandir", unavailable)
+    with pytest.raises(r2.Unavailable): list(store.prefixes("records/"))
+
+
 def test_a_conditional_write_holds_only_on_its_etag_and_a_late_or_replayed_one_never_lands(tmp_path):
     """If-None-Match: * writes only where there is no object; If-Match only on the ETag read, so a write sent
     again after another took the version (a replay, a late retry) is a Conflict and changes nothing."""

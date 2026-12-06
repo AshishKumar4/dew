@@ -466,9 +466,9 @@ class Store:
                       Body(stream, given, limit, f"the answer to {what}", timeout, until))
             yield Reply(status, dict(given), answer)
 
-    def get(self, key: str, limit: int = MAX_BYTES, until: float | None = None) -> bytes | None:
+    def get(self, key: str, limit: int = MAX_BYTES, until: float | None = None, *, strict: bool = False) -> bytes | None:
         """The object at `key`, or None where there is none, within `until` where one is given (`request`)."""
-        with self.request("GET", key, limit=limit, until=until) as reply:
+        with self.request("GET", key, limit=limit, until=until, headers={"X-Dew-Strict-Read": "1"} if strict else None) as reply:
             return None if reply.body is None else reply.body.whole()
 
     def put(self, key: str, body: bytes, until: float | None = None) -> None:
@@ -481,25 +481,40 @@ class Store:
         with self.request("DELETE", key):
             pass
 
-    def keys(self, prefix: str, until: float | None = None) -> Iterator[str]:
+    def keys(self, prefix: str, until: float | None = None, *, strict: bool = False) -> Iterator[str]:
+        yield from self._listing(prefix, until, strict, directories=False)
+
+    def prefixes(self, prefix: str, until: float | None = None) -> Iterator[str]:
+        """Immediate child namespaces, relative to a directory prefix. A child need not hold a live object."""
+        if prefix and not prefix.endswith("/"):
+            raise ValueError("directory prefix must end in /")
+        yield from self._listing(prefix, until, True, directories=True)
+
+    def _listing(self, prefix: str, until: float | None, strict: bool, *, directories: bool) -> Iterator[str]:
         """The keys under `prefix`, without it, a page at a time, each page within `until` where one is given
         (`request`). A page that is no object of a list of keys and a cursor (a string, or none at the
         listing's end) is `Malformed`."""
         cursor = None
         while True:
             query = {"list": prefix} | ({"cursor": cursor} if cursor else {})
-            with self.request("GET", query=query, until=until) as reply:
+            if directories:
+                query["delimiter"] = "/"
+            field = "prefixes" if directories else "keys"
+            with self.request("GET", query=query, until=until,
+                              headers={"X-Dew-Strict-Read": "1"} if strict else None) as reply:
                 if reply.body is None:
                     raise Malformed(f"a listing of {prefix} has no body")
                 try:
                     page = json.loads(reply.body.whole())
                 except ValueError as error:
                     raise Malformed(f"a listing of {prefix} is no JSON: {error}") from error
-            if not (isinstance(page, dict) and isinstance(page.get("keys"), list)
-                    and all(isinstance(key, str) for key in page["keys"]) and "cursor" in page
+            if not (isinstance(page, dict) and isinstance(page.get(field), list)
+                    and all(isinstance(key, str) for key in page[field]) and "cursor" in page
                     and (page["cursor"] is None or isinstance(page["cursor"], str))):
                 raise Malformed(f"a listing of {prefix} is no page of keys and a cursor")
-            yield from page["keys"]
+            if directories and any(not v.endswith("/") or "/" in v[:-1] or not valid(v[:-1]) for v in page[field]):
+                raise Malformed("invalid immediate child prefix")
+            yield from page[field]
             cursor = page["cursor"]
             if not cursor:
                 return
@@ -681,7 +696,10 @@ class FileStore:
             raise Unavailable(f"{method} {key}: no time left to ask")
         try:
             if method == "GET" and not key and query and "list" in query:
-                page = json.dumps({"keys": self.listed(query["list"]), "cursor": None}).encode()
+                if query.get("delimiter") == "/":
+                    page = json.dumps({"prefixes": list(self.prefixes(query["list"])), "cursor": None}).encode()
+                else:
+                    page = json.dumps({"keys": self.listed(query["list"]), "cursor": None}).encode()
                 answer = Reply(200, {}, FileBody(page, limit, "a listing"))
             elif method=='HEAD':
                 version,_,size=self.current(key)
@@ -705,8 +723,8 @@ class FileStore:
             raise Unavailable(f"{method} {key}: {error}") from error
         yield answer
 
-    def get(self, key: str, limit: int = MAX_BYTES, until: float | None = None) -> bytes | None:
-        with self.request("GET", key, limit=limit, until=until) as reply:
+    def get(self, key: str, limit: int = MAX_BYTES, until: float | None = None, *, strict: bool = False) -> bytes | None:
+        with self.request("GET", key, limit=limit, until=until, headers={"X-Dew-Strict-Read": "1"} if strict else None) as reply:
             return None if reply.body is None else reply.body.whole()
 
     def put(self, key: str, body: bytes, until: float | None = None) -> None:
@@ -717,8 +735,35 @@ class FileStore:
         with self.request("DELETE", key):
             pass
 
-    def keys(self, prefix: str, until: float | None = None) -> Iterator[str]:
+    def keys(self, prefix: str, until: float | None = None, *, strict: bool = False) -> Iterator[str]:
         yield from self.listed(prefix)
+
+    def prefixes(self, prefix: str, until: float | None = None) -> Iterator[str]:
+        if prefix and (not prefix.endswith("/") or not valid(prefix[:-1])):
+            raise ValueError("invalid directory prefix")
+        base = self.root / _path_of_key(prefix[:-1]) if prefix else self.root
+        pending, children = [base], []
+        try:
+            while pending:
+                directory = pending.pop()
+                try:
+                    entries = os.scandir(directory)
+                except FileNotFoundError:
+                    if directory == base and self.root.is_dir():
+                        return
+                    raise
+                with entries:
+                    for entry in entries:
+                        if not entry.is_dir(follow_symlinks=False) or entry.name.endswith(VERSIONS):
+                            continue
+                        path = Path(entry.path)
+                        if entry.name.startswith("+"):
+                            pending.append(path)  # physical chunks of one long key component
+                        else:
+                            children.append(_key_of_path(path.relative_to(base)) + "/")
+        except OSError as error:
+            raise Unavailable(f"LIST {prefix}: {error}") from error
+        yield from sorted(children)
 
 
 def opened(url: str, token: str, user_agent: str, timeout: float, send: Sender = urllib_send):

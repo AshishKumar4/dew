@@ -7,6 +7,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- GPU lane sizing lists the requested test files across recorded device classes instead of walking every test record.
+
 - Checkpoints write the arrays Orbax refuses through Orbax's public API and TensorStore, no longer
   through Orbax's private writer. These are a pipeline stage's rows that one host holds alone, and
   local-tier layouts where Orbax would skip a shard. The files keep Orbax's own layout, so Orbax reads
