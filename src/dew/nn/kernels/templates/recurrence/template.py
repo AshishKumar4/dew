@@ -1105,7 +1105,24 @@ class Mosaic(base.Template[mainloop.Tiles]):
             if tiles is None or not one_wave(tiles) or (held and not trains(index)):
                 break
             chosen = tiles
-        return chosen
+        return self._split(ba, chosen, target, training=training)
+
+    def _split(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
+               training: bool) -> mainloop.Tiles:
+        """`tiles` of one wave with a keys-gated write's key head split across programs (`Tiles.split_keys`,
+        `states._split_keys`) at the same value block and walkers, where the split's programs are more than
+        the whole head's (a call the split takes) and either still run in one wave or run on a family whose
+        consumers hide their latency by resident warps (mma.sync, no producer: `resources.hidden`); `tiles`
+        else. In one wave, Nemotron-H 30B's SSD forward ran 0.920x split on a GH200
+        (REC-15695-ab-gh200-abbd1d32); past it 0.895x on an A100, but 4B's 1.310x on a GH200, whose producer
+        holds its loads in flight across its whole-head walk (REC-15695-ab2-{a100,gh200}-7d4361ad; row
+        15695)."""
+        split = dataclasses.replace(tiles, split_keys=True)
+        more = (self._programs(ba, split, target, training=training)
+                > self._programs(ba, tiles, target, training=training))
+        family = bundle(target, _dtype(ba))
+        resident = family is not None and family.warpgroups(1) == 1
+        return split if more and (resident or self._one_wave(ba, split, target, training=training)) else tiles
 
     def _programs(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles,
                   target: targets.GpuTarget, *, training: bool = True) -> int:

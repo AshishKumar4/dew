@@ -202,27 +202,27 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
     return Held(carried=carried, phases=(phase,))
 
 
-def _split_keys(call: Call) -> bool:
-    """Whether the states walk takes a key block a program of a write gated on its values (the identity
-    inverse of `algebra.weighted`) under a decay a head: no delta rule, its keys not gated, its values held as
-    given in one part (a 16-bit call's under the fast forms), each program's corrected values the same (its
-    first key block's program stores them) and each key block's memory its own, as an ungated write's. A
-    keys-gated write (`Call.gated_keys`, Mamba-2's SSD) keeps its key head a program: split, Nemotron-H 30B's
-    forward ran 0.906x on a GH200 but 4B's 1.216x, its states launch's grid 96 to 960 programs as its value
-    blocks regrouped (REC-m2-ab6-gh200-7e264358), a regrouping the derivation does not weigh (row 15695)."""
-    return (not call.delta and not call.per_key and not call.gated_keys and call.held == call.given
-            and call.held.parts == 1)
+def _split_keys(call: Call, tiles: Tiles) -> bool:
+    """Whether the states walk takes a key block a program of a gated write under a decay a head: no delta
+    rule, its values held as given in one part (a 16-bit call's under the fast forms), and either gated on its
+    values (the identity inverse of `algebra.weighted`; each program's corrected values the same, its first
+    key block's program storing them) or on its keys (`Call.gated_keys`, Mamba-2's SSD) where its tiles split
+    them (`Tiles.split_keys`, the derivation's choice: split unconditionally, Nemotron-H 30B's forward ran
+    0.906x on a GH200 but 4B's 1.216x, its grid regrouped 96 to 960 programs, REC-m2-ab6-gh200-7e264358);
+    each key block's memory its own, as an ungated write's."""
+    return (not call.delta and not call.per_key and call.held == call.given and call.held.parts == 1
+            and (not call.gated_keys or tiles.split_keys))
 
 
-def _walked_keys(call: Call, table: Table | None) -> tuple[bool, int, Call]:
+def _walked_keys(call: Call, tiles: Tiles, table: Table | None) -> tuple[bool, int, Call]:
     """`_states`' keys a program walks, `(plain, key_width, walk_call)`: a key block of them where each key
     and value rectangle updates independently and no forked table's loads take the whole key head (an
     ungated additive write, `plain`: a decay a head's constant slope, a unit write, no delta rule, FLA's
-    chunk_fwd_h; or a write gated on its values, `_split_keys`, mamba_ssm's chunk_state); else the key head,
-    `walk_call` the call at that width."""
+    chunk_fwd_h; or a gated write, `_split_keys`, mamba_ssm's chunk_state); else the key head, `walk_call`
+    the call at that width."""
     plain = (call.head_slope and call.unit_write and not call.delta and not call.per_key
              and call.held == call.given)
-    key_width = call.block if (plain or _split_keys(call)) and table is None else call.width
+    key_width = call.block if (plain or _split_keys(call, tiles)) and table is None else call.width
     walk_call = dataclasses.replace(call, width=key_width) if key_width != call.width else call
     return plain, key_width, walk_call
 
@@ -253,7 +253,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
     it takes up a stored final (`key_backward._first_decays`)."""
     chunk = call.chunk
     width, value_width, bv, family = call.width, call.value_width, tiles.block_v, call.family
-    plain, key_width, walk_call = _walked_keys(call, table)
+    plain, key_width, walk_call = _walked_keys(call, tiles, table)
     slices, walkers, walked_width = key_width // call.block, tiles.walkers, bv * tiles.walkers
     held = dataclasses.replace(call.held, rows=call.rows)
     batch = h0.shape[0] // (call.heads * width)
