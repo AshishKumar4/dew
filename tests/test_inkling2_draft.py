@@ -116,35 +116,27 @@ def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):
     np.testing.assert_array_equal(np.asarray(speculated.lengths), 6)
 
 
-def test_a_local_draft_layer_caches_its_window_alone(source):
+@pytest.mark.parametrize('paged', [False, True], ids=['dense', 'paged'])
+def test_a_local_draft_layer_caches_its_window_alone(source, paged):
     """A local draft layer's cached context holds its window's places alone (row 13541): its stores are
-    `window` slots long where a global layer's hold the decoder's capacity, as the cached draft after a
-    context longer than its window matches the uncached one (`cached`, 40 places over a window of 16)."""
-    model, variables = source.model, source.variables
-    _, opened = model.apply(variables, SHAPE[0], method='init_draft_cache', mutable=['cache'])
-    drafter = opened['cache']['block_drafter']
-    spec = RELEASE['mtp_config']
-    for index in range(spec['num_hidden_layers']):
-        held = drafter[f'layers_{index}']['self_attn']['held_context']
-        lengths = {held[name].shape[1] for name in ('cached_key', 'cached_value')}
-        expected = spec['sliding_window_size'] if index in spec['local_layer_ids'] else model.max_seq_len
-        assert lengths == {expected}, (index, {name: leaf.shape for name, leaf in held.items()})
-
-
-def test_a_local_draft_layers_window_is_its_own_under_a_paged_target(source):
-    """A target whose cache is paged (pages of 64 slots) opens its draft's cache as the pages it names for
-    its global layers and a window's ring unpaged for its local ones, of 16 slots no page divides (row
-    13541): the cached draft is opened and drafts."""
+    `window` slots long, a ring unpaged even where the target's cache is paged (pages of 64 slots, which
+    no window of 16 divides), where a global layer's hold the decoder's capacity, or the pages the target
+    names; the cached draft is opened and drafts."""
     import dataclasses
 
     from dew.nn.kv_cache import KVCache
 
-    model = source.model.clone(kv_cache=dataclasses.replace(source.model.kv_cache or KVCache(), page_size=64))
+    model = source.model if not paged else source.model.clone(
+        kv_cache=dataclasses.replace(source.model.kv_cache or KVCache(), page_size=64))
     _, opened = model.apply(source.variables, SHAPE[0], method='init_draft_cache', mutable=['cache'])
     spec = RELEASE['mtp_config']
-    for index in spec['local_layer_ids']:
+    for index in range(spec['num_hidden_layers']):
         held = opened['cache']['block_drafter'][f'layers_{index}']['self_attn']['held_context']
-        assert held['cached_key'].shape[1] == spec['sliding_window_size']
+        lengths = {held[name].shape[1] for name in ('cached_key', 'cached_value')}
+        if index in spec['local_layer_ids']:
+            assert lengths == {spec['sliding_window_size']}, (index, lengths)
+        elif not paged:
+            assert lengths == {model.max_seq_len}, (index, lengths)
     inputs = draw(0)
     context = draft_taps(model, source.variables, inputs['input_ids'])
     _, written = model.apply({**source.variables, 'cache': opened['cache']}, context, None, method='draft',

@@ -540,24 +540,20 @@ def absent_outputs_pull_back_nothing(memory: str, valid, **options) -> None:
         np.testing.assert_array_equal(np.asarray(gradient), 0.0)
 
 
+@pytest.mark.parametrize(('absent', 'eps'), [('tail', None), ('all', 0.0), ('all', -0.75)],
+                         ids=['last two absent', 'all absent, no epsilon', 'all absent, a negative epsilon'])
 @pytest.mark.parametrize('memory', ['titans', 'ttt'])
-def test_an_absent_tokens_output_is_zero_and_pulls_back_nothing(memory):
-    """A call over five tokens, its last two absent (`absent_tail`), the inner loss's affine bias nonzero:
-    its outputs there zero, and a cotangent on them alone pulls nothing back to any operand, where each output
-    the affine's bias (its zero readout's LayerNorm) and pulled its cotangent back to the bias (the 2026-11-28
-    audit's C5, row 14239)."""
-    absent_outputs_pull_back_nothing(memory, absent_tail(memory)[3])
-
-
-@pytest.mark.parametrize('eps', [0.0, -0.75], ids=['no epsilon', 'a negative epsilon'])
-@pytest.mark.parametrize('memory', ['titans', 'ttt'])
-def test_an_absent_call_at_any_epsilon_outputs_zero_and_pulls_back_nothing(memory, eps):
-    """A call over five tokens every one absent, the inner loss's affine bias nonzero, its LayerNorm's epsilon
-    zero or below (a layer's own, taken as given): its outputs zero, and a cotangent on each pulls nothing
-    back to any operand, its absent rows' roots one (`recurrence_inner.layer_normed`'s `live`), where a zero
-    row's `0 / 0` or a negative epsilon's root met its zero cotangent as NaN (the head review of row 14239's
-    fix)."""
-    absent_outputs_pull_back_nothing(memory, jnp.zeros((1, 5), bool), eps=eps)
+def test_an_absent_tokens_output_is_zero_and_pulls_back_nothing(memory, absent, eps):
+    """A call over five tokens, its last two absent (`absent_tail`) or every one absent at a LayerNorm epsilon
+    of zero or below (a layer's own, taken as given), the inner loss's affine bias nonzero: its outputs there
+    zero, and a cotangent on them alone pulls nothing back to any operand, its absent rows' roots one
+    (`recurrence_inner.layer_normed`'s `live`), where each output the affine's bias (its zero readout's
+    LayerNorm) and pulled its cotangent back to the bias (the 2026-11-28 audit's C5, row 14239), and a zero
+    row's `0 / 0` or a negative epsilon's root met its zero cotangent as NaN (that fix's head review)."""
+    if absent == 'tail':
+        absent_outputs_pull_back_nothing(memory, absent_tail(memory)[3])
+    else:
+        absent_outputs_pull_back_nothing(memory, jnp.zeros((1, 5), bool), eps=eps)
 
 
 def _recomputed_bytes(form: str, length: int, chunk: int, retained=None) -> int:

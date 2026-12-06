@@ -531,38 +531,27 @@ LOCAL_SPANS = {"causal": ({}, np.ones((4, 4), bool)),
 chunks of two places, each over four tokens; a windowed or chunked block runs `local_attention`."""
 
 
-@pytest.mark.parametrize("kind", RECURRENT)
-def test_a_hybrid_of_no_compute_dtype_over_bfloat16_weights_decodes(kind):
-    """A hybrid of a recurrent kind beside full attention, computing in no dtype of its own over bfloat16
-    weights, decodes: the stream stays the weights' dtype, each recurrent layer's scan output read back
-    in its projections' dtype where its reference casts it, so the attention layer's keys come to its
-    cache in the dtype the cache states, where a gated delta net's, Kimi's or lightning's fp32 scan
-    widened the stream and the keys were refused by the leaf's name (row 6935)."""
+@pytest.mark.parametrize(("stack", "kind", "residual_in_fp32"), [
+    *(("decoder", kind, wide) for kind in sorted(set(mixers.paths) - {"mlp"}) for wide in (True, False)),
+    *(("hybrid", kind, False) for kind in RECURRENT)])
+def test_a_decoder_of_no_compute_dtype_over_bfloat16_weights_decodes(stack, kind, residual_in_fp32):
+    """A decoder computing in no dtype of its own over bfloat16 weights decodes, every holder's cache keeping
+    what its forward writes: of each kind that keeps a decode cache, its stream summing in fp32 or not, each
+    norm reads an fp32 stream in its weight's dtype (`RMSNorm.weight_dtype_reads`, mamba_ssm's Block) and
+    Mamba-2's projection its scan in its projections' dtype (transformers' Mamba2Mixer), where the attention
+    kinds' keys and a short conv's history came in fp32 to a bfloat16 cache and were refused by the leaf's
+    name (row 6215; Falcon-H1's parallel mixer among them); and a hybrid of a recurrent kind beside full
+    attention keeps its stream in the weights' dtype, each recurrent layer's scan read back in its
+    projections' dtype where its reference casts it, where a gated delta net's, Kimi's or lightning's fp32
+    scan widened the stream and the attention's keys were refused (row 6935)."""
     fields, overrides = KIND_FIELDS.get(kind, ({}, {}))
-    model = tiny(max_seq_len=32, num_layers=2, layer_types=("recurrent", "full_attention"),
-                 kinds={"recurrent": {"mixer": {"class": kind, "fields": fields}}},
-                 **{key: value for key, value in overrides.items() if key != "num_layers"})
-    tokens = jnp.asarray(np.random.default_rng(6935).integers(0, VOCAB, (2, 8)), jnp.int32)
-    variables = jax.tree.map(
-        lambda leaf: leaf.astype(jnp.bfloat16) if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf,
-        model.init(jax.random.key(0), tokens))
-    logits = decode_logits(model, variables, tokens[:, :5], tokens[:, 5:])
-    assert logits.shape == (2, 4, VOCAB) and bool(jnp.all(jnp.isfinite(logits)))
-
-
-@pytest.mark.parametrize("residual_in_fp32", [True, False])
-@pytest.mark.parametrize("kind", sorted(set(mixers.paths) - {"mlp"}))
-def test_a_decoder_of_no_compute_dtype_over_bfloat16_weights_decodes(kind, residual_in_fp32):
-    """A decoder of each kind that keeps a decode cache, computing in no dtype of its own over bfloat16
-    weights, its stream summing in fp32 or not, decodes: each norm reads an fp32 stream in its weight's
-    dtype (`RMSNorm.weight_dtype_reads`, mamba_ssm's Block), and Mamba-2's projection reads its scan in its
-    projections' dtype (transformers' Mamba2Mixer), so every holder's cache keeps what its forward
-    writes, where the attention kinds' keys and a short conv's history came in fp32 to a bfloat16 cache
-    and were refused by the leaf's name (row 6215). Falcon-H1's parallel mixer among them, its Mamba-2
-    branch beside its attention."""
-    fields, overrides = KIND_FIELDS.get(kind, ({}, {}))
-    model = tiny(mixer=mixers.build(kind, **fields), max_seq_len=32, residual_in_fp32=residual_in_fp32,
-                 **overrides)
+    if stack == "hybrid":
+        model = tiny(max_seq_len=32, num_layers=2, layer_types=("recurrent", "full_attention"),
+                     kinds={"recurrent": {"mixer": {"class": kind, "fields": fields}}},
+                     **{key: value for key, value in overrides.items() if key != "num_layers"})
+    else:
+        model = tiny(mixer=mixers.build(kind, **fields), max_seq_len=32, residual_in_fp32=residual_in_fp32,
+                     **overrides)
     tokens = jnp.asarray(np.random.default_rng(6215).integers(0, VOCAB, (2, 8)), jnp.int32)
     variables = jax.tree.map(
         lambda leaf: leaf.astype(jnp.bfloat16) if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf,
