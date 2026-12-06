@@ -222,6 +222,32 @@ def test_collected_prepare_groups_run_each_real_variant_node_exactly_once(ci, tm
     assert sorted(Path("ran").read_text().splitlines()) == ["normal0", "normal1", "normal2", "users"]
 
 
+def test_legacy_merging_cut_boundaries_cannot_borrow_the_last_group_of_another_layout(ci, tmp_path, monkeypatch):
+    import time
+
+    name = 'tests/test_layout.py'
+    main = 'a' * 40
+    monkeypatch.setenv('DEW_MAINLINE', main)
+    monkeypatch.setenv('DEW_XLA_CACHE_TOKEN', 'token')
+    monkeypatch.setenv('DEW_XLA_CACHE_URL', tmp_path.as_uri())
+    store = ci.r2.FileStore(tmp_path)
+    held = ci.run_keys.device_class()
+    def keep(stamp, spans):
+        for index, (lo, hi, cell) in enumerate(spans, 1):
+            cut = f'{stamp}.{lo}.{hi}.{index}/3@prepare-sm90'
+            key = ci.baseline_key(main, '3.12', ci.row('3.12', name, cut), held)
+            store.put(key, json.dumps({'unprepared': [cell]}).encode())
+    all_three = [(0, 2, 'old first'), (2, 4, 'old middle'), (4, 6, 'old final')]
+    stamp = 'p' + 'b' * 64
+    keep(stamp, all_three)
+    keep(stamp, [(0, 3, 'new first'), (3, 4, 'new middle')])
+    def before():
+        return ci.prepares.before(ci, '3.12', name, '@prepare-sm90', time.monotonic() + 10)
+    assert before() == ci.prepares.UNREAD
+    keep(stamp + '-' + ci.prepares.layout_digest([2, 4, 6]), all_three)
+    assert before() == {cell for _, _, cell in all_three}
+
+
 def test_partial_equal_count_recut_keeps_the_complete_baseline(ci, tmp_path, monkeypatch):
     import time
 
