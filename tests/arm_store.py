@@ -6,6 +6,7 @@ apart."""
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import os
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -57,7 +58,7 @@ def _arm_compile(compile: Callable, written: dict | None) -> Callable:
     (`dew.training.ahead.compile_programs`' `compiled`): by `compile` (`arm_forms._compile_for`'s: as Dew's
     users compile them, `jax.jit`, beside an arm run as given, else without YNNPACK's fusions, `without_ynn`),
     with the `written` options where they are a twin's (`arm_forms._written_twin`), its products held
-    (`arm_arithmetic.products_held`)."""
+    (`arm_arithmetic.products_held`). Its `shared_as` names that compile for `shared_compile`'s keys."""
     def compiled(function, *, out_shardings):
         # An arm held whole (`Whole`) is a jit of its own compiler options, lowered as itself: no other jit
         # may hold it.
@@ -68,7 +69,70 @@ def _arm_compile(compile: Callable, written: dict | None) -> Callable:
         return compile(function if written is None else products_held(function), out_shardings=out_shardings,
                        compiler_options=options)
 
+    compiled.shared_as = (repr(compile), repr(sorted((written or {}).items())), written is not None)
     return compiled
+
+
+@dataclasses.dataclass(eq=False)
+class SharedPrograms:
+    """The executables `shared_compile` wrote, each by its program's key (`_program_key`) with the build it
+    came from, released with Dew's programs (`dew.nn.kernels.options.release`, a GPU tier family's end), as
+    `compiling.compiled_once`'s are; held by identity, as the release's weak set holds it."""
+
+    executables: dict = dataclasses.field(default_factory=dict)
+    registered: bool = False
+
+    def released(self) -> None:
+        self.executables.clear()
+
+
+_SHARED = SharedPrograms()
+
+
+def _program_key(store: CompiledTruths, function, shapes: Sequence, entry: Mapping, compiled) -> tuple | None:
+    """What decides the executable a store compiles a held program (`Held`) to: its traced program's text
+    (every equation and every parameter, a kernel's own jaxpr, grid and compiler options, each static
+    argument a literal or a parameter of it), its constants' and inputs' types, its outputs' tree, the routes
+    and launches its trace took, its library call, the compile that makes it (`compiled`'s `shared_as`; a
+    truth's Dew's compile point), its own compiler options, the settings its lowering reads (x64, the default
+    matmul precision) and the store's target. None for a program held whole (`Whole`), never shared."""
+    if not isinstance(function, Held):
+        return None
+    text = hashlib.sha256(str(function.traced.jaxpr).encode()).hexdigest()
+    return (text, tuple(str(shape) for shape in shapes), str(function.tree), repr(entry.get("routes")),
+            repr(entry.get("launches")), repr(entry.get("library_call")),
+            getattr(compiled, "shared_as", None if compiled is None else repr(compiled)),
+            repr(sorted((own_options(function) or {}).items())), jax.config.jax_enable_x64,
+            str(jax.config.jax_default_matmul_precision), repr(store.target))
+
+
+def shared_compile(store: CompiledTruths, label: str, programs: Mapping, held: Mapping, *,
+                   compiled: Callable | None = None, **options) -> None:
+    """`store.compile_site(label, programs, held, ...)` with each program another site of this process
+    compiled already, the same program by its key (`_program_key`: a family's regimes sharing their arms at
+    one shape, each regime's site its own functions), taken as that site's executable rather than lowered
+    and compiled again (`CompiledTruths.compile_site`'s `ready`); JAX keys a trace and a lowering by its
+    function, so each site lowered every Mosaic kernel again, 79 of a recurrence stability family's 427
+    prepare-seconds (`compiling.compiled_once` shares the XLA compile alone). A program whose compile
+    lowered it again past a spill (its held constants replaced, `_arm_program`'s `again`) is not kept for
+    another: its launches are its compile's, which a site taking it would not hold."""
+    from dew.nn.kernels.options import held_until_release
+
+    if not _SHARED.registered:
+        held_until_release(_SHARED)
+        _SHARED.registered = True
+    keys = {name: _program_key(store, function, shapes, held.get(name, {}), compiled)
+            for name, (function, shapes) in programs.items()}
+    ready = {name: _SHARED.executables[key] for name, key in keys.items()
+             if key is not None and key in _SHARED.executables}
+    constants = {name: held.get(name, {}).get("constants") for name in programs}
+    built = store.compile_site(label, programs, held, compiled=compiled, ready=ready, **options)
+    if built is None:
+        return
+    shell = dataclasses.replace(built, programs={})
+    for name, key in keys.items():
+        if key is not None and name not in ready and held.get(name, {}).get("constants") is constants[name]:
+            _SHARED.executables[key] = (built.programs[name], shell)
 
 
 _CONCRETE = (jax.errors.ConcretizationTypeError, jax.errors.TracerArrayConversionError,
@@ -171,8 +235,8 @@ def _compile_arms(store: CompiledTruths, arms: Mapping[str, tuple[Callable, bool
             at_run = None
             while programs:
                 try:
-                    store.compile_site(armed(label, written), programs, held, compiled=compiled, arms=True,
-                                       at_run=at_run)
+                    shared_compile(store, armed(label, written), programs, held, compiled=compiled, arms=True,
+                                   at_run=at_run)
                 except compiling.CompiledOnDevice as refused:
                     # Check 1 measures the arms as their GPU compiles them, a choice no compile without it
                     # holds: every arm of the site compiles in its run, as the prepare states (`_stored_arm`),
@@ -534,7 +598,7 @@ def compile_site(store: CompiledTruths, dew_fn, reference_fn, draw, label: str, 
                     _of_float64(label, _truth_program(truth), inputs, _shaped_truth(truth, wide))
                 _ahead(programs, held, label, truth, terms_fn, terms=terms, wide=wide)
             try:
-                store.compile_site(label, programs, held)
+                shared_compile(store, label, programs, held)
             except compiling.CompiledOnDevice as refused:
                 # A truth its target's GPU would leave a choice of to run time (a convolution's algorithm,
                 # `compiling.at_run_time`), which no compile without that GPU holds: its run compiles its
