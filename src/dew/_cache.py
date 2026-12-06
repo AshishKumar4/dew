@@ -274,13 +274,17 @@ def enable_compilation_cache(path: str, *, implicit: bool = False):
 
 
 def _sidecars(path: str) -> str | None:
-    """Where the picks and lowerings of the executable cache at `path` are kept, files of this host's: beside
-    it where it is a directory of this host's, in Dew's local cache directory for a bucket's (gs://,
-    `is_uri`) where this process can keep files there (`_unwritable`), else nowhere (row 15452)."""
-    if not is_uri(path):
-        return path
-    local = _local_cache_dir()
-    return local if _unwritable(local) is None else None
+    """Where the picks and lowerings of the executable cache at `path` are kept, files of this host's
+    (`_sidecar_place`): beside it where it is a directory of this host's, in Dew's local cache directory for
+    a bucket's where this process can keep files there (`_unwritable`), else nowhere (row 15452)."""
+    place = _sidecar_place(path)
+    return place if place == path or _unwritable(place) is None else None
+
+
+def _sidecar_place(path: str) -> str:
+    """The directory of this host's files of the executable cache at `path`: the cache's own where it is a
+    directory of this host's, Dew's local cache directory for a bucket's (gs://, `is_uri`)."""
+    return _local_cache_dir() if is_uri(path) else path
 
 
 type Setting = int | float | str
@@ -420,15 +424,23 @@ def _jaxlib() -> str:
     return importlib.metadata.version('jaxlib')
 
 
+def records_root() -> str:
+    """Where Dew's own records of the executable cache this process compiles to are kept, files of this
+    host's as XLA's picks are (`autotune_dir` of where its sidecars go, `_sidecar_place`, whether or not
+    this process can write there): its kernels' measured picks (`kernel_picks_path`), certification's
+    verdicts and derived choices (`dew.nn.kernels.tuning`), each read and written where its reader states. A
+    bucket's URI is JAX's alone to read and write (row 15528: these were made under a `gs:` tree in the
+    working directory)."""
+    return autotune_dir(_sidecar_place(default_compilation_cache_dir()))
+
+
 def kernel_picks_path(device_kind: str) -> str:
     """The file of Dew's kernel configs measured on GPUs of `device_kind`
-    (`dew.nn.kernels.tuning`), beside XLA's picks in the cache this process
-    compiles to, one file a jax: Pallas lowers a kernel in jax, which a
-    release moves without jaxlib, so a store shared by every jax kept each
-    fork's copy of a GPU's picks that every other jax's read parsed (row 3837)."""
+    (`dew.nn.kernels.tuning`), beside XLA's picks (`records_root`), one file a jax: Pallas lowers a kernel
+    in jax, which a release moves without jaxlib, so a store shared by every jax kept each fork's copy of a
+    GPU's picks that every other jax's read parsed (row 3837)."""
     name = device_kind.lower().replace(' ', '_').replace('/', '_')
-    return os.path.join(autotune_dir(default_compilation_cache_dir()), 'kernels', f"jax-{jax.__version__}",
-                        f"{name}.json")
+    return os.path.join(records_root(), 'kernels', f"jax-{jax.__version__}", f"{name}.json")
 
 
 _CONTEXTS: list = []
@@ -486,6 +498,12 @@ on one path is never run on the other."""
 WHOLE = _context(default_value=False)
 """Whether a model runs its layer stack and sequences whole (`dew.nn.sharding.whole`), keyed on as `ALGEBRA`
 is: a trace reads it, so JAX's trace context holds it, and a program traced whole is never run staged."""
+
+RULES_BOUND = _context(default_value=False)
+"""Whether the layout rules in context are a layout's (`dew.mesh.bound_rules`), an empty table among them,
+which Flax's context alone cannot tell from none, keyed on as `WHOLE` is: a trace reads it
+(`dew.mesh.held_rules`), so a program traced under a layout's empty table, placing nothing, is never run
+where the default table places its rows, nor the other way (row 15511)."""
 
 PLACING = _context(None)
 """What places the traced program's parameters (`dew.nn.sharding.placing`: a trainer's layout, or

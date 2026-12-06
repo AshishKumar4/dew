@@ -739,18 +739,20 @@ class DiffusionObjective(Objective[Ratio]):
 
     def _projector_init(self, key, state) -> Variables:
         """The projector's parameters, shaped by the model's hidden tokens at
-        the aligned layer and the encoder's feature width."""
+        the aligned layer and the encoder's feature width: shapes alone are read, the towers' blank
+        conditions among them, so a tree of shapes (a resume's, `dew.inference.tasks.ResumedStep`, row
+        15527) shapes it as its weights do."""
         alignment = self.alignment
         assert alignment is not None
-        conditions = jax.tree.map(lambda value: value[:1], self.encode(state["encoders"]))
 
-        def hidden(variables):
+        def hidden(variables, encoders):
+            conditions = jax.tree.map(lambda value: value[:1], self.encode(encoders))
             _, captured = self.model.apply(
                 variables, jnp.ones((1, *self.latent_shape)), jnp.ones((1,)), **conditions,
                 capture_intermediates=alignment.captures, mutable=["intermediates"])
             return self._captured(captured)
 
-        tokens = jax.eval_shape(hidden, self.model_variables(state))
+        tokens = jax.eval_shape(hidden, self.model_variables(state), state["encoders"])
         features = jax.eval_shape(alignment.targets, state[REPRESENTATION],
                                   jnp.zeros((1, *self.inputs.sample.shape)))
         return alignment.init(key, tokens.shape[-1], tokens.shape[1], features.shape[-1])["params"]

@@ -535,15 +535,6 @@ class SavedRun:
             resolved = checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)
         return resolved.projected(self.objective.model_tree)
 
-    def stored_shapes(self) -> Variables:
-        """The model's variables at this step as their shapes and dtypes alone (`Checkpoints.stored`), its
-        frozen collections among them: the tree a run resuming from the step builds its state around, whose
-        restore then fills it (row 15383)."""
-        from dew.checkpoints import Checkpoints
-
-        with Checkpoints(self.directory) as checkpoints:
-            return self.objective.model_tree(checkpoints.stored(self.step)["variables"])
-
     def variables(self, *, ema: bool | None, mesh: MeshSpec | Mesh | None = None,
                   layout: Layout | None = None, param_dtype: DTypeLike | Storage | None = None,
                   parameter_roots: tuple[tuple[str, ...], ...] = PARAMETER_ROOTS,
@@ -619,6 +610,68 @@ def traced_in_its_form[TaskT: InItsForm, **P, R](
         with task.traced():
             return call(task, *arguments, **keywords)
     return traced
+
+
+@dataclass(frozen=True)
+class ResumedStep:
+    """A run's own step its resume rebuilds its objective from (`dew.config.RunConfig.resumed_own`): the step
+    its trainer restores (`Checkpoints.latest`, of its local tier or its persistent one), its declaration read
+    as a saved run's (`run`), its variables' shapes and dtypes (`shapes`), its frozen collections among them,
+    and what its loss computed beside its model (`training`, `Objective.training_record`), each through the
+    trainer's own checkpointer at that one step (row 15504: a persistent tier's latest model read alone found
+    none before a run's first persistent save, or another step than it restores)."""
+
+    run: SavedRun
+    shapes: Variables
+    training: JSON
+
+    @classmethod
+    def of(cls, checkpoints: Checkpoints, directory: str) -> ResumedStep | None:
+        """The step `checkpoints`, a run's in `directory` as its trainer opens them, restores; None where it
+        restores none, or where its step declares no model (no inference record, or one its objective could
+        not record): such a run resumes from its source as it started (row 15507)."""
+        from dew.registry import import_trusted
+
+        step = checkpoints.latest
+        if step is None:
+            return None
+        import_trusted(scanned_artifact(checkpoints.artifact(step)), ())
+        record = saved_artifact(checkpoints, step)
+        if record is None or 'unrecorded' in record:
+            return None
+        run = SavedRun.declared(directory, record, step)
+        return cls(run, run.objective.model_tree(checkpoints.stored(step)["variables"]),
+                   checkpoints.training(step))
+
+    def source(self, model: nn.Module) -> ResumedSource:
+        """`model`, the one this step declares as a resume builds it, as the source a run resuming from the
+        step trains, naming the end-of-sequence ids its objective took from the source it started from
+        (`Ending`), as the step's training record states them (`training`), so a resume's task stops as its
+        start's did, whatever its preview's sampling states (row 15505: an LM resume built over the model
+        alone stopped at no id); a step written before its training record held them, as its masked or
+        block task recorded them, its objective's own (a causal preview's sampling may state its own)."""
+        stops = self.training.get("eos_token_ids") if isinstance(self.training, dict) else None
+        kind = self.run.objective.settings
+        match stops, None if kind is None else saved_settings(self.run.record, kind):
+            case list() as listed, _:
+                eos = tuple(integer(stop, "eos_token_ids") for stop in listed)
+            case _, MaskedSettings(eos_token_ids=held) | BlockSettings(eos_token_ids=held):
+                eos = tuple(held)
+            case _:
+                eos = ()
+        return ResumedSource(model, self.shapes, eos)
+
+
+@dataclass(frozen=True)
+class ResumedSource:
+    """A run's own step's model as its resume trains it (`ResumedStep.source`): a loaded source
+    (`dew.objectives.base.Source`) over the step's shapes, which its restore fills, naming the
+    end-of-sequence ids (`Ending`) the run's start took from its source."""
+
+    model: nn.Module
+    variables: Variables
+    eos_token_ids: tuple[int, ...]
+    text_processor: None = None
 
 
 class SavedRunTask:

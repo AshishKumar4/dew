@@ -56,7 +56,7 @@ from dew.decision.scoring import default_metrics
 from dew.decision.task import Decide
 from dew.inputs.condition import ConditionEncoder
 from dew.inputs.spec import TextCondition
-from dew.nn.backbones.decoder_block import remat_policy
+from dew.nn.backbones.decoder_block import RematPolicy, remat_policy
 from dew.nn.cross_attention import ContextEncoder, CrossAttention, SharedCrossAttention
 from dew.nn.protocols import RematChoosing
 from dew.optim import OptimConfig
@@ -365,6 +365,10 @@ class DecisionRunConfig(DecoderRunConfig):
         features = None if configured is None else state_width(configured)
         return CrossAttention(context.layers, context.length, context_features=features)
 
+    def _layer_remat(self) -> RematPolicy | None:
+        """The backbone's layer remat the run configures (`remat`), None for none or a source's own."""
+        return None if self.remat in (None, "none") else remat_policy(self.remat)
+
     def build_run(self) -> Prepared:
         """The objective over the backbone `pretrained` names, on the table's
         or the mixture's rows, scored on the held-out ones, which calibrate the
@@ -388,7 +392,7 @@ class DecisionRunConfig(DecoderRunConfig):
             # Resumed, the run trains the model and task its own step declares, its tokenizer the copy it
             # holds: its source neither read nor exported (row 15383).
             return self._prepared(self.objective.build(
-                backbone=Decide.resumed(own), **self.exit_settings(),
+                backbone=Decide.resumed(own, self._layer_remat()), **self.exit_settings(),
                 context_trained=self.context_text_trained), release=False, assumed=frozenset())
         derived: dict[str, object] = dict(self._context_derived(dtype))
         from dew.decision.slot_source import reads_blocks
@@ -419,8 +423,7 @@ class DecisionRunConfig(DecoderRunConfig):
             if not isinstance(start.model, RematChoosing):
                 raise ValueError(f"--remat chooses a decoder's layer policy (RematChoosing), which "
                                  f"{type(start.model).__name__} does not support")
-            policy = None if self.remat == "none" else remat_policy(self.remat)
-            start = dataclasses.replace(start, model=start.model.with_remat(policy))
+            start = dataclasses.replace(start, model=start.model.with_remat(self._layer_remat()))
         start = self.looped(start)
         if self.context is not None:
             # Drawn from a key of their own, apart from the adapter's and the head's.

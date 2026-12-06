@@ -354,14 +354,26 @@ class DiffusionRunConfig(RunConfig):
             model, conditions, autoencoder = self._scratch(variables)
             sample, convention = self.sample_field(), None
         elif own is not None:
-            from dew.inference.images import TextToImage
+            from dew.inference.images import ImageSettings, TextToImage
+            from dew.inference.tasks import saved_settings
+            from dew.objectives.diffusion.end_to_end import TunedAutoEncoder
+            from dew.training.memory import unclimbed
 
             # Resumed, the run trains the pipeline its own step declares (`TextToImage.from_saved`), as it
-            # recorded it, its adapter among it, over that step's shapes, which its restore fills: its source
-            # neither read nor exported (row 15383).
-            variables = own.stored_shapes() if variables is None else variables
-            task = TextToImage.from_saved(own, variables=variables)
-            model, conditions, autoencoder = task, dict(task.inputs.conditions), task.autoencoder
+            # recorded it, its adapter among it, its denoiser at the remat the run configures (`unclimbed`),
+            # over that step's shapes, which its restore fills: its source neither read nor exported (row
+            # 15383). A REPA-E run trains the KL autoencoder its task serves through the tuned statistics
+            # (`TunedAutoEncoder`), as its start trained it (row 15527); a run that started from a tuned run
+            # trains over that run's tuned autoencoder, frozen, as it started.
+            variables = own.shapes if variables is None else variables
+            task = TextToImage.from_saved(own.run, variables=variables)
+            task = dataclasses.replace(task, model=unclimbed(task.model))
+            autoencoder = task.autoencoder
+            # The step's own end-to-end tuning, which bound the wrapper (`from_saved`), not a parent's.
+            tuned = saved_settings(own.run.record, ImageSettings).end_to_end is not None
+            if tuned and isinstance(autoencoder, TunedAutoEncoder):
+                autoencoder = autoencoder.autoencoder
+            model, conditions = task, dict(task.inputs.conditions)
             sample, convention = task.inputs.sample, task.process
             mask = None if task.inputs.mask is None else self.mask_field(sample, task.inputs.mask)
         else:

@@ -9,6 +9,7 @@ import grain.python as pygrain
 import numpy as np
 
 from dew.batch import Batch
+from dew.data.concurrent import absl_flags_parsed
 from dew.data.dataset import (
     Closeable,
     DataPartition,
@@ -111,6 +112,9 @@ def native(handed: Handed, *, training: bool) -> Reader:
         if training:
             return lambda partition: _Shared(_Whole(batch), partition, held=False)
         return lambda partition: iter([_share(batch, partition, held=True)])
+    # The caller's dataset may start Grain's worker processes of its own (`mp_prefetch`), which read Abseil's
+    # flags as they start (row 15509).
+    absl_flags_parsed()
     repeated = training and isinstance(handed, pygrain.MapDataset)
     stream: pygrain.IterDataset = (
         (handed.repeat() if training else handed).to_iter_dataset() if isinstance(handed, pygrain.MapDataset)
@@ -123,6 +127,8 @@ def native_loader(handed: Handed) -> Loader:
     its first element's rows. A Grain iterable is read once for that element: its run's first stream
     gives it again and reads on (`Replayed`), as the batch contract asks (training.md; row 6663)."""
     if isinstance(handed, pygrain.IterDataset):
+        # Its workers of its own, where it starts any (`mp_prefetch`), read Abseil's flags (row 15509).
+        absl_flags_parsed()
         probe = iter(handed)
         try:
             before = probe.get_state()

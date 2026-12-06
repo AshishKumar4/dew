@@ -138,7 +138,11 @@ def test_a_run_started_from_a_saved_run_resumes_with_its_source_and_its_release_
     both the saved run and its release, and trains its second step: its resume builds the model and task
     its own step declares, its tokenizer the copy it holds, the saved run it started from neither pinned,
     read nor exported again (row 15383: it refused, the saved run's record and step gone, and exported
-    that run whole on a cold cache)."""
+    that run whole on a cold cache). It resumes the step its trainer restores, one its local tier alone
+    holds (row 15504: its persistent tier's, which held none, was read), and its model recomputes as its run
+    states it, every layer whole (`remat="full"`), its plan's rung read back from its step (row 15515: the
+    model its step recorded, at the rung its planner put it, stated a remat of its own beside the run's,
+    and was refused)."""
     from dew.interop.saved_sources import RELEASES
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "training_host"))
@@ -146,11 +150,12 @@ def test_a_run_started_from_a_saved_run_resumes_with_its_source_and_its_release_
     trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
     source = tmp_path / "runs" / "first"
     run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"], default=first)
-    trained(run, tmp_path, "second", trainer={"name": "second", "checkpoint_final": True})
+    tiers = {"name": "second", "remat": "full", "local_directory": str(tmp_path / "local"), "local_every": 1}
+    trained(run, tmp_path, "second", trainer=tiers)
     shutil.move(source, tmp_path / "moved")
     resuming = tmp_path / "resuming_host"
     monkeypatch.setenv("XDG_CACHE_HOME", str(resuming))
-    trained(run, tmp_path, "second", trainer={"name": "second", "steps": 2, "checkpoint_final": True})
+    trained(run, tmp_path, "second", trainer={**tiers, "steps": 2, "checkpoint_final": True})
     assert SavedRun.at(str(tmp_path / "runs" / "second")).step == 2
     released = resuming / "dew" / RELEASES
     assert not released.exists() or not any(released.iterdir())
@@ -295,6 +300,48 @@ def test_a_language_model_run_starts_from_a_saved_run_no_familys_layout_writes(t
     second, _ = trained(run, tmp_path, "second", trainer={"checkpoint_final": True})
     assert int(second.step) == 1
     assert LMRunConfig.load(str(tmp_path / "runs" / "second")).pretrained == str(source)
+
+
+def test_a_run_whose_step_declares_no_model_resumes_from_its_source(tmp_path):
+    """A run started from a source whose step declares no model to rebuild (its objective records no
+    inference declaration) resumes from its source as it started, not from that step's declaration
+    (`resumed_own` is None; row 15507: its resume refused the step)."""
+    from dew.checkpoints import Checkpoints
+
+    run = dataclasses.replace(lm(tmp_path, drawn=False), pretrained=str(tmp_path / "source"))
+    run = dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, name="named",
+                                                               checkpoint_dir=str(tmp_path / "runs")))
+    with Checkpoints(str(tmp_path / "runs" / "named")) as checkpoints:
+        checkpoints.save(1, {"variables": {"params": {"kernel": np.zeros((2, 2), np.float32)}}},
+                         artifact=None)
+        checkpoints.wait()
+    assert run.resumed_own() is None
+
+
+def test_a_resumes_source_named_by_a_branch_resolves_to_the_commit_its_record_pinned(tmp_path):
+    """A resume naming its source by a branch (`--revision main`, `repo@main`) resolves it to the commit its
+    run's record pinned at its start, as one naming no revision does, so it resumes (row 15514: compared
+    with the recorded commit, `main` was refused); one naming another commit keeps it, for its resume to
+    refuse, as does a directory's source named at a revision, which no commit pinned."""
+    from dew.config.lm import LMRunConfig
+    from dew.inference.tasks import ResumedStep
+
+    pinned, other = "a" * 40, "b" * 40
+    lm_run = dataclasses.replace(lm(tmp_path, drawn=False), pretrained=f"org/decoder@{pinned}")
+    decision_run = dataclasses.replace(decision(tmp_path, drawn=False), pretrained="org/backbone",
+                                       revision=pinned)
+    for run, path, spelled in ((lm_run, "pretrained", "org/decoder@{}"), (decision_run, "revision", "{}")):
+        directory = tmp_path / path
+        run.save(str(directory))
+        own = ResumedStep(SavedRun(str(directory), {}, 1), {}, None)
+        for asked, resolved in (("main", pinned), (pinned, pinned), (other, other)):
+            resumed = run.override({path: spelled.format(asked)}).pinned_as_resumed(own, path)
+            assert getattr(resumed, path) == spelled.format(resolved), (path, asked)
+    source = tmp_path / "source"
+    dataclasses.replace(lm_run, pretrained=str(source)).save(str(tmp_path / "local"))
+    resumed = lm_run.override({"pretrained": f"{source}@main"}).pinned_as_resumed(
+        ResumedStep(SavedRun(str(tmp_path / "local"), {}, 1), {}, None), "pretrained")
+    assert isinstance(resumed, LMRunConfig) and resumed.pretrained == f"{source}@main"
 
 
 def joint_flags() -> list[str]:

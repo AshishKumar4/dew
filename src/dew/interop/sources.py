@@ -70,6 +70,14 @@ _PICKLES = (".bin", ".pt", ".pth")
 _log = logging.getLogger(__name__)
 
 
+def names_commit(revision: str | None) -> bool:
+    """Whether `revision` names a Hub commit, which no push moves, rather than a branch or a tag, which a
+    later read may resolve to another commit."""
+    from huggingface_hub.file_download import REGEX_COMMIT_HASH
+
+    return revision is not None and REGEX_COMMIT_HASH.fullmatch(revision) is not None
+
+
 @dataclass(frozen=True)
 class SourceReference:
     """A local directory or Hub repository, its pinned revision and selected component folder.
@@ -104,12 +112,9 @@ class SourceReference:
         """This source at the commit its revision resolves to now, as a run records it (`hub_commit`). A
         directory, local or on storage a URI names (a saved Dew run's on a bucket), or a source named at
         a commit, is as it is: no Hub repository's id holds a scheme."""
-        from huggingface_hub.file_download import REGEX_COMMIT_HASH
-
         from dew._files import is_uri
 
-        named = self.revision is not None and REGEX_COMMIT_HASH.fullmatch(self.revision)
-        if os.path.isdir(self.name) or is_uri(self.name) or named:
+        if os.path.isdir(self.name) or is_uri(self.name) or names_commit(self.revision):
             return self
         return replace(self, revision=hub_commit(self.name, self.revision).value)
 
