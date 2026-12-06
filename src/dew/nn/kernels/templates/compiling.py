@@ -7,7 +7,6 @@ process's CPU quota holds (`CompileSlots`, `compile_threads`), each attempt's ou
 import contextlib
 import contextvars
 import dataclasses
-import functools
 import json
 import logging
 import threading
@@ -52,7 +51,7 @@ def attempted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions |
               background: bool = False) -> Attempt:
     """`lowered` compiled once under `options`: XLA's compile alone, which reads and writes nothing of this
     process's but the executable it makes and the persistent compilation cache, so a thread of its own
-    runs it (`compiled_at_once`), `background` where no step waits on it (`compile_slots`); its kernels'
+    runs it (`compiled_at_once`), `background` where no step waits on it (`CompileSlots`); its kernels'
     binaries are read where it is kept (`settled`), in its caller's thread, as reading them walks the
     executable's MLIR (`binaries`), which two threads at once failed in (a Qwen3.5-4B step and its sampled
     step for a compile-only H100: `MLIRError: Failure while executing pass pipeline`)."""
@@ -168,19 +167,22 @@ def untuned(code: str, message: str) -> bool:
 
 
 class CompileSlots:
-    """The compiles this process runs at once (`compile_threads`), shared by every thread that compiles
-    (`xla_compiled`): one a step waits on takes any free slot; one no step waits on (`background`: a
-    start's program compiled beside its work, `options.compiling`) takes one only while one is free and no
-    other waits, so on a host of one slot a step's compile never queues behind it."""
+    """Share the process's compile capacity. Foreground callers get the next free slot before queued
+    background callers; an already running compile is never preempted."""
 
-    def __init__(self, count: int):
-        self._free, self._waiting = count, 0
+    def __init__(self, capacity: Callable[[], int]):
+        self._free, self._waiting = 1, 0
+        self._capacity: Callable[[], int] | None = capacity
         self._changed = threading.Condition()
 
     @contextlib.contextmanager
     def held(self, *, background: bool) -> Iterator[None]:
         """A slot held for the block, taken as its priority allows."""
         with self._changed:
+            # One compile fits on every host. Read the quota only when another compile wants its slot.
+            if self._free == 0 and self._capacity is not None:
+                self._free = self._capacity() - 1
+                self._capacity = None
             if background:
                 self._changed.wait_for(lambda: self._free > 0 and self._waiting == 0)
             else:
@@ -199,16 +201,13 @@ class CompileSlots:
                 self._changed.notify_all()
 
 
-@functools.cache
-def compile_slots() -> CompileSlots:
-    """This process's compile slots (`CompileSlots`), counted once at first use (`compile_threads`)."""
-    return CompileSlots(compile_threads())
+_COMPILE_SLOTS = CompileSlots(compile_threads)
 
 
 def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, *,
                  background: bool = False) -> jax.stages.Compiled:
     """`lowered` compiled by XLA under `options` for its target (`targeted`), in one of this process's
-    compile slots (`compile_slots`, `background` where no step waits on it): Dew's one call of XLA's
+    compile slots (`CompileSlots`, `background` where no step waits on it): Dew's one call of XLA's
     compile, where an instruction no device run has tuned yet is said so (`Untuned`), and a choice only the
     device makes, for a device to run, is refused before XLA compiles (`CompiledOnDevice`). Within
     `compiled_once`, a program it compiled there already is its executable then."""
@@ -222,7 +221,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
 
     def compile() -> jax.stages.Compiled:
         try:
-            with compile_slots().held(background=background):
+            with _COMPILE_SLOTS.held(background=background):
                 return lowered.compile(compiled_with)
         except jax.errors.JaxRuntimeError as error:
             if untuned(error.error_code_string, str(error)):
