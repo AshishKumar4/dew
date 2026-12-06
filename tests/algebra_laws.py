@@ -327,9 +327,34 @@ def _constant(value) -> np.ndarray:
     return np.vectorize(real, otypes=[object])(array) if array.shape else np.asarray(real(array), object)
 
 
+def _extremum(kind: type, *arguments):
+    """`kind`'s (SymPy's `Max` or `Min`) extremum of `arguments` as a canonical term built unevaluated: nested
+    ones of its kind flattened, numbers taken as their one extremum, its identity infinity dropped and its
+    absorbing one taken, repeats once, the rest in SymPy's sorted order. SymPy's own evaluation also asks of
+    each pair of symbolic arguments which is larger (`_find_localzeros`), a sign query apiece (4.7 s of a
+    forward case's 16 s certificate), and `_orderings` decides every extremum by each order of its arguments
+    regardless."""
+    identity, absorbing = (-sympy.oo, sympy.oo) if kind is sympy.Max else (sympy.oo, -sympy.oo)
+    flat: list = []
+    for argument in map(sympy.sympify, arguments):
+        flat.extend(argument.args if isinstance(argument, kind) else (argument,))
+    if absorbing in flat:
+        return absorbing
+    numbers = [argument for argument in flat if argument.is_number and argument != identity]
+    kept = {argument for argument in flat if not argument.is_number}
+    if numbers:
+        kept.add((max if kind is sympy.Max else min)(numbers))
+    if not kept:
+        return identity
+    if len(kept) == 1:
+        return next(iter(kept))
+    return kind(*sorted(kept, key=sympy.default_sort_key), evaluate=False)
+
+
 _ELEMENTWISE: dict[str, Callable] = {
     "add": lambda x, y: x + y, "sub": lambda x, y: x - y, "mul": lambda x, y: x * y,
-    "div": lambda x, y: x / y, "max": sympy.Max, "min": sympy.Min, "pow": lambda x, y: x ** y,
+    "div": lambda x, y: x / y, "max": functools.partial(_extremum, sympy.Max),
+    "min": functools.partial(_extremum, sympy.Min), "pow": lambda x, y: x ** y,
     "neg": lambda x: -x, "exp": sympy.exp, "exp2": lambda x: 2 ** x, "log": sympy.log,
     "log2": lambda x: sympy.log(x) / sympy.log(2), "log1p": lambda x: sympy.log(1 + x),
     "expm1": lambda x: sympy.exp(x) - 1, "abs": sympy.Abs,
@@ -409,7 +434,7 @@ def _shaped(name: str, params: Mapping, values) -> np.ndarray:
     if name == "reduce_sum":
         return np.sum(operand, axis=tuple(params["axes"]), dtype=object)
     if name in ("reduce_max", "reduce_min"):
-        pick = sympy.Max if name == "reduce_max" else sympy.Min
+        pick = functools.partial(_extremum, sympy.Max if name == "reduce_max" else sympy.Min)
         axes = tuple(params["axes"])
         kept = [axis for axis in range(operand.ndim) if axis not in axes]
         rows = np.transpose(operand, (*kept, *axes)).reshape(math.prod(operand.shape[a] for a in kept), -1)
@@ -512,8 +537,8 @@ def _scaled_out(expression):
         factor = functools.reduce(sympy.gcd, [argument.primitive()[0] for argument in scaled])
         if not (factor.is_Rational and factor > 0 and factor != 1):
             return atom
-        return factor * type(atom)(*(argument if argument == LEAST else sympy.expand(argument / factor)
-                                     for argument in atom.args))
+        return factor * _extremum(type(atom), *(argument if argument == LEAST
+                                                else sympy.expand(argument / factor) for argument in atom.args))
 
     return expression.replace(lambda term: isinstance(term, (sympy.Max, sympy.Min)), factored)
 
