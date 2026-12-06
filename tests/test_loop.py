@@ -802,10 +802,11 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
 
 def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_read_it_gathered():
     """A looped training step under FSDP (four CPU devices) whose passes read their block gathered
-    (`Loop.gathered`) reduces no more gradients than the same decoder run once: each layer's once, its
-    passes' partial sums summed before (XLA's combiner may merge two). Reading it sharded, its passes reduce
-    their own besides, a reduce-scatter of each layer's gradient every pass (row 15418). Counted in the
-    compiled step's instructions: 30 gathered, 31 once, 46 sharded."""
+    (`Loop.gathered`) reduces no more of its layers' matrix gradients than the same decoder run once: each
+    layer's once, its passes' partial sums summed before (XLA's combiner may merge two). Reading it sharded,
+    its passes reduce their own besides, each layer's gradient every pass (row 15418). Counted in the
+    compiled step's reductions JAX traced from a product's transpose (`dot_general`): a norm's scale, read
+    by each pass apart, is reduced each pass either way."""
     import optax
     from token_support import repeated_token_batch
 
@@ -823,7 +824,8 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
         trainer.compile(state, shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17))))
         assert trainer.executable is not None
         return sum(1 for instruction in hlo_instructions(trainer.executable).values()
-                   if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused})
+                   if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused}
+                   and any("dot_general" in traced for traced in instruction.traced))
 
     once, gathered = reductions(None), reductions(Loop(3, layers=(1, 3), gathered=True))
     sharded = reductions(Loop(3, layers=(1, 3)))
