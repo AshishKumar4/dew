@@ -77,7 +77,7 @@ from dew.data.pipeline import Dataset, ObjectiveData
 from dew.data.plan import PLAN_VERSIONS, SCHEDULE, PlanOrderChanged, read_by
 from dew.distributed.placement import MeshSpec
 from dew.interop.weights import AUTO
-from dew.lora import AdapterRecord, LoRA
+from dew.lora import AdapterRecord, LoRA, rewrapped
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.kernels import generation
 from dew.nn.numerics import Numerics
@@ -95,7 +95,6 @@ from dew.registry import (
     objectives,
     parameters,
     record_argument,
-    rewrapped,
     to_record,
 )
 from dew.scores import Summary
@@ -2146,11 +2145,12 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
         shapes = thaw(jax.eval_shape(functools.partial(initialized, each), jax.random.key(0)))
         return set(flatten_dict(dict(shapes.get("params", {}))))
 
-    # The sites the loop alone declares on the base (an exit gate, the messages' merges), which an adapter
-    # may target as any projection: its targets there leave with them (train 1654's review), refused where
-    # none is left to train.
-    loop_sites = (declared(rewrapped(start.model, kept=lambda _: None))
-                  - declared(rewrapped(start.model, lambda base: base.with_loop(None), lambda _: None)))
+    # The sites the loop alone declares on the base (an exit gate, the messages' merges), by their paths in
+    # the store, as an adapter's record names its targets' (`params/early_exit_gate`): its targets there
+    # leave with them (#5449's confirm pass), refused where none is left to train.
+    loop_sites = {("params", *path) for path in (
+        declared(rewrapped(start.model, kept=lambda _: None))
+        - declared(rewrapped(start.model, lambda base: base.with_loop(None), lambda _: None)))}
 
     def surviving(record):
         if not isinstance(record, AdapterRecord):

@@ -123,7 +123,7 @@ from dew.quantization import (
     decoded_frozen_fp8,
     measured_fp8_sites,
 )
-from dew.registry import Wrapper, rebuilt, rewrapped, wrapper_layers
+from dew.registry import Wrapper, rebuilt, wrapper_layers
 
 PEFT_CONFIG = "adapter_config.json"
 PEFT_WEIGHTS = "adapter_model.safetensors"
@@ -1859,5 +1859,22 @@ def unadapted(model: nn.Module) -> nn.Module:
     return rewrapped(model, kept=lambda record: None if isinstance(record, AdapterRecord) else record)
 
 
+def rewrapped(model: nn.Module, changed: Callable[[nn.Module], nn.Module] = lambda base: base,
+              kept: Callable[[Wrapper], Wrapper | None] = lambda record: record) -> nn.Module:
+    """`model`'s base (the class its wrappers wrap, `registry.wrapper_layers`) with `changed` made to it,
+    each of its wrappers' records as `kept` gives it (None leaves that wrapper off) applied over that base
+    again, the innermost first, as a recorded run's model is built (`ModelConfig.build`): a wrapper reads
+    the base it was applied to (an adapter its targets' sites, `_View`), so a base that changes is wrapped
+    anew. A model no wrapper wraps is `changed(model)`."""
+    base, layers = wrapper_layers(type(model))
+    if not layers:
+        return changed(model)
+    wrapped = changed(rebuilt(base, model))
+    for layer in reversed(layers):
+        if (record := kept(layer._dew_wrapper())) is not None:
+            wrapped = record.apply(wrapped)
+    return wrapped
+
+
 __all__ = ["Adapter", "AdapterRecord", "AdapterSet", "LoRA", "Target", "adapter_names",
-           "unadapted"]
+           "rewrapped", "unadapted"]

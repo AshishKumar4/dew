@@ -809,7 +809,7 @@ def test_a_removed_loops_own_modules_leave_its_adapter_and_its_other_targets_sta
             trainer={"checkpoint_final": True})
     loaded = Pretrained.load(str(tmp_path / "runs" / "gated"))
     adapted = loaded.adapt(LoRA(rank=2, modules=("q_proj", "early_exit_gate")), key=0)
-    assert adapted.adapter is not None and ("early_exit_gate",) in adapted.adapter.targets
+    assert adapted.adapter is not None and ("params", "early_exit_gate") in adapted.adapter.targets
     unlooped = _unlooped(adapted)
     assert unlooped.model.loop is None and unlooped.adapter is not None
     targets = sorted(unlooped.adapter.targets)
