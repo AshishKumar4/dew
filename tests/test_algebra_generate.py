@@ -84,11 +84,31 @@ def _assert_tangent_on_par(name: str, form: generate.TangentForm, policy: str) -
     arithmetic where the declaration states it (`TangentForm.baseline`), on the declaration's draws and each
     of its families, as its admission judged it."""
     for case in form.cases.operands:
+        wide = any(jnp.dtype(primal.dtype) == jnp.float64 for primal in case)
         # A float64 case typed, and held, with 64-bit values on, as its generation chose it.
-        with jax.enable_x64(new_val=any(jnp.dtype(primal.dtype) == jnp.float64 for primal in case)):
+        with jax.enable_x64(new_val=wide):
             primals = tuple(jax.ShapeDtypeStruct((2 * primal.shape[0], *primal.shape[1:]), primal.dtype)
                             for primal in case)
-            _assert_tangent_case_on_par(name.rsplit(".", 1)[1], form, policy, primals)
+            if wide:
+                _assert_tangent_case_in_range(name, form, policy, primals)
+            else:
+                _assert_tangent_case_on_par(name.rsplit(".", 1)[1], form, policy, primals)
+
+
+def _assert_tangent_case_in_range(name: str, form: generate.TangentForm, policy: str, primals: tuple) -> None:
+    """A float64 case's generated form, run through its binder at `primals`: finite, and no normal float
+    flushed to zero, wherever its float64 truth is a normal float (`_TangentCase.strict`), on its
+    declaration's draws, families and range holds, as its generation held it. Check 1 judges no float64
+    form: its truth is of its own precision."""
+    held = generate._TangentCase.of(name, form, primals, {})
+    count = len(primals)
+
+    def tangent(*found):
+        return tangents.tangent(name.rsplit(".", 1)[1], form.layout, found[:count], found[count:2 * count],
+                                found[2 * count], chosen=policy)
+
+    with generate._generating(policy, tangents.TARGET):
+        assert held.strict(tangent), f"{name} ({policy}): not in range where its float64 truth is"
 
 
 def _baseline_of(baseline, count: int, *found):

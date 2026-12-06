@@ -3,7 +3,7 @@
 Declarations: dew.algebra.tangent_cases.compensated_sum, dew.algebra.tangent_cases.compensated_pair_sum,
   dew.algebra.tangent_cases.largest_peak, dew.algebra.tangent_cases.exp, dew.algebra.tangent_cases.exp2,
   dew.algebra.tangent_cases.softplus, dew.algebra.tangent_cases.logistic,
-  dew.algebra.tangent_cases.gelu_exact.
+  dew.algebra.tangent_cases.gelu_exact, dew.algebra.tangent_cases.squash.
 Rule sets: identities, contracted, stable, linear, reuse, joined.
 egglog 14.0.0.post2; measured on cpu.
 
@@ -144,6 +144,14 @@ def _gelu_exact_0(x1, x2, x3):
     return (v33,)
 
 
+def _squash_0(x1, x2, x3):
+    v4 = lax.abs_p.bind(x1)
+    v5 = _generated.bound(lax.add_p, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype), v4)
+    v6 = _generated.bound(lax.div_p, x2, v5)
+    v7 = _generated.bound(lax.div_p, v6, v5)
+    return (v7,)
+
+
 _compensated_pair_sum_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (*('float32',) * 5,)):
         _compensated_pair_sum_0,
@@ -227,6 +235,10 @@ _logistic_forms = _generated.Forms(single=True, cases={
         _logistic_0,
     ('accurate', 'sm90', (*('float32[1]',) * 3,)):
         _logistic_1,
+    ('default', 'sm90', (*('float64[1]',) * 3,)):
+        _logistic_0,
+    ('accurate', 'sm90', (*('float64[1]',) * 3,)):
+        _logistic_1,
 }, shaped=False)
 
 
@@ -246,3 +258,20 @@ _softplus_forms = _generated.Forms(single=True, cases={
 def softplus(*operands, policy: str = 'default', target: str = 'sm90'):
     """softplus's generated form for `policy` and `target` at its operands' case."""
     return _generated.call(_softplus_forms, operands, policy, target)
+
+
+_squash_forms = _generated.Forms(single=True, cases={
+    ('default', 'sm90', (*('float32[1]',) * 3,)):
+        _squash_0,
+    ('accurate', 'sm90', (*('float32[1]',) * 3,)):
+        _squash_0,
+    ('default', 'sm90', (*('float64[1]',) * 3,)):
+        _squash_0,
+    ('accurate', 'sm90', (*('float64[1]',) * 3,)):
+        _squash_0,
+}, shaped=False)
+
+
+def squash(*operands, policy: str = 'default', target: str = 'sm90'):
+    """squash's generated form for `policy` and `target` at its operands' case."""
+    return _generated.call(_squash_forms, operands, policy, target)
