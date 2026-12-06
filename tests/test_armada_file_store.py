@@ -1,6 +1,7 @@
 """The CI store on a shared filesystem (tools/armada/r2.py): the Worker's contract over files, and
 the compare-and-swap records.py's epochs rest on, under writers racing in separate processes."""
 
+import errno
 import json
 import multiprocessing
 import os
@@ -32,6 +33,23 @@ def test_a_file_url_opens_the_filesystem_store_and_it_answers_as_the_worker_does
     with pytest.raises(ValueError):
         store.put("records/../x", b"escape")
     assert store.get("x") is None
+
+
+def test_a_baseline_listing_never_returns_the_readable_part_of_an_unreadable_prefix(tmp_path, monkeypatch):
+    store = FileStore(tmp_path)
+    store.put("baseline/visible", b"ok")
+    store.put("baseline/nested/cell", b"required")
+    assert list(store.keys("absent/")) == []
+    scan = os.scandir
+
+    def failed(path):
+        if Path(path) == tmp_path / "baseline/nested":
+            raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", failed)
+    with pytest.raises(r2.Unavailable):
+        list(store.keys("baseline/"))
 
 
 def test_a_conditional_write_holds_only_on_its_etag_and_a_late_or_replayed_one_never_lands(tmp_path):

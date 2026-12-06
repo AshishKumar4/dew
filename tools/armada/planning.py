@@ -829,8 +829,7 @@ def stale_cost(name: str, group: str, reading: "Reading") -> float:
     `members`), each its recorded cost; a file the record does not name, nothing."""
     reading.cut(name, 1)
     own = ci.run_keys.own_tests(name, (reading.durations or {}).get(name, {}))
-    evenly = ci.prepares.prepared_group(group, ci.VARIED)
-    nodes = ci.run_keys.members(name, cut, reading, evenly=evenly) if (cut := ci.cut_of(group)) else list(own)
+    nodes = ci.run_keys.members(name, cut, reading) if (cut := ci.cut_of(group)) else own
     return sum(own.get(node, 0.0) for node in nodes)
 
 
@@ -850,14 +849,17 @@ def afforded(python: str, tests: list[str], group: str, kept: Mapping[str, tuple
     run (`grading.STALE`), which the queue runs again as a row of its own, neither a red of its tests nor
     flaky (row 4468: 163 of a kept task's 165 rows ran out its deadline one after
     another)."""
+    if ci.prepares.prepared_group(group, ci.VARIED):
+        separate = "a dry prepare runs with its own resources"
+    elif ci.sited(group):
+        separate = "a check-1 site's judge runs only beside its maps"
+    else:
+        separate = None
+    if separate is not None:
+        return ([name for name in tests if name not in kept],
+                [ci.stale_row(python, name, group, ci.KEPT_UNFOUND + separate) for name in tests if name in kept])
     fitting, stale_rows, reading = [], [], ci.run_keys.Reading()
     for name in tests:
-        # A check-1 site's kept row not found is never run here, where its judge would read no maps' draws:
-        # said stale, the queue runs its site again whole (review of the train CI's site split).
-        if name in kept and ci.sited(group):
-            stale_rows.append(ci.stale_row(
-                python, name, group, f"{ci.KEPT_UNFOUND}a check-1 site's judge runs only beside its maps"))
-            continue
         cost = ci.stale_cost(name, group, reading)
         if name in kept and cost > left:
             stale_rows.append(ci.stale_row(python, name, group,

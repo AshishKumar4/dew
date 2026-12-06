@@ -7,6 +7,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- CI leaves a GPU prepare ungraded when its baseline storage cannot be listed. A prepare whose cached
+  result disappears is scheduled again on its own, without losing other rows in the task.
+
 - Editing documentation strings in CI's Python tools no longer invalidates every test result.
   Changing an executable constant still triggers a cold plan.
 
