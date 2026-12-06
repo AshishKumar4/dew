@@ -774,8 +774,6 @@ def _check_ternary_weight_product_contract(edge: str) -> None:
     (dx,) = normal_draw(8550, (64, depth), scale=EDGES[edge])
     (cotangent,) = normal_draw(8551, (64, 64))
 
-    from dew.nn.sharding import automatic_axes
-
     def product(rows):
         choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(grouped_matmul="mosaic")
         with choose:
@@ -1345,8 +1343,6 @@ def test_an_fp8_codes_product_holds_every_order():
     (dx,) = normal_draw(8553, (64, 256), scale=1.0)
     (cotangent,) = normal_draw(8554, (64, 128))
 
-    from dew.nn.sharding import automatic_axes
-
     def product(rows):
         choose = contextlib.nullcontext() if automatic_axes() else generation.chosen(grouped_matmul="mosaic")
         with choose:
@@ -1370,7 +1366,6 @@ def test_a_window_product_holds_every_order(edge):
     template's route, and grouped on XLA's (`xla_products.decoded_dot`'s ragged dot and its declared
     transpose; its frozen weights take no tangent)."""
     from dew.nn.kernels import formats
-    from dew.nn.sharding import automatic_axes
 
     depth = 256
     weights = normal_draw(5387, (depth, 64), scale=0.02)[0].astype(jnp.bfloat16)
