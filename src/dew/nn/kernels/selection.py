@@ -337,7 +337,9 @@ def _decided[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ..
         old = None if insisted is not None else _old_route(op, case, reported=reported)
         if old is not None:
             return (*old, None)
-        preferred = insisted or _preferred(op, case)
+        if insisted is None and (stated := _stated(op, case)) is None:
+            return _ordered(op, case)
+        preferred = insisted or stated
         first = op.kernel(preferred)
         # An insisted kernel hands a call a handoff turns down first, to the op's next kernels in turn; a
         # generic one to the next generic ones.
@@ -386,11 +388,41 @@ def _old_route[C](op: Op[C], case: C, *, reported: bool = True
 
 
 def _preferred[C](op: Op[C], case: C) -> str:
-    """The kernel `op` prefers for `case`: its measured preference where it states one for the case (its
-    `preferred` naming a kernel, not None); else the first non-generic kernel that takes it, else the first
-    of them, whose refusal the route then names."""
-    stated = None if op.preferred is None else op.preferred(case)
-    if stated is not None:
+    """The kernel `op` prefers for `case`: its measured preference where it states one for the case
+    (`_stated`); else the first non-generic kernel that takes it, no kernel after it asked, else the first of
+    them, whose refusal the route then names."""
+    if (stated := _stated(op, case)) is not None:
         return stated
-    native = [kernel for kernel in op.kernels if not kernel.generic and kernel.refused(case) is None]
-    return (native or [kernel for kernel in op.kernels if not kernel.generic] or list(op.kernels))[0].name
+    natives = [kernel for kernel in op.kernels if not kernel.generic]
+    taking = next((kernel for kernel in natives if kernel.refused(case) is None), None)
+    return (taking or (natives or list(op.kernels))[0]).name
+
+
+def _stated[C](op: Op[C], case: C) -> str | None:
+    """The kernel `op`'s own rule names for `case` (`Op.preferred`), None where it names none or has none."""
+    return None if op.preferred is None else op.preferred(case)
+
+
+def _ordered[C](op: Op[C], case: C) -> tuple[Kernel[C], str, Refusal | None, None]:
+    """`_decided`'s choice where neither the call nor the op names a kernel: one pass in the op's order, each
+    kernel's requirements evaluated once, up to its first refusal (`Kernel.refused`), its non-generic kernels
+    first. The first taking the call is both preferred and run; where none does, the first of them (else the
+    op's first kernel) is preferred, its refusal the route's, and the first generic kernel taking the call
+    runs. A requirement may derive a launch's plan, so no kernel past the one taking the call is asked, and
+    the one taking it is asked once (row 15605: an ordinary grouped GEMM's Triton and CUTLASS requirements
+    evaluated where Mosaic GPU's took it, and the winner's twice)."""
+    natives = [kernel for kernel in op.kernels if not kernel.generic]
+    refusal = None
+    for kernel in natives:
+        if (found := kernel.refused(case)) is None:
+            return kernel, kernel.name, None, None
+        refusal = refusal or found
+    preferred = (natives or list(op.kernels))[0]
+    for kernel in op.kernels:
+        if not kernel.generic:
+            continue
+        if (found := kernel.refused(case)) is None:
+            return kernel, preferred.name, refusal, None
+        if kernel is preferred:
+            refusal = found
+    raise ValueError(f"no {op.choice} kernel takes this call ({refusal})")

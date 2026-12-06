@@ -49,3 +49,36 @@ def test_an_ops_bound_call_is_stated_by_its_choice_whatever_its_declared_cells_h
         bound, plain = op.bound(doubled), grouped_matmul.GROUPED.bound(doubled)
     assert bound is not doubled
     assert stated(bound, "an op's bound call") == stated(plain, "its op's own bound call")
+
+
+def test_a_selector_asks_each_kernel_once_and_none_past_the_one_taking_the_call():
+    """An op that names no preference runs its first kernel taking a call, its native kernels first, each
+    kernel's requirements asked once and none past the one taking it (`selection.decided`): a requirement
+    may derive a launch's plan, and the selector asked every native kernel to name the one it preferred, then
+    that one again to run it (row 15605: an ordinary grouped GEMM's Triton and CUTLASS requirements derived
+    where Mosaic GPU's took it). Where no native kernel takes the call, the first of them is the one
+    preferred, its refusal the route's, and the generic kernel runs, each kernel asked once."""
+    import collections
+
+    from dew.nn.kernels import selection
+
+    asked: collections.Counter[str] = collections.Counter()
+
+    def kernel(name: str, generic: bool = False) -> selection.Kernel:
+        def holds(case: frozenset) -> bool:
+            asked[name] += 1
+            return name in case
+
+        return selection.Kernel(name, (selection.Requirement(f"{name} takes it", holds,
+                                                             row=generation.INHERENT),), generic=generic)
+
+    op = selection.Op(generation.Choice("grouped_matmul"), (kernel("first"), kernel("second"),
+                                                            kernel("third"), kernel("portable", generic=True)))
+    taken = selection.decided(op, frozenset({"second", "third", "portable"}))
+    assert (taken.kernel, taken.preferred, taken.refusal) == ("second", "second", None)
+    assert asked == {"first": 1, "second": 1}
+    asked.clear()
+    generic = selection.decided(op, frozenset({"portable"}))
+    assert (generic.kernel, generic.preferred) == ("portable", "first")
+    assert generic.refusal is not None and generic.refusal.code == "first takes it"
+    assert asked == {"first": 1, "second": 1, "third": 1, "portable": 1}
