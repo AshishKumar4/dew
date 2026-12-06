@@ -35,7 +35,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import tyro
-from optax.contrib import _muon
 
 from dew._moments import bf16_moments, int8_moments, scale_by_adam
 from dew._records import share
@@ -59,6 +58,7 @@ from dew.newton_schulz import (
     Preconditioning,
     as_matrices,
     dot_algorithm,
+    fans,
     headed,
     muon_leaf,
     newton_schulz_flops,
@@ -383,12 +383,14 @@ def _coefficients(ns_coeffs, ns_steps: int) -> jax.Array:
 def _scale_by_shape(consistent_rms: float | None, per_head: Mapping[str, int] | None = None
                     ) -> optax.GradientTransformation:
     """optax.contrib's shape scaling of Muon's update (`scale_by_shape`'s, by its own scalings, which optax
-    0.2.8 does not export), each matrix's fans its dimension numbers', a head's matrix's its own where
-    `per_head` names its width (`head_widths`): Jordan's width transfer, or Moonlight's consistent RMS where
-    `consistent_rms` is given."""
+    0.2.8 does not export), each matrix's fans its dimension numbers' (`fans`), a head's matrix's its own
+    where `per_head` names its width (`head_widths`): Jordan's width transfer, `sqrt(max(1, out / in))`, or
+    Moonlight's consistent RMS where `consistent_rms` is given, `sqrt(max(in, out)) * consistent_rms`."""
     def by_shape(update, numbers):
-        return (_muon._scale_update_for_width_transfer(update, numbers) if consistent_rms is None
-                else _muon._scale_update_for_consistent_rms(update, numbers, consistent_rms))
+        fan_in, fan_out = fans(update, numbers)
+        if consistent_rms is None:
+            return jnp.sqrt(jnp.maximum(1, fan_out / fan_in)) * update
+        return jnp.sqrt(jnp.maximum(fan_in, fan_out)) * consistent_rms * update
 
     def scaled(update, numbers, width):
         if width is None:
