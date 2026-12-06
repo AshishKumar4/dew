@@ -132,7 +132,7 @@ def balanced(tiles: int, steps: int, programs: int, traffic: Traffic, *, handoff
     if waves == 0 or tail == 0 or steps == 0:
         return None
     iterations = tail * steps
-    rows, columns, _ = _lines(waves, tiles, programs, traffic)
+    distinct = tuple(count for _, _, count in _lines(waves * programs, tiles, traffic.grid, traffic.band))
     drift = _drift(waves, steps, programs, traffic) if scoped else 0.0
 
     def shared(candidate: Tail) -> float:
@@ -142,7 +142,7 @@ def balanced(tiles: int, steps: int, programs: int, traffic: Traffic, *, handoff
     # The cheapest, the first of equal prices (stream-K's), each priced once.
     price, _, partitions = min((shared(Tail(waves, iterations, partitions, steps)), at, partitions)
                                for at, partitions in enumerate(_partitions(tail, steps, programs)))
-    return (Tail(waves, iterations, partitions, steps) if price < _walked(steps, rows, columns, traffic)
+    return (Tail(waves, iterations, partitions, steps) if price < _walked(steps, tail, distinct, traffic)
             else None)
 
 
@@ -192,27 +192,27 @@ def snaked(index: np.ndarray, shape: tuple[int, int], minor_dim: int,
     return (minor, major) if minor_dim == 0 else (major, minor)
 
 
-def _walked(steps: int, rows: np.ndarray, columns: np.ndarray, traffic: Traffic) -> float:
-    """The seconds the tail's tiles (at `rows`, `columns`) take walked together: each of their `steps`
-    reading every distinct row's and column's block once, its MMA step or those bytes, whichever longer."""
-    read = len(np.unique(rows)) * traffic.row_bytes + len(np.unique(columns)) * traffic.column_bytes
-    return steps * max(traffic.issued(len(rows)), read / traffic.bandwidth)
+def _walked(steps: int, tiles: int, distinct: tuple[int, int], traffic: Traffic) -> float:
+    """The seconds the tail's `tiles` take walked together: each of their `steps` reading every distinct
+    row's and column's block once (`distinct`, their counts, `_lines`), its MMA step or those bytes,
+    whichever longer."""
+    read = distinct[0] * traffic.row_bytes + distinct[1] * traffic.column_bytes
+    return steps * max(traffic.issued(tiles), read / traffic.bandwidth)
 
 
 @functools.lru_cache(maxsize=4096)
-def _lines(waves: int, tiles: int, programs: int, traffic: Traffic) -> tuple:
-    """A tail's geometry, which its every partition shares (`_partitions`), built once (row 15495): its
-    tiles' rows and columns in the snake (`snaked`, the last `tiles` mod `programs` of `tiles` past `waves`
-    whole waves), and for each of its lines' axes (a tile row's, a tile column's) its tiles in line order
-    and each one's line's rank in that order (a column, to sort each step's turns by), beside the bytes of
-    a block of that line (`_rounds`). Read only: its arrays are each caller's alike."""
-    rows, columns = snaked(np.arange(waves * programs, tiles), traffic.grid, 1, traffic.band)
+def _lines(first: int, last: int, grid: tuple[int, int], band: int) -> tuple:
+    """A tail's geometry, which its every partition and its walk share (`_partitions`, `_walked`), built once
+    (row 15495) from what it depends on alone, the snake's tiles `first` to `last` on `grid` at `band`
+    (`snaked`): for each of its lines' axes (a tile row's, a tile column's) its tiles in line order, each
+    one's line's rank in that order (a column, to sort each step's turns by, `_rounds`) and its distinct
+    lines' count. Read only: its arrays are each caller's alike."""
     ordered = []
-    for lines, size in ((rows, traffic.row_bytes), (columns, traffic.column_bytes)):
-        line = np.unique(lines, return_inverse=True)[1]
+    for lines in snaked(np.arange(first, last), grid, 1, band):
+        distinct, line = np.unique(lines, return_inverse=True)
         order = np.argsort(line, kind="stable")
-        ordered.append((order, line[order][:, None], size))
-    return rows, columns, tuple(ordered)
+        ordered.append((order, line[order][:, None], len(distinct)))
+    return tuple(ordered)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -237,7 +237,8 @@ def _rounds(tail: Tail, tiles: int, programs: int, traffic: Traffic) -> float:
     window = 0 if traffic.l2_bytes is None else traffic.l2_bytes // asked
     rounds = int(turn.max()) + 1
     missed = np.zeros(rounds)
-    for order, grouped, size in _lines(tail.waves, tiles, programs, traffic)[2]:
+    lines = _lines(tail.waves * programs, tiles, traffic.grid, traffic.band)
+    for (order, grouped, _), size in zip(lines, (traffic.row_bytes, traffic.column_bytes), strict=True):
         # Each step's column of turns sorted by line, then turn.
         read = np.sort(grouped * rounds + turns[order], axis=0) - grouped * rounds
         # A block's first read misses (a line's first in each column), and one after a gap longer than the

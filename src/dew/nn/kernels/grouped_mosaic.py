@@ -123,9 +123,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         ran 1.32-2.37x (M-FS-36, row 5271)."""
         return self._tail(ba, config, generation.gpu_target() if target is None else target)[1] is not None
 
-    def _tail(self, ba, config: tiling.Tiles, target) -> tuple[int | None, object]:
-        """A consumer thread's registers at `config` and its balanced `Tail` plan (or None)."""
-        ran, tile = self._ran(ba, config, target)
+    def _tail(self, ba, config: tiling.Tiles, target,
+              planned: tuple | None = None) -> tuple[int | None, object]:
+        """A consumer thread's registers at `config` and its balanced `Tail` plan (or None); `planned`, the
+        call as `config` runs it where its caller holds it (`_ran`)."""
+        ran, tile = self._ran(ba, config, target) if planned is None else planned
         plan = None if config.splits > 1 or config.swapped else self._tail_plan(ba, ran, tile, target)
         if plan is not None:
             merging = self._registers(ran, tile, merging=True, target=target)
@@ -711,16 +713,19 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         if not candidate(ran, tile, target):
             return False
         family = pricing.family_of(tile, ran.arguments['tokens'].dtype, target)
-        registers, plan = self._tail(ba, config, target)
+        registers, plan = self._tail(ba, config, target, (ran, tile))
         launched = self._launch(ran, tile, target, registers=registers, tailed=plan is not None)
         launch = dataclasses.replace(launched, floor=tile.stages, most=tile.stages)
         return resources.plan([launch], family, target, programs=tile.programs) is not None
 
     def _stated(self, ba, config: tiling.Tiles, target) -> dict:
-        """The register model and planned balanced tail (`Tail` or False) a launch states its mainloop."""
-        registers, plan = self._tail(ba, config, target)
-        return {'registers': registers, 'balanced': False if plan is None else plan,
-                'shared': None if registers is None else self.staged_bytes(ba, config, target)}
+        """The register model and planned balanced tail (`Tail` or False) a launch states its mainloop, and
+        its shared bytes at that tail: one plan (`_tail`) of the call as it runs (`_ran`)."""
+        ran = self._ran(ba, config, target)
+        registers, plan = self._tail(ba, config, target, ran)
+        shared = (None if registers is None
+                  else self.staged_bytes(ba, config, target, planned=ran, tailed=plan is not None))
+        return {'registers': registers, 'balanced': False if plan is None else plan, 'shared': shared}
 
     def launch_of(self, ba, config: tiling.Tiles, target=None) -> resources.Launch:
         """The launch the planner sizes at `config`'s shape (`resources.plan`): its allocations at a ring
@@ -731,7 +736,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         target = generation.gpu_target() if target is None else target
         ran, tile = self._ran(ba, config, target)
         # Its registers and its balanced tail one plan's (`_tail`), as its kernel states them (`_stated`).
-        registers, plan = self._tail(ba, config, target)
+        registers, plan = self._tail(ba, config, target, (ran, tile))
         return self._launch(ran, tile, target, registers=registers, tailed=plan is not None)
 
     def _launch(self, ba, config: tiling.Tiles, target, *, registers: int | None,
@@ -992,19 +997,23 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         return hooks_lower(ba, dtype, target)
 
-    def staged_bytes(self, ba, config: tiling.Tiles, target) -> int:
+    def staged_bytes(self, ba, config: tiling.Tiles, target, *, planned: tuple | None = None,
+                     tailed: bool | None = None) -> int:
         # The kernel's own allocations at `config` (`allocations.Allocations`), counted as Mosaic's resource
         # estimate counts them (`resources.shared_bytes`): its streams' stages, its side operands' staging,
         # its outputs' staging as its family stages them, and every barrier (at a block's edge, a Hopper
         # tile's barriers alone took it 128 bytes past). A scoped walk and the output staged after it
-        # reuse shared memory; persistent rings and output staging remain live together.
+        # reuse shared memory; persistent rings and output staging remain live together. `planned` and
+        # `tailed`, the call as it runs (`_ran`) and its balanced tail where its caller's plan holds them
+        # (`_stated`).
         from .templates import resources
         from .templates.gemm import pricing
 
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-        ran, tile = self._ran(ba, config, target)
+        ran, tile = self._ran(ba, config, target) if planned is None else planned
         ran_family = pricing.family_of(tile, ran.arguments['tokens'].dtype, target)
-        steps = self._steps(ran, tile, ran_family, tailed=self.balanced(ba, config, target))
+        tailed = self.balanced(ba, config, target) if tailed is None else tailed
+        steps = self._steps(ran, tile, ran_family, tailed=tailed)
         scope = self._scope(ran, tile, ran_family, steps, target)
         return resources.shared_bytes(family, scope(config.stages))
 

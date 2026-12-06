@@ -50,7 +50,7 @@ from .grouped_cells import (
     timings,
 )
 from .grouped_cutlass import CutlassGmm, CutlassTgmm
-from .grouped_launch import _GroupedLaunch, walked_rows
+from .grouped_launch import _GroupedLaunch, tgmm_gather, walked_rows
 from .grouped_mosaic import MosaicGmm, MosaicTgmm, _Mosaic
 from .grouped_triton import Gmm, Tgmm
 from .templates import base
@@ -549,10 +549,8 @@ def tgmm_call(tokens, cotangent, sizes, prologue_operands: tuple = (), gather: t
     (`gemm.gemm_t`); `promoted` and `dense` as `gmm_call`'s; `gather`, a table for either operand
     (`(tokens_table, cotangent_table)`, int32 `[rows]` or None), that operand's rows at its entries
     (`gmm_call`'s `gather`: a mixture of experts' tokens and a scattered product's cotangent, read where
-    they lie), Mosaic GPU's launch's alone; an empty pair of them none (`mosaic_gpu.tgmm_gather`), so the
-    call routes, keys and binds as one with none."""
-    from .templates.gemm.mosaic_gpu import tgmm_gather
-
+    they lie), Mosaic GPU's launch's alone; an empty pair of them none (`tgmm_gather`), so the call routes,
+    keys and binds as one with none."""
     gather = tgmm_gather(gather)
     arguments = (tokens, cotangent, sizes, tuple(prologue_operands), *(() if gather is None else (gather,)))
     options = {'out_dtype': jnp.dtype(out_dtype).name, 'hooks': hooks, 'interpret': interpret,

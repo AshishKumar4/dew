@@ -80,6 +80,18 @@ def walked_rows(arguments, *, gradient: bool) -> int:
     return (arguments[7] if len(arguments) > 7 and arguments[7] is not None else arguments[0]).shape[0]
 
 
+def tgmm_gather(gather: tuple | None) -> tuple | None:
+    """A kernel gradient's `gather` as every reader of its call takes it (its op, `grouped_matmul.tgmm_call`;
+    its launch's binding, `_GroupedLaunch.bind`; its kernel, `mosaic_gpu.tgmm`): its pair of tables, or None
+    where it has no table for either operand, an empty pair of them gathering no rows (row 15607)."""
+    if gather is None:
+        return None
+    if len(gather) != 2:
+        raise ValueError(f"a kernel gradient's gather is a table or None for each of its two operands, not "
+                         f"{len(gather)} of them")
+    return None if all(table is None for table in gather) else tuple(gather)
+
+
 class _GroupedLaunch[Config: Hashable](base.Template[Config]):
     """A grouped launch: its config the one it derives (`base.Template.derived`), its group sizes drawn as a
     step routes them."""
@@ -92,11 +104,9 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
 
     def bind(self, *args, **kwargs):
         """tokamax's binding, its hooks stating the dtypes a kernel traces them at (`_hooks_stated`), a kernel
-        gradient's empty pair of tables none (`mosaic_gpu.tgmm_gather`), and the sums a call leaves to its
-        launch (`exact_sums` None, `grouped_matmul.gmm_call`) its launch's (`sums_exactly`), so every bound
-        launch keys, derives and runs one statement of them."""
-        from .templates.gemm.mosaic_gpu import tgmm_gather
-
+        gradient's empty pair of tables none (`tgmm_gather`), and the sums a call leaves to its launch
+        (`exact_sums` None, `grouped_matmul.gmm_call`) its launch's (`sums_exactly`), so every bound launch
+        keys, derives and runs one statement of them."""
         ba = self._hooks_stated(super().bind(*args, **kwargs))
         if isinstance(ba.arguments.get('gather'), tuple) and tgmm_gather(ba.arguments['gather']) is None:
             ba = type(ba)(ba.op, {**ba.arguments, 'gather': None})

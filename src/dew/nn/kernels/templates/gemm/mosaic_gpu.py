@@ -56,7 +56,7 @@ from jax import lax, numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, grouped_launch, tuning
 from dew.nn.kernels.templates import axes, bodies, mosaic, outputs, rings, stores, swizzling, tail as tail_of
 from dew.nn.kernels.templates.gemm import (
     no_depth,
@@ -1783,7 +1783,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
                          f"scales an exact {SCALE_DEPTH}-row step, not {tiles}")
     if prologue is not None and not family.issues_in_consumers:
         raise ValueError(f"a kernel gradient's prologue requires consumer-issued products, not {tiles}'s")
-    gather = tgmm_gather(gather)
+    gather = grouped_launch.tgmm_gather(gather)
     tables = (None, None) if gather is None else gather
     _tgmm_tables_refused(tables, tiles, family, dense=dense, k_major=k_major,
                          step_scaled=step_scales is not None)
@@ -1893,18 +1893,6 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
                     exact_sums=exact_sums, gather=gather, whole_steps=dense, registers=registers,
                     shared=shared, runs=tiles.splits)
     return partials.reshape(g, tiles.splits, m, n).sum(axis=1).astype(out_dtype)
-
-
-def tgmm_gather(gather: tuple | None) -> tuple | None:
-    """`tgmm`'s `gather` as every reader of a kernel gradient's call takes it (`tgmm`'s own, and its launch's
-    binding, `grouped_launch._GroupedLaunch.bind`): its pair of tables, or None where it has no table for
-    either operand, an empty pair of them gathering no rows (row 15607)."""
-    if gather is None:
-        return None
-    if len(gather) != 2:
-        raise ValueError(f"a kernel gradient's gather is a table or None for each of its two operands, not "
-                         f"{len(gather)} of them")
-    return None if all(table is None for table in gather) else tuple(gather)
 
 
 def tgmm_row_multiple(tiles: Tiles, family: mosaic.Family, *, unstaged: bool, interpret: bool) -> int:
