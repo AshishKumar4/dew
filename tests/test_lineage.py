@@ -65,15 +65,17 @@ def renamed(tmp_path: Path, wrapper_fields: dict | None = None, **text_fields) -
     return directory
 
 
-def verified(tmp_path: Path, monkeypatch, release: Path) -> None:
-    """A lineage file holding `release` as Qwen 3.5's code under a new name, the process's."""
+def verified(tmp_path: Path, monkeypatch, release: Path, code: dict[str, Path] | None = None) -> None:
+    """A lineage file holding `release` as Qwen 3.5's code under a new name, the process's, its own code's
+    modules `code` where it runs code of its own (`Lineage.code`)."""
     config = json.loads((release / "config.json").read_text())
     entry = {"model_type": "qwen9_test", "text_model_type": "qwen9_test_text", "candidate": "qwen3_5",
              "candidate_text": "qwen3_5_text", "transformers": "a commit", "evidence": "a digest",
              "structure": _lineage.structure(config),
              "text_structure": _lineage.structure(config["text_config"]),
              "configs": [_lineage.exact(config), _lineage.exact(config["text_config"])],
-             "sections": section_types(config, "qwen3_5")}
+             "sections": section_types(config, "qwen3_5"),
+             "code": [] if code is None else [_lineage.code_digest(code)]}
     path = tmp_path / "lineage.json"
     path.write_text(json.dumps({"releases": [entry]}))
     monkeypatch.setenv(_lineage.FILE, str(path))
@@ -115,6 +117,21 @@ def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_publis
                                               ("setting", {}, {"rms_norm_eps": 0.125}), ("code", code, {})):
         with pytest.raises(ValueError):
             Pretrained.load(renamed(tmp_path / name, wrapper_fields, **text_fields), dtype="float32")
+
+
+def test_a_verified_release_running_its_own_code_loads_on_that_code_alone(tmp_path, monkeypatch):
+    """A release a lineage file verified with code of its own (`auto_map`, `Lineage.code`) loads through its
+    family on that code; the release at a revision changing its code alone, its config and weights as they
+    were, is refused, nothing verified of the code it runs (train 1656's review)."""
+    release = renamed(tmp_path, {"auto_map": {"AutoConfig": "configuration_qwen9.Qwen9Config"}})
+    module = release / "configuration_qwen9.py"
+    module.write_text("from transformers import PretrainedConfig\n\n\n"
+                      "class Qwen9Config(PretrainedConfig):\n    model_type = 'qwen9_test'\n")
+    verified(tmp_path, monkeypatch, release, code={"configuration_qwen9.py": module})
+    assert Pretrained.load(release, dtype="float32").model == Pretrained.load(SOURCE, dtype="float32").model
+    module.write_text(module.read_text() + "    scale = 2.0\n")
+    with pytest.raises(ValueError):
+        Pretrained.load(release, dtype="float32")
 
 
 def test_a_lineage_candidate_computing_a_releases_logits_and_not_its_gradients_is_not_verified():

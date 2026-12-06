@@ -2402,10 +2402,9 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
     `config_root` is the snapshot the source's config was read from, which pins its own code
     (`_kept_code`): a composite's, before its weights resolve; `root` where None.
 
-    Diffusers pipelines and the explicit torchax fallback have already taken
-    their own routes; this boundary handles native decoders and media wrappers,
-    and hands an unregistered causal LM tier 3 runs (`TorchRoute`) to it.
-    `overrides` (`Pretrained.load`'s `modeling_overrides`) join the source's own.
+    Diffusers pipelines and the explicit torchax fallback have already taken their own routes; this boundary
+    handles native decoders and media wrappers, and hands an unregistered causal LM tier 3 runs
+    (`TorchRoute`) to it. `overrides` (`Pretrained.load`'s `modeling_overrides`) join the source's own.
     """
     name_or_dir, commit = source.name, source.revision
     # Before any weights resolve: a conversion's snapshot may be another commit than the config's.
@@ -2423,6 +2422,7 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
     config = _native_config(config, overrides)
     # A bundle's folders' configs beside its own, which its media read (`DecoderFamily.wrapper_folders`).
     config = _with_folders(config, configured, root)
+    sources.verified_lineage_code(config, configured, config_root)
     family = config.get("model_type")
     if routed is None:
         listed = tensors

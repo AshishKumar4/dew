@@ -84,6 +84,20 @@ def _release(repo: str, revision: str) -> tuple[dict, list[str]]:
     return config, names
 
 
+def released_code(repo: str, revision: str, config: dict) -> list[str]:
+    """The digest of the code `repo`'s config names at `revision` (`auto_map`, `_lineage.code_digest`), which
+    a load of it matches (`_lineage.verified_code`); none where it names none and transformers' own class
+    runs it."""
+    from dew import _lineage
+    from dew.interop.decoder_parts import SourceCode
+    from dew.interop.sources import code_modules
+
+    auto_map = config.get("auto_map")
+    if not isinstance(auto_map, dict):
+        return []
+    return [_lineage.code_digest(code_modules(SourceCode(repo, revision, auto_map)))]
+
+
 def _stem(model_type: str) -> str:
     return model_type.removesuffix("_text")
 
@@ -213,7 +227,7 @@ def main() -> None:
                      "text_structure": _lineage.structure(text) if isinstance(text, dict) else None,
                      "configs": sorted({_lineage.exact(config),
                                         *([_lineage.exact(text)] if isinstance(text, dict) else [])}),
-                     "repos": [repo], "revision": revision}
+                     "repos": [repo], "revision": revision, "code": released_code(repo, revision, config)}
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as provisional:
                 # Every config of its types while it is verified: the probe's shrunken ones among them.
                 json.dump({"releases": [{**entry, "configs": [_lineage.ANY]}]}, provisional)
