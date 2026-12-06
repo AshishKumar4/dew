@@ -384,7 +384,8 @@ def _scale_by_shape(consistent_rms: float | None, per_head: Mapping[str, int] | 
                     ) -> optax.GradientTransformation:
     """optax.contrib's shape scaling of Muon's update (`scale_by_shape`'s, by its own scalings, which optax
     0.2.8 does not export; ported from its optax/contrib/_muon.py, Copyright 2025 DeepMind Technologies
-    Limited, Apache-2.0: https://github.com/google-deepmind/optax/blob/v0.2.8/optax/contrib/_muon.py), each
+    Limited, Apache License 2.0, licenses/optax-LICENSE:
+    https://github.com/google-deepmind/optax/blob/v0.2.8/optax/contrib/_muon.py), each
     matrix's fans its dimension numbers' (`fans`), a head's matrix's its own where `per_head` names its width
     (`head_widths`): Jordan's width transfer, `sqrt(max(1, out / in))`, or Moonlight's consistent RMS where
     `consistent_rms` is given, `sqrt(max(in, out)) * consistent_rms`."""
