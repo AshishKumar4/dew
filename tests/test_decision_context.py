@@ -359,6 +359,32 @@ def test_a_backbone_without_cross_attention_refuses_a_requests_context():
     assert isinstance(refused, ValueError) and not isinstance(answered, Exception)
 
 
+def test_a_backbones_own_context_pass_takes_no_gradient_where_only_its_cross_attention_trains():
+    """A context read through the backbone's own pass (`encode_context`'s "backbone"), in training as a
+    decision step reads it, over a source whose weights are frozen beside its cross-attention blocks
+    (`with_cross_attention`, `crosses_alone`) takes no gradient through that pass: its states' gradient
+    reaches no frozen weight. Over the source trained whole, the same states' gradient reaches its weights
+    (row 6119)."""
+    from dew.nn.cross_attention import encode_context
+    from dew.nn.inputs import CONTEXT
+
+    tokens = jnp.asarray(np.arange(16).reshape(2, 8) % 50 + 3, jnp.int32)
+    lengths = jnp.asarray([8, 5], jnp.int32)
+    for frozen in (True, False):
+        source = Pretrained.load(LLAMA, dtype="float32").with_cross_attention(
+            CrossAttention((0, 1), 32), key=0, frozen=frozen)
+        variables = dict(source.variables)
+        held = FROZEN if frozen else "params"
+
+        def states(weights, variables=variables, held=held, source=source):
+            read = encode_context(source.model, {**variables, held: weights}, tokens, lengths,
+                                  encoder="backbone", train=True)
+            return jnp.sum(read[CONTEXT])
+
+        gradient = jax.grad(states)(variables[held])
+        assert any(np.any(np.asarray(leaf) != 0) for leaf in jax.tree.leaves(gradient)) is not frozen
+
+
 @attending("reference")
 def test_a_configured_context_encoder_is_frozen_unless_trained_and_counted_as_it_runs():
     """A configured context encoder's weights are held frozen (`FROZEN`) and run forward alone, as a
