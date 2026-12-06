@@ -723,7 +723,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         its shared bytes at that tail: one plan (`_tail`) of the call as it runs (`_ran`)."""
         ran = self._ran(ba, config, target)
         registers, plan = self._tail(ba, config, target, ran)
-        shared = None if registers is None else self._staged(ba, config, target, ran, tailed=plan is not None)
+        shared = None if registers is None else self._staged_bytes(ba, config, target, ran,
+                                                                   tailed=plan is not None)
         return {'registers': registers, 'balanced': False if plan is None else plan, 'shared': shared}
 
     def launch_of(self, ba, config: tiling.Tiles, target=None) -> resources.Launch:
@@ -997,13 +998,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return hooks_lower(ba, dtype, target)
 
     def staged_bytes(self, ba, config: tiling.Tiles, target) -> int:
-        """The kernel's own shared bytes at `config` (`_staged`), at the tail of the one plan of the call as
-        it runs (`_ran`, `_tail`)."""
+        """The kernel's own shared bytes at `config` (`_staged_bytes`), at the tail of the one plan of the
+        call as it runs (`_ran`, `_tail`)."""
         ran = self._ran(ba, config, target)
         plan = self._tail(ba, config, target, ran)[1]
-        return self._staged(ba, config, target, ran, tailed=plan is not None)
+        return self._staged_bytes(ba, config, target, ran, tailed=plan is not None)
 
-    def _staged(self, ba, config: tiling.Tiles, target, planned: tuple, *, tailed: bool) -> int:
+    def _staged_bytes(self, ba, config: tiling.Tiles, target, planned: tuple, *, tailed: bool) -> int:
         # The kernel's own allocations at `config` (`allocations.Allocations`), counted as Mosaic's resource
         # estimate counts them (`resources.shared_bytes`): its streams' stages, its side operands' staging,
         # its outputs' staging as its family stages them, and every barrier (at a block's edge, a Hopper
