@@ -995,7 +995,8 @@ def counted_step(interval: Interval, run: FitRun, row_tokens: Callable[[Batch], 
     """A step's batch and results counted in `interval`, its tokens (`row_tokens`) on `run`'s clock: the
     run's step and a cooldown branch's alike (row 4125)."""
     interval.count(batch, flops, loss, finite, committed, aux, run.clock.stepped(row_tokens(device),
-                                                                                   rows_of(device)))
+                                                                                   rows_of(device)),
+                   step=run.current)
 
 
 def stages_of(source: Iterator[Batch]) -> tuple[tuple[Stage, ...], tuple[Stage, ...]]:

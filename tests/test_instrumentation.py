@@ -23,8 +23,8 @@ from recording import RecordingTracker
 from dew._cache import autotune_dir
 from dew.data.dataset import Loader
 from dew.telemetry.instrumentation import StepFlops, hlo_flops, step_flops
-from dew.training import Trainer
-from dew.training.interval import Interval
+from dew.training import Layout, Observe, Trainer, TrainerAdvanced
+from dew.training.interval import Interval, logged_scalars
 
 # Needs the eight simulated CPU devices conftest configures; the GPU lane skips it.
 pytestmark = pytest.mark.mesh
@@ -146,8 +146,8 @@ def test_a_log_its_reader_reads_late_ends_where_the_loop_saw_its_step_done():
     late = take(2, second)
     time.sleep(0.05)
     # The reader reads the first log only now, after the loop took the second.
-    _, _, done = early.read(None, None)
-    _, elapsed, _ = late.read(None, done)
+    _, _, done, _ = early.read(None, None)
+    _, elapsed, _, _ = late.read(None, done)
     assert done <= seen and elapsed >= 0.05
     # A step found done at its take notes every watched step before it, though the earlier one has not yet
     # said so, no later than itself.
@@ -155,7 +155,7 @@ def test_a_log_its_reader_reads_late_ends_where_the_loop_saw_its_step_done():
     pending = take(4, fourth)
     fifth.finished = True
     found = take(5, fifth)
-    _, _, before = pending.read(None, done)
+    _, _, before, _ = pending.read(None, done)
     assert found.done is not None and before <= found.done
     found.read(None, before)
     # A step the loop notes done after its log was read is noted for no log: nothing waits on it.
@@ -237,6 +237,90 @@ def test_fit_reports_the_wait_on_input_and_a_later_compile():
     assert min(waits[-4:]) >= 50, waits
     assert [("train/compile_s" in p) for p in ticks] == [False, False, True] + [False] * 7
     assert ticks[2]["train/compile_s"] > 0
+
+
+def accumulating(tracker, steps: int, log_every: int, **fitted):
+    """The affine run of `steps` steps, its update pooling four, logged every `log_every` into `tracker`."""
+
+    def rows():
+        rng = np.random.default_rng(0)
+        while True:
+            x = rng.normal(size=(4 * BATCH, FEATURES)).astype(np.float32)
+            yield {"x": x, "y": 2 * x[:, :2]}
+
+    make_trainer(tracker=tracker, accumulation=4,
+                 advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0))).fit(
+        Loader(lambda partition: rows(), None, batch=4 * BATCH, records=None), steps=steps,
+        log_every=log_every, **fitted)
+
+
+def test_an_accumulating_runs_logs_rate_only_whole_windows_and_hold_no_step_counters():
+    """A run whose update pools four steps, logged every three: its log at step 3, which closed no update,
+    reports its counts and no rates; its last, whose own step commits, rates (row 15749: every log rated its
+    own steps, a commit's seconds on one and microseconds on the next). Logged once in forty steps, it
+    holds no counters of each step on the devices: the arrays alive grow by no step's."""
+    tracker = RecordingTracker()
+    accumulating(tracker, 12, 3)
+    # The run's goodput summary is logged last, at its final step.
+    rated = {step for step, scalars in tracker.scalars if "train/step_time_ms" in scalars}
+    assert [step for step, scalars in tracker.scalars if "train/data_wait_ms" in scalars] == [3, 6, 9, 12]
+    assert 3 not in rated and 12 in rated and rated <= {6, 9, 12}, rated
+
+    alive = []
+    accumulating(RecordingTracker(), 40, 1000, observe=Observe(10, lambda state: alive.append(
+        len(jax.live_arrays()))))
+    assert len(alive) == 4 and alive[3] - alive[1] < 10, alive
+
+
+def test_a_log_rates_the_steps_through_the_last_commit_the_loop_saw_done_and_holds_the_rest():
+    """Read as a run's writer reads them (`Taken.read`, `windowed`), the logs of an update of four steps,
+    every three steps, each step a second on the devices and computing 4,096 tokens, each window's last
+    scoring a quarter of them, the loop running ahead so it never saw step 4 done: the log at step 3 reads
+    no commit and rates nothing; the one at 6 reads step 4's commit but no time for it, so it rates nothing
+    and holds steps 1 to 6 (review of row 15749: the log's own end, given to step 4, rated four steps over
+    six seconds and the next four over two); the one at 9 rates steps 1 to 8 over the eight seconds to
+    where the loop saw step 8 done, their tokens and fill (13 of 16 parts) those steps'; the one at 12,
+    whose own step commits, rates steps 9 to 12 from there."""
+    from dew.state import TokenCount
+    from dew.training.interval import Reading, Taken, Tally, windowed
+
+    full, quarter = 4096, 1024
+    scored = {step: quarter if step % 4 == 0 else full for step in range(1, 13)}
+    interval = Interval(0.0, None, window=4)
+    interval.finished[8] = 8.0  # where the loop saw step 8 done; step 4 it never saw
+
+    def taken(first: int, last: int) -> Taken:
+        steps = range(first, last + 1)
+        commit = max((step for step in steps if step % 4 == 0), default=None)
+        place = 0 if commit is None else commit - first + 1
+        through = sum(scored[step] for step in range(first, (commit or first - 1) + 1))
+        reading = Reading(np.float32(1.0), {}, np.float32(1.0), None, None, None, {},
+                          (np.float32(commit is not None), np.float32(commit is not None)), None, None, {},
+                          scored=TokenCount.words(sum(scored[step] for step in steps)),
+                          closed=(np.int32(place), np.int32(place > 0), np.float32(0.0),
+                                  TokenCount.words(through)))
+        counts = Interval(0.0, None, since_log=len(steps), samples=8 * len(steps), computed=full * len(steps))
+        tallies = tuple(Tally(k, 8 * k, full * k, None, 0.0, 0.0) for k in range(1, len(steps) + 1))
+        return Taken(last, interval, counts, reading, float(last), tallies)
+
+    held, since, logged = None, None, {}
+    for first, last in ((1, 3), (4, 6), (7, 9), (10, 12)):
+        log = taken(first, last)
+        read, elapsed, since, closed = log.read(None, since)
+        rated, held = windowed(since - elapsed, log.counts, read, closed, held)
+        logged[last] = logged_scalars(read, log.counts, elapsed, 1, rollout=False, pooled=True, rated=rated)
+        if last == 6:
+            assert rated is None and held is not None and (held.begun, held.steps) == (0.0, 6), held
+
+    for last in (3, 6):
+        assert not {"train/step_time_ms", "train/real_token_share"} & set(logged[last]), logged[last]
+        assert logged[last]["train/data_wait_ms"] == 0.0
+    for last in (9, 12):
+        # A second a step; 13,312 tokens scored of every 16,384 computed.
+        assert logged[last]["train/step_time_ms"] == 1000.0, (last, logged[last])
+        assert logged[last]["train/real_token_share"] == 0.8125, (last, logged[last])
+    assert logged[9]["train/tokens"] == (6 * full + 2 * quarter) / 8, logged[9]
+    assert held is not None and held.steps == 0
 
 
 @pytest.mark.mesh(devices=2)

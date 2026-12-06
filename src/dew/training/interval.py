@@ -120,6 +120,13 @@ class Book(NamedTuple):
     update overflowed it, `Committed.unfinite_state`), by its place among them, 0 for none."""
     broken_state: jax.Array
     """That step's first such leaf and their count (`unfinite_state`), -1 and 0 for none."""
+    closed: jax.Array
+    """The last step since the last log that committed an update, by its place among them (`stepped`, from
+    1), 0 for none; beside it the commits, the work and the real tokens scored (`commits`, `training`,
+    `scored`) through it, which a log of a run whose update pools several steps rates (`Taken.closed`)."""
+    closed_commits: jax.Array
+    closed_training: jax.Array
+    closed_scored: jax.Array
 
 
 def _zeros(loss: jax.Array | jax.ShapeDtypeStruct) -> tuple[np.ndarray, ...]:
@@ -128,7 +135,8 @@ def _zeros(loss: jax.Array | jax.ShapeDtypeStruct) -> tuple[np.ndarray, ...]:
     return (np.zeros((), dtype), np.zeros((), np.int32), np.zeros((), np.int32), np.zeros((), dtype),
             np.zeros((2,), np.uint32), np.zeros((), dtype), np.zeros((), np.int32), np.zeros((2,), np.uint32),
             np.full((), -1, np.int32), np.zeros((), np.int32), np.zeros((), np.int32), np.zeros((), dtype),
-            np.zeros((), dtype), np.zeros((), np.int32), np.array([-1, 0], np.int32))
+            np.zeros((), dtype), np.zeros((), np.int32), np.array([-1, 0], np.int32), np.zeros((), np.int32),
+            np.zeros((), np.int32), np.zeros((), dtype), np.zeros((2,), np.uint32))
 
 
 def fresh_book(loss: jax.Array) -> Book:
@@ -188,13 +196,19 @@ def bookkeep(book: Book, loss: jax.Array, finite: jax.Array, committed: Committe
     # The first step that left its state not finite, and which of it (`Committed.unfinite_state`).
     held = None if committed is None else committed.unfinite_state
     broke = jnp.asarray(a=False) if held is None else (held[1] > 0) & (book.broken == 0)
+    work, read = book.training + training, TokenCount.add(book.scored, scored)
+    # The counts through the latest step that committed an update (`Book.closed`).
+    commit = jnp.asarray(a=False) if committed is None else committed.count > 0
     return Book(book.loss + loss.astype(dtype), bad_run, jnp.maximum(book.worst_bad_run, bad_run),
-                book.training + training, TokenCount.add(book.tokens, tokens), norms, commits,
-                TokenCount.add(book.scored, scored), layer.astype(jnp.int32), stepped,
-                jnp.where(first, stepped, book.first_bad),
+                work, TokenCount.add(book.tokens, tokens), norms, commits, read, layer.astype(jnp.int32),
+                stepped, jnp.where(first, stepped, book.first_bad),
                 jnp.where(first, loss.astype(dtype), book.bad_loss), jnp.where(first, norm, book.bad_norm),
                 jnp.where(broke, stepped, book.broken),
-                book.broken_state if held is None else jnp.where(broke, held, book.broken_state))
+                book.broken_state if held is None else jnp.where(broke, held, book.broken_state),
+                jnp.where(commit, stepped, book.closed),
+                jnp.where(commit, commits, book.closed_commits).astype(book.closed_commits.dtype),
+                jnp.where(commit, work, book.closed_training).astype(book.closed_training.dtype),
+                jnp.where(commit, read, book.closed_scored))
 
 
 @dataclasses.dataclass
@@ -283,6 +297,12 @@ class Interval:
     noting: threading.Lock = dataclasses.field(default_factory=threading.Lock, repr=False, compare=False)
     """Held by the loop as it notes a step done (`seen`) and by the writer's reader as it ends a log's
     interval (`retired`), so a step is noted before its log's read ends the interval or not at all."""
+    window: int = 1
+    """The steps an update pools (its accumulation times its split). Past one, the loop watches every step
+    (`seen`) and keeps each step's counts since the last log (`tallies`), so a log rates whole update
+    windows alone (`Taken.closed`, row 15749)."""
+    tallies: list[Tally] = dataclasses.field(default_factory=list)
+    """The host's counts since the last log through each of its steps, where an update pools several."""
 
     def seen(self, through: int = -1) -> None:
         """Note when the loop first sees each watched step done (`watched`, `finished`): a look at the
@@ -294,19 +314,25 @@ class Interval:
                 if step > self.read_through:
                     self.finished[step] = time.time()
 
-    def retired(self, step: int) -> float:
+    def retired(self, step: int) -> tuple[float, dict[int, float]]:
         """When the log of `step`, read on the writer's reader, ends its interval: now, or where the loop
-        first saw its step done (`seen`), whichever came first; no later step is noted for it after."""
+        first saw its step done (`seen`), whichever came first; no later step is noted for it after. Beside
+        it, when the loop first saw each earlier step done, which it noted since the last read."""
         with self.noting:
             self.read_through = step
             seen = self.finished.pop(step, None)
-            return time.time() if seen is None else min(time.time(), seen)
+            earlier = {at: when for at, when in self.finished.items() if at < step}
+            for at in earlier:
+                del self.finished[at]
+            return time.time() if seen is None else min(time.time(), seen), earlier
 
     def count(self, batch: Batch, flops: StepFlops | None, loss: jax.Array, finite: jax.Array,
               committed: Committed | None, aux: Mapping[str, jax.Array] | None = None,
-              computed: int | None = None) -> None:
-        """Add one step: its records, its FLOPs, its loss, its optimizer commit, its consumed examples and
-        the tokens it `computed` (`TokenClock.stepped`), None where its rows declare none."""
+              computed: int | None = None, step: int = 0) -> None:
+        """Add one step, `step`: its records, its FLOPs, its loss, its optimizer commit, its consumed
+        examples and the tokens it `computed` (`TokenClock.stepped`), None where its rows declare none; where
+        an update pools several steps, its counts since the last log kept (`tallies`) and its loss watched,
+        so a log sees where it finished (`seen`)."""
         held = batch.get(CONSUMED_COUNT)
         self.consumed_before = self.consumed
         self.consumed += held.examples if isinstance(held, ConsumedCount) else 0
@@ -327,6 +353,12 @@ class Interval:
             sampled = (committed.count, committed.inspected)
             self.inspected = sampled if self.inspected is None else latest(sampled, self.inspected)
         self.book = bookkeep(*booked(self.book, self.fresh, loss, finite, committed, aux))
+        if self.window > 1 and committed is not None:
+            self.tallies.append(Tally(self.since_log, self.samples, self.computed, self.flops, self.waited,
+                                      self.compiling))
+            if isinstance(loss, _Settled):
+                self.watched.append((step, loss))
+            self.seen()
 
     def streak(self) -> Streak | None:
         """What steps that were not finite since the last call left, on the devices (`Streak`), and start it
@@ -354,16 +386,17 @@ class Interval:
 
     @classmethod
     def resumed(cls, control: dict, *, last_saved: int | None, skips_nonfinite: bool = False,
-                kept_paths: tuple[str, ...] = ()) -> Interval:
+                kept_paths: tuple[str, ...] = (), window: int = 1) -> Interval:
         """An interval from now on, its token clock and its consumed examples read off a checkpoint's
-        `control` (`committed_tokens`), which it takes the clocks' fields out of."""
+        `control` (`committed_tokens`), which it takes the clocks' fields out of, of a run whose update pools
+        `window` steps."""
         consumed = int(control.pop(CONSUMED_EXAMPLES, 0))
         committed = int(control.pop(CONSUMED_COMMITTED, consumed))
         dispatched = control.pop(DISPATCHED_MICROBATCHES, None)
         return cls(time.time(), last_saved=last_saved, tokens_before_log=committed_tokens(control),
                    resumable=last_saved, consumed=consumed, consumed_before=consumed,
                    consumed_committed=committed, skips_nonfinite=skips_nonfinite, kept_paths=kept_paths,
-                   microbatches=None if dispatched is None else int(dispatched))
+                   microbatches=None if dispatched is None else int(dispatched), window=window)
 
     def consumption(self, examples: int | None) -> dict[str, float]:
         """The examples a run on the examples clock (bounded to `examples`) has consumed, as its log
@@ -409,7 +442,9 @@ class Interval:
                           None if book is None else (book.norms, book.commits),
                           book.training if self.model_counted and book is not None else None,
                           book.tokens if self.tokens_counted and book is not None else None, statistics,
-                          self.inspected, book.scored if self.tokens_counted and book is not None else None)
+                          self.inspected, book.scored if self.tokens_counted and book is not None else None,
+                          (book.closed, book.closed_commits, book.closed_training, book.closed_scored)
+                          if self.tallies and book is not None else None)
         # The copies to the host begin now, so the log's read waits on nothing but the step itself.
         for leaf in jax.tree.leaves(reading):
             if isinstance(leaf, jax.Array):
@@ -421,9 +456,10 @@ class Interval:
                 # Every watched step before it finished first, noted no later than it.
                 self.seen(through=step)
                 done = time.time()
-            else:
+            elif not self.watched or self.watched[-1][0] != step:
                 self.watched.append((step, loss))
-        taken = Taken(step, self, dataclasses.replace(self), reading, done)
+        taken = Taken(step, self, dataclasses.replace(self), reading, done, tuple(self.tallies))
+        self.tallies = []
         if self.tokens_counted and book is not None:
             self.logged_tokens = book.tokens if self.logged_tokens is None else added_tokens(
                 self.logged_tokens, book.tokens)
@@ -433,9 +469,12 @@ class Interval:
         self.model_counted = self.tokens_counted = False
         self.inspected = None
         if book is not None and self.fresh is not None:
-            self.book = book._replace(training=self.fresh.training, tokens=self.fresh.tokens,
-                                      norms=self.fresh.norms, commits=self.fresh.commits,
-                                      scored=self.fresh.scored)
+            fresh = self.fresh
+            self.book = book._replace(training=fresh.training, tokens=fresh.tokens, norms=fresh.norms,
+                                      commits=fresh.commits, scored=fresh.scored, closed=fresh.closed,
+                                      closed_commits=fresh.closed_commits,
+                                      closed_training=fresh.closed_training,
+                                      closed_scored=fresh.closed_scored)
         return taken
 
     def saved(self, step: int, *, resumable: bool = True) -> None:
@@ -558,6 +597,9 @@ class Reading(NamedTuple):
     """The latest sampled commit since the last log, its commit count and summaries, or None."""
     scored: Number | None = None
     """The real tokens every step since the last log scored, committed or not (`Book.scored`), or None."""
+    closed: tuple[Number, Number, Number, Number] | None = None
+    """Where an update pools several steps, the last of the log's steps that committed one and the commits,
+    work and tokens scored through it (`Book.closed`); None on another run."""
 
 
 class Taken(NamedTuple):
@@ -588,31 +630,134 @@ class Taken(NamedTuple):
     counts: Interval
     reading: Reading
     done: float | None
+    tallies: tuple[Tally, ...] = ()
+    """The host's counts through each of its steps, where an update pools several (`Interval.tallies`)."""
 
     def ready(self) -> bool:
         """Whether the read would not wait on the devices."""
         return all(leaf.is_ready() for leaf in jax.tree.leaves(self.reading) if isinstance(leaf, _Settled))
 
-    def read(self, display: TrainingDisplay, since: float | None) -> tuple[Reading, float, float]:
+    def read(self, display: TrainingDisplay, since: float | None
+             ) -> tuple[Reading, float, float, Closed | None]:
         """The reading on the host, its steps' finiteness checked (`checked_finite`) at the step it read, the
         interval's seconds since `since`, the previous log's `done` (the interval's own start for the first),
-        and its `done`."""
+        its `done`, and where an update pools several steps the last of its steps that committed one, where
+        the loop saw that step done (`closed`)."""
         read = on_host(self.reading, self.step)
         # Its step was done when the read returned at the latest, or where the loop first saw it done as it
         # stepped (`Interval.retired`): a reader that runs late, after the loop took the next log, would
         # otherwise end this interval past the next one's `done`, leaving that one no seconds and no rates.
-        retired = self.interval.retired(self.step)
+        retired, earlier = self.interval.retired(self.step)
         done = retired if self.done is None else self.done
         # A log read late is done no earlier than the one read before it.
+        begun = self.counts.last_log_time if since is None else since
         done = max(done, since or 0.0)
         if read.streak is not None:
             checked_finite(read.streak, self.step, display, skips=self.interval.skips_nonfinite,
                            kept=self.interval.kept_paths)
-        return read, done - (self.counts.last_log_time if since is None else since), done
+        return read, done - begun, done, self.closed(read, done, earlier)
+
+    def closed(self, read: Reading, done: float, earlier: Mapping[int, float]) -> Closed | None:
+        """The last of its steps that committed an update (`Reading.closed`), its counts through it and where
+        the devices finished it: its own `done` where it is the log's step, else where the loop first saw it
+        done as it stepped (`earlier`, `Interval.seen`). None where none committed, or where the loop saw no
+        step that committed done before the read: those steps' seconds are rated with the next commit the
+        loop sees done, never another step's (review of row 15749)."""
+        if read.closed is None or not (place := int(read.closed[0])):
+            return None
+        at = done if place == len(self.tallies) else earlier.get(self.step - len(self.tallies) + place)
+        if at is None:
+            return None
+        _, commits, work, scored = read.closed
+        return Closed(self.tallies[place - 1], at, float(commits), float(work), TokenCount.host(scored))
+
+
+class Tally(NamedTuple):
+    """The host's counts of a log's steps through one of them (`Interval.tallies`): steps, records, tokens
+    computed (None once a step's rows declared none), FLOPs, wait and compile seconds."""
+
+    steps: int
+    samples: int
+    computed: int | None
+    flops: StepFlops | None
+    waited: float
+    compiling: float
+
+
+class Closed(NamedTuple):
+    """The last of a log's steps that committed an update (`Taken.closed`): the host's counts through it,
+    where the devices finished it, and the commits, work and real tokens scored through it."""
+
+    tally: Tally
+    done: float
+    commits: float
+    work: float
+    scored: int
+
+
+def _plus(left, right):
+    return None if left is None or right is None else left + right
+
+
+def _less(left, right):
+    # StepFlops scales and adds alone: the difference as the sum with its negation.
+    return None if left is None or right is None else left + -1 * right
+
+
+class Span(NamedTuple):
+    """Steps a log rates together, or holds until the update they belong to commits (`windowed`): where the
+    devices finished the step before them (`begun`), the host's counts of them (`Tally`'s), and the
+    devices': their commits, analytical work and real tokens scored, each count None once a step counted
+    none."""
+
+    begun: float
+    steps: int
+    samples: int
+    computed: int | None
+    flops: StepFlops | None
+    waited: float
+    compiling: float
+    commits: float
+    work: float | None
+    scored: int | None
+
+    def joined(self, later: Span) -> Span:
+        """These steps and the `later` ones after them, begun as these began."""
+        return Span(self.begun, self.steps + later.steps, self.samples + later.samples,
+                    _plus(self.computed, later.computed), _plus(self.flops, later.flops),
+                    self.waited + later.waited, self.compiling + later.compiling,
+                    self.commits + later.commits,
+                    _plus(self.work, later.work), _plus(self.scored, later.scored))
+
+    def past(self, first: Span, begun: float) -> Span:
+        """These steps past the `first` of them, begun at `begun`, where `first` ended."""
+        return Span(begun, self.steps - first.steps, self.samples - first.samples,
+                    _less(self.computed, first.computed), _less(self.flops, first.flops),
+                    self.waited - first.waited, self.compiling - first.compiling,
+                    self.commits - first.commits,
+                    _less(self.work, first.work), _less(self.scored, first.scored))
+
+
+def windowed(begun: float, counts: Interval, read: Reading, closed: Closed | None,
+             held: Span | None) -> tuple[tuple[Span, float] | None, Span]:
+    """What a log of a run whose update pools several steps rates (row 15749), its interval begun at
+    `begun` with `counts` and `read`: the steps `held` before it with its own through the last that
+    committed an update the loop saw done (`closed`), and where that step finished; None where it saw none.
+    Beside it, the steps it holds after it."""
+    work = None if read.training is None else float(read.training)
+    scored = None if read.scored is None else TokenCount.host(read.scored)
+    whole = Span(begun, counts.since_log, counts.samples, counts.computed, counts.flops, counts.waited,
+                 counts.compiling, 0.0 if read.committed is None else float(read.committed[1]), work, scored)
+    if closed is None:
+        return None, whole if held is None else held.joined(whole)
+    through = Span(begun, *closed.tally, closed.commits, None if work is None else closed.work,
+                   None if scored is None else closed.scored)
+    return (through if held is None else held.joined(through), closed.done), whole.past(through, closed.done)
 
 
 def logged_scalars(read: Reading, counts: Interval, elapsed: float, devices: int, *,
-                   rollout: bool, update_flops: float | None = None) -> dict[str, float]:
+                   rollout: bool, update_flops: float | None = None, pooled: bool = False,
+                   rated: tuple[Span, float] | None = None) -> dict[str, float]:
     """One logging interval's scalars, as a run logs them, from its reading on the host.
 
     Loss and objective aux metrics are the logged step's values. train/grad_norm is instead the mean
@@ -624,20 +769,35 @@ def logged_scalars(read: Reading, counts: Interval, elapsed: float, devices: int
     an accumulation window moves it only when its update commits. The latest sampled commit's
     summaries go under `inspect/` (`dew.training.inspection`), where one committed. `update_flops` is one
     update's optimizer work beyond the model's (`OptimConfig.update_flops`), counted once for each update
-    the interval committed."""
+    the interval committed.
+
+    On a run whose update pools several steps (`pooled`) the host sees an update's steps done only as the
+    devices finish the step that commits it, so a step's own seconds read a few milliseconds inside the
+    window and the whole window's at its commit (row 15749). Its log rates whole windows alone: the steps
+    `rated` (`windowed`) over the seconds from where they began to where their last commit finished, their
+    work, tokens and fill (train/real_token_share) all of that one span; a log that rates none reports its
+    counts and its compile seconds, no rates and no fill."""
     from dew.training.memory import peak_memory_gib
 
     # A work count a process refused (`_counted_batch`) is NaN here, and train/mfu absent.
     work = None if read.training is None else float(read.training)
+    scored = None if read.scored is None else TokenCount.host(read.scored)
+    commits = None if read.committed is None else float(read.committed[1])
+    own = Span(0.0, counts.since_log, counts.samples, counts.computed, counts.flops, counts.waited,
+               counts.compiling, commits or 0.0, work, scored)
+    # A pooled log that rates none reports its counts over no seconds: no rates, and no fill.
+    span, seconds = ((own, 0.0 if pooled else elapsed) if rated is None
+                     else (rated[0], rated[1] - rated[0].begun))
+    measured = throughput(seconds, span.steps, span.samples, span.flops, devices, waited=span.waited,
+                          compiling=span.compiling, training_flops=span.work,
+                          update_flops=None if update_flops is None or commits is None
+                          else update_flops * span.commits, tokens=span.scored)
+    # The compile seconds each log's own, whatever steps it rates.
+    measured.pop("train/compile_s", None)
     scalars = {"train/loss": float(read.loss),
                **{f"train/{k}": float(v) for k, v in read.aux.items()},
-               **throughput(elapsed, counts.since_log, counts.samples, counts.flops, devices,
-                            waited=counts.waited, compiling=counts.compiling, training_flops=work,
-                            update_flops=None if update_flops is None or read.committed is None
-                            else update_flops * float(read.committed[1]),
-                            tokens=None if read.scored is None else TokenCount.host(read.scored)),
-               **real_token_share(None if read.scored is None else TokenCount.host(read.scored),
-                                  counts.computed)}
+               **measured, **({"train/compile_s": counts.compiling} if counts.compiling > 0 else {}),
+               **({} if pooled and rated is None else real_token_share(span.scored, span.computed))}
     if read.tokens is not None:
         # The tokens the interval's committed updates trained on, a token budget's count: an interval that
         # cuts an accumulation window holds a share of its commits' tokens that its steps did not read
@@ -690,6 +850,9 @@ class LogWriter:
         self.unchecked = 0
         """Writes handed over since the loop last waited on every one: alike on every process."""
         self.since: float | None = None
+        self.held: Span | None = None
+        """The logged steps past the last that committed an update the loop saw done, on a run whose update
+        pools several, held for the log that rates them (`windowed`), which the reporter alone moves."""
 
     def submit[ValueT](self, read: Callable[[], ValueT], report: Callable[[ValueT], None],
                        ready: Callable[[], bool]) -> None:
