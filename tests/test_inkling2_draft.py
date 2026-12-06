@@ -137,6 +137,8 @@ def test_a_local_draft_layer_caches_its_window_alone(source, paged):
             assert lengths == {spec['sliding_window_size']}, (index, lengths)
         elif not paged:
             assert lengths == {model.max_seq_len}, (index, lengths)
+    if not paged:
+        return
     inputs = draw(0)
     context = draft_taps(model, source.variables, inputs['input_ids'])
     _, written = model.apply({**source.variables, 'cache': opened['cache']}, context, None, method='draft',

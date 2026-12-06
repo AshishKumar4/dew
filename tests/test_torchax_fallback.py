@@ -1130,7 +1130,9 @@ def test_traces_of_one_tier_three_source_are_each_their_own_across_threads_varia
     def evaluated():
         return np.asarray(model.apply(loaded.variables, ids))
 
-    alone = {"trained": trained(), "evaluated": evaluated()}
+    alone = {"evaluated": evaluated()}
+    assert not source.training
+    alone["trained"] = trained()
     assert not source.training
     with _layer_seam(source, _environment(), layers=None, loop=Loop(steps=3, layers=(0, 1), step_norm=False)):
         np.testing.assert_array_equal(evaluated(), alone["evaluated"])

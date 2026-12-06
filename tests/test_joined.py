@@ -318,7 +318,7 @@ def _qwen_4b() -> CausalSelfAttention:
 @pytest.mark.parametrize(("built", "rows", "choice"), [
     (_llama_8b, (3, 4096), "joined"), (_llama_8b, (3, 4096), "apart"),
     (_qwen_4b, (4, 3072), "joined"), (_qwen_4b, (1, 2048), "apart")],
-    ids=["8b-joined", "8b-apart", "4b-4x3072-joined", "4b-1x2048-apart"])
+    ids=["8b-joined", "8b-apart", "4b-joined", "4b-apart"])
 def test_a_layers_query_key_and_value_take_the_named_qkv_choice(built, rows, choice):
     """An attention layer at Llama-3.1-8B's projections (`_llama_8b`) or Qwen3.5-4B's (`_qwen_4b`), its
     training step traced on an assumed H100 with `qkv` and the GEMM template named: `joined` runs side by
