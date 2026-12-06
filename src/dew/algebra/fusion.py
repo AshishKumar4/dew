@@ -516,11 +516,17 @@ def analyzed(index: Index, region: Region):
     float64 sums) analyzed under it, its 64-bit values as it states them."""
     from dew.nn.kernels import fused_gemm
 
-    inputs = _shapes(region.inputs)
-    wide = any(shape.dtype.itemsize == 8 for shape in (*inputs, *_shapes(region.outputs)))
     replay = _replayed(index.jaxpr, region, fused_gemm)
-    with jax.enable_x64(new_val=wide):
-        return fused_gemm.analysis(replay, *inputs)
+    with weighed_widths(region):
+        return fused_gemm.analysis(replay, *_shapes(region.inputs))
+
+
+def weighed_widths(region: Region) -> contextlib.AbstractContextManager:
+    """The x64 setting `region` is weighed under (`analyzed`), whatever the process's: on where any of its
+    values is 64 bits wide, else off. A stored price's facts are re-asked under it (`fusion_prices.priced`),
+    as its weighing read them."""
+    wide = any(shape.dtype.itemsize == 8 for shape in (*_shapes(region.inputs), *_shapes(region.outputs)))
+    return jax.enable_x64(new_val=wide)
 
 
 def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | None = None

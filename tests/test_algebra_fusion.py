@@ -515,16 +515,20 @@ naming it, printing for each how many regions it weighed (`fused_gemm.analysis`)
 wrote."""
 
 
-def test_a_regions_price_is_read_after_a_restart_in_its_own_context(tmp_path):
+@pytest.mark.parametrize("x64", [False, True], ids=["x64 off", "x64 on"])
+def test_a_regions_price_is_read_after_a_restart_in_its_own_context(x64, tmp_path):
     """One program written under the pass in two contexts whose regions print alike and price apart (no call
     naming the template; a call naming it), in one process, then in a second keeping its cache in the same
     place: the first weighs regions in each context, the second weighs none, its every price read from the
     store, each context's its own (the program it writes the first's in that context, the two contexts'
-    programs apart). Row 15691: a trainer's compile keyed no fusion price, so every process weighed its every
-    region again, 72 s a process for a 4B step on a GH200."""
+    programs apart); so too in processes making 64-bit arrays, whose 16-bit regions are weighed with x64 off.
+    Row 15691: a trainer's compile keyed no fusion price, so every process weighed its every region again, 72
+    s a process for a 4B step on a GH200; row 15711: a price's x64 re-asked in the process's setting, not the
+    one its region was weighed in, missed on every restart of an x64 process."""
     from process_support import fresh
 
-    first, second = (fresh(RESTARTED, cache_dir=tmp_path / "cache", platforms="cpu") for _ in range(2))
+    first, second = (fresh(RESTARTED, cache_dir=tmp_path / "cache", platforms="cpu",
+                           variables={"JAX_ENABLE_X64": str(int(x64))}) for _ in range(2))
     for named, made in first.items():
         assert made["weighed"] and not second[named]["weighed"], (first, second)
         assert second[named]["calls"] == made["calls"], (first, second)
