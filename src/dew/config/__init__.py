@@ -2164,8 +2164,9 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
     named = {"/".join(path) for path in kept_paths}
     fresh = tuple(name for name in start.fresh
                   if name in named or any(path.startswith(f"{name}/") for path in named))
+    unlooped = dataclasses.replace(start, model=model, variables=variables, fresh=fresh)
     # Its adapter, where it holds one, bound to the model without the loop (`Pretrained.bound`).
-    return dataclasses.replace(start, model=model, variables=variables, fresh=fresh).bound(model, variables)
+    return unlooped if start.adapter is None else unlooped.bound(model, variables)
 
 
 def _base_changed(model: "nn.Module", change: Callable[["nn.Module"], "nn.Module"]) -> "nn.Module":
