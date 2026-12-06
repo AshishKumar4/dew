@@ -183,6 +183,30 @@ def test_a_tight_looped_start_compiles_its_jump_sharded_where_the_place_holds_no
     assert read(plan) == [(False, False), (True, False)] and plan["jump"]["jumped"], plan
 
 
+def test_a_looped_adapters_gathered_copy_prices_the_frozen_base_its_passes_gather(tmp_path, monkeypatch):
+    """A low-rank adapter over the looped decoder, its base frozen, fully sharded over two H100s with room to
+    spare: the step's view thaws the frozen base into the parameters its passes read, so reading its block
+    gathered gathers the base's matrices, and the planner prices them, its adapter's factors too small to
+    shard pricing nothing (row 15766: the quote read the trained factors alone, so it asked no gathered
+    compile). Its start fits at its one compile, and its block read gathered is its second."""
+    import jax.numpy as jnp
+
+    from dew.lora import LoRA
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    # The looped decoder as a plain one (`looped_decoder`'s holds a list, which an adapter's planning hashes).
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=128, num_heads=2, mlp_features=512, num_layers=4,
+                              max_seq_len=SEQ, loop=Loop(2, layers=(1, 3)))
+    variables = model.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32))
+    adapter = LoRA(rank=2, modules=("q_proj", "up_proj")).apply(model, variables, key=1)
+    objective = LMObjective(adapter.model, seq_len=SEQ, pass_weights="mean", variables=adapter.variables)
+    adapted = Trainer(objective, optax.sgd(1e-2), key=jax.random.key(0),
+                      mesh=MeshSpec(fsdp=2).build(gpus("sm90", 2, limit=ROOMY)), split=1)
+    plan = planned(adapted, TEXT)
+    assert read(plan) == [(True, False), (True, True)] and plan.get("loop_gathered") is True, read(plan)
+
+
 def test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_place_holds_it(
         tmp_path, monkeypatch):
     """The looped decoder on H100s holding what its step needs recomputing as `minimal` states and half its
