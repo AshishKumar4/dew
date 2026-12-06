@@ -388,12 +388,13 @@ def test_the_oracle_proves_an_extremum_one_argument_of_which_dominates_another()
     every argument kept): `max(exp(x), 0)` is `exp(x)` over the reals, though an order of its arguments no
     real value takes (`exp(x) < 0`) leaves a residue, as SymPy's own evaluation drops the dominated `0`;
     `max(x, 0)` against `x` is refuted."""
-    import sympy
+    from sympy.core.symbol import Symbol
+    from sympy.functions.elementary.exponential import exp
     from sympy.functions.elementary.miscellaneous import Max
 
-    x = sympy.Symbol("x", real=True)
-    laws._equal("a dominated argument", np.asarray(laws._extremum(Max, sympy.exp(x), 0), object),
-                np.asarray(sympy.exp(x), object))
+    x = Symbol("x", real=True)
+    laws._equal("a dominated argument", np.asarray(laws._extremum(Max, exp(x), 0), object),
+                np.asarray(exp(x), object))
     with pytest.raises(laws.Unlawful):
         laws._equal("an undominated argument", np.asarray(laws._extremum(Max, x, 0), object),
                     np.asarray(x, object))

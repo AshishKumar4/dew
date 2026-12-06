@@ -560,8 +560,8 @@ def _scaled_out(expression):
         factor = functools.reduce(sympy.gcd, [argument.primitive()[0] for argument in scaled])
         if not (factor.is_Rational and factor > 0 and factor != 1):
             return atom
-        return factor * _extremum(type(atom), *(argument if argument == LEAST
-                                                else sympy.expand(argument / factor) for argument in atom.args))
+        over = [argument if argument == LEAST else sympy.expand(argument / factor) for argument in atom.args]
+        return factor * _extremum(type(atom), *over)
 
     return expression.replace(lambda term: isinstance(term, (sympy.Max, sympy.Min)), factored)
 
