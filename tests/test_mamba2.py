@@ -288,6 +288,36 @@ def test_a_grouped_norms_layer_trains_on_the_template_under_the_accurate_forms()
     assert all(np.all(np.isfinite(leaf)) for leaf in jax.tree.leaves(gradient))
 
 
+def test_a_watched_grouped_norm_runs_as_its_modules_call():
+    """An fp32 Mamba-2 mixer of two-head norm groups, whose norm the scan takes where nothing watches it
+    (`Mamba2._in_scan`), over an unmasked batch: a training inspection naming the norm (`inspection.watching`)
+    sows its output's statistics, and a Flax interceptor zeroing the norm's output makes every token's output
+    the output projection's of zero (row 15592: the norm's only call was `weight`, the inspection sowed
+    nothing and the interceptor changed nothing)."""
+    from dew.nn import inspection
+    from dew.nn.mixers.mamba2 import Mamba2, MambaRMSNormGated
+
+    layer = Mamba2(emb_features=8, num_heads=4, head_dim=4, state_size=4, n_groups=2, conv_kernel=4,
+                   norm_groups=2, dtype=jnp.float32)
+    hidden = jnp.asarray(np.random.default_rng(15592).standard_normal((1, 8, 8)), jnp.float32)
+    variables = layer.init(jax.random.key(0), hidden)
+    with inspection.watching(("MambaRMSNormGated",)):
+        _, state = layer.apply(variables, hidden, mutable=[inspection.INSPECTED])
+    assert inspection.SOWN in state[inspection.INSPECTED]["norm"], state
+
+    def zeroed(next_fun, args, kwargs, context):
+        output = next_fun(*args, **kwargs)
+        if isinstance(context.module, MambaRMSNormGated) and context.method_name == "__call__":
+            return jnp.zeros_like(output)
+        return output
+
+    plain = layer.apply(variables, hidden)
+    with nn.intercept_methods(zeroed):
+        intercepted = np.asarray(layer.apply(variables, hidden))
+    assert not np.array_equal(intercepted, plain)
+    np.testing.assert_array_equal(intercepted, np.broadcast_to(intercepted[:, :1], intercepted.shape))
+
+
 def test_a_masked_rows_readout_reaches_no_grouped_norms_weight_gradient():
     """An fp32 Mamba-2 mixer of two heads under one norm group, its one token masked out (`valid`), its
     decays' logs 100 (each head's decay -inf, the masked token's step zero, its readout NaN, -inf * 0): its

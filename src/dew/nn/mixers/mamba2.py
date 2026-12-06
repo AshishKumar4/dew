@@ -61,7 +61,7 @@ from dew.algebra.scan import RESET_DECAY
 from dew.mesh import SEQUENCE_AXIS
 from dew.nn.activations import silu
 from dew.nn.blocks import normal_kernel
-from dew.nn.dense import Dense
+from dew.nn.dense import Dense, intercepting, observed
 from dew.nn.flops import conv_flops, projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall
 from dew.nn.kernels import recurrence, recurrence_algebra
@@ -370,8 +370,13 @@ class Mamba2(nn.Module):
         program of the output launch holds whole, so the launch emits each head's sums of squares and the
         group's norm is finished from them (`norms.OutputNorm.heads`). None where the norm runs after the
         scan (`_gated`): no norm, a norm a head (its weight a head's own, which the launch's row hook reads as
-        every head's), groups that split heads, or an initialization, which makes the norm's parameters."""
+        every head's), groups that split heads, an initialization, which makes the norm's parameters, or a
+        norm whose call a caller watches (a Flax method interceptor, `dense.intercepting`, or a capture of its
+        outputs, `dense.observed`), which a norm in the scan bypasses: a training inspection naming the norm
+        lost its activation and cotangent, and an interceptor on its output changed nothing (row 15592)."""
         if self.norm_order is None or self.is_initializing() or self.num_heads % self.norm_groups:
+            return None, None
+        if intercepting(self.norm) or observed(self.norm):
             return None, None
         heads = self.num_heads // self.norm_groups
         if heads == 1:
