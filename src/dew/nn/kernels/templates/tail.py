@@ -132,7 +132,7 @@ def balanced(tiles: int, steps: int, programs: int, traffic: Traffic, *, handoff
     if waves == 0 or tail == 0 or steps == 0:
         return None
     iterations = tail * steps
-    rows, columns = snaked(np.arange(waves * programs, tiles), traffic.grid, 1, traffic.band)
+    rows, columns, _ = _lines(waves, tiles, programs, traffic)
     drift = _drift(waves, steps, programs, traffic) if scoped else 0.0
 
     def shared(candidate: Tail) -> float:
@@ -200,6 +200,22 @@ def _walked(steps: int, rows: np.ndarray, columns: np.ndarray, traffic: Traffic)
 
 
 @functools.lru_cache(maxsize=4096)
+def _lines(waves: int, tiles: int, programs: int, traffic: Traffic) -> tuple:
+    """A tail's geometry, which its every partition shares (`_partitions`), built once (row 15495): its
+    tiles' rows and columns in the snake (`snaked`, the last `tiles` mod `programs` of `tiles` past `waves`
+    whole waves), and for each of its lines' axes (a tile row's, a tile column's) its tiles in line order
+    and each one's line's rank in that order (a column, to sort each step's turns by), beside the bytes of
+    a block of that line (`_rounds`). Read only: its arrays are each caller's alike."""
+    rows, columns = snaked(np.arange(waves * programs, tiles), traffic.grid, 1, traffic.band)
+    ordered = []
+    for lines, size in ((rows, traffic.row_bytes), (columns, traffic.column_bytes)):
+        line = np.unique(lines, return_inverse=True)[1]
+        order = np.argsort(line, kind="stable")
+        ordered.append((order, line[order][:, None], size))
+    return rows, columns, tuple(ordered)
+
+
+@functools.lru_cache(maxsize=4096)
 def _rounds(tail: Tail, tiles: int, programs: int, traffic: Traffic) -> float:
     """The seconds a balanced tail's rounds take: in each, every program walks the next step of its range
     (tile `iteration // steps`, step `iteration % steps`), reading its tile's row and column blocks at that
@@ -213,7 +229,6 @@ def _rounds(tail: Tail, tiles: int, programs: int, traffic: Traffic) -> float:
     derivation prices a tail again for many of its candidates, so each is priced once (`lru_cache`, as
     `balanced` and `_drift` are): an A100 scoreboard's routes priced 38118 tails, 16874 distinct, in 48 of
     their 72 seconds."""
-    rows, columns = snaked(np.arange(tail.waves * programs, tiles), traffic.grid, 1, traffic.band)
     bounds = tail.bounds()
     program = np.repeat(np.arange(tail.partitions), np.diff(bounds))
     turn = np.arange(tail.iterations) - bounds[program]
@@ -222,11 +237,8 @@ def _rounds(tail: Tail, tiles: int, programs: int, traffic: Traffic) -> float:
     window = 0 if traffic.l2_bytes is None else traffic.l2_bytes // asked
     rounds = int(turn.max()) + 1
     missed = np.zeros(rounds)
-    for lines, size in ((rows, traffic.row_bytes), (columns, traffic.column_bytes)):
-        # Each tile's line by its rank, the tiles in line order: each step's column sorted by line, then turn.
-        line = np.unique(lines, return_inverse=True)[1]
-        order = np.argsort(line, kind="stable")
-        grouped = line[order][:, None]
+    for order, grouped, size in _lines(tail.waves, tiles, programs, traffic)[2]:
+        # Each step's column of turns sorted by line, then turn.
         read = np.sort(grouped * rounds + turns[order], axis=0) - grouped * rounds
         # A block's first read misses (a line's first in each column), and one after a gap longer than the
         # L2 holds.
