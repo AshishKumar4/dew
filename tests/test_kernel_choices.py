@@ -64,7 +64,7 @@ def test_a_selector_asks_each_kernel_once_and_none_past_the_one_taking_the_call(
 
     asked: collections.Counter[str] = collections.Counter()
 
-    def kernel(name: str, generic: bool = False) -> selection.Kernel:
+    def kernel(name: str, *, generic: bool = False) -> selection.Kernel:
         def holds(case: frozenset) -> bool:
             asked[name] += 1
             return name in case
@@ -72,8 +72,8 @@ def test_a_selector_asks_each_kernel_once_and_none_past_the_one_taking_the_call(
         return selection.Kernel(name, (selection.Requirement(f"{name} takes it", holds,
                                                              row=generation.INHERENT),), generic=generic)
 
-    op = selection.Op(generation.Choice("grouped_matmul"), (kernel("first"), kernel("second"),
-                                                            kernel("third"), kernel("portable", generic=True)))
+    kernels = (kernel("first"), kernel("second"), kernel("third"), kernel("portable", generic=True))
+    op = selection.Op(generation.Choice("grouped_matmul"), kernels)
     taken = selection.decided(op, frozenset({"second", "third", "portable"}))
     assert (taken.kernel, taken.preferred, taken.refusal) == ("second", "second", None)
     assert asked == {"first": 1, "second": 1}
