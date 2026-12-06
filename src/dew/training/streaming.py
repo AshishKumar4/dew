@@ -344,7 +344,7 @@ def laid_start(trainer, run, dataset, resume) -> Start:
     # As the loop hands its step the batch, counted on the host and its rows marked (`FitRun.marked`), so
     # the run's first compile takes the plan made here (`FitRun.searched`), where it planned
     # and compiled its step again (M-MC-26: 196 s of an H100's 375 s to its first step).
-    partition = run.primed[0] if run.primed is not None else trainer._stream_partition()
+    partition = run.primed[0] if run.primed is not None else trainer._stream_partition(dataset)
     batch = handed(placed_abstract(trainer.device_mesh, marked(partition, trainer._counted_batch)(first)),
                    trainer._shape.examples)
     # The step's phase the first batch's, as the run's first compile takes it (`Trainer._compiled_fresh`),

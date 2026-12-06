@@ -90,6 +90,7 @@ if TYPE_CHECKING:
     from dew.training.distributed import StartBuild
     from dew.training.phase_passes import PhasePasses
     from dew.training.planning import Planned
+    from dew.training.reading import Timing
     from dew.training.startup import Startup
 
 _log = logging.getLogger(__name__)
@@ -431,6 +432,10 @@ class FitRun:
     partition: DataPartition | None = None
     """The share of the training data this process reads, where the stream opens again at a stage of
     a schedule (`Trainer._scheduled`)."""
+    timed: Timing | None = None
+    """The fit's timing of its step, keeping its read's automatic workers to it (`dew.training.reading`)."""
+    waits: float = 0.0
+    """The seconds the loop waited on its batches over the run, which no log's interval begins afresh."""
     tracing: bool = False
     traced: int = 0
     window: Profiler | None = None
@@ -655,7 +660,9 @@ class FitRun:
                 batch = pooled_read(self, held, phase="rollout read")
             else:
                 batch = agreed_next("rollout read", held) if self.agrees(first=False) else next(held, None)
-            interval.waited += time.perf_counter() - asked
+            waited = time.perf_counter() - asked
+            interval.waited += waited
+            self.waits += waited
             return batch
 
         return read
@@ -851,7 +858,9 @@ def waited_read(run: FitRun, interval: Interval, *, agree: bool, peek: bool = Fa
             batch = pooled_read(run, stream, phase=phase, peek=peek)
         else:
             batch = agreed_next(phase, stream) if agree or peek else run.read()
-        interval.waited += time.perf_counter() - asked
+        waited = time.perf_counter() - asked
+        interval.waited += waited
+        run.waits += waited
     return batch
 
 
