@@ -851,24 +851,38 @@ def _table(name: str) -> tuple[str, bool] | None:
     return (name.removesuffix(".weight"), True) if name.endswith(".weight") else None
 
 
-def fp8_tables(modules: tuple[str, ...], rest: SourceQuantization,
-               grid: Mapping[str, Stored] | None) -> SourceQuantization:
+def fp8_tables(modules: tuple[str, ...], rest: SourceQuantization, grid: Mapping[str, Stored] | None,
+               loaded: Mapping[str, str | None] | None) -> SourceQuantization:
     """`rest`, a checkpoint's FP8 format, beside the embedding tables transformers stores in float8_e4m3fn
     under one per-tensor scale (`FP8Embedding`, integrations/finegrained_fp8.py at fbdb715c41eb: the
-    tables its config's `modules_to_convert` names, matched as a module name's suffix). Each table's
-    tensor, `<m>.weight` or each of its row shards, is its codes times the table's `<m>.weight_scale`, in
-    the scale's dtype as the module reads a row (`rows.to(scale.dtype) * scale`), one where the table stores
-    no scale (the module's own default). The scale is the table's first tensor's partner alone, every shard
-    reading it, and an encode writes codes against the scale the load kept (`grid`)."""
+    embeddings whose names end with one its config's `modules_to_convert` names; a linear so named stays
+    an `FP8Linear`, block-scaled, `rest`'s). Each table's tensor, `<m>.weight` or each of its row shards,
+    is its codes times the table's `<m>.weight_scale`, rounded to the scale's dtype as the module reads a
+    row (`rows.to(scale.dtype) * scale`), unscaled where the table stores no scale (the module's own
+    `ones(1)`). The scale is the table's first tensor's partner alone, every shard reading it. A write-back
+    keeps each code whose value is the one the load decoded (in the dtype it decoded it into, `loaded`),
+    whatever the scale rounds (a zero scale's among them), against the scale and codes the load kept
+    (`grid`); a value changed under a zero scale, which no code holds, is refused."""
+    claimed: set[str] = set()
+    """The table tensors this codec's `names` found, which every later call reads as tables."""
 
-    def scale_of(name: str) -> str | None:
-        """The table scale's name for a tensor of a table `modules` names, else None."""
+    def scale_of(name: str, held: Mapping[str, Stored] | None = None) -> str | None:
+        """The table scale's name for a table tensor of `modules`', else None: one whose block partners
+        `held` holds is a linear's (`rest`); else one `names` found, or whose codes a write-back's `grid`
+        kept (a block-scaled weight keeps none)."""
         table = _table(name)
-        return None if table is None or not table[0].endswith(modules) else table[0] + TABLE_SCALE
+        if table is None or not table[0].endswith(modules):
+            return None
+        if held is not None:
+            linear = any(part in held for part in rest.partners(name))
+        else:
+            linear = name not in claimed and (grid is None or name not in grid)
+        return None if linear else table[0] + TABLE_SCALE
 
     def names(tensors: Mapping[str, Stored]) -> tuple[str, ...]:
         tables = {name: key for name in tensors
-                  if (key := scale_of(name)) is not None and _encoded(name, tensors[name])}
+                  if (key := scale_of(name, tensors)) is not None and _encoded(name, tensors[name])}
+        claimed.update(tables)
         return (*tables, *rest.names({name: tensor for name, tensor in tensors.items()
                                       if name not in tables and name not in tables.values()}))
 
@@ -879,36 +893,63 @@ def fp8_tables(modules: tuple[str, ...], rest: SourceQuantization,
         return (key,) if table[1] else ()
 
     def scaled(codes: Stored, key: str, held: Mapping[str, Stored]) -> Stored:
-        """`codes` times the table's scale as `held` stores it, one where it stores none; a load without its
-        weights its shape alone (`unread.held`)."""
-        stored = held.get(key)
-        multiplier = np.ones(1, np.float32) if stored is None else unread.held(stored).astype(np.float32)
-        # Two bfloat16s' product is exact in float32, so its rounding to the scale's dtype is the module's.
-        return unread.held(codes).astype(np.float32) * multiplier
+        """`codes` times the table's scale as `held` stores it, rounded to the scale's dtype, as float32
+        (unscaled where it stores none); a load without its weights its shape alone (`unread.held`)."""
+        rows = unread.held(codes).astype(np.float32)
+        if (stored := held.get(key)) is None:
+            return rows
+        scale = unread.held(stored)
+        # An E4M3 code holds 4 significant bits and a 16-bit scale 8 or 11, so their product is exact in
+        # float32 and rounds once to the scale's dtype, as the module's product in that dtype rounds.
+        return (rows * scale.astype(np.float32)).astype(scale.dtype).astype(np.float32)
 
     def decode(tensors: Mapping[str, Stored], name: str) -> Stored:
-        key = scale_of(name)
+        key = scale_of(name, tensors)
         return rest.decode(tensors, name) if key is None else scaled(tensors[name], key, tensors)
 
     def encode(name: str, weight: np.ndarray) -> dict[str, np.ndarray]:
         key = scale_of(name)
         if key is None:
             return rest.encode(name, weight)
-        kept = {} if grid is None or key not in grid else {key: np.asarray(unread.held(grid[key]))}
-        codes = np.asarray(weight, np.float32) / scaled(np.ones(1, np.float32), key, kept)
-        if np.any(np.abs(codes) > E4M3_MAX):
-            raise ValueError(f"{name}'s values pass float8_e4m3fn's range at its table's scale, which the "
-                             "load kept and its write-back reuses")
-        return {name: codes.astype(E4M3), **(kept if partners(name) else {})}
+        if grid is None or name not in grid or loaded is None or name not in loaded:
+            raise ValueError(f"{name}: a table's write-back reads the codes, scale and dtype its load kept")
+        kept = {part: grid[part] for part in (name, key) if part in grid}
+        given = np.asarray(weight)
+        kept_as = np.dtype(np.float32 if loaded[name] is None else loaded[name])
+        # Each value as given against its code's decode as the load kept it, bit for bit in one dtype.
+        common = np.dtype(np.float64 if np.float64 in (kept_as, given.dtype) else np.float32)
+        bits = np.dtype(f"uint{8 * common.itemsize}")
+        as_loaded = np.asarray(scaled(kept[name], key, kept)).astype(kept_as).astype(common)
+        unchanged = as_loaded.view(bits) == given.astype(common).view(bits)
+        codes = np.asarray(unread.held(kept[name]))
+        if not unchanged.all():
+            factor = np.asarray(scaled(np.ones(1, np.float32), key, kept), np.float64)
+            wide = given.astype(np.float64)
+            if factor[0] == 0 and np.any(~unchanged & (wide != 0)):
+                raise ValueError(f"{name} has a zero scale and values its training changed, which no code "
+                                 "holds")
+            # A zero scale's quotient a zero of the value's sign, its code that zero's.
+            quotients = np.divide(wide, factor, out=np.where(np.signbit(wide), -0.0, 0.0), where=factor != 0)
+            if np.any(~unchanged & (np.abs(quotients) > E4M3_MAX)):
+                raise ValueError(f"{name}'s values pass float8_e4m3fn's range at its table's scale, which "
+                                 "the load kept and its write-back reuses")
+            codes = np.where(unchanged, codes, quotients.astype(E4M3))
+        written = {name: codes.astype(E4M3)}
+        if partners(name) and key in kept:
+            written[key] = np.asarray(unread.held(kept[key]))
+        return written
 
     def kept_decoded(tensors: Mapping[str, Stored], name: str, dtype: str) -> Stored:
-        if scale_of(name) is None:
+        if scale_of(name, tensors) is None:
             assert rest.decode_kept is not None
             return rest.decode_kept(tensors, name, dtype)
         return np.asarray(decode(tensors, name)).astype(dtype)
 
-    return replace(rest, names=names, partners=partners, decode=decode, encode=encode,
-                   grid=lambda name: partners(name) if scale_of(name) is not None else rest.grid(name),
+    def kept_parts(name: str) -> tuple[str, ...]:
+        # A table's own codes kept with its scale, so its write-back keeps each code left as loaded.
+        return (name, *partners(name)) if scale_of(name) is not None else rest.grid(name)
+
+    return replace(rest, names=names, partners=partners, decode=decode, encode=encode, grid=kept_parts,
                    decode_kept=None if rest.decode_kept is None else kept_decoded)
 
 
@@ -2231,8 +2272,8 @@ def source_quantization(config: Mapping[str, object], *, scale_dtype: str | None
             return with_expert_banks(inkling2_experts(grid, loaded), fp8_blocks(block, ue8m0=ue8m0))
         tables = _records.strings(quantization.get("modules_to_convert") or [], "modules_to_convert")
         # The embedding tables it stores in FP8 under one scale each (Qwen4-35B-A3B-FP8's n-gram tables).
-        return fp8_tables(tuple(tables), fp8_blocks(block, ue8m0=ue8m0), grid) if tables else fp8_blocks(
-            block, ue8m0=ue8m0)
+        blocks = fp8_blocks(block, ue8m0=ue8m0)
+        return fp8_tables(tuple(tables), blocks, grid, loaded) if tables else blocks
     if method == "mxfp4":
         return MXFP4
     if method == "compressed-tensors":
