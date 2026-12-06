@@ -14,7 +14,7 @@ from generation_support import cublas_compiled
 from map_judge import marked_seeds
 from reference_error import assert_as_exact
 
-from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
+from dew.nn.kernels import formats, gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates import product, rings
 from dew.nn.kernels.templates.gemm import mosaic_gpu, pricing, row_tiles, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
