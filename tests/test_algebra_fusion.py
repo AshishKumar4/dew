@@ -511,8 +511,8 @@ for named in json.loads(sys.argv[1]):
 print(json.dumps(written))
 """
 """A process writing `chained` under the pass on an H100 in each context its argument lists (the choices its
-calls name, `generation.chosen`), printing for each how many regions it weighed (`fused_gemm.analysis`) and the
-calls its program wrote."""
+calls name, `generation.chosen`), printing for each how many regions it weighed (`fused_gemm.analysis`) and
+the calls its program wrote."""
 
 
 @pytest.mark.parametrize("x64", [False, True], ids=["x64 off", "x64 on"])
