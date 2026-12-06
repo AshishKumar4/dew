@@ -1022,7 +1022,7 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
 
 
 ROUTED_KEPT = """
-import functools, json, os, sys
+import functools, hashlib, json, os, sys
 import compile_records
 import kernel_compile as kc
 import test_kernel_configs as configs
@@ -1030,18 +1030,35 @@ import test_kernel_configs as configs
 mode, path = sys.argv[1], sys.argv[2]
 store = json.load(open(path)) if os.path.exists(path) else {}
 compile_records.STORE[:] = [store.get, store.__setitem__]
-if mode == "reread":
-    kc.collective_axes = lambda module, mesh: {("all-reduce", frozenset({"data"}))}
+made, read, kept, reader = [], [], compile_records.kept, kc.collective_axes
+
+
+def counted(stated_key, compile, **printing):
+    def compiled():
+        made.append(stated_key)
+        return compile()
+    return kept(stated_key, compiled, **printing)
+
+
+def collectives(module, mesh):
+    # The module the reader is handed, by its bytes, and, rereading, one more collective than it holds.
+    read.append(hashlib.sha256(module).hexdigest())
+    found = reader(module, mesh)
+    return found | {("all-reduce", frozenset({"data"}))} if mode == "reread" else found
+
+
+compile_records.kept, kc.collective_axes = counted, collectives
 expected = kc.Expected(axes=(("data", 1),), specs=(None,), launches=frozenset({"dew_gmm"}))
 case = configs.support.KernelCase("nvfp4 16 rows", functools.partial(configs._nvfp4_projected, 16, None),
                                   expected=expected)
 [found] = kc.compile_mosaic_kernels([case], "sm80")
 json.dump(store, open(path, "w"))
-print(json.dumps(found["route"]))
+print(json.dumps({"route": found["route"], "made": len(made), "read": read}))
 """
 """A routed case (an NVFP4 projection on a compile-only A100) compiled in a fresh process over a compile
-record store held in the file argv[2]: `fill` as it is, `reread` with its collectives' reader replaced
-(`kernel_compile.collective_axes`, as an edit of it would): its route."""
+record store held in the file argv[2]: `fill` as it is, `reread` with its collectives' reader changed
+(`kernel_compile.collective_axes` reading one more, as an edit of it would): its route, how many compiles it
+made, and the digests of the modules its reader was handed."""
 
 
 @COMPILES_ON_CPU
@@ -1049,7 +1066,8 @@ def test_a_kept_compiles_route_is_read_by_the_readers_of_its_run(tmp_path):
     """A routed case's compile kept (`compile_records`) keeps its compiled module, and each run reads its
     route from it by the run's own readers (`kernel_compile._route`): a run whose collectives' reader changed
     reads the change from the kept compile, where a route kept whole answered with the reader that compiled
-    it (row 15516), the compile gate judging stale evidence."""
+    it (row 15516), the compile gate judging stale evidence. The rereading run compiles nothing: its reader
+    is handed the module the filling run compiled, byte for byte (row 15661)."""
     store = tmp_path / "store.json"
 
     def ran(mode: str) -> dict:
@@ -1060,8 +1078,10 @@ def test_a_kept_compiles_route_is_read_by_the_readers_of_its_run(tmp_path):
         return json.loads(run.stdout.splitlines()[-1])
 
     filled, reread = ran("fill"), ran("reread")
-    assert filled["collectives"] == [] and filled["launches"] == ["dew_gmm"], filled
-    assert reread["collectives"] == [["all-reduce", ["data"]]], reread
+    assert filled["made"] and filled["read"], filled
+    assert filled["route"]["collectives"] == [] and filled["route"]["launches"] == ["dew_gmm"], filled
+    assert reread["made"] == 0 and reread["read"] == filled["read"], reread
+    assert reread["route"]["collectives"] == [["all-reduce", ["data"]]], reread
 
 
 PAIRED_BUILDS = """
