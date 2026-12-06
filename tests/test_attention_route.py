@@ -967,9 +967,15 @@ def test_a_step_over_a_key_cache_takes_cudnn_where_it_measured_more_than_15_perc
 
 def _decided(attend, *operands) -> str:
     """The kernel `attend`'s call of `operands` resolves to, the call staging none (`deciding`): its route
-    alone, no kernel traced."""
+    alone, no kernel traced; on a host loading no cuDNN, the kernel the selection names it cannot lower
+    (`selection.Unlowerable`)."""
+    from dew.nn.kernels.selection import Unlowerable
+
     deciding: list = []
-    jax.eval_shape(lambda *args: attend(*args, deciding=deciding), *operands)
+    try:
+        jax.eval_shape(lambda *args: attend(*args, deciding=deciding), *operands)
+    except Unlowerable as unlowered:
+        return unlowered.kernel
     return next(route.kernel for route in deciding if route.choice is generation.Choice.ATTENTION)
 
 
