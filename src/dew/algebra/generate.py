@@ -132,6 +132,12 @@ class TangentForm:
     """Families its candidates are held in range on alone (`in_range`), each a draw of its primals: where its
     tangent passes the dtype's largest at some directions, which check 1's error does not judge, and an order
     of its products overflows where the truth is finite at others (an exponential's top binade, row 15212)."""
+    baseline: Callable | None = None
+    """The arithmetic the site computed its tangent with before the engine derived it, over `(*primals,
+    *directions)`: the reference check 1 holds every candidate to in place of the meaning's own derivative,
+    which loses what its truth keeps (a squash's quotient rule cancels to zero where `1 + |r|` rounds to
+    `|r|`), beside the float64 truth (`_TangentCase.chosen`); None where the meaning's own derivative is
+    that reference. A qualification baseline alone, never run at a site."""
 
     def __post_init__(self):
         if self.layout not in LAYOUTS:
@@ -755,6 +761,19 @@ class _TangentCase:
 
         return policy, tangents.TARGET, self.signature
 
+    @property
+    def outgoing(self) -> Callable | None:
+        """The declaration's baseline (`TangentForm.baseline`) over `whole`'s operands, its tangents as
+        `whole` lays them; None where it states none."""
+        baseline, primals = self.form.baseline, len(self.primals)
+        if baseline is None:
+            return None
+
+        def outgoing(*operands):
+            return tuple(jax.tree.leaves(baseline(*operands[:2 * primals])))
+
+        return outgoing
+
     def both(self, found: Callable) -> Callable:
         """`found` (a candidate of `whole`'s outputs) sliced to its tangents, beside their transpose."""
         from dew.algebra import tangents
@@ -787,6 +806,7 @@ class _TangentCase:
 
         checked = admits(self.both(self.whole), self.pulled, self.pulled_cases, label,
                          truth=tangents.with_transpose(self.truth, len(self.primals), len(self.values)))
+        wide = any(jnp.dtype(operand.dtype) == jnp.float64 for operand in self.operands)
 
         def gate(candidate: Callable, reference: Callable) -> bool:
             return (self.transposable(candidate, policy, label)
@@ -803,9 +823,17 @@ class _TangentCase:
                 return held(candidate)
 
         def chose(held: Callable) -> error.Choice:
+            # A float64 case chosen with 64-bit values on, its operands' dtype (its form the engine's, where a
+            # float64 call's tangent would otherwise be the meaning's own derivative, `tangents._truth`).
+            with jax.enable_x64(new_val=wide):
+                return _chosen_case(held)
+
+        def _chosen_case(held: Callable) -> error.Choice:
             return error.choose(self.whole, self.operands, accurate=policy == "accurate",
                                 saturation=algebra.SATURATION, admits=gate,
-                                in_range=functools.partial(own, held=held), equal=self.equal,
+                                in_range=functools.partial(own, held=held), baseline=self.outgoing,
+                                equal=self.equal,
+                                linear=range(len(self.primals), 2 * len(self.primals)),
                                 variants=TANGENT_VARIANTS)
 
         # Anywhere else the site is differentiated while its form is chosen, the form as written stands in.

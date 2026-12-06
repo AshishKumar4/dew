@@ -66,7 +66,7 @@ def test_each_generated_form_is_on_par_with_its_declaration(name, policy):
     (`Cases.judged`), each judged apart, as its admission judged it."""
     form = generate.DECLARATIONS[name]
     if isinstance(form, generate.TangentForm):
-        _assert_tangent_on_par(name.rsplit(".", 1)[1], form, policy)
+        _assert_tangent_on_par(name, form, policy)
         return
     assert isinstance(form, generate.StableForm | generate.ComponentForm)
     truth = form.truth if isinstance(form, generate.ComponentForm) else form.function
@@ -78,13 +78,23 @@ def test_each_generated_form_is_on_par_with_its_declaration(name, policy):
 
 
 def _assert_tangent_on_par(name: str, form: generate.TangentForm, policy: str) -> None:
-    """A derived tangent's generated form, run through its binder (`tangents.tangent`) at its declaration's
-    extents with its rows doubled, beside its transpose, on par with JAX's derivative of its meaning against
-    the float64 truth (check 1), on the declaration's draws and each of its families, as its admission
-    judged it."""
+    """A derived tangent's (`name`, its declaration's qualified name) generated form, run through its binder
+    (`tangents.tangent`) at its declaration's extents with its rows doubled, beside its transpose, on par with
+    its reference against the float64 truth (check 1): JAX's derivative of its meaning, or the site's former
+    arithmetic where the declaration states it (`TangentForm.baseline`), on the declaration's draws and each
+    of its families, as its admission judged it."""
     for case in form.cases.operands:
-        _assert_tangent_case_on_par(name, form, policy, tuple(
-            jax.ShapeDtypeStruct((2 * primal.shape[0], *primal.shape[1:]), primal.dtype) for primal in case))
+        # A float64 case typed, and held, with 64-bit values on, as its generation chose it.
+        with jax.enable_x64(new_val=any(jnp.dtype(primal.dtype) == jnp.float64 for primal in case)):
+            primals = tuple(jax.ShapeDtypeStruct((2 * primal.shape[0], *primal.shape[1:]), primal.dtype)
+                            for primal in case)
+            _assert_tangent_case_on_par(name.rsplit(".", 1)[1], form, policy, primals)
+
+
+def _baseline_of(baseline, count: int, *found):
+    """A declaration's baseline (`TangentForm.baseline`) over a tangent's operands `(*primals, *directions,
+    *values)`."""
+    return baseline(*found[:2 * count])
 
 
 def _assert_tangent_case_on_par(name: str, form: generate.TangentForm, policy: str, primals: tuple) -> None:
@@ -92,7 +102,8 @@ def _assert_tangent_case_on_par(name: str, form: generate.TangentForm, policy: s
     values = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
                    for leaf in jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
     operands = (*primals, *primals, *values)
-    written = tangents.derived_function(form.meaning, primals)
+    written = (tangents.derived_function(form.meaning, primals) if form.baseline is None
+               else functools.partial(_baseline_of, form.baseline, count))
     axes = None if form.layout == "elementwise" else tuple(range(1, len(primals[0].shape)))
 
     def emitted(*found):

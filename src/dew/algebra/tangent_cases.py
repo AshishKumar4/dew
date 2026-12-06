@@ -21,8 +21,8 @@ from dew.algebra.tangent_meanings import (
     gelu_exact,
     largest_peak,
     logistic,
-    logistic_truth,
     softplus,
+    squash,
 )
 
 ELEMENTS = 4096
@@ -35,7 +35,35 @@ each of these (`generate._rank_free`), so it runs at any count of reduced axes."
 
 FLOATS = (jnp.float32,)
 """The working dtype a tangent is generated for: a narrower float's (bfloat16, float16, a float8) tangent
-works in it and rounds once, as its value does, and float64's is the truth's own (`tangents.tangent`)."""
+works in it and rounds once, as its value does, and float64's is its meaning's own JAX derivative
+(`tangents.tangent`) but where a declaration generates its own (`WIDE`)."""
+
+
+WIDE = (*FLOATS, jnp.float64)
+"""The dtypes a tangent is generated for where its meaning's own derivative rounds it away or has a pole in
+float64 too, its float64 call's form the engine's (`tangents.tangent`): a stated truth is generation's
+alone, never read at run time."""
+
+
+def logistic_truth(x, direction):
+    """The logistic's derivative as `s(x) s(-x)`, which float64's `s (1 - s)` rounds to zero past 37."""
+    from dew.nn import activations
+
+    return direction * activations.logistic_meaning(x) * activations.logistic_meaning(-x)
+
+
+def squash_truth(r, direction):
+    """The squash's derivative `dr / (1 + |r|)^2`, which float64's own quotient rule
+    `((1 + |r|) - |r|) dr / (1 + |r|)^2` rounds to zero past `|r|` of 2^53."""
+    return direction / (1.0 + jnp.abs(r)) ** 2
+
+
+def squash_baseline(r, direction):
+    """The squash's tangent as its site computed it before the engine derived it (`TangentForm.baseline`):
+    `dr / (1 + |r|) / (1 + |r|)`, its direction divided twice, never the quotient rule's `(1 + |r| - |r|)`
+    nor the square past `|r|` of 2^64."""
+    held = 1.0 + jnp.abs(r)
+    return direction / held / held
 
 
 def _uniform(low: float, high: float):
@@ -71,14 +99,16 @@ def _tied(seed: int, operands) -> tuple:
 
 
 def _elementwise(meaning, dtypes, domain: tuple[float, float], families: dict, *, seeds: int = 16,
-                 truth=None, ranges: dict | None = None) -> TangentForm:
+                 truth=None, ranges: dict | None = None, baseline=None) -> TangentForm:
     """An elementwise meaning's declaration: one rank-one case a dtype of `dtypes`, drawn uniform on
     `domain`, and each family's range drawn alike; each of `ranges` held in range alone
-    (`TangentForm.ranges`)."""
-    cases = tuple((jax.ShapeDtypeStruct((ELEMENTS,), dtype),) for dtype in dtypes)
+    (`TangentForm.ranges`); `baseline` its site's former arithmetic (`TangentForm.baseline`)."""
+    # A float64 case typed with 64-bit values on, which a type of float64 holds only then.
+    with jax.enable_x64(new_val=jnp.float64 in dtypes):
+        cases = tuple((jax.ShapeDtypeStruct((ELEMENTS,), dtype),) for dtype in dtypes)
     return TangentForm(meaning, Cases(cases, _uniform(*domain), seeds=seeds, families={
         label: _uniform(*bounds) for label, bounds in families.items()}), truth=truth,
-        ranges={label: _uniform(*bounds) for label, bounds in (ranges or {}).items()})
+        ranges={label: _uniform(*bounds) for label, bounds in (ranges or {}).items()}, baseline=baseline)
 
 
 def _rows(meaning, operands_of, draw, families: dict, *, seeds: int = 16) -> TangentForm:
@@ -110,9 +140,17 @@ declare(__name__, "exp2", _elementwise(exp2, FLOATS, (-30.0, 30.0), {
     "wide ranges": (-149.0, 126.0)}, ranges={"the top binade": (127.0, 127.99)}))
 declare(__name__, "softplus", _elementwise(softplus, FLOATS, (-8.0, 8.0), {
     "wide ranges": (-100.0, 100.0), "past float32's exponentials": (-1e4, 1e4)}))
-declare(__name__, "logistic", _elementwise(logistic, FLOATS, (-8.0, 8.0), {
+declare(__name__, "logistic", _elementwise(logistic, WIDE, (-8.0, 8.0), {
     "wide ranges": (-100.0, 100.0), "past float32's exponentials": (-1e4, 1e4),
-    # The tail where `s (1 - s)` rounds the slope to zero, which the accurate policy holds (BIBLE §6).
-    "the upper tail": (17.0, 85.0)}, truth=logistic_truth))
+    # The tail where `s (1 - s)` rounds the slope to zero, which the accurate policy holds (BIBLE §6):
+    # float32's, and float64's past 37.
+    "the upper tail": (17.0, 85.0), "float64's upper tail": (85.0, 700.0)}, truth=logistic_truth))
 declare(__name__, "gelu_exact", _elementwise(gelu_exact, FLOATS, (-6.0, 6.0), {
     "wide ranges": (-30.0, 30.0), "far tails": (-1e4, 1e4)}))
+declare(__name__, "squash", _elementwise(squash, WIDE, (-8.0, 8.0), {
+    "wide ranges": (-1e4, 1e4), "near zero": (-2.0 ** -20, 2.0 ** -20),
+    # Where `1 + |r|` rounds to `|r|` (ATK's center of -2^25; float64's past 2^53), and past where
+    # `(1 + |r|)^2` overflows.
+    "saturated": (-2.0 ** 30, 2.0 ** 30), "saturated in float64": (-2.0 ** 60, 2.0 ** 60)},
+    ranges={"past float32's squares": (-1e30, 1e30)},
+    truth=squash_truth, baseline=squash_baseline))

@@ -286,10 +286,10 @@ def test_a_narrow_floats_derived_tangent_works_in_float32_and_rounds_once(dtype)
 
 
 @pytest.mark.parametrize("forms", ["fast", "accurate"])
-def test_a_float64_derived_tangent_is_its_truth_by_policy(forms):
-    """A float64 derived tangent is the truth's own (`tangent_meanings`), by policy as the kernels' slope is
-    (`precision.logistic_and_slope`): the logistic's at 40 under the accurate forms `s(40) s(-40)`, about
-    4.25e-18, and under the fast ones `s (1 - s)`, which rounds it to zero."""
+def test_a_float64_derived_tangent_takes_its_float64_form_by_policy(forms):
+    """A float64 derived tangent is its generated float64 form (`tangent_cases.WIDE`), by policy as the
+    kernels' slope is (`precision.logistic_and_slope`): the logistic's at 40 under the accurate forms
+    `s(40) s(-40)`, about 4.25e-18, and under the fast ones `s (1 - s)`, which rounds it to zero."""
     from dew.nn import activations, precision
     from dew.nn.kernels import generation
 

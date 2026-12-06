@@ -685,6 +685,40 @@ def test_the_squash_holds_every_order(edge):
                     plain_fn=plain)
 
 
+@pytest.mark.parametrize("forms", ["fast", "accurate"])
+@pytest.mark.parametrize(("dtype", "r", "direction", "slope"), [
+    (jnp.float32, 2.0 ** 80, 2.0 ** 100, 2.0 ** -60), (jnp.float64, 2.0 ** 60, 1.0, 2.0 ** -120)],
+    ids=["float32", "float64"])
+def test_the_squashs_derivative_divides_its_direction_where_it_saturates(forms, dtype, r, direction, slope):
+    """ATK's squash (`preconditioned._squash`) where `1 + |r|` rounds to `|r|`, under either policy: its
+    tangent and its cotangent the direction divided by `1 + |r|` twice, exactly `slope` here, through its
+    binding and as its emitted form computes them (`tangents.tangent`, its generated tangent and that form's
+    transpose at the declaration's own width). A float32 `r` of 2^80 with a direction and a cotangent of 2^100
+    gives 2^-60, which a coefficient `1 / (1 + |r|)^2` rounded before the direction meets it (2^-160) loses
+    to zero; a float64 `r` of 2^60 with a unit direction gives 2^-120, which float64's own quotient rule
+    `((1 + |r|) - |r|) dr / (1 + |r|)^2` cancels to zero."""
+    import dataclasses
+
+    from dew.algebra import tangents
+    from dew.nn.kernels import generation
+
+    with (jax.enable_x64(new_val=jnp.dtype(dtype) == jnp.float64),
+          generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms))):
+        primals, along = jnp.full((4,), r, dtype), jnp.full((4,), direction, dtype)
+        _, tangent = jax.jvp(preconditioned._squash, (primals,), (along,))
+        (pulled,) = jax.vjp(preconditioned._squash, primals)[1](along)
+        value = preconditioned._squash(primals)
+
+        def emitted(moving):
+            (found,) = jax.tree.leaves(tangents.tangent("squash", "elementwise", (primals,), (moving,), value))
+            return found
+
+        formed = emitted(along)
+        (transposed,) = jax.linear_transpose(emitted, along)(along)
+    for found in (tangent, pulled, formed, transposed):
+        np.testing.assert_array_equal(np.asarray(found), np.full((4,), slope, dtype))
+
+
 @pytest.mark.parametrize("seam", ("prefix", "momentum walk", "scaled ratio", "layer norm"))
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):

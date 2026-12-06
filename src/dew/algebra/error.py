@@ -16,7 +16,7 @@ import jax
 import jax.numpy as jnp
 from egglog import DagCostModel, Vec, union
 
-from dew.algebra import cost, engine, extract, printed, rules, setting, terms, walks
+from dew.algebra import cost, engine, extract, factored, printed, rules, setting, terms, walks
 from dew.nn import programs
 from dew.nn.kernels import targets
 from dew.nn.kernels.templates import product_modes
@@ -62,8 +62,9 @@ cheapest, with the cheapest and the most stable extractions."""
 
 def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accurate: bool,
            saturation: engine.Saturation, admits: Callable[[Callable, Callable], bool],
-           in_range: Callable[[Callable], bool] | None = None,
-           equal: Sequence[tuple[int, int]] = (), variants: int = VARIANTS) -> Choice:
+           in_range: Callable[[Callable], bool] | None = None, baseline: Callable | None = None,
+           equal: Sequence[tuple[int, int]] = (), linear: Sequence[int] = (),
+           variants: int = VARIANTS) -> Choice:
     """`function`'s form chosen for operands of `operands`' shapes and dtypes: its candidates proposed in
     order of price (the form as written, the cheapest and the most stable extractions, and each root's
     forms beside the others' cheapest, `VARIANTS`, each distinct one priced as a whole, `_priced`), then each
@@ -75,12 +76,26 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     accurate than any admissible form proposed, and a form that is not (one past the float's range) blocks
     none. With `in_range` (whether a candidate is finite wherever its float64 truth is), a candidate out of
     range is never proposed, the form as written with it: the first in range in price order is then the
-    reference every other is admitted against; none in range is refused, as a rule the engine lacks.
+    reference every other is admitted against; none in range is refused, as a rule the engine lacks. With
+    `baseline` (a site's former arithmetic, `generate.TangentForm.baseline`), it is the reference in place of
+    the form as written, never chosen itself: every candidate admitted against it, none standing admitted.
     `equal` holds pairs `(output, operand)`, each output equal to that operand in the reals (a derived
     tangent's recomputed meaning and the forward's value, `dew.algebra.tangents.derivative`), so a form may
-    read the operand wherever it read the output's computation. `variants` is each root's count of forms
-    proposed (`VARIANTS`; a range filter's choice reads more, among forms one price apart, one ordering of
-    a product in range where another is not)."""
+    read the operand wherever it read the output's computation. `linear` names the operands the function is
+    linear in (a derived tangent's directions), each of which a normalized quotient divides down before its
+    coefficient multiplies it (`factored.normalized`). `variants` is each root's count of forms proposed
+    (`VARIANTS`; a range filter's choice reads more, among forms one price apart, one ordering of a product
+    in range where another is not)."""
+    written, candidates = proposed(function, operands, saturation=saturation, equal=equal, linear=linear,
+                                   variants=variants)
+    return _chosen(written, candidates, admits=admits, accurate=accurate, in_range=in_range,
+                   baseline=baseline)
+
+
+def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, saturation: engine.Saturation,
+             equal: Sequence[tuple[int, int]] = (), linear: Sequence[int] = (),
+             variants: int = VARIANTS) -> tuple[Candidate, list[Candidate]]:
+    """`choose`'s proposal: the form as written and every candidate (`choose`), in order of price."""
     closed, shaped = jax.make_jaxpr(function, return_shape=True)(*operands)
     region = terms.region(closed)
     facts = setting.target()
@@ -100,6 +115,16 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
         for index, forms in enumerate(graph.extract_multiple(list(roots), variants)):
             for number, form in enumerate(forms):
                 proposed[f"root {index}'s form {number}"] = [*cheapest[:index], form, *cheapest[index + 1:]]
+    # Each root's quotient with its numerator cancelled over the reals (`factored.normalized`): a quotient
+    # rule's `N' D - N D'` exactly, which no rounded rewrite reaches; an operand equal to an output read as
+    # that output's computation (a derived tangent's saved forward value, `equal`), each linear operand
+    # divided down before its coefficient multiplies it (a tangent's directions, `linear`).
+    leaves = len(closed.consts)
+    aliases = {terms.key(terms.Term.leaf(leaves + operand)): made for output, operand in equal
+               if (made := region.outputs[output]) is not None}
+    moving = [terms.Term.leaf(leaves + operand) for operand in linear]
+    if (normal := factored.normalized(region, roots, aliases=aliases, linear=moving)) is not None:
+        proposed["normalized"] = normal
     written = _reprinted("as written", written_seconds.value, function, operands, tree)
     candidates, seen = [written], set()
     for name, chosen in proposed.items():
@@ -112,6 +137,14 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     candidates = _distinct([*candidates, *(found for candidate in candidates
                                            if (found := compensated(candidate, operands, tree)) is not None)])
     candidates.sort(key=lambda candidate: (candidate.compensated, candidate.seconds))
+    return written, candidates
+
+
+def _chosen(written: Candidate, candidates: list[Candidate], *, admits: Callable[[Callable, Callable], bool],
+            accurate: bool, in_range: Callable[[Callable], bool] | None,
+            baseline: Callable | None = None) -> Choice:
+    """`choose`'s choice among `candidates`, `written` the form as written (`choose`'s `baseline` the
+    reference in its place where given)."""
     if in_range is not None:
         proposed_all = tuple(candidates)
         candidates = [candidate for candidate in candidates if in_range(candidate.function)]
@@ -120,20 +153,24 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
                              f"reaching a form in range (proposed {[found.name for found in proposed_all]})")
         if written not in candidates:
             written = candidates[0]
+    # The anchor every candidate is admitted against: the form as written, which stands admitted itself, or
+    # the baseline, a reference alone.
+    anchor, standing = (written.function, written) if baseline is None else (baseline, None)
+    passing = (candidate for candidate in candidates
+               if candidate is standing or admits(candidate.function, anchor))
     if not accurate:
-        for candidate in candidates:
-            if candidate is written or admits(candidate.function, written.function):
-                return Choice(candidate, tuple(candidates))
-    # Under the accurate numerics, every candidate as exact as the form as written is a reference, each
-    # admitted against it once: one that is not (a regrouping past the float's range where the form as
-    # written is finite) raises no bar and is never chosen.
-    references = [written, *(candidate for candidate in candidates if candidate is not written
-                             and admits(candidate.function, written.function))]
-    admissible = {id(reference) for reference in references}
-    for candidate in candidates:
-        if id(candidate) in admissible and all(
-                admits(candidate.function, reference.function) for reference in references
-                if reference is not candidate and (candidate is written or reference is not written)):
+        # The first in price order admitted: no later candidate judged.
+        if (first := next(passing, None)) is not None:
+            return Choice(first, tuple(candidates))
+        raise ValueError("no candidate is as exact as its baseline: the gate admits none")
+    # Under the accurate numerics, every candidate as exact as the anchor is a reference too, each admitted
+    # against it once: one that is not (a regrouping past the float's range where the form as written is
+    # finite) raises no bar and is never chosen.
+    admitted = list(passing)
+    references = [anchor, *(candidate.function for candidate in admitted if candidate is not standing)]
+    for candidate in admitted:
+        if all(admits(candidate.function, reference) for reference in references
+               if reference is not candidate.function and (candidate is standing or reference is not anchor)):
             return Choice(candidate, tuple(candidates))
     raise ValueError("no candidate is as exact as every other: the gate admits none")
 

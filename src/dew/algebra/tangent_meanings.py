@@ -1,7 +1,7 @@
 """The meanings of the derivatives the engine derives (`dew.algebra.tangent_cases`' declarations): each
-the function as written whose JAX derivative its tangent is, by its declaration's name (`MEANINGS`), with its
-float64 truth where that derivative rounds it away (`TRUTHS`). Plain JAX alone, read at run time where
-float64 operands take the truth's own tangent (`dew.algebra.tangents.tangent`)."""
+the function as written whose JAX derivative its tangent is, by its declaration's name (`MEANINGS`). Plain
+JAX alone, read at run time where an operand's dtype has no generated form (`dew.algebra.tangents.tangent`):
+its JAX derivative the tangent. Their float64 truths, generation's alone, are the declarations'."""
 
 from __future__ import annotations
 
@@ -59,24 +59,20 @@ def logistic(x):
     return activations.logistic_meaning(x)
 
 
-def logistic_truth(x, direction):
-    """The logistic's derivative as `s(x) s(-x)`, which float64's `s (1 - s)` rounds to zero past 37."""
-    from dew.nn import activations
-
-    return direction * activations.logistic_meaning(x) * activations.logistic_meaning(-x)
-
-
 def gelu_exact(x):
     """`0.5 x erfc(-x / sqrt(2))` in at least float32, rounded once to `x`'s dtype:
     `activations.exact_gelu`'s meaning."""
     return jax.nn.gelu(_wide(x), approximate=False).astype(x.dtype)
 
 
+def squash(r):
+    """`r / (1 + |r|)`, ATK's fast squash (`dew.nn.kernels.preconditioned`), bounded in (-1, 1)."""
+    return r / (1.0 + jnp.abs(r))
+
+
 MEANINGS = {"compensated_sum": compensated_sum, "compensated_pair_sum": compensated_pair_sum,
             "largest_peak": largest_peak, "exp": exp, "exp2": exp2, "softplus": softplus,
-            "logistic": logistic, "gelu_exact": gelu_exact}
+            "logistic": logistic, "gelu_exact": gelu_exact, "squash": squash}
 """Each derived tangent's meaning, by its declaration's name."""
 
-TRUTHS = {"logistic": logistic_truth}
-"""Each derived tangent's float64 truth over `(*primals, *directions)` where its meaning's own derivative
-rounds it away (`generate.TangentForm.truth`), by its declaration's name."""
+
