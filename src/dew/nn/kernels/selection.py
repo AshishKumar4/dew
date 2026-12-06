@@ -337,9 +337,9 @@ def _decided[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ..
         old = None if insisted is not None else _old_route(op, case, reported=reported)
         if old is not None:
             return (*old, None)
-        if insisted is None and (stated := _stated(op, case)) is None:
+        preferred = insisted if insisted is not None else _stated(op, case)
+        if preferred is None:
             return _ordered(op, case)
-        preferred = insisted or stated
         first = op.kernel(preferred)
         # An insisted kernel hands a call a handoff turns down first, to the op's next kernels in turn; a
         # generic one to the next generic ones.
