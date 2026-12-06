@@ -655,9 +655,16 @@ def test_a_turned_call_on_the_template_is_on_par_with_the_portable_math_interpre
     backward trains it (`mainloop_backward.fast_backward_form`). Both arms take the turns' gradient from one
     crossing form (`turned.turn_gradient`), which the recurrence a token at a time holds
     (test_recurrence_chunk's turned states), not this pair (row 7971); packed, four tasks (row 6745); one
-    sequence, two (125 s whole in train 1197's CI, row 11979)."""
+    sequence, two (125 s whole in train 1197's CI, row 11979). The template's packed call bounded as a layer
+    bounds its batch (`max_segments`, its rows' most documents): unbounded it laid a slot a token, each dead
+    one walked by the interpreter (its two first-wave tasks 607 CPU-s in train-20261205T063024Z); the turned
+    form's unbounded layout keeps its witness, test_recurrence_mosaic_gradient's fp32 turned-packed cell."""
+    documents = ((0, 24, 40), (10, 48))
+    most = max(len(firsts) + (firsts[0] != 0) for firsts in documents)
+
     def on(route, operands, starts=None):
-        return chunk_on(route, TURNED, dataclasses.replace(operands, starts=starts))
+        bound = {'max_segments': most} if route == 'mosaic_gpu' and starts is not None else {}
+        return chunk_on(route, TURNED, dataclasses.replace(operands, starts=starts), **bound)
 
     def drawn(seed):
         (operands,) = hooked_draw(TURNED, packed=False, seed=seed)
@@ -666,7 +673,7 @@ def test_a_turned_call_on_the_template_is_on_par_with_the_portable_math_interpre
         return operands, cotangents(operands, seed)
 
     assert_packed_on_par(formed('fast', functools.partial(on, 'mosaic_gpu')), functools.partial(on, 'xla'),
-                         drawn, f'{TURNED} on the template', packed=packed, documents=((0, 24, 40), (10, 48)),
+                         drawn, f'{TURNED} on the template', packed=packed, documents=documents,
                          length=LENGTH, seeds=32)
 
 
