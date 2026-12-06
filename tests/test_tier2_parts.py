@@ -8,6 +8,7 @@ check 1 against its own code run by transformers, from that code's float64 twin.
 """
 import contextlib
 import json
+from typing import Any
 
 import jax
 import numpy as np
@@ -967,7 +968,9 @@ def test_a_decoder_norming_its_rotated_heads_decodes_through_its_cache_as_transf
     scatter_weights(model)
     model.save_pretrained(tmp_path)
     loaded = Pretrained.load(tmp_path, dtype="float32")
-    source = transformers_model(tmp_path)
+    # transformers' own causal LM, typed as its auto class builds it, whose `generate` its stubs bind to no
+    # concrete class: read as the object it is.
+    source: Any = transformers_model(tmp_path)
     ids = torch.as_tensor(np.random.default_rng(0x3078).integers(3, config.vocab_size, (1, 6)))
     with torch.no_grad():
         drawn = source.generate(ids, max_new_tokens=8, min_new_tokens=8, do_sample=False)
