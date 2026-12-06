@@ -763,6 +763,9 @@ class Run:
     clamped: bool
     """Whether its log decays are clamped before their prefix is summed (`Lane.clamped`,
     `mainloop.clamps`)."""
+    kept: tuple = ()
+    """What its forward kept for the fast backward, as its program returned it (`chunk_forward.kept_forward`'s
+    `(inverse, kept)`), which the backward's witness takes (`_captured_backward`)."""
 
     @property
     def chunks(self) -> int:
@@ -1040,7 +1043,8 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
             return launched(program, (*x, starts), f"kept forward of {x[0].shape[1]} tokens, {form}",
                             records=False)
 
-        kept_o, kept_final, (a, (w, h, c, _, _)) = kept(*operands, starts=starts)
+        kept_o, kept_final, forward_kept = kept(*operands, starts=starts)
+        a, (w, h, c, _, _) = forward_kept
         for native, own in ((o, kept_o), (final, kept_final)):
             assert np.array_equal(np.asarray(native).view(np.uint8), np.asarray(own).view(np.uint8)), \
                 "the certify build is the production program"
@@ -1089,7 +1093,7 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
                rounded_prefix=mainloop.prefix_limbs(np.ndim(g) == 4, decay_bound, chunk, dtype) == 1,
                clamped=mainloop.clamps(np.ndim(g) == 4, decay_bound, chunk, dtype),
                c=chunked(c, value_width), o=output.transpose(0, 2, 1, 3), carries=np.stack(carries),
-               begins=begins)
+               begins=begins, kept=forward_kept)
 
 
 def _summed_parts(x, parts: int, rows: int, taken: int | None = None) -> np.ndarray:
@@ -1726,7 +1730,8 @@ def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda
                        named: str = "", run: Run | None = None) -> tuple:
     """The fast backward of a call over one row (`draw`'s `operands`; under the `delta` rule, or without it
     the SSD's route's under the run's fast forms), run as a training step runs it (the route's VJP), and the
-    same build's `mainloop_backward.kept_backward` at the forward's kept values, checked to give the step's
+    same build's `mainloop_backward.kept_backward` at the forward's kept values (its recording's, `Run.kept`),
+    checked to give the step's
     gradients bit for bit: its forward's run (`recorded`), the output and final memory gradients `seed`
     draws, the launches' outputs as stored (`Kept`, its prepared run left in the program) and `extras` of
     that prepared run, as the program returns them (`named` the program's name beside them). `run` is the
@@ -1758,14 +1763,15 @@ def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda
                             if isinstance(observed.op, template.Mosaic)]
         unit_pairs, decay_bound = bound.arguments.get("unit_pairs", False), bound.arguments.get("decay_bound")
 
+        # The forward's kept values as its own run kept them (`Run.kept`), the program's operands: the
+        # backward's program held its own forward again before, 5 to 9 s of each one's compile.
+        forward_kept, tree = jax.tree.flatten(run.kept)
+
         def kept(*x):
             # Its family read from its operands, a family no identity states (`launched`'s statement).
             family = mainloop.issued(jnp.result_type(*x[:3]))[0]
-            _, _, (inverse, held) = chunk_forward.kept_forward(*x[:6], tiles=tiles, scale=scale,
-                                                         rounded=rounded, delta=delta, family=family,
-                                                         interpret=interpret, unit_pairs=unit_pairs,
-                                                         decay_bound=decay_bound)
-            grads, saved = mainloop_backward.kept_backward(*x, tiles=tiles, scale=scale, rounded=rounded,
+            inverse, held = jax.tree.unflatten(tree, x[8:])
+            grads, saved = mainloop_backward.kept_backward(*x[:8], tiles=tiles, scale=scale, rounded=rounded,
                                                            delta=delta, family=family, interpret=interpret,
                                                            inverse=inverse, kept=held, unit_pairs=unit_pairs,
                                                            decay_bound=decay_bound)
@@ -1773,7 +1779,8 @@ def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda
             return grads, saved._replace(run=None), extras(saved.run)
 
         label = f"kept backward{named}, delta {delta}, rounded {rounded}"
-        grads, saved, extra = launched(jax.jit(kept), (*operands, do, dfinal), label, records=False)
+        grads, saved, extra = launched(jax.jit(kept), (*operands, do, dfinal, *forward_kept), label,
+                                       records=False)
     for mine, theirs in zip(grads[:6], native, strict=True):
         assert np.array_equal(np.asarray(mine).view(np.uint8), np.asarray(theirs).view(np.uint8)), \
             "the certify build is the production program"
