@@ -137,7 +137,7 @@ def structure(config: Mapping[str, object]) -> str:
             return type(field).__name__
         named = [member for member in field if isinstance(member, str)]
         if len(named) == len(field):
-            return [member for member in sorted(set(named))]
+            return sorted(set(named))
         return [shape(member) for member in field[:1]]
 
     shaped = shape(json.loads(json.dumps(config)))
