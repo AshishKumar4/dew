@@ -15,6 +15,6 @@ from dew.nn.kernels.templates import attention as template
 @pytest.mark.parametrize("kept", [template.Kept.SPLIT, template.Kept.NONE], ids=["training", "inference"])
 def test_a_prologued_forward_compiles_spill_free_at_its_derived_config_on_a_b200(kept, prologue):
     """An attention forward under its query and key prologues over causal tokens at the config its derivation
-    gives on a compile-only B200 (Qwen3.5-4B's 16 heads over 4, 256 wide, over 12,288 tokens): every
+    gives on a compile-only B200 (16 query heads over 4 key heads, 256 wide, 12,288 tokens): every
     launch compiled by ptxas spilling nothing (`compiled_spill_free`)."""
     compiled_spill_free("sm100", (12288, 16, 4, 256), kept, prologue)

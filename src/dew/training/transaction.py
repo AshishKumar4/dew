@@ -1815,9 +1815,8 @@ class Transaction:
         """Whether the window the step replays, its loss unscaled and its update taken whole, reads no
         gradient of a microbatch's own (`_pulled`): the commit replays the window's every microbatch, this
         one realized afresh, under the pooled loss's cotangent, so its forward's residuals live through no
-        backward and no replay (a decision step whose loss weighs its consistency term, 8 layers of a 4B
-        model at split 2: 28.4 GiB a step and 82 s to compile against 18.5 GiB and 43 s). A host step, one
-        that updates its runs in their backward or summarizes its cotangents takes its own."""
+        backward and no replay. A host step, one that updates its runs in their backward or summarizes its
+        cotangents takes its own."""
         return (not host and state.accumulation is not None and not self.shared and state.scale is None
                 and not holds_back(state.opt_state) and planned is None and probing is None)
 

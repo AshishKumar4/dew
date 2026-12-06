@@ -137,16 +137,6 @@ seams: "port-cells": {
 	}
 }
 
-seams: "scan-cells": {
-	kind:    "declared-set"
-	purpose: "each cell routes the SSD scan to its Pallas port on a receipt that shows the port faster"
-	paths:   ["src/dew/nn/kernels/recurrence_chunk.py"]
-	entries: "SCAN_CELLS"
-	declared: {
-		"(mma.sync, training)": "the SSD's training on an A100"
-	}
-}
-
 seams: "grouped-cells": {
 	kind:    "declared-set"
 	purpose: "the 4B's projections a receipt timed over grouped_cells.FOUR_B_TIMED's rows, each a cell where its winner is not its kind's route (grouped_matmul.DECLARED, derived with the scoreboards' kinds and parity cells, grouped_cells.SCOREBOARDS); a cell leaves once the template catches up"

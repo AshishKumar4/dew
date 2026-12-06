@@ -1240,8 +1240,7 @@ def prologued(operand: jax.Array, mod: Callable | None, params: tuple[Side, ...]
 def key_prologue_taken(key: jax.Array, hooks: Hooks) -> tuple[jax.Array, Hooks]:
     """`key` under `hooks`' key prologue (`prologued`), and `hooks` without it: a forward's every query tile
     reads every key tile it walks, so a prologue taken where a program loads them would run once a query
-    tile a key, where XLA's program before the launch takes it once (a causal call's keys are read by as many
-    query tiles as its queries make)."""
+    tile a key, where XLA's program before the launch takes it once."""
     if hooks.key.fn is None:
         return key, hooks
     return (prologued(key, hooks.key.fn, hooks.key.sides),

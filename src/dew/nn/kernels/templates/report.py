@@ -1406,8 +1406,8 @@ def reversed_run(launch: Callable) -> Callable:
     the tuner times (`tuning._measured`) a launch whose call carries its derivative by: its forward and its
     pullback at unit cotangents, differentiated along its inexact operands alone, the others closed over.
     Its outputs too, as a step reads them: dropped, the kernels writing only them were dead code to XLA and
-    went uncertified (the 4B decision step's recurrence_output, LF-PROMO3, whose program then stepped its
-    producer down a whole-step relowering a rung)."""
+    went uncertified (a recurrence's output kernel, LF-PROMO3, whose program then stepped its producer down
+    a whole-step relowering a rung)."""
     def run(*operands):
         inexact = [jnp.issubdtype(jnp.result_type(operand), jnp.inexact) for operand in operands]
 
