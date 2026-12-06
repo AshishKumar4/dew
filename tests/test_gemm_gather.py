@@ -393,3 +393,68 @@ def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
         assert offered is not None and offered not in refused and op.legal(ba, offered, target), offered
 
 
+def _routed(rows, matrix, *, routes=2, **options):
+    """`rows`' first token read by `routes` routes of one group of a gathered projection by `matrix`."""
+    return gemm.gemm(rows, matrix, jnp.asarray([routes], jnp.int32),
+                     gather=jnp.zeros((routes,), jnp.int32), **options)
+
+
+def test_a_gathered_calls_tangent_is_its_typed_programs():
+    """A gathered bf16 call's forward-mode tangent is its typed program's (rows 13588, 15757's review): a
+    prologue reading its operand's dtype differentiated at the compute dtype the forward calls it in (x times
+    2 in bf16, 3 in any other: 2); an fp32 master matrix of 1 + 2^-9 rounded to bf16 as the forward
+    multiplies it (1); the rows' and the matrix's terms summed before one rounding into a bf16 output (a row
+    (1, 1) along (-1, 0), a column (1, 0) along (1, 2^-9): 2^-9, where each term rounded apart cancels to 0);
+    a prologue derivative through an opaque callback or a bitcast chain, the identity (1); and an epilogue's
+    boolean output's tangent its float0."""
+    row = jnp.zeros((1, 64), jnp.bfloat16).at[0, 0].set(1.0)
+    unit = jnp.zeros((1, 64, 64), jnp.bfloat16).at[0, 0, 0].set(1.0)
+    along = jnp.zeros_like(row).at[0, 0].set(1.0)
+
+    def typed(x):
+        return x * (2 if x.dtype == jnp.bfloat16 else 3)
+
+    _, moved = jax.jvp(lambda rows: _routed(rows, unit, prologue=Hook(typed), compute=jnp.bfloat16,
+                                            out_dtype=jnp.float32), (row,), (along,))
+    assert float(moved[0, 0]) == 2.0
+
+    master = jnp.zeros((1, 64, 64), jnp.float32).at[0, 0, 0].set(1.0 + 2.0 ** -9)
+    _, moved = jax.jvp(lambda rows: _routed(rows, master, compute=jnp.bfloat16, out_dtype=jnp.float32),
+                       (row,), (along,))
+    assert float(moved[0, 0]) == 1.0
+
+    both = row.at[0, 1].set(1.0)
+    column = jnp.zeros_like(unit).at[0, 0, 0].set(1.0).at[0, 1, 0].set(2.0 ** -9)
+    _, moved = jax.jvp(lambda rows, matrix: _routed(rows, matrix, compute=jnp.bfloat16,
+                                                    out_dtype=jnp.bfloat16),
+                       (both, unit), (-along, column))
+    assert float(moved[0, 0]) == 2.0 ** -9
+
+    # A prologue derivative through an opaque callback (its result types fixed) or a bitcast chain (its
+    # shapes read its operands' widths): the identity's 1, not an error.
+    def through_callback(x):
+        return lambda dx: jax.pure_callback(np.asarray, jax.ShapeDtypeStruct(dx.shape, dx.dtype), dx)
+
+    def through_bits(x):
+        def identity(dx):
+            bits = jax.lax.bitcast_convert_type(dx, jnp.uint16).astype(jnp.uint32) << 16
+            return jax.lax.bitcast_convert_type(bits, jnp.float32).astype(dx.dtype)
+        return identity
+
+    for jvp in (through_callback, through_bits):
+        def routed(rows, jvp=jvp):
+            return _routed(rows, unit, prologue=Hook(lambda x: x), prologue_jvp=jvp, compute=jnp.bfloat16,
+                           out_dtype=jnp.float32)
+
+        _, moved = jax.jvp(routed, (row,), (along,))
+        assert float(moved[0, 0]) == 1.0, jvp.__name__
+
+    def signed(acc):
+        return acc, acc > 0
+
+    out, moved = jax.jvp(lambda rows: _routed(rows, unit, epilogue=Hook(signed), compute=jnp.bfloat16,
+                                              out_dtypes=(jnp.float32, jnp.bool_), out_dtype=jnp.float32),
+                         (row,), (along,))
+    assert (float(moved[0][0, 0]), moved[1].dtype, bool(out[1][0, 0])) == (1.0, jax.dtypes.float0, True)
+
+
