@@ -410,6 +410,7 @@ def test_a_marked_calls_top_level_names_reach_an_enclosing_remat_policy():
     from dew.nn.derivatives import marked
 
     x, y = (jnp.asarray(np.random.default_rng(seed).normal(size=8), jnp.float32) for seed in (1, 2))
+
     def spanned(x, y):
         return y, SymbolicZero(jax.typeof(x)), checkpoint_name(jnp.sin(x), "kept")
 
