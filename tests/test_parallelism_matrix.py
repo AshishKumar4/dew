@@ -51,6 +51,7 @@ from witnessed import witnessed
 
 CELLS: dict[str, tuple[str, ...]] = {
     "dense_sft": ("fsdp4", "tensor2_sequence2"),
+    "looped_gathered": ("fsdp4", "fsdp2_explicit"),
     "dense_dpo": ("fsdp4", "sequence4"),
     "dense_mdlm": ("sequence4", "fsdp2_tensor2", "fsdp2_explicit"),
     "grouped": ("fsdp2_tensor2",),
@@ -78,7 +79,8 @@ REFUSED: dict[tuple[str, str], str] = {
 
 
 SEEDS: dict[str, int] = {
-    "dense_sft": 128, "dense_dpo": 64, "dense_mdlm": 128, "grouped": 64, "gated": 64, "moe_exchange": 64,
+    "dense_sft": 128, "looped_gathered": 64,
+    "dense_dpo": 64, "dense_mdlm": 128, "grouped": 64, "gated": 64, "moe_exchange": 64,
     "mla_dpo": 16, "hybrid_sft": 128, "shared_tail": 32, "mamba1_packed": 8, "dense_packed": 32,
     "rigel_packed": 128, "mmdit": 8, "dit": 8, "jepa": 128, "multimodal": 64, "dense": 64,
 }
@@ -141,11 +143,14 @@ def assert_matches_one_device(model, layout, devices, references, seeds: int, wi
 
 UNSHARDED = [case.values for case in witnessed(
     [pytest.param(*cell, id=name) for cell, name in zip(cells(*SEEDS), named(cells(*SEEDS)), strict=True)],
-    ("dense_dpo-fsdp4", "mla_dpo-sequence4", "jepa-data4_explicit", "mamba1_packed-fsdp2_explicit"))]
+    ("dense_dpo-fsdp4", "mla_dpo-sequence4", "jepa-data4_explicit", "mamba1_packed-fsdp2_explicit",
+     "looped_gathered-fsdp4", "looped_gathered-fsdp2_explicit"))]
 """The cells that went red in CI (Nov 6 to Dec 3; `witnessed`): of the DPO decoders' event, in which both
 decoders went red on fsdp and on sequence layouts together, one cell of each decoder and each layout; the
 JEPA encoder's data cell, red on its own; and the packed Mamba's cell whose step read back from the
-compilation cache deadlocked (`READ_BACK`, row 10128)."""
+compilation cache deadlocked (`READ_BACK`, row 10128). And a looped decoder's passes reading their block
+gathered (`Loop.gathered`, row 15418), each layer's gradients summed over its passes before their one
+reduction, on par with one device under the axes that split them, as no other test of it holds."""
 
 
 @pytest.mark.mesh(devices=8)

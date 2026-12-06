@@ -15,8 +15,10 @@ import contextlib
 import dataclasses
 import functools
 import gc
+import itertools
 import json
 import logging
+import math
 import tempfile
 import threading
 import time
@@ -33,11 +35,11 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew._coordination import from_every_process
 from dew._devices import device_memory, pool_share, pool_statement, stated_share
 from dew._records import JSON
-from dew.batch import Batch
+from dew.batch import Batch, at_path
 from dew.data.dataset import rows_of
 from dew.distributed.host import snapshot
 from dew.distributed.placement import Layout, MeshSpec, Placement, explicit_axes, placed_bytes
-from dew.mesh import LayoutRefused
+from dew.mesh import FSDP_AXIS, LayoutRefused
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import (
     OuterProgram,
@@ -48,7 +50,14 @@ from dew.nn.kernels.options import (
     shapes_of,
 )
 from dew.nn.kernels.templates import compiling, report
-from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS, RecomputeStatement, StatesRecompute
+from dew.nn.protocols import (
+    COPIES_SCOPE,
+    HEAD_SCOPE,
+    WHOLE_LOGITS,
+    Looped,
+    RecomputeStatement,
+    StatesRecompute,
+)
 from dew.objectives.base import RECORD, Objective, Pooled, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, apart, together
@@ -348,6 +357,7 @@ def held_objects() -> Iterator[None]:
                 gc.set_threshold(*_THRESHOLDS)
 
 
+
 def walked(candidates: Sequence[int], first: int, fits: Callable[[int], bool],
            after: Callable[[int], int | None], *, coarsest: int | None = None) -> int | None:
     """The split a step reads its batch in at the rung the objective stands on, or None where none of
@@ -556,7 +566,9 @@ class Rung:
     head's tile and fusion, whether the step compiles under XLA's defaults (`required` alone) and whether it
     reads narrow copies, all `FitSearch.at` puts the objective and the search at; and whether its step keeps
     each layer's gathered compute weights for its backward (`gathered`, `StepSettings.gathered`), a place
-    the offline frontier alone asks (`FitSearch.above`)."""
+    the offline frontier alone asks (`FitSearch.above`); and whether its looped decoder reads its block
+    gathered once (`loop_gathered`, `StepSettings.loop_gathered`), a place the search asks beside the one
+    its ladder names (`FitSearch.gathered_beside`, `FitSearch.jumped`)."""
     modules: tuple[nn.Module, ...]
     tile: tuple[int, int] | None
     fused: bool
@@ -564,15 +576,16 @@ class Rung:
     narrow: bool
     ns_group: int | None = None
     gathered: bool = False
+    loop_gathered: bool = False
 
     @staticmethod
     def of(objective, xla_defaults: bool, narrow: bool, ns_group: int | None = None,
-           gathered: bool = False) -> Rung:
+           gathered: bool = False, loop_gathered: bool = False) -> Rung:
         """Where `objective` stands, under XLA's defaults or not, reading narrow copies or not, joining
-        its Newton-Schulz stacks `ns_group` at a time (all where None), and keeping its gathered weights or
-        not."""
+        its Newton-Schulz stacks `ns_group` at a time (all where None), keeping its gathered weights or
+        not, and reading its looped block gathered or not."""
         return Rung(tuple(entry.module for entry in objective.program_key()), head_tile_of(objective),
-                    head_fused_of(objective), xla_defaults, narrow, ns_group, gathered)
+                    head_fused_of(objective), xla_defaults, narrow, ns_group, gathered, loop_gathered)
 
     def put(self, objective) -> None:
         """`objective` at this rung: its modules and its head's tile and fusion. The options and copies are
@@ -1071,8 +1084,8 @@ class Lower(Protocol):
     a time (`ns_group`) and whether it keeps its gathered weights (`gathered`), at the objective's rung,
     lowered (`FitSearch.lower`)."""
 
-    def __call__(self, split: int, narrow: bool, ns_group: int | None, gathered: bool = False
-                 ) -> Candidate: ...
+    def __call__(self, split: int, narrow: bool, ns_group: int | None, gathered: bool = False,
+                 loop_gathered: bool = False) -> Candidate: ...
 
 
 @contextlib.contextmanager
@@ -1149,6 +1162,15 @@ class FitSearch[LossT, EffectsT]:
     resumed: JSON
     gathered: bool = False
     """Whether the step it lowers keeps each layer's gathered compute weights (`Rung.gathered`)."""
+    loop_gathered: bool = False
+    """Whether the step it lowers reads its looped decoder's block gathered once (`Rung.loop_gathered`)."""
+    token_axes: tuple[str, ...] = ()
+    """The mesh axes the run's layout may split a step's tokens over (`looping.stream_axes`), which a
+    gathered loop's passes may hold its block whole over beside FSDP's: what `gathered_copy` prices over."""
+    staged: bool = False
+    """Whether the run's state holds a stacked run of the objective's layers on its stages
+    (`dew.training.stages.StageLocal.sites`): a gathered loop's passes read its block by its stored layers,
+    which such a state holds none of, so the search reads no block gathered there."""
     remat: Remat = "auto"
     """What the step may recompute (`FitPolicy.remat`): "auto" its whole ladder, "selective" short of each
     module's whole recomputation, "none" and "full" its start's remat alone, its head's rungs above it."""
@@ -1385,14 +1407,14 @@ class FitSearch[LossT, EffectsT]:
 
         with spending() as spent:
             lowered = report.lowered_aside(lambda: self.lower(split, self.narrow, self.ns_group,
-                                                              self.gathered),
+                                                              self.gathered, self.loop_gathered),
                                            lambda: self.relowering(split),
                                            lambda candidate: candidate.program)
         return dataclasses.replace(lowered, spent=spent)
 
     def relowering(self, split: int) -> Candidate:
         """The step at `split` lowered afresh past a kernel that spilled (`Relowered`)."""
-        return self.lower(split, self.narrow, self.ns_group, self.gathered)
+        return self.lower(split, self.narrow, self.ns_group, self.gathered, self.loop_gathered)
 
     def after(self, candidates: Sequence[int], index: int) -> int | None:
         """The split `forecast` asks after `candidates[index]` missed."""
@@ -1420,7 +1442,7 @@ class FitSearch[LossT, EffectsT]:
 
     def current(self) -> dict[str, JSON]:
         return rung_record(self.objective, self.xla_defaults, narrow=self.narrow, ns_group=self.ns_group,
-                           gathered=self.gathered)
+                           gathered=self.gathered, loop_gathered=self.loop_gathered)
 
     def rung(self) -> str:
         return json.dumps(self.current(), sort_keys=True)
@@ -1611,13 +1633,15 @@ class FitSearch[LossT, EffectsT]:
 
     def rung_now(self) -> Rung:
         """Where on the ladder the objective and the search stand (`Rung`)."""
-        return Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group, self.gathered)
+        return Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group, self.gathered,
+                       self.loop_gathered)
 
     def at(self, rung: Rung) -> None:
         """Put the objective and the search at `rung`."""
         rung.put(self.objective)
         self.xla_defaults, self.narrow, self.ns_group, self.gathered = (rung.xla_defaults, rung.narrow,
                                                                          rung.ns_group, rung.gathered)
+        self.loop_gathered = rung.loop_gathered
 
     def own_defaults(self) -> tuple[bool, ...]:
         """Whether each place of the ladder is asked under the step's options alone, or under XLA's defaults
@@ -1682,10 +1706,13 @@ class FitSearch[LossT, EffectsT]:
         start = self.rung_now()
         after = functools.partial(self.after, candidates)
         split, resumed = self.start_walked(candidates, first)
-        if split is not None:
-            return split
-        # The rungs walked already, all missed: none is asked again; and each as its record names it.
+        if split is None and start.loop_gathered:
+            start, (split, resumed) = self.sharded(start), self.start_walked(candidates, first)
+        # The rungs walked already: none is asked again; and each as its record names it (a start missed read
+        # gathered no place the climb reads, its name the sharded one's).
         self.asked = [start]
+        if split is not None:
+            return self.gathered_beside(start, split)
         named = [self.rung()]
 
         def ask(rung: Rung, said: str, first: int = 0) -> int | None:
@@ -1833,6 +1860,83 @@ class FitSearch[LossT, EffectsT]:
             self.moved(at, candidates[jump.first], jump.freed, jump.short)
         return split
 
+    def gathered_copy(self, candidate: Candidate) -> int | None:
+        """The bytes a device of this process holds more where the step reads its looped decoder's block
+        gathered once (`planned_gathering`: one reduce-scatter of its gradient a layer where each pass
+        reduced its own, row 15418): each parameter of the decoder as the step runs it
+        (`Objective.looped`) that its passes read gathered (`LoopGathering.gathered_reads`), held whole over
+        FSDP and the axes the layout may split the step's tokens over (`token_axes`, at most) as its placement
+        holds it over every other axis, in the dtype the step reads (its narrow copy's where it holds one),
+        and a matrix's gradient's partial sum in its own dtype, past the shard each holds. None where the
+        search may not read it gathered: the run states its gathering, the state holds stacked runs
+        (`staged`), the decoder loops no one block twice or more, or its passes may not gather
+        (`looping.gatherable`)."""
+        from dew.nn.backbones.looping import gatherable, gathered_axes
+
+        prepared = candidate.prepared
+        looped = None if self.loop_gathered or self.staged else self.objective.looped(prepared.variables)
+        if looped is None:
+            return None
+        decoder, variables = looped
+        if (decoder.loop_gathered() is not False or not isinstance(decoder, Looped) or decoder.loop is None
+                or decoder.loop.steps < 2 or not isinstance(decoder, nn.Module)
+                or not gatherable(decoder.bind(variables), decoder.gathered_span(),
+                                  self.mesh.shape.get(FSDP_AXIS, 1))):
+            return None
+        read = None if prepared.compute is None else self.objective.looped(prepared.compute)
+        reads = {} if read is None else read[1].get("params", {})
+        dropped = gathered_axes(tuple(axis for axis in self.token_axes if self.mesh.shape.get(axis, 1) > 1))
+        held = 0
+        for path, leaf in jax.tree_util.tree_leaves_with_path(variables.get("params", {})):
+            keys = tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
+            if not decoder.gathered_reads(keys):
+                continue
+            spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
+            shard = whole = 1
+            for size, entry in itertools.zip_longest(leaf.shape, spec):
+                axes = () if entry is None else (entry,) if isinstance(entry, str) else tuple(entry)
+                shard *= size // math.prod(self.mesh.shape[axis] for axis in axes)
+                kept = (axis for axis in axes if axis not in dropped)
+                whole *= size // math.prod(self.mesh.shape[axis] for axis in kept)
+            copy = at_path(reads, keys)
+            extra = whole - shard
+            source = copy if isinstance(copy, jax.Array | jax.ShapeDtypeStruct) else leaf
+            held += extra * source.dtype.itemsize
+            held += extra * leaf.dtype.itemsize if leaf.ndim >= 2 else 0
+        return held or None
+
+    def sharded(self, start: Rung) -> Rung:
+        """`start`, a rung its plan read gathered (a checkpoint's, a saved plan's) that misses here, with its
+        block read where it lies, the search put at it to ask it from its first split before any lighter
+        place: the gathered copy a choice of room its plan made where it held more (row 15418's review)."""
+        place = dataclasses.replace(start, loop_gathered=False)
+        self.at(place)
+        return place
+
+    def gathered_beside(self, start: Rung, split: int) -> int:
+        """`split`, where the start's rung fits there at its one compile: its looped block read gathered
+        (`gathered_copy`) asked beside it, the search's second compile, where every process's headroom holds
+        the copy, and taken where it fits; the start's own, compiled, where it misses or is not asked (the
+        search's two compiles, row 15418). A start that is a checkpoint's rung asks none: its run trained
+        so."""
+        fitted = self.probes[-1]
+        if len(self.probes) != 1 or not fitted.fits or self.resumed is not None:
+            return split
+        copy = self.gathered_copy(self.lowered[(split, self.rung())])
+        # Each process's own headroom against its own copy, the copy and partial sum the step's temporaries,
+        # which its allocator holds `factor` times; asked where every process holds it.
+        holds = copy is not None and fitted.headroom is not None and fitted.headroom >= copy * self.factor
+        if not all(self.gather(holds)):
+            return split
+        gathered = dataclasses.replace(start, loop_gathered=True)
+        self.at(gathered)
+        self.asked.append(gathered)
+        _log.info("the step fits with %.2f GiB to spare; compiling it again reading its looped block "
+                  "gathered, %.2f GiB more", (fitted.headroom or 0) / 2 ** 30, (copy or 0) / 2 ** 30)
+        if not self.fits_here(split):
+            self.at(start)
+        return split
+
     def start_walked(self, candidates: Sequence[int], first: int
                      ) -> tuple[int | None, tuple[int, int] | None]:
         """The split the start's rung fits at from `candidates[first]` (`walked`, `after`), or None and where
@@ -1954,7 +2058,9 @@ class FitSearch[LossT, EffectsT]:
         places = self.placed(start, [rung for places in ladder for rung in places])
         order = [*(dataclasses.replace(start, ns_group=group) for group in groups[1:]),
                  *(dataclasses.replace(place, ns_group=group) for place in places for group in groups)]
-        if plan not in order:
+        # A plan read gathered stands at its sharded place of the ladder (`Rung.loop_gathered`).
+        sharded = dataclasses.replace(plan, loop_gathered=False)
+        if sharded not in order:
             return ()
         # A rung read here that misses is no checkpoint's rung missing (`fits_here`).
         self.resumed = None
@@ -1964,7 +2070,7 @@ class FitSearch[LossT, EffectsT]:
         # warm plan's own among them (row 14072). Compared by equality: a rung's modules need not hash.
         same = (lambda rung: rung) if self.copies else (lambda rung: dataclasses.replace(rung, narrow=False))
         read = [same(rung) for rung in self.asked]
-        end = next(index for index, rung in enumerate(order) if same(rung) == same(plan))
+        end = next(index for index, rung in enumerate(order) if same(rung) == same(sharded))
         for rung in order[:end]:
             if same(rung) in read:
                 continue
@@ -2125,6 +2231,14 @@ class FitSearch[LossT, EffectsT]:
         jump = places[at]
         self.at(jump)
         frees, priced_at, short = quotes[(at, index)]
+        # Its looped block read gathered where what the place clears the shortfall by holds the copy on
+        # every process, each its own quote against its own copy (`gathered_copy`, temporaries, the
+        # shortfall's units), the copy's room taken from the quote.
+        copy = (None if (candidate := self.lowered.get((priced_at, begun))) is None
+                else self.gathered_copy(candidate))
+        if all(self.gather(copy is not None and frees - short >= copy)):
+            jump, frees = dataclasses.replace(jump, loop_gathered=True), frees - (copy or 0)
+            self.at(jump)
         self.jump = {"jumped": jump not in self.asked, "rung": self.current(), "split": candidates[index],
                      "priced_at": priced_at, "short": short, "freed": frees, **missed}
         self.at(start)

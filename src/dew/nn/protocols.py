@@ -873,6 +873,28 @@ class RematChoosing(Protocol):
 
 
 @runtime_checkable
+class LoopGathering(Protocol):
+    """A looped decoder whose passes can read its block's parameters gathered once (`Loop.gathered`): a
+    planner's choice (`dew.training.plan`), the step's FSDP axis splitting what they read and its memory
+    holding a whole copy of it and its gradient's partial sum beside the step. CausalTransformer answers
+    this capability."""
+
+    def loop_gathered(self) -> bool | None:
+        """Whether its loop reads its block gathered, None where it loops no one block."""
+        ...
+
+    def gathered_span(self) -> tuple[int, int]:
+        """The layers [first, end) its gathered passes run, whose runs a store banking them refuses
+        (`banked_collections`): the block's, and the coda's where every pass exits through it."""
+        ...
+
+    def gathered_reads(self, path: tuple[str, ...]) -> bool:
+        """Whether its gathered passes read the parameter at `path` (its keys below the decoder's params,
+        `('layers_14', 'mlp', 'up_proj', 'kernel')`) gathered whole."""
+        ...
+
+
+@runtime_checkable
 class CrossAttending(Protocol):
     """A decoder whose layers can read a conditioning sequence through gated
     cross-attention (`dew.nn.cross_attention`): CausalTransformer answers this."""

@@ -217,6 +217,8 @@ def zoo() -> dict[str, Any]:
     tokens every layout above divides."""
     from benchmark_cases import Case
 
+    from dew.nn.backbones.decoder_stack import Loop
+
     dense: dict[str, object] = {"vocab_size": 512, "emb_features": 64, "num_layers": 4, "num_heads": 8,
              "num_kv_heads": 4, "head_dim": 8, "mlp_features": 128, "max_seq_len": 33}
     moe = {**dense, "mixture": {"experts": 8, "top_k": 2, "expert_features": 32,
@@ -272,6 +274,10 @@ def zoo() -> dict[str, Any]:
                 for name, config in decoders.items() if name != "hybrid"}
     return {
         "dense": Case("causal_transformer", dense, **lm),
+        # Its later passes read their block gathered (`Loop.gathered`), each layer's gradient reduced once
+        # over the passes, under the axes that split it.
+        "looped_gathered": Case("causal_transformer",
+                                {**dense, "loop": Loop(3, layers=(1, 3), gathered=True)}, **lm),
         "grouped": Case("causal_transformer", {**dense, "norms": GROUPED_NORMS}, **lm),
         "gated": Case("causal_transformer", {**dense, **OWN_GATE}, **lm),
         "moe": Case("causal_transformer", moe, **lm),

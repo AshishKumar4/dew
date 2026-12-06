@@ -458,7 +458,7 @@ class Trainer(Generic[Loss, Effects]):
                             self.tune_kernels, self.inspection, self.microbatches, self.record,
                             self.lower_for, self.state_mesh, self.skip_nonfinite, self._compiler.ns_group,
                             self._config if self._config is not None else self._given,
-                            gathered=self._compiler.gathered)
+                            gathered=self._compiler.gathered, loop_gathered=self._compiler.loop_gathered)
 
     # ------------------------------------------------------------------ The state
     # ------------------------------------------------------------------

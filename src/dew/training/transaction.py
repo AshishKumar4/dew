@@ -35,6 +35,7 @@ from dew.batch import EXAMPLE_ROWS, FROZEN, Batch, Variables, dicts, leaves_by_p
 from dew.data.dataset import rows_of
 from dew.gauss_newton import solves_equations
 from dew.held_updates import holds_back, input_taken, refuse_untold, update_applied
+from dew.newton_schulz import spread_on
 from dew.nn import in_backward
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, rolled, rolled_waiting
 from dew.nn.finite import all_finite, checked, zeroed_unless
@@ -1390,8 +1391,10 @@ class Transaction:
             # (`Objective.projected`), and the step stores them projected again.
             stored = self.objective.projected(current.variables["params"], updated=False)
             progress = None if self.bound is None else self.progress(current)
-            update, opt_state = optimizer_update(self.optimizer, native, current.opt_state, stored, qk=qk,
-                                                 statistics=statistics, progress=progress)
+            # Muon's spread over the links of the mesh the update lies on (`spread_on`).
+            with spread_on(self.placed):
+                update, opt_state = optimizer_update(self.optimizer, native, current.opt_state, stored,
+                                                     qk=qk, statistics=statistics, progress=progress)
             update = zeroed_unless(native_finite, update) if gated else update
             # The update moves the weights, and each post-step effect of this update (QK-Clip's
             # rescale, a bounded group's clamp) acts on them (`stepped`): on a gated step's only where it is

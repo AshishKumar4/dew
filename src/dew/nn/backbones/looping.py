@@ -27,9 +27,10 @@ run passing no gradient back; one program for every count, each skipped pass cos
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -40,8 +41,9 @@ from flax.core.scope import DenyList
 from flax.linen.transforms import lift_direct_transform
 from jax.sharding import NamedSharding
 
+from dew import _cache
 from dew.batch import Coordinates, sows_appended, unboxed
-from dew.mesh import FSDP_AXIS, spec_axes
+from dew.mesh import FSDP_AXIS, LogicalAxisRules, mesh_axes, spec_axes
 from dew.nn.dense import captures_any_method
 
 from ..kv_cache import row_axis
@@ -431,14 +433,12 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, **inputs):
 
     layout = placed_layout()
     # The layers the passes run: the block's, and under `exiting`, where every pass runs the coda, the coda's.
-    read = (first, layers if loop.exiting else end)
-    # A decode (a server's step) and a store banked by run over any layer the passes run (each run's bank read
-    # by the scan the gathered passes do not run) read the block where it lies.
-    if (loop.gathered and not decode and not model.is_initializing() and layout is not None
-            and jax.sharding.get_abstract_mesh().shape.get(FSDP_AXIS, 1) > 1
-            and not model.banked_collections(read)):
+    read = gathered_span(loop, layers)
+    # A decode (a server's step) and an initialization read the block where it lies.
+    if (loop_gathers(loop) and not decode and not model.is_initializing() and layout is not None
+            and gatherable(model, read, jax.sharding.get_abstract_mesh().shape.get(FSDP_AXIS, 1))):
         gathered = functools.partial(_gathered_params, layout=layout, mesh=jax.sharding.get_abstract_mesh(),
-                                     scope=('params', *model.scope.path), span=read)
+                                     scope=('params', *model.scope.path), loop=loop, span=read)
         x, exited, left = _gathered_passes(model, every_pass, x, inputs, passes, prelude, gathered)
     else:
         x, exited, left = every_pass(model, x, inputs, passes, prelude)
@@ -498,6 +498,72 @@ def _final_gate(model, states: jax.Array, valid: jax.Array | None) -> None:
         model.sow(EXITS, 'logits', logit)
 
 
+@contextlib.contextmanager
+def planned_gathering(gathered: bool = True) -> Iterator[None]:
+    """Trace the step inside with every looped decoder's block read gathered once as its loop's own `gathered`
+    reads it (`loop_gathers`), or not: a plan's choice (`dew.training.planning.Rung.loop_gathered`), keyed on
+    as `dew._cache.LOOP_GATHERED` is, so a program traced one way is never run the other."""
+    with _cache.LOOP_GATHERED(new_value=gathered):
+        yield
+
+
+def loop_gathers(loop: Loop) -> bool:
+    """Whether a training step's passes of `loop` read its block gathered: as the loop states
+    (`Loop.gathered`), or as the step's plan chose (`planned_gathering`)."""
+    return loop.gathered or bool(_cache.LOOP_GATHERED.value)
+
+
+def gathered_span(loop: Loop, num_layers: int) -> tuple[int, int]:
+    """The layers `[first, end)` a gathered loop's passes run over a stack of `num_layers` (`Loop.span`):
+    its block's, and the coda's where every pass exits through it (`Loop.exiting`)."""
+    first, end = loop.span(num_layers)
+    return first, num_layers if loop.exiting else end
+
+
+def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> bool:
+    """Whether a gathered loop's passes read the decoder's parameter at `path` (its keys below the decoder's
+    params) gathered whole, the one rule its passes gather by (`_gathered_params`) and a plan prices the
+    copy by (`dew.training.planning.FitSearch.gathered_copy`): a layer's, its own (`layers_3`) or a run's
+    (`layers_1_2`, `layer_names.group_layers`), within `span` (`gathered_span`); of the decoder's own, every
+    one where every pass exits through the coda (`Loop.exiting`), else θ where its passes read it
+    (`implicit`), its final norm where a pass norms its state or its exit (`step_norm`, `reinject`,
+    `exit_gate`) and its exit gate where each pass gates its exit. Every other (the prelude's layers, the
+    coda's where only the last pass runs it, the embedding and head an unexiting pass reads none of) is read
+    where it lies."""
+    runs = group_layers(path[0]) if path else None
+    if runs is not None:
+        return span[0] <= runs.start and runs.stop <= span[1]
+    own = path[:1]
+    return loop.exiting or (own == ("loop_theta",) and loop.implicit) or (
+        own == ("norm",) and (loop.step_norm or loop.reinject or loop.exit_gate)) or (
+        own == ("early_exit_gate",) and loop.exit_gate)
+
+
+def gatherable(model, span: tuple[int, int], fsdp: int) -> bool:
+    """Whether a bound looped decoder's passes may read the layers of `span` gathered on a mesh whose FSDP
+    axis holds `fsdp` devices: the axis splits them, and no store banks a run over them (each run's bank
+    read by the scan the gathered passes do not run). A training step's trace gathers where this holds and
+    its loop gathers (`run_loop`, `loop_gathers`); a plan asks it before choosing to
+    (`dew.training.planning.FitSearch.gathered_copy`)."""
+    return fsdp > 1 and not model.banked_collections(span)
+
+
+def stream_axes(rules: LogicalAxisRules) -> tuple[str, ...]:
+    """Every mesh axis the logical axis `rules` (`Layout.axis_rules`) may place a step's stream of tokens
+    over, its rows' (`activation_batch`) and its sequence's (`activation_length`), fallbacks included: which
+    a gathered loop's passes may hold its block whole over beside FSDP's (`gathered_axes`), what a plan
+    prices a gathered copy over at most before the step places its tokens."""
+    streams = ("activation_batch", "activation_length")
+    return tuple(dict.fromkeys(axis for name, axes in rules if name in streams for axis in mesh_axes(axes)))
+
+
+def gathered_axes(token_axes: Collection[str]) -> frozenset[str]:
+    """The axes a gathered loop's passes hold its block whole over (`_gathered_params`): FSDP's, and those its
+    stream's tokens are split over, `token_axes`, as a product's gradient sums over every axis its tokens
+    split."""
+    return frozenset({*token_axes, FSDP_AXIS})
+
+
 def _gathered_passes(model, every_pass: Callable, x, inputs: dict, passes, prelude, gathered: Callable):
     """`every_pass(model, x, inputs)` traced with every Auto axis Explicit (`sharding.explicit_over`),
     every parameter the passes read gathered whole once before the first over the FSDP axis and every axis
@@ -526,7 +592,7 @@ def _gathered_passes(model, every_pass: Callable, x, inputs: dict, passes, prelu
         token_axes = spec_axes(jax.sharding.PartitionSpec(*placed))
         mapped = nn.map_variables(
             held, mapped_collections=True, init=False, mutable=True,
-            trans_in_fn=functools.partial(gathered, axes=token_axes | {FSDP_AXIS}),
+            trans_in_fn=functools.partial(gathered, axes=gathered_axes(token_axes)),
             trans_out_fn=lambda variables: {
                 name: tree if name == 'params' else typed_on(tree, mesh)
                 for name, tree in variables.items()})
@@ -538,25 +604,19 @@ def _gathered_passes(model, every_pass: Callable, x, inputs: dict, passes, prelu
         return explicit_over(run_inside, x)
 
 
-def _gathered_params(variables: Mapping[str, Mapping], *, layout, mesh, scope: tuple[str, ...],
+def _gathered_params(variables: Mapping[str, Mapping], *, layout, mesh, scope: tuple[str, ...], loop: Loop,
                      span: tuple[int, int], axes: Collection[str]) -> dict:
-    """`variables`' `params` (a decoder's, under its variables `scope`, `('params', ...)`) with each leaf a
-    gathered loop's passes read gathered whole over `axes` from where `layout` places it on the step's
-    `mesh` (`sharding.gathered_over`, `Layout.leaf_spec`): a layer's within the block (`span`, `[first,
-    end)`), met by any module name running it, its own (`layers_3`) or a run's (`layers_1_2`,
-    `layer_names.group_layers`; the coda's too where every pass exits through it, `Loop.exiting`), and the
-    decoder's own, no layer's (its step and reinjection norms, and the final norm and head an exiting pass
-    reads); every other (the prelude's layers, the coda's where only the last pass runs it) as it is, which
-    no pass reads. Each
-    leaves its box (`flax.core.meta`'s) unconstrained (`dew.batch.unboxed`): its logical axes would place it
-    by a constraint, which an Explicit axis takes none of, and a gathered one's back on the FSDP axis."""
-    first, end = span
-
+    """`variables`' `params` (a decoder's, under its variables `scope`, `('params', ...)`) with each leaf
+    `loop`'s passes read gathered (`gathered_reads`, over `span`) gathered whole over `axes` from where
+    `layout` places it on the step's `mesh` (`sharding.gathered_over`, `Layout.leaf_spec`); every other as
+    it is. Each leaves its box (`flax.core.meta`'s) unconstrained (`dew.batch.unboxed`): its logical axes
+    would place it by a constraint, which an Explicit axis takes none of, and a gathered one's back on the
+    FSDP axis."""
     def leaf(where, value):
         keys = tuple(jax.tree_util.DictKey(key) for key in scope) + tuple(where)
-        runs = group_layers(where[0].key) if isinstance(where[0], jax.tree_util.DictKey) else None
         raw = unboxed(value)
-        held = runs is None or (first <= runs.start and runs.stop <= end)
+        path = tuple(str(key.key) for key in where if isinstance(key, jax.tree_util.DictKey))
+        held = gathered_reads(loop, span, path)
         return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes) if held else raw
 
     params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),

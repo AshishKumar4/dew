@@ -98,6 +98,7 @@ from dew.nn.protocols import (
     Lacks,
     LayerStates,
     Looped,
+    LoopGathering,
     PositionCapacity,
     SteppedFeedForward,
     SteppedInContext,
@@ -820,6 +821,14 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         weights = self.pass_weights.over(model.loop.steps)
         assert weights is not None, "the loss weighs a pass before the last"
         return weights
+
+    def looped(self, variables: Variables) -> tuple[LoopGathering, Variables] | None:
+        """`Objective.looped`: its decoder, every pass exiting where the loss scores each exit
+        (`_reads_exits`), over its own tree, the objective's."""
+        model = self.model
+        if not isinstance(model, LoopGathering) or model.loop_gathered() is None:
+            return None
+        return (exiting(model) if self._reads_exits(model) else model), variables
 
     def _reads_exits(self, model) -> bool:
         """Whether the loss scores each pass's exit of `model`: under the exit objective (`exit_entropy`), or
