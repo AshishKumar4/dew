@@ -1036,7 +1036,8 @@ def test_a_differentiated_calls_residuals_are_what_a_policy_saving_their_name_ke
     replaying = jax.checkpoint(attended, policy=jax.checkpoint_policies.nothing_saveable)
     held = [aval.shape for aval, source in saved_residuals(saving, query, key, value)
             if isinstance(aval, ShapedArray) and str(name) in source]
-    assert {(rows, heads, tokens, width), (rows, tokens, heads, width)} <= set(held) and len(held) == 5, held
+    shapes = {(rows, tokens, heads, width), (rows, heads, tokens, width), (rows, heads, tokens)}
+    assert set(held) == shapes, held
 
     def spans_of_backward(form):
         pull = jax.vjp(form, query, key, value)[1]

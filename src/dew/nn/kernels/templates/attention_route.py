@@ -534,7 +534,8 @@ def _pulled(operand: jax.Array, mod, params: tuple[Side, ...], cotangent: jax.Ar
 @functools.lru_cache(maxsize=64)
 def _route(config: _Config) -> Callable:
     """A template call for `config`, differentiated at every order through `reference` while primal and
-    first-order reverse mode run the template's mainloops (`generation.linear_tangent`, row 2654)."""
+    first-order reverse mode run the template's mainloops (`generation.linear_tangent`, row 2654); its forward
+    level not nested, so the residuals it names reach an enclosing remat policy (rows 15735, 15751)."""
     def primal(query, key, value, spans, hooks):
         with configured_precision(config.precision):
             return _attending(config, query, key, value, spans, hooks)
@@ -564,7 +565,7 @@ def _route(config: _Config) -> Callable:
 
     return contracted("test_a_fused_attention_kernel_holds_every_order")(
         generation.linear_tangent(forward, backward_rule, portable, kind=KernelGlue(), primal=primal,
-                                  live_cotangents=True))
+                                  live_cotangents=True, nested=False))
 
 
 def _attend(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
