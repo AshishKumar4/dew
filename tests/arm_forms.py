@@ -176,11 +176,11 @@ def switched_off() -> dict:
     return {name: value for name, value in WITHOUT_YNN.items() if run_flag(name) is None}
 
 
-def without_ynn(fn, **jit_options):
-    """`fn` jitted with WITHOUT_YNN on the CPU lane, where the context places a call
-    (`generation.placed_platform`: a GPU tier part's prepare, a CPU process, places on its compile-only
-    GPU, and its run on the GPU, so both build one arm, which their statements name alike), and plain
-    `jax.jit` elsewhere: how the gate compiles both arms of a
+def without_ynn(fn, platform: str | None = None, **jit_options):
+    """`fn` jitted with WITHOUT_YNN on the CPU lane, where the context places a call (`platform`, read
+    from `generation.placed_platform` where none is given: a GPU tier part's prepare, a CPU process, places
+    on its compile-only GPU, and its run on the GPU, so both build one arm, which their statements name
+    alike), and plain `jax.jit` elsewhere: how the gate compiles both arms of a
     check 1 between two Dew paths (`_arms`), such as an interpreted kernel and the XLA program it
     replaces, so that the two run the same kind of code on any host. A program Dew's users run compiles
     with the fusions, as they do. On the CPU lane its compiler options refuse to be nested in another
@@ -194,7 +194,7 @@ def without_ynn(fn, **jit_options):
     if getattr(fn, "without_ynn", False):
         return fn
     own = jit_options.get("compiler_options")
-    if placed_platform() == "cpu":
+    if (platform or placed_platform()) == "cpu":
         jit_options["compiler_options"] = merged(switched_off(), own)
     return _run_as_is(jax.jit(fn, **jit_options), own)
 
@@ -412,6 +412,7 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
     rewrites, its products held from its fusions, the twin an accuracy claim bounds Dew's arm by,
     `_written_twin`), a `without_ynn`
     program from its own function; else with them, as Dew's arm is."""
+    from dew.nn.kernels.generation import placed_platform
     from dew.nn.kernels.options import merged
 
     run = unrewritten if reference and not _declared(fn) else _as_is
@@ -438,9 +439,10 @@ def _compiled(fn, compile, pairing=None, *, reference: bool = False, written: bo
         owned = None if own is None else tuple(sorted(own.items()))
         return run(once(_twin, fn, jax.jit, owned)) if compile is jax.jit else _Paired(
             pairing, run(once(_twin, fn, compile, owned)), run(once(_twin, fn, jax.jit, owned)))
-    # Each jit made once a function (`once`), so a reference every label shares is traced once.
+    # Each jit made once a function (`once`), so a reference every label shares is traced once; one without
+    # YNNPACK's fusions once a platform its calls are placed on, whose compiler options it takes (row 15596).
     return run(once(compile, fn)) if compile is jax.jit else _Paired(
-        pairing, run(once(compile, fn)), run(once(jax.jit, fn)))
+        pairing, run(once(compile, fn, placed_platform())), run(once(jax.jit, fn)))
 
 
 def _twin(fn, compile, owned: tuple | None) -> Written:

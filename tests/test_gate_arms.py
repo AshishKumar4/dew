@@ -65,6 +65,24 @@ def test_an_arm_of_the_cpu_lanes_options_is_built_by_where_its_calls_are_placed(
     assert on_a_gpu == plain != on_a_cpu
 
 
+def test_an_arm_the_gate_compiles_takes_the_options_of_where_each_call_is_placed():
+    """An arm the gate compiles without YNNPACK's fusions (`arm_forms._compiled`), built first for calls
+    placed on a GPU, is built again for calls placed on a CPU, with the CPU lane's options: kept for its
+    function alone, the CPU's calls ran the GPU's build, YNNPACK's fusions on (row 15596)."""
+    from arm_forms import _compiled
+    from truths_ahead import arm_role
+
+    def scaled(x):
+        return x * 3.0
+
+    with jax.default_device("cpu"):
+        expected = arm_role("dew", without_ynn(scaled), "a scaled arm")
+    with jax.default_device("gpu"):
+        _compiled(scaled, without_ynn)
+    with jax.default_device("cpu"):
+        assert arm_role("dew", _compiled(scaled, without_ynn).without, "a scaled arm") == expected
+
+
 def _summed(x, w):
     """A loss whose gradient an arm takes (the library-function arm witness's)."""
     return jnp.sum(x @ w)
