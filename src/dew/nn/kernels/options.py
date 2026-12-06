@@ -1544,10 +1544,10 @@ def trace_context() -> TraceContext:
     traced states, Dew's own run precision among them, its meshes and contexts, and Dew's contexts but those
     a trace records into, `_cache.RECORDING`), and the concrete mesh in place, read as it stands within a
     trace too (where `jax.sharding.get_mesh` refuses); what a model reads from the step's own entry, by value
-    (`dew.nn.sharding.trace_context` and the declared axes' table frozen, in place of the variables that
-    entry sets anew, `sharding.STATED`); every other context variable set in this context but those no trace
-    reads (`_cache.untraced`, and Python's decimal context); the logical axis rules Flax holds; the
-    environment's variables of Dew's own, each value by its contents (`_facts.stated`); and whether
+    (`dew.nn.sharding.trace_context`, the declared axes' table frozen and the stage-local sites, in place of
+    the variables that entry sets anew, `sharding.STATED`); every other context variable set in this context
+    but those no trace reads (`_cache.untraced`, and Python's decimal context); the logical axis rules Flax
+    holds; the environment's variables of Dew's own, each value by its contents (`_facts.stated`); and whether
     XLA's flags ask for deterministic operations (`_devices.deterministic_ops_requested`), which no `DEW_`
     variable holds and kernel selection reads where it selects (FlashAttention's and cuDNN's eligibility),
     not under the trace's target, so a trace kept under one setting would serve the other. The process's
@@ -1573,7 +1573,8 @@ def trace_context() -> TraceContext:
                         if variable not in _cache.UNTRACED | sharding.STATED
                         and not isinstance(value, decimal.Context)),
                        key=lambda pair: (pair[0].name, id(pair[0])))
-    entry = sharding.trace_context(), tuple(sorted(sharding.current_boxes().items(), key=repr))
+    entry = (sharding.trace_context(), tuple(sorted(sharding.current_boxes().items(), key=repr)),
+             sharding.stage_sites())
     return (traced, mesh_lib.get_concrete_mesh(), entry, tuple(variables),
             tuple(map(stated, nn.get_logical_axis_rules())),
             tuple(sorted((name, value) for name, value in os.environ.items() if name.startswith("DEW_"))),
@@ -1585,8 +1586,9 @@ class PriceContext:
     """An across-process price context, not an executable key.
 
     JAX states are named typed values, including manual axis sizes; mesh gives axis types and devices.
-    Placement holds logical links and parameter layouts. Assumption holds generation and lowering mode.
-    Selector holds named compiler and certification options; environment holds Dew's variable values.
+    Placement holds logical links, parameter layouts and stage-local sites. Assumption holds generation and
+    lowering mode. Selector holds named compiler and certification options; environment holds Dew's variable
+    values.
     """
 
     jax_states: tuple
