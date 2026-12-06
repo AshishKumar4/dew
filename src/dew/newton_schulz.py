@@ -131,9 +131,10 @@ def headed(stack: jax.Array, width: int | None) -> tuple[jax.Array, Callable[[ja
 
 
 # `_axes`, `fans` and `as_matrices` port optax v0.2.8's `_normalize_axes`, `_get_shape_products` and
-# `_compute_muon_reshape` (optax/contrib/_muon.py, Copyright 2025 DeepMind Technologies Limited,
-# https://github.com/google-deepmind/optax/blob/v0.2.8/optax/contrib/_muon.py), which optax does not export,
-# licensed under the Apache License 2.0: see licenses/optax-LICENSE.
+# `_compute_muon_reshape` (optax/contrib/_muon.py at commit 107e9ad20ca62bcbee1a8c016daab71c690a678c,
+# Copyright 2025 DeepMind Technologies Limited), which optax does not export, licensed under the Apache
+# License 2.0: see licenses/optax-LICENSE. Deleted once optax exports the reshape, or its public Muon takes
+# an orthogonalizer of its own, which Dew's spread Newton-Schulz then is.
 def _axes(x: jax.Array, numbers: optax.contrib.MuonDimensionNumbers
           ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """`numbers`' reduction axes and output axes of `x`, each counted from its first."""

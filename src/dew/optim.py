@@ -383,9 +383,10 @@ def _coefficients(ns_coeffs, ns_steps: int) -> jax.Array:
 def _scale_by_shape(consistent_rms: float | None, per_head: Mapping[str, int] | None = None
                     ) -> optax.GradientTransformation:
     """optax.contrib's shape scaling of Muon's update (`scale_by_shape`'s, by its own scalings, which optax
-    0.2.8 does not export; ported from its optax/contrib/_muon.py, Copyright 2025 DeepMind Technologies
-    Limited, Apache License 2.0, licenses/optax-LICENSE:
-    https://github.com/google-deepmind/optax/blob/v0.2.8/optax/contrib/_muon.py), each
+    0.2.8 does not export; ported from its optax/contrib/_muon.py at commit
+    107e9ad20ca62bcbee1a8c016daab71c690a678c, Copyright 2025 DeepMind Technologies Limited, Apache License
+    2.0, licenses/optax-LICENSE; deleted once optax exports them or its public Muon takes an orthogonalizer
+    of its own), each
     matrix's fans its dimension numbers' (`fans`), a head's matrix's its own where `per_head` names its width
     (`head_widths`): Jordan's width transfer, `sqrt(max(1, out / in))`, or Moonlight's consistent RMS where
     `consistent_rms` is given, `sqrt(max(in, out)) * consistent_rms`."""
