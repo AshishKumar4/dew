@@ -232,18 +232,26 @@ def symmetric_gram(x: jax.Array, *, transpose: bool = False, conjugate: bool = T
 
 
 def _launched_polynomial(precision: PrecisionLike, out_dtype, interpret_on_cpu: bool):
-    """The native polynomial, its value the SYRK launch's and its every derivative XLA's of its portable
-    formula over its matrix widened, its coefficients the launch's parameter, as the Gram's are
-    (`_launched_gram`)."""
-    def portable(a, coeffs):
-        return _syrk_portable(a.astype(at_least_fp32(a.dtype)), coeffs, transpose=False, conjugate=False,
-                              precision=precision, out_dtype=out_dtype)
+    """The native polynomial, its value the SYRK launch's and its every derivative XLA's of its formula over
+    its matrix widened, its coefficients the launch's parameter, as the Gram's are (`_launched_gram`). The
+    square's coefficient scales one of its operands, `(c2 A) @ A`, so its reverse mode forms each product
+    before it scales (`dy @ A^T` then times `c2`, and `(c2 A)^T @ dy`): `c2 (A @ A)` transposed scales the
+    cotangent first, and a bf16 `A` of `2^-60 I` under `c2 = 2^100` and a cotangent `2^40 I` made `2^140`
+    where its gradient, `2^81 I`, is finite."""
+    def meaning(a, coeffs):
+        wide = at_least_fp32(a.dtype)
+        held, c = a.astype(wide), coeffs.astype(wide)
+        last, batch = held.ndim - 1, tuple(range(held.ndim - 2))
+        squared = jax.lax.dot_general(c[2] * held, held, (((last,), (last - 1,)), (batch, batch)),
+                                      precision=precision)
+        summed = c[0] * jnp.eye(held.shape[-1], dtype=wide) + c[1] * held + squared
+        return summed.astype(out_dtype)
 
     def value(a, coeffs):
         return _syrk_run(a, coeffs, transpose=False, conjugate=False, precision=precision,
                          out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
 
-    return bind(Statement("test_a_symmetric_gram_and_polynomial_hold_every_order", meaning=portable),
+    return bind(Statement("test_a_symmetric_gram_and_polynomial_hold_every_order", meaning=meaning),
                 Realization(value, launch=True))
 
 
