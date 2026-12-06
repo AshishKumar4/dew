@@ -29,6 +29,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
 
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE
+from dew._records import RUNS
 from dew.batch import Variables, merge, part, sows_appended
 from dew.mesh import STAGE_AXIS, LayoutRefused, row_axes
 from dew.nn.dense import NVFP4_AMAX
@@ -45,6 +46,7 @@ from ..inspection import counted, current_component, current_positions, watched_
 from ..kernels import generation
 from ..kv_cache import cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
+from ..pass_rules import PassRule
 from ..residuals import RESIDUALS, with_gathered
 from ..sharding import (
     constrained,
@@ -210,6 +212,10 @@ def _rows_joined(variables: Mapping[str, Mapping], index: jax.Array) -> dict:
             for name in dict.fromkeys((*variables, *read)) if name != LAYER_ROWS}
 
 
+THETA_RANGE = float(np.finfo(np.float32).max)
+"""The largest start a θ holds (`Loop.theta_init`): float32's, its storage's."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Loop:
     """A block of a layer stack that runs `steps` times over its own output,
@@ -293,7 +299,8 @@ class Loop:
     the block's input and `h` the state the pass before left, and leaves
     `block(x) + (a - x)`: the block's own step taken from `a` (the θ-method of
     an implicit fixed point, a relaxation that reads the last pass's state as
-    far as θ says). θ is the decoder's per-channel `loop_theta`, drawn at zero,
+    far as θ says). θ is the decoder's per-channel `loop_theta`, drawn at
+    `theta_init` (zero by default) where a model draws it fresh,
     one every later pass reads, or with `theta_passes` T a row for each later
     pass of up to T, `loop_theta` `[T - 1, d]`, pass t reading row t - 1, its
     shape T's at every count the loop runs (a count past T has no θ and is
@@ -374,6 +381,18 @@ class Loop:
     the plain traversal. Each pass reads the state as it is: no step norm, reinjection, implicit step or
     messages, and it exits at its last pass alone (which state an earlier pass would exit with, its
     block's output or its moved state, is none's)."""
+    theta_init: float = dataclasses.field(default=0.0, metadata={RUNS: True})
+    """The value an implicit loop's θ (`implicit`, `loop_theta`) is drawn at, every channel and row, where a
+    model draws it fresh: a decoder gaining the loop over a source holding no θ (`Pretrained.with_model`),
+    or one drawn whole. A source or checkpoint holding θ keeps its own, so a resume compares none
+    (`dew._records.RUNS`). At zero, the default, the loop computes what the decoder did before training
+    moves θ; another value moves it at the start, where a θ trained from zero may stay small."""
+    rule: PassRule | None = None
+    """An implicit loop's later-pass input in place of `a + θ⊙(h - a)` (`dew.nn.pass_rules`): a rule of the
+    block's input, the state the pass before left, the pass's θ and parameters of its own the decoder draws
+    beside θ (`loop_rule_<name>`), a row for each later pass where θ holds one (`theta_passes`), each pass
+    handed its own as it is its θ. Drawn, a rule's input is the θ-method's, so the decoder computes what it
+    did before training moves them. None, the θ-method."""
 
     PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "implicit", "exit_threshold",
                                          "exits", "gathered")
@@ -456,6 +475,15 @@ class Loop:
         if self.theta_passes is not None and (not self.implicit or self.theta_passes < 2):
             raise ValueError("a θ per pass is an implicit loop's (implicit) over at least 2 passes, got "
                              f"theta_passes={self.theta_passes} with implicit={self.implicit}")
+        # θ is stored in float32 (`CausalTransformer.loop_theta`): a start past its range is drawn infinite,
+        # which the empty block's zero difference turns to NaN.
+        if self.theta_init != 0.0 and not (self.implicit and abs(self.theta_init) <= THETA_RANGE):
+            raise ValueError(f"a θ's starting value is an implicit loop's (implicit), within float32's "
+                             f"range, θ's storage, got theta_init={self.theta_init} with "
+                             f"implicit={self.implicit}")
+        if self.rule is not None and not self.implicit:
+            raise ValueError(f"a later pass's rule ({type(self.rule).__name__}) replaces an implicit loop's "
+                             "θ-method: it takes implicit")
         if self.theta_passes is not None and self.steps > self.theta_passes:
             raise ValueError(f"a loop of {self.steps} passes reads a θ row for each later pass, and its θ "
                              f"holds rows for {self.theta_passes} passes: run at most {self.theta_passes}")

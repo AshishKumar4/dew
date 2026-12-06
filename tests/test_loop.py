@@ -34,6 +34,7 @@ from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.embeddings import prepared_embeddings
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.inspection import QK
+from dew.nn.pass_rules import Matrix, theta_moved
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
 from dew.optim import QKClipState, scale_by_qk_clip
@@ -323,6 +324,10 @@ def _theta_method(module, ids):
         h = jax.lax.stop_gradient(h) if step == cut else h
         theta = module.loop_theta if loop.theta_passes is None else module.loop_theta[step - 1]
         z = a + theta * (h - a)
+        if isinstance(loop.rule, Matrix):
+            # `Matrix`'s Δ, the pass's own row where θ holds rows, mixing the channels of h - a.
+            delta = module.loop_rule["delta"]
+            z = z + (h - a) @ (delta if loop.theta_passes is None else delta[step - 1])
         h = module.stack(z, span=(first, end), **inputs) + (a - z)
     return module.logits_from_hidden(module.norm(module.stack(h, span=(end, module.num_layers), **inputs)))
 
@@ -351,6 +356,75 @@ def test_an_implicit_loop_at_drawn_theta_takes_the_theta_method(name, steps, loo
 
     assert_as_exact(_results(looped.apply), _results(unrolled(looped)), draw, name, seeds=THETA_SEEDS[name],
                     truth_fn=_results(unrolled(looped.clone(dtype=jnp.float64))))
+
+
+RULE_SEEDS = 8
+"""Check 1's declared seeds for an implicit loop under a later pass's rule against its method unrolled
+here."""
+
+
+def _ruled(steps: int, **loop):
+    """`_qwen35`'s implicit loop of `steps` passes entering each later pass by `Matrix` (`Loop.rule`)."""
+    looped = _qwen35(steps, **loop)
+    return looped.with_loop(dataclasses.replace(looped.loop, rule=Matrix()))
+
+
+def test_a_rule_drawn_enters_each_later_pass_as_the_theta_method_does():
+    """A loop's later-pass rule (`Loop.rule`, row 15375), drawn, leaves the decoder computing what its loop
+    did before (`Matrix`'s Δ at zero): at a θ off zero its logits are the θ-method's own over the same
+    parameters, and Δ's gradient is nonzero, so a step moves the rule off it; a rule is an implicit loop's
+    alone, and a run's record of its loop rebuilds it."""
+    from dew.registry import from_record, to_record
+
+    plain, ruled = _qwen35(2), _ruled(2)
+    rng = np.random.default_rng(0x15375)
+    ids = jnp.asarray(rng.integers(0, ruled.vocab_size, (2, 12)), jnp.int32)
+    variables = ruled.init(jax.random.key(0), ids)
+    params = {**variables["params"],
+              "loop_theta": jnp.asarray(rng.uniform(0.1, 0.9, ruled.emb_features), jnp.float32)}
+    variables = {**variables, "params": params}
+    held = {**variables, "params": {name: leaf for name, leaf in params.items() if name != "loop_rule_delta"}}
+    np.testing.assert_array_equal(ruled.apply(variables, ids), plain.apply(held, ids))
+    assert params["loop_rule_delta"].shape == (ruled.emb_features, ruled.emb_features)
+    def loss(params):
+        return jnp.sum(ruled.apply({**variables, "params": params}, ids) ** 2)
+
+    gradient = jax.grad(loss)(params)
+    assert np.any(np.asarray(gradient["loop_rule_delta"]) != 0)
+    with pytest.raises(ValueError):
+        Loop(2, step_norm=False, rule=Matrix())
+    assert from_record(Loop, to_record(ruled.loop, Loop)) == ruled.loop
+
+
+@attending("reference")
+@pytest.mark.parametrize("name, steps, loop", [("two passes", 2, {}), ("three passes", 3, {}),
+                                               ("a row each of three", 3, {"theta_passes": 3})],
+                         ids=["two passes", "three passes", "rows"])
+def test_an_implicit_loop_under_a_rule_takes_its_method(name, steps, loop):
+    """Qwen 3.5 with an implicit loop entering each later pass by `Matrix` at a drawn θ and Δ: its logits,
+    and the gradient of every parameter, Δ's and θ's among them, on par with the rule unrolled pass by pass
+    from the stack's own spans (`_theta_method`, `a + (h - a)(diag θ + Δ)`; check 1 against it in float64),
+    its later passes traced alone (two) or scanned (three), each its own θ and Δ row where θ holds one
+    (`theta_passes`): the loop's driver hands a rule's parameters to each pass as it hands θ."""
+    ruled = _ruled(steps, **loop)
+    vocab, width = ruled.vocab_size, ruled.emb_features
+    rows = () if ruled.loop.theta_passes is None else (ruled.loop.theta_passes - 1,)
+    drawn = with_logit_cotangent(model_draw(ruled, (8, 16), vocab), vocab, 0x15375 + steps)
+
+    def draw(seed):
+        variables, ids, cotangent = drawn(seed)
+        rng = np.random.default_rng([0x15376, seed])
+        theta = rng.uniform(0.1, 0.9, (*rows, width))
+        delta = rng.standard_normal((*rows, width, width)) * 0.3 / np.sqrt(width)
+        params = {**variables["params"], "loop_theta": jnp.asarray(theta, jnp.float32),
+                  "loop_rule_delta": jnp.asarray(delta, jnp.float32)}
+        return {**variables, "params": params}, ids, cotangent
+
+    def unrolled(model):
+        return lambda variables, ids: model.apply(variables, ids, method=_theta_method)
+
+    assert_as_exact(_results(ruled.apply), _results(unrolled(ruled)), draw, f"a rule over {name}",
+                    seeds=RULE_SEEDS, truth_fn=_results(unrolled(ruled.clone(dtype=jnp.float64))))
 
 
 PER_PASS_SEEDS = 8
@@ -425,6 +499,66 @@ def _unrolled_passes(module, ids):
         if step + 1 < loop.steps:
             h = module.stack(jax.lax.stop_gradient(h) if step + 1 == cut else h, span=(first, end), **inputs)
     return logits, gates
+
+
+def test_an_implicit_loops_theta_starts_where_the_loop_says_and_a_held_theta_stays():
+    """An implicit loop's θ starting value (`Loop.theta_init`, row 15398): a decoder drawn whole draws every
+    channel of θ at it, in float32, every row where θ holds one a later pass (`theta_passes`); a decoder
+    gaining the loop over a loaded source holding no θ draws it there too (`Pretrained.with_model`), and a
+    source holding θ keeps its own whatever start a model in its place states; and a resume compares no
+    start, which the checkpoint's θ replaces (`differing_records`), where it compares the loop's block."""
+    from dew.interop import Pretrained
+    from dew.registry import ModelConfig, to_record
+    from dew.training.startup import differing_records
+
+    ids = jnp.zeros((2, 8), jnp.int32)
+    for theta_passes, rows in ((None, ()), (3, (2,))):
+        drawn_whole = tiny(num_layers=4, dtype="float32", loop=Loop(
+            2, step_norm=False, layers=(1, 3), implicit=True, theta_passes=theta_passes, theta_init=0.25))
+        theta = np.asarray(drawn_whole.init(jax.random.key(0), ids)["params"]["loop_theta"])
+        assert theta.dtype == np.float32 and theta.shape == (*rows, drawn_whole.emb_features)
+        assert np.all(theta == 0.25)
+
+    loaded = Pretrained.load(str(QWEN35), dtype="float32")
+    looped = loaded.model.with_passes(2, (1, 4), implicit=True)
+
+    def starting(value: float):
+        return looped.with_loop(dataclasses.replace(looped.loop, theta_init=value))
+
+    started = loaded.with_model(starting(0.25), key=0)
+    assert np.all(np.asarray(started.variables["params"]["loop_theta"]) == 0.25)
+    held = started.with_model(starting(0.5), key=1)
+    assert np.all(np.asarray(held.variables["params"]["loop_theta"]) == 0.25)
+
+    def record(model) -> dict:
+        return {"model": to_record(ModelConfig.from_model(model), ModelConfig)}
+
+    assert differing_records(record(starting(0.25)), record(starting(0.5)), None, None) == []
+    assert differing_records(record(starting(0.25)), record(looped.with_passes(layers=(1, 3))), None, None)
+
+
+def test_a_theta_start_its_storage_cannot_hold_is_refused_and_a_narrow_stream_reads_any_it_holds():
+    """An implicit loop's θ start past float32's range, θ's storage, is refused where the loop is made
+    (`Loop.theta_init`, row 15678): drawn, it was infinite, and the empty block's zero difference turned the
+    logits to NaN. A start float32 holds and a float16 stream does not (1e5) reads at θ's storage
+    (`theta_moved`), by the θ-method and by a rule (`Matrix`), drawn at one pass and run at two, so the empty
+    block's logits are finite; a θ the stream holds is read in it, its product bit for bit as written."""
+    with pytest.raises(ValueError):
+        Loop(2, layers=(0, 0), implicit=True, step_norm=False, theta_init=1e39)
+    ids = jnp.zeros((2, 8), jnp.int32)
+    for rule in (None, Matrix()):
+        loop = Loop(1, layers=(0, 0), implicit=True, step_norm=False, theta_init=1e5, theta_passes=2,
+                    rule=rule)
+        model = tiny(num_layers=2, dtype="float16", loop=loop)
+        tree = model.init(jax.random.key(0), ids)
+        twice = model.clone(loop=dataclasses.replace(loop, steps=2))
+        assert np.isfinite(np.asarray(twice.apply(tree, ids), np.float32)).all()
+    theta, moved = jnp.asarray([1.0004, 1e5], jnp.float32), jnp.asarray([1.5, 0.0], jnp.float16)
+    as_written = theta[0].astype(jnp.float16) * moved[0]
+    product, backward = jax.vjp(theta_moved, theta, moved)
+    np.testing.assert_array_equal(product, jnp.stack([as_written, jnp.float16(0)]))
+    for gradient in backward(jnp.full((2,), 0.25, jnp.float16)):
+        assert np.isfinite(np.asarray(gradient, np.float32)).all()
 
 
 @attending("reference")
@@ -694,6 +828,74 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
     once, gathered = reductions(None), reductions(Loop(3, layers=(1, 3), gathered=True))
     sharded = reductions(Loop(3, layers=(1, 3)))
     assert gathered <= once < sharded, (gathered, once, sharded)
+
+
+UNROLLED_SEEDS = 8
+"""A training step's passes run apart against the scan an inference runs them under: one computation in
+two programs, whose errors from float64 pair draw by draw (each pass's gradient summed in another order),
+resolved at the fewest seeds (`FEWEST_SEEDS`)."""
+
+
+@attending("reference")
+def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_scan_computed():
+    """A training step traces each later pass of a loop on its own (`looping._Passes.fixed`): its compiled
+    program holds no dynamic-update-slice within the passes' loop, where the scan copied each pass's saved
+    residuals into a stack a pass long and back out; and its logits and gradients are on par with the
+    scanned passes' (an inference's,
+    `train=False`, its gradients each pass's summed in the scan's order), check 1 against float64."""
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    loop = Loop(3, layers=(1, 3))
+    plain = tiny(num_layers=4, loop=loop, dtype="float32")
+
+    def step(model, *, train: bool):
+        def run(tree, ids, cotangent):
+            pulled = with_gradients(lambda tree: model.apply(tree, ids, train=train))
+            logits, gradients = pulled(tree, cotangent)
+            return {"logits": logits, "gradients": gradients}
+        return jax.jit(run)
+
+    draw = with_logit_cotangent(drawn(plain, 16, 8), VOCAB, 0x200)
+    compiled = step(plain, train=True).lower(*draw(0)).compile()
+    stacked = [name for name, instruction in hlo_instructions(compiled).items()
+               if "dynamic-update-slice" in {instruction.op, *instruction.fused}
+               and any("looped/while" in traced for traced in instruction.traced)]
+    assert not stacked, stacked[:3]
+    assert_as_exact(step(plain, train=True), step(plain, train=False), draw, "a training step's passes apart",
+                    seeds=UNROLLED_SEEDS, truth_fn=step(plain.clone(dtype=jnp.float64), train=True))
+
+
+def test_a_training_step_drawing_dropout_masks_keeps_its_passes_under_the_scan():
+    """A training step whose block draws dropout masks, its own or an adapter's branches' on a projection
+    the passes repeat (`LoRA.dropout`, the adapter on the decoder or on a multimodal wrapper holding it),
+    keeps its later passes under the scan, whose split of the step's key (Linen's `split_rngs`, which no
+    public form reproduces) a saved run's exact resume draws its masks by (row 15682): its compiled program
+    holds the passes' loop. A step drawing none traces each later pass on its own, its program holding no
+    such loop."""
+    from block_support import wrapped
+
+    from dew.lora import LoRA
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    loop = Loop(3, layers=(1, 3))
+    ids = jnp.zeros((2, 8), jnp.int32)
+
+    def scanned(model, tree=None) -> bool:
+        tree = model.init(jax.random.key(0), ids) if tree is None else tree
+        step = jax.jit(lambda tree, key: model.apply(tree, ids, train=True, rngs={"dropout": key}))
+        compiled = step.lower(tree, jax.random.key(1)).compile()
+        return any("looped/while" in traced for instruction in hlo_instructions(compiled).values()
+                   for traced in instruction.traced)
+
+    def adapted(model):
+        return LoRA(rank=2, modules=("q_proj",), dropout=0.1).apply(model, model.init(jax.random.key(0), ids),
+                                                                  key=0)
+
+    plain = tiny(num_layers=4, loop=loop, dtype="float32")
+    assert scanned(tiny(num_layers=4, loop=loop, dtype="float32", attention_dropout_rate=0.1))
+    for adapter in (adapted(plain), adapted(wrapped(plain))):
+        assert scanned(adapter.model, adapter.variables)
+    assert not scanned(plain)
 
 
 def _logits_and_gradients(model):

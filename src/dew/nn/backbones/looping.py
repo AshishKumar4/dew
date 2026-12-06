@@ -3,6 +3,12 @@ scan, and the coda.
 
 The block's later passes are one body under flax's scan over the passes, so a step's program holds the
 first pass and one later pass whatever the loop's count: Dory's at four loops traces two passes, not four.
+A training step traces each later pass on its own, as the first: under the scan each pass's saved
+residuals were copied into a stack a pass long and back out in the backward, and the stacks zero-filled,
+copies and temporaries no pass of the step needs. Its program is a pass longer a pass, a longer one-time
+compile, cached after; an inference's and a decode's passes, which save no residuals, a count given per
+call (`counted`), whose one program serves every count, and a training step whose block draws dropout
+masks, whose keys the scan's split draws, keep the scan.
 The scan stacks what each later pass writes (`WRITTEN`) on a leading pass axis under the block's own layer
 names, and the stack holds them as each pass stores them (`PassStack`). Under `shared_cache` every later
 pass starts from the cache as the step entered it and only the last pass's writes stay
@@ -12,7 +18,7 @@ the scan, as the first does. What a pass sows, a router's or attention's statist
 intermediates, extends the step's sows pass by pass, as the unrolled passes' did, a router's and
 attention's at the block's own layer names (`BY_CALL`), each pass a call of the same weights. The
 passes before the last `backprop_steps` pass no gradient back: the cut is static, the passes before it
-scanned, the pass it cuts traced on its own and those after it scanned, so no pass before it keeps
+apart from the pass it cuts, traced on its own, and from those after it, so no pass before it keeps
 residuals or runs a backward. Where every pass exits (`Loop.exiting`: an exit gate, or `exits`) each
 pass's exit state leaves as the last pass's does, the coda run on its output under its own cache
 entries: inside the scan, before the pass it precedes (`ExitingPass`), its states the scan's outputs and
@@ -46,7 +52,9 @@ from dew.batch import Coordinates, sows_appended, unboxed
 from dew.mesh import FSDP_AXIS, LogicalAxisRules, mesh_axes, spec_axes
 from dew.nn.dense import captures_any_method
 
+from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
+from ..pass_rules import theta_moved
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, EXITS, fixed_remat
 from ..sharding import explicit_over, gathered_over, placed_layout, typed_on
@@ -59,14 +67,19 @@ def _preamble(model, loop: Loop, x, injected, *, stop: bool, normed=None, theta=
     the norm the exit gate already read, where it read this state with no coda between), cut from the
     gradient where `stop` says, the block's input added back under `reinject`, or the block's input moved
     toward the state by θ under `implicit` (`a + θ⊙(h - a)`, `a` the block's input, θ the pass's own,
-    `theta`, which `_theta` gives an implicit loop alone)."""
+    `theta`, which `_theta` gives an implicit loop alone), or by its rule (`Loop.rule`) of them and its own
+    parameters (`theta` then the pair)."""
     if loop.step_norm:
         x = model.norm(x) if normed is None else normed
     x = _stopped(x, stop)
     if loop.reinject:
         x = model.norm(x + injected)
-    if theta is not None:
-        x = injected + theta.astype(x.dtype) * (x - injected)
+    if theta is not None and loop.rule is not None:
+        # A rule's input (`Loop.rule`): the pass's θ and its own parameters (`_theta`).
+        theta, own = theta
+        x = loop.rule.entered(injected, x, theta, own)
+    elif theta is not None:
+        x = injected + theta_moved(theta, x - injected)
     return x
 
 
@@ -82,13 +95,15 @@ def _stopped(value, stop):
 def _theta(model, loop: Loop, steps: range, *, rows: bool = False):
     """The θ the later passes of `steps` read, under `implicit`: `model.loop_theta`, one every pass reads, or
     with `theta_passes` its row t - 1 for pass t, a pass's own: one pass's row, or with `rows` the passes'
-    rows `[len(steps), d]` (None where they read one θ); None where the loop is not implicit."""
+    rows `[len(steps), d]` (None where they read one θ); None where the loop is not implicit. Under a rule
+    (`Loop.rule`), θ and the rule's own parameters (`model.loop_rule`), each rowed as θ is."""
     if not loop.implicit or (rows and loop.theta_passes is None):
         return None
+    held = model.loop_theta if loop.rule is None else (model.loop_theta, model.loop_rule)
     if loop.theta_passes is None:
-        return model.loop_theta
-    held = model.loop_theta[steps.start - 1:steps.stop - 1]
-    return held if rows else held[0]
+        return held
+    return jax.tree.map(lambda leaf: leaf[steps.start - 1:steps.stop - 1] if rows else leaf[steps.start - 1],
+                        held)
 
 
 def exit_log_distribution(logits: Sequence[jax.Array]) -> jax.Array:
@@ -526,17 +541,18 @@ def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> 
     copy by (`dew.training.planning.FitSearch.gathered_copy`): a layer's, its own (`layers_3`) or a run's
     (`layers_1_2`, `layer_names.group_layers`), within `span` (`gathered_span`); of the decoder's own, every
     one where every pass exits through the coda (`Loop.exiting`), else θ where its passes read it
-    (`implicit`), its final norm where a pass norms its state or its exit (`step_norm`, `reinject`,
+    (`implicit`) and under a rule the rule's own (`loop_rule_<name>`, `_theta`), its final norm where a pass norms its state or its exit (`step_norm`, `reinject`,
     `exit_gate`) and its exit gate where each pass gates its exit. Every other (the prelude's layers, the
     coda's where only the last pass runs it, the embedding and head an unexiting pass reads none of) is read
     where it lies."""
     runs = group_layers(path[0]) if path else None
     if runs is not None:
         return span[0] <= runs.start and runs.stop <= span[1]
-    own = path[:1]
-    return loop.exiting or (own == ("loop_theta",) and loop.implicit) or (
-        own == ("norm",) and (loop.step_norm or loop.reinject or loop.exit_gate)) or (
-        own == ("early_exit_gate",) and loop.exit_gate)
+    own = path[0] if path else ""
+    return loop.exiting or (loop.implicit and (own == "loop_theta" or (
+        loop.rule is not None and own.startswith("loop_rule_")))) or (
+        own == "norm" and (loop.step_norm or loop.reinject or loop.exit_gate)) or (
+        own == "early_exit_gate" and loop.exit_gate)
 
 
 def gatherable(model, span: tuple[int, int], fsdp: int) -> bool:
@@ -813,10 +829,18 @@ class _Passes:
                 continue
             # A pass at or before the cut exits without passing its own gradient back.
             exit_stop, enter_stop = cut is not None and steps.stop - 1 <= cut, steps.start == cut
-            if (len(steps) == 1 or (loop.exiting and (self.decode or reads))
+            # A training step whose block draws dropout masks, its own or the running adapter's branches'
+            # (`adapter_dropout`: an adapter on this decoder or on a model holding it, any target), keeps the
+            # scan, whose split of the step's key (`split_rngs`, below Linen's own fold, which no public form
+            # reads) a saved run's exact resume draws its masks by (row 15682).
+            model = self.model
+            drawn = model.dropout_rate or model.attention_dropout_rate or adapter_dropout()
+            unstacked = self.train and not drawn
+            if (len(steps) == 1 or unstacked or (loop.exiting and (self.decode or reads))
                     or captures_any_method(self.model)):
-                # One pass is its own program; a decode's exits write their codas' caches pass by pass; a
-                # capture of any method keeps what no scan stacks (a method's non-array return).
+                # One pass is its own program; a training step's passes each their own, which stacks no
+                # pass's residuals (the module's account); a decode's exits write their codas' caches pass
+                # by pass; a capture of any method keeps what no scan stacks (a method's non-array return).
                 for step in steps:
                     x, bank = self.unrolled(x, bank, step, self.own_view(step), exit_stop=exit_stop,
                                             enter_stop=step == cut)
