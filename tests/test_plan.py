@@ -162,18 +162,18 @@ def free(monkeypatch, room):
                         lambda device: {"bytes_limit": LIMIT, "bytes_in_use": LIMIT - room})
 
 
-def free_until_placed(monkeypatch, room):
-    """Every device reports `room` bytes of its LIMIT free, less the arrays this process places on it after:
+def free_until_placed(monkeypatch, room, limit=LIMIT):
+    """Every device reports `room` bytes of its `limit` free, less the arrays this process places on it after:
     the reading a device gives a fit that plans its step before placing its state, beside that state's
     bytes (`Trainer._planned_unplaced`), and judges it again once the state holds them, where `free`'s
-    reading holds still."""
+    reading holds still. A `limit` of `room` is a device of that capacity, empty but for what is placed."""
     def held(device) -> int:
         return sum(array.nbytes for array in jax.live_arrays() if device in array.devices())
 
     gc.collect()
     before = {device: held(device) for device in jax.devices()}
     monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
-        "bytes_limit": LIMIT, "bytes_in_use": LIMIT - room + max(0, held(device) - before[device])})
+        "bytes_limit": limit, "bytes_in_use": limit - room + max(0, held(device) - before[device])})
 
 
 def test_a_search_handed_to_a_compile_that_refuses_is_released_with_no_winner(monkeypatch):
@@ -301,20 +301,98 @@ def test_a_batch_that_does_not_fit_whole_is_split_before_anything_is_recomputed(
         np.testing.assert_allclose(np.asarray(planned_leaf), np.asarray(whole_leaf), rtol=1e-4, atol=1e-5)
 
 
+def test_a_split_whose_arguments_alone_miss_is_compiled_at_no_rung_again(monkeypatch):
+    """A split step holds its update window's sums beside its state, which no remat, split or parting
+    frees. With room past the whole batch's arguments, a little, short of its temporaries and of the split
+    step's arguments alone, the search compiles a split step once and asks every later rung at the whole
+    batch alone, until it refuses; its refusal names the split step's arguments (row 15669: a split step,
+    short by its arguments alone, compiled again at every rung)."""
+    def arguments(split):
+        # XLA's arguments of the step on a device: its state, its batch and, split, its window's sums.
+        trainer = lm(split=split)
+        needs(monkeypatch, trainer)
+        return trainer.plan["probes"][0]["argument"]
+
+    whole, split = arguments(1), arguments(2)
+    assert whole < split, (whole, split)
+    # A device of that capacity, holding what is placed on it.
+    capacity = whole + (split - whole) // 8
+    free_until_placed(monkeypatch, capacity, capacity)
+    trainer = lm()
+    with pytest.raises(PlanRefused) as refused:
+        trained(trainer, steps=0)
+    # Its split ruled out by its arguments alone (`PlanRefused.alone`), the whole batch not.
+    assert list(refused.value.alone) == [True], refused.value.alone
+    splits = [probe.split for probe in refused.value.probes]
+    assert sum(split > 1 for split in splits) == 1, splits
+    assert len({json.dumps(probe.rung, sort_keys=True) for probe in refused.value.probes}) > 1, splits
+
+
+def test_a_step_whose_whole_batch_arguments_alone_miss_is_refused_after_its_one_compile(monkeypatch):
+    """Where a device cannot hold even the whole batch's arguments, no remat, split or parting fits: the
+    search refuses after the one compile that read so, naming its arguments, however many rungs its remat
+    ladder holds (a search that skipped those rungs unrecorded raised a ValueError past them)."""
+    trainer = lm(split=1)
+    needs(monkeypatch, trainer)
+    argument = trainer.plan["probes"][0]["argument"]
+    trainer = lm()
+    # Placed first, then planned on devices whose capacity is half the step's arguments.
+    state, _, _ = trainer.place()
+    monkeypatch.setattr(jax.Device, "memory_stats",
+                        lambda device: {"bytes_limit": argument // 2, "bytes_in_use": 0})
+    with pytest.raises(PlanRefused) as refused:
+        trainer.compile(state, BATCH)
+    assert False in refused.value.alone, refused.value.alone
+    assert [probe.split for probe in refused.value.probes] == [1], refused.value.probes
+
+
+def test_a_search_before_placing_rules_out_nothing_by_room_its_devices_hold_now(monkeypatch):
+    """A fresh fit plans its step before placing its state, while the devices may still hold buffers that
+    placing frees (a start's initializer, `Start.freed`). Read against that live room, the whole batch's
+    arguments would pass for an arguments miss: the search would end at its one compile and stand as
+    exhaustive, a refusal that placing could not lift (`StepCompiler.refuse_unplaced`, the batch's one
+    split). Read against the devices' capacity, which holds the arguments, the search rules nothing out and
+    climbs its remat ladder, whatever it then finds."""
+    from affine_run import Replaying
+
+    from dew.data.dataset import Loader
+
+    probe = (lambda trainer: (needs(monkeypatch, trainer), trainer.plan["probes"][0])[1])(lm(split=1))
+    argument, temp = probe["argument"], probe["temp"]
+    # A device of capacity for the arguments and most of the temporaries, holding a buffer that leaves room
+    # for half its arguments.
+    capacity = argument + 3 * temp // 4
+    monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
+        "bytes_limit": capacity, "bytes_in_use": capacity - argument // 2})
+    rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
+    trainer = lm(split=1)
+    try:
+        trainer.fit(Loader(lambda partition: rows, None, None, ROWS), steps=1)
+        probes = trainer.plan["probes"]
+    except PlanRefused as refused:
+        assert not refused.alone, refused.alone
+        probes = [probe.record() for probe in refused.probes]
+    assert len({json.dumps(probe["remat"], default=str) for probe in probes}) > 1, probes
+
+
 def test_each_candidate_the_search_refuses_is_logged_with_why_as_it_is_refused(monkeypatch, caplog):
     """The search logs each compile's verdict as it reaches it (`SEARCHED`, `Verdict`): the whole batch that
-    misses is short, with its headroom, XLA's temporaries and the terms its fit check admitted by; the split
-    that fits says so; one line a compile, in the order of the probes the plan keeps (a search stopped before
-    its end said nothing of the rungs it had refused, 2026-12-03)."""
+    misses is short, with its headroom, XLA's temporaries and the terms its fit check admitted by, as a
+    warning; the split that fits says so, as information; one line a compile, in the order of the probes the
+    plan keeps (a search stopped before its end said nothing of the rungs it had refused, 2026-12-03)."""
     whole, halves = needs(monkeypatch, lm(split=1)), needs(monkeypatch, lm(split=2))
     free(monkeypatch, (whole + halves) // 2)
     trainer = lm()
     with caplog.at_level(logging.INFO, logger="dew.training.planning"):
         trained(trainer, steps=0)
-    said = [record.args for record in caplog.records if record.msg is SEARCHED]
+    records = [record for record in caplog.records if record.msg is SEARCHED]
+    said = [record.args for record in records]
     probes = trainer.plan["probes"]
     assert [(split, verdict.kind) for _, split, _, _, verdict in said] == [
         (probe["split"], "fits" if probe["fits"] else "short") for probe in probes]
+    # A miss is a warning, so a run logging at its default level says why each compile it paid was refused.
+    assert [record.levelno for record in records] == [
+        logging.INFO if probe["fits"] else logging.WARNING for probe in probes]
     for *_, verdict in said:
         if verdict.kind == "short":
             assert verdict.headroom < 0 and verdict.temp is not None and verdict.admitted is not None
