@@ -515,6 +515,49 @@ def twice(acc, bias):
     return (acc * 2).astype(jnp.bfloat16)
 
 
+@pytest.mark.mesh(devices=8)
+def test_a_ragged_products_portable_route_places_its_output_on_an_explicit_mesh():
+    """XLA's ragged products on a CPU (`gemm.gemm` and its reverse pass, `gemm.gemm_t`, the portable route a
+    fused producer's analysis replays) of rows an Explicit data axis splits, as a device step's are
+    (test_device_image_augmentation): JAX infers no placement for a ragged dot, so each states its own
+    (`xla_products.ragged_placement`): the forward's and the input gradient's rows split as the tokens'
+    are, the kernel gradient's sum over the split rows whole; a replicated operand on that mesh, placed too.
+    Integers, so each value is the unplaced program's bit for bit; and of no rows, each the empty product,
+    the kernel gradient each group's zeros."""
+    from dew.distributed.placement import MeshSpec
+
+    rng = np.random.default_rng(23)
+    tokens = jnp.asarray(rng.integers(-3, 4, size=(64, 32)), jnp.float32)
+    kernel = jnp.asarray(rng.integers(-3, 4, size=(2, 32, 16)), jnp.float32)
+    cotangent = jnp.asarray(rng.integers(-3, 4, size=(64, 16)), jnp.float32)
+
+    def products(tokens, cotangent, sizes):
+        forward, pull = jax.vjp(lambda t, k: gemm.gemm(t, k, sizes, out_dtype=jnp.float32), tokens, kernel)
+        return (forward, *pull(cotangent), gemm.gemm_t(tokens, cotangent, sizes, out_dtype=jnp.float32))
+
+    sizes = jnp.asarray([40, 24], jnp.int32)
+    expected = jax.jit(products)(tokens, cotangent, sizes)
+    mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:8])
+    with jax.set_mesh(mesh):
+        rows = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None))
+        split = jax.jit(products)(jax.device_put(tokens, rows), jax.device_put(cotangent, rows), sizes)
+        forward, input_gradient, kernel_gradient, gradient = split
+        assert jax.typeof(forward).sharding.spec[0] == "data"
+        assert jax.typeof(input_gradient).sharding.spec[0] == "data"
+        for whole_sum in (kernel_gradient, gradient):
+            assert all(entry is None for entry in jax.typeof(whole_sum).sharding.spec)
+        whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+        replicated = jax.jit(products)(jax.device_put(tokens, whole), jax.device_put(cotangent, whole), sizes)
+    for found in (split, replicated):
+        for got, want in zip(found, expected, strict=True):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    empty = jax.jit(products)(tokens[:0], cotangent[:0], jnp.zeros((2,), jnp.int32))
+    for got, want in zip(empty, (cotangent[:0], tokens[:0], jnp.zeros_like(kernel), jnp.zeros_like(kernel)),
+                         strict=True):
+        assert got.dtype == want.dtype
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
 @pytest.mark.parametrize(("name", "layered"), [("sm90", False), ("sm90", True), ("sm100", True)],
                          ids=["h100", "h100-stack-layer", "b200-stack-layer"])
 @pytest.mark.parametrize("scattered", [False, True])
