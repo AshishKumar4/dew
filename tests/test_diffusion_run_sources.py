@@ -577,7 +577,9 @@ def test_a_distillation_from_a_flow_grpo_run_distills_its_policy_and_not_its_kl_
     student = dataclasses.replace(grpo_run(directory=str(tmp_path)), rollout=None,
                                   teacher_run=str(tmp_path / "run"), objective=distillation)
     distilled = jax.tree.leaves(student.build().init(jax.random.PRNGKey(0))[TEACHER]["params"])
-    published = jax.tree.leaves(objective.pipeline(state).variables["params"])
+    task = objective.pipeline(state)
+    assert isinstance(task, TextToImage)
+    published = jax.tree.leaves(task.variables["params"])
     for got, want in zip(distilled, published, strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     assert any(not np.array_equal(np.asarray(got), before)

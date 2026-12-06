@@ -358,7 +358,7 @@ def test_a_group_norm_narrower_than_its_input_normalizes_at_its_own_width(rng):
         x = jax.random.normal(rng, (2, 4, 4, 16), jnp.float64) * 3 + 1
         ours = GroupNorm(4, activation=nn.swish, dtype=jnp.float32)
         params = ours.init(rng, x)
-        output = ours.apply(params, x)
+        output = jnp.asarray(ours.apply(params, x))
         assert output.dtype == jnp.float32
         narrowed = ours.apply(params, x.astype(jnp.float32))
         np.testing.assert_array_equal(np.asarray(output), np.asarray(narrowed))

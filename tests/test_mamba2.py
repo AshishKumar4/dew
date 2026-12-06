@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from forks_support import LAYOUTS, assert_forks_as_own_rows
+from jax.core import ShapedArray
 from model_support import attending, decode_through
 from reference_error import (
     assert_as_exact,
@@ -478,7 +479,8 @@ def test_a_16_bit_layers_decode_token_is_in_its_compute_dtype(kernel):
 
     with generation.chosen(delta_decode=kernel, **delta_decode_matrix.REFERENCES):
         traced, (_, after) = jax.make_jaxpr(token, return_shape=True)(variables, cache, tokens[:, :1])
-    scanned = [equation.invars[0].aval.dtype for equation in programs.equations(traced.jaxpr)
-               if equation.primitive is primitives.name_p and equation.params["name"] == Residual.SCAN]
+    scanned = [aval.dtype for equation in programs.equations(traced.jaxpr)
+               if equation.primitive is primitives.name_p and equation.params["name"] == Residual.SCAN
+               and isinstance(aval := equation.invars[0].aval, ShapedArray)]
     assert scanned == [jnp.dtype(jnp.bfloat16)]
     assert after["cache"][layer.state].dtype == jnp.float32

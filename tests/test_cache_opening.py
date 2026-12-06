@@ -3,6 +3,7 @@ opens its cache as its scan reads it, as its decode over none opens it and as it
 leaf for leaf in tree, shape and dtype."""
 
 import jax
+import jax.extend
 import jax.numpy as jnp
 import pytest
 from flax import linen as nn

@@ -13,7 +13,7 @@ import jax
 import numpy as np
 import pytest
 import torch
-from interop_support import assert_pads_as, clearing_selections, token_draw, torch_logits
+from interop_support import assert_pads_as, clearing_selections, token_draw, torch_logits, transformers_model
 from model_support import attending
 from reference_error import as_given, assert_as_exact
 
@@ -967,8 +967,7 @@ def test_a_decoder_norming_its_rotated_heads_decodes_through_its_cache_as_transf
     scatter_weights(model)
     model.save_pretrained(tmp_path)
     loaded = Pretrained.load(tmp_path, dtype="float32")
-    source = AutoModelForCausalLM.from_pretrained(tmp_path, dtype=torch.float32, attn_implementation="eager",
-                                                  experts_implementation="eager").eval()
+    source = transformers_model(tmp_path)
     ids = torch.as_tensor(np.random.default_rng(0x3078).integers(3, config.vocab_size, (1, 6)))
     with torch.no_grad():
         drawn = source.generate(ids, max_new_tokens=8, min_new_tokens=8, do_sample=False)
