@@ -624,9 +624,8 @@ def test_the_mosaic_mainloop_lowers_on_each_shards_own_rows_and_heads(axes, whol
     (`attention_parallel.on_attention_shards`; the counts no other axis takes), so no device runs the
     global batch; and the lowered program's own operations move no operand between devices
     (`sharded.MOVES`, as a `shard_map` body would issue them; what the partitioner inserts after lowering
-    is the compiled program's, which this CPU does not build)
-    (bible §7: a new accelerator route qualifies through its real target lowering on a multi-device
-    mesh)."""
+    is the compiled program's, which this CPU does not build): a new accelerator route qualifies through its
+    real target lowering on a multi-device mesh."""
     from jax.sharding import AxisType, NamedSharding
 
     from dew.nn.kernels.lowered import custom_calls, operations
@@ -943,7 +942,7 @@ def test_a_step_over_a_key_cache_takes_cudnn_where_it_measured_more_than_15_perc
     more than 15% faster than the default route (`attention_kernels._CACHE_CELLS`: one and eight rows over
     4096 keys, one row over 32768, widths 64 and 128; M-NA-119b, M-NA-38), the template within 15% of it
     (eight rows over 32768, an H100's at width 64 apart) and at a cell none timed (2048 keys, fp16),
-    bible §6, row 15442. A cross-attention of the grouped step's own shape, four queries of 8 heads over 8
+    row 15442. A cross-attention of the grouped step's own shape, four queries of 8 heads over 8
     without key lengths, is no step over a cache: the template (row 15679)."""
     declared = {(1, 4096, 64), (1, 4096, 128), (1, 32768, 64), (1, 32768, 128), (8, 4096, 64), (8, 4096, 128)}
     if generation_name == "sm90":

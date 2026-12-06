@@ -908,8 +908,8 @@ _B200 = Timed(causal=True, windows=False,
 timed (row 15441)."""
 _CACHE_CELLS = ((1, 4096, 64), (1, 4096, 128), (1, 32768, 64), (1, 32768, 128), (8, 4096, 64), (8, 4096, 128))
 """The cells of M-NA-119b's and M-NA-38's steps over a full bf16 key cache where cuDNN's whole call measured
-more than 15% faster than the default route's on every GPU timed (bible §6): one and eight rows over 4096
-keys, one row over 32768, widths 64 and 128."""
+more than 15% faster than the default route's on every GPU timed, the margin past which a reference holds a
+cell on its own timing: one and eight rows over 4096 keys, one row over 32768, widths 64 and 128."""
 
 
 def _cache_steps(*cells: tuple[int, int, int]) -> Timed:
@@ -982,7 +982,7 @@ RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
         "against cuDNN, us, one row over 4096 keys 35.17 against 17.31 at width 64 and 44.38 against 25.06 "
         "at 128, over 32768 102.82 against 67.01 and 175.36 against 130.69, eight rows over 4096 97.60 "
         "against 68.58 and 181.79 against 107.78 (1.34 to 2.03 times); at eight rows over 32768 the template "
-        "within 3.3% at width 128 (875.71 against 848.00) and 11.6% at 64, left to it (bible §6)")),
+        "within 3.3% at width 128 (875.71 against 848.00) and 11.6% at 64, left to it (within 15%)")),
     ('sm90', _CACHE_KIND): Receipt(_cache_steps(*_CACHE_CELLS, (8, 32768, 64)), CUDNN_INFERENCE, (
         "cuDNN's whole call measured faster than the default route on an H100 at every step over a full bf16 "
         "key cache timed but one, 32 query heads over 8 (M-NA-119b-gh200 at d53cf0504): template against "
@@ -1065,11 +1065,11 @@ past 40 GiB at every cell run, the template's holds it, so a differentiated call
 256, where no arm's training holds a qualified timing.
 On an A100, an H100 and an RTX PRO 6000 a bf16 step over a full key cache's, a query a row, 32 query heads
 over 8 (`CallKind.cache`): cuDNN's whole call infers where it measured more than 15% faster than the default
-route (`_CACHE_CELLS`; M-NA-119b, M-NA-38), the template where it measured within 15% (a step A/B of a whole
-model decides those, bible §6) and wherever none timed."""
+route (`_CACHE_CELLS`; M-NA-119b, M-NA-38), the template where it measured within 15% (a whole model's step,
+its fusions counted, decides those) and wherever none timed."""
 
 DECLARED = {cell: (receipt.kernel, receipt.evidence) for cell, receipt in RECEIPTS.items()}
-"""Attention's declared cells (bible §4; `Op.declared`), by (device generation, kind of call)
+"""Attention's declared cells (`Op.declared`), by (device generation, kind of call)
 (`AttentionCase.cell`): where an old route measured faster than the template, the old route and its receipt.
 Every other call takes the template (`_attention_preferred`). Nothing is ranked at runtime: the
 list shrinks as the template wins."""
