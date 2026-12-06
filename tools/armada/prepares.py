@@ -182,6 +182,11 @@ def held_caps(ci) -> str:
     return json.dumps(caps) if caps else ""
 
 
+def layout_digest(ends: Sequence[int]) -> str:
+    """Each ordinal's end over the same collected nodes determines the entire partition."""
+    return hashlib.sha256(json.dumps(ends, separators=(",", ":")).encode()).hexdigest()
+
+
 def partition(nodes: Sequence[str], seconds: Mapping[str, float], bound: float) -> list[tuple[str, float]]:
     """Disjoint nonempty ranges over one complete collected process. A single over-bound node is indivisible."""
     if not nodes:
@@ -197,7 +202,8 @@ def partition(nodes: Sequence[str], seconds: Mapping[str, float], bound: float) 
             begin, weight = i, 0.0
         weight += cost
     cuts.append((begin, len(ordered), weight))
-    return [(f"p{stamp}.{lo}.{hi}.{i}/{len(cuts)}", cost) for i, (lo, hi, cost) in enumerate(cuts, 1)]
+    layout = layout_digest([hi for _, hi, _ in cuts])
+    return [(f"p{stamp}-{layout}.{lo}.{hi}.{i}/{len(cuts)}", cost) for i, (lo, hi, cost) in enumerate(cuts, 1)]
 
 
 def members_of(cut: str, nodes: Sequence[str]) -> list[str]:
@@ -205,7 +211,7 @@ def members_of(cut: str, nodes: Sequence[str]) -> list[str]:
     stamp, low, high, _ = cut.split(".")
     ordered = sorted(nodes)
     actual = hashlib.sha256(json.dumps(ordered, separators=(",", ":")).encode()).hexdigest()
-    if stamp != "p" + actual or not 0 <= int(low) < int(high) <= len(ordered):
+    if stamp.partition("-")[0] != "p" + actual or not 0 <= int(low) < int(high) <= len(ordered):
         raise ValueError("dry prepare collection differs from its plan; this row cannot be graded")
     return ordered[int(low):int(high)]
 
@@ -597,6 +603,39 @@ def listed_cuts(store, prefix: str, row_variant: str, until: float) -> dict[str,
     return cuts
 
 
+def complete_cuts(identity: str, cuts: list[str]) -> list[str]:
+    """Recover one consecutive cut per ordinal. Older collection-only names can mix several recuts."""
+    count, _, stamp = identity.partition(":")
+    if not stamp:
+        expected = ["whole"] if count == "whole" else [f"{i}-of-{count}" for i in range(1, int(count) + 1)]
+        return expected if set(expected) == set(cuts) else []
+    groups: dict[int, list[tuple[int, int, str]]] = {}
+    for cut in cuts:
+        _, low, high, ordinal = cut.split(".")
+        index = int(ordinal.partition("-of-")[0])
+        if int(low) < int(high):
+            groups.setdefault(index, []).append((int(low), int(high), cut))
+    if len(groups) != int(count):
+        return []
+    # A legacy layout's last ordinal ends at its collection's last node. A partial recut at a different
+    # boundary cannot hide that whole path; don't combine ordinals separated by a gap or overlap.
+    paths: dict[int, tuple[int, str]] = {}
+    layers = []
+    for index in range(1, int(count) + 1):
+        paths = {hi: (lo, cut) for lo, hi, cut in groups.get(index, ()) if lo in paths or index == 1 and lo == 0}
+        if not paths:
+            return []
+        layers.append(paths)
+    end = max(paths)
+    selected, ends = [], []
+    for layer in reversed(layers):
+        ends.append(end)
+        end, cut = layer[end]
+        selected.append(cut)
+    partition_id = stamp.partition("-")[2]
+    return selected[::-1] if not partition_id or layout_digest(ends[::-1]) == partition_id else []
+
+
 def before(ci, python: str, name: str, group: str, until: float) -> set[Cell | str] | str:
     """The cells main's own runs of file `name`'s prepare for `group`'s generation and process left unprepared
     (`identity`), whatever cut main's plan made of it: each of its rows' baselines main's commit keeps (this
@@ -643,13 +682,9 @@ def _before(ci, python: str, name: str, group: str, until: float) -> set[Cell | 
         # new to the row.
         whole = False
         for identity, held_cuts in sorted(cuts.items(), key=lambda item: item[0] != "whole"):
-            count = identity.partition(":")[0]
-            if count != "whole" and len(held_cuts) != int(count):
+            held_cuts = complete_cuts(identity, held_cuts)
+            if not held_cuts:
                 continue
-            if ":" in identity:
-                runs = sorted((int(c.split(".")[1]), int(c.split(".")[2])) for c in held_cuts)
-                if runs[0][0] or any(a[1] != b[0] for a, b in zip(runs, runs[1:])):
-                    continue
             whole = True
             found: set[Cell | str] = set()
             for cut in held_cuts:
