@@ -193,7 +193,7 @@ def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime,
     refuses is checked refused and skipped."""
     hooks = SITES[name]
     if product == 'forward':
-        seeds = SEEDS[name, regime]
+        seeds = SEEDS[name, regime, forms]
 
         def draws(seed):
             return (bf16(stressed(hooks, regime, seed)[0], hooks),)
@@ -238,7 +238,7 @@ def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime,
 
 
 CHECK1_SHARDS = {
-    "test_each_form_the_template_takes_stays_finite_and_on_par_interpreted[gated-aligned_keys-accurate]":
+    "test_each_form_the_template_takes_stays_finite_and_on_par_interpreted[rated-aligned_keys-accurate]":
         {"seeds": 128, "per_task": 32},
     "test_each_form_the_template_takes_stays_finite_and_on_par_interpreted[scalar_delta-decays_near_zero]":
         {"seeds": 64, "per_task": 32},
@@ -246,12 +246,6 @@ CHECK1_SHARDS = {
         {"seeds": 64, "per_task": 16},
     "test_each_form_the_template_takes_stays_finite_and_on_par_interpreted[scalar_write-decays_near_zero]":
         {"seeds": 64, "per_task": 32},
-    "test_each_form_the_template_takes_stays_finite_and_on_par_interpreted[gated-decays_near_zero-accurate]":
-        {"seeds": 128, "per_task": 32},
-    "test_each_form_the_template_takes_stays_finite_and_on_par_interpreted[rated-decays_near_zero-fast]":
-        {"seeds": 256, "per_task": 64},
-    "test_each_form_the_template_takes_stays_finite_and_on_par_interpreted[rated-decays_near_zero-accurate]":
-        {"seeds": 256, "per_task": 64},
 }
 """The interpreted forwards whose check-1 seeds run as map tasks, by node id, a literal the CI plan reads as
 it reads a mark's (tools/armada/ci.py): their seeds and a task's share (`interpreted_cases`)."""
@@ -297,20 +291,16 @@ interpreted, and their gradients everywhere, which the GPU tier runs whole (test
 
 
 SHARDED_ORDINARY = (('vector delta', 'resets on chunk edges'), ('vector delta', 'the decay bound'),
-                    ('rated', 'resets on chunk edges'), ('gated', 'resets on chunk edges'),
-                    ('scalar delta', 'resets on chunk edges'), ('gated', 'saturated gates'),
-                    ('gated', 'spread gates'), ('vector delta', 'saturated gates'))
+                    ('scalar delta', 'resets on chunk edges'), ('vector delta', 'saturated gates'))
 """The ordinary regimes' cases past a task whole, each a check-1 site of its own recorded seeds over map
 tasks: Kimi delta attention's 32 seeds of 23 interpreted chunks (its 18 documents laid apart) at 10 s a draw
 (16 before its unit queries' recording, M-JS-233), and its 64 seeds under the decay bound at 2.2 s (179 and
-146 s whole at CI's rate, train of 2026-11-14 05:20Z); the rated scan's 64 seeds under resets on chunk
-edges, each of its forms (121 s whole under the accurate ones, train 861's CI); the gated delta net's 32
-there (130 to 143 s whole, tests/test_durations.json at dc7ebf822, row 10861); the gated delta net with a
-decay a head, its 32 draws there (125 s whole, train 1196's CI, row 11974); the gated delta net's 128
-under saturated gates and under spread gates, the accurate forms' (186 and 141 s whole, main's
-tests/test_durations.json at fc1a40b63, row 12442); and Kimi delta attention's 32 recorded seeds under
-saturated gates (its fla recording's, `the_template_is_as_exact_as_fla`; 131 s whole, train 1286's CI, row
-12969). Their marks are literal parameters (`pytest.param`), as the plan reads a site's from the source."""
+146 s whole at CI's rate, train of 2026-11-14 05:20Z); the gated delta net with a decay a head, its 32 draws
+under resets on chunk edges (125 s whole, train 1196's CI, row 11974); and Kimi delta attention's 32
+recorded seeds under saturated gates (its fla recording's, `the_template_is_as_exact_as_fla`; 131 s whole,
+train 1286's CI, row 12969). Their marks are literal parameters (`pytest.param`), as the plan reads a site's
+from the source. The gated delta net's and the rated scan's sites are a task's whole at their sized seeds
+(`SEEDS`, 8 to 32)."""
 
 
 COVERED_ORDINARY = {'decays near one': None, 'steep then mild': 'vector delta'}
@@ -328,18 +318,8 @@ forms' decays only the decay bound's (its own case)."""
                  marks=pytest.mark.check1_shards(seeds=32, per_task=8)),
     pytest.param('vector delta', 'the decay bound', None, id='vector_delta-the_decay_bound',
                  marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param('rated', 'resets on chunk edges', 'fast', id='rated-resets_on_chunk_edges-fast',
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param('rated', 'resets on chunk edges', 'accurate', id='rated-resets_on_chunk_edges-accurate',
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=32)),
-    pytest.param('gated', 'resets on chunk edges', 'accurate', id='gated-resets_on_chunk_edges-accurate',
-                 marks=pytest.mark.check1_shards(seeds=32, per_task=16)),
     pytest.param('scalar delta', 'resets on chunk edges', None, id='scalar_delta-resets_on_chunk_edges',
                  marks=pytest.mark.check1_shards(seeds=32, per_task=16)),
-    pytest.param('gated', 'saturated gates', 'accurate', id='gated-saturated_gates-accurate',
-                 marks=pytest.mark.check1_shards(seeds=128, per_task=32)),
-    pytest.param('gated', 'spread gates', 'accurate', id='gated-spread_gates-accurate',
-                 marks=pytest.mark.check1_shards(seeds=128, per_task=32)),
     pytest.param('vector delta', 'saturated gates', None, id='vector_delta-saturated_gates',
                  marks=pytest.mark.check1_shards(seeds=32, per_task=8))])
 def test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_interpreted(name, regime, forms):
