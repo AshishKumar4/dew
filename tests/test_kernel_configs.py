@@ -6,10 +6,12 @@ are the verdict, runs none of them: the file carries no `kernel` mark."""
 import dataclasses
 import functools
 import json
+import logging
 import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -2048,6 +2050,34 @@ def _grouped_call(launch, *, width: int = 4096):
     weights = jax.ShapeDtypeStruct((8, 2048, width), jnp.bfloat16)
     sizes = jax.ShapeDtypeStruct((8,), jnp.int32)
     return launch.bind(x, weights, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False)
+
+
+def test_a_compile_that_runs_past_its_interval_is_named_each_interval_and_never_after(caplog):
+    """A compile XLA runs (`compiling.InFlight`, around Dew's one native compile) is named each interval it
+    runs past one, its program and options; one ended is named no more, and one shorter than an interval
+    never: a compile that never returns names itself, whichever thread waits on it (row 15392: two A100
+    processes waited hours in XLA, silent)."""
+    from dew.nn.kernels.templates import compiling
+
+    def stepped(x):
+        return x + 1
+
+    def said() -> list[str]:
+        return [record.getMessage() for record in caplog.records if "XLA has compiled" in record.getMessage()]
+
+    lowered, watched = jax.jit(stepped).lower(1.0), compiling.InFlight(every=0.05)
+    with caplog.at_level(logging.WARNING, logger="dew.kernels"):
+        with watched.compiling(lowered, {"xla_gpu_autotune_level": 0}):
+            time.sleep(0.3)
+        time.sleep(0.1)  # a pass that read it before it ended, written
+        named = said()
+        time.sleep(0.2)
+        assert said() == named
+        with watched.compiling(lowered, None):
+            pass
+        time.sleep(0.2)
+    assert named and all("jit_stepped" in line and "xla_gpu_autotune_level" in line for line in named)
+    assert said() == named
 
 
 def test_a_price_is_keyed_by_the_environment_variables_dew_reads_alone(monkeypatch):
