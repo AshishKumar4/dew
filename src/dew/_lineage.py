@@ -33,6 +33,9 @@ from pathlib import Path
 
 _log = logging.getLogger(__name__)
 
+type Json = None | bool | int | float | str | list[Json] | dict[str, Json]
+"""A config.json's value, as `json` reads one: what `structure` and `exact` digest."""
+
 VERIFIED = Path(__file__).with_name("lineage.json")
 """The verified releases (`Lineage`), written by tools/lineage_reference.py alone. This module imports
 nothing of Dew's, so the lowest tables (`dew._model_types.wrapper`) read it."""
@@ -123,23 +126,21 @@ def structure(config: Mapping[str, object]) -> str:
     """The digest of what a release's config says it computes, its sizes aside: every field's name, every
     string and flag, each list of strings as the set of its values (a layer schedule's kinds, not its
     depth), and every number by its type alone, nested sections alike; storage and provenance fields
-    (`_STORAGE`) out. A release's siblings share it, and one entry records them (tools/lineage_reference.py);
-    a load admits a config by `exact`."""
+    (`_STORAGE`) out. A load admits a config by `exact`."""
 
-    def shape(value: object) -> object:
-        if isinstance(value, Mapping):
-            return {key: shape(item) for key, item in sorted(value.items()) if key not in _STORAGE}
-        if isinstance(value, bool) or value is None or isinstance(value, str):
-            return value
-        if isinstance(value, int | float):
-            return type(value).__name__
-        if isinstance(value, list | tuple):
-            if all(isinstance(item, str) for item in value):
-                return sorted(set(value))
-            return [shape(item) for item in value[:1]]
-        return type(value).__name__
+    def shape(field: Json) -> Json:
+        if isinstance(field, Mapping):
+            return {key: shape(member) for key, member in sorted(field.items()) if key not in _STORAGE}
+        if isinstance(field, bool) or field is None or isinstance(field, str):
+            return field
+        if isinstance(field, int | float):
+            return type(field).__name__
+        if all(isinstance(member, str) for member in field):
+            return sorted(set(field))
+        return [shape(member) for member in field[:1]]
 
-    return hashlib.sha256(json.dumps(shape(config), sort_keys=True).encode()).hexdigest()
+    shaped = shape(json.loads(json.dumps(config)))
+    return hashlib.sha256(json.dumps(shaped, sort_keys=True).encode()).hexdigest()
 
 
 def exact(config: Mapping[str, object]) -> str:
@@ -147,12 +148,13 @@ def exact(config: Mapping[str, object]) -> str:
     (`_STORAGE`) out: a verified release's (`Lineage.configs`), and a load's, which is admitted where they
     are one."""
 
-    def kept(value: object) -> object:
-        if isinstance(value, Mapping):
-            return {key: kept(item) for key, item in value.items() if key not in _STORAGE}
-        return [kept(item) for item in value] if isinstance(value, list | tuple) else value
+    def kept(field: Json) -> Json:
+        if isinstance(field, Mapping):
+            return {key: kept(member) for key, member in field.items() if key not in _STORAGE}
+        return [kept(member) for member in field] if isinstance(field, list) else field
 
-    return hashlib.sha256(json.dumps(kept(config), sort_keys=True).encode()).hexdigest()
+    stated = kept(json.loads(json.dumps(config)))
+    return hashlib.sha256(json.dumps(stated, sort_keys=True).encode()).hexdigest()
 
 
 def admitted(config: Mapping[str, object], repo: str | None = None) -> Lineage | None:
@@ -188,7 +190,7 @@ def read_as(config: Mapping[str, object]) -> Mapping[str, object]:
     if held is None:
         return config
 
-    def kept(section: Mapping[str, object], model_type: str | None) -> dict[str, object]:
+    def kept(section: Mapping[str, object], model_type: str | None) -> Mapping[str, object]:
         return {**{key: value for key, value in section.items() if key not in held.unread},
                 **({"model_type": model_type} if model_type is not None else {})}
 

@@ -1457,9 +1457,8 @@ def _wrapper_text_fields(config: Mapping[str, object], record: decoder_parts.Wra
 
 def _wrapper_model(config: Mapping[str, object], record: decoder_parts.WrapperFields,
                    language_model: CausalTransformer, *, dtype: str) -> MultimodalTransformer:
-    """Build the wrapper its record describes: the decoder above, the towers and
-    projectors it names, and the placeholder ids its prompts carry. Its family is the record's, the type it
-    was read under: a verified lineage's candidate for a release of a new type (`dew._lineage.read_as`)."""
+    """Build the wrapper its record describes: the decoder above, the towers and projectors it names, the
+    placeholder ids its prompts carry, and its family the type it was read under (`dew._lineage.read_as`)."""
     family = _records.text(record["model_type"], "model_type")
     text_config = decoders.text_scope(config)
     audio_record = record["audio"]

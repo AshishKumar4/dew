@@ -757,12 +757,13 @@ def section_types(hf_config: Mapping[str, object], kind: str) -> dict[str, str]:
     release states otherwise than the wrapper `kind`'s config class declares that section's
     (`sub_configs`: Qwen4-MoE's `qwen4_moe_vision` where Qwen4-Exp's is `qwen4_exp_vision`), by the
     declared type: the type a candidate reads it under (`structural_candidates`, `dew._lineage.read_as`)."""
-    from transformers import CONFIG_MAPPING
+    from transformers import CONFIG_MAPPING, PretrainedConfig
 
-    wrapper_class = CONFIG_MAPPING[kind] if kind in CONFIG_MAPPING else None
-    # A section declared by `AutoConfig` (any type) has no type of its own to read it under.
-    declared = {key: getattr(sub, "model_type", None)
-                for key, sub in getattr(wrapper_class, "sub_configs", {}).items()}
+    if kind not in CONFIG_MAPPING:
+        return {}
+    # A section declared by `AutoConfig` (any type, no config class) has no type of its own to read it under.
+    declared = {key: sub.model_type for key, sub in CONFIG_MAPPING[kind].sub_configs.items()
+                if isinstance(sub, type) and issubclass(sub, PretrainedConfig)}
     return {key: model_type for key, model_type in declared.items()
             if model_type and key != "text_config" and isinstance(section := hf_config.get(key), Mapping)
             and section.get("model_type") not in (None, model_type)}
