@@ -7314,9 +7314,8 @@ tldextract==5.4.0 \
     --hash=sha256:6c9223212c15c25c0da2bf7313893c14f175cb36b64a0c42da67a468e0c61ee3 \
     --hash=sha256:7f02aed30bd3b6ad5717192eb859a39b20aafc7caf3917d9cf6cb00a58efb34f
     # via datatrove
-tokamax==0.0.15 \
-    --hash=sha256:60ee3c8c9bdf0b499986ea9e4a2429e71f35712b170138b52004e60a5d4c861a \
-    --hash=sha256:de9cf618d1b201fd0f61d7e317890c6d686308a32716a0289186fecafb587093
+tokamax==0.0.15.post1 \
+    --hash=sha256:2e400e8409c3bc28b1979c7f82d42991b4b328a5da6720ff8740981a3008c811
     # via dewml (pyproject.toml)
 tokenizers==0.23.3 \
     --hash=sha256:114e2b55ed177179d59f4ab98200a4471e11e78f9e4b5a922d146740f96fcf52 \
