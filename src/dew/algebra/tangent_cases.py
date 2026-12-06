@@ -116,7 +116,8 @@ def _elementwise(meaning, dtypes, domain: tuple[float, float], families: dict, *
     # A float64 case typed with 64-bit values on, which a type of float64 holds only then.
     with jax.enable_x64(new_val=jnp.float64 in dtypes):
         cases = tuple((jax.ShapeDtypeStruct((ELEMENTS,), dtype),) for dtype in dtypes)
-    drawn = {label: bounds if callable(bounds) else _uniform(*bounds) for label, bounds in families.items()}
+    drawn = {label: _uniform(*bounds) if isinstance(bounds, tuple) else bounds
+             for label, bounds in families.items()}
     return TangentForm(meaning, Cases(cases, _uniform(*domain), seeds=seeds, families=drawn), truth=truth,
         ranges={label: _uniform(*bounds) for label, bounds in (ranges or {}).items()}, baseline=baseline)
 
