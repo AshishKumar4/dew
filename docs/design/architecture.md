@@ -197,10 +197,10 @@ A model is a plain Flax module. An objective defines variables, loss and validat
 | Model work and MFU | `src/dew/nn/flops.py` and `WorkloadWork`, `src/dew/telemetry/workload.py` | One analytic FLOP formula per operation. MFU uses real, unpadded work over wall time and the measured device's peak. |
 | Memory plan | `src/dew/training/memory.py` and `planning.py` | One search chooses a fitting micro-batch, rematerialization and head plan for the model and mesh. |
 | Compilation cache | `src/dew/_cache.py` | One cache dir and one autotune dir per (GPU model, jaxlib). A program's identity follows its computation and environment. |
-| The batch contract | `src/dew/batch.py` | `Batch` and `Variables`, the frozen split and every variables-tree operation (`FROZEN`, `merge`, `freeze`, `thaw`, `select`, `part`), and the rows and tokens a batch carries (`VALID_ROWS`, `EXAMPLE_ROWS`, `padded_rows`, `Coordinates` and its token helpers) live here alone, below every package that reads a batch; it imports no other Dew package. |
-| Mesh axes and rules | `src/dew/mesh.py` | The axis names (`MESH_AXES`, `BATCH_AXES`), the default rule table (`DEFAULT_RULES`), the spec rules give an array (`logical_spec`) and the axes a batch's rows split over (`row_axes`, `batch_axes`), below the models and the data alike; it imports no other Dew package. |
+| The batch contract | `src/dew/batch.py` | `Batch` and `Variables`, the frozen split and every variables-tree operation (`FROZEN`, `merge`, `freeze`, `thaw`, `select`, `part`), and the rows and tokens a batch carries (`VALID_ROWS`, `EXAMPLE_ROWS`, `padded_rows`, `Coordinates` and its token helpers) live here alone, below every package that reads a batch; it imports no Dew feature package (`tools/lint_layers.py`). |
+| Mesh axes and rules | `src/dew/mesh.py` | The axis names (`MESH_AXES`, `BATCH_AXES`), the default rule table (`DEFAULT_RULES`), the spec rules give an array (`logical_spec`) and the axes a batch's rows split over (`row_axes`, `batch_axes`), below the models and the data alike; it imports no Dew feature package (`tools/lint_layers.py`). |
 | Train state | `src/dew/state.py` | `TrainState` and the accumulation record a step takes and returns, read by objectives, checkpoints and the trainer from below them all. |
-| Pool agreement | `src/dew/_coordination.py`, public through `dew.distributed` | One engine for host agreements, collective hosting and failure publication, below nn and data; hooks call `dew.distributed`. |
+| Pool agreement | `src/dew/_coordination.py`, public through `dew.distributed` | One engine for host agreements, collective hosting and failure publication, below nn and data (`tools/lint_layers.py`); hooks call `dew.distributed`. |
 | Data execution | `src/dew/data/pipeline.py`, `analysis.py` and `lowering.py` | One `Dataset` chain, one analyzed plan, and the lowering that plan declares. |
 | Weight layout | `src/dew/interop/` | One reversible source-to-model binding plan serves loading and export. Family adapters describe a source's schema. |
 | Model capabilities | `src/dew/nn/protocols.py` | Objectives, tasks, serving and export ask for capabilities and call through Flax `apply`. |
@@ -208,7 +208,7 @@ A model is a plain Flax module. An objective defines variables, loss and validat
 | Run configuration | `RunConfig.record()`, `src/dew/config/__init__.py` | A record pins every value its run built with. Resume and export read it rather than reconstructing a second configuration. |
 | Outcomes and telemetry | `src/dew/telemetry/records.py` | Trackers, display and reports consume the same outcome records. |
 | Environments and suite selection | Project extras and lock files; `.armada.json` + `tools/armada/ci.py` | Installers and CI read their package and test selections from these owners. No other package list anywhere. |
-| Reinforcement-learning imports | `src/dew/rl` | `dew.rl` imports nothing from `dew.training`. Nothing under `src/dew` outside `src/dew/rl` and `src/dew/objectives/rl` may import `dew.rl`. A test walks the module tree and asserts it. |
+| Reinforcement-learning imports | `src/dew/rl` | `dew.rl` imports nothing from `dew.training`. Nothing under `src/dew` outside `src/dew/rl` and `src/dew/objectives/rl` may import `dew.rl`; `tools/lint_layers.py` holds both. |
 | Staged training | `Recipe` and `Stage`, `recipes/chain.py` | Stages compose existing data, objectives and rollouts. `Objective.model_variables` defines what passes to the next stage. |
 
 ### Interfaces stay shared
@@ -221,12 +221,4 @@ Layer identity survives fusion, scans and pipeline stages. The shared LM head ow
 
 A new family configures the shared attention, MLP, MoE, normalization, position and quantization modules. A missing capability belongs in the shared module. A source adapter maps source configuration and weight paths; it does not implement a second model. A new objective composes existing math and leaves model placement and execution to the trainer.
 
-### Keep and compose
-
-Start from the maintained implementation's public interface: JAX, Flax, Optax, Orbax, Grain, Tokamax or the system being integrated. Use it directly when it fits. A replacement needs a reason in the direction (not taste), and a parity list: every capability of the old code mapped to the new code or to a drop the user approved, checked before the old code is deleted.
-
-A replacement is complete only when its callers move together. Before 1.0, the API changes directly, without aliases, migrations or parallel implementations.
-
-Tests enumerate implementations from the registry that declares them. A new implementation joins the standing behavioral contracts in the same change. Its siblings are checked against the same contracts. Performance choices need same-session measurements at real shapes, including compilation cost, and [numerical qualification](testing.md#numerical-accuracy).
-
-The [kernel roadmap](../roadmap.md#kernels-and-performance) records the approved template work. `TARGETS` and the selector are interim: device facts read at runtime, each template's derivation and each op's declared old-route cells replace them ([kernel templates](kernel-templates.md#7-choice-the-one-kernel-each-template-derives)), as one owner each, never beside them; nothing is picked or ranked at runtime.
+Tests enumerate implementations from the registry that declares them. A new implementation joins the standing behavioral contracts in the same change, and its siblings are checked against the same contracts.

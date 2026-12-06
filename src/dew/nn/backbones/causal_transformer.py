@@ -463,7 +463,7 @@ class CausalTransformer(LinearProducts):
     @property
     def wiring(self) -> BlockWiring:
         """How every block wires its two sublayers (`BlockWiring`), from the model's own dials, each a
-        field of its own (docs/design/api.md): the one value the stack's blocks, the prediction depths,
+        field of its own (CONTRIBUTING.md, Design): the one value the stack's blocks, the prediction depths,
         DSpark's stages and the FLOP count build with."""
         return BlockWiring(pre_norms=self.pre_norms, output_norms=self.sandwich_norms,
                            residual_norms=self.post_residual_norms,

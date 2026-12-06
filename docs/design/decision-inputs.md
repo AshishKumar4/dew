@@ -2,24 +2,6 @@
 
 Design record, 2026-10-23.
 
-Built so far: the joint row's user turn as segments (`SegmentLayout.segments`: `Text`, `Media`, `State`,
-`Schema`); layouts and heads recorded by import path; and the schema's stream (`Schema.stream`): the
-schema read as the row's context, in a backbone pass of its own over the same weights, which the
-cross-attention reads and the head pools its questions and options from (§2, §3); and a lettered
-question row's question as its context (`Instructions.stream`, "context", its option lines following
-it): the row holds the state and the answer cue, whose state reads the letters
-(`Labels`), the context the question and its lettered options, which the cross-attention reads and a
-head that pools option lines (`SlotReadout`) pools from; a label readout (`LabelReadout`) pools nothing.
-A question longer than the context its backbone reads is counted unfit, and a "none of the above" a
-read draws that would pass it is declined, as one past `max_len` is. Several such rows pack a window,
-each reading its own context. And a row's own streams in one pass (§2a): a segment names a stream of
-the row (`Schema.stream`, `Instructions.stream`), and the layout's `Reads` says which stream's tokens
-each stream attends to. Ownership is PLAN.md's.
-
-## Today
-
-A layout is one class, `SegmentLayout` (`src/dew/decision/layout.py`), whose `form` names the row it writes: Laya's marker row, a state-first row, or the joint row, each built by its constructor (`marker_row`, `state_first_row`, `joint_row`), which gives that row its own defaults. It is recorded, as a decision head is, as a registry class record by import path, `{"class", "fields"}`; an earlier run's `{"name"}`, and a record naming one of the three classes it was before (`MarkerLayout`, `StateFirstLayout`, `JointLayout`, or their base `QuestionLayout`), are read once at the pinned boundaries (`dew._records.earlier_layout`) as the segment layout of that row. Each takes its row's parts as data, its `segments`, which a run names (`DecisionRunConfig.segments`), so an arrangement is a tuple of segments, not a class. A context beside the state (`Example.context`) has one path of its own: the backbone's token table embeds it, and the backbone's cross-attention reads it.
-
 ## 1. A layout is data: segments
 
 A row is an ordered tuple of segments and a row budget (`max_len`), each segment a frozen dataclass that renders one part of a request: fixed text (`Text`), a special token (`Special`), the request's images (`Media`), the state (`State`: its rendering, which end a cut keeps, `keep`, and its own cap, `max_tokens`), every question (`Schema`, a joint row's), and one question's instructions, option lines and answer cue (`Instructions`, `OptionLines`, `AnswerCue`, a question row's). A packed joint row (`SegmentLayout.packed`) writes every question of the request with those question segments in place of a schema, each question read under labels at its own cue (`Laid.readout`), the parts before and after the questions written once, a summary of the request among them (`RequestSummary`); in blocks it splits at each question (`split="each"`). The segments and their fields are `dew.decision.layout`'s (`RowSegment`); each layout refuses the parts it has none of. A schema is never cut, and the state takes what the row's other parts leave of `max_len`. A row may hold the state more than once: each copy is a `State` of its own budget (`max_tokens`, or a joint layout's `max_state_tokens`) and cut rule (`keep`), a copy kept whole takes its tokens first, and the copies that cut share what remains max-min within one token, as any row's segments share its room (`dew.data.tokens.share_tokens`: each at most what it holds and its cap, a floor's remainder to the later in ascending order of want, none left over while a copy wants more), each cut from the whole state by its own rule. A question row's copies each render as their own `render` says, as a packed joint row's do; a joint row's render compact.

@@ -549,32 +549,8 @@ because its Python API is still marked as subject to change.
 
 ### 6.1 Modules
 
-| Module | Holds |
-|---|---|
-| `dew.algebra.terms` | The term language and its conversion to and from jaxprs |
-| `dew.algebra.rules` | The shape of each value a rule makes (`FACTS`, an e-class analysis; the magnitude bound is the region's, `terms.Region.magnitudes`, §6.3), `Rules` and `RuleFamily`, the registry and the sets registered: `identities`, `contracted`, `stable`, `reuse`, `linear`, `joined`, each declared as its rewrites with their instances (the error-free transforms are `error`'s derivation, no set, §1.4; `decoupled` and `carried` are the derivations' own sets, never registered) |
-| `dew.algebra.linear_scan` | A recurrence's token update read as an affine map by rules, and its chunk form derived by identities and extracted under the work-span model (§6.9) |
-| `dew.algebra.coupled_scan` | A coupled pair's chunk forms (`Scan.state` a pair: Momentum DeltaNet's memory and momentum), its 2x2 triangular transition read from the update by `linear_scan.coupled_parts`, its decayed sums and the terms they weigh in scaled arithmetic past float32's range (§6.9) |
-| `dew.algebra.cost` | A node's work in the cost vocabulary (`work`, `templates.cost.Work`), the two schedules (`fused`, `walk`) that turn it into seconds, and the DAG cost models extraction reads (`model`, `stable`) |
-| `dew.algebra.extract` | Extraction: egglog's greedy DAG (`cheapest`) and the exact one, its oracle (§6.5) |
-| `dew.algebra.error` | Dev time: a function's candidate forms in order of price, each one's sums compensated after them (`compensated`, the error-free derivation), and the first its caller's admission takes (`choose`, §6.5) |
-| `dew.algebra.printed` | A jaxpr written back as a plain JAX function (`source`, `loaded`), its sums compensated where asked: what the generator writes and what dev time measures, one text |
-| `dew.nn.derivatives` | Below the engine, so every model module can import it: the marker primitive, its kinds, and the custom-derivative declarations (`declared_derivative`, `declared_tangent`, each of a kind, and `surrogate`, row 3271) |
-| `dew.algebra.program` | The compile-time pass (`rewritten`, `rewritten_program`), its switch (`passes`) and its report |
-| `dew.algebra.fusion` | The compile point's kernels (§2): `fused_program(jaxpr)`, a program with each region a kernel of Dew's takes written as that kernel (an attention, a product the GEMM template takes with its consumers, a norm or SwiGLU), the program itself where none is |
-| `dew.algebra.recognize` | Recognition (§2): a `Family` of calls names its `Candidate`s around an anchor equation, and `recognized(jaxpr, index, families)` returns the regions proven to compute a family's call whose selector gives it a kernel of Dew's |
-| `dew.algebra.normal_form` | `canonical(closed)`, the normal form recognition compares programs in (§2): nested programs inlined, constants of masks and divisors folded, each equation in the one form every spelling of its arithmetic takes |
-| `dew.algebra.derive` | A monoid walk's declaration (`Reduction`) and its derived forms as terms, stored and keyed by this module's code (`stored.key`); the derivation context every derivation keys on (`context`) |
-| `dew.algebra.walks` | A walk's derived forms as the functions a template calls (`derive`), each form's terms evaluated over a tile as Dew computes them (`evaluator`, `value_of`); read where a form runs, never by the derivation, so no change to it keys a stored entry |
-| `dew.algebra.scan`, `dew.algebra.carry` | A recurrence's declaration (`Scan`) and its chunk forms, split into what every chunk computes at once and what its carry runs in sequence |
-| `dew.algebra.forms` | What every derivation shares: the derived forms (`Derived`), their refusal and a declaration traced with Dew's products as one each (`inlined`) |
-| `dew.algebra.generate` | The dev-time generator (§6.11): `Cases`, `StableForm`, `DECLARATIONS`, `generate` and its `--check` |
-| `dew.algebra.acceptance` | §1.5's acceptance cases, declared stable forms, generated beside it (`acceptance_derived.py`) |
-| `dew.algebra.bits` | Bit-level forms (§7): a declared GF(2)-linear transform of a stored word, its cheapest instruction form over the integer pipes and its proof |
-| `dew.algebra.scaled` | The scaled value (§6.12): a float32 as its significand in [1, 2) and its int32 exponent, its products, quotients, sums, landing and compensated sum, each bound proven as it is formed |
-| `dew.algebra.means` | The convex mean (§6.12): finished states' merge, finish and resumption over scaled values, and its derivative |
-| `dew.algebra.moments` | Declared walks and merges for variance and covariance, with range-safe directional derivatives (§6.12) |
-| `dew.algebra.ratios`, `dew.algebra.windows`, `dew.algebra.bands` | Scaled products of sums: closed JVP and transpose rules, windowed reduction, and the occupied dyadic bins of independent directions (§6.12) |
+The engine is `dew.algebra`; below it, so every model module can import it, `dew.nn.derivatives` holds the
+marker primitive and the custom-derivative declarations. Each module's docstring says what it holds.
 
 ### 6.2 Terms
 
