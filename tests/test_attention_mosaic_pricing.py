@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from kernel_compile import lowered_for
-from test_attention_mosaic import WGMMA, _pinned
+from test_attention_mosaic import WGMMA, _pinned, _residuals
 
 from dew.nn import programs
 from dew.nn.kernels import generation
@@ -139,3 +139,27 @@ def test_a_forward_does_not_copy_aligned_keys_to_fill_a_query_group(device, quer
     assert calls
     for call in calls:
         assert call.operands.count(kv.shape) == 2, call.operands
+
+
+def test_a_call_of_spans_prices_its_backward_launches_and_takes_the_cheaper():
+    """An A100's backward of a causal call 256 wide whose blocks are seen whole (a call of spans) prices its
+    one launch and its two as its full call of the same shapes, and takes the one it takes at the causal
+    call, the two launches; unpriced, it took its first candidate, the fused launch, by its place alone."""
+    tokens = 8192
+    q = jax.ShapeDtypeStruct((1, tokens, 8, 256), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, tokens, 2, 256), jnp.bfloat16)
+    residuals = jax.eval_shape(lambda: _residuals(q.shape))
+    with generation.assumed("sm80"):
+        target = generation.gpu_target()
+        chosen = {}
+        blocks = jnp.arange(tokens, dtype=jnp.int32)[None] // 2048
+        for name, groups in (("causal", None), ("blocks", blocks)):
+            spans = template.spans(tokens, tokens, 1, causal=True, block_groups=groups)
+            op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals,
+                                                       scale=None, natural=attention_mosaic.NATURAL,
+                                                       accurate=False)
+            ba = op.bind(*args, interpret=False)
+            facts = attention_mosaic._priced(target)
+            assert all(op.price_config(ba, config, facts) is not None for config in op.candidates(ba, target))
+            chosen[name] = op.derived(ba, target)
+    assert not chosen["blocks"].fused and not chosen["causal"].fused, chosen

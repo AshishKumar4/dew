@@ -101,6 +101,17 @@ def _planned_stages(family: mosaic.Family, scope_of: Callable[[int], resources.S
     return floor if planned is None else planned[0].stages
 
 
+def cheapest[T](candidates: list[T], price: Callable[[T], tuple | float | None]) -> T:
+    """The candidate `price` prices least, every one it prices before any it cannot (`None`), order breaking
+    ties alone: an unpriced candidate wins only where none is priced, never by its place in the list, which
+    states no measured speed."""
+    def key(candidate: T) -> tuple:
+        each = price(candidate)
+        return (each is None, () if each is None else each)
+
+    return min(candidates, key=key)
+
+
 def _priced(target: targets.GpuTarget) -> targets.GpuTarget:
     """The facts a derivation's priced choice reads on `target`: its generation's canonical part's
     (`targets.TARGETS`) at `target`'s size (its multiprocessors and shared memory), as a launch's identity

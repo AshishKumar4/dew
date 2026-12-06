@@ -86,7 +86,7 @@ def fewer_rows(family: mosaic.Family) -> tuple[int, ...]:
     """The consumer rows below a role's a backward launch takes on `family`, largest first: whole divisors of
     the role's rows in the issuer's, each one its warps arrange themselves by (`Issuer.specialized`:
     mma.sync's two warps of 16 rows at 32, its register operands then relayed through shared memory where
-    they cross warps, `Issuer.relay_bytes`); none on a family whose role is one issuer's rows (wgmma's)."""
+    they cross warps, `Issuer.relay_shape`); none on a family whose role is one issuer's rows (wgmma's)."""
     return tuple(rows for rows in range(family.role_rows - family.rows, 0, -family.rows)
                  if family.role_rows % rows == 0 and family.specialized(rows, rows) != family)
 

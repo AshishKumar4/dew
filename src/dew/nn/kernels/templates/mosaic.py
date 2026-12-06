@@ -605,11 +605,16 @@ class Issuer[Accumulator](abc.ABC):
         del rows, columns
         return True
 
-    def relay_bytes(self, rows: int, depth: int) -> int:
-        """The shared memory a consumer's register left operand of `rows` x `depth` (an accumulator's value a
-        product reads) takes on its way to the product's layout (`relaying`), none where it stays put."""
+    def relay_shape(self, rows: int, depth: int) -> tuple[int, ...]:
+        """The shared-memory tile, `(rows, depth)` of the operand's dtype, staged at `relay_swizzle`, a
+        consumer's register left operand of `rows` x `depth` (an accumulator's value a product reads) crosses
+        on its way to the product's layout (`relaying`); `()` where it stays put."""
         del rows, depth
-        return 0
+        return ()
+
+    relay_swizzle = swizzling.UNSWIZZLED
+    """The staging its relay tile is allocated at (`swizzling.staged`'s `swizzle`): plain unless its issuer
+    states its own."""
 
     @property
     def rows_whole(self) -> bool:
@@ -650,8 +655,8 @@ class Issuer[Accumulator](abc.ABC):
 
     def relaying(self, tile) -> Self:
         """The issuer whose register left operands relay through `tile`, a consumer's own plain
-        shared-memory tile (`plain`) of at least `relay_bytes` (`[rows, depth]` of the operand's dtype):
-        itself where none do."""
+        shared-memory tile (`plain`) of `relay_shape`, read through its first `[rows, depth]`: itself where
+        none do."""
         del tile
         return self
 
