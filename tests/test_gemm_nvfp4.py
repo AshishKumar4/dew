@@ -1443,7 +1443,7 @@ def test_an_nvfp4_products_dense_rescue_holds_each_case_in_its_own_row():
     a 2**-8 entry, 2**-31, read from its bits where a process flushes subnormal operands, beside 2**244. Apart,
     a cotangent of 3 * 2**126 at a factor of 3 (a tensor scale of 3/256) against a +1 code reads 9 * 2**118,
     its product with the factor's significand moved, not overflowed."""
-    depth, width = 128, 32
+    depth, width = 256, 32
     codes = np.zeros((depth, width), np.float32)
     blocks = np.ones((depth // 16, width), np.float32)
     dy = np.zeros((8, width), np.float32)
@@ -1478,40 +1478,39 @@ def test_an_nvfp4_products_dense_rescue_holds_each_case_in_its_own_row():
 
 
 GATHERED_RESCUED = (
-    (((((0, 0, 1.0), (0, 1, -1.0)), (), 2.0 ** 110), (((0, 2, 1.0),), (), 2.0 ** -8)),
+    (("cpu",), ((((0, 0, 1.0), (0, 1, -1.0)), (), 2.0 ** 110), (((0, 2, 1.0),), (), 2.0 ** -8)),
      ((1, ((0, 2.0 ** 100), (1, 2.0 ** 100))), (1, ((2, 2.0 ** -30),))), ((0, 2.0 ** -38),)),
-    (((((0, 0, 1.0), (0, 1, -1.0)), (), 2.0 ** 110), (((0, 2, 1.0),), (), 2.0 ** -8)),
+    (("packed", "xla"), ((((0, 0, 1.0), (0, 1, -1.0)), (), 2.0 ** 110), (((0, 2, 1.0),), (), 2.0 ** -8)),
      ((0, ((0, 2.0 ** 100), (1, 2.0 ** 100))), (1, ((2, 256.0),)), (1, ((2, -255.5),))), ((0, 2.0 ** -9),)),
-    (((((0, 0, 1.0), (0, 1, -1.0)), (), 2.0 ** 112), (((1, 2, 1.0), (0, 3, 1.0)), (), 2.0 ** -8)),
+    (("packed", "xla"), ((((0, 0, 1.0), (0, 1, -1.0)), (), 2.0 ** 112),
+                         (((1, 2, 1.0), (0, 3, 1.0)), (), 2.0 ** -8)),
      ((0, ((0, 2.0 ** 120), (1, 2.0 ** 120))), (1, ((2, 2.0 ** 97), (3, 2.0 ** -20)))),
      ((0, 2.0 ** -28), (1, 2.0 ** 89))),
-    (((((0, 0, 1.0), (0, 1, -1.0), (0, 2, 1.0)), (), 2.0 ** 118),),
+    (("cpu",), ((((0, 0, 1.0), (0, 1, -1.0), (0, 2, 1.0)), (), 2.0 ** 118),),
      ((0, ((0, 2.0 ** 126), (1, 2.0 ** 126), (2, 2.0 ** -126))),), ((0, 2.0 ** -8),)),
-    (((((0, 0, 0.5),), ((0, 0, 2.0 ** -9),), 2.0 ** 118), (((0, 0, -1.0),), ((0, 0, 2.0 ** -9),), 2.0 ** 118),
-      (((0, 0, 0.5),), ((0, 0, 2.0 ** -9),), 2.0 ** 118), (((1, 1, 1.0),), (), 2.0 ** 118)),
+    (("cpu",), ((((0, 0, 0.5),), ((0, 0, 2.0 ** -9),), 2.0 ** 118),
+                (((0, 0, -1.0),), ((0, 0, 2.0 ** -9),), 2.0 ** 118),
+                (((0, 0, 0.5),), ((0, 0, 2.0 ** -9),), 2.0 ** 118), (((1, 1, 1.0),), (), 2.0 ** 118)),
      ((0, ((0, 2.0 ** 57),)), (1, ((0, 2.0 ** 56),)), (2, ((0, 2.0 ** 17),)), (3, ((1, 2.0 ** 126),))),
      ((0, 2.0 ** 125), (1, np.inf))),
 )
-"""The gathered rescue's cases (`factored`'s range-safe transpose, row 1464), each one token's: its experts
-(their codes and block scales by depth and column, and tensor scale), its routes (each its expert, of the
-case's, and its cotangent by column) and its gradient by depth. One route cancelling 2**100s at 2**110 beside a
-second's 2**-30 at 2**-8: 2**-38. The same cancelling route beside two routes of 256 and -255.5 through a
-2**-8 value: 2**-9, summed before it rounds. Two routes far apart, one cancelling at 2**240, the other's
-products peaking at 2**97 and giving depth 0 2**-28, each summed exactly. One route cancelling at 2**252 beside
-a third product, 2**-126 times its factor, on the same depth: each band pulled back apart, the third's 2**-8.
-Four routes at a factor of 2**126: 2**165 just above a band's seam (2**183 through 2**-18), -2**165 just
-below it (2**182 through -2**-17), 2**125 below it too and 2**244 at depth 1: 2**125, every band's routes
-summed exactly before one rounding, not each band rounded apart."""
+"""The gathered rescue's cases (`factored`'s range-safe transpose, row 1464), each one token's: the routes it
+runs through (the CPU's own decoded route, `cpu`, or each kernel on an H100, interpreted), its experts (their
+codes and block scales by depth and column, and tensor scale), its routes (each its expert, of the case's, and
+its cotangent by column) and its gradient by depth. One route cancelling 2**100s at 2**110 beside a second's
+2**-30 at 2**-8: 2**-38. The same cancelling route beside two routes of 256 and -255.5 through a 2**-8 value:
+2**-9, summed before it rounds. Two routes far apart, one cancelling at 2**240, the other's products peaking at
+2**97 and giving depth 0 2**-28, each summed exactly. One route cancelling at 2**252 beside a third product,
+2**-126 times its factor, on the same depth: each band pulled back apart, the third's 2**-8. Four routes at a
+factor of 2**126: 2**165 just above a band's seam (2**183 through 2**-18), -2**165 just below it (2**182
+through -2**-17), 2**125 below it too and 2**244 at depth 1: 2**125, every band's routes summed exactly before
+one rounding, not each band rounded apart."""
 
 
-@INTERPRETS
-def test_an_nvfp4_products_gathered_rescue_holds_each_case_at_its_own_token():
-    """`GATHERED_RESCUED`'s cases side by side in one gathered call over a bank of every case's experts, each
-    case its own token (the rescue's grid, reach and kept coordinates a token's alone), through the CPU's own
-    route and through each kernel on an H100 (interpreted): each token's gradient is its case's, exactly,
-    zero elsewhere; and a gather routing no token pulls back zeros (row 1464's transpose, `factored`)."""
-    depth, width = 256, 128
-    experts = [expert for case in GATHERED_RESCUED for expert in case[0]]
+def _gathered_cases(cases, depth: int, width: int):
+    """`cases` (`GATHERED_RESCUED`'s) side by side, each its own token: a bank of every case's experts, its
+    group sizes, its gather table, its routes' cotangents and each token's gradient."""
+    experts = [expert for _, case_experts, _, _ in cases for expert in case_experts]
     codes = np.zeros((len(experts), depth, width), np.float32)
     blocks = np.ones((len(experts), depth // 16, width), np.float32)
     for index, (entries, fine, _) in enumerate(experts):
@@ -1522,9 +1521,9 @@ def test_an_nvfp4_products_gathered_rescue_holds_each_case_at_its_own_token():
     bank = formats.NvFp4.of(jnp.asarray(codes), jnp.asarray(blocks, jnp.float8_e4m3fn),
                             jnp.asarray([tensor for _, _, tensor in experts], jnp.float32))
     sizes, gather, cotangents = [0] * len(experts), [], []
-    want = np.zeros((len(GATHERED_RESCUED), depth), np.float32)
+    want = np.zeros((len(cases), depth), np.float32)
     first = 0
-    for token, (case_experts, routes, value) in enumerate(GATHERED_RESCUED):
+    for token, (_, case_experts, routes, value) in enumerate(cases):
         for expert, entries in sorted(routes, key=lambda route: route[0]):
             sizes[first + expert] += 1
             gather.append(token)
@@ -1534,21 +1533,32 @@ def test_an_nvfp4_products_gathered_rescue_holds_each_case_at_its_own_token():
         for at, entry in value:
             want[token, at] = entry
         first += len(case_experts)
-    tokens = jnp.zeros((len(GATHERED_RESCUED), depth), jnp.float32)
-    routed = functools.partial(gemm.nvfp4_product, matrix=bank, group_sizes=jnp.asarray(sizes, jnp.int32),
-                               gather=jnp.asarray(gather, jnp.int32), out_dtype=jnp.float32)
-    np.testing.assert_array_equal(np.asarray(_pulled_back(routed, tokens, jnp.asarray(cotangents))), want)
-    for kernel in ("packed", "xla"):
-        with generation.assumed("sm90"), generation.chosen(nvfp4=kernel):
-            d_tokens = _pulled_back(functools.partial(routed, interpret_on_cpu=True), tokens,
-                                    jnp.asarray(cotangents))
-        np.testing.assert_array_equal(np.asarray(d_tokens), want, err_msg=kernel)
+    return (bank, jnp.asarray(sizes, jnp.int32), jnp.asarray(gather, jnp.int32), jnp.asarray(cotangents),
+            want)
 
-    nowhere = functools.partial(gemm.nvfp4_product, matrix=bank, group_sizes=jnp.zeros((len(experts),),
-                                                                                       jnp.int32),
-                                gather=jnp.zeros((0,), jnp.int32), out_dtype=jnp.float32)
-    d_none = _pulled_back(nowhere, tokens[:1], jnp.zeros((0, width), jnp.float32))
-    np.testing.assert_array_equal(np.asarray(d_none), np.zeros((1, depth), np.float32))
+
+@INTERPRETS
+def test_an_nvfp4_products_gathered_rescue_holds_each_case_at_its_own_token():
+    """`GATHERED_RESCUED`'s cases side by side, one gathered call a route over a bank of its cases' experts,
+    each case its own token (the rescue's grid, reach and kept coordinates a token's alone): each token's
+    gradient is its case's, exactly, zero elsewhere; and a gather routing no token pulls back zeros (row
+    1464's transpose, `factored`)."""
+    depth, width = 256, 128
+    for route in ("cpu", "packed", "xla"):
+        bank, sizes, gather, cotangents, want = _gathered_cases(
+            [case for case in GATHERED_RESCUED if route in case[0]], depth, width)
+        routed = functools.partial(gemm.nvfp4_product, matrix=bank, group_sizes=sizes, gather=gather,
+                                   out_dtype=jnp.float32)
+        tokens = jnp.zeros((want.shape[0], depth), jnp.float32)
+        if route == "cpu":
+            d_tokens = _pulled_back(routed, tokens, cotangents)
+            nowhere = functools.partial(routed, group_sizes=jnp.zeros_like(sizes), gather=gather[:0])
+            d_none = _pulled_back(nowhere, tokens[:1], cotangents[:0])
+            np.testing.assert_array_equal(np.asarray(d_none), np.zeros((1, depth), np.float32))
+        else:
+            with generation.assumed("sm90"), generation.chosen(nvfp4=route):
+                d_tokens = _pulled_back(functools.partial(routed, interpret_on_cpu=True), tokens, cotangents)
+        np.testing.assert_array_equal(np.asarray(d_tokens), want, err_msg=route)
 
 
 @pytest.mark.parametrize("depth, devices", [(768, 3), (256, 4)],
