@@ -4,6 +4,7 @@ unrolls to as that stack does, to the bit; decoding, scanned runs and
 checkpointed passes, which compute it another way, are on par with it from
 float64 over drawn models and tokens (check 1)."""
 
+import contextlib
 import dataclasses
 import functools
 import json
@@ -857,16 +858,22 @@ resolved at the fewest seeds (`FEWEST_SEEDS`)."""
 
 
 @attending("reference")
-def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_scan_computed():
-    """A training step traces each later pass of a loop on its own (`looping._Passes.fixed`): its compiled
-    program holds no dynamic-update-slice within the passes' loop, where the scan copied each pass's saved
-    residuals into a stack a pass long and back out; and its logits and gradients are on par with the
-    scanned passes' (an inference's,
-    `train=False`, its gradients each pass's summed in the scan's order), check 1 against float64."""
+@pytest.mark.parametrize("form", ["plain", "adapted"])
+def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_scan_computed(form):
+    """A training step runs each later pass of a loop as its own call of one program (`looping._Passes.once`):
+    its compiled program holds no dynamic-update-slice within the passes' loop, where the scan copied each
+    pass's saved residuals into a stack a pass long and back out; and its logits and gradients are on par
+    with the scanned passes' (an inference's, `train=False`, its gradients each pass's summed in the scan's
+    order), check 1 against float64, the decoder plain or adapted (LoRA on a projection the passes repeat,
+    its base held apart)."""
+    from dew.lora import LoRA
     from dew.telemetry.instrumentation import hlo_instructions
 
     loop = Loop(3, layers=(1, 3))
     plain = tiny(num_layers=4, loop=loop, dtype="float32")
+    if form == "adapted":
+        plain = LoRA(rank=2, modules=("q_proj",)).apply(
+            plain, plain.init(jax.random.key(0), jnp.zeros((8, 16), jnp.int32)), key=0).model
 
     def step(model, *, train: bool):
         def run(tree, ids, cotangent):
@@ -885,25 +892,102 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
                     seeds=UNROLLED_SEEDS, truth_fn=step(plain.clone(dtype=jnp.float64), train=True))
 
 
+def _first_layer_traces(function, *args) -> int:
+    """How many times a trace of `function(*args)` calls the block's first layer (`layers_1`), by Flax's own
+    interception of module calls."""
+    calls = []
+
+    def counted(next_fun, args, kwargs, context):
+        if context.method_name == "__call__" and context.module.name == "layers_1":
+            calls.append(context.module.name)
+        return next_fun(*args, **kwargs)
+    with nn.intercept_methods(counted):
+        jax.make_jaxpr(function)(*args)
+    return len(calls)
+
+
+@pytest.mark.parametrize("form", ["plain", "adapted", "watched"])
+def test_a_training_step_traces_its_later_passes_once(form):
+    """A training step's later passes, six of a seven-pass loop, are each a call of one program traced once
+    for them all (`looping._Passes.once`), the decoder plain, adapted (LoRA on a projection the passes
+    repeat, its base held apart: the 1660 shape) or its MLPs watched (each pass's call sowing afresh, its
+    sows set after the call): a trace of the step calls the block's first layer twice, its first pass and
+    the later passes' one trace, where each pass traced the block anew (train 1656: a seven-pass step
+    traced it six times); the watched MLPs' sows reach the step."""
+    from dew.lora import LoRA
+    from dew.nn.inspection import INSPECTED, watching
+
+    ids = jnp.zeros((2, 8), jnp.int32)
+    model = tiny(num_layers=4, loop=Loop(7, layers=(1, 3)), dtype="float32")
+    tree = model.init(jax.random.key(0), ids)
+    if form == "adapted":
+        adapted = LoRA(rank=2, modules=("q_proj",)).apply(model, tree, key=0)
+        model, tree = adapted.model, adapted.variables
+    mutable = [INSPECTED] if form == "watched" else False
+
+    def step(tree):
+        return model.apply(tree, ids, train=True, mutable=mutable)
+
+    with watching(("*MLP",)) if form == "watched" else contextlib.nullcontext():
+        assert _first_layer_traces(step, tree) == 2
+        if form == "watched":
+            _, sown = jax.eval_shape(step, tree)
+            watched = [jax.tree_util.keystr(path) for path, _ in
+                       jax.tree_util.tree_leaves_with_path(sown[INSPECTED])]
+            assert any("layers_1" in name for name in watched), watched[:8]
+
+
+def test_a_training_step_rounding_its_gradients_stochastically_traces_each_later_pass_apart():
+    """A training step whose quantized products round their gradients stochastically (Qwix's
+    `stochastic_rounding` stream, `Quantization.bwd_stochastic_rounding`) draws its rounding in every pass,
+    its later passes traced apart (`looping._Passes.fixed`), where one program's call would draw from no
+    stream: a trace of the step calls the block's first layer once a pass, and the step's gradients are the
+    same at one rounding key and other at another."""
+    pytest.importorskip("qwix")
+    from dew.objectives.base import training_rngs
+    from dew.quantization import Quantization
+
+    model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3)), dtype="float32")
+    ids = jax.random.randint(jax.random.key(3), (2, 8), 0, VOCAB)
+    tree = nn.unbox(model.init(jax.random.key(0), ids))
+    quantized = Quantization(patterns=(".*_proj",), bwd_qtype="int8",
+                             bwd_stochastic_rounding="uniform").apply(model)
+
+    def gradients(key):
+        def loss(tree):
+            return jnp.sum(jnp.square(quantized.apply(tree, ids, train=True, rngs=training_rngs(key))))
+        return jax.grad(loss)(tree)
+    assert _first_layer_traces(gradients, jax.random.key(1)) == model.loop.steps
+    stepped = jax.jit(gradients)
+    first, again, other = (jax.tree.leaves(stepped(jax.random.key(seed))) for seed in (1, 1, 2))
+    for one, two in zip(first, again, strict=True):
+        np.testing.assert_array_equal(one, two)
+    assert any(not np.array_equal(one, two) for one, two in zip(first, other, strict=True))
+
+
 def test_a_training_step_drawing_dropout_masks_keeps_its_passes_under_the_scan():
     """A training step whose block draws dropout masks, its own or an adapter's branches' on a projection
     the passes repeat (`LoRA.dropout`, the adapter on the decoder or on a multimodal wrapper holding it),
     keeps its later passes under the scan, whose split of the step's key (Linen's `split_rngs`, which no
     public form reproduces) a saved run's exact resume draws its masks by (row 15682): its compiled program
-    holds the passes' loop. A step drawing none traces each later pass on its own, its program holding no
-    such loop."""
+    holds the passes' loop, and the same key draws the same masks, the same logits bit for bit, another
+    key others. A step drawing none traces each later pass on its own, its program holding no such loop."""
     from block_support import wrapped
 
     from dew.lora import LoRA
     from dew.telemetry.instrumentation import hlo_instructions
 
     loop = Loop(3, layers=(1, 3))
-    ids = jnp.zeros((2, 8), jnp.int32)
+    ids = jnp.asarray(np.random.default_rng(15682).integers(0, VOCAB, (2, 8)), jnp.int32)
 
-    def scanned(model, tree=None) -> bool:
+    def scanned(model, tree=None, *, drawing: bool = True) -> bool:
         tree = model.init(jax.random.key(0), ids) if tree is None else tree
         step = jax.jit(lambda tree, key: model.apply(tree, ids, train=True, rngs={"dropout": key}))
         compiled = step.lower(tree, jax.random.key(1)).compile()
+        once, again, other = (np.asarray(step(tree, jax.random.key(seed))) for seed in (1, 1, 2))
+        np.testing.assert_array_equal(once, again)
+        # Another key draws other masks where the step draws any; none moves a step drawing none.
+        assert np.array_equal(once, other) is not drawing
         return any("looped/while" in traced for instruction in hlo_instructions(compiled).values()
                    for traced in instruction.traced)
 
@@ -914,8 +998,10 @@ def test_a_training_step_drawing_dropout_masks_keeps_its_passes_under_the_scan()
     plain = tiny(num_layers=4, loop=loop, dtype="float32")
     assert scanned(tiny(num_layers=4, loop=loop, dtype="float32", attention_dropout_rate=0.1))
     for adapter in (adapted(plain), adapted(wrapped(plain))):
-        assert scanned(adapter.model, adapter.variables)
-    assert not scanned(plain)
+        # Its factors off their zero start, so its branches' masks move what it computes.
+        factors = jax.tree.map(lambda leaf: leaf + 0.1, adapter.variables["params"])
+        assert scanned(adapter.model, {**adapter.variables, "params": factors})
+    assert not scanned(plain, drawing=False)
 
 
 def _logits_and_gradients(model):
