@@ -129,6 +129,9 @@ def headed(stack: jax.Array, width: int | None) -> tuple[jax.Array, Callable[[ja
         matrices.reshape(batch, output // width, reduction, width), (0, 2, 1, 3)).reshape(stack.shape)
 
 
+# `_axes`, `fans` and `as_matrices` port optax v0.2.8's `_normalize_axes`, `_get_shape_products` and
+# `_compute_muon_reshape` (optax/contrib/_muon.py, Copyright 2025 DeepMind Technologies Limited, Apache-2.0:
+# https://github.com/google-deepmind/optax/blob/v0.2.8/optax/contrib/_muon.py), which optax does not export.
 def _axes(x: jax.Array, numbers: optax.contrib.MuonDimensionNumbers
           ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """`numbers`' reduction axes and output axes of `x`, each counted from its first."""
