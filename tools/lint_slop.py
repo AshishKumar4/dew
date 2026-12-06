@@ -2367,8 +2367,7 @@ UNIVERSAL_RULES = (suppressions, swallowed, comments, size, jax_private, compile
 
 
 def assertions(module: Module) -> Iterator[Finding]:
-    """SLOP008, SLOP011, SLOP015 and SLOP029: a test's banned assertions and silent skips
-    (`assertion_rules`)."""
+    """SLOP008, SLOP011, SLOP015 and SLOP029: a test's banned assertions and skips (`assertion_rules`)."""
     for rule in assertion_rules.RULES:
         for line, col, code, message in rule(module, _parent(module)):
             yield Finding(module.relative, line, col, code, message)
