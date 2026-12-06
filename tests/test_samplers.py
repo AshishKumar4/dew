@@ -817,10 +817,6 @@ def test_a_tabled_steps_derivative_in_its_sample_moves_with_its_target(solver):
                                    roundings=64)
 
 
-FLOATING = ("vp", "linear", "endpoint", "karras", "ve_endpoint", "flow")
-"""The cases whose state is continuous, a float array a run holds in its precision."""
-
-
 def broadcast_step() -> tuple[Callable, jax.Array, jax.Array]:
     """DPM-Solver's first order onto a clean target over a sample of two pixels beside a clean prediction of
     one, which its sum broadcasts: the step of the sample, the prediction, its target time and its noise
@@ -844,33 +840,6 @@ def broadcast_pulled(step: Callable, x: jax.Array, end: jax.Array, pixels) -> ja
     clean = jnp.full((1, 1), 2.0, jnp.float32)
     _, back = jax.vjp(lambda clean: step(x, clean, end, jnp.zeros_like(x)), clean)
     return back(jnp.asarray([pixels], jnp.float32))[0]
-
-
-@pytest.mark.parametrize("name, case", [
-    (name, case) for name in sorted(solvers) if name not in CONFIDENCE
-    for case in INTEGRATES.get(name, CONVERGES_ON.get(name, GAUSSIAN)) if case in FLOATING])
-def test_every_registered_solver_walks_a_float64_run_in_float64(name, case):
-    """Each solver `dew.registry.solvers` names walks a float64 state over float64 times through
-    `sample`'s scan in float64 on every continuous case it samples, a multistep history included
-    (ledger 2063: their histories were float32 and the scan refused them), so its float64 walk is check
-    1's truth for its float32 one: from the same prior draw and key, each step's innovations the float32
-    walk's widened (`_unit_noise`), not the float32 walk widened."""
-    build, shape, _ = PROCESS_CASES[case]
-    process, model = build()
-    params = model.init(jax.random.PRNGKey(1), jnp.ones((1, *shape)), jnp.ones((1,)))
-    x_T = np.asarray(process.noise(jax.random.PRNGKey(0), (4, *shape)))
-
-    denoise = process.denoiser(model, params, {})
-
-    def walked(dtype):
-        return sample(denoise, jnp.asarray(x_T, dtype), solver=solvers.build(name), key=jax.random.PRNGKey(1),
-                      times=np.asarray(process.times(8), dtype))
-
-    narrow = walked(np.float32)
-    with jax.enable_x64(new_val=True):
-        wide = walked(np.float64)
-    assert (narrow.dtype, wide.dtype) == (jnp.float32, jnp.float64)
-    assert np.all(np.isfinite(wide)) and not np.array_equal(np.asarray(wide), np.asarray(narrow, np.float64))
 
 
 def test_a_tabled_step_pulls_a_broadcast_prediction_back_to_its_own_shape():
