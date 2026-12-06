@@ -113,6 +113,7 @@ from dew.training.targets import AheadTarget, LowerFor
 from dew.training.tracker import LocalTracker, Tracker, Trackers, WandbTracker
 
 if TYPE_CHECKING:
+    import flax.linen as nn
     from _typeshed import DataclassInstance
 
     from dew.inference.tasks import ResumedStep
@@ -2140,7 +2141,7 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
 
     if not isinstance(start.model, Looping):
         raise ValueError(f"this {type(start.model).__name__} runs no loop to remove")
-    model = start.model.with_loop(None)
+    model = _base_changed(start.model, lambda base: base.with_loop(None))
 
     def declared(each) -> set[tuple[str, ...]]:
         shapes = thaw(jax.eval_shape(functools.partial(initialized, each), jax.random.key(0)))
@@ -2163,7 +2164,22 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
     named = {"/".join(path) for path in kept_paths}
     fresh = tuple(name for name in start.fresh
                   if name in named or any(path.startswith(f"{name}/") for path in named))
-    return dataclasses.replace(start, model=model, variables=variables, fresh=fresh)
+    # Its adapter, where it holds one, bound to the model without the loop (`Pretrained.bound`).
+    return dataclasses.replace(start, model=model, variables=variables, fresh=fresh).bound(model, variables)
+
+
+def _base_changed(model: "nn.Module", change: Callable[["nn.Module"], "nn.Module"]) -> "nn.Module":
+    """`model` with `change` made to the model its wrappers wrap, each wrapper applied again over the result
+    (`registry.wrapper_layers`), as a recorded run's model is rebuilt (`ModelConfig.build`): an adapter reads
+    its store and counts as the base it was applied to (`dew.lora._View`), so a base whose parameters change
+    under it (its loop removed) is adapted anew. A model no wrapper wraps is changed itself."""
+    from dew.registry import rebuilt, wrapper_layers
+
+    base, layers = wrapper_layers(type(model))
+    changed = change(rebuilt(base, model) if layers else model)
+    for layer in reversed(layers):
+        changed = layer._dew_wrapper().apply(changed)
+    return changed
 
 
 def _theta_rows(variables, passes: int):
