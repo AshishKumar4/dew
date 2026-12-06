@@ -484,6 +484,54 @@ def test_a_written_region_records_the_facts_its_trace_read_wherever_it_is_writte
     assert cold and set(warm) >= set(cold), (cold, warm)
 
 
+RESTARTED = """
+import json
+import jax
+from dew import algebra
+from dew.nn.kernels import fused_gemm, generation
+from test_algebra_fusion import chained, draw
+
+weighed = []
+analysis = fused_gemm.analysis
+
+
+def counted(*arguments, **named):
+    weighed.append(None)
+    return analysis(*arguments, **named)
+
+
+fused_gemm.analysis = counted
+written = {}
+for named in ({}, {"grouped_matmul": "mosaic"}):
+    weighed.clear()
+    with generation.assumed("sm90"), generation.chosen(**named):
+        traced = jax.jit(algebra.rewritten(chained, kernels=True)).trace(*draw())
+    written[repr(named)] = {"weighed": len(weighed),
+                            "calls": sorted(str(equation.primitive) for equation in traced.jaxpr.jaxpr.eqns)}
+print(json.dumps(written))
+"""
+"""A process writing `chained` under the pass on an H100 with no call naming the template and then with one
+naming it, printing for each how many regions it weighed (`fused_gemm.analysis`) and the calls its program
+wrote."""
+
+
+def test_a_regions_price_is_read_after_a_restart_in_its_own_context(tmp_path):
+    """One program written under the pass in two contexts whose regions print alike and price apart (no call
+    naming the template; a call naming it), in one process, then in a second keeping its cache in the same
+    place: the first weighs regions in each context, the second weighs none, its every price read from the
+    store, each context's its own (the program it writes the first's in that context, the two contexts'
+    programs apart). Row 15691: a trainer's compile keyed no fusion price, so every process weighed its every
+    region again, 72 s a process for a 4B step on a GH200."""
+    from process_support import fresh
+
+    first, second = (fresh(RESTARTED, cache_dir=tmp_path / "cache", platforms="cpu") for _ in range(2))
+    for named, made in first.items():
+        assert made["weighed"] and not second[named]["weighed"], (first, second)
+        assert second[named]["calls"] == made["calls"], (first, second)
+    plain, naming = first.values()
+    assert plain["calls"] != naming["calls"], first
+
+
 def attended(query, key, value):
     """Attention written by hand, its scores in fp32: a region recognition weighs (`recognize`)."""
     scores = jnp.einsum("bqhd,bkhd->bhqk", query, key) * 0.125
