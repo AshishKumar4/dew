@@ -123,19 +123,6 @@ def _query_weights_0(x1, x2, x3):
     return (v9, v15)
 
 
-def _sink_state_0(x1):
-    v2, v3, v4 = shared_component_64(
-        x1, x1, (0, 2, 1), (1, x1.shape[2], x1.shape[1]), (), (1, x1.shape[2], x1.shape[1], 64))
-    return (v2, v3, v4)
-
-
-def _sink_state_1(x1):
-    v2, v3, v4 = shared_component_64(
-        x1, x1, (0, 2, 1), (x1.shape[0], x1.shape[2], x1.shape[1]), (),
-        (x1.shape[0], x1.shape[2], x1.shape[1], x1.shape[1]))
-    return (v2, v3, v4)
-
-
 def _sliding_visibility_0(x1, x2, x3, x4, x5):
     v6 = lax.broadcast_in_dim_p.bind(x1, shape=(1, x1.shape[0]), broadcast_dimensions=(1,), sharding=None)
     v7 = lax.broadcast_in_dim_p.bind(x2, shape=(x2.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
@@ -365,9 +352,9 @@ def query_weights(*operands, policy: str = 'default', target: str = 'sm90'):
 
 _sink_state_forms = _generated.Forms(single=False, cases={
     ('default', 'sm90', (((1, 32, 8), 'float32'),)):
-        _sink_state_0,
+        functools.partial(shared_component_64, p1=(0, 2, 1), p3=(1, 8, 32), p4=(), p6=(1, 8, 32, 64)),
     ('default', 'sm90', (((2, 64, 16), 'float32'),)):
-        _sink_state_1,
+        functools.partial(shared_component_64, p1=(0, 2, 1), p3=(2, 16, 64), p4=(), p6=(2, 16, 64, 64)),
 })
 
 

@@ -126,16 +126,15 @@ def _e8m0_exponents_0(x1):
 
 def _fp8_epilogue_0(x1):
     v2, v26, v218 = shared_component_18(
-        x1, x1, jnp.dtype('bfloat16'), jnp.dtype('float32'), (x1.shape[0], 1, x1.shape[1]),
-        jnp.dtype('uint32'), 2147483648, (2,), (0, 1), (x1.shape[0], x1.shape[1]), lax.shift_right_logical_p,
-        23, 255, 8388607, jnp.dtype('int32'), 127, 0, (), lax.shift_left_p, 254, jnp.dtype('uint8'),
-        jnp.dtype('float8_e4m3fn'))
+        x1, jnp.dtype('bfloat16'), jnp.dtype('float32'), (x1.shape[0], 1, x1.shape[1]), jnp.dtype('uint32'),
+        2147483648, (2,), (0, 1), (x1.shape[0], x1.shape[1]), lax.shift_right_logical_p, 23, 255, 8388607,
+        jnp.dtype('int32'), 127, 0, (), lax.shift_left_p, 254, jnp.dtype('uint8'), jnp.dtype('float8_e4m3fn'))
     return (v2, v218, v26)
 
 
 def _fp8_epilogue_1(x1):
     v2, v26, v218 = shared_component_18(
-        x1, x1, jnp.dtype('bfloat16'), jnp.dtype('float32'), (x1.shape[0], 2, 128), jnp.dtype('uint32'),
+        x1, jnp.dtype('bfloat16'), jnp.dtype('float32'), (x1.shape[0], 2, 128), jnp.dtype('uint32'),
         2147483648, (2,), (0, 1), (x1.shape[0], x1.shape[1]), lax.shift_right_logical_p, 23, 255, 8388607,
         jnp.dtype('int32'), 127, 0, (), lax.shift_left_p, 254, jnp.dtype('uint8'), jnp.dtype('float8_e4m3fn'))
     return (v2, v218, v26)
