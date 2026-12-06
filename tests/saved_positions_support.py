@@ -4,12 +4,14 @@ its code's file, so an edit elsewhere in the tests leaves the positions resumabl
 before this Dew's, phases on their own streams, a bounded mixture laid out and shuffled, a shuffled chain
 through a configured step taken to a bound, streamed and read into memory, and a seeded mix of two named
 corpora; before the condition encoders moved to dew.interop (row 5996), phases and a mix whose steps depend
-on one (`Conditioned`)."""
+on one (`Conditioned`); under plan 15, phases whose first runs a step with a field no repr shows (`Hidden`),
+which plan 16 on describes."""
 
 import dataclasses
 
 import numpy as np
 from conditioned_step import Conditioned
+from hidden_step import Hidden
 from test_chain_compile import Tokens
 
 from dew.data import Memory, Phase, Steps, phases
@@ -36,9 +38,17 @@ def source(tag: int):
             .filter(fits, reason="too_long", identity="saved-fits@1").repeat().batch(tokens=128))
 
 
-def step_phases():
-    """Two sources read in two phases on the step clock, the first's to step 3."""
-    return compile(phases(Phase(source(1), Steps(3)), Phase(source(2))), read="indexed", loading=READ)
+def step_phases(*steps):
+    """Two sources read in two phases on the step clock, the first's to step 3, its rows through `steps`."""
+    first = source(1)
+    for step in steps:
+        first = first.map(step)
+    return compile(phases(Phase(first, Steps(3)), Phase(source(2))), read="indexed", loading=READ)
+
+
+def hidden_phases():
+    """`step_phases` with the first phase's rows through a step whose field no repr shows (`Hidden`)."""
+    return step_phases(Hidden())
 
 
 def bounded_mixture(layout: str):
@@ -85,8 +95,7 @@ def mixture():
 
 def conditioned_phases():
     """`step_phases` with the first phase's rows through a step that depends on an encoder."""
-    return compile(phases(Phase(source(1).map(Conditioned()), Steps(3)), Phase(source(2))), read="indexed",
-                   loading=READ)
+    return step_phases(Conditioned())
 
 
 def conditioned_mixture():
@@ -100,5 +109,6 @@ SAVED = {"step_phases": (step_phases, 2), "step_phases_later": (step_phases, 5),
          "bounded_mixture_strided": (lambda: bounded_mixture("strided"), 2),
          "bounded_mixture_held": (lambda: bounded_mixture("held"), 3), "taken": (taken, 3),
          "taken_in_memory": (lambda: taken(read="memory"), 3), "mixture": (mixture, 3),
-         "conditioned_phases": (conditioned_phases, 5), "conditioned_mixture": (conditioned_mixture, 3)}
+         "conditioned_phases": (conditioned_phases, 5), "conditioned_mixture": (conditioned_mixture, 3),
+         "hidden_phases": (hidden_phases, 5)}
 """Each saved position's loader and the steps read before it was saved."""

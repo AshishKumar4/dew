@@ -80,7 +80,7 @@ from dew.training.memory import (
 )
 from dew.training.model_flops import batch_consumed, batch_tokens, model_batch, model_inputs
 from dew.training.narrow import holds_copies, narrowing
-from dew.training.phase_passes import PhasePasses, SampledPasses
+from dew.training.phase_passes import PhasePasses, SampledPasses, device_identity
 from dew.training.planning import (
     Candidate,
     FitSearch,
@@ -1383,7 +1383,7 @@ class StepCompiler[L, E]:
 
         def loss_shape(view, rows, window: int, split: int, *, held=stepping.loss_shape) -> tuple:
             rung = rung_record(self.objective, xla_defaults=False, narrow=True)
-            key = (window, split, json.dumps(rung, sort_keys=True), tuple(map(id, stepping.device)),
+            key = (window, split, json.dumps(rung, sort_keys=True), device_identity(stepping.device),
                    trace_context(), _shaped(view), _shaped(rows))
             if key not in traced:
                 before, schedule.pipelined = schedule.pipelined, False

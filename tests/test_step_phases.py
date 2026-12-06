@@ -542,6 +542,27 @@ def test_a_run_over_phases_of_other_batches_lays_each_update_out_in_its_own_phas
     assert not (tmp_path / "indivisible").exists() or not any((tmp_path / "indivisible").iterdir())
 
 
+@pytest.mark.parametrize("read_as", ["per-share", "global"])
+def test_a_phase_beginning_inside_an_update_is_refused_whatever_it_shares_with_the_one_before(read_as):
+    """Two phases of one batch and no device step, the second beginning one step in, inside an update of
+    two steps: refused before any is read, as a phase of another batch is, whether each share cuts its
+    order (a budget of tokens after steps that drop rows) or one global order holds it; begun where an
+    update does, it reads. Carried across the boundary, the update lost the first phase's batch, or
+    replayed it through the next phase's program."""
+    if read_as == "per-share":
+        firsts, read = (source(1), source(2)), "indexed"
+    else:
+        firsts = tuple(Pipeline(Memory(Indexed(tag, 64))).shuffle(tag).repeat().batch(8) for tag in (1, 2))
+        read = "memory"
+    for end, refused in ((2, False), (1, True)):
+        loader = compile(phases(DataPhase(firsts[0], Steps(end)), DataPhase(firsts[1])), read=read,
+                         loading=READ)
+        with pytest.raises(ValueError) if refused else contextlib.nullcontext():
+            stream = loader.train(DataPartition(window=2))
+            assert isinstance(stream, Closeable)
+            stream.close()
+
+
 def _budget(tag: int, tokens: int):
     """`source(tag)`'s rows batched by a budget of `tokens` tokens."""
     rows = [{"id": np.int32(1000 * tag + index), "length": np.int32(3 + index % 11)} for index in range(48)]
@@ -635,6 +656,29 @@ def test_a_position_main_saved_under_plan_14_resumes_as_it_was_read(saved):
     stopped, restored = resumed_as_read(loader, steps, (SAVED_BY_MAIN / f"{saved}.position").read_bytes(),
                                         _ids, 8)
     assert restored == stopped and stopped
+
+
+def test_a_position_main_saved_under_plan_15_resumed_and_saved_again_resumes_again():
+    """A position main saved under plan 15 past the first of two phases, that phase's rows through a step
+    whose field no repr shows (`hidden_step.Hidden`), which plan 15 did not describe and this Dew does:
+    resumed, read a step on and saved again, the position names the finished phase as this Dew describes it,
+    the rule its phase's reader writes its plan by, so a second resume from it reads what the read never
+    stopped reads (it named the phase as plan 15 did, which the second resume refused)."""
+    from saved_positions_support import SAVED
+
+    loader, steps = SAVED["hidden_phases"]
+    unstopped = loader().train(DataPartition())
+    whole = [_ids(batch) for batch in itertools.islice(unstopped, steps + 4)]
+    first, second = loader().train(DataPartition()), loader().train(DataPartition())
+    assert isinstance(first, Checkpointable) and isinstance(second, Checkpointable)
+    first.set_state((SAVED_BY_MAIN.with_name("main-ecb9577e7") / "hidden_phases.position").read_bytes())
+    assert _ids(next(first)) == whole[steps]
+    second.set_state(first.get_state())
+    rest = [_ids(batch) for batch in itertools.islice(second, 3)]
+    for stream in (unstopped, first, second):
+        assert isinstance(stream, Closeable)
+        stream.close()
+    assert rest == whole[steps + 1:]
 
 
 def test_a_profile_window_in_a_phase_that_reads_an_earlier_phases_batches_names_that_program(tmp_path):
@@ -1487,20 +1531,24 @@ class _RejectedOn(phase_device_worker.Pooled):
         return jnp.where(jnp.any(batch["id"] == self.rejected), jnp.inf, loss), aux
 
 
-def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_of_other_device_steps_begins():
-    """Two phases of one batch under a batch ramp, the second cropping no positions where the first crops
-    to two, beginning at step 2 while the ramp still reads eight rows: a rejected step 0 leaves step 1
-    alone in its window, which the second phase's first step drops as a stage of its own begins there
-    (`RampedStream.stages`, `PhasedStream.staged_at`), so no update is made through step 2, steps 2 and 3
-    make one and 4 and 5, of sixteen rows, the next, no update pooling two programs' microbatches."""
+@pytest.mark.parametrize("second", ["other steps", "the same steps"])
+def test_a_window_a_rejection_shifted_is_dropped_where_a_ramped_phase_begins(second):
+    """Two phases of one batch under a batch ramp, the second beginning at step 2 while the ramp still reads
+    eight rows, cropping no positions where the first crops to two or running the first's own step object: a
+    rejected step 0 leaves step 1 alone in its window, which the second phase's first step drops as a stage
+    of its own begins there whatever its steps (`RampedStream.stages`, `PhasedStream.staged_at`), so no
+    update is made through step 2, steps 2 and 3 make one and 4 and 5, of sixteen rows, the next, no update
+    pooling two phases' microbatches."""
+    scaled = phase_device_worker.Scaled()
+    later = phase_device_worker.Shifted() if second == "other steps" else scaled
+
     def chain(tag: int, step: DeviceStep) -> Pipeline:
         # Each phase's records its own, so the rejected record is the first phase's alone.
         columns = {name: phase_device_worker.columns(tag, 64, tag)[name] for name in ("x", "a", "b", "id")}
         return Memory(columns, identity=f"corpus{tag}").repeat().batch(16).map(step)
 
     def data() -> Loader:
-        return ramped(compile(phases(DataPhase(chain(0, phase_device_worker.Scaled()), Steps(2)),
-                                     DataPhase(chain(1, phase_device_worker.Shifted()))),
+        return ramped(compile(phases(DataPhase(chain(0, scaled), Steps(2)), DataPhase(chain(1, later))),
                               read="indexed", loading=READ), Ramp(start=8, increment=8, samples=32))
 
     stream = data().train(DataPartition(window=2))

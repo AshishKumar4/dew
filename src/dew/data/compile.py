@@ -18,7 +18,7 @@ import functools
 import itertools
 import os
 import typing
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
 
@@ -1674,22 +1674,20 @@ def _compile_phases(
             after=trained_before(last, before), begun=before[-1] if before else 0)
 
     batches = tuple(phase.build.batch for phase, _ in staged)
-    # Each phase's device steps by their objects, a stage where they change as where its batch does.
-    devices = tuple(tuple(map(id, loaded.device)) for loaded, _ in built)
     stages = () if tokens or per_share else phase_stages(
-        batches, (0, *(end for _, end in staged[:-1] if end is not None)), devices)
+        batches, (0, *(end for _, end in staged[:-1] if end is not None)))
     # A read of phases each on its own stream states its own (`StepPhases.stages`).
 
     def training(partition: DataPartition) -> Iterator[Batch]:
         if not tokens:
-            _updates_aligned(source.ends, batches, partition.window, devices)
+            _updates_aligned(source.ends, partition.window)
         if per_share:
             readers = [functools.partial(loaded.train, partition) for loaded, _ in built]
             stated = [functools.partial(_read_stated, loaded, partition) for loaded, _ in built]
             return StepPhases(readers, [None] * len(source.ends) if tokens else source.ends, batches=batches,
                               stated=stated,
                               opened=lambda index: counted(built[index][0]) and None, shared=shared,
-                              tokens=source.ends if tokens else None, steps=devices)
+                              tokens=source.ends if tokens else None)
 
         def global_reader(index: int, ends: tuple[int, ...]) -> GlobalReader:
             return _global_reader(opened(index, ends), partition)
@@ -1822,19 +1820,16 @@ def _stamped(staged: _Staged, members: Mapping[str, str]) -> _Staged:
     return dataclasses.replace(staged, build=dataclasses.replace(staged.build, stamped=frozenset(members)))
 
 
-def _updates_aligned(ends: Sequence[int | None], batches: Sequence[int], window: int = 1,
-                     steps: Sequence[Hashable] = ()) -> None:
-    """Refuse phases on the step clock where one whose batch or device steps (`steps`, each phase's by their
-    objects) differ from the one before it begins inside an update of `window` steps
-    (`DataPartition.window`): an update pools one batch's microbatches, through one program's steps, so
-    the run would drop the part of the update read in the batch before it (`Trainer._staged`)."""
-    steps = tuple(steps) or (None,) * len(batches)
-    for index, (until, batch, after) in enumerate(zip(ends, batches, batches[1:], strict=False)):
-        if (after != batch or steps[index + 1] != steps[index]) and until is not None and until % window:
-            raise ValueError(f"phase {index + 1} begins at step {until}, inside an update of {window} steps, "
-                             f"reading batches of {after} rows after phase {index}'s {batch}, or through "
-                             "other device steps; an update pools one batch's microbatches through one "
-                             f"program's steps: end phase {index} at a multiple of {window} steps")
+def _updates_aligned(ends: Sequence[int | None], window: int = 1) -> None:
+    """Refuse phases on the step clock where one begins inside an update of `window` steps
+    (`DataPartition.window`, the run's accumulation): every phase begins a stage (`phase_stages`), and an
+    update pools one phase's microbatches, of its batch and layout, through its program, so the run would
+    drop the part of the update read in the phase before it (`Trainer._staged`)."""
+    for index, until in enumerate(ends[:-1]):
+        if until is not None and until % window:
+            raise ValueError(f"phase {index + 1} begins at step {until}, inside an update of {window} "
+                             f"steps (accumulation {window}): an update pools one phase's microbatches, so "
+                             f"end phase {index} at a multiple of {window} steps")
 
 
 def _skipping(staged: _Staged, consumed: Mapping[str, _Trained], pipeline: Pipeline, key: _OrderKeys

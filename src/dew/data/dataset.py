@@ -26,7 +26,7 @@ import math
 import statistics
 import threading
 import time
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypeGuard, runtime_checkable
 
@@ -774,16 +774,13 @@ class Ramp:
         return steps_through(self.stages(final, window), records, tail)
 
 
-def phase_stages(batches: Sequence[int], starts: Sequence[int], steps: Sequence[Hashable] = ()
-                 ) -> tuple[Stage, ...]:
-    """The stages of a read of phases on the step clock (`Loader.stages`): the first phase's batch, and each
-    phase's whose batch, or device steps (`steps`, each phase's by their objects, none where they are one
-    set), the one before it does not read, from the record it `starts` at: an update's window holds one
-    batch's microbatches through one program, so a window a rejection left part filled is dropped there, as
-    a ramp's stage drops it (`dew.training.Trainer._staged`)."""
-    steps = tuple(steps) or (None,) * len(batches)
-    return tuple(Stage(batch, start) for index, (batch, start) in enumerate(zip(batches, starts, strict=True))
-                 if not index or batch != batches[index - 1] or steps[index] != steps[index - 1])
+def phase_stages(batches: Sequence[int], starts: Sequence[int]) -> tuple[Stage, ...]:
+    """The stages of a read of phases on the step clock (`Loader.stages`): each phase's batch from the record
+    it `starts` at, every phase a stage of its own, which begins where an update does
+    (`dew.data.compile._updates_aligned`): an update's window holds one phase's microbatches, of its batch
+    and layout, through its program, so a window a rejection left part filled is dropped there, as a ramp's
+    stage drops it (`dew.training.Trainer._staged`)."""
+    return tuple(Stage(batch, start) for batch, start in zip(batches, starts, strict=True))
 
 
 def steps_through(stages: Sequence[Stage], records: int, tail: Tail = "dropped") -> int:
@@ -1770,14 +1767,10 @@ class PhasedStream(Cursored):
         for index in range(1, len(self._open)):
             if (stream := self._streams.pop(index, None)) is not None:
                 stream.close()
-        # Of one batch, a phase begins a stage of its own only where its device steps differ from the one
-        # before it (`phase_stages`): the phases beginning one, by where they began before the ramp cut them.
-        begun = [0, *self._ends]
-        staging = [begun.index(stage.records) for stage in self.stages[1:] if stage.records in begun[1:]]
         self._ends = [None if until is None else records_through(stages, until) for until in self._steps[:-1]]
-        # Where each such phase begins as the ramp cuts the run, which the ramp's own stages state beside its
-        # rows' (`dew.data.ramp.RampedStream.stages`).
-        self.staged_at = tuple(end for index in staging if (end := self._ends[index - 1]) is not None)
+        # Where each later phase begins as the ramp cuts the run, a stage of its own (`phase_stages`), which
+        # the ramp's own stages state beside its rows' (`dew.data.ramp.RampedStream.stages`).
+        self.staged_at = tuple(end for end in self._ends if end is not None)
         self._ramped = True
         for index in range(len(self._open)):
             self._stream(index)
@@ -2056,8 +2049,8 @@ class StepPhases(Forwarding):
     the phase it stands in, the steps the run has read, and that phase's reader's own position, which
     resumes it as its own; a phase the run completed is refused where this run's ends it elsewhere or
     reads it otherwise. What a phase's reader read ahead of its end is never trained on: the next phase
-    reads its own from its first step. Its stages (`stages`, `phase_stages`) state each phase of another
-    batch or device steps (`steps`) than the one before it, from its first step, as `PhasedStream`'s do.
+    reads its own from its first step. Its stages (`stages`, `phase_stages`) state each phase from its first
+    step, as `PhasedStream`'s do.
 
     A read on the committed-token clock (`tokens`, the committed tokens each phase ends at, the last's where
     the data ends or None) knows no phase's end in steps ahead: the trainer ends the phase it stands in at
@@ -2084,8 +2077,7 @@ class StepPhases(Forwarding):
     def __init__(self, readers: Sequence[Callable[[], Iterator[Batch]]], ends: Sequence[int | None], *,
                  batches: Sequence[int], stated: Sequence[Callable[[], tuple[str, Ends]]],
                  opened: Callable[[int], None] = lambda phase: None,
-                 shared: Sequence[Mapping[str, str]] = (), tokens: Sequence[int | None] | None = None,
-                 steps: Sequence[Hashable] = ()):
+                 shared: Sequence[Mapping[str, str]] = (), tokens: Sequence[int | None] | None = None):
         if len(readers) != len(ends) or len(batches) != len(ends) or len(stated) != len(ends):
             raise ValueError(f"phases need one end, one batch and one statement each: {len(readers)} phases, "
                              f"{len(ends)} ends, {len(batches)} batches, {len(stated)} statements")
@@ -2093,17 +2085,17 @@ class StepPhases(Forwarding):
             raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, so "
                              "it has no end in steps until the run reaches it")
         self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
-        # Each phase's statement, read once where first asked.
-        self._stated = [functools.cache(statement) for statement in stated]
+        # Each phase's statement, read once a field rule (`_statement`).
+        self._statements = list(stated)
+        self._stated: dict[tuple[int, int], tuple[str, Ends]] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
-        steps = (0, *(end for end in self._ends if end is not None))
+        begins = (0, *(end for end in self._ends if end is not None))
         # A step's records as `stages` count them: a phase's steps of its own batch.
         starts = tuple(itertools.accumulate(
             ((after - before) * batch
-             for before, after, batch in zip(steps, steps[1:], batches, strict=False)), initial=0))
-        self.stages = () if tokens is not None else phase_stages(self.batches[:len(starts)], starts,
-                                                                  tuple(steps)[:len(starts)])
+             for before, after, batch in zip(begins, begins[1:], batches, strict=False)), initial=0))
+        self.stages = () if tokens is not None else phase_stages(self.batches[:len(starts)], starts)
         self._readers: dict[int, Iterator[Batch]] = {}
         self._steps = 0
         self._current: int | None = None
@@ -2264,9 +2256,14 @@ class StepPhases(Forwarding):
                   if any(self._shared) else {})
         # The committed tokens the phases it finished on the token clock ended by, beside the steps they did.
         tokens = {} if self._tokens is None else {"tokens": list(self._tokens[:phase])}
+        from dew.data.plan import PLAN_VERSIONS, described_under
+
+        # Its phases named by the rule its phase's reader writes its plan by (`Plan.record`), this Dew's.
+        with described_under(PLAN_VERSIONS[-1]):
+            identities = [self._identity(index) for index in range(phase + (not unread))]
         return json.dumps({_position.STEP_PHASES: {
             "steps": self._steps, "phase": phase, "ends": self._ends[:phase], **shared, **tokens,
-            "identities": [self._identity(index) for index in range(phase + (not unread))],
+            "identities": identities,
             "position": None if own is None else base64.b64encode(
                 own if isinstance(own, bytes) else json.dumps(own).encode()).decode(),
             "encoded": isinstance(own, bytes),
@@ -2393,7 +2390,17 @@ class StepPhases(Forwarding):
     def _identity(self, phase: int) -> str:
         """What phase `phase`'s reader reads, as the pool agrees it (`Identified.identity`): its plan as this
         share reads it, its topology among it, as its loader states it before it opens (`Loader.stated`)."""
-        return self._stated[phase]()[0]
+        return self._statement(phase)[0]
+
+    def _statement(self, phase: int) -> tuple[str, Ends]:
+        """Phase `phase`'s statement (`Loader.stated`), read once a field rule (`plan.rule_in_force`): a
+        restore compares by the rule it was saved under (`_read_alike`), a position names by this Dew's."""
+        from dew.data.plan import rule_in_force
+
+        key = (phase, rule_in_force())
+        if key not in self._stated:
+            self._stated[key] = self._statements[phase]()
+        return self._stated[key]
 
     def identity(self) -> str:
         # A phase on the token clock ends where the run reaches it: the pool agrees on where every phase does.
@@ -2420,7 +2427,7 @@ class StepPhases(Forwarding):
     def ends(self) -> Ends:
         # Any phase's reader may run out before its end, as the last may: the run ends where the first
         # one does, on every share together only where each phase's does.
-        stated = {statement()[1] for statement in self._stated}
+        stated = {self._statement(phase)[1] for phase in range(len(self._statements))}
         return "apart" if "apart" in stated else "together" if "together" in stated else "never"
 
     def close(self) -> None:
