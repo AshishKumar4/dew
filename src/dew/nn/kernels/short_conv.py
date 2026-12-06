@@ -28,7 +28,7 @@ import numpy as np
 from dew.nn.activations import silu
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import contracted, with_gradients_formed
-from dew.nn.precision import at_least_fp32, compensated_sum, l2_normed
+from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, compensated_sum, l2_normed
 
 from . import generation
 from .generation import INHERENT, Choice
@@ -253,14 +253,16 @@ def native_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None,
     the tokens, `K - 1` zeros before them, a group a channel (`feature_group_count`), at least fp32 and its
     products' sums fp32 (`preferred_element_type`); its bias (`conv_bias`), SiLU, masked slots and pieces as
     `xla_conv1d`'s, rounded once to `dtype` (x's where None). Its taps' cross-correlation is the causal
-    conv, oldest tap first, as `preactivation` sums it, in the order XLA's conv takes."""
+    conv, oldest tap first, as `preactivation` sums it, in the order XLA's conv takes; its products exact
+    fp32 (`EXACT_FLOAT32`), as the portable conv's elementwise products are, where a GPU's conv would take
+    TF32's."""
     dtype = x.dtype if dtype is None else jnp.dtype(dtype)
     channels, taps_width = kernel.shape
     wide = jnp.promote_types(at_least_fp32(x.dtype), dtype)
     convolved = jax.lax.conv_general_dilated(
         x.astype(wide), kernel.astype(wide).T[:, None, :], window_strides=(1,),
         padding=((taps_width - 1, 0),), dimension_numbers=('NWC', 'WIO', 'NWC'),
-        feature_group_count=channels, precision=jax.lax.Precision.HIGHEST, preferred_element_type=wide)
+        feature_group_count=channels, precision=EXACT_FLOAT32, preferred_element_type=wide)
     if bias is not None:
         convolved = convolved + conv_bias(bias.astype(wide), x.shape[:2])
     if activation:
