@@ -566,6 +566,36 @@ def kept_words(task: str, files: Mapping[str, float], observed: str) -> list[str
     return sorted(key for key in files if key.startswith(prefix) and key != ci.costs.costed(task, observed))
 
 
+def execution_seconds(python: str, census: str, rows: list[tuple[str, str]], timings: dict,
+                      reading: "Reading") -> float | None:
+    """Price executed pytest nodes, independent of their cut names and cache policy."""
+    work = timings.get("pytest_work", {})
+    files = timings.get("files", {})
+    prefix = f"{python}:{census}:"
+    members = []
+    parts = []
+    complete = True
+    for name, group in rows:
+        nodes = (ci.run_keys.members(name, group, reading) if group else reading.named(name)) if work else []
+        members.extend(nodes)
+        complete = complete and bool(nodes)
+        whole = files.get(ci.row(python, name, ""))
+        if not group and whole is not None:
+            # The record of named nodes can lag collection; the whole file's measured cost includes new nodes.
+            parts.append(whole)
+        elif nodes and all(prefix + n in work for n in nodes):
+            parts.append(sum(work[prefix + n] for n in nodes))
+        elif whole is not None:
+            parts.append(whole / (int(group.split("/")[1]) if group else 1))
+        else:
+            parts.append(None)
+    if complete and members:
+        exact = prefix + "=" + hashlib.sha256("\0".join(sorted(members)).encode()).hexdigest()
+        if exact in work:
+            return work[exact]
+    return sum(v for v in parts if v is not None) if parts and None not in parts else None
+
+
 def plan(target: float, timings: dict, census: bool = False, reach: dict | None = None,
          key_impact: dict | None = None) -> list[dict]:
     """The matrix's entries: about `target` seconds of files each, for each Python. A file no run timed whole
@@ -595,6 +625,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     for name in every:
         ci.session.shared_setups(name)
     recorded = ci.recorded_tests()
+    reading = ci.run_keys.Reading()
     heavy = ci.session.heavy_files()
     entries = []
     for python in ci.PYTHONS:
@@ -648,8 +679,10 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             alone = held_rows[0][1] if len(held_rows) == 1 and held_rows[0] not in found else ""
             tokens = [ci.kept_token(name, group, found[(name, group)]) if (name, group) in found else name
                       for name, group in held_rows]
+            seconds = (execution_seconds(python, stamped["census"], held_rows, timings, reading)
+                       if not any(row in found for row in held_rows) else None)
             entries.append({"name": f"{python}-{index}", "python": python, "tests": " ".join(tokens),
-                            "split": alone,
+                            "split": alone, **({"work_seconds": seconds} if seconds is not None else {}),
                             "rows": [ci.row(python, name, group) for name, group in held_rows],
                             "weight": weight,
                             **stamped})
