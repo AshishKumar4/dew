@@ -101,8 +101,28 @@ def test_host_resident_state_trains_the_same_model(tmp_path):
                   "four updates with the optimizer state and average in host memory", HOST, DEVICE)
     on_device = fit(DEVICE, tmp_path / "device", 4)
     on_host = fit(HOST, tmp_path / "host", 4)
-    assert memory_kinds(on_host.opt_state) == memory_kinds(on_host.ema) == {"pinned_host"}
+    assert memory_kinds(on_host.ema) == {"pinned_host"}
     assert memory_kinds(on_host.variables) == memory_kinds(on_device.opt_state) == {"device"}
+    # Its moments on the host, its update count, a value the run reads, on the device (`hosted`).
+    assert {(leaf.ndim > 0, leaf.sharding.memory_kind) for leaf in jax.tree.leaves(on_host.opt_state)} == {
+        (True, "pinned_host"), (False, "device")}
+
+
+def test_a_scheduled_optimizer_keeps_its_rates_on_the_device_and_trains_as_the_resident_run():
+    """A run of Dew's own optimizer under a cosine schedule, its optimizer state on the host: its rate,
+    horizons and update counts stay on the device, which the run computes its reported rate on before its
+    first step (`with_horizons`), and it trains the resident run's model exactly (row 15761: every leaf
+    on the host, a GH200's run failed XLA's host offload, E1200, before step 0)."""
+    from dew.optim import Cosine, OptimConfig
+
+    def run(layout):
+        return trained(layout, 0, 4, optimizer=OptimConfig(lr=0.1, schedule=Cosine(warmup_steps=1)))
+
+    on_host, on_device = run(HOST), run(DEVICE)
+    scalars = [leaf for leaf in jax.tree.leaves(on_host.opt_state) if leaf.ndim == 0]
+    assert scalars and memory_kinds(scalars) == {"device"}
+    assert identical(on_host.variables, on_device.variables)
+    assert identical(jax.device_get(on_host.opt_state), jax.device_get(on_device.opt_state))
 
 
 # --------------------------------------------------------------------------

@@ -723,9 +723,7 @@ class Trainer(Generic[Loss, Effects]):
             for path, _, _ in frozen:
                 params = placed_at(params, path, {})
         placed = self.layout.shardings(mesh, dataclasses.replace(state, variables=params, accumulation=None))
-        placed = dataclasses.replace(placed, **{
-            field: jax.tree.map(lambda s: s.with_memory_kind("pinned_host"), getattr(placed, field))
-            for field in (() if self.host_master else self.layout.host)})
+        placed = placed if self.host_master else self.layout.hosted(placed, state)
         for path, tree, sites in frozen:
             placed = dataclasses.replace(placed, variables=placed_at(
                 placed.variables, path, self._frozen_shardings(state, path, tree, sites)))
