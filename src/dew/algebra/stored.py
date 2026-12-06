@@ -174,11 +174,10 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
         return None
     try:
         record = _record(name, text)
+        made = bound(record, region, assembled, rescaled=rescaled)
     except Torn:
         _log.info("the stored derivation %s is torn: derived afresh and written whole", path)
         return None
-    try:
-        made = bound(record, region, assembled, rescaled=rescaled)
     except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError,
             ConvertError) as failed:
         raise ValueError(f"the stored derivation {path} fails to read: {failed}") from failed
