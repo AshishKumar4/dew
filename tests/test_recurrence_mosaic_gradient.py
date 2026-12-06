@@ -27,6 +27,7 @@ from test_recurrence_mosaic import (
     case_hooks,
     draw,
     geometry,
+    geometry_on,
     interpreted,
     on_the_mainloop,
     recorded_site,
@@ -60,9 +61,9 @@ def drawn(dtype, seed: int, **shape) -> tuple[Chunk, tuple[jax.Array, jax.Array]
     return dataclasses.replace(operands, starts=None), cotangents(operands, seed)
 
 
-def restarted(fn, case: str):
-    """`fn` on operands whose documents start as the case's draws' do (`draw`'s, the same each seed)."""
-    (operands,) = draw(jnp.float32, 0, **geometry(case))
+def restarted(fn, shape: dict):
+    """`fn` on operands whose documents start as draws of `shape` do (`draw`'s, the same each seed)."""
+    (operands,) = draw(jnp.float32, 0, **shape)
     return lambda drawn: fn(dataclasses.replace(drawn, starts=operands.starts))
 
 
@@ -131,13 +132,14 @@ def the_mosaic_gradient_is_as_exact_as_its_reference(case, dtype, remat):
 
     # Packed documents bounded as a layer bounds them (`PACKED_DOCUMENTS`).
     bound = {'max_segments': PACKED_DOCUMENTS} if SHAPES[case].get('packed') else {}
+    shape = geometry(case, dtype, remat)
 
     # Plain functions: the gate compiles both arms alike (`reference_error._arms`).
     def compiled(fn):
         recomputed, saved = REMATS[remat]
 
         def traced(*arguments):
-            run = restarted(functools.partial(fn, **bound), case)
+            run = restarted(functools.partial(fn, **bound), shape)
             if saved is not None:
                 run = jax.checkpoint(run, policy=RematPolicy(save=saved).checkpoint_policy())
             with recomputing(recomputed):
@@ -145,13 +147,13 @@ def the_mosaic_gradient_is_as_exact_as_its_reference(case, dtype, remat):
 
         return traced
 
-    on = on_the_mainloop(hooks, case, dtype)
+    on = on_the_mainloop(hooks, case, dtype, passed=remat)
     if on is None:
         return
-    draws = functools.partial(drawn, dtype, **geometry(case))
+    draws = functools.partial(drawn, dtype, **shape)
     # Drawn on the host: a GPU tier's prepare runs no program on its device (row 7869).
     with jax.default_device(jax.devices("cpu")[0]):
-        (sample,) = jax.device_get(draw(dtype, 0, **geometry(case)))
+        (sample,) = jax.device_get(draw(dtype, 0, **shape))
     # Judged under the forms the call runs (`on_the_mainloop`'s fast ones): an fp32 call's rounding reads the
     # product precision they set (`recurrence_chunk.fast_rounding`).
     if not formed('fast', trained)(sample, hooks):
@@ -172,7 +174,7 @@ def the_mosaic_gradient_is_as_exact_as_its_reference(case, dtype, remat):
 
         return traced
 
-    the_template_is_as_exact_as_fla(rule, recorded_site(case, dtype),
+    the_template_is_as_exact_as_fla(rule, recorded_site(case, dtype, remat),
                                     label=f'the mosaic gradient, {case} in {jnp.dtype(dtype).name}',
                                     under=under)
 
@@ -290,8 +292,8 @@ def test_a_recomputed_gradient_trains_as_its_kept_forward(case):
     kept (row 3591), over one draw of its recorded site: bitwise the gradient its kept memories give, whose
     check 1 against recorded fla holds both (`the_mosaic_gradient_is_as_exact_as_its_reference`)."""
     from fla_sites import LEAVES, ruled, sites
-    on = on_the_mainloop(case_hooks(case), case, jnp.bfloat16)
-    arrays = sites()[recorded_site(case, jnp.bfloat16)].arrays(0)
+    on = on_the_mainloop(case_hooks(case), case, jnp.bfloat16, passed='recomputed')
+    arrays = sites()[recorded_site(case, jnp.bfloat16, 'recomputed')].arrays(0)
 
     def under(names):
         def run(given):
@@ -393,10 +395,11 @@ def test_a_decay_a_key_dimensions_first_token_takes_no_gradient_where_its_sequen
     hooks = case_hooks(case)
     with on_route(route):
         # The route's geometry: its rows a GPU's, its documents' starts the draw's.
-        given, cotangent = drawn(jnp.bfloat16, 0, **geometry(case))
-        rule = restarted(functools.partial(chunk_on, 'mosaic_gpu', hooks), case)
+        shape = geometry_on(case, interpreted=mainloop.family_of() is None)
+        given, cotangent = drawn(jnp.bfloat16, 0, **shape)
+        rule = restarted(functools.partial(chunk_on, 'mosaic_gpu', hooks), shape)
         grads = jax.device_get(with_gradients(rule)(given, cotangent))
-        (operands,) = draw(jnp.float32, 0, **geometry(case))
+        (operands,) = draw(jnp.float32, 0, **shape)
     starts = np.asarray(operands.starts)
     later = starts.copy()
     later[:, 0] = False

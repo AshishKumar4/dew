@@ -291,13 +291,23 @@ class Work:
     chains: tuple[Chain, ...] = dataclasses.field(default=(), metadata=_NOT_ISSUED)
 
     def __add__(self, other: "Work") -> "Work":
-        # Works summed side by side: their span the longer one's; a chain of works' span is its path's sum,
-        # which the term that chains them states (`dew.algebra.linear_scan`).
+        # Works summed side by side: each path no other outlasts, the side with none's kept as the other's.
+        return self._joined(other, _kept(self.chains + other.chains) if self.chains and other.chains
+                            else self.chains or other.chains)
+
+    def then(self, other: "Work") -> "Work":
+        """This work followed by `other`'s on one warpgroup: their units summed as `+` sums them, their paths
+        followed (`followed`), one work made: a count's warpgroup chains its equations' works so 70,000 times
+        a heavy GEMM test (FS-SAMPLES-n0)."""
+        return self._joined(other, followed(self.chains, other.chains))
+
+    def _joined(self, other: "Work", chains: tuple[Chain, ...]) -> "Work":
+        """This work's and `other`'s units summed, their span the longer one's (a chain of works' span is its
+        path's sum, which the term that chains them states: `dew.algebra.linear_scan`), their reads buffer by
+        buffer, and `chains` their paths."""
         summed = {name: getattr(self, name) + getattr(other, name) for name in SUMMED_UNITS}
         summed["span"] = max(self.span, other.span)
-        # Each path no other outlasts, the side with none's kept as the other's; reads buffer by buffer.
-        summed["chains"] = (_kept(self.chains + other.chains) if self.chains and other.chains
-                            else self.chains or other.chains)
+        summed["chains"] = chains
         summed["device_reads"] = (by_buffer(operator.add, self.device_reads, other.device_reads)
                                   if self.device_reads and other.device_reads
                                   else self.device_reads or other.device_reads)

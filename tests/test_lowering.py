@@ -701,7 +701,7 @@ def each_process_reads_the_facts_of_the_gpu_it_sees(tmp_path):
     """Two processes, each seeing one GPU (`CUDA_VISIBLE_DEVICES`): the second's device is global id 1
     and its own ordinal 0, and each process's kernel target holds the CUDA driver's clock, bandwidth and
     multiprocessors for that GPU, the same in both, as GPUs of one kind give."""
-    from process_support import ProcessGroup, coordinator_port, report_of, start_process
+    from process_support import ProcessGroup, coordinator_port, pool_reports, start_process
 
     worker = Path(__file__).with_name("device_facts_worker.py")
     coordinator = f"127.0.0.1:{coordinator_port()}"
@@ -718,8 +718,7 @@ def each_process_reads_the_facts_of_the_gpu_it_sees(tmp_path):
                 [sys.executable, str(worker), str(rank), coordinator, str(out)], devices=1,
                 environment={"JAX_PLATFORMS": "cuda", "CUDA_VISIBLE_DEVICES": visible[rank],
                              "XLA_PYTHON_CLIENT_PREALLOCATE": "false"}))
-        reports = [report_of(process, out, timeout=300, pool=pool.running)
-                   for process, out in zip(pool.running, outs, strict=True)]
+        reports = pool_reports(pool.running, outs, timeout=300)
     placed = [(report["processes"], report["id"], report["ordinal"]) for report in reports]
     assert placed == [(2, 0, 0), (2, 1, 0)]
     for report in reports:

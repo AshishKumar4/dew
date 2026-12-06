@@ -6,6 +6,7 @@ from types import ModuleType
 
 import jax
 import jax.numpy as jnp
+from jax._src import core as jax_core
 from jax.core import ShapedArray
 
 from dew.nn.derivative_kinds import Protected
@@ -100,6 +101,15 @@ def call(forms: Forms, operands: tuple, policy: str, target: str):
     returns."""
     outputs = forms.cases[policy, target, key(forms, operands)](*operands)
     return outputs[0] if forms.single else outputs
+
+
+def bound(primitive, *operands, **params):
+    """`primitive` bound over `operands` at `params` as JAX's own operations bind it: its operands first cast
+    to vary along the same manual axes (`jax._src.core.auto_insert_reshard`, which `lax.add` and every lax
+    operation of several operands calls before binding), so a printed body runs inside a `shard_map` that
+    checks its values' varying axes: a literal, varying along none, beside a value varying along the map's.
+    Outside a manual mesh it binds them as they are."""
+    return primitive.bind(*jax_core.auto_insert_reshard(*operands), **params)
 
 
 def _added_words(left, right):

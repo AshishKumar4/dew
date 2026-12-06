@@ -40,7 +40,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._facts import Held
 from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, terms
-from dew.algebra.forms import aval
+from dew.algebra.forms import aval, meshed, typed
 from dew.nn.derivative_kinds import marked_call_p
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
@@ -476,7 +476,8 @@ def _equalities(index: fusion.Index, spans: Sequence[tuple[Candidate, tuple[int,
                 computed += _declaration(candidate, step_inputs)(*values)
             return computed
 
-        closed = normal_form.canonical(jax.make_jaxpr(joint_body)(*(_shape(var) for var in step_inputs)))
+        with meshed(step_inputs):
+            closed = normal_form.canonical(jax.make_jaxpr(joint_body)(*(typed(var) for var in step_inputs)))
         return _check_joint(closed, [len(scan_body.outvars)] * len(spans), accurate, saturating=saturating)
     places = sorted(set().union(*(set(span) for _, span in spans)))
     made = {var for place in places for var in index.jaxpr.eqns[place].outvars}
@@ -496,7 +497,8 @@ def _equalities(index: fusion.Index, spans: Sequence[tuple[Candidate, tuple[int,
             computed += _declaration(candidate)(*(held[var] for var in candidate.operands))
         return computed
 
-    closed = normal_form.canonical(jax.make_jaxpr(joint)(*(_shape(var) for var in inputs)))
+    with meshed(inputs):
+        closed = normal_form.canonical(jax.make_jaxpr(joint)(*(typed(var) for var in inputs)))
     return _check_joint(closed, [len(candidate.outputs) for candidate, _ in spans], accurate,
                         saturating=saturating)
 
@@ -526,8 +528,9 @@ def _declaration(candidate: Candidate, operands: Sequence[jcore.Var] | None = No
     def traced() -> Callable:
         # Dew's own choices by the platform read as their default branch (`forms.inlined`): its product under
         # a wide arithmetic is the product a program writes; a program's own choices stay as written.
-        written = jax.make_jaxpr(lambda *values: jax.tree.leaves(forms.inlined(declared)(*values)))(
-            *(_shape(var) for var in args))
+        with meshed(args):
+            written = jax.make_jaxpr(lambda *values: jax.tree.leaves(forms.inlined(declared)(*values)))(
+                *(typed(var) for var in args))
         return jcore.jaxpr_as_fun(written)
     return _cache.holding(_DECLARATIONS, key, traced, fusion.DECISIONS_HELD)
 
@@ -767,10 +770,6 @@ def _scalars(index: fusion.Index, places: Sequence[int],
     return list(found)
 
 
-def _shape(var: jcore.Var) -> jax.ShapeDtypeStruct:
-    return jax.ShapeDtypeStruct(aval(var).shape, aval(var).dtype)
-
-
 def _norms(index: fusion.Index, place: int) -> Iterator[Candidate]:
     """An RMSNorm's candidates around the inverse square root at `place` (Dew's `rms_normalized`, its stream
     and gated norms: `dew.nn.norms`): each row it is made from and each value it makes of the row's shape, the
@@ -833,7 +832,7 @@ def _norm_candidates(index: fusion.Index, row: jcore.Var, output: jcore.Var, wei
             yield Candidate((row, gate, *([weight] if weight is not None else [])), (output,), gated,
                             functools.partial(gated, implementation='xla'),
                             lambda activation=activation: norm_swiglu.gated_rms_kernel(
-                                "auto", _shape(row), _shape(gate), None if weight is None else _shape(weight),
+                                "auto", typed(row), typed(gate), None if weight is None else typed(weight),
                                 dtype, activation) == "pallas")
         return
     added = index.producer.get(row)
@@ -858,9 +857,9 @@ def _norm_candidates(index: fusion.Index, row: jcore.Var, output: jcore.Var, wei
         outputs = (row, output) if stream is not None else (output,)
 
         def taken(stream=stream) -> bool:
-            return norm_swiglu.rms_kernel("auto", _shape(row), None if weight is None else _shape(weight),
+            return norm_swiglu.rms_kernel("auto", typed(row), None if weight is None else typed(weight),
                                           dtype, fp32_statistics=True,
-                                          branch=None if stream is None else _shape(stream[1])) == "pallas"
+                                          branch=None if stream is None else typed(stream[1])) == "pallas"
 
         yield Candidate(operands, outputs, normed, functools.partial(normed, implementation='xla'), taken)
 
@@ -918,14 +917,14 @@ def _swiglus(index: fusion.Index, place: int) -> Iterator[Candidate]:
 
                 yield Candidate((packed,), (output,), halves, functools.partial(cast_packed, dtype=dtype),
                                 lambda packed=packed: norm_swiglu.packed_swiglu_kernel(
-                                    "auto", _shape(packed)) == "pallas")
+                                    "auto", typed(packed)) == "pallas")
 
             def product(g, u, implementation='auto', dtype=dtype):
                 return gated_product("swiglu", implementation=implementation)(g, u).astype(dtype)
 
             yield Candidate((gate, up), (output,), product, functools.partial(cast_pair, dtype=dtype),
                             lambda gate=gate, up=up: norm_swiglu.swiglu_kernel(
-                                "auto", _shape(gate), _shape(up)) == "pallas")
+                                "auto", typed(gate), typed(up)) == "pallas")
 
 
 def _packed(index: fusion.Index, gate: jcore.Var, up: jcore.Var) -> jcore.Var | None:
@@ -1031,8 +1030,11 @@ def _attentions(index: fusion.Index, place: int) -> Iterator[Candidate]:
                 given = () if extra is None else (extra,)
                 region = _between(index, (q, k, v, *given), (output,)) or ()
                 fills, windows = _selections(index, (q, k, v, *given), region, output)
-                # Under a sequence axis the call takes no fill: its exchanges weigh a masked key nothing.
-                fills = fills if sequence_shards() == 1 else []
+                # Under a sequence axis the call takes no fill: its exchanges weigh a masked key nothing. The
+                # axis read under the operands' own mesh, which its candidates are traced under (`meshed`).
+                with meshed((q, k, v, *given)):
+                    shards = sequence_shards()
+                fills = fills if shards == 1 else []
                 scales = _scalars(index, region, (jax.lax.div_p, jax.lax.mul_p))
                 yield from _attention_candidates(q, k, v, output, extra, [None, *scales], [None, *fills],
                                                  [None, *windows])
@@ -1158,8 +1160,9 @@ def _selections(index: fusion.Index, operands: Sequence[jcore.Var], places: Sequ
             and index.producer.get(atom) not in places)
     inputs = list(dict.fromkeys([*operands, *read]))
     run, consts = _window(index, places, inputs, [output])
-    closed = normal_form.canonical(jax.make_jaxpr(lambda *values: run(*consts, *values))(
-        *(_shape(var) for var in inputs)))
+    with meshed(inputs):
+        closed = normal_form.canonical(jax.make_jaxpr(lambda *values: run(*consts, *values))(
+            *(typed(var) for var in inputs)))
     fills: dict[float, None] = {}
     windows: dict[int, None] = {}
     for equation in closed.jaxpr.eqns:
@@ -1213,8 +1216,9 @@ def _attention_taken(attend: Callable, operands: Sequence[jcore.Var], options: H
     (`attention_kernels.keeps_reference_rows` of the call's `rows`: whether it hides keys, fills a wholly
     hidden row, or adds a bias; a row of no mass NaN, row 14116), asked once by what it reads (`_TAKEN`): its
     operands' shapes and dtypes, the call's `options` and the context its kernels are chosen in
-    (`fusion.choice_context`)."""
-    key = (tuple((aval(var).shape, aval(var).dtype) for var in operands), options, fusion.choice_context())
+    (`fusion.choice_context`), each operand's type its placement too, under which its call is traced
+    (`meshed`)."""
+    key = (tuple(typed(var) for var in operands), options, fusion.choice_context())
     return _cache.holding(_TAKEN, key, lambda: _traced_taken(attend, operands, rows), fusion.DECISIONS_HELD)
 
 
@@ -1244,7 +1248,8 @@ def _traced_taken(attend: Callable, operands: Sequence[jcore.Var], rows: Mapping
 
     with generation.routes(alone=True) as found:
         try:
-            jax.eval_shape(attend, *(_shape(var) for var in operands))
+            with meshed(operands):
+                jax.eval_shape(attend, *(typed(var) for var in operands))
         except KernelRefused:
             # A kernel a call names that does not take the call: the program's own math runs it.
             return False
@@ -1509,7 +1514,7 @@ def _recurrence_kernels(call: Callable, operands: Sequence[jcore.Var], options: 
     non-portable kernel takes it) or training (`vjp=True`, admitted whenever VJP succeeds without
     `KernelRefused`), capturing the dispatched Mosaic `Call.held` and `Call.chunk` directly from the same
     forward or `launch_report.pulled()` training probe via `chunk_forward.observed()`."""
-    shapes = tuple(_shape(var) for var in operands)
+    shapes = tuple(typed(var) for var in operands)
     key = ("recurrence_vjp" if vjp else "recurrence_fwd",
            tuple((aval(var).shape, aval(var).dtype) for var in operands), options, fusion.choice_context())
 

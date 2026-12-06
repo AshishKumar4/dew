@@ -25,6 +25,8 @@ from tool_support import load
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKER = Path(__file__).with_name("multiprocess_worker.py")
+POLL_SECONDS = 0.05
+"""How often a pool's workers are looked at for an exit (`pool_reports`)."""
 groups = load("child_groups", "tools/armada")
 """The children's group ownership Dew's CI uses too."""
 
@@ -446,9 +448,29 @@ def run_pools(*pools: tuple[str | Path, Path, int, Mapping], timeout: float = 60
             for index, out in enumerate(outs):
                 group.running.append(start(mode, out, processes=processes, process_id=index,
                                            coordinator=coordinator, **flags))
-            launched.append((group.running[-processes:], outs))
-        return [[report_of(process, out, timeout=timeout, pool=group.running)
-                 for process, out in zip(started, outs, strict=True)] for started, outs in launched]
+            launched.append(outs)
+        reports = iter(pool_reports(group.running, [out for outs in launched for out in outs], timeout))
+        return [[next(reports) for _ in outs] for outs in launched]
+
+
+def pool_reports(pool: Sequence[subprocess.Popen[str]], outs: Sequence[Path], timeout: float) -> list[dict]:
+    """Each of `pool`'s workers' report, written to its place in `outs`, in their order, once all have ended
+    within one deadline, `timeout` seconds from now: the first to exit non-zero fails the pool at once, with
+    its output, and a pool one of whose workers still runs at the deadline is aborted for its stacks
+    (`stuck`). Each worker waited for in turn under a deadline of its own let a hung later worker hold the
+    pool for its own `timeout` past an earlier one's, and an early failure wait behind an earlier worker
+    still running."""
+    deadline = time.monotonic() + timeout
+    while True:
+        exits = [process.poll() for process in pool]
+        failed = next((index for index, code in enumerate(exits) if code), None)
+        assert failed is None, f"{outs[failed].name} exited {exits[failed]}\n{output(pool[failed], 60)}"
+        if None not in exits:
+            return [json.loads(out.read_text()) for out in outs]
+        if time.monotonic() >= deadline:
+            running = ", ".join(out.name for out, code in zip(outs, exits, strict=True) if code is None)
+            raise stuck(pool, f"let {running} finish within {timeout}s")
+        time.sleep(POLL_SECONDS)
 
 
 def assert_exits_cleanly(program: str) -> None:

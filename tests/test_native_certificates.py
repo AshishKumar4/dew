@@ -22,7 +22,6 @@ one key, a window's or the documents' records held as one undivided call's and a
 backward's gradients held to their enclosures from the forward's stored residuals, capped too, its faults a
 wrong scale, a sixty-fourth off, a mask and a cap."""
 
-import collections
 import functools
 import os
 
@@ -34,6 +33,7 @@ import pytest
 import recurrence_witness as rw
 import tier_wire
 from attention_witness import (
+    ACCURATE_FORMS,
     FORMS,
     assert_backward_faults_refused,
     assert_backward_witnessed,
@@ -155,35 +155,34 @@ def products_apart(declared, given, out) -> np.ndarray:
     return separated(*(native_dot_ends(products, out, flushes=False) for products in (declared, given)))
 
 
-_CALLS: collections.Counter[tuple[str, str | None, str]] = collections.Counter()
-"""Each test's and cell's native calls so far by kind (`_native`'s labels)."""
-
-
 def _native(fn, kind: str, *operands) -> np.ndarray:
     """`fn` (jitted) on `operands` (host arrays) as a GPU tier part runs a computation with no check-1 site
     (`reference_error.ahead_arm`): compiled in the part's prepare at their shapes, that program in its run,
-    `fn` itself outside a part; as float64. Its label the running test's and cell's (`gpu_flow.RUNNING`),
-    the call's kind and its place among the cell's calls of that kind, one a call, the same in a prepare and
-    its run as far as the prepare reaches: a cell makes its native calls before it asserts anything of one,
-    so a prepare, whose calls give zeros its certificates refuse, reaches them all, and a call it does not
-    reach runs unprepared, recorded, never under another call's label, a cell's count its own (a raw jit was
+    `fn` itself outside a part; as float64. Its label a program, as the recurrence and attention witnesses'
+    are: the running test's and cell's (`gpu_flow.RUNNING`), the call's kind, which names every option `fn`
+    closes over, and the operands' shapes and dtypes, never their values, which `fn` takes as its arguments
+    (a closed-over array is a program of its own, refused under one label): a cell's calls at one program,
+    each draw's and depth step's, compile once in a prepare and run that executable in its run. A cell makes
+    its native calls before it asserts anything of one, so a prepare, whose calls give zeros its certificates
+    refuse, reaches them all, and a program it does not reach runs unprepared, recorded (a raw jit was
     compiled in no prepare: 45 sites unprepared on a GH200 tier, row 8497's class)."""
     test = os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" (", 1)[0]
     cell = RUNNING.get()
-    _CALLS[test, cell, kind] += 1
-    label = f"{test}{'' if cell is None else f', {cell}'}: a native {kind}, call {_CALLS[test, cell, kind]}"
+    shapes = ", ".join(f"{np.dtype(x.dtype).name}{list(np.shape(x))}" for x in operands)
+    label = f"{test}{'' if cell is None else f', {cell}'}: a native {kind}, {shapes}"
     return np.asarray(ahead_arm(fn, label)(*operands), np.float64)
 
 
 def forward_of(x, w, sizes, out_dtype=jnp.bfloat16, *, dtype=jnp.bfloat16, precision=None) -> np.ndarray:
     """The template's native forward of the rows and matrices in `dtype`, its output in `out_dtype`, its
     product declared at `precision`, traced at JAX's own default precision as a model runs it (`as_run`)."""
-    def forward(rows):
-        return gemm.gemm(rows, jnp.asarray(w, dtype), jnp.asarray(sizes, jnp.int32), out_dtype=out_dtype,
+    def forward(rows, matrices):
+        return gemm.gemm(rows, matrices, jnp.asarray(sizes, jnp.int32), out_dtype=out_dtype,
                          precision=precision)
 
     with as_run():
-        return _native(jax.jit(forward), "forward", np.asarray(x, dtype))
+        return _native(jax.jit(forward), f"forward of {sizes} to {np.dtype(out_dtype).name} at {precision}",
+                       np.asarray(x, dtype), np.asarray(w, dtype))
 
 
 def as_run():
@@ -195,14 +194,15 @@ def as_run():
 
 def input_gradient_of(x, w, dy, sizes, *, dtype=jnp.bfloat16) -> np.ndarray:
     """The template's native input gradient of the cotangent in `dtype`, through its own derivative."""
-    def pulled(rows, cotangent):
-        _, pull = jax.vjp(lambda rows: gemm.gemm(rows, jnp.asarray(w, dtype),
-                                                     jnp.asarray(sizes, jnp.int32), out_dtype=dtype),
+    def pulled(rows, matrices, cotangent):
+        _, pull = jax.vjp(lambda rows: gemm.gemm(rows, matrices, jnp.asarray(sizes, jnp.int32),
+                                                     out_dtype=dtype),
                           rows)
         return pull(cotangent)[0]
 
     with as_run():
-        return _native(jax.jit(pulled), "input gradient", np.asarray(x, dtype), np.asarray(dy, dtype))
+        return _native(jax.jit(pulled), f"input gradient of {sizes}", np.asarray(x, dtype),
+                       np.asarray(w, dtype), np.asarray(dy, dtype))
 
 
 def kernel_gradient(sizes, out_dtype=jnp.bfloat16, *, dtype=jnp.bfloat16, precision=None):
@@ -224,7 +224,8 @@ def kernel_gradient_of(x, dy, sizes, out_dtype=jnp.bfloat16, *, dtype=jnp.bfloat
     (`as_run`)."""
     with as_run():
         return _native(jax.jit(kernel_gradient(sizes, out_dtype, dtype=dtype, precision=precision)),
-                       "kernel gradient", np.asarray(x, dtype), np.asarray(dy, dtype))
+                       f"kernel gradient of {sizes} to {np.dtype(out_dtype).name} at {precision}",
+                       np.asarray(x, dtype), np.asarray(dy, dtype))
 
 
 def natives_of(x, w, dy, outputs: tuple) -> tuple:
@@ -764,13 +765,13 @@ def the_attention_templates_states_certify_natively_a_step_at_a_time(generation_
         assert_witnessed(0, form, interpret=False, lane=mosaic_lane())
 
 
-def the_attention_backwards_gradients_certify_natively(generation_name, form):
-    """Every gradient of the attention template's fast backward under `form`, and its accurate one's (two
-    launches), lies inside its enclosure from the forward's stored residuals
+def the_attention_backwards_gradients_certify_natively(generation_name, form, backward):
+    """Every gradient of the attention template's `backward` ('fast', or 'accurate': two launches) under
+    `form` lies inside its enclosure from the forward's stored residuals
     (`attention_witness.assert_backward_witnessed`), at this GPU's `ex2` (PTX's reach)."""
     with generation.assumed(generation_name):
-        assert_backward_witnessed(0, form, interpret=False, lane=mosaic_lane())
-        assert_backward_witnessed(0, form, interpret=False, lane=mosaic_lane(), accurate=True)
+        assert_backward_witnessed(0, form, interpret=False, lane=mosaic_lane(),
+                                  accurate=backward == "accurate")
 
 
 def the_attention_backward_witness_refuses_its_faults_natively(generation_name):
@@ -872,8 +873,9 @@ FLOWS = {
           for g in GENERATIONS for form in FORMS),
         *(cell(the_attention_witness_refuses_its_faults_natively, g)
           for g in GENERATIONS),
-        *(cell(the_attention_backwards_gradients_certify_natively, g, form)
-          for g in GENERATIONS for form in FORMS),
+        *(cell(the_attention_backwards_gradients_certify_natively, g, form, backward)
+          for g in GENERATIONS for form in FORMS
+          for backward in ("fast", *(("accurate",) if form in ACCURATE_FORMS else ()))),
         *(cell(the_attention_backward_witness_refuses_its_faults_natively, g)
           for g in GENERATIONS),
         *(cell(the_attention_backward_holds_its_logits_past_their_maximum_natively, g)

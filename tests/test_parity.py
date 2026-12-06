@@ -79,6 +79,27 @@ def _stopped(draws: parity._Draws, seeds: int, **options) -> tuple[int, set[str]
     return look, {finding.rule for finding in over}, {finding.rule for finding in unresolved}
 
 
+def test_a_judgements_stages_line_names_what_each_look_left_undecided(tmp_path, monkeypatch):
+    """A site's stages-log line (check1_judge's STAGES_LOG) names each look its judgement judged and what
+    that look left undecided, each finding's leaf, rule, measure and message (its ratio, interval and
+    bound): a site of 128 seeds whose Dew and reference errors are drawn alike is undecided at its first
+    look (64) and passes at its second, so an owner reads why a site drew past its first look from the log
+    alone."""
+    import json
+
+    from check1_judge import STAGES_LOG, Verdict, _verdicts
+
+    log = tmp_path / "stages.jsonl"
+    monkeypatch.setenv(STAGES_LOG, str(log))
+    rng = np.random.default_rng(15409)
+    draws = _scalars(rng.standard_normal(640), rng.standard_normal(640))
+    _verdicts(lambda index: draws.between, Verdict(128, ("site",), (1,), library=False), [], lambda: None)
+    [entry] = [json.loads(line) for line in log.read_text().splitlines()]
+    assert entry["look"] == 128
+    assert [(each["look"], [(finding["leaf"], finding["rule"]) for finding in each["findings"]])
+            for each in entry["looks"]] == [(64, [("site/x", "inconclusive")]), (128, [])]
+
+
 def test_no_seed_past_a_look_passes_a_look_its_own_seeds_refuse():
     """A judge's pool holds seeds past a look (`evaluated`), every rule but the ratio's reading them all: a
     look its own seeds refuse never passes by them. A site of 64 seeds whose worst row fails over its 64, and
@@ -130,3 +151,21 @@ def test_a_host_class_judged_alone_takes_no_typical_draws_pass():
     mine, theirs = np.zeros(64), np.zeros(64)
     theirs[0], mine[0] = 30.0, 30.0 + 2 * np.log(6)
     assert _stopped(_scalars(mine, theirs), 64, at=(64,)) == (64, set(), {"inconclusive"})
+
+
+def test_a_look_over_a_judges_pool_rates_its_seeds_once():
+    """A site whose judge holds draws past a look (`staged_site`'s `evaluated`) judges the look over its own
+    seeds and over the pool, each leaf's ratio rated over the look's seeds once for both (the ratio rule
+    called once a leaf a look): the two judgements bootstrapped the one prefix twice, 40,000 resamples a
+    reference at a sequential site's look (the 06:00 audit's #6)."""
+    rated = []
+
+    def passing(ratioed, index, leaf, tails, **_):
+        rated.append((len(ratioed.mine), index))
+
+    errors = np.random.default_rng(15520).standard_normal(640)
+    for declared, pool in ((128, 640), (32, 160)):
+        rated.clear()
+        draws = _scalars(errors[:pool], errors[:pool])
+        look, over, unresolved = _stopped(draws, declared, evaluated=pool, ratio_rule=passing)
+        assert (over, unresolved) == (set(), set()) and rated == [(look, 0)], rated

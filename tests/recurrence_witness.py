@@ -763,6 +763,9 @@ class Run:
     clamped: bool
     """Whether its log decays are clamped before their prefix is summed (`Lane.clamped`,
     `mainloop.clamps`)."""
+    kept: tuple = ()
+    """What its forward kept for the fast backward, as its program returned it (`chunk_forward.kept_forward`'s
+    `(inverse, kept)`), which the backward's witness takes (`_captured_backward`)."""
 
     @property
     def chunks(self) -> int:
@@ -834,19 +837,43 @@ def _route_forward(route, operands: tuple, form: str, *, inference: bool = False
     trains the call (`Mosaic.trains`, `trained`) and the `inference` forward is not asked; else the inference
     forward: a training step takes another kernel for a call the template does not train (an fp32 call's
     backward on an A100's registers, 264 to 328 a thread). `form` names the options `route` closes over,
-    which its launches' labels carry."""
+    which its launches' labels carry. Whether the template trains the call is read from the inference
+    forward's launch as traced (`_traced_launches`), its program compiled and run only where its outputs are
+    the ones returned: compiled for every form, the witness's GPU tier prepares spent 2 to 9 s a form on a
+    program a trained call never ran (77 s of an sm90 prepare of its three flows)."""
     import jax
 
-    (o, final), launches = launched(jax.jit(route), operands, f"inference forward, {form}")
-    [(bound, tiles)] = [(observed.keyed, observed.config) for observed in launches
-                        if isinstance(observed.op, template.Mosaic)]
+    def template_launch(launches):
+        [(bound, tiles)] = [(observed.keyed, observed.config) for observed in launches
+                            if isinstance(observed.op, template.Mosaic)]
+        return bound, tiles
+
+    bound, tiles = template_launch(_traced_launches(route, operands))
     trained = template.MOSAIC.trains(bound, template.Mosaic.launched())
     if trained and not inference:
         trained_forward = jax.jit(lambda *x: jax.vjp(route, *x)[0])
         (o, final), launches = launched(trained_forward, operands, f"training forward, {form}")
-        [(bound, tiles)] = [(observed.keyed, observed.config) for observed in launches
-                            if isinstance(observed.op, template.Mosaic)]
+    else:
+        (o, final), launches = launched(jax.jit(route), operands, f"inference forward, {form}")
+    bound, tiles = template_launch(launches)
     return o, final, tiles, trained, bound
+
+
+def _traced_launches(route, operands: tuple):
+    """The kernel launches `route` takes over `operands` (`tuning.seen`'s, held), traced at their shapes as a
+    GPU tier's store traces its programs (`CompiledTruths.tracing`, where a part's store is open), compiling
+    and running nothing."""
+    import contextlib
+
+    import jax
+    from store_wire import COMPILED
+
+    from dew.nn.kernels import tuning
+
+    store = COMPILED.get()
+    with tuning.seen() as found, contextlib.nullcontext() if store is None else store.tracing():
+        jax.eval_shape(route, *operands)
+    return found.held()
 
 
 def declared_bound(g) -> float | None:
@@ -1016,7 +1043,8 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
             return launched(program, (*x, starts), f"kept forward of {x[0].shape[1]} tokens, {form}",
                             records=False)
 
-        kept_o, kept_final, (a, (w, h, c, _, _)) = kept(*operands, starts=starts)
+        kept_o, kept_final, forward_kept = kept(*operands, starts=starts)
+        a, (w, h, c, _, _) = forward_kept
         for native, own in ((o, kept_o), (final, kept_final)):
             assert np.array_equal(np.asarray(native).view(np.uint8), np.asarray(own).view(np.uint8)), \
                 "the certify build is the production program"
@@ -1065,7 +1093,7 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
                rounded_prefix=mainloop.prefix_limbs(np.ndim(g) == 4, decay_bound, chunk, dtype) == 1,
                clamped=mainloop.clamps(np.ndim(g) == 4, decay_bound, chunk, dtype),
                c=chunked(c, value_width), o=output.transpose(0, 2, 1, 3), carries=np.stack(carries),
-               begins=begins)
+               begins=begins, kept=forward_kept)
 
 
 def _summed_parts(x, parts: int, rows: int, taken: int | None = None) -> np.ndarray:
@@ -1281,27 +1309,38 @@ def cumsum_refusals(operands: tuple, lane: Lane) -> dict[str, tuple[np.ndarray, 
     return refusals(faulty, dataclasses.replace(faulty, g=hosted(operands)["g"]), lane)
 
 
+def _identity_before(operands: tuple, first: int) -> tuple:
+    """A call's operands `(q, k, v, g, beta)` with every token before `first` the identity (no decay, key,
+    value or write), at the call's own shape, in NumPy: its walk up to `first` leaves the memory it enters as
+    it was, bit for bit (`S 1 + 0`, as `_through`'s past its last), so a call from `first` on runs the program
+    the whole call runs (a tail of its own shape, or a packed call's documents, were two programs more each,
+    their forwards 5 to 7 s each of a GPU tier's sm90 prepare)."""
+    before = np.arange(np.shape(operands[0])[1]) < first
+    return tuple(np.where(before.reshape(1, -1, *([1] * (np.ndim(x) - 2))), np.zeros_like(x), x)
+                 for x in operands[:5])
+
+
 def handed_refusals(operands: tuple, truth: Run, at: int, lane: Lane) -> tuple[np.ndarray, np.ndarray]:
-    """A state rounded to bf16 where fp32 is held: the call over the chunks from `at` on, from the fp32 memory
-    `truth`'s chunks before it leave rounded to bf16, its first chunk's leaving memory held to the step from
-    the memory unrounded (`refusals`)."""
+    """A state rounded to bf16 where fp32 is held: the call from chunk `at` on (`_identity_before`), from the
+    fp32 memory `truth`'s chunks before it leave rounded to bf16, its chunks' leaving memories from `at` on
+    held to the step from the memory unrounded (`refusals`)."""
     import ml_dtypes as dtypes
 
     carry = truth.carries[at]
     handed = np.asarray(np.asarray(carry, np.float32).astype(dtypes.bfloat16), np.float32)
-    tail = recorded(*(x[:, at * truth.chunk:] for x in operands[:5]), handed[None])
-    claimed = dataclasses.replace(tail, carries=np.concatenate([carry[None], tail.carries[1:]]))
-    return refusals(tail, claimed, lane)["leaving"]
+    tail = recorded(*_identity_before(operands, at * truth.chunk), handed[None])
+    claimed = dataclasses.replace(tail, carries=np.concatenate([tail.carries[:at], carry[None],
+                                                                tail.carries[at + 1:]]))
+    held, apart = refusals(tail, claimed, lane)["leaving"]
+    return held[at:], apart[at:]
 
 
 def dropped_refusals(operands: tuple, truth: Run, at: int, lane: Lane) -> tuple[np.ndarray, np.ndarray]:
-    """A dropped carry: a document starting at chunk `at`'s first token (`starts`), whose stored entering
-    memory is the zero a new document starts from, held to the memory the step before it leaves, rounded as
-    stored; the fault's interval is that zero."""
-    length = operands[0].shape[1]
-    starts = np.zeros((1, length), bool)
-    starts[0, at * truth.chunk] = True
-    faulty = recorded(*operands, starts=starts, max_segments=2, carried=False)
+    """A dropped carry: chunk `at` entering the zero memory a new document starts from (the call from the zero
+    memory, its tokens before chunk `at` the identity, `_identity_before`), its stored entering memory held to
+    the memory the step before it leaves, rounded as stored; the fault's interval is that zero."""
+    faulty = recorded(*_identity_before(operands, at * truth.chunk), np.zeros_like(operands[5]),
+                      carried=False)
     leaving = enclosed(truth, lane)["leaving"]
     stored = stored_memory(Iv(leaving.lo[at - 1], leaving.hi[at - 1]), lane, truth.limbs)
     return within(faulty.h[at], stored), separated(stored, point(np.zeros_like(stored.lo)))
@@ -1334,9 +1373,10 @@ token early is refused (99.9% natively)."""
 
 
 def assert_carry_faults_refused(lane: Lane, heads: int | None = None) -> None:
-    """A memory kept across chunks (`REGIMES`' 'slow'): a document starting at the second chunk, whose zero
-    memory is refused at `DROPPED_SHARE` of the memory the first chunk leaves; and the second chunk run from
-    that memory rounded to bf16 where fp32 is held, at `HANDED_SHARE` of the fp32 memory it leaves."""
+    """A memory kept across chunks (`REGIMES`' 'slow'): the second chunk entering the zero memory a new
+    document starts from, refused at `DROPPED_SHARE` of the memory the first chunk leaves; and the second
+    chunk run from that memory rounded to bf16 where fp32 is held, at `HANDED_SHARE` of the fp32 memory it
+    leaves."""
     from native_certificates import assert_refused
 
     operands = draw(1, "slow", length=128, **({} if heads is None else {"heads": heads}))
@@ -1690,11 +1730,11 @@ def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda
                        named: str = "", run: Run | None = None) -> tuple:
     """The fast backward of a call over one row (`draw`'s `operands`; under the `delta` rule, or without it
     the SSD's route's under the run's fast forms), run as a training step runs it (the route's VJP), and the
-    same build's `mainloop_backward.kept_backward` at the forward's kept values, checked to give the step's
-    gradients bit for bit: its forward's run (`recorded`), the output and final memory gradients `seed`
-    draws, the launches' outputs as stored (`Kept`, its prepared run left in the program) and `extras` of
-    that prepared run, as the program returns them (`named` the program's name beside them). `run` is the
-    forward's recording where taken already."""
+    same build's `mainloop_backward.kept_backward` at the forward's kept values (its recording's, `Run.kept`),
+    checked to give the step's gradients bit for bit: its forward's run (`recorded`), the output and final
+    memory gradients `seed` draws, the launches' outputs as stored (`Kept`, its prepared run left in the
+    program) and `extras` of that prepared run, as the program returns them (`named` the program's name
+    beside them). `run` is the forward's recording where taken already."""
     import jax
     import jax.numpy as jnp
 
@@ -1711,28 +1751,35 @@ def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda
     interpret = generation.backend() != "gpu"
     route = witnessed_route(delta, scale=scale, rounded=rounded, decay_bound=declared_bound(operands[3]))
 
+    # The cotangents are the programs' operands, not their constants: a seed's backward is the program
+    # another seed's is, compiled once (`launched`'s label naming no seed; a claimed gradient's witness reads
+    # seeds 0 and 1, each a program of its own before, 7 and 8 s of a GPU tier's sm90 prepare).
     with jax.default_matmul_precision(None), generation.chosen(gated_delta_rule="mosaic_gpu"):
-        native, launches = launched(jax.jit(lambda *x: jax.vjp(route, *x)[1]((do, dfinal))), operands,
-                                    f"training backward of seed {seed}, delta {delta}, rounded {rounded}")
+        native, launches = launched(jax.jit(lambda *x: jax.vjp(route, *x[:6])[1](x[6:])),
+                                    (*operands, do, dfinal),
+                                    f"training backward, delta {delta}, rounded {rounded}")
         [(bound, tiles)] = [(observed.keyed, observed.config) for observed in launches
                             if isinstance(observed.op, template.Mosaic)]
         unit_pairs, decay_bound = bound.arguments.get("unit_pairs", False), bound.arguments.get("decay_bound")
 
+        # The forward's kept values as its own run kept them (`Run.kept`), the program's operands: the
+        # backward's program held its own forward again before, 5 to 9 s of each one's compile.
+        forward_kept, tree = jax.tree.flatten(run.kept)
+
         def kept(*x):
             # Its family read from its operands, a family no identity states (`launched`'s statement).
             family = mainloop.issued(jnp.result_type(*x[:3]))[0]
-            _, _, (inverse, held) = chunk_forward.kept_forward(*x, tiles=tiles, scale=scale, rounded=rounded,
-                                                         delta=delta, family=family, interpret=interpret,
-                                                         unit_pairs=unit_pairs, decay_bound=decay_bound)
-            grads, saved = mainloop_backward.kept_backward(*x, do, dfinal, tiles=tiles, scale=scale,
-                                                           rounded=rounded, delta=delta, family=family,
-                                                           interpret=interpret, inverse=inverse, kept=held,
-                                                           unit_pairs=unit_pairs, decay_bound=decay_bound)
+            inverse, held = jax.tree.unflatten(tree, x[8:])
+            grads, saved = mainloop_backward.kept_backward(*x[:8], tiles=tiles, scale=scale, rounded=rounded,
+                                                           delta=delta, family=family, interpret=interpret,
+                                                           inverse=inverse, kept=held, unit_pairs=unit_pairs,
+                                                           decay_bound=decay_bound)
             # The prepared run stays inside the program; the witness reads its records from `Run`.
             return grads, saved._replace(run=None), extras(saved.run)
 
-        label = f"kept backward of seed {seed}{named}, delta {delta}, rounded {rounded}"
-        grads, saved, extra = launched(jax.jit(kept), operands, label, records=False)
+        label = f"kept backward{named}, delta {delta}, rounded {rounded}"
+        grads, saved, extra = launched(jax.jit(kept), (*operands, do, dfinal, *forward_kept), label,
+                                       records=False)
     for mine, theirs in zip(grads[:6], native, strict=True):
         assert np.array_equal(np.asarray(mine).view(np.uint8), np.asarray(theirs).view(np.uint8)), \
             "the certify build is the production program"

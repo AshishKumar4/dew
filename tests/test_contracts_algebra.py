@@ -230,6 +230,45 @@ def test_a_derived_tangent_runs_on_an_explicitly_sharded_operand():
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(other))
 
 
+def test_a_derived_tangent_runs_in_a_shard_map_that_checks_varying_axes():
+    """A derived tangent's form inside a `shard_map` that checks its values' varying axes (its default): the
+    logistic's, whose form subtracts its value from a literal one, a constant varying along no axis beside a
+    value varying along the map's: its gradient the same bits as unmapped, the form's operands cast to vary
+    alike before each operation binds, as JAX's own operations cast them (`_generated.bound`)."""
+    from jax.sharding import Mesh, PartitionSpec
+
+    from dew.nn import activations
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",))
+    x = jnp.linspace(-4.0, 4.0, 16, dtype=jnp.float32)
+
+    def slope(x):
+        return jax.grad(lambda x: activations.logistic(x).sum())(x)
+
+    mapped = jax.shard_map(slope, mesh=mesh, in_specs=PartitionSpec("data"), out_specs=PartitionSpec("data"),
+                           check_vma=True)
+    np.testing.assert_array_equal(np.asarray(jax.jit(mapped)(x)), np.asarray(jax.jit(slope)(x)))
+
+
+def test_a_generated_fp8_decode_runs_in_a_shard_map_that_checks_varying_axes():
+    """A generated FP8 decode (`format_cases_derived.decode_e4m3`, `decode_e5m2`), whose shifts a shared
+    helper takes as an argument (`printed.PrimitiveRef`), inside a `shard_map` that checks its values'
+    varying axes: every code's word the same bits as unmapped, each shift's operands cast to vary alike
+    before it binds (`_generated.bound`)."""
+    from jax.sharding import Mesh, PartitionSpec
+
+    from dew.algebra import format_cases_derived
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",))
+    # Every code twice, each half one map instance's case (32 x 8).
+    codes = jnp.tile(jnp.arange(256, dtype=jnp.uint8), 2).reshape(64, 8)
+    for decode in (format_cases_derived.decode_e4m3, format_cases_derived.decode_e5m2):
+        mapped = jax.shard_map(decode, mesh=mesh, in_specs=PartitionSpec("data"),
+                               out_specs=PartitionSpec("data"), check_vma=True)
+        halves = jnp.concatenate([decode(codes[:32]), decode(codes[32:])])
+        np.testing.assert_array_equal(np.asarray(jax.jit(mapped)(codes)), np.asarray(halves))
+
+
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float8_e4m3fn])
 def test_a_narrow_floats_derived_tangent_works_in_float32_and_rounds_once(dtype):
     """A derived tangent of a float its forms are not generated for (`tangent_cases.FLOATS`): worked in

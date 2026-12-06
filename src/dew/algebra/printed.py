@@ -1,10 +1,11 @@
 """A program written back as Python (docs/design/algebra.md §6.11): a jaxpr printed as a plain JAX function,
-each equation its primitive bound at its own parameters (`lax.<name>_p.bind`), so the function computes
-exactly what the jaxpr does, bit for bit, but for a choice by the platform it lowers for, printed as its
-default branch (a GPU's and a TPU's: Dew's products under a CPU's wide arithmetic choose the CPU's own,
-`dew.nn.precision`); and a compensated candidate (`compensated`, §6.9) whose elementwise sums carry
-their own and their direct products' rounding residuals, and whose reductions compensate their sums.
-The transforms are protected from the pass. Generation and dev-time admission measure the same text.
+each equation its primitive bound at its own parameters (`lax.<name>_p.bind`; one of several operands through
+`_generated.bound`, its operands cast to vary alike first as JAX's own operations cast them), so the function
+computes exactly what the jaxpr does, bit for bit, but for a choice by the platform it lowers for, printed as
+its default branch (a GPU's and a TPU's: Dew's products under a CPU's wide arithmetic choose the CPU's own,
+`dew.nn.precision`); and a compensated candidate (`compensated`, §6.9) whose elementwise sums carry their own
+and their direct products' rounding residuals, and whose reductions compensate their sums. The transforms are
+protected from the pass. Generation and dev-time admission measure the same text.
 """
 
 from __future__ import annotations
@@ -70,6 +71,12 @@ class Unprintable(ValueError):
 @dataclasses.dataclass(frozen=True)
 class Ref:
     name: str
+
+
+@dataclasses.dataclass(frozen=True)
+class PrimitiveRef(Ref):
+    """A helper's argument standing for the primitive each of its copies binds (a shift's direction,
+    `_component_sharing`): bound as a primitive is (`_called`)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -144,8 +151,8 @@ class Binding:
             names += ","
         head = f"    {names} = " if names else "    "
         if isinstance(self.value, Call):
-            callee = _callee(self.value.callee) + "("
-            arguments = _arguments(self.value)
+            callee, arguments = _called(self.value)
+            callee += "("
             if len(self.targets) > 1 and len(head + callee) > WIDTH:
                 lhs = wrapped("    (", list(self.targets), ",")
                 return [*lhs, *wrapped("    ) = " + callee, arguments, ")")]
@@ -186,6 +193,15 @@ def _callee(callee: str | Ref | Primitive) -> str:
     return callee if isinstance(callee, str) else expression(callee) + (".bind")
 
 
+def _called(call: Call) -> tuple[str, list[str]]:
+    """`call`'s callee and its arguments as written: a primitive of several operands bound through
+    `_generated.bound`, its operands cast to vary alike first as JAX's own operations cast them; any other
+    called as it is."""
+    if isinstance(call.callee, Primitive | PrimitiveRef) and len(call.operands) > 1:
+        return "_generated.bound", [expression(call.callee), *_arguments(call)]
+    return _callee(call.callee), _arguments(call)
+
+
 def _arguments(call: Call) -> list[str]:
     return [*map(expression, call.operands),
             *(f"{name}={expression(value)}" for name, value in call.keywords)]
@@ -201,7 +217,8 @@ def expression(value: Operand) -> str:
     if isinstance(value, Primitive):
         return f"lax.{value.value.name}_p"
     if isinstance(value, Call):
-        return f"{_callee(value.callee)}({', '.join(_arguments(value))})"
+        callee, arguments = _called(value)
+        return f"{callee}({', '.join(arguments)})"
     if isinstance(value, Layout):
         return _tuple(map(expression, value.dimensions))
     if isinstance(value, StaticTuple):

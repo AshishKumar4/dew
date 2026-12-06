@@ -29,7 +29,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._cache import ALGEBRA
 from dew._facts import Held
-from dew.algebra import carry, cost, engine, extract, fusion, records, rules, setting, terms, walks
+from dew.algebra import carry, cost, engine, extract, forms, fusion, records, rules, setting, terms, walks
 from dew.nn.derivative_kinds import Activation, Algebra, KernelGlue, Surrogate, marked_call_p
 from dew.nn.kernels import generation, targets
 from dew.nn.programs import (
@@ -381,10 +381,11 @@ def _deriving(accurate: bool, saturation: engine.Saturation) -> Hashable:
     (`_derived`, `_closed`): the numerics' forms, the saturation, the device it is priced for
     (`setting.target`, resolved: a named target, an assumed generation or the process's own), the matmul
     precision a product of none stated is priced at (`product_modes.product_mode`) and the rule sets the
-    registry admits for those numerics (`rules.admitted`, by name), so a target assumed, a precision set or a
-    set registered later derives afresh."""
+    registry admits for those numerics (`rules.admitted`, by name), and the options an exact extraction's
+    solves run under (`Passes.oracle`: a window whose rules shared a node extracts exactly), so a target
+    assumed, a precision set, a solver's option or a set registered later derives afresh."""
     return (accurate, saturation, cost.pricing_key(setting.target()),
-            str(jax.config.jax_default_matmul_precision),
+            str(jax.config.jax_default_matmul_precision), ALGEBRA.value.oracle,
             rules.admitted_names(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get()))
 
 
@@ -442,9 +443,10 @@ def _splices(window: jcore.Jaxpr, yielded: list[jcore.Var], done: Rewrite,
     first root that reads it, so a value two roots read is computed once, as extraction priced the roots
     together (spec alignment, 8995: each root traced apart emitted a shared product twice); a root of the
     form an earlier root makes is that root's value (`_placed`)."""
-    # Each input as the window holds it (`fusion.typed`): in a manual mesh's body the axes it varies over too,
+    # Each input as the window holds it (`forms.typed`): in a manual mesh's body the axes it varies over too,
     # so a form traced over them varies as the values it replaces do.
-    leaves = [fusion.typed(var.aval, weak=True) for var in window.invars if isinstance(var.aval, ShapedArray)]
+    leaves = [forms.typed(var, placed=False, weak=True) for var in window.invars
+              if isinstance(var.aval, ShapedArray)]
     if len(leaves) != len(window.invars):
         return {}
     changed_forms: list[terms.Term] = []
