@@ -1,3 +1,26 @@
 {
- "releases": []
+ "releases": [
+  {
+   "candidate": "qwen4_exp",
+   "candidate_text": "qwen4_exp_text",
+   "configs": [
+    "339f0223b3c6b17d520b5c2131604c788c80bb7158a57b30e1555d4ed1be3fbd",
+    "9fb55b970789526ce8b5cdc532c5bf81ba8281724c70254f91650f7e6c1f99dd"
+   ],
+   "evidence": "4d8227474e678fdc126f915deff74d26ac2304de1fb8d518a4f43748e6f19ce4",
+   "model_type": "qwen4_moe",
+   "repos": [
+    "Qwen/Qwen4-35B-A3B"
+   ],
+   "sections": {
+    "vision_config": "qwen4_exp_vision"
+   },
+   "structure": "43be5d42d70c9abd013647b1e9a6a546a00cb791782df6b919e9fefeafce2b66",
+   "text_model_type": "qwen4_moe_text",
+   "text_structure": "d736dedc7918135d4c21c4cffa6981ecb1340327fded98c7debe44ef1771893f",
+   "transformers": "fbdb715c41eba47b8e507e3688f55a375be27b0e",
+   "unread": [],
+   "warning": null
+  }
+ ]
 }
