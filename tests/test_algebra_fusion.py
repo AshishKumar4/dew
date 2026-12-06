@@ -485,7 +485,7 @@ def test_a_written_region_records_the_facts_its_trace_read_wherever_it_is_writte
 
 
 RESTARTED = """
-import json
+import json, sys
 import jax
 from dew import algebra
 from dew.nn.kernels import fused_gemm, generation
@@ -502,7 +502,7 @@ def counted(*arguments, **named):
 
 fused_gemm.analysis = counted
 written = {}
-for named in ({}, {"grouped_matmul": "mosaic"}):
+for named in json.loads(sys.argv[1]):
     weighed.clear()
     with generation.assumed("sm90"), generation.chosen(**named):
         traced = jax.jit(algebra.rewritten(chained, kernels=True)).trace(*draw())
@@ -510,9 +510,9 @@ for named in ({}, {"grouped_matmul": "mosaic"}):
                             "calls": sorted(str(equation.primitive) for equation in traced.jaxpr.jaxpr.eqns)}
 print(json.dumps(written))
 """
-"""A process writing `chained` under the pass on an H100 with no call naming the template and then with one
-naming it, printing for each how many regions it weighed (`fused_gemm.analysis`) and the calls its program
-wrote."""
+"""A process writing `chained` under the pass on an H100 in each context its argument lists (the choices its
+calls name, `generation.chosen`), printing for each how many regions it weighed (`fused_gemm.analysis`) and the
+calls its program wrote."""
 
 
 @pytest.mark.parametrize("x64", [False, True], ids=["x64 off", "x64 on"])
@@ -521,19 +521,24 @@ def test_a_regions_price_is_read_after_a_restart_in_its_own_context(x64, tmp_pat
     naming the template; a call naming it), in one process, then in a second keeping its cache in the same
     place: the first weighs regions in each context, the second weighs none, its every price read from the
     store, each context's its own (the program it writes the first's in that context, the two contexts'
-    programs apart); so too in processes making 64-bit arrays, whose 16-bit regions are weighed with x64 off.
-    Row 15691: a trainer's compile keyed no fusion price, so every process weighed its every region again, 72
-    s a process for a 4B step on a GH200; row 15711: a price's x64 re-asked in the process's setting, not the
-    one its region was weighed in, missed on every restart of an x64 process."""
+    programs apart); so too in processes making 64-bit arrays, whose 16-bit regions are weighed with x64 off
+    (no call naming the template there, which x64 refuses: its group offsets are int32). Row 15691: a
+    trainer's compile keyed no fusion price, so every process weighed its every region again, 72 s a process
+    for a 4B step on a GH200; row 15711: a price's x64 re-asked in the process's setting, not the one its
+    region was weighed in, missed on every restart of an x64 process."""
+    import json
+
     from process_support import fresh
 
-    first, second = (fresh(RESTARTED, cache_dir=tmp_path / "cache", platforms="cpu",
+    contexts = [{}] if x64 else [{}, {"grouped_matmul": "mosaic"}]
+    first, second = (fresh(RESTARTED, json.dumps(contexts), cache_dir=tmp_path / "cache", platforms="cpu",
                            variables={"JAX_ENABLE_X64": str(int(x64))}) for _ in range(2))
     for named, made in first.items():
         assert made["weighed"] and not second[named]["weighed"], (first, second)
         assert second[named]["calls"] == made["calls"], (first, second)
-    plain, naming = first.values()
-    assert plain["calls"] != naming["calls"], first
+    if not x64:
+        plain, naming = first.values()
+        assert plain["calls"] != naming["calls"], first
 
 
 def attended(query, key, value):
