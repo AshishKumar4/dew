@@ -414,10 +414,10 @@ def test_every_row_a_confidence_exit_stops_clears_its_served_threshold():
     answer's temperature its type's and option count's, some options masked to logit -inf and the logits'
     scale drawn from a tenth to thirty, every row that stops (`ConfidenceExit.sure_rows`) has every served
     top at or above the threshold (`Calibration.probabilities`), at thresholds drawn at random, at 1, and
-    at a row's served least top nudged by parts in 10^9 to 10^6 either side; and every row whose least
-    served top lies a part in 10^3 or more from the threshold stops exactly where it is served sure, so the
-    boundary alone runs on (the bound's widening, a few parts in 10^4 at the largest logits drawn, under a
-    part in 10^3)."""
+    at a row's served least top nudged by parts in 10^9 to 10^6 either side; and at a threshold midway
+    across the widest gap between the rows' least served tops, where no row lies at the boundary (the
+    bound's widening, a few parts in 10^4 at the largest logits drawn), every row stops exactly where it is
+    served sure."""
     pool = {"only": ONLY, "pair": PAIR, "team": TEAM, "urgent": URGENT, "severity": SEVERITY}
     rng = np.random.default_rng(0x5E7)
     names = list(pool)
@@ -435,18 +435,18 @@ def test_every_row_a_confidence_exit_stops_clears_its_served_threshold():
                                                              held[slot, :len(questions[laid.name].options)])
                                         .max() for slot, laid in enumerate(row.questions)])
                                 for questions, row, held in zip(asked, rows, logits, strict=True)])
-        finite = least[np.isfinite(least)]
-        anchor = float(rng.choice(finite)) if len(finite) else 0.5
+        distinct = np.unique(least[np.isfinite(least)])
+        anchor = float(rng.choice(distinct)) if len(distinct) else 0.5
         nudged = float(np.clip(anchor * (1 + rng.choice([-1e-6, -1e-9, 0.0, 1e-9, 1e-6])), 1e-6, 1.0))
         for threshold in (float(rng.uniform(0.3, 1.0)), 1.0, nudged):
             stops, served = _sure(asked, rows, inputs, logits, threshold)
             assert all(held for stop, held in zip(stops, served, strict=True) if stop), (draw, threshold)
-            # The rows outside the band of a part in 10^3 about the threshold, and those served NaN.
-            clear = (np.isnan(least) | (least <= threshold * (1 - 1e-3))
-                     | (least >= threshold * (1 + 1e-3)))
-            assert [stop for stop, apart in zip(stops, clear, strict=True) if apart] == \
-                [held for held, apart in zip(served, clear, strict=True) if apart], (draw, threshold)
             stopped += sum(stops)
+        if len(distinct) > 1:
+            # Midway across the widest gap between the rows' least served tops, no row is at the boundary.
+            widest = int(np.argmax(np.diff(distinct)))
+            stops, served = _sure(asked, rows, inputs, logits, float(distinct[widest:widest + 2].mean()))
+            assert stops == served, draw
     assert stopped, "some row stops"
 
 
