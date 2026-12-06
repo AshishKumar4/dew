@@ -32,7 +32,7 @@ from dew.algebra.shared_derived import shared_component_46
 
 
 def _guided_0(x1, x2, x3):
-    v13, = shared_component_46(x1, x2, (x1.shape[0], x1.shape[1]), (), jnp.dtype('float32'))
+    v13, = shared_component_46(x1, x2, x1, (x1.shape[0], x1.shape[1]), (), jnp.dtype('float32'))
     v14 = _generated.bound(lax.mul_p, v13, x2, out_dtype=None)
     v15 = _generated.bound(lax.mul_p, v13, x1, out_dtype=None)
     v16 = _generated.bound(lax.mul_p, v13, x2, out_dtype=None)
@@ -63,7 +63,7 @@ def _guided_tangent_0(x1, x2, x3, x4, x5, x6, x7):
     v16 = lax.broadcast_in_dim_p.bind(
         v8, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0, 1), sharding=None)
     v17 = _generated.bound(lax.select_n_p, v16, v15, v12)
-    v27, = shared_component_46(x1, x2, (x1.shape[0], x1.shape[1]), (), jnp.dtype('float32'))
+    v27, = shared_component_46(x1, x2, x1, (x1.shape[0], x1.shape[1]), (), jnp.dtype('float32'))
     v28 = _generated.bound(lax.mul_p, v27, x1, out_dtype=None)
     v29 = _generated.bound(lax.mul_p, v27, x2, out_dtype=None)
     v30 = _generated.bound(lax.sub_p, v28, v29)
