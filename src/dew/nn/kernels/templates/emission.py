@@ -78,7 +78,7 @@ from dew.nn.kernels.templates.operation_work import (
     elements_of,
     operation_work,
 )
-from dew.telemetry.instrumentation import BOUNDED
+from dew.telemetry.instrumentation import BOUNDED, UNSIZED
 
 
 class Unpriced(ValueError):
@@ -1853,10 +1853,11 @@ def costed(launch: Callable, cost: pl.CostEstimate | Stated | None) -> Callable:
     `pallas_call`'s `cost_estimate`, which XLA and Dew's FLOP count read) counted from its emission where
     the launch states its walk (`Stated`): traced once, its kernel's estimate filled (`_filled`), then bound
     as traced, its call declaring that estimate a bound's where its walk is the most its data takes
-    (`Stated.bounded`, `instrumentation.BOUNDED`). Any other cost is the launch's own."""
+    (`Stated.bounded`, `instrumentation.BOUNDED`), and its work its data's where it states its common walk
+    alone (`Stated.common`, `instrumentation.UNSIZED`). Any other cost is the launch's own."""
     if not isinstance(cost, Stated):
         return launch
-    declared = {BOUNDED: "1"} if cost.bounded else {}
+    declared = {**({BOUNDED: "1"} if cost.bounded else {}), **({UNSIZED: "1"} if cost.common else {})}
 
     @functools.wraps(launch)
     def counted(*operands):

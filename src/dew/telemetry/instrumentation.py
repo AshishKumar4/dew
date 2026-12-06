@@ -752,8 +752,9 @@ def _instruction_flops(instruction: _Instruction, shapes: dict[str, tuple[int, .
     """The multiply-add work of one instruction, the model's and the hardware's (a kernel's recomputed
     products the hardware's alone), zero for anything that runs no matmul, and None for one whose work the
     count cannot size (`sizes`): a custom call nothing here knows (`custom_call_kind`), a Pallas kernel that
-    states no cost, an attention over sequences its shapes do not state, or a matmul whose operands the
-    module states no shape for. Missing work stays missing, never counted as zero.
+    states no cost or its common walk's alone (`UNSIZED`), an attention over sequences its shapes do not
+    state, or a matmul whose operands the module states no shape for. Missing work stays missing, never
+    counted as zero.
 
     Only the matmuls and convolutions count. Everything the compiler leaves
     elementwise (the optimizer, the EMA, normalization, the softmax, the loss
@@ -769,9 +770,10 @@ def _instruction_flops(instruction: _Instruction, shapes: dict[str, tuple[int, .
         return None
     if call.kind in PALLAS:
         # A Pallas kernel's work is the hardware's it states, the model's share where it declares one
-        # (`MODEL_FLOPS`), at most its data's where it declares its statement the most (`BOUNDED`).
+        # (`MODEL_FLOPS`), at most its data's where it declares its statement the most (`BOUNDED`), and
+        # unsized where it declares it its common walk's alone (`UNSIZED`).
         hardware = _stated_flops(instruction.config)
-        if hardware is None:
+        if hardware is None or instruction.frontend.get(UNSIZED) == "1":
             return None
         declared = instruction.frontend.get(MODEL_FLOPS)
         return _Work(hardware if declared is None else float(declared), hardware,
@@ -797,6 +799,13 @@ BOUNDED = "dew_bounded"
 """The frontend attribute ("1") a kernel's launch declares where the work it states is the most its data
 takes, not its count (a grouped GEMM's, whose groups' sizes are data, `mosaic.model_declared`): its hardware
 FLOPs counted as a bound's (`StepFlops.bounded`, row 14274)."""
+
+UNSIZED = "dew_unsized"
+"""The frontend attribute ("1") a kernel's launch declares where the work it states is its common walk's
+alone, its data deciding what else it walks (a chained launch's bounded walk, which walks again the rare
+tiles a running sum flagged, `cost.Stated.common`): XLA's scheduler reads that common walk, and Dew's FLOP
+count leaves its work unsized (`StepFlops.unsized`), never counted as exact (row 15428)."""
+
 
 def _matmul_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]]) -> float | None:
     """A `dot`'s or a `convolution`'s multiply-add work, None where the module states too little to size
@@ -1076,7 +1085,8 @@ class StepFlops:
     the first and HFU off the second (PaLM's distinction). `unsized` counts
     the instructions the step runs whose work neither holds (`_instruction_flops`):
     a Pallas kernel that states no cost (JAX's Triton lowering drops the
-    kernel's `CostEstimate`; Mosaic's keep theirs), an attention over
+    kernel's `CostEstimate`; Mosaic's keep theirs) or its common walk's alone
+    (`UNSIZED`: a chained launch's replay), an attention over
     sequences its shapes do not state (`packed_attention`), or a call nothing
     here knows, so where any runs both are lower bounds. `bounded` is the
     hardware FLOPs counted at a stated bound rather than their count: a loop's

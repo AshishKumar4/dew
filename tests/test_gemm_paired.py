@@ -410,11 +410,14 @@ def test_a_chained_launchs_bounded_walk_states_its_common_walk():
     """A chained launch's bounded walk walks the tiles its flagged walk flags alone (`chained.guarded_walk`),
     a running sum gone non-finite, which is rare: its launch states its common walk, no tile walked, so no
     FLOP and only its flags' and groups' table's bytes, where the flagged launch states its products. Row
-    15428: a 20 us replay stated a chained product's 3.09 TFLOP, which XLA's scheduler read."""
+    15428: a 20 us replay stated a chained product's 3.09 TFLOP, which XLA's scheduler read. The tiles its
+    data flags are no count, so Dew's FLOP count leaves the replay's work unsized, never exact at zero
+    (`instrumentation.UNSIZED`), the flagged launch's counted."""
     from jax.core import ShapedArray
 
     from dew.nn import programs
     from dew.nn.kernels.templates.cost import stored
+    from dew.telemetry.instrumentation import hlo_flops
 
     products = [(jax.ShapeDtypeStruct((1024, width), jnp.bfloat16),
                  jax.ShapeDtypeStruct((2, FEATURES, width), jnp.bfloat16)) for width in CHAINED]
@@ -428,3 +431,7 @@ def test_a_chained_launchs_bounded_walk_states_its_common_walk():
     read = [aval for aval in (var.aval for var in launches[tiling.GUARDED_GMM].invars)
             if isinstance(aval, ShapedArray) and aval.dtype == jnp.int32]
     assert bounded.bytes_accessed == stored(*read) < flagged.bytes_accessed
+    with generation.assumed("sm90"):
+        module = jax.jit(launch).trace(*operands).lower(lowering_platforms=("cuda",)).as_text(dialect="hlo")
+    counted = hlo_flops(module)
+    assert counted is not None and (counted.unsized, counted.hardware) == (1, flagged.flops)

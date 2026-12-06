@@ -526,12 +526,13 @@ def _stated(walk: Walk, called: tuple, out_type: tuple, when, table) -> unit_cos
     """Dew: a GEMM launch's statement of its cost over the operands it is `called` with and its outputs
     (`out_type`, `Walk.stated`); a bounded walk's (`when`, its flags: `chained.guarded_walk`), whose flagged
     tiles are rare (`_gmm_tile`), its common walk's, which walks no tile and reads its flags and its groups'
-    `table` alone (row 15428)."""
+    `table` alone, for XLA's scheduler: the tiles its data flags are no bound its walk states, so Dew's FLOP
+    count leaves its work unsized (`Stated.common`, row 15428)."""
     stated = walk.stated(*called, *out_type)
     if when is None:
         return stated
     read = (when,) if table is None else (when, table)
-    return dataclasses.replace(stated, bytes_accessed=unit_cost.stored(*read))
+    return dataclasses.replace(stated, bytes_accessed=unit_cost.stored(*read), bounded=False, common=True)
 
 
 def _gmm_forms_refused(tiles: Tiles, family: mosaic.Family, k: int, n: int, mx_scales, step_scales, *,
