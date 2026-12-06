@@ -834,19 +834,43 @@ def _route_forward(route, operands: tuple, form: str, *, inference: bool = False
     trains the call (`Mosaic.trains`, `trained`) and the `inference` forward is not asked; else the inference
     forward: a training step takes another kernel for a call the template does not train (an fp32 call's
     backward on an A100's registers, 264 to 328 a thread). `form` names the options `route` closes over,
-    which its launches' labels carry."""
+    which its launches' labels carry. Whether the template trains the call is read from the inference
+    forward's launch as traced (`_traced_launches`), its program compiled and run only where its outputs are
+    the ones returned: compiled for every form, the witness's GPU tier prepares spent 2 to 9 s a form on a
+    program a trained call never ran (77 s of an sm90 prepare of its three flows)."""
     import jax
 
-    (o, final), launches = launched(jax.jit(route), operands, f"inference forward, {form}")
-    [(bound, tiles)] = [(observed.keyed, observed.config) for observed in launches
-                        if isinstance(observed.op, template.Mosaic)]
+    def template_launch(launches):
+        [(bound, tiles)] = [(observed.keyed, observed.config) for observed in launches
+                            if isinstance(observed.op, template.Mosaic)]
+        return bound, tiles
+
+    bound, tiles = template_launch(_traced_launches(route, operands))
     trained = template.MOSAIC.trains(bound, template.Mosaic.launched())
     if trained and not inference:
         trained_forward = jax.jit(lambda *x: jax.vjp(route, *x)[0])
         (o, final), launches = launched(trained_forward, operands, f"training forward, {form}")
-        [(bound, tiles)] = [(observed.keyed, observed.config) for observed in launches
-                            if isinstance(observed.op, template.Mosaic)]
+    else:
+        (o, final), launches = launched(jax.jit(route), operands, f"inference forward, {form}")
+    bound, tiles = template_launch(launches)
     return o, final, tiles, trained, bound
+
+
+def _traced_launches(route, operands: tuple):
+    """The kernel launches `route` takes over `operands` (`tuning.seen`'s, held), traced at their shapes as a
+    GPU tier's store traces its programs (`CompiledTruths.tracing`, where a part's store is open), compiling
+    and running nothing."""
+    import contextlib
+
+    import jax
+    from store_wire import COMPILED
+
+    from dew.nn.kernels import tuning
+
+    store = COMPILED.get()
+    with tuning.seen() as found, contextlib.nullcontext() if store is None else store.tracing():
+        jax.eval_shape(route, *operands)
+    return found.held()
 
 
 def declared_bound(g) -> float | None:
@@ -1711,9 +1735,13 @@ def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda
     interpret = generation.backend() != "gpu"
     route = witnessed_route(delta, scale=scale, rounded=rounded, decay_bound=declared_bound(operands[3]))
 
+    # The cotangents are the programs' operands, not their constants: a seed's backward is the program
+    # another seed's is, compiled once (`launched`'s label naming no seed; a claimed gradient's witness reads
+    # seeds 0 and 1, each a program of its own before, 7 and 8 s of a GPU tier's sm90 prepare).
     with jax.default_matmul_precision(None), generation.chosen(gated_delta_rule="mosaic_gpu"):
-        native, launches = launched(jax.jit(lambda *x: jax.vjp(route, *x)[1]((do, dfinal))), operands,
-                                    f"training backward of seed {seed}, delta {delta}, rounded {rounded}")
+        native, launches = launched(jax.jit(lambda *x: jax.vjp(route, *x[:6])[1](x[6:])),
+                                    (*operands, do, dfinal),
+                                    f"training backward, delta {delta}, rounded {rounded}")
         [(bound, tiles)] = [(observed.keyed, observed.config) for observed in launches
                             if isinstance(observed.op, template.Mosaic)]
         unit_pairs, decay_bound = bound.arguments.get("unit_pairs", False), bound.arguments.get("decay_bound")
@@ -1721,18 +1749,19 @@ def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda
         def kept(*x):
             # Its family read from its operands, a family no identity states (`launched`'s statement).
             family = mainloop.issued(jnp.result_type(*x[:3]))[0]
-            _, _, (inverse, held) = chunk_forward.kept_forward(*x, tiles=tiles, scale=scale, rounded=rounded,
-                                                         delta=delta, family=family, interpret=interpret,
-                                                         unit_pairs=unit_pairs, decay_bound=decay_bound)
-            grads, saved = mainloop_backward.kept_backward(*x, do, dfinal, tiles=tiles, scale=scale,
-                                                           rounded=rounded, delta=delta, family=family,
-                                                           interpret=interpret, inverse=inverse, kept=held,
-                                                           unit_pairs=unit_pairs, decay_bound=decay_bound)
+            _, _, (inverse, held) = chunk_forward.kept_forward(*x[:6], tiles=tiles, scale=scale,
+                                                         rounded=rounded, delta=delta, family=family,
+                                                         interpret=interpret, unit_pairs=unit_pairs,
+                                                         decay_bound=decay_bound)
+            grads, saved = mainloop_backward.kept_backward(*x, tiles=tiles, scale=scale, rounded=rounded,
+                                                           delta=delta, family=family, interpret=interpret,
+                                                           inverse=inverse, kept=held, unit_pairs=unit_pairs,
+                                                           decay_bound=decay_bound)
             # The prepared run stays inside the program; the witness reads its records from `Run`.
             return grads, saved._replace(run=None), extras(saved.run)
 
-        label = f"kept backward of seed {seed}{named}, delta {delta}, rounded {rounded}"
-        grads, saved, extra = launched(jax.jit(kept), operands, label, records=False)
+        label = f"kept backward{named}, delta {delta}, rounded {rounded}"
+        grads, saved, extra = launched(jax.jit(kept), (*operands, do, dfinal), label, records=False)
     for mine, theirs in zip(grads[:6], native, strict=True):
         assert np.array_equal(np.asarray(mine).view(np.uint8), np.asarray(theirs).view(np.uint8)), \
             "the certify build is the production program"
