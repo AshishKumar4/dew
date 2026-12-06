@@ -941,14 +941,14 @@ RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
         "step's attention at Qwen3-8B's widths; the template's fp32 forward as bf16 parts measured faster "
         "than xla's for a call no derivative is taken of where `template_infers`")),
     ('sm100', CallKind.of(jnp.bfloat16)): Receipt(_B200, CUDNN, (
-        "cuDNN's fused attention measured faster than the template on a B200 at every timed call, causal bf16 "
-        "forwards and training steps over its grid and its model calls. A call of packed documents runs "
+        "cuDNN's fused attention measured faster than the template on a B200 at every timed call, causal "
+        "bf16 forwards and training steps over its grid and its model calls. A call of packed documents runs "
         "cuDNN's packed sequences (`attention._cudnn_packed`), faster than the template at every cell timed, "
         "though its backward's workspace grows with the square of a row's tokens")),
     ('sm80', CallKind.of(jnp.bfloat16)): Receipt(_SWEEP, FLASH_INFERENCE, (
-        "FlashAttention-2 measured faster than the template on an A100 at every timed call; its forward holds "
-        "check 1, its backward does not (dK's error past 1.5 times the reference's), so a differentiated call "
-        "trains on the template")),
+        "FlashAttention-2 measured faster than the template on an A100 at every timed call; its forward "
+        "holds check 1, its backward does not (dK's error past 1.5 times the reference's), so a "
+        "differentiated call trains on the template")),
     ('sm80', _CACHE_KIND): Receipt(_cache_steps(*_CACHE_CELLS), CUDNN_INFERENCE, (
         "cuDNN's whole call measured more than 15% faster than the default route (the attention template's "
         "split walk and merge) on an A100 at every step over a full bf16 key cache timed but two, 32 query "
@@ -959,9 +959,9 @@ RECEIPTS: dict[tuple[str | None, CallKind], Receipt] = {
         "over a full bf16 key cache timed but one, 32 query heads over 8; at eight rows over 32768 keys at "
         "width 128 the template within 15%, left to it")),
     ('sm120', _CACHE_KIND): Receipt(_cache_steps(*_CACHE_CELLS), CUDNN_INFERENCE, (
-        "cuDNN's whole call measured more than 15% faster than the default route on an RTX PRO 6000 at every "
-        "step over a full bf16 key cache timed but two, 32 query heads over 8, check 1 holding for every arm; "
-        "at eight rows over 32768 keys the template within 15%, left to it")),
+        "cuDNN's whole call measured more than 15% faster than the default route on an RTX PRO 6000 at "
+        "every step over a full bf16 key cache timed but two, 32 query heads over 8, check 1 holding for "
+        "every arm; at eight rows over 32768 keys the template within 15%, left to it")),
     ('sm80', CallKind.of(jnp.float32)): Receipt(_FP32_STEPS, XLA, (
         "jax.nn's xla attention measured faster than the template's fp32 route on an A100 at Qwen3-8B's "
         "widths (32/8 heads x 128), its training step and its forward alike")),
