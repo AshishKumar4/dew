@@ -22,7 +22,7 @@ from dew.telemetry.records import CheckpointRequested, FitEnded
 from dew.training._fit import FitRun, _rollout_saved
 from dew.training._lowering import Lowered
 from dew.training.display import goodput
-from dew.training.interval import Interval, Reading, Taken, logged_scalars
+from dew.training.interval import Closed, Interval, Reading, Taken, logged_scalars, windowed
 from dew.training.phase_passes import numerics_record
 from dew.training.profiling import reported_window
 
@@ -134,21 +134,28 @@ def read_taken[L, E](trainer: Trainer[L, E], run: FitRun, *, agree: bool = True,
             check()
 
 
-def read_log[L, E](trainer: Trainer[L, E], run: FitRun, taken: Taken) -> tuple[Reading, float]:
-    """`taken` on the host, its losses checked, and its interval's seconds, on the writer's reader
-    thread (`LogWriter`), whose clock it moves."""
-    read, elapsed, run.writer.since = taken.read(trainer._display, run.writer.since)
-    return read, elapsed
+def read_log[L, E](trainer: Trainer[L, E], run: FitRun,
+                   taken: Taken) -> tuple[Reading, float, float, Closed | None]:
+    """`taken` on the host, its losses checked, its interval's seconds and its `done`, and its last commit
+    the loop saw done (`Taken.read`), on the writer's reader thread (`LogWriter`), whose clock it moves."""
+    read, elapsed, run.writer.since, closed = taken.read(trainer._display, run.writer.since)
+    return read, elapsed, run.writer.since, closed
 
 
-def written[L, E](trainer: Trainer[L, E], run: FitRun, taken: Taken, reading: tuple[Reading, float]) -> None:
+def written[L, E](trainer: Trainer[L, E], run: FitRun, taken: Taken,
+                  reading: tuple[Reading, float, float, Closed | None]) -> None:
     """Report `taken`'s interval's scalars (`logged_scalars`) on rank zero, on the writer's reporter
-    thread (`read_taken`); every other rank has nothing to report."""
+    thread (`read_taken`), a run whose update pools several steps rating its whole windows alone
+    (`windowed`); every other rank has nothing to report."""
     if jax.process_index() != 0:
         return
-    read, elapsed = reading
+    read, elapsed, done, closed = reading
+    pooled, rated = taken.interval.window > 1 and bool(taken.tallies), None
+    if pooled:
+        rated, run.writer.held = windowed(done - elapsed, taken.counts, read, closed, run.writer.held)
     scalars = {**logged_scalars(read, taken.counts, elapsed, trainer.device_mesh.devices.size,
-                                rollout=trainer.rollout is not None, update_flops=run.update_flops),
+                                rollout=trainer.rollout is not None, update_flops=run.update_flops,
+                                pooled=pooled, rated=rated),
                **run.startup.scalars()}
     if run.unworked and elapsed > 0 and taken.counts.waited > elapsed / 2:
         # Said once: a per-share stream read in the process starves the step.

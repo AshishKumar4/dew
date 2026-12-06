@@ -1519,7 +1519,7 @@ class Trainer(Generic[Loss, Effects]):
         saved = current if checkpoints is not None and self._continued(run, checkpoints) is not None else None
         skip = self.skip_nonfinite or self.dynamic_scale or holds_back((abstract.inner or abstract).opt_state)
         first = Interval.resumed(run.stop_control, last_saved=saved, kept_paths=leaf_paths(checked(abstract)),
-                                 skips_nonfinite=skip)
+                                 skips_nonfinite=skip, window=(self._shape.split or 1) * self.accumulation)
         return self._compiler.counting(first, host=self.host_master)  # its host steps' misses counted in it
 
     def _closed(self, run: FitRun, primary: BaseException | None,
