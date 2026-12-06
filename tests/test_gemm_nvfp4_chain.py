@@ -10,6 +10,7 @@ import contextlib
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from blockwise_matrix import assert_bitwise_leaves
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import with_gradients
