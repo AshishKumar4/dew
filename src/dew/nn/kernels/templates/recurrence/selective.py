@@ -30,8 +30,18 @@ from dew._devices import deterministic_ops_requested
 from dew.nn import derivative_kinds, derivatives, precision
 from dew.nn.kernels import generation, launches, recurrence_algebra as algebra, targets, tuning
 from dew.nn.kernels.chunked_launch import Forked, zero_padded
-from dew.nn.kernels.templates import base, mosaic, report, resources, scan as block_scan, swizzling
+from dew.nn.kernels.templates import (
+    base,
+    cost,
+    emission,
+    mosaic,
+    report,
+    resources,
+    scan as block_scan,
+    swizzling,
+)
 from dew.nn.kernels.templates.axes import whole
+from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.recurrence import mainloop
 
 RESET_WIDTH = 32
@@ -75,6 +85,10 @@ class Scan:
     affine: bool = False
     native_io: bool = False
     forward_resident: int = 1
+    priced: bool = False
+    """Whether the forward is traced to be priced (`Selective._forward_seconds`): the split forward's launch
+    alone, its repair, which walks again the rare channels the ordinary flags and reads its flags alone where
+    none is, left out (a count takes a branch its data decides at its most, `emitted.Choice`)."""
 
     @property
     def forked(self) -> bool:
@@ -349,9 +363,11 @@ def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = (
         family.scoped(body, allocations, streams=streams)
 
     entry.__name__ = "selective_scan"
+    # Priced, its work counted from its emission over the chunks each program walks (`Selective._split`).
+    priced = Stated(scan.rows * scan.blocks * scan.chunks) if scan.priced else None
     launched = family.kernel(entry, out_type=tuple(out_type), grid=(scan.rows, scan.blocks),
                              grid_names=("rows", "blocks"), consumers=1, interpret=scan.interpret,
-                             approx_math=scan.approx_math, name="selective_scan")
+                             approx_math=scan.approx_math, name="selective_scan", cost=priced)
     outs = launched(x, dt, b, c, parameters, state, resets, *table)
     if not scan.entered:
         outs = (*outs[:2], None, *outs[2:])
@@ -605,14 +621,18 @@ def blocked_forward(x, dt, b, c, parameters, state, resets, scan: Scan, ranges=N
 
         lax.fori_loop(0, repaired, checked, None)
 
+    # Priced, its work counted from its emission, each program its channel's blocks (`Selective._split`).
+    priced = Stated(rows * channels * blocks) if scan.priced else None
     outs = mosaic.kernel(
         entry, out_type=out_type, grid=(rows, channels), grid_names=("rows", "channels"), warpgroups=1,
         interpret=interpret, family=scan.family.name,
         compiled=mosaic.compiler_params(approx_math=scan.approx_math, resident=scan.forward_resident),
-        name="selective_scan", scratch=forward_scratch(states, rates=scan.native_io))(
+        name="selective_scan", scratch=forward_scratch(states, rates=scan.native_io), cost=priced)(
             x, dt, b, c, parameters, state, resets, *((ranges,) if ranges is not None else ()))
     if not scan.native_io:
         return (*outs, None) if scan.entered else (*outs, None, None)
+    if scan.priced:
+        return tuple(outs) if scan.entered else (outs[0], outs[1], None, None)
     # The flagged channels walked again in place; an ordinary call's repair reads its flags alone.
     refs = tuple(jax.new_ref(v) for v in outs)
     mosaic.kernel(functools.partial(entry, repair=True), out_type=(), grid=(rows, channels // repaired),
@@ -1141,7 +1161,7 @@ def _exceptional_blocks(x, dt, a, b, c, skip, entering, positions):
 def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic.Family, chunk: int = CHUNK,
                    block: int = block_scan.THREADS, interpret: bool = False,
                    plan: tuple[int, int] | None = None, forked: Forked | None = None, blocked: bool = False,
-                   affine: bool = False):
+                   affine: bool = False, priced: bool = False):
     """`dew.nn.mixers.mamba.selective_scan` on the template: `x`, `dt` `[B, S, D]` (after the softplus),
     `A` `[D, N]`, `B`, `C` `[B, S, N]`, `D` `[D]`, `state` `[B, D, N]` or None, `starts` `[B, S]` or None.
     Returns `(y [B, S, D], final state [B, D, N])`, `y` in `x`'s dtype, the state in fp32 as it is held (a
@@ -1153,10 +1173,12 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
     its final in its slot at its last (`Documents`), the portable scan's arithmetic; its final state is the
     row's last. The split forward and the blocked backward read the channels leading, `[B, D, S]` as
     mamba_ssm's selective_scan_fn takes them, which the call lays them in (each transpose XLA fuses into the
-    pass producing or consuming it)."""
+    pass producing or consuming it). `priced` traces the forward a derivation prices (`Scan.priced`), its
+    primal alone (`_scan_primal`, the program its declared derivative's forward runs)."""
     # The backward's plan its caller derived (`Selective.derived`), else this device's, interpreted the
     # interpreted target's (`generation.interpreted_target`).
     target = generation.interpreted_target() if interpret else generation.gpu_target()
+    scanned = _scan_primal if priced else _scan
     positions, resident = plan or backward_plan(target, forked=forked is not None)
     rows, length, channels = x.shape
     states = A.shape[-1]
@@ -1182,12 +1204,12 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
         scan = Scan(rows, padded, channels, states, CHUNK, block, family, positions, resident, interpret,
                     packed=starts is not None, launch=report.launch_digest(),
                     owned=deterministic_ops_requested(), forward_resident=fwd_res, blocked=True,
-                    affine=affine, native_io=native_io)
+                    affine=affine, native_io=native_io, priced=priced)
         x, dt, b, c = laid(x), laid(dt), laid(B), laid(C)
         rates, skip = jnp.asarray(A, jnp.float32), jnp.asarray(D, jnp.float32)
         flags = ((_exceptional_blocks(x, dt, rates, b, c, skip, entering, forward_len),)
                  if affine and not native_io else ())
-        y, final = _scan(x, dt, rates, b, c, skip, entering, resets, scan, *flags)
+        y, final = scanned(x, dt, rates, b, c, skip, entering, resets, scan, *flags)
         return jnp.moveaxis(y[..., :length], -1, 1), jnp.swapaxes(final, 1, 2)
 
     if block_scan.THREADS * positions % chunk:
@@ -1218,9 +1240,9 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
                 else jnp.swapaxes(jnp.asarray(state, jnp.float32), 1, 2))
     scan = Scan(rows, padded, channels, states, chunk, block, family, positions, resident, interpret,
                 packed=starts is not None and forked is None, launch=report.launch_digest(),
-                owned=deterministic_ops_requested(), count=count, held=held)
-    y, final = _scan(pad(x), pad(dt), jnp.asarray(A, jnp.float32), pad(B), pad(C),
-                     jnp.asarray(D, jnp.float32), entering, resets, scan, *table)
+                owned=deterministic_ops_requested(), count=count, held=held, priced=priced)
+    y, final = scanned(pad(x), pad(dt), jnp.asarray(A, jnp.float32), pad(B), pad(C),
+                       jnp.asarray(D, jnp.float32), entering, resets, scan, *table)
     return y[:, :length], jnp.swapaxes(final, 1, 2)
 
 
@@ -1307,9 +1329,10 @@ _scan = derivatives.contracted("test_the_selective_scan_holds_its_orders")(
 
 
 def splits(dtype, target: targets.GpuTarget, *, forked: bool, training: bool) -> bool:
-    """Whether the call takes the split float2 forward over token blocks (`blocked_forward` under the fast
-    forms) and its blocked backward: an unforked bf16 call on the GPUs whose timing qualified it, Mamba-2.8B
-    at T2048 against mamba_ssm (REC-P0-M1-default-{gh200,a100}-6b9a913b): on a GH200 at one row forward
+    """Whether the call may take the split float2 forward over token blocks (`blocked_forward` under the fast
+    forms) and its blocked backward, which it takes where it prices below the channel walk
+    (`Selective._split`): an unforked bf16 forward on the GPUs whose timing qualified it, Mamba-2.8B at T2048
+    against mamba_ssm (REC-P0-M1-default-{gh200,a100}-6b9a913b): on a GH200 at one row forward
     0.1597 ms against 0.1805 and training 0.8852 against 0.9844 (the channel walk 0.4111 and 1.1377), at
     eight 1.1361 against 1.3915 and 7.8342 against 7.0938 (1.417 and 7.7908); on an A100 at one row
     0.3356 against 0.3753 and 1.9074 against 1.8037 (0.7439 and 2.3585), at eight 2.4182 against 2.9441
@@ -1394,7 +1417,7 @@ class Selective(base.Template[Tiles]):
         # A launch whose compile found a kernel spilling steps the plan that sets that kernel's registers: the
         # backward's. The forward's registers no tile sets (its chunk's loop is rolled, `UNROLLED`), so a
         # forward spill leaves no config.
-        split = self._split(ba, facts, training=self.pulled)
+        split = self._split(ba, facts, Tiles(chunk, *plans[0]), training=self.pulled)
         for positions, resident in plans:
             tiles = Tiles(chunk, positions, resident, blocked=split, affine=split)
             spilled = report.refused_at(self, ba, tiles, target)
@@ -1423,11 +1446,77 @@ class Selective(base.Template[Tiles]):
                                      for affine in (False, True)]
         return [tiles for tiles in (*stepped, *fewer, *chunks, *blocked) if tiles.resident >= 1]
 
+    def _split(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, walked: Tiles, *,
+               training: bool) -> bool:
+        """Whether the call takes the split float2 forward: where `splits` admits it and it prices below the
+        channel walk on `target` (`_forward_seconds`, the walk at its derived tiles `walked`). The walk's
+        programs are a row's blocks of channels, a token at a time, which underfill a GPU at few rows; the
+        split's are a row's every channel, its float2 work the larger, which outweighs a walk that fills the
+        GPU: an A100's Mamba-2.8B forward at B8/T2048 ran 3.56 ms split against 1.32 walked, 1.22x mamba_ssm's
+        2.92 (REC-selective-bisect-a100-8ebff737; split at every row, row 15760), at B1 split 0.34 against
+        0.74 (REC-P0-M1-default-a100-6b9a913b)."""
+        if not splits(ba.arguments["x"].dtype, target, forked=ba.arguments.get("forked") is not None,
+                      training=training):
+            return False
+        walk, split = (self._forward_seconds(ba, target, dataclasses.replace(walked, blocked=form,
+                                                                              affine=form))
+                       for form in (False, True))
+        assert walk is not None and split is not None, (
+            f"the selective forward's forms priced {walk} walked and {split} split on {target.generation}: "
+            "each launch states its walk (`Scan.priced`), so its emission counts it")
+        return split < walk
+
+    def _forward_seconds(self, ba: tokamax.BoundArguments, target: targets.GpuTarget,
+                         tiles: Tiles) -> float | None:
+        """The call's forward at `tiles` (the channel walk's, or the split's, `Tiles.blocked`) priced on
+        `target`: each launch by the work its emission counts at its residency (`cost.launch_seconds` over
+        `emission.launched_kernels`, traced for `target` as attention's `price_config` traces its launch), the
+        walk's the programs its shared memory holds (`_forward_held`), the split's its compile's
+        (`emission.resident_of`), and the passes XLA lays its operands and output by at the device's rates
+        (`_laid`). None where its emission counts a launch's work in none."""
+        from dew.nn.kernels.templates import bundles
+
+        arguments = ba.arguments
+        names = ("x", "dt", "A", "B", "C", "D", "state", "starts")
+        operands = [tuning.shapes(arguments.get(name)) for name in names]
+        family = bundles.of(target.generation, arguments["x"].dtype)
+        assert family is not None, f"no bundle of the template claims {target.generation} (`eligible`)"
+
+        def forward(*given):
+            return selective_scan(*given, family=family, chunk=tiles.chunk,
+                                  plan=(tiles.positions, tiles.resident), blocked=tiles.blocked,
+                                  affine=tiles.affine, priced=True)
+
+        with generation.assumed(target), report.launching(self, ba, tiles):
+            traced = jax.make_jaxpr(forward)(*operands)
+        if not (found := emission.launched_kernels(traced.jaxpr)):
+            return None
+        held = self._forward_held(ba, tiles.chunk, target)
+
+        def resident(kernel) -> int:
+            planned = emission.resident_of(kernel) if tiles.blocked else held
+            return emission.resident_at(kernel, planned, target)
+
+        launched = sum(cost.launch_seconds(counted.work, emission.launch_programs(kernel), target,
+                                           resident=resident(kernel), warps=counted.warps)
+                       for kernel, counted in found)
+        return launched + cost.seconds(self._laid(ba, blocked=tiles.blocked), target)
+
     @staticmethod
-    def _split(ba: tokamax.BoundArguments, target: targets.GpuTarget, *, training: bool) -> bool:
-        """`splits` of the bound call."""
-        return splits(ba.arguments["x"].dtype, target, forked=ba.arguments.get("forked") is not None,
-                      training=training)
+    def _laid(ba: tokamax.BoundArguments, *, blocked: bool) -> cost.Work:
+        """The passes XLA runs about the forward's launch (`selective_scan`), each a fusion writing an operand
+        the launch reads, or the call's output from the launch's, and reading its source once: the split's
+        `x`, `dt`, `B` and `C` laid channels leading and its output laid back; the walk's `B` and `C` widened
+        to fp32 (`STAGED`) as every thread reads them."""
+        arguments = ba.arguments
+        x, dt, b, c = (arguments[name] for name in ("x", "dt", "B", "C"))
+
+        def moved(t, written=None) -> int:
+            return math.prod(t.shape) * (jnp.dtype(t.dtype).itemsize + jnp.dtype(written or t.dtype).itemsize)
+
+        if blocked:
+            return cost.Work(device_bytes=moved(x) + moved(dt) + moved(b) + moved(c) + moved(x), kernels=5)
+        return cost.Work(device_bytes=moved(b, STAGED) + moved(c, STAGED), kernels=2)
 
     @staticmethod
     def _length(ba: tokamax.BoundArguments) -> int:

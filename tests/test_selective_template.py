@@ -956,6 +956,25 @@ def test_the_forward_chunk_hides_latency_as_its_family_does(generation_name):
     assert 2048 % tiles.chunk == 0, tiles
 
 
+@pytest.mark.parametrize('generation_name, rows, split', [('sm80', 1, True), ('sm80', 2, False),
+                                                          ('sm80', 8, False)])
+def test_the_forward_splits_its_tokens_where_it_prices_below_the_channel_walk(generation_name, rows, split):
+    """Mamba-2.8B's bf16 forward under the fast forms at 2,048 tokens takes the split float2 forward where its
+    price is below the channel walk's on the GPU's facts (`Selective._split`), as an A100 timed them: at one
+    row split 0.452 ms against the walk's 0.660, at two 0.860 against 0.659 and at eight 3.559 against 1.319
+    (REC-selective-split-a100-8ebff737). Split at every row, the A100's eight rows ran 1.22x mamba_ssm's
+    2.915 (row 15760)."""
+    target = generation.gpu_target(generation_name)
+    operands = (jax.ShapeDtypeStruct((rows, 2048, 5120), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
+        *(jax.ShapeDtypeStruct((rows, 2048, 16), jnp.bfloat16),) * 2,
+        jax.ShapeDtypeStruct((5120,), jnp.float32))
+    fast = dataclasses.replace(generation.numerics(), forms='fast')
+    with generation.assumed(target), generation.run_precision(fast):
+        tiles = selective.SELECTIVE.derived(selective.SELECTIVE.bind(*operands), target)
+    assert tiles.blocked == split, tiles
+
+
 @lowers('sm90')
 @pytest.mark.parametrize('packed', [False, True], ids=['one sequence', 'packed'])
 def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed, tmp_path):
