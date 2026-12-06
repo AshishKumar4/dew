@@ -89,21 +89,28 @@ class SharedPrograms:
 _SHARED = SharedPrograms()
 
 
-def _program_key(store: CompiledTruths, function, shapes: Sequence, entry: Mapping, compiled) -> tuple | None:
-    """What decides the executable a store compiles a held program (`Held`) to: its traced program's text
-    (every equation and every parameter, a kernel's own jaxpr, grid and compiler options, each static
-    argument a literal or a parameter of it), its constants' and inputs' types, its outputs' tree, the routes
-    and launches its trace took, its library call, the compile that makes it (`compiled`'s `shared_as`; a
-    truth's Dew's compile point), its own compiler options, the settings its lowering reads (x64, the default
-    matmul precision) and the store's target. None for a program held whole (`Whole`), never shared."""
-    if not isinstance(function, Held):
+def _program_key(store: CompiledTruths, function, shapes: Sequence, entry: Mapping, compiled,
+                 host: bool) -> tuple | None:
+    """What decides the executable a store compiles a held program (`Held`, or a truth's terms walk,
+    `_held_walk`) to: what it computes of its traced program (`shared_kind`), that program's text (every
+    equation and every parameter, a kernel's own jaxpr, grid and compiler options, each static argument a
+    literal or a parameter of it), its constants' and inputs' types, its outputs' tree, the routes and
+    launches its trace took, its library call, the compile that makes it (`compiled`'s `shared_as`; a truth's
+    Dew's compile point), its own compiler options, the settings its lowering reads (x64, the default matmul
+    precision), the store's target and the device it places its calls on (the host's CPU where `host`). None
+    for a program held whole (`Whole`), whose trace is its compile's alone: never shared."""
+    traced_ = getattr(function, "traced", None)
+    if traced_ is None or isinstance(function, Whole):
         return None
-    text = hashlib.sha256(str(function.traced.jaxpr).encode()).hexdigest()
-    return (text, tuple(str(shape) for shape in shapes), str(function.tree), repr(entry.get("routes")),
-            repr(entry.get("launches")), repr(entry.get("library_call")),
+    text = hashlib.sha256(str(traced_.jaxpr).encode()).hexdigest()
+    device = jax.devices("cpu")[0] if host else store.device()
+    return (getattr(function, "shared_kind", "program"), text, tuple(str(shape) for shape in shapes),
+            str(getattr(function, "tree", "")), repr(entry.get("routes")), repr(entry.get("launches")),
+            repr(entry.get("library_call")),
             getattr(compiled, "shared_as", None if compiled is None else repr(compiled)),
             repr(sorted((own_options(function) or {}).items())), jax.config.jax_enable_x64,
-            str(jax.config.jax_default_matmul_precision), repr(store.target))
+            str(jax.config.jax_default_matmul_precision), repr(store.target), device.platform,
+            device.device_kind, host)
 
 
 def shared_compile(store: CompiledTruths, label: str, programs: Mapping, held: Mapping, *,
@@ -121,7 +128,8 @@ def shared_compile(store: CompiledTruths, label: str, programs: Mapping, held: M
     if not _SHARED.registered:
         held_until_release(_SHARED)
         _SHARED.registered = True
-    keys = {name: _program_key(store, function, shapes, held.get(name, {}), compiled)
+    host = options.get("host", False)
+    keys = {name: _program_key(store, function, shapes, held.get(name, {}), compiled, host)
             for name, (function, shapes) in programs.items()}
     ready = {name: _SHARED.executables[key] for name, key in keys.items()
              if key is not None and key in _SHARED.executables}
@@ -537,6 +545,8 @@ def _held_walk(programs: dict, held: dict, fn, wide) -> None:
     def walked(*flat):
         return evaluated(closed.jaxpr, flat[:count], list(flat[count:]))[1]
 
+    # What `shared_compile` keys it by: its terms of that traced program.
+    walked.traced, walked.shared_kind = closed, f"terms {POWER.get()}"
     programs[name] = (walked, [*map(jax.typeof, closed.consts), *map(jax.typeof, jax.tree.leaves(wide))])
     held[name] = {"constants": [*map(np.asarray, closed.consts)]}
 

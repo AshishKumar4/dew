@@ -219,16 +219,28 @@ def _product_draw(seed):
             jnp.asarray(rng.standard_normal((8, 3)), jnp.float32))
 
 
+def _scaled_product(x, w, scale):
+    return (x @ w) * scale
+
+
+_SCALED = jax.jit(_scaled_product, static_argnames="scale")
+"""A product scaled by `jax.jit`'s static argument `scale`."""
+
+
 def test_sites_sharing_a_program_lower_it_once_and_each_runs_from_its_store(tmp_path, monkeypatch):
-    """Two check-1 sites whose arms and truth are one program each, each site its own functions (a family's
-    regimes sharing their arms at one shape), prepare into a store with the second lowering and compiling
-    nothing (`arm_store.shared_compile`): its programs are the first's executables, written as its own, and
-    each site runs green from its store. JAX keys a trace's lowering by its function, so the second lowered
-    every program again (a recurrence stability family's Mosaic kernels, 79 of its 427 prepare-seconds)."""
+    """Two check-1 sites whose arms, truth and terms are one program each, each site its own functions (a
+    family's regimes sharing their arms at one shape), prepare into a store with the second lowering and
+    compiling nothing (`arm_store.shared_compile`): its programs are the first's executables, written as its
+    own, and each site runs green from its store. JAX keys a trace's lowering by its function, so the second
+    lowered every program again (a recurrence stability family's Mosaic kernels, 79 of its 427
+    prepare-seconds)."""
+    import functools
+
     asked = _asked_to_compile(monkeypatch)
 
     def site(label: str):
-        assert_as_exact(lambda x, w: x @ w, without_ynn(lambda x, w: x @ w), _product_draw, label, seeds=8)
+        assert_as_exact(functools.partial(_SCALED, scale=2.0), functools.partial(_scaled_product, scale=2.0),
+                        _product_draw, label, seeds=8)
 
     with compiled_truths(tmp_path, prepare=True, stamp="shared"):
         site("a product, one regime")
@@ -251,14 +263,9 @@ def test_sites_whose_arms_differ_in_a_static_argument_keep_their_own_programs(tm
 
     asked = _asked_to_compile(monkeypatch)
 
-    def scaled(x, w, scale):
-        return (x @ w) * scale
-
-    jitted = jax.jit(scaled, static_argnames="scale")
-
     def site(scale: float):
-        reference = without_ynn(functools.partial(scaled, scale=scale))
-        assert_as_exact(functools.partial(jitted, scale=scale), reference, _product_draw,
+        reference = functools.partial(_scaled_product, scale=scale)
+        assert_as_exact(functools.partial(_SCALED, scale=scale), reference, _product_draw,
                         f"a product scaled by {scale}", seeds=8)
 
     with compiled_truths(tmp_path, prepare=True, stamp="static"):
