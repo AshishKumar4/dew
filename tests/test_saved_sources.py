@@ -905,6 +905,35 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its
     assert unlooped.model.loop is None and unlooped.export()
 
 
+def test_a_source_held_packed_takes_a_looped_model_in_its_place(tmp_path, monkeypatch):
+    """A saved decision run's backbone held as it serves (`Pretrained.packed`: its projections packed,
+    `qkv_proj`, `gate_up_proj`) takes a model looping its layers in its place (`with_model`, as a run that
+    states a loop on a saved run starts): the source is read as training reads it, the model's own tree
+    (`projections.unpacked`), so every parameter it held is the looped source's, each packed group's
+    members split back, and the loop's own θ drawn fresh beside them, where its packed groups, which the
+    looped model declares none of, refused it, as they refused the loaded model itself."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.interop import Pretrained
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    first = dataclasses.replace(decision(tmp_path, drawn=False), calibrate=False)
+    trained(first, tmp_path, "first", trainer={"checkpoint_final": True})
+    loaded = Pretrained.load(str(tmp_path / "runs" / "first"))
+    served = loaded.packed()
+    held = {"/".join(path) for path in flatten_dict(dict(served.variables["params"]))}
+    assert any("qkv_proj" in name or "gate_up_proj" in name for name in held), sorted(held)[:8]
+    assert served.with_model(served.model, key=0).variables.keys() == loaded.variables.keys()
+    loop = Loop(2, implicit=True, step_norm=False)
+    looped = served.with_model(served.model.with_loop(loop), key=0)
+    params, before = (flatten_dict(dict(source.variables["params"])) for source in (looped, loaded))
+    drawn = set(params) - set(before)
+    assert drawn and all("loop_theta" in "/".join(path) for path in drawn), sorted(drawn)[:8]
+    for path, leaf in before.items():
+        np.testing.assert_array_equal(np.asarray(params[path]), np.asarray(leaf), err_msg="/".join(path))
+
+
 @pytest.mark.shared_setup("native_release_run")
 def test_a_run_exported_to_a_store_is_refused_before_anything_is_written(native_release_run, tmp_path,
                                                                         monkeypatch):
