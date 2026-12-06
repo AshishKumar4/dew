@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 import test_multiprocess as single
-from process_support import output, relayed, report_of, spawn, terminate, worker_env
+from process_support import output, pool_reports, relayed, spawn, terminate, worker_env
 
 test_a_real_token_budget_agrees_across_processes_after_logging_ticks = (
     single.test_a_real_token_budget_agrees_across_processes_after_logging_ticks)
@@ -153,9 +153,8 @@ def gang_pool(mode, directory: Path, processes: int, *, timeout=600, start=spawn
                             **flags) for index, out in outs.items()}
     mine: dict = {}
     try:
-        pool = list(running.values())
-        mine = {"reports": {str(index): report_of(running[index], out, timeout=timeout, pool=pool)
-                            for index, out in outs.items()}}
+        reports = pool_reports(list(running.values()), list(outs.values()), timeout)
+        mine = {"reports": {str(index): report for index, report in zip(outs, reports, strict=True)}}
     except BaseException as failure:
         mine = {"failed": f"rank {RANK}: {failure}"}
         raise

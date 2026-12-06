@@ -36,13 +36,22 @@ SHARDED_SEEDS = 8
 
 
 def training_draw(length: int, parts, dtype, seed: int):
-    """A training shape's draw of two rows by seed: the projection, the taps and the pieces' cotangents
-    (`operands`, `cotangents`), on the host, so the gate widens them there for the truth (`row_truth`) and
-    the arms take them to the device each call. Two rows: a row's tokens are the distances' terms, and the
-    0.8b's eight held 28 GiB of an H100 at the float64 truth."""
+    """A training shape's draw of two rows by seed: the projection, the taps and the pieces' cotangents, on
+    the host, so the gate widens them there for the truth (`row_truth`) and the arms take them to the device
+    each call. Two rows: a row's tokens are the distances' terms, and the 0.8b's eight held 28 GiB of an H100
+    at the float64 truth. Drawn by JAX's generator, which `jax.eval_shape` traces without drawing: a GPU
+    tier's dry prepare learns each staged draw's shapes so (`arm_store._first_draws`), where NumPy's drew
+    every seed's model-width rows in full, 394 of the short conv matrix's 406 prepare CPU-s
+    (train-20261205T174150Z; sampled, REC-gpuprep-profile-753200ed)."""
+    channels = sum(width for width, _ in parts)
     with jax.default_device(jax.devices("cpu")[0]):
-        x, weights, _, _ = operands(2, length, parts, dtype=dtype, seed=[1724, seed])
-        return jax.device_get((x, weights, cotangents(x, parts, dtype, seed=[1725, seed])))
+        x_key, taps_key, *piece_keys = jax.random.split(jax.random.fold_in(jax.random.key(1724), seed),
+                                                        2 + len(parts))
+        x = jax.random.normal(x_key, (2, length, channels), jnp.float32).astype(dtype)
+        weights = jax.random.normal(taps_key, (channels, 4), jnp.float32) * 0.5
+        grads = tuple(jax.random.normal(key, (2, length, width), jnp.float32).astype(dtype)
+                      for key, (width, _) in zip(piece_keys, parts, strict=True))
+        return x, weights, grads
 
 
 def operands(batch, length, parts, *, taps=4, dtype=jnp.bfloat16, bias=False, valid=False, seed=0):

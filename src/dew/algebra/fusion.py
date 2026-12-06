@@ -58,6 +58,7 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._facts import Held
+from dew.algebra import forms
 from dew.nn import derivative_kinds
 from dew.nn.kernels import generation
 from dew.nn.nested import nested
@@ -673,24 +674,9 @@ def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
 
 
 def _shapes(variables: Sequence[jcore.Var]) -> list[jax.ShapeDtypeStruct]:
-    """Each of `variables` as its type (each a region's value, an array's, `typed`)."""
-    return [typed(var.aval) for var in variables if isinstance(var.aval, ShapedArray)]
-
-
-def typed(aval: ShapedArray, *, weak: bool = False) -> jax.ShapeDtypeStruct:
-    """`aval` as a type a trace takes: its shape and dtype (its weak type with `weak`), and inside a manual
-    mesh's body, its variance checked or not, its sharding, its manual axis type (the axes it varies over, a
-    reduced or unreduced placement, an outer checked map's an unchecked one inherits) and its weak type, as
-    the body holds them, so a region's call or a window's form traced over them binds its inputs as the
-    body does (row 6578: binders typed the same on every device beside the body's varying values, which JAX's
-    check of the body refused). Outside one, its sharding is not kept: on a mesh with an Explicit axis a
-    product region's replay over sharded operands contracts over the sharded axis with no output sharding,
-    which JAX refuses (a JEPA step on an explicit data axis, row 10691), so a region traced there makes
-    replicated values, fails `_traced`'s type gate and is reported unwritten (`_unwritten`)."""
-    if not jax.sharding.get_abstract_mesh().manual_axes:
-        return jax.ShapeDtypeStruct(aval.shape, aval.dtype, weak_type=weak and aval.weak_type)
-    return jax.ShapeDtypeStruct(aval.shape, aval.dtype, weak_type=aval.weak_type, sharding=aval.sharding,
-                                manual_axis_type=aval.mat)
+    """Each of `variables` as its type (each a region's value, an array's, `forms.typed`), unplaced outside a
+    manual mesh: the fusion's proof replays its product regions over unplaced operands."""
+    return [forms.typed(var, placed=False) for var in variables if isinstance(var.aval, ShapedArray)]
 
 
 class RegionDecision(NamedTuple):

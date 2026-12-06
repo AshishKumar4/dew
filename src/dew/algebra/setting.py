@@ -34,11 +34,13 @@ def context() -> tuple:
     values on or off, and under each of JAX's promotion modes (rank and dtype): what a
     declaration's trace may read of JAX's numerics, not the device a trace is assumed for (its capacity
     priced apart, `cost.pricing_key`).
-    The extractor oracle may be on or off (`Passes.checked`), and the pass may leave out a registered set
-    of rules (`Passes.without`, a receipt's arm, which shares no derivation or recognition with another arm).
+    The extractor oracle may be on or off (`Passes.checked`), its solves and an exact extraction's under its
+    options (`Passes.oracle`, the solver's versions fixed in a process), and the pass may leave out a
+    registered set of rules (`Passes.without`, a receipt's arm, which shares no derivation or recognition
+    with another arm).
     Identity-keyed collections (`dew._cache.KERNEL_ROUTES`, `KERNEL_SEEN`) are not part of this key:
     they are new in each lowering, which would derive again and grow the cache without end."""
     return (jax.sharding.get_abstract_mesh(), cost.pricing_key(target()), generation.numerics(),
             jax.config.jax_default_matmul_precision, jax.config.jax_enable_x64,
             jax.config.jax_numpy_rank_promotion, jax.config.jax_numpy_dtype_promotion, ALGEBRA.value.checked,
-            ALGEBRA.value.without, ALGEBRA.value.dev)
+            ALGEBRA.value.oracle, ALGEBRA.value.without, ALGEBRA.value.dev)

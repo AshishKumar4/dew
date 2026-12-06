@@ -89,7 +89,6 @@ from dew.data.dataset import (
     Records,
     Stage as RampStage,
     StepPhases,
-    phase_stages,
 )
 from dew.data.epochs import epoch_records, held_records, order_records, tail
 from dew.data.explained import Chooser, TrainingRead
@@ -196,6 +195,7 @@ from dew.data.sources.base import (
     stream_manifest,
     tokenizer_contract,
 )
+from dew.data.staging import PhaseStaging, phase_stages
 from dew.data.steps.generic import Coordinated
 from dew.data.storage import Mirrored
 
@@ -1677,23 +1677,25 @@ def _compile_phases(
     stages = () if tokens or per_share else phase_stages(
         batches, (0, *(end for _, end in staged[:-1] if end is not None)))
     # A read of phases each on its own stream states its own (`StepPhases.stages`).
+    changed = _changed(batches, [loaded for loaded, _ in built])
 
     def training(partition: DataPartition) -> Iterator[Batch]:
-        if not tokens:
-            _updates_aligned(source.ends, partition.window)
+        # Refused before its first batch where a phase begins inside an update (`PhaseStaging.aligned`).
+        staging = None if tokens else PhaseStaging.of(
+            batches, source.ends, changed, window=partition.window, one_order=not per_share)
         if per_share:
             readers = [functools.partial(loaded.train, partition) for loaded, _ in built]
             stated = [functools.partial(_read_stated, loaded, partition) for loaded, _ in built]
             return StepPhases(readers, [None] * len(source.ends) if tokens else source.ends, batches=batches,
                               stated=stated,
                               opened=lambda index: counted(built[index][0]) and None, shared=shared,
-                              tokens=source.ends if tokens else None)
+                              tokens=source.ends if tokens else None, staging=staging)
 
         def global_reader(index: int, ends: tuple[int, ...]) -> GlobalReader:
             return _global_reader(opened(index, ends), partition)
 
         phases = [(functools.partial(global_reader, index), end) for index, (_, end) in enumerate(built)]
-        return PhasedStream(phases, loading.stop_seconds, batches=batches, stages=stages,
+        return PhasedStream(phases, loading.stop_seconds, batches=batches, staging=staging,
                             tokens=source.ends if tokens else None, steps=None if tokens else source.ends,
                             order_records=lambda ends: opened(len(built) - 1, ends).order_records)
 
@@ -1812,24 +1814,20 @@ def _own_streams(source: Phases, first: _Staged, shared: Sequence[Mapping[str, s
     return staged
 
 
+def _changed(batches: Sequence[int], loaders: Sequence[Loader]) -> tuple[bool, ...]:
+    """Whether each phase's batch or device steps (`loaders`' own) differ from the one before's, the first's
+    True: where an earlier Dew began a stage of a read in one global order (`PhaseStaging.earlier`)."""
+    devices = [DeviceStep.identity_of(loader.device) for loader in loaders]
+    return (True, *(batches[index] != batches[index - 1] or devices[index] != devices[index - 1]
+                    for index in range(1, len(loaders))))
+
+
 def _stamped(staged: _Staged, members: Mapping[str, str]) -> _Staged:
     """`staged`, a phase on its own stream, its mix stamping each draw of the members it shares with other
     phases (`members`, `_Build.stamped`)."""
     if not members:
         return staged
     return dataclasses.replace(staged, build=dataclasses.replace(staged.build, stamped=frozenset(members)))
-
-
-def _updates_aligned(ends: Sequence[int | None], window: int = 1) -> None:
-    """Refuse phases on the step clock where one begins inside an update of `window` steps
-    (`DataPartition.window`, the run's accumulation): every phase begins a stage (`phase_stages`), and an
-    update pools one phase's microbatches, of its batch and layout, through its program, so the run would
-    drop the part of the update read in the phase before it (`Trainer._staged`)."""
-    for index, until in enumerate(ends[:-1]):
-        if until is not None and until % window:
-            raise ValueError(f"phase {index + 1} begins at step {until}, inside an update of {window} "
-                             f"steps (accumulation {window}): an update pools one phase's microbatches, so "
-                             f"end phase {index} at a multiple of {window} steps")
 
 
 def _skipping(staged: _Staged, consumed: Mapping[str, _Trained], pipeline: Pipeline, key: _OrderKeys

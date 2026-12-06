@@ -236,11 +236,13 @@ def test_a_pools_rollout_drawing_further_on_the_examples_clock_ends_at_its_bound
 
 
 @pytest.mark.distributed
-@pytest.mark.parametrize("deal", ["order", "records", "shards"])
+@pytest.mark.parametrize("deal", ["order", "shards"])
 def test_a_pool_bounded_in_examples_trains_its_bound_once_however_its_read_deals_it(tmp_path, deal):
-    """Two processes bounded to CLOCKED examples of ten records, read in one global order, as records each
-    share reads its own of (an objective making one to three rows of each), or as physical shards of 3,
-    3, 3 and 1 rows each share reads its own, where a pool once refused a bound in examples (row 2538).
+    """Two processes bounded to CLOCKED examples of ten records, read in one global order, or as physical
+    shards of 3, 3, 3 and 1 rows each share reads its own (records each share reads its own of, an
+    objective making one to three rows of each: the run that never paused of
+    `test_a_pool_paused_inside_its_uneven_tail_resumes_to_the_run_that_never_paused`), where a pool once
+    refused a bound in examples (row 2538).
     Dealt, the shares run out at steps apart, each reading on with a batch of the pool's emptied until
     both have, on the examples clock; in one order, the pool plans its steps as one process of two devices
     does and trains its batches, to its parameters. Either way it trains its bound once
@@ -269,9 +271,11 @@ def test_a_pool_paused_inside_its_uneven_tail_resumes_to_the_run_that_never_paus
     """A pool on the examples clock, its shares dealt records of their own, paused at 90% of its examples,
     where one share's stream ends steps before the other's, and resumed: a share that ran out reads none
     from its first read on, and steps with a batch of the pool's emptied, so the resumed run trains its
-    bound once (`assert_trained_once`), to the parameters of the run that never paused, bit for bit."""
+    bound once (`assert_trained_once`), to the parameters of the run that never paused, bit for bit, which
+    trains its bound once too, its shares dealt records each reads its own of."""
     paused, whole = run_pools(clocked(tmp_path / "paused", 2, deal="records", pause=0.9),
                               clocked(tmp_path / "whole", 2, deal="records"))
+    assert_trained_once(whole)
     assert_trained_once(paused)
     assert [report["step"] for report in paused] == [report["step"] for report in whole]
     assert paused[0]["counts"] == whole[0]["counts"]
@@ -1254,8 +1258,25 @@ def whole_run(tmp_path_factory):
     return {**report, "params": dumped_params(out)}
 
 
+@pytest.fixture(scope="module")
+def killed_run(tmp_path_factory) -> Path:
+    """The run directory of a run killed after five steps, three of them committed: the preemption both
+    resumes start from, each from a copy of it."""
+    directory = tmp_path_factory.mktemp("killed-run")
+    run_dir = directory / "run"
+    blocked = channel(directory / "blocked")
+    killed = spawn("fit", directory / "killed.json",
+                   **fit_flags(run_dir, block_after=BLOCK_AFTER, notify=blocked))
+    [handed] = told([(killed, blocked)])
+    assert killed.returncode == -signal.SIGKILL, "the run was not preempted"
+    assert handed == BLOCK_AFTER, "the run did not get past its checkpoint"
+    assert committed_steps(worker.checkpoint_dir(run_dir, "preempt")) == [SAVE_EVERY], \
+        "the kill was not mid-epoch"
+    return run_dir
+
+
 @pytest.mark.slow
-def test_a_killed_run_resumes_on_the_batch_after_its_checkpoint(tmp_path, whole_run):
+def test_a_killed_run_resumes_on_the_batch_after_its_checkpoint(tmp_path, whole_run, killed_run):
     """A preempted run redoes the work it never checkpointed, and no more.
 
     The killed process trained five steps and had committed three, so the
@@ -1264,16 +1285,7 @@ def test_a_killed_run_resumes_on_the_batch_after_its_checkpoint(tmp_path, whole_
     the parameters of the run nobody killed, bit for bit.
     """
     run_dir = tmp_path / "run"
-    checkpoints = worker.checkpoint_dir(run_dir, "preempt")
-    blocked = channel(tmp_path / "blocked")
-    killed = spawn("fit", tmp_path / "killed.json",
-                   **fit_flags(run_dir, block_after=BLOCK_AFTER, notify=blocked))
-    [handed] = told([(killed, blocked)])
-
-    assert killed.returncode == -signal.SIGKILL, "the run was not preempted"
-    assert handed == BLOCK_AFTER, "the run did not get past its checkpoint"
-    assert committed_steps(checkpoints) == [SAVE_EVERY], "the kill was not mid-epoch"
-
+    shutil.copytree(killed_run, run_dir)
     resumed = run_worker("fit", tmp_path / "resumed.json", **fit_flags(run_dir))
     position = resumed["restored_dataset_state"]
     assert position is not None, "the checkpoint carries no position for the data pipeline"
@@ -1291,20 +1303,14 @@ def test_a_killed_run_resumes_on_the_batch_after_its_checkpoint(tmp_path, whole_
 
 
 @pytest.mark.slow
-def test_two_preemptions_in_one_epoch_still_land_where_the_whole_run_did(tmp_path, whole_run):
+def test_two_preemptions_in_one_epoch_still_land_where_the_whole_run_did(tmp_path, whole_run, killed_run):
     """Resuming a resume has to work: a rerun into the run's own directory
     continues from the last step that landed, so two kills and two resumes
     still end where the run nobody killed ended.
     """
     run_dir = tmp_path / "run"
+    shutil.copytree(killed_run, run_dir)
     checkpoints = worker.checkpoint_dir(run_dir, "preempt")
-
-    blocked = channel(tmp_path / "blocked-first")
-    first = spawn("fit", tmp_path / "first.json",
-                  **fit_flags(run_dir, block_after=BLOCK_AFTER, notify=blocked))
-    told([(first, blocked)])
-    assert first.returncode == -signal.SIGKILL
-    assert committed(checkpoints, SAVE_EVERY).exists()
 
     # The second window: three more steps, a checkpoint at six, killed again.
     blocked = channel(tmp_path / "blocked-second")
@@ -1343,17 +1349,15 @@ def local_committed(directory: Path, process: int, step: int) -> Path:
     return committed(directory / "local" / f"process{process}", step)
 
 
-@pytest.fixture(scope="module")
-def killed_local_pool(tmp_path_factory):
-    """The killed pool run: two processes, both SIGKILLed once every process
-    has committed local step eight, with persistent steps three and six."""
-    directory = tmp_path_factory.mktemp("killed-local")
+def killed_pool(directory: Path, **flags) -> Path:
+    """`directory`'s killed pool run (`local_flags`, with `flags`): two processes, both SIGKILLed once every
+    process has committed local step eight, with persistent steps three and six."""
     channels = [channel(directory / f"blocked{index}") for index in range(2)]
     coordinator = f"127.0.0.1:{coordinator_port()}"
     (directory / "killed").mkdir()
     pool = [spawn("fit", directory / "killed" / f"process{index}.json", processes=2,
                   process_id=index, coordinator=coordinator,
-                  **local_flags(directory, block_after=LOCAL_KILL_AFTER, notify=path))
+                  **local_flags(directory, block_after=LOCAL_KILL_AFTER, notify=path, **flags))
             for index, path in enumerate(channels)]
     handed = told(list(zip(pool, channels, strict=True)))
     assert all(process.returncode == -signal.SIGKILL for process in pool)
@@ -1362,6 +1366,20 @@ def killed_local_pool(tmp_path_factory):
     assert all(local_committed(directory, index, LOCAL_KILL_AFTER).exists() for index in range(2))
     assert committed(worker.checkpoint_dir(directory / "run", "local"), 2 * SAVE_EVERY).exists()
     return directory
+
+
+@pytest.fixture(scope="module")
+def killed_local_pool(tmp_path_factory):
+    """The killed pool run (`killed_pool`), fsdp within each process and data across them."""
+    return killed_pool(tmp_path_factory.mktemp("killed-local"))
+
+
+@pytest.fixture(scope="module")
+def whole_local_pool(tmp_path_factory):
+    """The run of `killed_local_pool` nobody killed: where its processes' reports and parameters are, and
+    the reports, which each resume of the killed run lands on."""
+    out = tmp_path_factory.mktemp("whole-local")
+    return out / "out", run_pool("fit", out / "out", 2, **local_flags(out))
 
 
 def persistent_bytes(checkpoints: Path) -> dict[str, bytes]:
@@ -1427,7 +1445,8 @@ def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
 
 
 @pytest.mark.distributed
-def test_a_killed_pool_resumes_from_the_newer_local_checkpoint(tmp_path, killed_local_pool):
+def test_a_killed_pool_resumes_from_the_newer_local_checkpoint(tmp_path, killed_local_pool,
+                                                                whole_local_pool):
     """The resume reads local step eight on every process, not persistent
     step six, opens on the ninth batch, leaves the persistent checkpoints
     byte for byte as they were, and lands on the parameters of the run
@@ -1437,8 +1456,8 @@ def test_a_killed_pool_resumes_from_the_newer_local_checkpoint(tmp_path, killed_
     persistent = worker.checkpoint_dir(directory / "run", "local")
     assert committed_steps(persistent) == [SAVE_EVERY, 2 * SAVE_EVERY]
     before = persistent_bytes(persistent)
-    whole, resumed = run_pools(("fit", tmp_path / "whole", 2, local_flags(tmp_path / "whole-run")),
-                               ("fit", tmp_path / "resumed", 2, local_flags(directory)))
+    out, whole = whole_local_pool
+    resumed = run_pool("fit", tmp_path / "resumed", 2, **local_flags(directory))
 
     for index, report in enumerate(resumed):
         assert report["restored_step"] == LOCAL_KILL_AFTER
@@ -1454,7 +1473,7 @@ def test_a_killed_pool_resumes_from_the_newer_local_checkpoint(tmp_path, killed_
         assert report["step"] == STEPS
         assert report["dataset_state"] == whole[index]["dataset_state"]
         assert_identical_parameters(dumped_params(tmp_path / "resumed" / f"process{index}.json"),
-                                    dumped_params(tmp_path / "whole" / f"process{index}.json"))
+                                    dumped_params(out / f"process{index}.json"))
     # The resume added its final step and touched nothing that was there.
     after = persistent_bytes(persistent)
     assert committed_steps(persistent) == [SAVE_EVERY, 2 * SAVE_EVERY, STEPS]
@@ -1462,7 +1481,8 @@ def test_a_killed_pool_resumes_from_the_newer_local_checkpoint(tmp_path, killed_
 
 
 @pytest.mark.distributed
-def test_a_process_that_lost_its_local_copy_recovers_it_from_a_replica(tmp_path, killed_local_pool):
+def test_a_process_that_lost_its_local_copy_recovers_it_from_a_replica(tmp_path, killed_local_pool,
+                                                                       whole_local_pool):
     """Process 1's local directory is gone, as a replaced host's is. Its shards each have a copy on
     process 0 (the data axis runs across the two processes, fsdp within each), so the pool still
     resumes from local step eight, not persistent step six: process 0 from its own disk, process 1
@@ -1471,8 +1491,8 @@ def test_a_process_that_lost_its_local_copy_recovers_it_from_a_replica(tmp_path,
     directory = tmp_path / "lost"
     shutil.copytree(killed_local_pool, directory)
     shutil.rmtree(directory / "local" / "process1")
-    whole, resumed = run_pools(("fit", tmp_path / "whole", 2, local_flags(tmp_path / "whole-run")),
-                               ("fit", tmp_path / "resumed", 2, local_flags(directory)))
+    out, whole = whole_local_pool
+    resumed = run_pool("fit", tmp_path / "resumed", 2, **local_flags(directory))
 
     assert [report["restored_step"] for report in resumed] == [LOCAL_KILL_AFTER] * 2
     assert resumed[0]["restored_from"] == str(directory / "local" / "process0")
@@ -1482,27 +1502,14 @@ def test_a_process_that_lost_its_local_copy_recovers_it_from_a_replica(tmp_path,
         assert report["step"] == STEPS
         assert report["dataset_state"] == whole[index]["dataset_state"]
         assert_identical_parameters(dumped_params(tmp_path / "resumed" / f"process{index}.json"),
-                                    dumped_params(tmp_path / "whole" / f"process{index}.json"))
+                                    dumped_params(out / f"process{index}.json"))
 
 
 @pytest.fixture(scope="module")
 def killed_split_pool(tmp_path_factory):
-    """The killed pool run of `killed_local_pool` with fsdp over every device of the pool, so each
-    process holds half of each sharded variable, and its local step half the state, of which the other
-    holds no copy."""
-    directory = tmp_path_factory.mktemp("killed-split")
-    channels = [channel(directory / f"blocked{index}") for index in range(2)]
-    coordinator = f"127.0.0.1:{coordinator_port()}"
-    (directory / "killed").mkdir()
-    pool = [spawn("fit", directory / "killed" / f"process{index}.json", processes=2,
-                  process_id=index, coordinator=coordinator,
-                  **local_flags(directory, fsdp_size=MESH_DEVICES, block_after=LOCAL_KILL_AFTER, notify=path))
-            for index, path in enumerate(channels)]
-    handed = told(list(zip(pool, channels, strict=True)))
-    assert all(process.returncode == -signal.SIGKILL for process in pool)
-    assert handed == [LOCAL_KILL_AFTER] * 2
-    assert all(local_committed(directory, index, LOCAL_KILL_AFTER).exists() for index in range(2))
-    return directory
+    """The killed pool run (`killed_pool`) with fsdp over every device of the pool, so each process holds
+    half of each sharded variable, and its local step half the state, of which the other holds no copy."""
+    return killed_pool(tmp_path_factory.mktemp("killed-split"), fsdp_size=MESH_DEVICES)
 
 
 @pytest.mark.distributed

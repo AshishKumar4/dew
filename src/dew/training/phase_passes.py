@@ -72,13 +72,6 @@ def phase_of(batch: Batch) -> int:
     return batch[PHASE].index if PHASE in batch else 0
 
 
-def device_identity(steps: Sequence[DeviceStep]) -> tuple[int, ...]:
-    """What tells a phase's device steps apart (`PhasePasses.devices`), the one rule every program keyed by
-    them reads (a trace's, `dew.training.compiler`): each step's object, as a program that runs them is kept
-    by (`Objective.program`'s `holds`), since a step is compared by no value of its own."""
-    return tuple(map(id, steps))
-
-
 def _horizons[L, E](objective: Objective[L, E]) -> tuple[int | None, ...]:
     """The final passes each of `objective`'s modules (`program_key`) trains through
     (`Loop.backprop_steps`), None for one that loops through every pass or loops not at all."""
@@ -237,7 +230,9 @@ class PhasePasses[L, E]:
         """Takes the device steps of each phase of a run's data (`Loader.each_device`), the one set where
         every phase's are the same objects (`devices`), each phase's first phase that runs its objects
         (`firsts`), and the first phase's as the step's until a batch says its own (`at`)."""
-        held = [device_identity(steps) for steps in phased]
+        from dew.data.pipeline import DeviceStep
+
+        held = [DeviceStep.identity_of(steps) for steps in phased]
         firsts = tuple(held.index(identity) for identity in held)
         self.devices, self.firsts = (tuple(phased[:1]), (0,)) if not any(firsts) else (tuple(phased), firsts)
         self.device, self.first = self.devices[0], 0

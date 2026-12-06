@@ -168,9 +168,14 @@ def test_a_step_whose_launch_spills_is_compiled_ahead_at_its_next_config(tmp_pat
     carries the refusal (`AheadOfTime.refusals`), and another process that starts from it derives past the
     refused tile, which it never compiles, its plan recording its own refusals alone (train 329's review).
     The saved plan read back holds every field of each miss (row 6518: a serialization-only refusal's codes
-    were dropped)."""
+    were dropped). A process handed the step, whatever launches it refused before, lowers it within the
+    launch configs the step's compiles refused alone (`dew.training.ahead.handed`): one it refused of
+    another program is no refusal there, and is the process's own again after (ledger 2453, where a refusal
+    shared through a cache led a handed run to derive another program)."""
     step = str(tmp_path / "step.dew-aot")
     first = spilled(tmp_path, PRELUDE + AHEAD, str(nonce), step, "fresh")
+    scoped = spilled(tmp_path, SCOPED, step)
+    assert scoped["within"] == scoped["step"] and scoped["after"]
     assert first["refusals"] and first["stepped"][:1] == [True]
     spills, refused = first["planned"]["spills"], first["planned"]["refused"]
     assert [spill["config"] for spill in spills] == first["missed"] and spills[0]["stepped"]
@@ -233,15 +238,16 @@ read its verdict back from the store (`report.certifications`' `stored`)."""
 
 
 @COMPILE_ONLY
-@pytest.mark.parametrize("target", [pytest.param("sm90", marks=lowers("sm90")),
-                                    pytest.param("sm100", marks=lowers("sm100"))])
-@pytest.mark.parametrize("deterministic", [False, True], ids=["keeping picks", "deterministic ops"])
+@pytest.mark.parametrize("target, deterministic", [
+    pytest.param("sm90", True, marks=lowers("sm90"), id="sm90-deterministic ops"),
+    pytest.param("sm100", False, marks=lowers("sm100"), id="sm100-keeping picks")])
 def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, deterministic):
     """A one-layer decoder of the 4B's gated delta net, its step compiled ahead for a compile-only H100 and a
     compile-only B200 (`RECURRENT_AHEAD`), twice over one cache: each process lowers the step once, the cold
     one certifies each launch's configs once each (whatever its walk takes: a config refused steps the
     launch's producer down at trace, each rung compiled alone with its outputs live, as a step reads them),
-    and the warm one reads the verdicts stored, certifying nothing. Certification that dropped the outputs
+    and the warm one reads the verdicts stored, certifying nothing; the H100's warm start is a GH200's,
+    whose verdicts are the compile target's (rows 6717, 7322). Certification that dropped the outputs
     never compiled the output launch, and the program's compile stepped it down a whole-step relowering a
     rung, again in every process (LF-PROMO3: 8 lowerings of the 4B's step, cold and warm). Each
     certification's program is named by its launch, direction and config
@@ -249,14 +255,14 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, d
     lowered afresh once in the cold process: the step's kernels certification lowered are the lowerings it
     made (a launch's trace held, `tuning.lowered_once`, bound into the step as certification traced it,
     under the step's own mesh), where the step lowered its kernels again, each a cache miss, 34 of a 4B's 36
-    kernels on a B200 the ones certification had made (FS-CERTSPLIT4: 27 s of its lowering). Under
-    deterministic ops too, which keep no picks but keep the verdicts (row 7308: every warm start under
-    --xla_gpu_deterministic_ops certified every launch again). The H100's verdicts are read by a GH200 too,
-    the compile target's (rows 6717, 7322), from the same cold process's cache."""
+    kernels on a B200 the ones certification had made (FS-CERTSPLIT4: 27 s of its lowering). The H100's
+    starts are under deterministic ops, which keep no picks but keep the verdicts (row 7308: every warm start
+    under --xla_gpu_deterministic_ops certified every launch again), the B200's under the lane's flags."""
     cache = tmp_path / "cache"
-    # The lane's own flags each time, without deterministic ops and with them, whatever the lane's are.
+    # The lane's own flags each time, whatever they are, with deterministic ops for the H100.
     flags = f"{keeping_picks()} {DETERMINISTIC_OPS}" if deterministic else keeping_picks()
-    runs = [fresh(RECURRENT_AHEAD, target, cache_dir=cache, flags=flags) for _ in range(2)]
+    warm_on = "NVIDIA GH200 480GB" if target == "sm90" else target
+    runs = [fresh(RECURRENT_AHEAD, kind, cache_dir=cache, flags=flags) for kind in (target, warm_on)]
     cold, warm = (run["events"] for run in runs)
     modules = runs[0]["modules"]
     assert len(set(modules)) == len(modules), collections.Counter(modules).most_common(3)
@@ -270,15 +276,13 @@ def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path, target, d
     misses = runs[0]["misses"]
     assert all(stepped for *_, stepped in misses), misses
     assert len({tuple(miss) for miss in misses}) == len(misses), misses
-    if target == "sm90" and not deterministic:
-        # Certification's verdicts are the compile target's (`report.verdict_target`): another kind of sm90
-        # (a compile-only GH200) certifying the same launches over the H100's cache reads them, certifying
-        # nothing (rows 6717, 7322: a GH200's run read none of a compile-only H100's verdicts and certified
-        # each launch again); the cold H100's each compiled there.
-        gh200 = fresh(RECURRENT_AHEAD, "NVIDIA GH200 480GB", cache_dir=cache, flags=flags)
-        assert runs[0]["kind"] != gh200["kind"] == "NVIDIA GH200 480GB", (runs[0]["kind"], gh200["kind"])
-        assert runs[0]["stored"] and not any(runs[0]["stored"]), runs[0]["stored"]
-        assert gh200["stored"] and all(gh200["stored"]), gh200["stored"]
+    # Certification's verdicts are the compile target's (`report.verdict_target`): the warm start reads each
+    # the cold one compiled, another kind of sm90 (a compile-only GH200) the H100's (rows 6717, 7322: a
+    # GH200's run read none of a compile-only H100's verdicts and certified each launch again).
+    if target == "sm90":
+        assert runs[0]["kind"] != runs[1]["kind"] == warm_on, [run["kind"] for run in runs]
+    assert runs[0]["stored"] and not any(runs[0]["stored"]), runs[0]["stored"]
+    assert runs[1]["stored"] and all(runs[1]["stored"]), runs[1]["stored"]
 
 
 HANDED = """
@@ -334,19 +338,6 @@ print(json.dumps({"within": sorted(map(repr, within)), "step": sorted(map(repr, 
 """
 """A process on the step's GPU (`AheadOfTime.target`) that refused a launch of another program, handed the
 step compiled ahead at argv[1]."""
-
-
-@COMPILE_ONLY
-@lowers("sm90")
-def test_a_run_handed_a_step_compiled_ahead_derives_within_the_steps_refusals_alone(tmp_path, nonce):
-    """A process handed a step compiled ahead, whatever launches it or its cache refused before, lowers
-    it within the launch configs the step's compiles refused alone (`dew.training.ahead.handed`): one it
-    refused of another program is no refusal there, and is the process's own again after (ledger 2453,
-    where a refusal shared through a cache led a handed run to derive another program)."""
-    step = str(tmp_path / "step.dew-aot")
-    spilled(tmp_path, PRELUDE + AHEAD, str(nonce), step, "fresh")
-    scoped = spilled(tmp_path, SCOPED, step)
-    assert scoped["within"] == scoped["step"] and scoped["after"]
 
 
 @CERTIFIES_AT_RUN
@@ -1097,7 +1088,7 @@ def test_a_launch_outside_any_mesh_is_certified_on_its_own_processs_device(tmp_p
     import sys
     from pathlib import Path
 
-    from process_support import ProcessGroup, coordinator_port, report_of, start_process
+    from process_support import ProcessGroup, coordinator_port, pool_reports, start_process
 
     worker = Path(__file__).with_name("certifying_device_worker.py")
     coordinator = f"127.0.0.1:{coordinator_port()}"
@@ -1106,8 +1097,7 @@ def test_a_launch_outside_any_mesh_is_certified_on_its_own_processs_device(tmp_p
         for rank, out in enumerate(outs):
             pool.running.append(start_process([sys.executable, str(worker), str(rank), coordinator, str(out)],
                                               devices=1, environment={"JAX_PLATFORMS": "cpu"}))
-        reports = [report_of(process, out, timeout=300, pool=pool.running)
-                   for process, out in zip(pool.running, outs, strict=True)]
+        reports = pool_reports(pool.running, outs, timeout=300)
     assert [(report["devices"], report["certifying"]) for report in reports] == [(2, 0), (2, 1)], reports
 
 

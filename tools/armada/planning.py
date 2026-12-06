@@ -4,6 +4,7 @@ its path (`ci._sibling`), which hands itself here as `ci`: the names ci.py's cod
 so one replaced there is replaced for every caller."""
 
 import concurrent.futures
+import dataclasses
 import hashlib
 import json
 import math
@@ -16,7 +17,7 @@ import time
 from collections import Counter
 from collections.abc import Container, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 
 ci: Any = __spec__.loader_state
 """tools/armada/ci.py's names, read as each is used (`ci._Names`), which ci.py hands as this file's spec's
@@ -142,25 +143,42 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
     return found
 
 
-def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[str, str], int]:
+class Stop(NamedTuple):
+    """Where a check-1 site's judge last stopped (`stopped_sites`): the latest `look` of its judgements
+    (`STOPPED`), and each of its test's cells' by its parameter id (`CELL_STOPS`), none where it judged
+    one."""
+
+    look: int
+    cells: Mapping[str, int] = {}
+
+
+def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[str, str], Stop]:
     """The check-1 sites of `sites` (each its file and test) by the look their judge's last run on a class the
-    tasks run on (`pinned_classes`) stopped at (`STOPPED`), the latest of the classes', which the plan's first
-    wave then draws to (`costs.waves_of`): read with the plan's read token from each class's last-run record
-    (`record_key`, whatever inputs it ran on and whatever its key), apart from reuse, which it never grants.
-    A site no class's record names a stop of, a record or field missing, or a Worker that did not answer,
-    draws its first look first."""
+    tasks run on (`pinned_classes`) stopped at (`STOPPED`), and each cell's (`CELL_STOPS`), the latest of the
+    classes', which the plan's first wave then draws to (`costs.waves_of`, `site_entries`): read with the
+    plan's read token from each class's last-run record (`record_key`, whatever inputs it ran on and whatever
+    its key), apart from reuse, which it never grants. A site no class's record names a stop of, a record or
+    field missing, or a Worker that did not answer, draws its first look first."""
     token, held = os.environ.get(ci.READ_TOKEN), ci.pinned_classes()
     if not sites or not token or not held or "DEW_XLA_CACHE_URL" not in os.environ:
         return {}
 
-    def stop(site: tuple[str, str]) -> int:
-        found = [((ci.recorded(ci.record_key(python, ci.row(python, *site), each), token) or {}).get("row")
-                  or {}).get(ci.STOPPED) for each in held]
-        looks = [each for each in found if isinstance(each, int) and not isinstance(each, bool)]
-        return max(looks, default=0)
+    def looked(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    def stop(site: tuple[str, str]) -> Stop:
+        rows = [(ci.recorded(ci.record_key(python, ci.row(python, *site), each), token) or {}).get("row")
+                or {} for each in held]
+        cells: dict[str, int] = {}
+        for row in rows:
+            for cell, look in (row.get(ci.CELL_STOPS) or {}).items():
+                if looked(look):
+                    cells[cell] = max(cells.get(cell, 0), look)
+        return Stop(max((row[ci.STOPPED] for row in rows if looked(row.get(ci.STOPPED))), default=0), cells)
 
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
-        return {site: stopped for site, stopped in zip(sites, pool.map(stop, sites), strict=True) if stopped}
+        return {site: stopped for site, stopped in zip(sites, pool.map(stop, sites), strict=True)
+                if stopped.look}
 
 
 PLACEMENT = "awaiting the executing task's resource limits"
@@ -316,6 +334,15 @@ STOPPED = "check1_stop"
 """A check-1 site judge's row's word for the look its judgement stopped at, the latest of its references'
 (`stopped`), which the next plan's first wave draws to (`stopped_sites`)."""
 
+CELL_STOPS = "check1_cell_stops"
+"""A check-1 site judge's row's word for the look each cell of its test stopped at, by the cell's parameter
+id, where it judged two cells or more (`stopped`): the next plan draws the site whole to its cells' lowest,
+and a cell stopped past it to its own look alone (`site_entries`; test_attention_mosaic's hook site drew
+its 12 cells to 640 for one, the rest deciding at 64, 5,217 of a train's 34,241 draw-seconds)."""
+
+CELL_ID = re.compile(r"[\w+.-]+")
+"""A cell's parameter id a map task can draw alone: one `invocation.SITE` reads in its split."""
+
 
 def rate(python: str, name: str, test: str, spans: Sequence[tuple[int, int]], measured: Mapping[str, float],
          timings: Mapping[str, float], *, weighed: bool) -> "Cost | None":
@@ -349,14 +376,18 @@ def site_rate(python: str, name: str, test: str, mark: "Mark", timings: Mapping[
 
 def site_records(python: str, name: str, test: str) -> list[dict]:
     """The records a judge's site's map tasks wrote among their artifacts beside their draws (map_judge's
-    `record_units`: `<site>.<start>-<stop>.seconds.json`), which its inputs hold (ARMADA_INPUTS); none where
-    they hold none of the site's."""
+    `record_units`: `<site>.<start>-<stop>.seconds.json`), which its inputs hold (ARMADA_INPUTS), but a cell's
+    own map task's (`site_entries`), which draws one cell of the site's; none where they hold none of the
+    site's."""
     held = ci.run_keys.sites(name)
     if test not in held:
         return []
     found = []
     for path in ci.run_keys.armada_dir("ARMADA_INPUTS", ci.INPUTS).rglob("*.seconds.json"):
         record = json.loads(path.read_text())
+        # A cell's own map task (check1_wire's CELL) drew its one cell: no unit of the whole site's.
+        if "cell" in record:
+            continue
         python_, _, rest = record["site"].partition("::")
         node = rest.rpartition("::")[0]
         if (python_, ci.grading.owning(node)) == (python, name) and ci.session.site_name(node, held) == test:
@@ -394,7 +425,7 @@ def site_classes(python: str, name: str, test: str) -> list[str]:
 
 def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                  timings: dict, target: float,
-                 stops: Mapping[tuple[str, str], int] = {}, ceiling: float | None = None,
+                 stops: Mapping[tuple[str, str], Stop] = {}, ceiling: float | None = None,
                  heavy: Container[str] = ()) -> list[dict]:
     """The plan's entries for each site of `marked` (`sites`, by its file) under `python`: a map task each
     `per_task` of its units, or as many as two of `target` hold once their rate is told (`cut_draws`,
@@ -414,7 +445,9 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     before, its weighed check's with its last; its first wave draws to its first look, or to the look its
     judge last stopped at (`stops`, `stopped_sites`): its judge judges each look over that look's seeds alone
     (`parity.staged_site`), so its verdict is the one it reaches asking, and it asks for nothing its pool
-    holds. No map task holds more work than
+    holds. Where its judge stopped its test's cells at looks apart (`CELL_STOPS`), the site draws whole to
+    their lowest, and each cell stopped past it draws each later wave its look reaches in the first wave, by
+    itself (`cell_entries`). No map task holds more work than
     `ceiling` seconds (`wall_budget`), where given. A check-1 site whose whole run fits it runs inline, one
     task and no judge (`inline_entry`)."""
     measured = timings.get("rows", {})
@@ -430,7 +463,11 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                                        heavy)) is not None:
                 entries.append(inline)
                 continue
-            stopped = stops.get((name, test), 0)
+            stop = stops.get((name, test), Stop(0))
+            # A site whose cells stopped apart draws whole to their lowest look (`cell_entries`).
+            cells = (stop.cells if len(stop.cells) > 1 and "[" not in test
+                     and all(CELL_ID.fullmatch(cell) for cell in stop.cells) else {})
+            stopped = min(cells.values()) if cells else stop.look
             spans = ci.costs.cut_draws(mark, rates, target, pace, ceiling, stopped)
             maps = []
             for start, stop in spans:
@@ -446,6 +483,10 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                 maps.append({"name": task_name, "python": python, "tests": name, "split": group,
                              "rows": [ci.row(python, name, group)], "weight": weight,
                              **({"later": wave} if wave else {})})
+            alone = cell_entries(python, name, test, mark, cells, stopped, rates[False], target, pace,
+                                 ceiling)
+            if len(maps) + len(alone) <= ci.costs.MAX_INPUTS:
+                maps += alone
             task = ci.run_keys.site_task(python, name, test)
             # A judge keeps the veto an inline run of its site measured (`kept_words`).
             veto = [ci.costs.costed(task, ci.costs.INLINE)]
@@ -453,6 +494,37 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                                 "after": [each["name"] for each in maps],
                                 "weight": measured.get(ci.row(python, name, test)) or target,
                                 **({"keep": veto} if veto[0] in timings.get("files", {}) else {})}]
+    return entries
+
+
+def cell_entries(python: str, name: str, test: str, mark: "Mark", cells: Mapping[str, int], stopped: int,
+                 cost: "Cost | None", target: float, pace: float, ceiling: float | None) -> list[dict]:
+    """The first wave's map tasks of each cell of site `test` (its parameter id, `cells` by the look its judge
+    last stopped it at) stopped past `stopped`, the site's lowest: each later wave of the site's
+    (`costs.waves_of` past `stopped`) its look reaches, within its check-1 units, drawn by the cell alone
+    (`test[cell]`, check1_wire's CELL), cut by the cell's share of the site's measured `cost` (its units and
+    their cold floor the site's over its cells), else as the site declares. A wave whole, its own bounds the
+    site's later tasks' ones, so a later wave its judge asks for again draws those units once more and its
+    pool reads each once (`map_judge.pooled_units`)."""
+    if not cells:
+        return []
+    most = target * ci.costs.SITE_TARGETS if ceiling is None else min(target * ci.costs.SITE_TARGETS, ceiling)
+    share = None if cost is None else dataclasses.replace(
+        cost, unit=cost.unit / len(cells), cold=None if cost.cold is None else cost.cold / len(cells),
+        spans=tuple((start, stop, rate / len(cells)) for start, stop, rate in cost.spans))
+    entries = []
+    for cell, look in sorted(cells.items()):
+        for first, end in ci.costs.waves_of(mark, stopped)[1:]:
+            if first >= min(look, mark.units):
+                break
+            spans = (share.cut(first, end, mark.per_task, most, 1, pace) if share is not None
+                     else ci.costs.evenly(first, end, mark.per_task))
+            for start, stop in spans:
+                group = f"{test}[{cell}].draws-{start}-{stop}"
+                task_name = ci.run_keys.site_task(python, name, f"{test}[{cell}]", (start, stop))
+                entries.append({"name": task_name, "python": python, "tests": name, "split": group,
+                                "rows": [ci.row(python, name, group)],
+                                "weight": share.seconds(start, stop) if share is not None else target})
     return entries
 
 

@@ -1365,3 +1365,26 @@ def _assert_fla_cancel_preserved(scan_fn, state, q, k, v, g, beta, *, token_idx:
         assert float(np.asarray(got_out, np.float32)[token_idx, 0, 0, 0]) == expected
 
 
+def test_a_region_traced_again_under_an_explicit_mesh_keeps_its_operands_shardings():
+    """A program typed under an Explicit mesh and traced again at its operands' types
+    (`normal_form.canonical`, as recognition reads a region: `forms.typed`, `forms.meshed`), under another
+    context's mesh (a pass run under an Auto mesh), keeps each operand's sharding and its mesh: a dot whose
+    batch axis one operand carries in and the program reshards the other to holds them alike, and a reshape
+    of its product binds under the operands' mesh, where an operand traced again unsharded met the resharded
+    one, and a typed one met the context's Auto mesh (a looped decoder's gathered block, every remat)."""
+    from dew.algebra import normal_form
+    from dew.algebra.forms import aval
+
+    devices = jax.devices()[:2]
+    explicit = jax.make_mesh((2,), ("fsdp",), (jax.sharding.AxisType.Explicit,), devices=devices)
+    with jax.set_mesh(explicit):
+        spec = jax.sharding.PartitionSpec("fsdp", None, None)
+        placed = jax.sharding.NamedSharding(explicit, spec)
+        left = jax.ShapeDtypeStruct((2, 4, 8), jnp.float32, sharding=placed)
+        right = jax.ShapeDtypeStruct((2, 8, 3), jnp.float32, sharding=placed)
+        closed = jax.make_jaxpr(lambda a, b: jnp.einsum(
+            "bij,bjk->bik", a, jax.sharding.reshard(b, spec)).reshape(2, 12))(left, right)
+    with jax.set_mesh(jax.make_mesh((2,), ("fsdp",), (jax.sharding.AxisType.Auto,), devices=devices)):
+        found = normal_form.canonical(closed)
+    assert [aval(var).sharding.spec for var in found.jaxpr.outvars] == [
+        aval(var).sharding.spec for var in closed.jaxpr.outvars]

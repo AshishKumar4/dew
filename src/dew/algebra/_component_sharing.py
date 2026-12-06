@@ -17,6 +17,7 @@ from dew.algebra.printed import (
     Literal,
     Operand,
     Primitive,
+    PrimitiveRef,
     Ref,
     StaticTuple,
     Switch,
@@ -105,6 +106,10 @@ class _Fragment:
         raw = statement.value
         if isinstance(raw, Call):
             callee = self.operand(raw.callee) if not isinstance(raw.callee, str) else raw.callee
+            if isinstance(raw.callee, Primitive | PrimitiveRef) and type(callee) is Ref:
+                # A primitive lifted into an argument, at any depth of sharing, stays a primitive's callee
+                # (`printed._called`).
+                callee = PrimitiveRef(callee.name)
             assert isinstance(callee, str | Ref | Primitive)
             # Separate static positions in an already shared call can have the same value in
             # just one case (e.g. an exponent bias equal to a shift). That need not prevent sharing.
@@ -341,6 +346,8 @@ def _substituted(value: Operand, values: dict[str, Operand]) -> Operand:
         return dataclasses.replace(value, integer=integer, dtype=dtype)
     if isinstance(value, Call):
         callee = _substituted(value.callee, values) if isinstance(value.callee, Ref) else value.callee
+        if isinstance(value.callee, PrimitiveRef) and type(callee) is Ref:
+            callee = PrimitiveRef(callee.name)
         assert isinstance(callee, str | Ref | Primitive)
         return Call(callee, tuple(_substituted(operand, values) for operand in value.operands),
                     tuple((name, _substituted(operand, values)) for name, operand in value.keywords))

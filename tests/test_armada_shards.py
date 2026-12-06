@@ -1148,6 +1148,77 @@ def test_a_site_whose_last_judgement_needed_its_later_draws_draws_them_in_the_fi
     assert eager["first_failure"].partition(":")[0] == whole["first_failure"].partition(":")[0]
 
 
+CELLED = GATED.split("\n\n@pytest.mark.check1_shards")[0] + """
+
+
+@pytest.mark.check1_shards(seeds=16, per_task=40)
+@pytest.mark.parametrize("arm", [jnp.matmul, halved], ids=["par", "matmul+halved.2"])
+def test_cells(arm):
+    assert_as_exact(arm, jnp.matmul, draw, "a product", seeds=16)
+"""
+"""One check-1 site of two cells, 16 seeds a map task of 40: a product on par, which its first stage
+decides, and a halved one, whose judge asks for its second stage and then fails it, its id a case name's
+(`+`, `.`)."""
+
+SLOW = "matmul+halved.2"
+"""`CELLED`'s halved cell's id."""
+
+
+def test_a_cell_its_judge_stopped_past_its_sites_other_cells_draws_to_its_own_look_alone(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """Check 1 as armada runs a site of two cells with the test cache on: its judge's row names the look each
+    cell stopped at (`check1_cell_stops`: the cell on par its first, the halved one its last), and the next
+    plan of its file draws the site whole to the first, the halved cell's later seeds drawn in the first
+    wave by that cell alone over the site's own later spans, its records saying so and pricing no draw of
+    the whole site; its judge over them asks for nothing and judges as the one that asked did. Its test's
+    cells stopping apart drew all of them to the latest (test_attention_mosaic's hook site: twelve cells to
+    640 for one, the rest deciding at 64)."""
+    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker, CELLED)
+    name, judge = "tests/test_site.py", ci.site_task("3.12", "tests/test_site.py", "test_cells")
+
+    def judged(drawn: list[dict], entries: dict[str, dict], run: str) -> dict:
+        inputs = tmp_path / f".verdict/inputs-{run}-{len(drawn)}"
+        for index, entry in enumerate(drawn):
+            assert entry_task(ci, monkeypatch, entry, out, artifacts=inputs / "job" / str(index)) == 0
+        judging = tmp_path / f".verdict/judge-{run}"
+        assert entry_task(ci, monkeypatch, entries[judge], out, artifacts=judging, inputs=inputs) == 0
+        [row] = json.loads(out.read_text())["rows"]
+        return row
+
+    entries = planned(ci)
+    maps = [entries[each] for each in entries[judge]["after"]]
+    whole = judged(maps, entries, "first")
+    assert (whole["exitCode"], whole.get(ci.STOPPED), whole.get(ci.CELL_STOPS)) == (
+        1, staged_units(16), {"par": 16, SLOW: staged_units(16)})
+    source = tmp_path / "tests/test_site.py"
+    source.write_text(source.read_text() + "\nCHANGED = 1\n")
+    again = planned(ci)
+    drawn = [again[each] for each in again[judge]["after"]]
+    assert [(entry["split"], entry.get("later")) for entry in drawn] == [
+        ("test_cells.draws-0-16", None), ("test_cells.draws-16-56", 1), ("test_cells.draws-56-80", 1),
+        (f"test_cells[{SLOW}].draws-16-56", None), (f"test_cells[{SLOW}].draws-56-80", None)]
+    first = [entry for entry in drawn if not entry.get("later")]
+    eager = judged(first, again, "again")
+    assert (eager["exitCode"], eager.get("more"), eager.get(ci.CELL_STOPS)) == (
+        1, None, {"par": 16, SLOW: staged_units(16)})
+    assert eager["first_failure"].partition(":")[0] == whole["first_failure"].partition(":")[0]
+    alone = [json.loads(path.read_text()) for index in (1, 2) for path in
+             (tmp_path / f".verdict/inputs-again-3/job/{index}").rglob("*.seconds.json")]
+    assert alone
+    assert {(record["cell"], f"[{SLOW}]" in record["site"]) for record in alone} == {(SLOW, True)}
+    monkeypatch.setenv("ARMADA_INPUTS", str(tmp_path / ".verdict/inputs-again-3"))
+    assert {record["task_start"] for record in ci.planning.site_records("3.12", name, "test_cells")} == {0}
+    # The halved cell renamed since its judge stopped it: the plan still names it off that row, and its task
+    # selects the site's test whole, skips every cell it holds and draws nothing, where pytest found no node
+    # of the name and the task failed (row 15550).
+    source.write_text(source.read_text().replace(f'ids=["par", "{SLOW}"]', 'ids=["par", "matmul+half.2"]'))
+    renamed = planned(ci)
+    [stale, *_] = [renamed[each] for each in renamed[judge]["after"] if f"[{SLOW}]" in renamed[each]["split"]]
+    drew = tmp_path / ".verdict/stale"
+    assert entry_task(ci, monkeypatch, stale, out, artifacts=drew) == 0
+    assert not list(drew.rglob("*.pkl"))
+
+
 def cached_checkout(ci, tmp_path: Path, monkeypatch, cache_worker, site: str) -> Path:
     """Site `site`'s checkout (`site_checkout`) with the test cache on at the Worker standing in, its tasks
     pinned to one CPU class and the plan reading with its read token, as CI runs it: where its verdict is

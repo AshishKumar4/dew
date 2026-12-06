@@ -295,10 +295,15 @@ def _resampled_logs(counts: np.ndarray, logs: np.ndarray) -> np.ndarray:
     shift = np.where(top > -np.inf, top, 0.0)
     with np.errstate(under="ignore", divide="ignore"):
         summed = np.log(counts @ np.exp(logs - shift)) + shift
-        held = np.log(counts)
     least = np.min(np.where(logs > -np.inf, logs, np.inf), axis=0)
-    for leaf in np.nonzero(top - least > SCALED_SPAN)[0]:
-        summed[:, leaf] = logsumexp(logs[:, leaf] + held, axis=1)
+    wide = np.nonzero(top - least > SCALED_SPAN)[0]
+    if len(wide):
+        # The counts' logs only where a leaf is summed by its logs: they cost more than the product itself
+        # (a look of 2,560 seeds: 37 ms against its 24 ms), every resample chunk of every look.
+        with np.errstate(divide="ignore"):
+            held = np.log(counts)
+        for leaf in wide:
+            summed[:, leaf] = logsumexp(logs[:, leaf] + held, axis=1)
     return summed
 
 
@@ -1647,7 +1652,8 @@ def _below_one(draws: _Draws, index: int, leaf: str, tails: tuple[float, float],
 def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TAIL, UPPER_TAIL), *,
                contained: bool = True, typical: bool = False, ratio_rule=None,
                power: int = 1, deferring: bool = False, rated: int | None = None,
-               looked: bool = False, settled: bool = True) -> tuple[list[Finding], list[Finding]]:
+               looked: bool = False, settled: bool = True,
+               ratios: dict[int, Finding | None] | None = None) -> tuple[list[Finding], list[Finding]]:
     """Check 1's findings over `draws` (`assert_as_exact`): each leaf its pooled ratio fails (`ratio_rule`:
     by default over PARITY, `_at_parity`; under the FP8 products' contract not below a named arm,
     `_below_one`), a row or a value it fails, and each leaf its draws leave inconclusive; with `typical` (a
@@ -1663,10 +1669,13 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
     leaf's ratio is judged over its first `rated` seeds where given (a look's, `_staged`), and every other
     rule over all of `draws`, every seed the site evaluated; `looked`, every leaf's interval read at once
     (`_look_intervals`); `settled`, the site's last look, where a resolved interval decides an over
-    (`_status`)."""
+    (`_status`). `ratios`, each leaf's ratio finding by its index where another judgement of the same
+    look's seeds found it already, those this one finds kept there: a look over a judge's pool and over its
+    own seeds rates the one prefix, bootstrapped once (`staged_site`)."""
     rule = ratio_rule or functools.partial(_at_parity, limit=PARITY ** power, settled=settled)
     ratioed = draws if rated is None or rated >= len(draws.mine) else draws.between(0, rated)
-    bounds = _look_intervals(ratioed, tails) if looked else None
+    ratios = {} if ratios is None else ratios
+    bounds = _look_intervals(ratioed, tails) if looked and len(ratios) < len(draws.names) else None
     over, unresolved = [], []
     for index, name in enumerate(draws.names):
         leaf, count = label + name, len(draws.mine)
@@ -1682,9 +1691,10 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
             over.append(Finding(leaf, "exact reference", _root_mean(a),
                                 f"{leaf}: the reference equals float64 on every seed and dew does not"))
         else:
-            found = rule(ratioed, index, leaf, tails, contained=contained, typical=typical,
-                         judged=None if bounds is None else bounds[index])
-            if found is not None:
+            if index not in ratios:
+                ratios[index] = rule(ratioed, index, leaf, tails, contained=contained, typical=typical,
+                                     judged=None if bounds is None else bounds[index])
+            if (found := ratios[index]) is not None:
                 (unresolved if found.rule == "inconclusive" else over).append(found)
         # The paired examples' test keeps its width's factor (its null is exchangeability, whatever a row's
         # error is); the maximum's takes a row one value rules at one value's (`_Draws.factor`).
@@ -1751,9 +1761,20 @@ def _staged(drawn, seeds: int, label: str, *, two_stage: bool = True, ratio_rule
                         deferring=deferring), 2 if further else 1)
 
 
+def site_tails(seeds: int, at: Sequence[int] | None = None) -> tuple[float, float]:
+    """The tails each look of a site of `seeds` declared seeds judges at (`staged_site`): check 1's two
+    stages' where it is FLOOR or fewer or a caller gives its looks (`at`), else each look an equal share of
+    the over side's budget and the pass side's (LOWER_TAIL, PASS_BUDGET)."""
+    if at is not None or seeds <= FLOOR:
+        return LOWER_TAIL, UPPER_TAIL
+    count = len(looks(seeds))
+    return LOWER_TAIL / count, PASS_BUDGET / count
+
+
 def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int, labels: Sequence[str],
                 powers: Sequence[int], *, ratio_rule=None, deferring: bool = False,
-                evaluated: int | None = None, at: Sequence[int] | None = None
+                evaluated: int | None = None, at: Sequence[int] | None = None,
+                looked: list[tuple[int, list[list[Finding]]]] | None = None
                 ) -> tuple[list[tuple[list[Finding], list[Finding]]], int, list["_Draws"]]:
     """Check 1 over a site's references, `drawn_for[index](start, stop)` reference `index`'s draws of seeds
     start to stop, judged under `labels[index]` with every factor to `powers[index]`, at the site's looks
@@ -1774,15 +1795,16 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
     reference's draws it evaluated. `deferring`, a site that declares its weighed check: a worst row one
     element of Dew's rules is left to that check. `at`, looks of the caller's in place of the site's (a host
     class judged alone on every draw it holds, check1_judge's `_passes_alone`), its last no final verdict's:
-    no typical draw passes a leaf there, as no first stage's did.
+    no typical draw passes a leaf there, as no first stage's did. `looked`, where given, gains each look the
+    site judges and each reference's findings there, over and unresolved, its own seeds' and the pool's
+    once each: what each look left undecided, a stages log's (check1_judge's `_logged`).
 
     A site of FLOOR seeds or fewer, and a caller's looks, are judged as check 1's two stages judged them
     (`two_stages`): at their tails, a resolved interval deciding at either, an over decided at its last look
     alone and a value not finite at any, so no such site's power is less than those stages gave it."""
     planned = looks(seeds) if at is None else tuple(at)
     two_stages = at is not None or seeds <= FLOOR
-    tails = ((LOWER_TAIL, UPPER_TAIL) if two_stages
-             else (LOWER_TAIL / len(planned), PASS_BUDGET / len(planned)))
+    tails = site_tails(seeds, at)
     held, draws = 0, list[_Draws]()
     for index, look in enumerate(planned):
         reach = max(look, evaluated or 0)
@@ -1794,16 +1816,24 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
             held = reach
         last = index == len(planned) - 1
 
-        def judged(parts: list[_Draws], last: bool = last, look: int = look) -> list:
+        # Each reference's ratios over the look's seeds, found once for both its judgements (`_judgement`).
+        rated: list[dict[int, Finding | None]] = [{} for _ in labels]
+
+        def judged(parts: list[_Draws], last: bool = last, look: int = look,
+                   rated: list[dict[int, Finding | None]] = rated) -> list:
             return [_judgement(part, label, tails, typical=last and at is None, ratio_rule=ratio_rule,
                                power=power, deferring=deferring, rated=look, looked=not two_stages,
-                               settled=last or two_stages)
-                    for part, label, power in zip(parts, labels, powers, strict=True)]
+                               settled=last or two_stages, ratios=ratios)
+                    for part, label, power, ratios in zip(parts, labels, powers, rated, strict=True)]
 
         # The look's own seeds, and every seed evaluated where the site holds more (a judge's pool): it passes
         # where both pass, and fails where either decides.
         found = judged(draws)
         own = judged([part.between(0, look) for part in draws]) if held > look else found
+        if looked is not None:
+            looked.append((look, [list({(each.leaf, each.rule, each.message): each
+                                        for each in (*pooled[0], *pooled[1], *alone[0], *alone[1])}.values())
+                                  for pooled, alone in zip(found, own, strict=True)]))
         deciding = {"not finite"} if two_stages else DECIDING
         if any(finding.rule in deciding for each in (own, found) for over, _ in each for finding in over):
             return ([(over if last else [finding for finding in over if finding.rule in deciding],
@@ -1924,22 +1954,14 @@ def heavy_masks(runs) -> list:
     whose rows hold one value (a scalar, a last axis of one) has none, whatever its draws: where every leaf
     is such, the first draw's shapes decide it and no further draw is read (a scalar loss's site read its
     weighed check's every draw, reference and truth, in each of its map tasks, for no class)."""
-    totals = None
-    for ran, true in runs:
-        structure = jax.tree.structure(true)
-        squares = [np.square(np.abs(np.asarray(arm, _wide(arm)) - np.asarray(truth, _wide(truth))))
-                   if float_leaf(truth) and np.ndim(truth) and np.shape(truth)[-1] > 1 else None
+    def squared():
+        for ran, true in runs:
+            structure = jax.tree.structure(true)
+            yield [np.square(np.abs(np.asarray(arm, _wide(arm)) - np.asarray(truth, _wide(truth))))
+                   if _classed(truth) else None
                    for arm, truth in zip(structure.flatten_up_to(ran), structure.flatten_up_to(true),
                                          strict=True)]
-        totals = squares if totals is None else [None if total is None else total + square
-                                                 for total, square in zip(totals, squares, strict=True)]
-        if all(square is None for square in squares):
-            break
-    masks = []
-    for total in totals or []:
-        heavy = None if total is None else total * total.shape[-1] > np.sum(total, axis=-1, keepdims=True)
-        masks.append(heavy if heavy is not None and heavy.any() else None)
-    return masks
+    return _heavy(squared())
 
 
 def modelled_heavy_masks(draws) -> list:
@@ -1950,16 +1972,42 @@ def modelled_heavy_masks(draws) -> list:
     classing of a live site's weighing (tests/reference_error.py) and a recorded reference's
     (tools/recorded_references.py), the same in every process on every host: read off the reference's
     measured errors, it was its host's arithmetic (train 1597: an EPYC 7713's map task classed apart from
-    9684Xs'), and a recording classed what its live site would not (row 15168)."""
-    def paired(truth, scales):
-        leaves = jax.tree.leaves(truth)
-        modelled = [np.zeros(np.shape(leaf), np.float64) if scale is None
-                    else np.asarray(scale, np.float32).astype(np.float64)
-                    for leaf, scale in zip(leaves, scales, strict=True)]
-        zeros = [np.zeros(np.shape(leaf), np.float64) if float_leaf(leaf) else leaf for leaf in leaves]
-        structure = jax.tree.structure(truth)
-        return structure.unflatten(modelled), structure.unflatten(zeros)
-    return heavy_masks(paired(truth, scales) for truth, scales in draws)
+    9684Xs'), and a recording classed what its live site would not (row 15168). Each scale is squared at its
+    leaf's shape, laid out as a measured error is (C order, so its rows sum alike), none where it is stated
+    none, and nothing is made for a leaf the rule does not class."""
+    def square(leaf, scale) -> np.ndarray:
+        # The scale against the leaf's zeros, broadcast as their difference was, squared in float64.
+        rounded = np.asarray(0.0 if scale is None else scale, np.float32)
+        shape = np.broadcast_shapes(np.shape(rounded), np.shape(leaf))
+        return np.square(np.broadcast_to(rounded, shape), dtype=np.float64, order="C")
+
+    def squared():
+        for truth, scales in draws:
+            yield [square(leaf, scale) if _classed(leaf) else None
+                   for leaf, scale in zip(jax.tree.leaves(truth), scales, strict=True)]
+    return _heavy(squared())
+
+
+def _classed(leaf) -> bool:
+    """Whether `leaf`, a truth's, has heavy elements to find: a floating leaf whose rows hold more than one
+    value (`heavy_masks`)."""
+    return bool(float_leaf(leaf) and np.ndim(leaf) and np.shape(leaf)[-1] > 1)
+
+
+def _heavy(squared) -> list:
+    """`heavy_masks`' masks of the squared errors each draw of `squared` gives, by leaf (None for a leaf
+    no draw classes), summed over the draws until one classes no leaf."""
+    totals = None
+    for squares in squared:
+        totals = squares if totals is None else [None if total is None else total + square
+                                                 for total, square in zip(totals, squares, strict=True)]
+        if all(square is None for square in squares):
+            break
+    masks = []
+    for total in totals or []:
+        heavy = None if total is None else total * total.shape[-1] > np.sum(total, axis=-1, keepdims=True)
+        masks.append(heavy if heavy is not None and heavy.any() else None)
+    return masks
 
 
 @dataclasses.dataclass(frozen=True)
