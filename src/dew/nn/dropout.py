@@ -4,12 +4,39 @@
 float32 uniform in a float32 run and a float64 uniform, from other random bits, under
 `jax.enable_x64`: a float64 run of a model would drop other units than the float32 run it widens, and
 score another forward. Dew's dropout draws its mask at float32 in every mode (`kept`), as its
-objectives draw their condition dropout (`dew.objectives.diffusion`)."""
+objectives draw their condition dropout (`dew.objectives.diffusion`).
+
+The dropout a running adapted model's branches draw (`adapter_dropout`) is held here too, so a model's own
+modules read it (a looped decoder keeping its scan where masks are drawn) without importing the adapters."""
+
+import contextlib
+import contextvars
+from collections.abc import Iterator
 
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
 from jax import lax
+
+_ADAPTER: contextvars.ContextVar[float] = contextvars.ContextVar("dew_adapter_dropout", default=0.0)
+
+
+def adapter_dropout() -> float:
+    """The dropout the running adapted model's branches draw on their targets' inputs in a training forward
+    (`dew.lora.LoRA.dropout`), read by a module of it at any depth; none outside an adapted model's call."""
+    return _ADAPTER.get()
+
+
+@contextlib.contextmanager
+def adapter_dropping(rate: float) -> Iterator[None]:
+    """`rate` as the running adapted model's branches' dropout (`adapter_dropout`), entered by its `apply`
+    and `init` around the call, which any module of the model reads at any depth (a decoder inside an
+    adapted wrapper among them)."""
+    token = _ADAPTER.set(rate)
+    try:
+        yield
+    finally:
+        _ADAPTER.reset(token)
 
 
 def kept(rng: jax.Array, keep: float, shape) -> jax.Array:

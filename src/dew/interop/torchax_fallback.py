@@ -1815,9 +1815,10 @@ class TorchCausalLM(nn.Module):
                                       layers=self.loop.layers if layers is None else layers))
 
     @nn.nowrap
-    def with_loop(self, loop: Loop) -> Self:
-        """The source running `loop` whole (`runnable_loop`'s refusals)."""
-        return self.clone(loop=runnable_loop(loop))
+    def with_loop(self, loop: Loop | None) -> Self:
+        """The source running `loop` whole (`runnable_loop`'s refusals); None runs its stack once, as its
+        release does."""
+        return self.clone(loop=None if loop is None else runnable_loop(loop))
 
     @nn.nowrap
     def recompute_record(self) -> JSON:

@@ -71,15 +71,17 @@ def run(root: Path, steps, data, loop: Loop = LOOP) -> DecisionRunConfig:
 
 def test_a_phased_decision_run_resumes_with_its_loops_passes_recomputed(tmp_path):
     """A run stopped inside its second phase resumes with its loop's passes recomputed in the backward
-    (`Loop.remat`), memory alone: the resume takes it and trains on through the phase, where a change of
-    what the run computes (its phases' passes) it refuses (row 5558)."""
+    (`Loop.remat`), memory alone, and its θ stated to start elsewhere (`Loop.theta_init`), which the
+    checkpoint's θ replaces (row 15398): the resume takes it and trains on through the phase from the
+    checkpoint's θ, where a change of what the run computes (its phases' passes) it refuses (row 5558)."""
     data = phased(tmp_path)
     trained(run(tmp_path, STEPS, data), tmp_path, "stopped", trainer={"steps": 3,
                                                                       "checkpoint_every": 1})
-    recomputed = run(tmp_path, STEPS, data, dataclasses.replace(LOOP, remat=True))
+    recomputed = run(tmp_path, STEPS, data, dataclasses.replace(LOOP, remat=True, theta_init=0.5))
     resumed, _ = trained(recomputed, tmp_path, "stopped", trainer={"steps": 4,
                                                                    "checkpoint_every": 1})
     assert int(resumed.step) == 4
+    assert not np.any(theta(resumed) == 0.5)
     with pytest.raises(ValueError):
         trained(run(tmp_path, (1, 3), data), tmp_path, "stopped", trainer={"steps": 5,
                                                                            "checkpoint_every": 1})

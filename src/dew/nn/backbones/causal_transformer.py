@@ -878,10 +878,16 @@ class CausalTransformer(LinearProducts):
         self._final_norm()
         if self.loop is not None and self.loop.implicit:
             # Per channel, as a norm's scale (a row of it per later pass under `theta_passes`): no logical
-            # axes, placed whole (`Layout.min_shard`).
+            # axes, placed whole (`Layout.min_shard`); drawn at the loop's start (`Loop.theta_init`).
             rows = () if self.loop.theta_passes is None else (self.loop.theta_passes - 1,)
-            self.loop_theta = self.param('loop_theta', nn.initializers.zeros, (*rows, self.emb_features),
-                                         jnp.float32)
+            self.loop_theta = self.param('loop_theta', nn.initializers.constant(self.loop.theta_init),
+                                         (*rows, self.emb_features), jnp.float32)
+            # A rule's own parameters beside θ, rowed as θ is (`Loop.rule`), each drawn where the rule's pass
+            # input is the θ-method's; placed as any parameter is, by its size (`Layout.min_shard`).
+            declared = {} if self.loop.rule is None else self.loop.rule.parameters(self.emb_features)
+            self.loop_rule = {name: self.param(f'loop_rule_{name}', held.init, (*rows, *held.shape),
+                                               jnp.float32)
+                              for name, held in declared.items()}
         if self.loop is not None and self.loop.exit_gate:
             # Drawn at zero, every pass's hazard a half, where a loaded decoder gains the gate
             # (`Pretrained.with_model`); Ouro's release stores its own.
@@ -1499,7 +1505,8 @@ class CausalTransformer(LinearProducts):
 
     def looped(self, x, **stack):
         """Run the layer stack over `x` once, or as `loop` says (`looping.run_loop`): its block's later
-        passes under one scan, so a step's program holds two passes whatever the loop's count."""
+        passes under one scan, so an inference's program holds two passes whatever the loop's count, and a
+        training step's each traced on its own, which stacks no pass's residuals."""
         return run_loop(self, x, **stack)
 
     def exit_states(self, x):

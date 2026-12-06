@@ -13,7 +13,7 @@ from flax import linen as nn, traverse_util
 from memory_support import HEADS, LENGTH, ROWS, STEP, WIDTH, decoded, drawn, head_of, inner_sites, layer
 from model_support import attending, scanning, unrolled
 from port_support import row_names_port
-from reference_error import as_given, assert_as_exact, dew_path, widened
+from reference_error import as_given, assert_as_exact, dew_path, equations, widened
 
 from dew.batch import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
@@ -519,3 +519,46 @@ def test_a_rung_recomputing_the_delta_memory_holds_less_at_the_steps_peak(scan, 
     assert temporaries("all_but_delta_memory") < temporaries(None)
 
 
+
+
+def test_a_rung_keeping_a_delta_nets_projections_recomputes_none_of_their_products():
+    """A gated delta net's decoder climbs from 'all_but_delta_memory' to the rung that keeps the net's
+    projections' outputs (`Residual.DELTA_PROJ`) beside 'minimal_with_scan_and_conv''s saves, whose backward
+    recomputes none of the projections that rung's recomputes; an attention decoder, which marks no such
+    output, never stands on it (row 15472: a step that fit with them recomputed every delta-net layer's
+    projections)."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.registry import mixers
+
+    fields = {"linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 8,
+              "linear_value_head_dim": 8}
+
+    def decoder(remat: str | None = None, *, delta: bool = True) -> CausalTransformer:
+        return CausalTransformer(vocab_size=64, emb_features=64, num_layers=2, num_heads=2, mlp_features=128,
+                                 max_seq_len=32, **({"mixer": mixers.build("gated_delta_net", **fields)}
+                                                    if delta else {}),
+                                 **({} if remat is None else {"remat": remat}))
+
+    def ladder(model: CausalTransformer) -> list:
+        climbed = [model]
+        while (stronger := climbed[-1].recompute_more()) is not None:
+            climbed.append(stronger)
+        return [rung.recompute_record() for rung in climbed]
+
+    rung = "minimal_with_delta_proj_scan_and_conv"
+    assert ladder(decoder("all_but_delta_memory"))[:3] == ["all_but_delta_memory", rung,
+                                                            "minimal_with_scan_and_conv"]
+    assert rung not in ladder(decoder(delta=False))
+
+    def products(remat: str) -> int:
+        """The products the step's gradient forms, its backward's recomputed ones among them."""
+        model = decoder(remat)
+        ids = jnp.asarray(np.arange(2 * 16).reshape(2, 16) % 64, jnp.int32)
+        variables = nn.unbox(model.init(jax.random.key(0), ids))
+        traced = jax.make_jaxpr(jax.grad(lambda params: jnp.sum(
+            model.apply({**variables, "params": params}, ids))))(variables["params"])
+        return sum(equation.primitive.name == "dot_general" for equation in equations(traced, platform="cpu"))
+
+    # Each of the two layers' five projections (queries, keys and values as one; its output gate; its two
+    # gates, apart on a CPU; its output) formed once, where the next rung's backward forms each again.
+    assert products("minimal_with_scan_and_conv") - products(rung) == 2 * 5
