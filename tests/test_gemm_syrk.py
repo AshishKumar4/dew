@@ -5,12 +5,36 @@
 import jax
 import jax.numpy as jnp
 import pytest
+from generation_support import lowers
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
 
 pytestmark = pytest.mark.kernel
 SEEDS = 8
+
+
+@lowers("sm90")
+def test_unforced_syrk_skips_mosaic_certification_while_forced_certifies():
+    """Default (unforced) ragged BF16 SYRK declines on `measured` before certifying `MosaicSyrk`, while forced
+    `syrk='mosaic'` certifies `MosaicSyrk` on the compile-only device (row 11941)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import report
+
+    x = jax.ShapeDtypeStruct((4, 150, 200), jnp.bfloat16)
+    before_default = {id(c) for c in report.certifications()}
+    with report.refusals(), report.certifying(generation.compile_only_gpus("sm90")[0]):
+        lowered_for(lambda operand: symmetric_gram(operand), (x,), "sm90")
+    assert not [c for c in report.certifications()
+                if id(c) not in before_default and c.op == type(syrk.MOSAIC_SYRK).__name__]
+
+    before_forced = {id(c) for c in report.certifications()}
+    with (report.refusals(), report.certifying(generation.compile_only_gpus("sm90")[0]),
+          generation.chosen(syrk="mosaic")):
+        lowered_for(lambda operand: symmetric_gram(operand), (x,), "sm90")
+    assert any(id(c) not in before_forced and c.op == type(syrk.MOSAIC_SYRK).__name__
+               for c in report.certifications())
 
 
 @pytest.mark.parametrize("other", ["mosaic", "cutlass", "triton"])
