@@ -2153,6 +2153,45 @@ def test_a_compile_that_runs_past_its_interval_is_named_each_interval_with_every
     assert unnamed.lines == []
 
 
+def test_a_watchdog_line_a_handler_holds_holds_no_compile(monkeypatch):
+    """A compile starts and ends while a log handler holds the watchdog's line (a full stderr, a handler that
+    compiles): the line is written outside the lock a compile starts and ends under, so a watchdog that
+    blocks never makes the hang it watches for (row 15783)."""
+    from dew.nn.kernels.templates import compiling
+
+    class Held(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.WARNING)
+            self.holding, self.released = threading.Event(), threading.Event()
+
+        def emit(self, record):
+            if record.getMessage().startswith("XLA "):
+                self.holding.set()
+                self.released.wait(30)
+
+    lowered, handler, logger = _unrun_kernels_program(), Held(), logging.getLogger("dew.kernels")
+    first, another = (threading.Thread(target=compiling.xla_compiled, args=(lowered, None)) for _ in range(2))
+    with _watchdog_lines(1):
+        waited = _compile_held(monkeypatch, until=handler.holding)
+        _minutes_pass(monkeypatch)
+        logger.addHandler(handler)
+        try:
+            # The first compile ends, and the next starts and ends, each while the handler holds the line.
+            first.start()
+            assert handler.holding.wait(30)
+            first.join(10)
+            another.start()
+            another.join(10)
+            held = first.is_alive() or another.is_alive()
+        finally:
+            handler.released.set()
+            logger.removeHandler(handler)
+        first.join(30)
+        another.join(30)
+        _watcher_ended()
+    assert waited == [True, True] and not held
+
+
 def test_a_compile_that_ends_as_the_watchdog_reads_its_program_is_never_named(monkeypatch):
     """A compile that ends while the watchdog reads its program (its module, `Lowered.compiler_ir`, read
     outside its lock) is not named: the line is written only where its compile still runs (row 15392's
