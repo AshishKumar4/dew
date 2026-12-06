@@ -379,10 +379,10 @@ class _Program:
         # one solved in any process sharing the store is read, not solved again (row 15743).
         name = _verdict_name((cost, matrix.data, matrix.indices, matrix.indptr, lower, upper, integrality,
                               *bounds))
-        held = stored.verdict(name)
-        if held is not None and len(held.get("chosen", ())) == self.width:
-            self.chosen = np.asarray(held["chosen"], float)[:len(self.nodes)]
-            return float(held["optimum"])
+        if (held := stored.verdict(name, self.width)) is not None:
+            optimum_value, chosen = held
+            self.chosen = chosen[:len(self.nodes)]
+            return optimum_value
         optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality, bounds=bounds,
                        options=dict(ALGEBRA.value.oracle))
         if optimum.status == 2:
@@ -390,7 +390,7 @@ class _Program:
         if not optimum.success or optimum.x is None:
             raise RuntimeError(f"HiGHS proved no optimum of the extraction (status {optimum.status}): "
                                f"{optimum.message}")
-        stored.keep_verdict(name, {"optimum": float(optimum.fun), "chosen": optimum.x.tolist()})
+        stored.keep_verdict(name, float(optimum.fun), optimum.x)
         self.chosen = optimum.x[:len(self.nodes)]
         return float(optimum.fun)
 
@@ -401,9 +401,9 @@ def _verdict_name(arrays: Sequence[np.ndarray]) -> str:
     solver's identity (`oracle`), under which HiGHS's MIP is deterministic."""
     digest = hashlib.blake2b(repr(oracle()).encode(), digest_size=20)
     for array in arrays:
-        held = np.ascontiguousarray(array)
+        held = np.ascontiguousarray(array)  # Each array the caller made is contiguous: no copy.
         digest.update(f"{held.dtype.str}{held.shape}".encode())
-        digest.update(held.tobytes())
+        digest.update(memoryview(held).cast("B"))
     return digest.hexdigest()
 
 
