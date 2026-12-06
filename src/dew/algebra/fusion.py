@@ -107,6 +107,10 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     from dew.algebra import recognize
     from dew.nn.kernels import fused_gemm
 
+    # A body binding no product and no family's anchor at any depth holds no region of either, neither
+    # weighed nor recognized: its index is never built (row 15691: the pass visits every nested body).
+    if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)):
+        return jaxpr
     index = Index(jaxpr)
     base = choice_context(_base)
     front = _front(index, base)
@@ -375,6 +379,9 @@ GROUPED_FORMS = {RaggedLayout.ROWS: FORWARD._replace(grouped=True),
 matrix (`[groups, depth, columns]`, or columns by depth), and the kernel gradient's rows contracted within
 each group (`[groups, depth, columns]` out)."""
 
+PRODUCTS = (jax.lax.dot_general_p, jcore.primitives.ragged_dot_general_p)
+"""The primitives a product region is made of (`product_form`)."""
+
 
 def product_form(equation: jcore.JaxprEqn) -> Form | None:
     """`equation`'s form as a product the template takes (`Form`): a `dot_general` of rank-2 operands (x @ W,
@@ -384,7 +391,7 @@ def product_form(equation: jcore.JaxprEqn) -> Form | None:
     (`gemm.gemm`), so a product of two dtypes stays JAX's, which multiplies each as it is (a float16 of 2^-8
     by a bfloat16 of 2^16 cast to float16 was infinite: base review 7754e5fde F1)."""
     primitive = equation.primitive
-    if primitive not in (jax.lax.dot_general_p, jcore.primitives.ragged_dot_general_p):
+    if primitive not in PRODUCTS:
         return None
     dtypes = {var.aval.dtype for var in equation.invars[:2] if isinstance(var.aval, ShapedArray)}
     if len(dtypes) != 1 or not all(jnp.issubdtype(dtype, jnp.inexact) for dtype in dtypes):
@@ -509,11 +516,17 @@ def analyzed(index: Index, region: Region):
     float64 sums) analyzed under it, its 64-bit values as it states them."""
     from dew.nn.kernels import fused_gemm
 
-    inputs = _shapes(region.inputs)
-    wide = any(shape.dtype.itemsize == 8 for shape in (*inputs, *_shapes(region.outputs)))
     replay = _replayed(index.jaxpr, region, fused_gemm)
-    with jax.enable_x64(new_val=wide):
-        return fused_gemm.analysis(replay, *inputs)
+    with weighed_widths(region):
+        return fused_gemm.analysis(replay, *_shapes(region.inputs))
+
+
+def weighed_widths(region: Region) -> contextlib.AbstractContextManager:
+    """The x64 setting `region` is weighed under (`analyzed`), whatever the process's: on where any of its
+    values is 64 bits wide, else off. A stored price's facts are re-asked under it (`fusion_prices.priced`),
+    as its weighing read them."""
+    return jax.enable_x64(new_val=any(isinstance(var.aval, ShapedArray) and var.aval.dtype.itemsize == 8
+                                      for var in (*region.inputs, *region.outputs)))
 
 
 def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | None = None

@@ -26,7 +26,7 @@ import hashlib
 import itertools
 import math
 import weakref
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
 import jax
@@ -1738,3 +1738,13 @@ RECURRENCES = (Family(jax.lax.scan_p, _recurrences),)
 NORMS = (Family(jax.lax.rsqrt_p, _norms), Family(jax.lax.logistic_p, _swiglus))
 """The norms, after the products, so an epilogue's norm is the product's; a gated norm before a SwiGLU, so its
 activation is the norm's."""
+
+ANCHORS = frozenset(family.anchor for family in (*ATTENTION, *RECURRENCES, *NORMS))
+"""Every family's anchor: a body binding none of them at any depth holds no region `recognized` writes, as
+`recognized` asks of its families before it reads the body."""
+
+
+def binds_any(jaxpr: jcore.Jaxpr, primitives: Collection[jcore.Primitive]) -> bool:
+    """Whether `jaxpr` binds one of `primitives` at any depth of the programs it nests (`_bound`, held a
+    program)."""
+    return not _bound(jaxpr).isdisjoint(primitives)
