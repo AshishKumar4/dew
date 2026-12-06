@@ -69,7 +69,7 @@ def test_an_arm_the_gate_compiles_takes_the_options_of_where_each_call_is_placed
     """An arm the gate compiles without YNNPACK's fusions (`arm_forms._compiled`), built first for calls
     placed on a GPU, is built again for calls placed on a CPU, with the CPU lane's options: kept for its
     function alone, the CPU's calls ran the GPU's build, YNNPACK's fusions on (row 15596)."""
-    from arm_forms import _compiled
+    from arm_forms import _compiled, _Paired
     from truths_ahead import arm_role
 
     def scaled(x):
@@ -80,7 +80,8 @@ def test_an_arm_the_gate_compiles_takes_the_options_of_where_each_call_is_placed
     with jax.default_device("gpu"):
         _compiled(scaled, without_ynn)
     with jax.default_device("cpu"):
-        assert arm_role("dew", _compiled(scaled, without_ynn).without, "a scaled arm") == expected
+        paired = _compiled(scaled, without_ynn)
+        assert isinstance(paired, _Paired) and arm_role("dew", paired.without, "a scaled arm") == expected
 
 
 def _summed(x, w):

@@ -15,6 +15,7 @@ from tool_support import load
 from dew.checkpoints import Checkpoints
 from dew.decision import Choice, Decide, Example
 from dew.decision.objective import DecisionObjective
+from dew.decision.task import PassShape
 from dew.inference import ScoringServer
 from dew.training import Trainer
 
@@ -240,7 +241,8 @@ def test_a_server_of_a_known_workload_compiles_every_program_its_passes_run_what
     known = ScoringServer(*task.scoring(), rows=rows)
     futures = [known.submit(body) for body in bodies]
     known.compile_waiting()
-    assert sorted(program.options for program in known.programs) == ([4] if rows is None else [2, 4])
+    widths = [program.options for program in known.programs if isinstance(program, PassShape)]
+    assert len(widths) == len(known.programs) and sorted(widths) == ([4] if rows is None else [2, 4])
     with Compiles(None) as compiles:
         known.run()
     assert [program.name for program in compiles.programs if program.kind == "compiled"] == []
