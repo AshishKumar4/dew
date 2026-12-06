@@ -1837,8 +1837,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     # a step, else at most one more for each group starting after the first and no more groups nonempty than
     # the call's rows (`pricing.walked_tiles`), a split's runs of a group none. A group's steps from its own
     # first row (`group_blocks` at `origin`) are no more than the block grid's steps over its rows.
-    rows = k
-    walk = tgmm_walked(tiles, family, rows=rows, m=m, n=n, groups=g,
+    walk = tgmm_walked(tiles, family, rows=k, m=m, n=n, groups=g,
                        per=None if k_major or whole_steps else g // runs, dense=dense,
                        whole_steps=whole_steps, unstaged=unstaged, interpret=bool(interpret))
     prologue_operands = sides_padded(prologue_operands, prologue_axes, multiple)
@@ -1851,13 +1850,13 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         lhs = rows_padded(lhs, 1, block_m)
     walk_tables = row_tiles.walk_tables(sizes, block_k, origin)
     # A tile summed across programs adds their exact partials by IEEE adds (`Family.fixed_up`), as a split's.
-    tail = _dense_tail(tiles, lhs.dtype, (m, n, rows), (lhs.dtype.itemsize, rhs.dtype.itemsize),
+    tail = _dense_tail(tiles, lhs.dtype, (m, n, k), (lhs.dtype.itemsize, rhs.dtype.itemsize),
                        multiprocessors, balanced=balanced if dense else False, stored=out_dtype.itemsize,
                        gradient=True, plain=unstaged and not exact_sums)
     # Its tiles' CTAs: a pair's tile (`tile_rows`, `tile_columns`) each of its cluster's multiprocessors'.
     programs = launched(family, multiprocessors, walk.slots * tiles.cluster, tail)
     return _tgmm_streamed(
-        (lhs, rhs, *tables), walk_tables, (rows, m, n, g), tiles=tiles, out_dtype=out_dtype,
+        (lhs, rhs, *tables), walk_tables, (k, m, n, g), tiles=tiles, out_dtype=out_dtype,
         dense=tgmm_states_steps(dense=dense, tailed=tail is not None, gather=gather),
         multiprocessors=programs, interpret=interpret, prologue=prologue, prologue_operands=prologue_operands,
         prologue_axes=prologue_axes, exact_sums=exact_sums, tail=tail, k_major=k_major,
