@@ -1164,15 +1164,17 @@ def _inverse_flops(chunk: int) -> float:
     return 4 * chunk ** 3 * (int(math.log2(chunk)) - 1)
 
 
-def stored_unless(call: Call, quiet: Callable[[], jax.Array]) -> Callable[[Callable[[], None]], None]:
-    """A walk step's stores, the function decorated, run unless `quiet()` holds where the call walks a packed
-    row's runs (`Call.runs`: a run's chunk the run beside it stores, `Walked.quiet_first`, `quiet_last`);
-    every other walk stores each step unconditionally, its program as before."""
+def stored_unless(call: Call, quiet: Callable[[], jax.Array], *, only: jax.Array | bool = True
+                  ) -> Callable[[Callable[[], None]], None]:
+    """A walk step's stores, the function decorated, run where `only` holds (a split key head's first key
+    block, `states._split_keys`) unless `quiet()` holds where the call walks a packed row's runs
+    (`Call.runs`: a run's chunk the run beside it stores, `Walked.quiet_first`, `quiet_last`); every other
+    walk stores each step where `only` holds, `only` True its program as before."""
     def run(stores: Callable[[], None]) -> None:
         if call.runs:
-            pl.when(jnp.logical_not(quiet()))(stores)
+            pl.when(jnp.logical_and(only, jnp.logical_not(quiet())))(stores)
         else:
-            stores()
+            pl.when(only)(stores)
 
     return run
 

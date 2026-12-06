@@ -318,13 +318,11 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
                 corrected = algebra.corrected(written, None, state, held.dtype, issue)
             if stores_corrected:
                 # A split key head's first key block's program stores the values all its blocks share.
-                @pl.when(key_start == 0)
+                @stored_unless(call, lambda: sequence.quiet_at(n), only=key_start == 0)
                 def _():
-                    @stored_unless(call, lambda: sequence.quiet_at(n))
-                    def _():
-                        before_store()
-                        held.store(corrected_ref, corrected, n * chunk, chunk, h * value_width + column, bv,
-                                   family=family, smem=lands["corrected"], wait=False)
+                    before_store()
+                    held.store(corrected_ref, corrected, n * chunk, chunk, h * value_width + column, bv,
+                               family=family, smem=lands["corrected"], wait=False)
             gated, decay = _gated_write(walk_call, corrected, loaded, load_scale=load_scale)
             separate = (_last_write(call, keys, k_ref, n * chunk, taken_ref[n] - 1, h // keyed * width,
                                     column_sums(call, scratch), gated) if held.parts > 1 else None)
