@@ -13,7 +13,8 @@ import jax.numpy as jnp
 import numpy as np
 from flax.typing import PrecisionLike
 
-from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import Realization, Statement, bind, contracted
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.precision import at_least_fp32, exact_products
@@ -231,28 +232,47 @@ def symmetric_gram(x: jax.Array, *, transpose: bool = False, conjugate: bool = T
     return _launched_gram(transpose, conjugate, precision, out, interpret_on_cpu)(x)
 
 
+def _symmetric_poly_bwd(precision: PrecisionLike, a: jax.Array, coeffs: jax.Array,
+                        dy: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """The polynomial's pullback at `(a, coeffs)`: the matrix's and the coefficients' cotangents, summed
+    wide, each product formed before its coefficient scales it."""
+    last, batch = a.ndim - 1, tuple(range(a.ndim - 2))
+    wide = at_least_fp32(a.dtype)
+    aw, dpw, cw = a.astype(wide), dy.astype(wide), coeffs.astype(wide)
+    dims = (((last,), (last - 1,)), (batch, batch))
+    sq = jax.lax.dot_general(aw, aw, dims, precision=precision)
+    dc0 = jnp.sum(jnp.diagonal(dpw, axis1=-2, axis2=-1))
+    dc1 = jnp.sum(dpw * aw)
+    dc2 = jnp.sum(dpw * sq)
+    at = jnp.swapaxes(aw, -1, -2)
+    da = cw[1] * dpw + cw[2] * (jax.lax.dot_general(dpw, at, dims, precision=precision)
+                                + jax.lax.dot_general(at, dpw, dims, precision=precision))
+    return da.astype(a.dtype), jnp.stack([dc0, dc1, dc2]).astype(coeffs.dtype)
+
+
 def _launched_polynomial(precision: PrecisionLike, out_dtype, interpret_on_cpu: bool):
-    """The native polynomial, its value the SYRK launch's and its every derivative XLA's of its formula over
-    its matrix widened, its coefficients the launch's parameter, as the Gram's are (`_launched_gram`). The
-    square's coefficient scales one of its operands, `(c2 A) @ A`, so its reverse mode forms each product
-    before it scales (`dy @ A^T` then times `c2`, and `(c2 A)^T @ dy`): `c2 (A @ A)` transposed scales the
-    cotangent first, and a bf16 `A` of `2^-60 I` under `c2 = 2^100` and a cotangent `2^40 I` made `2^140`
-    where its gradient, `2^81 I`, is finite."""
-    def meaning(a, coeffs):
-        wide = at_least_fp32(a.dtype)
-        held, c = a.astype(wide), coeffs.astype(wide)
-        last, batch = held.ndim - 1, tuple(range(held.ndim - 2))
-        squared = jax.lax.dot_general(c[2] * held, held, (((last,), (last - 1,)), (batch, batch)),
-                                      precision=precision)
-        summed = c[0] * jnp.eye(held.shape[-1], dtype=wide) + c[1] * held + squared
-        return summed.astype(out_dtype)
-
-    def value(a, coeffs):
+    """The native polynomial, its value the SYRK launch's, its first reverse order its pullback
+    (`_symmetric_poly_bwd`) and every other order XLA's of its portable formula over its matrix widened
+    (`generation.linear_tangent`). Its pullback is declared, not bound to a meaning (`derivatives.bind`):
+    it forms each product before the square's coefficient scales it, exact at both ends of the range, where
+    any formula's own reverse mode scales first, the cotangent (`c2 (A @ A)`: `c2 = 2^100` under a cotangent
+    of `2^40 I` made `2^140`, the gradient `2^81 I`) or an operand (`(c2 A) @ A`: `c2 A` of a bf16
+    `2^-60 I` at `c2 = 2^-100` flushed to zero, half of the gradient `2^-59 I` lost)."""
+    def forward(a, coeffs):
         return _syrk_run(a, coeffs, transpose=False, conjugate=False, precision=precision,
-                         out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
+                         out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu), ()
 
-    return bind(Statement("test_a_symmetric_gram_and_polynomial_hold_every_order", meaning=meaning),
-                Realization(value, launch=True))
+    def backward(saved, operands, cotangent):
+        del saved
+        a, coeffs = operands
+        return _symmetric_poly_bwd(precision, a, coeffs, cotangent)
+
+    def portable(a, coeffs):
+        return _syrk_portable(a.astype(at_least_fp32(a.dtype)), coeffs, transpose=False, conjugate=False,
+                              precision=precision, out_dtype=out_dtype)
+
+    return contracted("test_a_symmetric_gram_and_polynomial_hold_every_order")(
+        generation.linear_tangent(forward, backward, portable, kind=KernelGlue()))
 
 
 def symmetric_polynomial(a: jax.Array, coeffs, *, precision: PrecisionLike = None, out_dtype=None,
