@@ -606,7 +606,7 @@ def test_a_single_orders_position_an_earlier_dew_saved_resumes_into_phases_by_th
     next(single)
     saved = json.loads(single.get_state())
     single.close()
-    del saved[_position.ENVELOPE]["stages"]
+    saved[_position.ENVELOPE].pop("stages", None)
     stream = unaligned("global", 1).train(DataPartition(window=2))
     assert isinstance(stream, PhasedStream)
     stream.set_state(json.dumps(saved).encode())
