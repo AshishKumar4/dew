@@ -876,10 +876,11 @@ def test_a_biased_sums_bias_gradient_sums_at_fp32_and_rounds_once():
 @pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])
 def test_a_biased_sums_gradient_in_one_operand_holds_the_other_frozen(jitted):
     """`precision.biased` differentiated in one operand, the other frozen (an argument no tangent reaches,
-    under `jax.jit` too), on the cancellation witness's rows: in the product alone, its cotangent the cotangent
-    itself; in the bias alone, the cotangent's columns summed at fp32 and rounded once, 2. The frozen operand's
-    zero stays symbolic through the rule, where one formed beside the moving direction shared a formation
-    barrier its transpose refuses (`with_tangents_formed`); the witness above moves both."""
+    under `jax.jit` too), on the cancellation witness's rows: in the product alone, its cotangent the
+    cotangent itself; in the bias alone, the cotangent's columns summed at fp32 and rounded once, 2. The
+    frozen operand's zero stays symbolic through the rule, where one formed beside the moving direction
+    shared a formation barrier its transpose refuses (`with_tangents_formed`); the witness above moves
+    both."""
     product, bias = jnp.zeros((4, 3), jnp.bfloat16), jnp.zeros((3,), jnp.bfloat16)
     cotangent = jnp.asarray(np.repeat([[2.0 ** 8], [1.0], [-2.0 ** 8], [1.0]], 3, axis=1), jnp.bfloat16)
     staged = jax.jit if jitted else (lambda function: function)
@@ -894,7 +895,8 @@ def test_a_biased_sums_gradient_in_one_operand_holds_the_other_frozen(jitted):
 
     np.testing.assert_array_equal(np.asarray(in_product(product, bias), np.float32),
                                   np.asarray(cotangent, np.float32))
-    np.testing.assert_array_equal(np.asarray(in_bias(bias, product), np.float32), np.full((3,), 2.0, np.float32))
+    np.testing.assert_array_equal(np.asarray(in_bias(bias, product), np.float32),
+                                  np.full((3,), 2.0, np.float32))
 
 
 def test_a_decoded_mxfp8_operand_preserves_its_linear_rule():
