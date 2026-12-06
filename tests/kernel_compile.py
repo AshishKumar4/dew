@@ -509,13 +509,18 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
 
     def compiled() -> dict:
         executable = lowered.compile()
+        if compiling is not None:
+            _held_printed(compiling, modules)
         return {"thunks": [[name, base64.b64encode(proto).decode()]
                            for name, proto in assembled.executable_thunks(executable)],
                 "route": None if mesh is None else _route(lowered, executable, mesh), "program": True}
 
+    def covers(kept: dict) -> bool:
+        return set(modules) <= _usable_dumps(kept["dumps"].items()).keys()
+
     try:
         with printing:
-            made = compile_records.kept(_record_key(lowered, generation, mesh), compiled)
+            made = compile_records.kept(_record_key(lowered, generation, mesh), compiled, covers)
     except jax.errors.JaxRuntimeError as error:
         asked = report.shared_asked(error)
         if asked is None:
@@ -1311,27 +1316,47 @@ def _ordered_builds(generation: str) -> tuple[str, ...]:
     return tuple(sorted(judged_builds(generation), key=lambda build: build not in cuda_builds()))
 
 
+def _usable_dumps[T](dumps: Iterable[tuple[T, str]]) -> dict[str, tuple[T, str]]:
+    """Of `dumps` (each a PTX module's text beside what names it), each kernel's, by its name and launch (its
+    entry's, `assembled.kernel_of`), where it is the one dump of that name: two of one name bound to neither,
+    no name telling two modules apart."""
+    named: dict[str, list[tuple[T, str]]] = {}
+    for found in dumps:
+        if (entry := PTX_ENTRY.search(found[1])) is not None:
+            named.setdefault(assembled.launch_name(*assembled.kernel_of(entry.group(1))), []).append(found)
+    return {name: only for name, (only, *others) in named.items() if not others}
+
+
+def _held_printed(directory: Path, modules: Mapping[str, str]) -> None:
+    """Into `directory`, beside a program's compile's dumps, the PTX this process printed before of each of
+    `modules`' kernels that compile printed none of (`PTX`: Mosaic compiles a module once a process), so its
+    record (`compile_records`) holds every kernel's, whichever process reads it."""
+    printed = _usable_dumps((path, path.read_text()) for path in directory.glob("*.ptx"))
+    for name, module in modules.items():
+        if name not in printed and module in PTX:
+            Path(directory, f"{name}_held.ptx").write_text(PTX[module])
+
+
 def _read_printed(dumps: Iterable[Path], modules: Mapping[str, str]) -> None:
     """Each PTX module Mosaic GPU dumped (`_dumped`) of `dumps` whose kernel's name and launch (its entry's,
     `assembled.kernel_of`) `modules` names, kept by the module `modules` gives it (`PTX`): a program's
     calls' (`report.kernel_modules`, its compile's dumps) or a certification's own kernels' (the dumps its
     own compile wrote, `_Bound.compiling`), each dump read again only once it changes (`_READ`: Mosaic
     numbers each compile's dumps afresh, so a later module may be written over an earlier one's file); two
-    fresh dumps of one name bound to neither, no name telling two modules apart. A module's dumps share no
-    name of its own, so its resource estimate, dumped as it lowers, and its PTX, as it compiles, are not
-    paired by their files; nor is a module's PTX ever another's of its name: Mosaic compiles a module once a
-    process, so a later run's certification of it prints none and reads the PTX its first compile printed,
-    by its module (`_Rebuilt`)."""
-    fresh: dict[str, list[tuple[Path, tuple[int, int], str]]] = {}
+    fresh dumps of one name bound to neither (`_usable_dumps`). A module's dumps share no name of its own, so
+    its resource estimate, dumped as it lowers, and its PTX, as it compiles, are not paired by their files;
+    nor is a module's PTX ever another's of its name: Mosaic compiles a module once a process, so a later
+    run's certification of it prints none and reads the PTX its first compile printed, by its module
+    (`_Rebuilt`)."""
+    fresh = []
     for path in sorted(dumps):
         stamp = (status := path.stat()).st_mtime_ns, status.st_size
-        if _READ.get(path) == stamp or (entry := PTX_ENTRY.search(text := path.read_text())) is None:
-            continue
-        if (name := assembled.launch_name(*assembled.kernel_of(entry.group(1)))) in modules:
-            fresh.setdefault(name, []).append((path, stamp, text))
-    for name, ((path, stamp, text),) in ((name, dumps) for name, dumps in fresh.items() if len(dumps) == 1):
-        _READ[path] = stamp
-        PTX[modules[name]] = text
+        if _READ.get(path) != stamp:
+            fresh.append(((path, stamp), path.read_text()))
+    for name, ((path, stamp), text) in _usable_dumps(fresh).items():
+        if name in modules:
+            _READ[path] = stamp
+            PTX[modules[name]] = text
 
 
 def _certified_modules() -> dict[str, str]:
