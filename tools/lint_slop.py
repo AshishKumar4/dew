@@ -102,7 +102,7 @@ Scope is per rule, because the rules are not all about the same thing:
   `compile` at a width of its own: a `concurrent.futures.ThreadPoolExecutor`
   handed such work takes one worker or a width `compile_threads()` of
   `dew.nn.kernels.templates.compiling` caps (its module excepted), the process's
-  compile width, which every compile pool shares (owner, 2026-11-22: a test's
+  compile width, which every compile pool shares (a test's
   own pool of compiles oversubscribed a task's CPUs). A compile through
   `xla_compiled` waits for a compile slot, whatever its pool's width.
 - SLOP033 is about tests (tools/lint_assertions.py): no test pins a choice Dew
