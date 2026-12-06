@@ -227,6 +227,12 @@ def _walked_keys(call: Call, table: Table | None) -> tuple[bool, int, Call]:
     return plain, key_width, walk_call
 
 
+def _memory_row(call: Call, head, key_start, base, i):
+    """The row of the memories `[.. * HV * Dk, Dv]` where chunk or row `base`'s key slice `i` of value head
+    `head` starts, its key block from `key_start` (`_states`' stores and reads)."""
+    return (base * call.heads + head) * call.width + key_start + i * call.block
+
+
 @lowered_once
 def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tiles: Tiles,
             table: Table | None = None):
@@ -269,10 +275,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
         sequence = tables.unpacked(Walked, lambda i: seq_ref[s, i])
         row = sequence.row
         roled = role_tiles(staging, landing, walkers)
-
-        def memory(base, i):
-            return (base * call.heads + h) * width + key_start + i * call.block
-
+        memory = functools.partial(_memory_row, call, h, key_start)
         walked = j * walked_width
         chunks, entering = _state_streams(call, streams, k_ref, w_ref, u_ref, h0_ref, h, key_start, walked,
                                          key_width, walked_width, lambda i: memory(row, i), slices,
