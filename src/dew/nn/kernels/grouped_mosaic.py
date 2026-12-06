@@ -723,8 +723,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         its shared bytes at that tail: one plan (`_tail`) of the call as it runs (`_ran`)."""
         ran = self._ran(ba, config, target)
         registers, plan = self._tail(ba, config, target, ran)
-        shared = (None if registers is None
-                  else self.staged_bytes(ba, config, target, planned=ran, tailed=plan is not None))
+        shared = None if registers is None else self._staged(ba, config, target, ran, tailed=plan is not None)
         return {'registers': registers, 'balanced': False if plan is None else plan, 'shared': shared}
 
     def launch_of(self, ba, config: tiling.Tiles, target=None) -> resources.Launch:
@@ -997,22 +996,26 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         return hooks_lower(ba, dtype, target)
 
-    def staged_bytes(self, ba, config: tiling.Tiles, target, *, planned: tuple | None = None,
-                     tailed: bool | None = None) -> int:
+    def staged_bytes(self, ba, config: tiling.Tiles, target) -> int:
+        """The kernel's own shared bytes at `config` (`_staged`), at the tail of the one plan of the call as
+        it runs (`_ran`, `_tail`)."""
+        ran = self._ran(ba, config, target)
+        plan = self._tail(ba, config, target, ran)[1]
+        return self._staged(ba, config, target, ran, tailed=plan is not None)
+
+    def _staged(self, ba, config: tiling.Tiles, target, planned: tuple, *, tailed: bool) -> int:
         # The kernel's own allocations at `config` (`allocations.Allocations`), counted as Mosaic's resource
         # estimate counts them (`resources.shared_bytes`): its streams' stages, its side operands' staging,
         # its outputs' staging as its family stages them, and every barrier (at a block's edge, a Hopper
         # tile's barriers alone took it 128 bytes past). A scoped walk and the output staged after it
         # reuse shared memory; persistent rings and output staging remain live together. `planned` and
-        # `tailed`, the call as it runs (`_ran`) and its balanced tail where its caller's plan holds them
-        # (`_stated`).
+        # `tailed`, the call as it runs (`_ran`) and whether its plan's tail is balanced (`_tail`).
         from .templates import resources
         from .templates.gemm import pricing
 
         family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-        ran, tile = self._ran(ba, config, target) if planned is None else planned
+        ran, tile = planned
         ran_family = pricing.family_of(tile, ran.arguments['tokens'].dtype, target)
-        tailed = self.balanced(ba, config, target) if tailed is None else tailed
         steps = self._steps(ran, tile, ran_family, tailed=tailed)
         scope = self._scope(ran, tile, ran_family, steps, target)
         return resources.shared_bytes(family, scope(config.stages))
