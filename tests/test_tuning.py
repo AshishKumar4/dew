@@ -829,6 +829,29 @@ def test_a_derivation_reading_a_fact_its_key_omits_is_derived_each_start(tmp_pat
     assert len(calls) == 2, calls
 
 
+def test_a_derivation_whose_refusals_moved_as_it_derived_is_kept_by_no_start(tmp_path):
+    """A derivation that read its own launch's refusals after another compile refused a config of it, past
+    the snapshot its key states (`report.derivation_inputs`), is kept by no start: its config is the moved
+    refusals' (the next tile, or none), and kept under the snapshot's key a fresh process with no refusal
+    took it (the kernels audit of 2026-12-05, row 15491). A start after derives it again."""
+    from dew.nn.kernels.templates import base, report
+
+    op, ba, target, inputs, contexts, derive = _derivation_call()
+    calls: list = []
+
+    def stepping(op, ba, target):
+        calls.append(1)
+        report.refuse([(inputs[0], "a config another compile refused", frozenset({"kernel"}))])
+        report.refusals_of(inputs[0])
+        return derive(op, ba, target)
+
+    with tuning.verdicts_kept_in(str(tmp_path)), report.refusals():
+        base._kept_derivation(stepping, op, ba, target, inputs, contexts)
+        tuning._CHOICES.clear()
+        base._kept_derivation(stepping, op, ba, target, inputs, contexts)
+    assert len(calls) == 2, calls
+
+
 def test_a_derivation_kept_under_one_matmul_precision_answers_no_start_under_another(tmp_path):
     """A launch's derivation reads JAX's matmul precision (an fp32 attention call's parts sum in the tensor
     cores' accumulator, which refuses the Mosaic mainloop above the default), so a start under another
