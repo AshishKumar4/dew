@@ -1088,9 +1088,13 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
         if not one_wave(chosen):
             held = self.states_held(ba, chosen, target, training=training)
-            return self._walked(ba, chosen, target,
-                                self._programs(ba, chosen, target, training=training)
-                                // (target.multiprocessors * held), training=training, refused=refused)
+            # The waves its programs take, a part wave counted whole: Lightning attention's 256 states
+            # programs on a GH200's 132 multiprocessors, one a multiprocessor, ran two waves ungrouped (1.94),
+            # each reading its head's keys apart (127 us against fla's chunk_fwd_h's 82,
+            # REC-m2-fwd-prof-gh200).
+            programs = self._programs(ba, chosen, target, training=training)
+            waves = -(-programs // (target.multiprocessors * held))
+            return self._walked(ba, chosen, target, waves, training=training, refused=refused)
         # Narrower only while the fast backward holds where it held at the block given way from, and only
         # while the block's states ring holds one stage: of one wave, the widest whose ring holds two.
         held = trains(trained)
@@ -1124,13 +1128,13 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """`tiles` with the value blocks of one sequence and head a walk program takes (`Tiles.walkers`),
         one a consumer role beside one producer, where its states launch's programs fill `waves` waves of
         the device's: the most roles the family's program takes (`Family.consumers`) that divide the head's
-        value blocks, no more than its waves (a grouped grid still fills a wave), whose launches hold their
-        registers at that many roles' budget (`Family.registers`) and their shared memory, at its stage
-        rule (`_staged`); one role else. A walk's chain waits a chunk on its products: the states launch
-        took 1.04 ms over 66 waves of programs of about 6.6 chunks in a Qwen3.5-4B training step at 4x6,144
-        tokens a device on an H100, one 256-thread program a multiprocessor (two roles hold its 128
-        registers' need and the reverse launch's 184 within their 232, and read the head's keys once for
-        both)."""
+        value blocks, no more than its waves (a grouped grid runs in their time, its roles reading their
+        head's keys once), whose launches hold their registers at that many roles' budget
+        (`Family.registers`) and their shared memory, at its stage rule (`_staged`); one role else. A walk's
+        chain waits a chunk on its products: the states launch took 1.04 ms over 66 waves of programs of
+        about 6.6 chunks in a Qwen3.5-4B training step at 4x6,144 tokens a device on an H100, one 256-thread
+        program a multiprocessor (two roles hold its 128 registers' need and the reverse launch's 184 within
+        their 232, and read the head's keys once for both)."""
         family = bundle(target, _dtype(ba))
         assert family is not None
         _, columns, _ = _widths(ba, family, training=training)
