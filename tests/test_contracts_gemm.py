@@ -862,6 +862,17 @@ def test_a_biased_sum_holds_every_order(edge):
     assert_contract(precision.biased, primals, direction, cotangent, f"a biased sum {edge}", plain_fn=plain)
 
 
+def test_a_biased_sums_bias_gradient_sums_at_fp32_and_rounds_once():
+    """`precision.biased`'s bias gradient over rows whose bf16 cotangents cancel (2^8, 1, -2^8, 1 down each
+    column): summed at fp32 and rounded once to the bias's bfloat16, 2, where a bfloat16 sum in either
+    pairing loses a 1 (2^8 + 1 rounds to 2^8); the product's cotangent the cotangent itself."""
+    product, bias = jnp.zeros((4, 3), jnp.bfloat16), jnp.zeros((3,), jnp.bfloat16)
+    cotangent = jnp.asarray(np.repeat([[2.0 ** 8], [1.0], [-2.0 ** 8], [1.0]], 3, axis=1), jnp.bfloat16)
+    d_product, d_bias = jax.vjp(precision.biased, product, bias)[1](cotangent)
+    np.testing.assert_array_equal(np.asarray(d_bias, np.float32), np.full((3,), 2.0, np.float32))
+    np.testing.assert_array_equal(np.asarray(d_product, np.float32), np.asarray(cotangent, np.float32))
+
+
 def test_a_decoded_mxfp8_operand_preserves_its_linear_rule():
     codes = np.ones((2, 32), jnp.float8_e4m3fn)
     stored = np.asarray([[0], [127]], np.uint8).view(jnp.float8_e8m0fnu)
