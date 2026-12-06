@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import hashlib
 import importlib
 import math
 from collections.abc import Hashable, Iterable, Mapping, Sequence
@@ -34,7 +35,7 @@ import numpy as np
 from egglog import BaseExpr, DagCostModel, EGraph, get_callable_fn
 
 from dew._cache import ALGEBRA
-from dew.algebra import terms
+from dew.algebra import stored, terms
 
 
 @dataclasses.dataclass(frozen=True)
@@ -372,16 +373,38 @@ class _Program:
         integrality[:len(self.nodes)] = 1
         lower = np.asarray([low for _, low, _ in self.rows])
         upper = np.asarray([high for _, _, high in self.rows])
+        bounds = (np.zeros(self.width), self.upper)
 
-        optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality,
-                       bounds=(np.zeros(self.width), self.upper), options=dict(ALGEBRA.value.oracle))
+        # The program's optimum is a function of its arrays and its solver's identity alone (`oracle`), so
+        # one solved in any process sharing the store is read, not solved again (row 15743).
+        name = _verdict_name((cost, matrix.data, matrix.indices, matrix.indptr, lower, upper, integrality,
+                              *bounds))
+        held = stored.verdict(name)
+        if held is not None and len(held.get("chosen", ())) == self.width:
+            self.chosen = np.asarray(held["chosen"], float)[:len(self.nodes)]
+            return float(held["optimum"])
+        optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality, bounds=bounds,
+                       options=dict(ALGEBRA.value.oracle))
         if optimum.status == 2:
             raise ValueError(f"no DAG of the e-graph's nodes holds its root: {optimum.message}")
         if not optimum.success or optimum.x is None:
             raise RuntimeError(f"HiGHS proved no optimum of the extraction (status {optimum.status}): "
                                f"{optimum.message}")
+        stored.keep_verdict(name, {"optimum": float(optimum.fun), "chosen": optimum.x.tolist()})
         self.chosen = optimum.x[:len(self.nodes)]
         return float(optimum.fun)
+
+
+def _verdict_name(arrays: Sequence[np.ndarray]) -> str:
+    """The name of the oracle's verdict on the integer program `arrays` state (its costs, its rows' matrix and
+    bounds, its integrality and its variables' bounds): their bytes, each with its type and shape, and the
+    solver's identity (`oracle`), under which HiGHS's MIP is deterministic."""
+    digest = hashlib.blake2b(repr(oracle()).encode(), digest_size=20)
+    for array in arrays:
+        held = np.ascontiguousarray(array)
+        digest.update(f"{held.dtype.str}{held.shape}".encode())
+        digest.update(held.tobytes())
+    return digest.hexdigest()
 
 
 def _priced[Price: Linear](nodes: Iterable[Node[Price]], identity: Price) -> Price:

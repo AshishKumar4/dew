@@ -97,9 +97,10 @@ def filled(*given):
                  else jnp.broadcast_to(jnp.asarray(value, jnp.float32), shape) for shape, value in given)
 
 
-EXTRACTED_IN_A_PROCESS = """import dataclasses, hashlib, json
+EXTRACTED_IN_A_PROCESS = """import dataclasses, hashlib, json, sys
 import scipy.optimize
 from egglog import DagCostModel, EGraph, Expr, StringLike, union
+from dew._cache import ALGEBRA
 from dew.algebra import extract
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -133,21 +134,43 @@ for name, leaf in zip("abcd", leaves):
 root = leaves[0].joined(leaves[1], leaves[2], leaves[3])
 graph.register(root, union(root).with_(leaves[3].joined(leaves[2], leaves[1], leaves[0])))
 model = DagCostModel(marginal_cost=lambda _, node: Price(1.0), identity=Price(0.0))
-form, price = extract.extracted(graph, root, model)
+# A time limit as its argument names one: another option of its solves (`extract.oracle`).
+limited = (("time_limit", float(sys.argv[1])),) if len(sys.argv) > 1 else ()
+with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=(*ALGEBRA.value.oracle, *limited))):
+    form, price = extract.extracted(graph, root, model)
 print(json.dumps([programs, str(form), price.value]))
 """
 
 
-def test_an_exact_extraction_is_one_program_and_one_choice_in_every_process():
+def _extracted_in_a_process(store, *arguments, seed: str = "1") -> list:
+    """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`: the digests of
+    the programs it solved, the form it took and its price."""
+    done = subprocess.run([sys.executable, "-c", EXTRACTED_IN_A_PROCESS, *arguments], capture_output=True,
+                          text=True, check=False, env={**os.environ, "PYTHONHASHSEED": seed,
+                                                       "JAX_PLATFORMS": "cpu", "DEW_DERIVED_DIR": str(store)})
+    assert done.returncode == 0, done.stderr[-3000:]
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def test_an_exact_extraction_is_one_program_and_one_choice_in_every_process(tmp_path):
     """The exact extractor (`extract.extracted`, the oracle's solver) states one integer program for one
     e-graph in every process, and so takes one of its equal-priced forms in every one: its rows read each
     node's child classes in the order the node reads them, where a set's order, its members' hashes', moved
-    with the process's (`PYTHONHASHSEED`) and HiGHS's choice among a tie with it."""
-    found = []
-    for seed in ("1", "2", "3"):
-        done = subprocess.run([sys.executable, "-c", EXTRACTED_IN_A_PROCESS], capture_output=True, text=True,
-                              check=False, env={**os.environ, "PYTHONHASHSEED": seed, "JAX_PLATFORMS": "cpu"})
-        assert done.returncode == 0, done.stderr[-3000:]
-        found.append(json.loads(done.stdout.strip().splitlines()[-1]))
+    with the process's (`PYTHONHASHSEED`) and HiGHS's choice among a tie with it. Each process keeps a store
+    of its own, so each solves."""
+    found = [_extracted_in_a_process(tmp_path / seed, seed=seed) for seed in ("1", "2", "3")]
     assert found[0][0], "the extraction solved no program"
     assert found[1] == found[0] and found[2] == found[0], found
+
+
+def test_an_exact_extractions_verdict_is_read_by_another_process_never_across_its_solves_options(tmp_path):
+    """The oracle's verdict on an integer program (`extract._Program._least`) is kept in the derived store
+    and read by another process keeping the store in the same place, which solves no program and takes the
+    first's form at its price; a process whose solves set another option (a time limit) solves the programs
+    again (`extract.oracle`), and one keeping its store elsewhere solves them again too. Row 15743: models'
+    tests under the oracle solved the same programs again in every test, 47.6 s of a 77.8 s session."""
+    programs, form, price = _extracted_in_a_process(tmp_path / "shared")
+    assert programs, "the extraction solved no program"
+    assert _extracted_in_a_process(tmp_path / "shared") == [[], form, price]
+    assert _extracted_in_a_process(tmp_path / "shared", "1e6")[0] == programs
+    assert _extracted_in_a_process(tmp_path / "elsewhere")[0] == programs

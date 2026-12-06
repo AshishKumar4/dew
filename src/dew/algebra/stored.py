@@ -321,6 +321,47 @@ def written(name: str, record: Mapping) -> None:
     _files.write_atomically(os.path.join(directory(), f"{name}.json"), f"{_summed(name, body)}\n{body}")
 
 
+VERDICTS = "verdicts"
+"""The oracle's verdicts' directory within the store's (`directory`): each an integer program's optimum
+(`dew.algebra.extract._Program._least`), named by the program and its solver's identity."""
+
+
+def verdict(name: str) -> dict | None:
+    """The oracle's verdict `name` as `keep_verdict` wrote it, None where none is held, or its text is not
+    its own (`_summed`) or no record."""
+    try:
+        with open(_verdict_path(name), "rb") as file:
+            text = file.read()
+    except OSError:
+        return None
+    summed, _, body = text.decode(errors="replace").partition("\n")
+    if summed != _summed(name, body):
+        return None
+    try:
+        record = json.loads(body)
+    except ValueError:
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def keep_verdict(name: str, record: Mapping) -> None:
+    """`record` written as the oracle's verdict `name` where the store is written (`written`); none where
+    it is the read-only store or cannot be written, the program solved again where next asked."""
+    try:
+        if _one_directory(directory(), shipped()):
+            return
+        path = _verdict_path(name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        body = json.dumps(record, sort_keys=True)
+        _files.write_atomically(path, f"{_summed(name, body)}\n{body}")
+    except OSError as error:
+        _log.debug("the oracle's verdict %s not kept: %s", name, error)
+
+
+def _verdict_path(name: str) -> str:
+    return os.path.join(directory(), VERDICTS, f"{name}.json")
+
+
 def _appended(region: terms.Region, literals_from: int, shapes_from: int) -> None:
     """That the shapes a derivation appended to `region` past `shapes_from` are its literals' appended past
     `literals_from`, each in its order at its own shape, as a reading replays them (`loaded`); `Unstated`
