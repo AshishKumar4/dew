@@ -431,3 +431,28 @@ def _same_codes(converted, rounded):
 def _swiglu(gate, up):
     """A gated MLP's SwiGLU of its rounded gate and up, in fp32."""
     return jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)
+
+
+def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
+    """A blockwise FP8 recipe's kernel gradient (`grouped_quantized.MosaicStepScaledTgmm`) called dense, its
+    256 rows two 128-row steps on an H100's derivation: its walk is the dense one its planner priced, its
+    tables static (`mosaic_gpu.tgmm`'s `dense`), so its program reads its group sizes nowhere (row 15668: the
+    launch dropped `dense` at its emission and its kernel walked a grouped table its planner never priced)."""
+    from dew.nn import programs
+    from dew.nn.kernels import grouped_quantized
+
+    fp8 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float8_e4m3fn)
+    scales = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
+
+    def gradient(tokens, cotangent, sizes, rows, columns):
+        return grouped_quantized.MosaicStepScaledTgmm()(
+            tokens, cotangent, sizes, out_dtype="float32", interpret=False, exact_sums=True, dense=True,
+            step_scales=(rows, columns))
+
+    with generation.assumed("sm90"):
+        program = jax.make_jaxpr(gradient)(fp8((256, 128)), fp8((256, 128)),
+                                           jax.ShapeDtypeStruct((1,), jnp.int32), scales((2, 128)),
+                                           scales((2, 128)))
+    flat = programs.flattened(program.jaxpr)[0]
+    sizes = flat.invars[2]
+    assert not [eqn.primitive.name for eqn in flat.eqns if sizes in eqn.invars]
