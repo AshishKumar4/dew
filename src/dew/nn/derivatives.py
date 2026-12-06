@@ -395,25 +395,21 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         raise ValueError(f"{statement.contract}: a bound tangent differentiates its meaning")
 
     def differentiated(*arguments):
-        # The value through the bound function, so a second order differentiates the meaning again; the
-        # meaning differentiated over the operands a tangent reaches alone, a frozen one's symbolic zero never
-        # formed: tied to a moving direction in one formation barrier (`with_tangents_formed`), a zero
-        # transposes not (a frozen bias's gradient of `precision.biased`).
+        # The value through the bound function, so a second order differentiates the meaning again. Its
+        # tangents formed together, a frozen leaf's symbolic zero among them, which the schedule ties to
+        # nothing (`with_tangents_formed`: a zero formed beside a moving direction shares a barrier its
+        # transpose refuses, a frozen bias's gradient of `precision.biased`); the meaning differentiated over
+        # the leaves a tangent reaches alone, each frozen leaf its primal (`jax.jvp` takes no symbolic zero).
         *static, primals, tangents = arguments
         value = bound(*_placed(static, primals, fixed))
-        live = [index for index, along in enumerate(tangents) if not isinstance(along, SymbolicZero)]
-        if not live:
+        formed = _leaves(scheduled(*tangents))
+        live = [not isinstance(along, SymbolicZero) for along in formed]
+        if not any(live):
             return value, jax.tree.map(jnp.zeros_like, value)
-
-        def over_live(*moving):
-            operands = list(primals)
-            for index, operand in zip(live, moving, strict=True):
-                operands[index] = operand
-            return meaning(*_placed(static, operands, fixed))
-
+        moving, fill = programs.holes(tuple(primals), live)
         jvp = jax.jvp if realization.intercepted else _cache.unintercepted(jax.jvp)
-        return value, jvp(over_live, tuple(primals[index] for index in live),
-                          scheduled(*(tangents[index] for index in live)))[1]
+        return value, jvp(lambda *leaves: meaning(*_placed(static, fill(leaves), fixed)), tuple(moving),
+                          tuple(along for along, keep in zip(formed, live, strict=True) if keep))[1]
 
     bound = contracted("test_a_bound_meaning_holds_every_order")(
         declared_tangent(_tangent_kind(statement, realization), realization.value, differentiated,
