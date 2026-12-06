@@ -13,6 +13,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   them as before. TensorStore is now a direct dependency (at least 0.1.84, which Orbax already requires),
   and Dew requires orbax-checkpoint 0.12.9 or later, up from 0.12.4.
 
+- CI leaves a GPU prepare ungraded when its baseline storage cannot be listed. A prepare whose cached
+  result disappears is scheduled again on its own, without losing other rows in the task.
+
 - Editing documentation strings in CI's Python tools no longer invalidates every test result.
   Changing an executable constant still triggers a cold plan.
 

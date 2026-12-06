@@ -168,6 +168,24 @@ def test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest
     assert all((tmp_path / f"runs-{name}").exists() for name in names)
 
 
+def test_a_missing_kept_dry_prepare_yields_its_exact_stale_row(ci, tmp_path, monkeypatch, cache_worker):
+    file = "tests/test_prepare.py"
+    source = "def test_cell(): raise AssertionError('packed prepare ran cold')\n"
+    written(tmp_path, {"test_prepare.py": source})
+    for relative in ci.prepares.RECIPE:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(ROOT / relative)
+    cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
+    (cut, _), = ci.prepares.partition([file + "::test_cell"], {}, 300)
+    group = ci.varied(cut, ci.prepares.variant("sm90", users=False))
+    rows, remaining = ci.unrun("3.12", [file], group, None, "on", ci.prepare_shared("3.12"), network=False,
+                               kept={file: ("GenuineIntel-6-143", "0" * 64)}, judged=None, deadline=300)
+    assert not remaining
+    row, = rows
+    assert (row["name"], row["kind"], row["exitCode"]) == (ci.row("3.12", file, group), ci.STALE, 1)
+
+
 def flaky_row(root: Path) -> tuple[Path, str]:
     """tests/test_a.py made flaky: red where FAIL is set, its red run executing a unit its green runs never do
     (src/flaky.py's `failing`), so the red's executed set, and key, are its own: the file and its text."""

@@ -635,20 +635,33 @@ class FileStore:
     def listed(self, prefix: str) -> list[str]:
         """Every key under `prefix` (a string's prefix, as the Worker's listing takes it), without it,
         sorted."""
-        directory,_,_=prefix.rpartition('/')
-        base=self.root/_path_of_key(directory) if directory else self.root
-        found = []
-        for directory, names, _ in os.walk(base):
-            for name in list(names):
-                if name.endswith(VERSIONS):
-                    relative=Path(directory).relative_to(self.root)/name[:-len(VERSIONS)]
-                    key=_key_of_path(relative)
-                    # A directory a reader made (`newest`) holds no version: no key.
-                    versions = Path(directory) / name
-                    latest = max((n for n in os.listdir(versions) if n.isdigit()), default=None)
-                    if key.startswith(prefix) and latest and (versions / latest).stat().st_size:
-                        found.append(key[len(prefix):])
-                    names.remove(name)
+        parent, _, _ = prefix.rpartition('/')
+        base = self.root / _path_of_key(parent) if parent else self.root
+        pending, found = [base], []
+        try:
+            while pending:
+                directory = pending.pop()
+                try:
+                    entries = os.scandir(directory)
+                except FileNotFoundError:
+                    if directory == base and self.root.is_dir():
+                        return []  # The store exists but the requested prefix does not.
+                    raise
+                with entries:
+                    for entry in entries:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        path = Path(entry.path)
+                        if not entry.name.endswith(VERSIONS):
+                            pending.append(path)
+                            continue
+                        key = _key_of_path(path.relative_to(self.root).with_name(entry.name[:-len(VERSIONS)]))
+                        if key.startswith(prefix):
+                            latest = max((n for n in os.listdir(path) if n.isdigit()), default=None)
+                            if latest and (path / latest).stat().st_size:
+                                found.append(key[len(prefix):])
+        except OSError as error:
+            raise Unavailable(f"LIST {prefix}: {error}") from error
         return sorted(found)
 
     @contextlib.contextmanager
