@@ -352,13 +352,11 @@ class _Computation:
     constants: dict[str, int] = field(default_factory=dict)
 
 
-def hlo_module(source: str | Iterable[str] | bytes | jax.stages.Compiled):
+def hlo_module(source: str | Iterable[str] | jax.stages.Compiled):
     """The HLO module `source` holds: a compiled executable's optimized one (its first, as JAX's own
-    `Compiled.as_text` prints it), its serialization (`HloModuleProto` bytes, as a record keeps it), or one
-    written as text (an XLA dump, whole or as its lines; a module a test writes), read by XLA's own parser
-    (`dew.telemetry.hlo.module_from_text`). None for an executable that holds no module."""
-    if isinstance(source, bytes):
-        return source
+    `Compiled.as_text` prints it), or one written as text (an XLA dump, whole or as its lines; a module a
+    test writes), read by XLA's own parser (`dew.telemetry.hlo.module_from_text`). None for an executable
+    that holds no module."""
     if isinstance(source, jax.stages.Compiled):
         executable = source.runtime_executable()
         modules = [] if executable is None else executable.hlo_modules()
@@ -387,8 +385,8 @@ def _read(source: str | Iterable[str] | bytes | jax.stages.Compiled, *, describe
     instruction beside its work: no traced name, no result's buffers, groups or types, and a backend
     config and frontend attributes only where it reads them (a custom call's, a loop's), which a module of
     many fusions reads again for each of its instructions (row 13739: 286,407 instructions, 10 s a
-    count)."""
-    module = hlo_module(source)
+    count). A module's serialization (`HloModuleProto` bytes, as a record keeps it) is read as it is."""
+    module = source if isinstance(source, bytes) else hlo_module(source)
     computations: dict[str, _Computation] = {}
     entry = None
     if module is None:
