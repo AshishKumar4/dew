@@ -1,4 +1,4 @@
-"""No forecasts in Dew's prose (the bible): the lines a change adds to its docs and prose (Markdown,
+"""No forecasts in Dew's prose: the lines a change adds to its docs and prose (Markdown,
 anywhere but recorded and fixture data) and its commits' messages name no calendar date after the day they
 were written. A date work is expected by is a forecast; a measurement's timestamp, on or before its
 commit, is not. Nor does any line a change adds, in any file, or its commits' messages name one of the

@@ -1,5 +1,5 @@
-"""Bible §7's banned assertions, read in a test file for tools/lint_slop.py, each rule a finding's line,
-column, code and message (`Found`):
+"""CONTRIBUTING's banned assertions and a silent skip, read in a test file for tools/lint_slop.py,
+each rule a finding's line, column, code and message (`Found`):
 
 - SLOP008: a first-party module, or a table or registry it holds, replaced instead of a seam taken; or a
   private attribute of an object the test made spied on or replaced (class 3).
@@ -114,7 +114,7 @@ def _spied(node: ast.Call, table: dict[str, str]) -> str:
 def mocks(module: Parsed, parent: Sequence[str]) -> Iterator[Found]:
     """SLOP008: a first-party module, or a table or registry it holds, replaced
     instead of a seam taken; or a private attribute of an object the test made spied on or replaced
-    (`_spied`), whose calls, counts or traces are the code under test's internals (bible §7's class 3:
+    (`_spied`), whose calls, counts or traces are the code under test's internals (banned assertion 3:
     observe the public outcome instead: transfers, reuse, release, results)."""
     for node, table in scopes.scoped(module.tree.body, {}, parent):
         if not isinstance(node, ast.Call) or not node.args:
@@ -154,7 +154,7 @@ def _returned(tree: ast.Module) -> dict[str, frozenset[int] | None]:
     """The functions `tree` defines, at any depth, that return captured output (`_captured`), by name: None
     where one returns it whole, else the positions of a returned tuple that hold it (as a helper that runs a
     command and returns `(code, capsys.readouterr().out)` does), so a test's sentence looked for in what it
-    returns is one looked for in captured output (bible §7's class 5)."""
+    returns is one looked for in captured output (banned assertion 5)."""
     found: dict[str, frozenset[int] | None] = {}
     for function in ast.walk(tree):
         if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
@@ -397,7 +397,7 @@ def _fails_only(test: ast.expr, table: dict[str, str]) -> bool:
 
 def statuses(module: Parsed, parent: Sequence[str]) -> Iterator[Found]:
     """SLOP029: a test whose every assertion is that a process failed, read from its exit status alone
-    (`_fails_only`), which a crash passes as well as the refusal it is after (bible §7's class 7): assert
+    (`_fails_only`), which a crash passes as well as the refusal it is after (banned assertion 7): assert
     the structured state the refusal reports or leaves (its verdict, its records, the files it never
     wrote) as well."""
     named = {id(node): table for node, table in scopes.scoped(module.tree.body, {}, parent)}

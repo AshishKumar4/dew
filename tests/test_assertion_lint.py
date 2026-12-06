@@ -1,4 +1,4 @@
-"""tools/lint_slop.py's case tables: row 1878's lints and bible §7's banned assertions in a test
+"""tools/lint_slop.py's case tables: row 1878's lints and CONTRIBUTING's banned assertions in a test
 (tools/lint_assertions.py), each case reported and its neighbours spared."""
 
 import pytest
@@ -119,7 +119,7 @@ BANNED_ASSERTION_LINTS = {
             "    assert chosen.dtype_bits == 16\n"),
     }, "tests/test_tiles.py", (4, 6, 9, 12)),
 }
-"""Bible §7's banned assertions the slop lint enforces, a case each, by code: the files
+"""CONTRIBUTING's banned assertions the slop lint enforces, a case each, by code: the files
 linted, the file the findings are in, their lines. SLOP008 (class 3): a private attribute of an object the
 test made, spied on or replaced; a public attribute or a dunder is not. SLOP011 (class 5): a sentence looked
 for in captured output that a helper returns, read through its unpacked name; a name rebound to its parse is

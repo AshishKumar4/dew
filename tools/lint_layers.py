@@ -77,6 +77,15 @@ LAYERS: Mapping[str, Contract] = {
     # A readout's source states its own axes (`HeadComponent.axes`), so a release's reader names no task
     # (row 4269).
     "interop imports no decision module": Contract(("dew.interop",), (), ("dew.decision",)),
+    # The batch contract, the mesh's axes and rules and the pool's agreement sit below the models and
+    # the data that read them. Each holds its own imports: `import dew` runs the package's device setup,
+    # whose functions read the kernels' targets, so no module of the package has a closure without dew.nn.
+    "the batch contract imports no feature package": Contract(
+        ("dew.batch",), (), (*FEATURES, "dew.algebra", "dew.distributed")),
+    "the mesh imports no feature package": Contract(
+        ("dew.mesh",), (), (*FEATURES, "dew.algebra", "dew.distributed")),
+    "pool agreement imports no network or data module": Contract(
+        ("dew._coordination",), (), ("dew.nn", "dew.data")),
 }
 """The contracts, by name. Each holds on main; a layer whose crossings are still open joins when its owner
 settles them (rows 4264-4270, records/themes.md's RT07)."""

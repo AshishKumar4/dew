@@ -114,7 +114,7 @@ Scope is per rule, because the rules are not all about the same thing:
   or `os.system` unequal to 0, equal to 1, an uncaught error's, or tested for
   truth),
   which a crash passes as well as the refusal it is after; it asserts the
-  state the refusal reports or leaves (bible §7's class 7).
+  state the refusal reports or leaves (CONTRIBUTING's banned assertion 7).
 
 Every rule fails the gate, and none has a per-finding suppression.
 
@@ -128,8 +128,8 @@ deep, for the fields it loads (`_handed`). It sees what Python spells, not what
 dynamic dispatch reaches; behaviour across models is the capability matrix's
 proof (tests/test_capability_matrix.py).
 SLOP011 and SLOP012 read each name through the imports of its own lexical
-scope (tools/lint_scopes.py). SLOP008, SLOP011, SLOP015 and SLOP029, bible
-§7's banned assertions, are tools/lint_assertions.py's.
+scope (tools/lint_scopes.py). SLOP008, SLOP011, SLOP015 and SLOP029, a test's
+banned assertions and silent skips, are tools/lint_assertions.py's.
 SLOP018 reads one module: a function deals with what leaves the process where
 it names such a module (`EXTERNAL`) or calls a function of the module, or a
 method reached from `self`, that does; work handed to a future is another's.
@@ -2367,7 +2367,8 @@ UNIVERSAL_RULES = (suppressions, swallowed, comments, size, jax_private, compile
 
 
 def assertions(module: Module) -> Iterator[Finding]:
-    """SLOP008, SLOP011, SLOP015 and SLOP029: bible §7's banned assertions in a test (`assertion_rules`)."""
+    """SLOP008, SLOP011, SLOP015 and SLOP029: a test's banned assertions and silent skips
+    (`assertion_rules`)."""
     for rule in assertion_rules.RULES:
         for line, col, code, message in rule(module, _parent(module)):
             yield Finding(module.relative, line, col, code, message)
