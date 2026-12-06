@@ -8,6 +8,13 @@ DRAWS = "DEW_CHECK1_DRAWS"
 task does (check 1's: its seeds), its records written to RECORDS (`map_judge.record_units`). The site
 judges nothing there and passes once they are written."""
 
+CELL = "DEW_CHECK1_CELL"
+"""The cell of a sharded site (its test's parameter id) a map task draws alone, set where its split names that
+cell (`<test>[<id>].draws-<start>-<stop>`, its file marking `<test>` the site): a cell its judge last stopped
+past the site's other cells draws to its own look in the first wave by itself (tools/armada/planning.py's
+`site_entries`). Its records say so (`map_judge.record_units`), and price no draw of the whole site
+(planning.py's `site_records`)."""
+
 RECORDS = "DEW_CHECK1_RECORDS"
 """The directory a map task (DRAWS) writes its records to, one file a site and range."""
 

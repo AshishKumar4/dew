@@ -1761,9 +1761,20 @@ def _staged(drawn, seeds: int, label: str, *, two_stage: bool = True, ratio_rule
                         deferring=deferring), 2 if further else 1)
 
 
+def site_tails(seeds: int, at: Sequence[int] | None = None) -> tuple[float, float]:
+    """The tails each look of a site of `seeds` declared seeds judges at (`staged_site`): check 1's two
+    stages' where it is FLOOR or fewer or a caller gives its looks (`at`), else each look an equal share of
+    the over side's budget and the pass side's (LOWER_TAIL, PASS_BUDGET)."""
+    if at is not None or seeds <= FLOOR:
+        return LOWER_TAIL, UPPER_TAIL
+    count = len(looks(seeds))
+    return LOWER_TAIL / count, PASS_BUDGET / count
+
+
 def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int, labels: Sequence[str],
                 powers: Sequence[int], *, ratio_rule=None, deferring: bool = False,
-                evaluated: int | None = None, at: Sequence[int] | None = None
+                evaluated: int | None = None, at: Sequence[int] | None = None,
+                looked: list[tuple[int, list[list[Finding]]]] | None = None
                 ) -> tuple[list[tuple[list[Finding], list[Finding]]], int, list["_Draws"]]:
     """Check 1 over a site's references, `drawn_for[index](start, stop)` reference `index`'s draws of seeds
     start to stop, judged under `labels[index]` with every factor to `powers[index]`, at the site's looks
@@ -1784,15 +1795,16 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
     reference's draws it evaluated. `deferring`, a site that declares its weighed check: a worst row one
     element of Dew's rules is left to that check. `at`, looks of the caller's in place of the site's (a host
     class judged alone on every draw it holds, check1_judge's `_passes_alone`), its last no final verdict's:
-    no typical draw passes a leaf there, as no first stage's did.
+    no typical draw passes a leaf there, as no first stage's did. `looked`, where given, gains each look the
+    site judges and each reference's findings there, over and unresolved, its own seeds' and the pool's
+    once each: what each look left undecided, a stages log's (check1_judge's `_logged`).
 
     A site of FLOOR seeds or fewer, and a caller's looks, are judged as check 1's two stages judged them
     (`two_stages`): at their tails, a resolved interval deciding at either, an over decided at its last look
     alone and a value not finite at any, so no such site's power is less than those stages gave it."""
     planned = looks(seeds) if at is None else tuple(at)
     two_stages = at is not None or seeds <= FLOOR
-    tails = ((LOWER_TAIL, UPPER_TAIL) if two_stages
-             else (LOWER_TAIL / len(planned), PASS_BUDGET / len(planned)))
+    tails = site_tails(seeds, at)
     held, draws = 0, list[_Draws]()
     for index, look in enumerate(planned):
         reach = max(look, evaluated or 0)
@@ -1818,6 +1830,10 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
         # where both pass, and fails where either decides.
         found = judged(draws)
         own = judged([part.between(0, look) for part in draws]) if held > look else found
+        if looked is not None:
+            looked.append((look, [list({(each.leaf, each.rule, each.message): each
+                                        for each in (*pooled[0], *pooled[1], *alone[0], *alone[1])}.values())
+                                  for pooled, alone in zip(found, own, strict=True)]))
         deciding = {"not finite"} if two_stages else DECIDING
         if any(finding.rule in deciding for each in (own, found) for over, _ in each for finding in over):
             return ([(over if last else [finding for finding in over if finding.rule in deciding],
