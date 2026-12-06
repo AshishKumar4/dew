@@ -76,6 +76,12 @@ def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects
     alike = body(lambda value, gate: masked(gate, value), value, gate)
     found = _component_sharing.shared({"apart": apart, "alike": alike})
     assert [name for name in found if name.startswith("shared_component")] == ["shared_component_0"]
+    # Each form, emitted calling the helper, computes its mask on values of both signs.
+    emitted = printed.loaded_module("\n\n".join(form.render(name) for name, form in found.items()), "shared")
+    gate = jnp.asarray([1.0, -2.0, 0.0, 3.0], jnp.float32)
+    value = jnp.arange(1.0, 13.0, dtype=jnp.float32).reshape(4, 3)
+    for (made,), name in ((emitted["apart"](gate, value), "apart"), (emitted["alike"](value, gate), "alike")):
+        np.testing.assert_array_equal(np.asarray(made), np.asarray(masked(gate, value)), err_msg=name)
 
 
 def exponentials(x):

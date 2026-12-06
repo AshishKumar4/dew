@@ -319,18 +319,19 @@ def _shared_integer_arguments(copies: tuple[_Copy, ...]) -> dict[str, int]:
 
 
 def _coalesced(copies: tuple[_Copy, ...], fixed: dict[str, int]) -> dict[str, Ref]:
-    """Each static slot every copy fills with the value another, earlier slot holds, by the parameter it
-    joins: one parameter where the copies give the slots one value (a mask and a shift alike in each), two
-    where any copy gives them two."""
+    """Each static slot every copy fills with the value an earlier slot holds, a static's or an operand's, by
+    the parameter it joins: one parameter where the copies give the slots one value (a mask and a shift alike
+    in each; a literal's dtype anchor and the value it selects, `_ShareScope.anchor`), two where any copy
+    gives them two."""
     first = copies[0]
-    slots = [i for i in sorted(first.statics) if f"p{i}" not in fixed]
+    slots = [i for i in range(len(first.arguments)) if f"p{i}" not in fixed]
     merged: dict[int, int] = {}
-    for at, i in enumerate(slots):
-        if i in merged:
-            continue
-        for j in slots[at + 1:]:
-            if j not in merged and all(_same(copy.arguments[i], copy.arguments[j]) for copy in copies):
-                merged[j] = i
+    for at, j in enumerate(slots):
+        if j in first.statics:
+            joined = next((i for i in slots[:at] if i not in merged
+                           and all(_same(copy.arguments[i], copy.arguments[j]) for copy in copies)), None)
+            if joined is not None:
+                merged[j] = joined
     return {f"p{j}": Ref(f"p{i}") for j, i in merged.items()}
 
 
