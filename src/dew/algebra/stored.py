@@ -34,8 +34,9 @@ reads, each count and part of its forms the region's) before any of it is taken,
 all of it has read.
 
 A derivation a key cannot state (a value held by identity, an outer trace's or a device's) or a value the
-codec cannot state is derived afresh and not stored, as is one whose entry cannot be written; an entry that
-fails to open, read or decode is derived afresh past. Under the extractor's oracle (`Passes.checked`) an
+codec cannot state is derived afresh and not stored, as is one whose entry cannot be written; an entry whose
+text is not its own (`Torn`: a write a crash cut short) is derived afresh past and written whole, and one of
+its own text that fails to decode raises (`loaded`). Under the extractor's oracle (`Passes.checked`) an
 entry is one a derivation the oracle held wrote, its key holding the oracle's own inputs
 (`dew.algebra.extract.oracle`). Each outcome is recorded (`records.record_stored`), which the kernel report
 reads."""
@@ -86,6 +87,12 @@ _NAMED = {terms.ref(constructor): name for name, constructor in CONSTRUCTORS.ite
 
 class Unstated(Exception):
     """A value the store's key or codec does not state: its derivation is not stored."""
+
+
+class Torn(ValueError):
+    """An entry whose text is not the one written under its name (`_summed`): a write a crash cut short, its
+    rename reaching the disk before its body (`written` renames unflushed), or a file damaged since. No writer
+    wrote it, so it is read as no entry (`loaded`), where one whose own text fails to decode raises."""
 
 
 SHIPPED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "derived")
@@ -149,11 +156,11 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
     others, `dew.algebra.derive._classed`), traced afresh, its appended parameters, literals and
     shapes replayed once the whole entry reads (`assembled(record, decoded=..., ...)` its forms, each decoded
     term checked against the region, `_Decoded`, a rescale reading an exponential of `rescaled`, those its
-    declaration's own rescale reads, `_operated`); None where none is stored. Read from Dew's cache where it
-    holds the entry, else from the read-only ones (`shipped`). An entry that fails to open, is not its own
-    (`_summed`) or fails to decode raises, its path named: entries are written whole (`written`) under a key
-    of the code, egglog and JAX that read them (`key`), so such an entry is no state a run leaves, and none is
-    ever read in its region's place."""
+    declaration's own rescale reads, `_operated`); None where none is stored or the entry is not its own
+    (`Torn`: a write a crash cut short, which no writer wrote). Read from Dew's cache where it holds the entry,
+    else from the read-only ones (`shipped`). An entry that fails to open, or of its own text fails to decode,
+    raises, its path named: entries are keyed by the code, egglog and JAX that read them (`key`), so such an
+    entry is no state a run leaves, and none is ever read in its region's place."""
     for held in (directory(), shipped()):
         path = os.path.join(held, f"{name}.json")
         try:
@@ -167,6 +174,10 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
         return None
     try:
         record = _record(name, text)
+    except Torn:
+        _log.info("the stored derivation %s is torn: derived afresh and written whole", path)
+        return None
+    try:
         made = bound(record, region, assembled, rescaled=rescaled)
     except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError,
             ConvertError) as failed:
@@ -253,11 +264,11 @@ def entry(path: str | os.PathLike) -> bool:
 
 def _record(name: str, text: bytes, layout: int = FORMAT) -> dict:
     """The record an entry `name` of `text` holds, its digest checked before its body is parsed (`_summed`: a
-    text not its own is never read) and its format `layout`; `ValueError` otherwise (`RecursionError`
-    where a body of its own nests past Python's depth)."""
-    summed, _, body = text.decode().partition("\n")
+    text not its own is never read, `Torn`) and its format `layout`; `ValueError` otherwise
+    (`RecursionError` where a body of its own nests past Python's depth)."""
+    summed, _, body = text.decode(errors="replace").partition("\n")
     if summed != _summed(name, body):
-        raise ValueError("an entry whose digest is not its own")
+        raise Torn("an entry whose digest is not its own")
     record = json.loads(body)
     if not isinstance(record, dict) or record.get("format") != layout:
         raise ValueError("an entry of another layout")
