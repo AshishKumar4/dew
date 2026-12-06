@@ -390,6 +390,18 @@ def _integer(literal, element: str) -> int | None:
     return int(values[0]) if len(values) == 1 else None
 
 
+def _traced(names: dict[tuple[str, str, int], Traced], metadata) -> tuple[Traced]:
+    """An instruction's `metadata` as its traced name, one `Traced` a distinct metadata (`names`, keyed by
+    its raw fields, so one already made is found without making another): a module repeats each a great
+    many times."""
+    key = (metadata.op_name, metadata.source_file, metadata.source_line)
+    found = names.get(key)
+    if found is None:
+        frame = f"{metadata.source_file}:{metadata.source_line}" if metadata.source_file else ""
+        found = names[key] = Traced(metadata.op_name, frame)
+    return (found,)
+
+
 def _read(source: str | Iterable[str] | bytes | jax.stages.Compiled, *, described: bool = True
           ) -> tuple[dict[str, _Computation], str | None]:
     """The module's computations, and the name of its entry computation (`hlo_module`), each instruction
@@ -402,7 +414,7 @@ def _read(source: str | Iterable[str] | bytes | jax.stages.Compiled, *, describe
     count). A module's serialization (`HloModuleProto` bytes, as a record keeps it) is read as it is."""
     module = source if isinstance(source, bytes) else hlo_module(source)
     computations: dict[str, _Computation] = {}
-    names: dict[tuple[str, str], Traced] = {}
+    names: dict[tuple[str, str, int], Traced] = {}
     entry = None
     if module is None:
         return computations, entry
@@ -421,10 +433,7 @@ def _read(source: str | Iterable[str] | bytes | jax.stages.Compiled, *, describe
         computation.shapes[read.name] = dims
         computation.elements[read.name] = element
         metadata = proto.metadata
-        # One `Traced` a distinct metadata: a module repeats each a great many times.
-        frame = f"{metadata.source_file}:{metadata.source_line}" if metadata.source_file else ""
-        traced = ((names.setdefault((metadata.op_name, frame), Traced(metadata.op_name, frame)),)
-                  if described and metadata.op_name else ())
+        traced = _traced(names, metadata) if described and metadata.op_name else ()
         configured = described or read.opcode in ('custom-call', 'while')
         convolution = None
         if proto.HasField('convolution_dimension_numbers'):

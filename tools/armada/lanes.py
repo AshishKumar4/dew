@@ -92,29 +92,46 @@ def collected(python: str, marks: str, files: list[str] | None = None,
                                   tolerant=files is not None).counts()
 
 
-def largest_records(python: str, token: str, measures, under: str = "", strict: bool = False) -> dict:
+def file_keys(prefix: str, files: list[str], token: str, *, held: str = "", exclude: str = "",
+              strict: bool = False) -> list[str]:
+    """Only each requested file's object subtree, across the recorded device classes (or just `held`)."""
+    if not files:
+        return []
+    store = ci.store(token)
+    classes = [held + "/"] if held else store.prefixes(prefix)
+    parents = [at + file + "/" for at in classes if at[:-1] != exclude for file in files]
+
+    def listed(parent: str) -> list[str]:
+        return [parent + key for key in store.keys(prefix + parent, strict=strict)]
+
+    with concurrent.futures.ThreadPoolExecutor(min(8, len(parents) or 1)) as pool:
+        return [key for keys in pool.map(listed, parents) for key in keys]
+
+
+def largest_records(python: str, token: str, measures, files: list[str], *, held: str = "", exclude: str = "",
+                    strict: bool = False) -> dict:
     """For each thing `measures` says a record's class, test file and group (`key_parts`) measures (None:
-    nothing asked for), of this Python's last records under `under` (a class's `<class>/`; none, every
-    class's), the most those whose runs measured it held, as one record (measures.py's `largest`); none
+    nothing asked for), the largest recorded requirement across the selected classes and files (measures.py's
+    `largest`); none
     where the Worker does not list its records. With `strict`, a read the Worker does not answer is an
     `r2.R2Error`, never a file taken for unmeasured: what sizes a job before it runs (gpu_holds.py) is read
     whole or not at all (2026-11-11: one record's read did not come back as a GPU tier was composed, its part
     took the default for a file measured at 5.9 GiB, and the file ran out of a 4 GiB lane)."""
     prefix = f"{ci.CACHE_PREFIX}/{python}/"
     try:
-        keys = [under + key for key in ci.listed(prefix + under, token)]
+        keys = file_keys(prefix, files, token, held=held, exclude=exclude, strict=strict)
     # The Worker did not list its records: a measure only packs a lane, so each such file runs alone with the
     # lane's whole share, as one measured on no class does.
     except ci.r2.R2Error as error:
         if strict:
             raise
-        print(f"the test cache did not list {prefix}{under}: {error}; files unmeasured here run alone",
+        print(f"the test cache did not list {prefix}: {error}; files unmeasured here run alone",
               file=sys.stderr)
         return {}
 
     def read(key: str) -> dict | None:
         if strict:
-            found = ci.store(token).get(f"{prefix}{key}")
+            found = ci.store(token).get(f"{prefix}{key}", strict=True)
             return None if found is None else json.loads(found)
         return ci.recorded(f"{prefix}{key}", token)
 
@@ -128,12 +145,8 @@ def borrowed_records(names: list[str], python: str, held: str, token: str,
     process under a user's flags may hold more than the lane's own): what a file has taken on a GPU, which
     a first lane on a class takes as its share. One no class measured is absent. Its run on `held`
     records its own, which every later lane reads."""
-    wanted = set(names)
-    # A test node's records (`file::test`) count as its file's.
-    owning = ci.grading.owning
-    return ci.largest_records(python, token, lambda at, name, _: (
-        owning(name) if at != held and owning(name) in wanted else None), strict=strict) \
-        if names else {}
+    return ci.largest_records(python, token, lambda _, name, group: ci.grading.owning(name),
+                              names, exclude=held, strict=strict) if names else {}
 
 
 def prepare_shared(python: str) -> str:
@@ -256,8 +269,13 @@ def lane_measures(python: str, units: dict[str, tuple[str, str, str]], held: str
     if cut:
         files = {ci.grading.owning(file) for file, _, _ in units.values()}
         # A test node's records (`file::test`) among its file's: the most any of its runs held.
-        most = ci.largest_records(python, token, under=f"{held}/", measures=lambda _, name, group: (
-            (ci.grading.owning(name), ci.place_variant(group)) if ci.grading.owning(name) in files else None))
+        most = ci.largest_records(
+            python,
+            token,
+            lambda _, name, group: (ci.grading.owning(name), ci.place_variant(group)),
+            sorted(files),
+            held=held,
+        )
         records = {name: found if found is not None and not ci.gpu_measures.measured(found)
                    else most.get((ci.grading.owning(units[name][0]), units[name][2]), found)
                    for name, found in records.items()}
@@ -388,7 +406,9 @@ def filed_needs(python: str, units: Mapping[str, tuple[str, str, str]], prepared
         return
     within = f"{ci.CACHE_PREFIX}-need/{python}/{held}/"
     try:
-        filed = set(ci.listed(within, token))
+        prefix = f"{ci.CACHE_PREFIX}-need/{python}/"
+        files = sorted({ci.grading.owning(units[name][0]) for name in prepared})
+        filed = {key.removeprefix(held + "/") for key in file_keys(prefix, files, token, held=held)}
     except ci.r2.R2Error:
         filed = set()  # None read: only the unheld filed.
     for name, need in prepared.items():

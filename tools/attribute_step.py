@@ -229,19 +229,19 @@ kind is its module instruction's or none it can tell ("unattributed", `kind_of`)
 def timeline_rows(planes: dict[str, list], step: str) -> list[dict]:
     """The step program's kernel events as rows of XProf's hlo_stats table, one an HLO op (each event's
     `hlo_op` stat, which XLA's GPU runtime names its kernels' instruction by): its summed self time in
-    microseconds over every device that ran it, as the table sums it (concurrent kernels counted each), and
-    its events; its framework name and kind left to the module's instruction (`_attributed`, `kind_of`),
-    its category `TIMELINE`. An event naming no op is none of them."""
+    microseconds over every device that ran it, as the table sums it (concurrent kernels counted each); its
+    framework name and kind left to the module's instruction (`_attributed`, `kind_of`), its category
+    `TIMELINE`. The step's kernels that name no op are one row of no name, its time unattributed (row
+    15731). No count: an op may launch several kernels a call, so the stream tells its time and not how
+    many times it ran (row 15732)."""
     times: dict[str, float] = {}
-    counts: Counter[str] = Counter()
     for events in planes.values():
         for event in events:
-            stats = dict(event.stats)
-            op = stats.get("hlo_op")
-            if program_of(event) == step and isinstance(op, str):
-                times[op] = times.get(op, 0.0) + (event.end_ns - event.start_ns) / 1e3
-                counts[op] += 1
-    return [{"program_id": step, "hlo_op_name": op, "total_self_time": us, "occurrences": counts[op],
+            if program_of(event) == step:
+                op = dict(event.stats).get("hlo_op")
+                key = op if isinstance(op, str) else ""
+                times[key] = times.get(key, 0.0) + (event.end_ns - event.start_ns) / 1e3
+    return [{"program_id": step, "hlo_op_name": op, "total_self_time": us, "occurrences": None,
              "tf_op_name": "", "category": TIMELINE, "hlo_op_expression": ""} for op, us in times.items()]
 
 
@@ -359,7 +359,9 @@ def _attributed(rows: list, step: str, steps: int, ops: dict[str, HloInstruction
         flops, calls = (None, 0.0) if known is None else (known.flops, runs * known.runs)
         if flops is None:
             found.unsized[kind] += 1
-        gflops = flops * calls / (us * 1e-6) / 1e9 if flops is not None and us else None
+        # A row the timeline gave counts no calls (`timeline_rows`): its rate unknown.
+        counted = row.get("category") != TIMELINE
+        gflops = flops * calls / (us * 1e-6) / 1e9 if flops is not None and us and counted else None
         # XProf's HBM bandwidth is GiB/s over the op's own time, so the op moves that much a step.
         # A row the timeline gave measured no traffic: unknown, not none.
         hbm = None if row.get("category") == TIMELINE else float(row.get("hbm_bw") or 0)
@@ -419,12 +421,12 @@ def attribute_time(read: Capture, steps: int, model_flops: float | None,
     if not rows:
         return {"capture": str(capture), "error": COMMAND_BUFFERS}
     if step is None or not any(str(row.get("program_id")) == step for row in rows):
-        # The step its timeline names has no row of XProf's table nor a kernel naming its op, whose kinds
-        # and self times it would be attributed by: a split of none, refused (row 15703's review).
+        # No step, or one with no row of XProf's table and no kernel on the timeline (`timeline_rows`): a
+        # split of none, refused (row 15703's review).
         return {"capture": str(capture), "step_program": step,
                 "error": f"the step program {step} has no rows in XProf's hlo_stats, which attributes only "
                          f"programs {sorted({str(row.get('program_id')) for row in rows})}, and no kernel "
-                         "of its names its op: no kind split"}
+                         "on the timeline: no kind split"}
     roofline = json.loads((reports / "roofline_model.json").read_text())
     roofline = roofline[0] if isinstance(roofline, list) else roofline
     # Dew's dense bf16 peak, the MFU denominator every run reports. XProf's roofline peak is a
@@ -439,9 +441,10 @@ def attribute_time(read: Capture, steps: int, model_flops: float | None,
     figure = {} if timeline is None else {key: round(ns / steps / 1e6, 3) for key, ns in timeline.items()}
     judged_us = sum(record["us"] for record in gemms)
     judged = sum(record["us"] * record["fraction_of_peak"] for record in gemms)
-    # Time a timeline row of no instruction the dump states could be any GEMM, of any precision: what
-    # reads the GEMMs whole (their loss and fraction of peak, the FP8 share of the work) is unknown.
-    whole = not attributed.by_kind.get("unattributed")
+    # What reads the GEMMs whole (their loss and fraction of peak, the FP8 share of the work) is unknown
+    # where the step's rows are the timeline's: an unattributed row's time could be any GEMM of any
+    # precision, and no row of it counts its calls, so no GEMM's rate is known (`timeline_rows`).
+    whole = not any(row.get("category") == TIMELINE and str(row.get("program_id")) == step for row in rows)
     result = {
         "capture": str(capture), "steps": steps, "peak_gflops": peak, "peak_source": peak_source,
         "xprof_peak_gflops": xprof_peak, "step_program": step,
