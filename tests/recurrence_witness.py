@@ -1731,11 +1731,10 @@ def _captured_backward(operands: tuple, seed: int, *, delta: bool, extras=lambda
     """The fast backward of a call over one row (`draw`'s `operands`; under the `delta` rule, or without it
     the SSD's route's under the run's fast forms), run as a training step runs it (the route's VJP), and the
     same build's `mainloop_backward.kept_backward` at the forward's kept values (its recording's, `Run.kept`),
-    checked to give the step's
-    gradients bit for bit: its forward's run (`recorded`), the output and final memory gradients `seed`
-    draws, the launches' outputs as stored (`Kept`, its prepared run left in the program) and `extras` of
-    that prepared run, as the program returns them (`named` the program's name beside them). `run` is the
-    forward's recording where taken already."""
+    checked to give the step's gradients bit for bit: its forward's run (`recorded`), the output and final
+    memory gradients `seed` draws, the launches' outputs as stored (`Kept`, its prepared run left in the
+    program) and `extras` of that prepared run, as the program returns them (`named` the program's name
+    beside them). `run` is the forward's recording where taken already."""
     import jax
     import jax.numpy as jnp
 
