@@ -89,11 +89,12 @@ def read_by(source: str, fields: set[str]) -> set[str]:
 
 
 def _defined(source: str, prefix: str) -> dict[str, str]:
-    """Each class `source` defines, by its name without `prefix`, its text with `prefix` taken out."""
-    classes = re.split(r"(?m)^(?=class )", source)
+    """Each class `source` defines, by its name without `prefix`, its text with `prefix` taken out: from its
+    decorators to the next class's (a decorator heads the class below it, never the class above)."""
+    classes = re.split(r"(?m)^(?=(?:@[^\n]*\n)*class )", source)
     held = {}
     for text in classes:
-        match = re.match(r"class (\w+)", text)
+        match = re.match(r"(?:@[^\n]*\n)*class (\w+)", text)
         if match and match.group(1).startswith(prefix):
             held[match.group(1).removeprefix(prefix)] = re.sub(rf"\b{prefix}(?=\w)", "", text).strip()
     return held
