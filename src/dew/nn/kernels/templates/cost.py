@@ -682,7 +682,8 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     so its tensor cores' seconds and its issue slots' add where another launch's take the longer: a GH200
     ran the attention forward at B2 S8192 32/8 d128 causal at 1.930 ms on 64 x 128 tiles of two consumers,
     2.143 on 64 x 64 of two and 2.311 on 64 x 64 of three (M-NA-41d), the order its longer-of price
-    inverted (NA41)."""
+    inverted (NA41). Programs of it held together on a multiprocessor overlap each other's turns, each wave
+    at the programs it holds (`resident_wave`): one alone adds its two, two or more share each unit."""
     count = max(programs, 1)
     shared = {unit: getattr(work, unit) / count for unit in (*ISSUED_UNITS, "device_bytes")}
     per_program = dataclasses.replace(work, **shared, kernels=0)
@@ -697,9 +698,14 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
 
     def resident_wave(held: int) -> float:
         # `held` programs at once on a multiprocessor: their units shared, their warps hiding each other's
-        # issue intervals where its programs' warps do.
-        return held * max(throughput, latency_bound(per_program, at, target,
-                                                    held=(held if hiding else 1) * warps))
+        # issue intervals where its programs' warps do. A serial launch's programs each wait out their own
+        # products and issue in turn, while another's take the units it leaves: held together, each unit's
+        # whole share, never less than one program's tensor and issue seconds one after another (M-NA-154:
+        # an A100's d256 dQ launch at two resident programs 25.5 ms, at one 30.8).
+        bound = latency_bound(per_program, at, target, held=(held if hiding else 1) * warps)
+        if serial:
+            return max(held * max(max(on_units), bound), on_units.tensor + on_units.issue)
+        return held * max(throughput, bound)
 
     # Its full waves at the residency it holds, then its last at the programs left (the review of
     # lane/toolkit 61dd3c7d2: three programs at two resident are a wave of two and one of one).
