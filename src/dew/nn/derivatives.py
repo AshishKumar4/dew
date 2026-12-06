@@ -46,7 +46,15 @@ from jax.extend import core as jax_core
 from dew import _cache
 from dew._facts import Held
 from dew.nn import programs
-from dew.nn.derivative_kinds import KernelGlue, Kind, Protected, Surrogate, TangentKind, marked_call_p
+from dew.nn.derivative_kinds import (
+    Algebra,
+    KernelGlue,
+    Kind,
+    Protected,
+    Surrogate,
+    TangentKind,
+    marked_call_p,
+)
 
 if TYPE_CHECKING:
     from dew.algebra.fusion import Recorded
@@ -56,6 +64,11 @@ _log = logging.getLogger(__name__)
 programs.register_call(marked_call_p)
 
 __all__ = [
+    "Realization",
+    "Reverse",
+    "Statement",
+    "StraightThrough",
+    "bind",
     "bound_span",
     "contracted",
     "declared_derivative",
@@ -183,13 +196,20 @@ def _floating(leaf) -> bool:
 
 
 def portable_formed[Value](portable: Callable[..., Value], /) -> Callable[..., Value]:
-    """`portable`, an XLA program whose last operand is a parameter, or a tree of them (a projection's kernel
-    and its bias, a norm's weight, an attention's sinks), its value and every derivative XLA's of it
-    (`generation.linear_tangent`), its reverse mode the rule's: it reads its operands only once its
-    cotangent has arrived (`with_cotangent_arrived`) and returns the inputs' cotangents only with the
-    parameters' gradients formed (`with_gradients_formed`), each formed only where a reverse pass
+    """`portable` bound as a launch of its own meaning (`bind`, `Realization.launch`): its value and every
+    derivative XLA's of it, through the launch's rule (`_launched`)."""
+    return bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=portable),
+                Realization(portable, launch=True))
+
+
+def _launched[Value](portable: Callable[..., Value], value: Callable[..., Value]) -> Callable[..., Value]:
+    """`value`, a launch of `portable`, an XLA program whose last operand is a parameter, or a tree of them
+    (a projection's kernel and its bias, a norm's weight, an attention's sinks), its every derivative XLA's
+    of `portable` (`generation.linear_tangent`), its reverse mode the rule's: it reads its operands only
+    once its cotangent has arrived (`with_cotangent_arrived`) and returns the inputs' cotangents only with
+    the parameters' gradients formed (`with_gradients_formed`), each formed only where a reverse pass
     differentiates it (`live_cotangents`: a frozen operand's never is). Its forward saves nothing; its
-    backward recomputes `portable` as its VJP reads it."""
+    backward recomputes `portable` as its VJP reads it. `bind`'s alone (`Realization.launch`)."""
     from dew.nn.kernels.generation import linear_tangent
 
     def backward(saved, operands, cotangent, live):
@@ -208,8 +228,168 @@ def portable_formed[Value](portable: Callable[..., Value], /) -> Callable[..., V
         return (*inputs, *formed)
 
     return contracted("test_a_portable_formed_rule_holds_every_order")(linear_tangent(
-        lambda *operands: (portable(*operands), ()), backward, portable, kind=KernelGlue(),
+        lambda *operands: (value(*operands), ()), backward, portable, kind=KernelGlue(),
         live_cotangents=True))
+
+
+@dataclasses.dataclass(frozen=True)
+class StraightThrough:
+    """A straight-through law: the value's tangent is operand `operand`'s, at every order (the value read
+    through the bound function, so a derivative of a derivative meets the law again, never the
+    realization's own derivative): a rounding's or a settled value's, which keeps its bits exactly
+    (`Realization.value`), where `x + stop_gradient(r - x)` would round again where `r` lies far from `x`
+    (a clamp) and turn -0 into +0."""
+
+    operand: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class Reverse:
+    """A reverse-only law: `forward(*operands)` returning the value and its residuals, `backward(residuals,
+    cotangent)` the operands' cotangents, as `jax.custom_vjp` takes them (`symbolic_zeros` as it takes it):
+    an intentional reverse program (a quantized cotangent, a probe's statistics), never transposed and
+    never differentiated in forward mode."""
+
+    forward: Callable
+    backward: Callable
+    symbolic_zeros: bool = False
+
+
+type Law = StraightThrough | Reverse
+
+
+@dataclasses.dataclass(frozen=True)
+class Statement:
+    """What a site's derivatives are, and the contract that holds them: exactly one of `meaning` (its
+    derivatives JAX's of the meaning, a value computed otherwise), `derived` (the engine's generated
+    tangent, `dew.algebra.tangent_cases`' declaration of that name, or a function of the static arguments
+    naming one) or `law` (a stated law replacing the meaning's derivative); `contract` the one test function
+    of tests/test_contracts_*.py holding every order of it (tools/lint_derivatives.py reads it here);
+    `nondiff_argnums` its static arguments, as `jax.custom_jvp` takes them."""
+
+    contract: str
+    meaning: Callable | None = None
+    derived: str | Callable[..., str] | None = None
+    law: Law | None = None
+    nondiff_argnums: tuple[int, ...] = ()
+
+    def __post_init__(self):
+        if sum(part is not None for part in (self.meaning, self.derived, self.law)) != 1:
+            raise ValueError(f"{self.contract}: a statement states exactly one of a meaning, a derived "
+                             "tangent or a law")
+
+
+@dataclasses.dataclass(frozen=True)
+class Realization:
+    """How a site's value and derivatives compute, not what they are: `value` its program over the
+    operands (the static ones in their positions);
+    `launch` a launch's (its reverse mode reads its operands once its cotangent has arrived and returns the
+    inputs' cotangents with the parameters' gradients formed, each only where live: `_launched`);
+    `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
+    (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
+    values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`)."""
+
+    value: Callable
+    kind: Kind | None = None
+    """Its span's kind; None, its statement's own: a law's `Surrogate`, any other `Protected` (its value's
+    arithmetic kept as written), a launch's `KernelGlue` (`bound_kind`)."""
+    launch: bool = False
+    layout: str = "elementwise"
+    axes: Callable[..., int | Sequence[int] | None] | None = None
+    schedule: Callable[..., tuple] | None = None
+
+
+def bound_kind(statement: Statement, realization: Realization) -> Kind:
+    """The kind of the span `bind` binds `realization`'s value in: its own, else its statement's (a law's
+    `Surrogate`, any other `Protected`); a protected span that states its operation (`Protected.computes`)
+    declared with `statement`, so a reader that takes the span for that operation takes its derivative only
+    where it is this statement's (`dew.algebra.recognize`, `dew.nn.activations.LOGISTIC`)."""
+    kind = realization.kind or (Surrogate() if statement.law is not None else Protected())
+    if isinstance(kind, Protected) and kind.computes is not None:
+        return dataclasses.replace(kind, declared=statement)
+    return kind
+
+
+def bind(statement: Statement, realization: Realization) -> Callable:
+    """The one maker of a custom derivative (docs/design/algebra.md §1.3): `realization`'s value with
+    `statement`'s derivatives, every order. A meaning's are JAX's of it (a launch's through
+    `portable_formed`'s rule); a derived tangent's the engine's generated form
+    (`dew.algebra.tangents.derived_rule`); a straight-through law's its operand's tangent; a reverse law's
+    its reverse program, forward mode refused."""
+    fixed, law = statement.nondiff_argnums, statement.law
+    kind = bound_kind(statement, realization)
+    if realization.launch and isinstance(law, Reverse):
+        raise ValueError(f"{statement.contract}: a launch's reverse mode is its rule's, not a reverse law's")
+    if isinstance(law, Reverse):
+        return contracted("test_a_declared_derivative_holds_every_order")(declared_derivative(
+            kind, realization.value, law.forward, law.backward, nondiff_argnums=fixed,
+            symbolic_zeros=law.symbolic_zeros))
+    if realization.launch:
+        if fixed or statement.meaning is None:
+            raise ValueError(f"{statement.contract}: a launch binds a meaning of its operands alone")
+        return _launched(statement.meaning, realization.value)
+    scheduled = realization.schedule or (lambda *tangents: tangents)
+    if isinstance(law, StraightThrough):
+        return contracted("test_a_surrogate_holds_every_order")(surrogate(
+            realization.value, lambda *arguments: scheduled(*arguments[-2])[law.operand],
+            nondiff_argnums=fixed))
+    if statement.derived is not None:
+        from dew.algebra.tangents import derived_rule, numerics
+
+        if not isinstance(kind, (Protected, KernelGlue, Algebra)):
+            raise ValueError(f"{statement.contract}: a derived tangent's value is a tangent's span, "
+                             f"not {kind}")
+
+        # The numerics in force where the value is called its first static argument, its rule run under them
+        # wherever it runs (`derived_rule`'s): a scan's or a checkpoint's body is traced in the scope a call
+        # is written in and differentiated past it, where a rule reading the numerics when it ran took the
+        # default slope under an accurate scope.
+        def value(*arguments):
+            return declared(*arguments)
+
+        def at_policy(chosen: str, *arguments):
+            del chosen
+            return realization.value(*arguments)
+
+        derived = derived_rule(value, statement.derived, layout=realization.layout, axes=realization.axes)
+
+        def tangent(*arguments):
+            *static, primals, tangents = arguments
+            return derived(*static, primals, scheduled(*tangents))
+
+        declared = contracted("test_every_derived_tangent_holds_every_order")(
+            declared_tangent(kind, at_policy, tangent, nondiff_argnums=(0, *(index + 1 for index in fixed)),
+                             rule_kind=Algebra()))
+
+        @functools.wraps(realization.value)
+        def bound_at(*arguments):
+            return declared(numerics(), *arguments)
+
+        return bound_at
+    meaning = statement.meaning
+    if meaning is None or not isinstance(kind, (Protected, KernelGlue, Algebra)):
+        raise ValueError(f"{statement.contract}: a bound tangent differentiates its meaning, in a "
+                         "tangent's span")
+
+    def differentiated(*arguments):
+        # The value through the bound function, so a second order differentiates the meaning again.
+        *static, primals, tangents = arguments
+        return (bound(*_placed(static, primals, fixed)),
+                jax.jvp(lambda *operands: meaning(*_placed(static, operands, fixed)), primals,
+                        scheduled(*tangents))[1])
+
+    bound = contracted("test_a_bound_meaning_holds_every_order")(
+        declared_tangent(kind, realization.value, differentiated, nondiff_argnums=fixed))
+    return bound
+
+
+def _placed(static: Sequence, operands: Sequence, fixed: Sequence[int]) -> list:
+    """`operands` with the static arguments `static`, in the order of their positions as JAX's custom rule
+    passes them, at their positions `fixed` (named in any order), as the bound function takes them."""
+    placed = list(operands)
+    for index, value in zip(sorted(fixed), static, strict=True):
+        placed.insert(index, value)
+    return placed
 
 
 def contracted[Function](test: str, /) -> Callable[[Function], Function]:
@@ -279,15 +459,13 @@ def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tan
     its; a surrogate's tangent is `surrogate`'s, whose rule reads the surrogate's own value, so a second
     order meets the rule again (`TangentKind`). A protected kind that states the operation its primal
     computes (`Protected.computes`) states it of the primal alone: the rule's span is protected stating
-    nothing, as partial evaluation splits it into pieces that compute no such one operation. `rule_kind`,
-    where given, is the rule's own kind apart from the primal's: an accurate primal kept `Protected` beside
-    a rule the engine derived (`Algebra`, `dew.algebra.tangents.derived`)."""
+    nothing, as partial evaluation splits it into pieces that compute no such one operation; the statement
+    it is declared with is the binder's to state (`bound_kind`). `rule_kind`, where given, is the rule's own
+    kind apart from the primal's: an accurate primal kept `Protected` beside a rule the engine derived
+    (`Algebra`, `dew.algebra.tangents.derived`)."""
     fixed = tuple(nondiff_argnums)
-    # A span stating its operation is bound with the rule it is declared with (`Protected.declared`).
-    stated = (dataclasses.replace(kind, declared=tangent) if isinstance(kind, Protected) and kind.computes
-              else kind)
     rule = contracted("test_a_declared_derivative_holds_every_order")(
-        jax.custom_jvp(bound_span(stated, primal, static=fixed), nondiff_argnums=fixed))
+        jax.custom_jvp(bound_span(kind, primal, static=fixed), nondiff_argnums=fixed))
     ruled = rule_kind if rule_kind is not None else Protected() if isinstance(kind, Protected) else kind
     rule.defjvp(bound_span(ruled, tangent, static=range(len(fixed))), symbolic_zeros=symbolic_zeros)
     return rule
@@ -645,14 +823,15 @@ def _rounded_value(x, rounded):
 
 
 def rounded_tangent(primals, tangents, value):
-    """The straight-through quantizer propagates only the written input's tangent."""
+    """The straight-through quantizer's tangent, the written input's (`StraightThrough(0)`), as the engine's
+    generated surrogate bodies read it (`dew.algebra.format_cases`)."""
     return tangents[0]
 
 
-straight_through = contracted("test_a_straight_through_rounding_holds_every_order")(
-    surrogate(_rounded_value, rounded_tangent))
-"""`rounded` forward, bit for bit in `x`'s dtype (`_rounded_value`), and the identity's derivative, `x`'s
-tangent, at every order, declared (`surrogate`): `x + (rounded - x)` would re-round wherever `rounded` lies
+straight_through = bind(Statement("test_a_straight_through_rounding_holds_every_order",
+                                  law=StraightThrough(0)), Realization(_rounded_value))
+"""`rounded` forward, bit for bit in `x`'s dtype (`_rounded_value`), and `x`'s tangent at every order
+(`StraightThrough`): `x + (rounded - x)` would re-round wherever `rounded` lies
 far from `x` (a quantizer's clamp in bf16, a compensated value beside its plain form,
 `dew.diffusion.schedules.karras`), and turn a -0 into +0. A quantizer's estimator is Dew's choice
 (`dew.nn.fake_quant`)."""

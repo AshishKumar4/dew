@@ -279,6 +279,34 @@ def test_a_declared_derivative_holds_every_order(declare, edge):
 
 
 @pytest.mark.parametrize("edge", EDGES)
+def test_a_bound_meaning_holds_every_order(edge):
+    """`dew.nn.derivatives.bind` of a meaning realized otherwise: a cube's value rounded to bfloat16 (its
+    realization, bit for bit), its every derivative JAX's of the float32 cube (its meaning), forward mode
+    too, a static argument out of order reaching both in place; every order finite wherever float64 is a
+    normal float32 and the cube is, and a second derivative the meaning's, never the rounding's (zero)."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    def rounded_cube(scale, x, dtype):
+        return (scale * x * x * x).astype(dtype).astype(x.dtype)
+
+    cube = bind(Statement("test_a_bound_meaning_holds_every_order",
+                          meaning=lambda scale, x, dtype: scale * x * x * x, nondiff_argnums=(2, 0)),
+                Realization(rounded_cube))
+    (x,) = normal_draw(3281, (5,), scale=EDGES[edge] ** (1 / 3))
+    (direction,) = normal_draw(3282, (5,), scale=EDGES[edge] ** (1 / 3))
+    (cotangent,) = normal_draw(3283, (5,))
+    np.testing.assert_array_equal(np.asarray(cube(2.0, x, jnp.bfloat16)),
+                                  np.asarray(rounded_cube(2.0, x, jnp.bfloat16)))
+    second = jax.grad(lambda x: jax.grad(lambda x: cube(2.0, x, jnp.bfloat16).sum())(x).sum())(x)
+    # Its second order JAX's of its meaning, the same program.
+    np.testing.assert_array_equal(np.asarray(second), np.asarray(jax.grad(
+        lambda x: jax.grad(lambda x: (2.0 * x * x * x).sum())(x).sum())(x)))
+    assert_contract(lambda x: cube(2.0, x, jnp.bfloat16), (x,), (direction,), cotangent,
+                    f"a bound meaning {edge}", truth_fn=lambda x: 2.0 * x * x * x,
+                    plain_fn=lambda x: 2.0 * x * x * x)
+
+
+@pytest.mark.parametrize("edge", EDGES)
 def test_a_surrogate_holds_every_order(edge):
     """`dew.nn.derivatives.surrogate` (a custom JVP: the value one function's, the derivative a declared
     rule's): a cube rounded to bfloat16, differentiated as the cube's float32 derivative, every order finite
