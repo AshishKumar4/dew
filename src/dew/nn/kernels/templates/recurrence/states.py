@@ -201,6 +201,31 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
     return Held(carried=carried, phases=(phase,))
 
 
+def _split_keys(call: Call) -> bool:
+    """Whether the states walk takes a key block a program of a write gated on its values (the identity
+    inverse of `algebra.weighted`) under a decay a head: no delta rule, its keys not gated, its values held as
+    given in one part (a 16-bit call's under the fast forms), each program's corrected values the same (its
+    first key block's program stores them) and each key block's memory its own, as an ungated write's. A
+    keys-gated write (`Call.gated_keys`, Mamba-2's SSD) keeps its key head a program: split, Nemotron-H 30B's
+    forward ran 0.906x on a GH200 but 4B's 1.216x, its states launch's grid 96 to 960 programs as its value
+    blocks regrouped (REC-m2-ab6-gh200-7e264358), a regrouping the derivation does not weigh (row 15695)."""
+    return (not call.delta and not call.per_key and not call.gated_keys and call.held == call.given
+            and call.held.parts == 1)
+
+
+def _walked_keys(call: Call, table: Table | None) -> tuple[bool, int, Call]:
+    """`_states`' keys a program walks, `(plain, key_width, walk_call)`: a key block of them where each key
+    and value rectangle updates independently and no forked table's loads take the whole key head (an
+    ungated additive write, `plain`: a decay a head's constant slope, a unit write, no delta rule, FLA's
+    chunk_fwd_h; or a write gated on its values, `_split_keys`, mamba_ssm's chunk_state); else the key head,
+    `walk_call` the call at that width."""
+    plain = (call.head_slope and call.unit_write and not call.delta and not call.per_key
+             and call.held == call.given)
+    key_width = call.block if (plain or _split_keys(call)) and table is None else call.width
+    walk_call = dataclasses.replace(call, width=key_width) if key_width != call.width else call
+    return plain, key_width, walk_call
+
+
 @lowered_once
 def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tiles: Tiles,
             table: Table | None = None):
@@ -221,12 +246,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
     which the backward reads where it takes up a stored final (`key_backward._first_decays`)."""
     chunk = call.chunk
     width, value_width, bv, family = call.width, call.value_width, tiles.block_v, call.family
-    plain = (call.head_slope and call.unit_write and not call.delta and not call.per_key
-             and call.held == call.given)
-    # An ungated additive write updates every key/value rectangle independently (FLA chunk_fwd_h).
-    # Fork table loads still use the full key head.
-    key_width = call.block if plain and table is None else width
-    walk_call = dataclasses.replace(call, width=key_width) if key_width != width else call
+    plain, key_width, walk_call = _walked_keys(call, table)
     slices, walkers, walked_width = key_width // call.block, tiles.walkers, bv * tiles.walkers
     held = dataclasses.replace(call.held, rows=call.rows)
     batch = h0.shape[0] // (call.heads * width)
@@ -273,10 +293,11 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
             span = pl.ds(n * chunk, chunk)
             turned_loads = table_refs[1] if table is not None and table.turning is not None else None
             load_scale = turn_load_scale(turned_loads, n)
+            # Stored as the call's memories lie (a limbed call's second limb a head's rows on), each slice.
             for i, part in enumerate(state):
-                memory_stored(walk_call, h_ref, part, i, memory(n, i), column, bv, lands, before_store)
+                memory_stored(call, h_ref, part, i, memory(n, i), column, bv, lands, before_store)
             if call.gated_keys:
-                return _keys_gated_write(call, slots, keys, values, loaded, state, issue, role, bv,
+                return _keys_gated_write(walk_call, slots, keys, values, loaded, state, issue, role, bv,
                                          load_scale=load_scale), accumulators
             tile = stream_tile(slots, "values", values, columns=pl.ds(role * bv, bv)).value()
             if delta:
@@ -292,9 +313,12 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
                 written = algebra.weighted("apply_u", None, tile, betas, issue)
                 corrected = algebra.corrected(written, None, state, held.dtype, issue)
             if stores_corrected:
-                before_store()
-                held.store(corrected_ref, corrected, n * chunk, chunk, h * value_width + column, bv,
-                           family=family, smem=lands["corrected"], wait=False)
+                # A split key head's first key block's program stores the values all its blocks share.
+                @pl.when(key_start == 0)
+                def _():
+                    before_store()
+                    held.store(corrected_ref, corrected, n * chunk, chunk, h * value_width + column, bv,
+                               family=family, smem=lands["corrected"], wait=False)
             gated, decay = _gated_write(walk_call, corrected, loaded, load_scale=load_scale)
             separate = (_last_write(call, keys, k_ref, n * chunk, taken_ref[n] - 1, h // keyed * width,
                                     column_sums(call, scratch), gated) if held.parts > 1 else None)
@@ -368,7 +392,10 @@ def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Opera
                **table_landing(call, table is not None and table.held > 0, bv)}
     # A sequence's chunks, the mean over the laid sequences; two products a chunk.
     steps = call.chunks / sequences
-    grid = {'blocks': value_width // walked_width, 'sequences': sequences, 'heads': call.heads}
+    # A sequence and head's programs adjacent in the launch's order (its last axes the hardware's fastest), so
+    # its value blocks read its keys and its key blocks its values while L2 holds them, as fla's chunk_fwd_h
+    # orders its grid (key blocks, value blocks, then heads).
+    grid = {'sequences': sequences, 'heads': call.heads, 'blocks': value_width // walked_width}
     if walk_call.width != width:
         grid['key_blocks'] = width // walk_call.width
     return launch_kernel(program, call, out_type=out_type, grid=tuple(grid.values()),
