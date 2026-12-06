@@ -332,11 +332,11 @@ class CompiledTruths:
         # Compiled here, never loaded from JAX's persistent cache, whose executables serialize without their
         # kernels (`dew.training.ahead.keeping`).
         try:
-            if fresh:
+            if ready and not fresh:
+                built = dataclasses.replace(next(iter(ready.values()))[1], programs={})
+            else:
                 with uncached():
                     built = self._compiled(fresh, compiled, host)
-            else:
-                built = dataclasses.replace(next(iter(ready.values()))[1], programs={})
         except (compiling.CompiledOnDevice, Unlowerable):
             # The site undone, its label free for the compile its caller retries (the site's arms at run,
             # or its others ahead, `arm_store._compile_arms`).
