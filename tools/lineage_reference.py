@@ -84,20 +84,6 @@ def _release(repo: str, revision: str) -> tuple[dict, list[str]]:
     return config, names
 
 
-def released_code(repo: str, revision: str, config: dict) -> list[str]:
-    """The digest of the code `repo`'s config names at `revision` (`auto_map`, `_lineage.code_digest`), which
-    a load of it matches (`_lineage.verified_code`); none where it names none and transformers' own class
-    runs it."""
-    from dew import _lineage
-    from dew.interop.decoder_parts import SourceCode
-    from dew.interop.sources import code_modules
-
-    auto_map = config.get("auto_map")
-    if not isinstance(auto_map, dict):
-        return []
-    return [_lineage.code_digest(code_modules(SourceCode(repo, revision, auto_map)))]
-
-
 def _stem(model_type: str) -> str:
     return model_type.removesuffix("_text")
 
@@ -160,8 +146,13 @@ def text_type(config: dict) -> str | None:
 
 def candidates(repo: str, config: dict) -> list[dict]:
     """The release's candidates (step 1) whose unread fields its own code reads none of (step 2)."""
+    from dew import _lineage
     from dew.interop.hf_decoders import section_types, structural_candidates
 
+    if _lineage.names_code(config):
+        # The probe runs transformers' own class for the type, never the repository's code its config names,
+        # which a load refuses (`_lineage.admitted`): nothing of it would be verified.
+        raise SystemExit(f"{repo}: its config names code of its own (auto_map), which no verification runs")
     model_type, text_kind = config["model_type"], text_type(config)
     source = modeling_source(text_kind or model_type)
     found = []
@@ -227,7 +218,7 @@ def main() -> None:
                      "text_structure": _lineage.structure(text) if isinstance(text, dict) else None,
                      "configs": sorted({_lineage.exact(config),
                                         *([_lineage.exact(text)] if isinstance(text, dict) else [])}),
-                     "repos": [repo], "revision": revision, "code": released_code(repo, revision, config)}
+                     "repos": [repo], "revision": revision}
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as provisional:
                 # Every config of its types while it is verified: the probe's shrunken ones among them.
                 json.dump({"releases": [{**entry, "configs": [_lineage.ANY]}]}, provisional)

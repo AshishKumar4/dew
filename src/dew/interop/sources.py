@@ -275,24 +275,6 @@ def remote_code(name_or_dir: str | Path, directory: Path) -> Path:
     return directory
 
 
-def verified_lineage_code(config: Mapping[str, object], reference: SourceReference, root: Path) -> None:
-    """Refuse a release of a verified lineage running code of its own other than the code its verification
-    read (`_lineage.verified_code`), once a load: the modules its config's `auto_map` names read beside the
-    config (`reference`'s folder) at the snapshot's commit (`root`), as a save writes them
-    (`code_modules`)."""
-    from dew import _lineage
-    from dew.interop.decoder_parts import SourceCode
-
-    def digest() -> str:
-        auto_map = config["auto_map"]
-        assert isinstance(auto_map, Mapping), "a lineage reads a config's code where it names any"
-        held = (SourceCode(reference.directory(root), None, auto_map) if Path(reference.name).is_dir()
-                else SourceCode(reference.name, root.name, auto_map, folder=reference.subfolder))
-        return _lineage.code_digest(code_modules(held))
-
-    _lineage.verified_code(config, digest, repo=str(reference.name))
-
-
 def code_modules(code: SourceCode) -> dict[str, Path]:
     """A source's own modules (`SourceCode`), by their path in the source: those its config's `auto_map`
     names, and every module they import relatively, as transformers resolves a remote module's imports

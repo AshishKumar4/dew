@@ -13,15 +13,14 @@ the release's class against Dew's load through the family, forward and backward 
 that passes is written to lineage.json, generated and rechecked in CI, never edited by hand.
 
 At load, a release whose model_type the file names is read through its candidate family exactly where its
-config is one a verified release states (`exact`: every value, the `auto_map` naming a repository's own
-code among them, how it is stored and which library wrote it aside), as a copy of a verified release
-saved by Dew is, which writes its config as published; any other release of that type, its code or its
-settings unverified, is refused, naming the candidate and the command that verifies it (`unverified`).
-A config's `auto_map` names its code's modules, not what they compute: a release running code of its own
-is admitted only where that code, read where the release keeps it, is the code its verification read
-(`verified_code`, `Lineage.code`), so a revision changing its code alone, its config and weights as they
-were, is refused as unverified. A release of a type the file does not name loads as before: through a
-registered family, tier 2 or tier 3.
+config is one a verified release states (`exact`: every value, how it is stored and which library wrote it
+aside), as a copy of a verified release saved by Dew is, which writes its config as published; any other
+release of that type, its settings unverified, is refused, naming the candidate and the command that
+verifies it (`unverified`). A verification runs transformers' own class for the release's type at its
+commit, never a repository's own code: a release whose config, or any section of it, names code of its own
+(`auto_map`) is refused, as its config names its modules and not what they compute, so a revision
+changing them alone, its config and weights as they were, would read as the release verified. A release
+of a type the file does not name loads as before: through a registered family, tier 2 or tier 3.
 """
 
 from __future__ import annotations
@@ -31,7 +30,7 @@ import hashlib
 import json
 import logging
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -58,7 +57,7 @@ COMMAND = "python tools/lineage_reference.py {repo} --transformers <commit holdi
 _STORAGE = frozenset({"quantization_config", "transformers_version", "torch_dtype", "dtype", "_name_or_path"})
 """Fields that say how a release is stored or which library wrote it, not what it computes: a release's
 FP8 sibling shares its verdict (Qwen4-35B-A3B-FP8's with Qwen4-35B-A3B's). A repository's own code
-(`auto_map`) is what it computes, and counts."""
+(`auto_map`) is no such field: a release naming any is refused (`admitted`)."""
 
 
 @dataclass(frozen=True)
@@ -88,10 +87,6 @@ class Lineage:
     sections: tuple[tuple[str, str], ...] = ()
     revision: str | None = None
     """The Hub commit of the release (`repos`') whose every read the verification took."""
-    code: tuple[str, ...] = ()
-    """The digests of the release's own code at that commit (`code_digest` of the modules its config's
-    `auto_map` names), which a load of a config naming code of its own matches (`verified_code`); none for
-    a release run by transformers' own class at `transformers`."""
 
     def record(self) -> Mapping[str, object]:
         """What a load records of its lineage: tier 2, the family it was read through, the reference's
@@ -110,7 +105,7 @@ def entries() -> tuple[Lineage, ...]:
 def _read(path: Path) -> tuple[Lineage, ...]:
     if not path.is_file():
         return ()
-    listed = ("unread", "repos", "configs", "code")
+    listed = ("unread", "repos", "configs")
     held = tuple(Lineage(**{**entry, **{key: tuple(entry.get(key, ())) for key in listed},
                             "sections": tuple(sorted(entry.get("sections", {}).items()))})
                  for entry in json.loads(path.read_text())["releases"])
@@ -174,6 +169,13 @@ def admitted(config: Mapping[str, object], repo: str | None = None) -> Lineage |
     model_type = config.get("model_type")
     if not isinstance(model_type, str) or model_type not in aliases():
         return None
+    if names_code(config):
+        # A repository's own code (`auto_map`), which no verification runs: its config names its modules,
+        # not what they compute, so a revision changing them alone would read as the release verified.
+        raise ValueError(
+            f"{repo or model_type}: its config names code of its own (auto_map), which a lineage "
+            f"verification does not run (it reads a release transformers' own class runs): it is not read "
+            f"through {aliases()[model_type]!r}")
     digest = exact(config)
     for entry in entries():
         if (model_type in (entry.model_type, entry.text_model_type)
@@ -184,33 +186,11 @@ def admitted(config: Mapping[str, object], repo: str | None = None) -> Lineage |
     raise unverified(model_type, aliases()[model_type], repo)
 
 
-def code_digest(modules: Mapping[str, Path]) -> str:
-    """The digest of a release's own code: each module its config's `auto_map` names and they import
-    (`dew.interop.sources.code_modules`), by its path in the release and its bytes."""
-    held = hashlib.sha256()
-    for name in sorted(modules):
-        contents = modules[name].read_bytes()
-        held.update(f"{name}\0{len(contents)}\0".encode())
-        held.update(contents)
-    return held.hexdigest()
-
-
-def verified_code(config: Mapping[str, object], digest: Callable[[], str], repo: str | None = None) -> None:
-    """Refuse a release of a verified lineage (`admitted`) running code of its own (its config's `auto_map`)
-    other than the code its verification read: `digest` (`code_digest` of the modules the config names,
-    read where the release keeps them) one its entry records (`Lineage.code`). A config naming no code of
-    its own runs transformers' class at the entry's commit, which its config admits alone; a candidate under
-    verification (`ANY`) is how the code is read."""
-    held = admitted(config, repo)
-    if held is None or ANY in held.configs or not isinstance(config.get("auto_map"), Mapping):
-        return
-    found = digest()
-    if found not in held.code:
-        raise ValueError(
-            f"{repo or held.model_type}: its config is one a verified release of {held.model_type!r} states, "
-            f"but its own code (auto_map, digest {found}) is not the code that verification read; verify it "
-            f"on the fleet with `{COMMAND.format(repo=repo or '<repo>')}`, which records it in "
-            "dew/lineage.json")
+def names_code(config: object) -> bool:
+    """Whether `config` or any section of it names code of its own (`auto_map`)."""
+    if not isinstance(config, Mapping):
+        return False
+    return "auto_map" in config or any(names_code(section) for section in config.values())
 
 
 def unread(config: Mapping[str, object]) -> frozenset[str]:
