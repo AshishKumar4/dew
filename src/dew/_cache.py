@@ -725,11 +725,13 @@ their individual projection calls. This is independent of Qwix's arithmetic trac
 
 def _tokamax_contexts() -> None:
     """tokamax's own JAX user contexts, its config options' and its autotuning cache overlay's
-    (tokamax/_src/config.py `_ConfigOption`, tokamax/_src/ops/op.py `AUTOTUNING_CACHE_OVERLAY_JAX_CONFIG`),
-    made here beside Dew's as tokamax is imported: where a kernel's first launch imported it, it made them
-    mid-trace, so every program traced before it missed its cache and traced again (row 6133), and JAX
-    makes a user context only beside no other JAX call. About 1.3 s of `import dew` (row 5556's cost)."""
-    importlib.import_module("tokamax._src.ops.op")
+    (tokamax/_src/config.py `_ConfigOption`, tokamax/_src/contexts.py `AUTOTUNING_CACHE_OVERLAY_JAX_CONFIG`),
+    made here beside Dew's: where a kernel's first launch imported tokamax, it made them mid-trace, so every
+    program traced before it missed its cache and traced again (row 6133), and JAX makes a user context only
+    beside no other JAX call. Its two modules alone, which Dew's build of tokamax lets import without its
+    autotuner and ops (0.0.15.post1): those took about 1.3 s of `import dew` (row 5556's cost)."""
+    importlib.import_module("tokamax._src.config")
+    importlib.import_module("tokamax._src.contexts")
 
 
 _tokamax_contexts()
