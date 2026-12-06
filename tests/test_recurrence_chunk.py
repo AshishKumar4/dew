@@ -281,12 +281,15 @@ def draw(hooks: recurrence.Hooks, packed: bool, seed: int, *, length: int = LENG
                   beta=hosted(beta) if reads_beta else None, skip=hosted(skip) if hooks.skip else None,
                   state=hosted(state), starts=starts, **gates, **epilogue, **own, **turned),)
 
-def token_by_token(hooks: recurrence.Hooks, operands: Chunk):
+def token_by_token(hooks: recurrence.Hooks, operands: Chunk, *, segment: int | None = None):
     """The sequence a token at a time through the decode step's reference, a packed document's first
     token starting from a zero memory: `(output, final memory)`, the output in the operands' dtype. A
     token's updates (`Hooks.substeps`) its keys', values' and write gates' in turn, the step's own axis. Host
     operands are taken as JAX arrays: a float64 truth's first call runs on the gate's widened host arrays,
-    which the scan's traced token can't index."""
+    which the scan's traced token can't index. Where `segment` is given, the walk runs that many tokens at a
+    time, each run rematerialized (`jax.checkpoint`) and its memory the next's: the same steps in the same
+    order, the gradient keeping a memory a segment rather than one a token (a model's widths' truth,
+    `recurrence_matrix._truth`)."""
     operands = jax.tree.map(jnp.asarray, operands)
     work = jnp.promote_types(operands.value.dtype, jnp.float32)
     state = operands.state.astype(work)
@@ -316,8 +319,17 @@ def token_by_token(hooks: recurrence.Hooks, operands: Chunk):
         out, _, state = recurrence.step_reference(hooks, token)
         return state, out
 
-    state, out = jax.lax.scan(one_token, state, jnp.arange(length))
-    return jnp.moveaxis(out, 0, 1), state
+    def walked(state, tokens):
+        return jax.lax.scan(one_token, state, tokens)
+
+    if segment is None:
+        state, out = walked(state, jnp.arange(length))
+        return jnp.moveaxis(out, 0, 1), state
+    pieces = []
+    for begin in range(0, length, segment):
+        state, piece = jax.checkpoint(walked)(state, jnp.arange(begin, min(begin + segment, length)))
+        pieces.append(piece)
+    return jnp.moveaxis(jnp.concatenate(pieces), 0, 1), state
 
 
 def release(hooks: recurrence.Hooks) -> str | None:

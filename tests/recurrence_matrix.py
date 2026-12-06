@@ -156,7 +156,7 @@ MODEL_WIDTHS = {"Qwen3.5-27B": {"key_heads": 16, "value_heads": 48, "key_width":
 and 48 value heads of 128 (tools/benchmark_recurrence.py's shape, its fixture's config.json) over 256
 tokens, four of its template's chunks, one row. Its float64 truth a token at a time keeps a memory a token
 walked whole: two rows over 1,024 tokens asked 40.37 GiB of an A100's 40 (row 13580); walked in segments
-(`_truth`, `_segmented`), a memory a segment."""
+(`_truth`, `token_by_token`'s `segment`), a memory a segment."""
 
 
 def _drawn(case: dict[str, str], seed: int):
@@ -391,45 +391,22 @@ def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS, *, wi
 
 
 SEGMENT = 32
-"""The tokens a model's widths' truth walks between the memories its gradient keeps (`_truth`)."""
-
-UNTOKENED = frozenset({"state", "log_a", "bias", "skip", "weight", "rate", "own"})
-"""A call's operands with no token axis, which every segment of its walk takes whole (`_segmented`)."""
+"""The tokens a model's widths' truth walks between the memories its gradient keeps (`_truth`): a truth
+at Qwen3.5-27B's widths walked whole asked 3.28 GiB of its A100 lane's share beside its arms (rows 15367,
+15368: RESOURCE_EXHAUSTED)."""
 
 
 def _truth(case: dict[str, str]):
     """`case`'s truth: its recurrence a token at a time (`token_by_token`) on its documents, its output and
     final memory at least fp32 (`_wide`); at a model's widths (`MODEL_WIDTHS`) walked in segments of
-    `SEGMENT` tokens (`_segmented`), on the GPU's FP64 units (bible §8)."""
+    `SEGMENT` tokens (`token_by_token`'s `segment`), on the GPU's FP64 units (bible §8)."""
     hooks, starts = FORMS[case["form"]], _starts(case)
-    walk = functools.partial(token_by_token, hooks)
+    walk = functools.partial(token_by_token, hooks, segment=SEGMENT if "widths" in case else None)
 
     def truth(operands):
-        operands = dataclasses.replace(operands, starts=starts)
-        return _wide(_segmented(walk, operands) if "widths" in case else walk(operands))
+        return _wide(walk(dataclasses.replace(operands, starts=starts)))
 
     return truth
-
-
-def _segmented(walk, operands):
-    """`walk` (`token_by_token`'s) over `operands`' tokens a segment of `SEGMENT` at a time, each segment
-    rematerialized (`jax.checkpoint`) and its memory the next's: the same float64 steps in the same order,
-    the gradient keeping a memory a segment and a segment's tokens rather than one a token. Walked whole, a
-    token-at-a-time truth at Qwen3.5-27B's widths asked 3.28 GiB of its A100 lane's share beside its arms
-    (rows 15367, 15368: RESOURCE_EXHAUSTED)."""
-    # One sequence a row (a model's widths' cells' alone): no document starts or forks within a segment.
-    assert all(getattr(operands, name) is None for name in ("starts", "firsts", "loads", "stores", "adds")), (
-        "a segmented truth walks one sequence a row")
-    length = operands.query.shape[1]
-    arrays = {field.name: getattr(operands, field.name) for field in dataclasses.fields(operands)
-              if field.name not in UNTOKENED and getattr(operands, field.name) is not None}
-    tokened = [name for name, x in arrays.items() if jnp.ndim(x) >= 2 and jnp.shape(x)[1] == length]
-    outs, state = [], operands.state
-    for begin in range(0, length, SEGMENT):
-        piece = {name: getattr(operands, name)[:, begin:begin + SEGMENT] for name in tokened}
-        out, state = jax.checkpoint(walk)(dataclasses.replace(operands, **piece, state=state))
-        outs.append(out)
-    return jnp.concatenate(outs, axis=1), state
 
 
 def _held_to_a_recording(upstream: str | None, site: str, environ: Mapping[str, str] = os.environ) -> bool:
