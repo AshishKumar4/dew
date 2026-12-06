@@ -7,11 +7,12 @@
     "339f0223b3c6b17d520b5c2131604c788c80bb7158a57b30e1555d4ed1be3fbd",
     "9fb55b970789526ce8b5cdc532c5bf81ba8281724c70254f91650f7e6c1f99dd"
    ],
-   "evidence": "4d8227474e678fdc126f915deff74d26ac2304de1fb8d518a4f43748e6f19ce4",
+   "evidence": "984a967e67ef6acc6dcc6c8322f5635ed2ea24a50e3f5f6cd476d3e3b62ad5cc",
    "model_type": "qwen4_moe",
    "repos": [
     "Qwen/Qwen4-35B-A3B"
    ],
+   "revision": "849378c8db0d4537b7c6731738147378729d8920",
    "sections": {
     "vision_config": "qwen4_exp_vision"
    },
