@@ -153,6 +153,20 @@ def _handled(mesh, directory) -> tuple[dict, bool]:
             "vector": ocp.ArrayRestoreArgs(sharding=placed["vector"])})
     held = {name: [np.asarray(shard.data).tolist() for shard in restored[name].addressable_shards][:1]
             for name in restored}
+    # The same checkpoint read by Orbax alone, as unmodified Orbax reads one (row 15462): the sharding record
+    # it holds of each array, and its values restored whole on every device of the pool, which each process
+    # addresses its own of.
+    from etils import epath
+
+    stock = ocp.PyTreeCheckpointHandler()
+    recorded = stock.metadata(epath.Path(f"{directory}/handled"))
+    everywhere = NamedSharding(jax.sharding.Mesh(np.asarray(jax.devices()), ("all",)), P())
+    with ocp.Checkpointer(stock) as checkpointer:
+        read = checkpointer.restore(f"{directory}/handled", args=ocp.args.PyTreeRestore(restore_args={
+            name: ocp.ArrayRestoreArgs(sharding=everywhere, global_shape=np.shape(values[name]),
+                                       dtype=np.float32) for name in values}))
+    stocked = {name: {"sharding": type(recorded[name].sharding).__name__,
+                      "value": np.asarray(read[name].addressable_shards[0].data).tolist()} for name in values}
     local = jax.pmap(lambda x: x * (jax.process_index() + 1))(np.ones((jax.local_device_count(), 2)))
     try:
         with ocp.Checkpointer(_handler()) as checkpointer:
@@ -160,7 +174,8 @@ def _handled(mesh, directory) -> tuple[dict, bool]:
         refused = False
     except ValueError:
         refused = True
-    return {name: {"shape": list(restored[name].shape), "held": held[name]} for name in held}, refused
+    return {name: {"shape": list(restored[name].shape), "held": held[name], "stock": stocked[name]}
+            for name in held}, refused
 
 
 def _stray(mesh, directory) -> bool:

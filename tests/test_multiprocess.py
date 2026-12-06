@@ -727,10 +727,15 @@ def test_a_pipeline_whose_stages_are_each_one_processs_checkpoints_and_resumes(t
                     local_dir=tmp_path / "local", script=Path(__file__).with_name("stage_save_worker.py"))
     assert [report["finite"] for report in pool] == [[True, False]] * 2, pool
     # A scalar on the second stage and a vector on the first, written and read back by the processes that
-    # hold them, the other making each with no shard; a pmap's output on each process's own devices refused.
+    # hold them, the other making each with no shard; read by unmodified Orbax, each array's sharding record
+    # its own and its values whole on every process; a pmap's output on each process's own devices refused.
+    stock = {"scalar": {"sharding": "NamedShardingMetadata", "value": 3.5},
+             "vector": {"sharding": "NamedShardingMetadata", "value": [0.0, 1.0, 2.0, 3.0]}}
     assert [report["handled"] for report in pool] == [
-        {"scalar": {"shape": [], "held": []}, "vector": {"shape": [4], "held": [[0.0, 1.0, 2.0, 3.0]]}},
-        {"scalar": {"shape": [], "held": [3.5]}, "vector": {"shape": [4], "held": []}}], pool
+        {"scalar": {"shape": [], "held": [], "stock": stock["scalar"]},
+         "vector": {"shape": [4], "held": [[0.0, 1.0, 2.0, 3.0]], "stock": stock["vector"]}},
+        {"scalar": {"shape": [], "held": [3.5], "stock": stock["scalar"]},
+         "vector": {"shape": [4], "held": [], "stock": stock["vector"]}}], pool
     assert [report["refused"] for report in pool] == [True, True], pool
     # A value each process puts on its own stage's devices under one name, no checkpoint's row, is refused.
     assert [report["stray_refused"] for report in pool] == [True, True], pool
