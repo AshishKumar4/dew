@@ -1305,27 +1305,38 @@ def cumsum_refusals(operands: tuple, lane: Lane) -> dict[str, tuple[np.ndarray, 
     return refusals(faulty, dataclasses.replace(faulty, g=hosted(operands)["g"]), lane)
 
 
+def _identity_before(operands: tuple, first: int) -> tuple:
+    """A call's operands `(q, k, v, g, beta)` with every token before `first` the identity (no decay, key,
+    value or write), at the call's own shape, in NumPy: its walk up to `first` leaves the memory it enters as
+    it was, bit for bit (`S 1 + 0`, as `_through`'s past its last), so a call from `first` on runs the program
+    the whole call runs (a tail of its own shape, or a packed call's documents, were two programs more each,
+    their forwards 5 to 7 s each of a GPU tier's sm90 prepare)."""
+    before = np.arange(np.shape(operands[0])[1]) < first
+    return tuple(np.where(before.reshape(1, -1, *([1] * (np.ndim(x) - 2))), np.zeros_like(x), x)
+                 for x in operands[:5])
+
+
 def handed_refusals(operands: tuple, truth: Run, at: int, lane: Lane) -> tuple[np.ndarray, np.ndarray]:
-    """A state rounded to bf16 where fp32 is held: the call over the chunks from `at` on, from the fp32 memory
-    `truth`'s chunks before it leave rounded to bf16, its first chunk's leaving memory held to the step from
-    the memory unrounded (`refusals`)."""
+    """A state rounded to bf16 where fp32 is held: the call from chunk `at` on (`_identity_before`), from the
+    fp32 memory `truth`'s chunks before it leave rounded to bf16, its chunks' leaving memories from `at` on
+    held to the step from the memory unrounded (`refusals`)."""
     import ml_dtypes as dtypes
 
     carry = truth.carries[at]
     handed = np.asarray(np.asarray(carry, np.float32).astype(dtypes.bfloat16), np.float32)
-    tail = recorded(*(x[:, at * truth.chunk:] for x in operands[:5]), handed[None])
-    claimed = dataclasses.replace(tail, carries=np.concatenate([carry[None], tail.carries[1:]]))
-    return refusals(tail, claimed, lane)["leaving"]
+    tail = recorded(*_identity_before(operands, at * truth.chunk), handed[None])
+    claimed = dataclasses.replace(tail, carries=np.concatenate([tail.carries[:at], carry[None],
+                                                                tail.carries[at + 1:]]))
+    held, apart = refusals(tail, claimed, lane)["leaving"]
+    return held[at:], apart[at:]
 
 
 def dropped_refusals(operands: tuple, truth: Run, at: int, lane: Lane) -> tuple[np.ndarray, np.ndarray]:
-    """A dropped carry: a document starting at chunk `at`'s first token (`starts`), whose stored entering
-    memory is the zero a new document starts from, held to the memory the step before it leaves, rounded as
-    stored; the fault's interval is that zero."""
-    length = operands[0].shape[1]
-    starts = np.zeros((1, length), bool)
-    starts[0, at * truth.chunk] = True
-    faulty = recorded(*operands, starts=starts, max_segments=2, carried=False)
+    """A dropped carry: chunk `at` entering the zero memory a new document starts from (the call from the zero
+    memory, its tokens before chunk `at` the identity, `_identity_before`), its stored entering memory held to
+    the memory the step before it leaves, rounded as stored; the fault's interval is that zero."""
+    faulty = recorded(*_identity_before(operands, at * truth.chunk), np.zeros_like(operands[5]),
+                      carried=False)
     leaving = enclosed(truth, lane)["leaving"]
     stored = stored_memory(Iv(leaving.lo[at - 1], leaving.hi[at - 1]), lane, truth.limbs)
     return within(faulty.h[at], stored), separated(stored, point(np.zeros_like(stored.lo)))
@@ -1358,9 +1369,10 @@ token early is refused (99.9% natively)."""
 
 
 def assert_carry_faults_refused(lane: Lane, heads: int | None = None) -> None:
-    """A memory kept across chunks (`REGIMES`' 'slow'): a document starting at the second chunk, whose zero
-    memory is refused at `DROPPED_SHARE` of the memory the first chunk leaves; and the second chunk run from
-    that memory rounded to bf16 where fp32 is held, at `HANDED_SHARE` of the fp32 memory it leaves."""
+    """A memory kept across chunks (`REGIMES`' 'slow'): the second chunk entering the zero memory a new
+    document starts from, refused at `DROPPED_SHARE` of the memory the first chunk leaves; and the second
+    chunk run from that memory rounded to bf16 where fp32 is held, at `HANDED_SHARE` of the fp32 memory it
+    leaves."""
     from native_certificates import assert_refused
 
     operands = draw(1, "slow", length=128, **({} if heads is None else {"heads": heads}))
