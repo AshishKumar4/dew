@@ -27,12 +27,14 @@ import asyncio
 import base64
 import dataclasses
 from collections.abc import Sequence
+from typing import TypeGuard
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
 import tensorstore as ts
+from jax.experimental.layout import Format
 from orbax.checkpoint import future
 
 from dew._coordination import spans_part_of_pool
@@ -134,9 +136,11 @@ async def _recorded(records: Sequence[tuple[ocp.type_handlers.ParamInfo, str]]) 
 
 async def _stored(arrays: Sequence[Hosted], infos: Sequence[ocp.type_handlers.ParamInfo],
                   args: Sequence[ocp.SaveArgs]) -> None:
-    """Each of `arrays` written as Orbax writes an array, in the spec it gives one (`get_json_tspec_write`,
-    cast as `args` save it): its metadata created by this process and each index it holds written once; an
-    OCDBT step's arrays together, into this process's own store of it, as Orbax's are."""
+    """Each of `arrays` written as Orbax writes an array, in the spec Orbax 0.12.9 on builds its own write's
+    from the array's `SaveArgs` (`get_json_tspec_write`: its storage dtype and cast, its chunking, a chunk
+    equal to the fill value stored, not elided): its metadata created by this process and each index it
+    holds written once; an OCDBT step's arrays together, into this process's own store of it, as Orbax's
+    are."""
     ocdbt = bool(infos[0].is_ocdbt_checkpoint)
     transaction = ts.Transaction(atomic=True) if ocdbt else None
 
@@ -144,9 +148,8 @@ async def _stored(arrays: Sequence[Hosted], infos: Sequence[ocp.type_handlers.Pa
         await info.await_path_creation()
         spec = ocp.type_handlers.get_json_tspec_write(
             info, use_ocdbt=ocdbt, global_shape=array.shape, local_shape=array.shard_shape, dtype=array.dtype,
-            process_index=jax.process_index() if ocdbt else None)
-        store = await ts.open(ocp.type_handlers.get_cast_tspec_serialize(spec, array, arg), create=True,
-                              open=True, context=info.ts_context, transaction=transaction)
+            process_index=jax.process_index() if ocdbt else None, arg=arg)
+        store = await ts.open(spec, create=True, open=True, context=info.ts_context, transaction=transaction)
         await asyncio.gather(*(store[index].write(data, can_reference_source_data_indefinitely=True)
                                for index, data in array.slices))
 
@@ -155,16 +158,20 @@ async def _stored(arrays: Sequence[Hosted], infos: Sequence[ocp.type_handlers.Pa
         await transaction.commit_async()
 
 
-def _placement(arg) -> jax.sharding.Sharding | None:
-    """Where a restore states an array is placed, as Orbax resolves it: its mesh and axes, else its sharding;
-    none where it states neither."""
-    if not isinstance(arg, ocp.ArrayRestoreArgs):
-        return None
+def _placed(arg) -> TypeGuard[ocp.ArrayRestoreArgs]:
+    """Whether `arg` restores an array placed by a sharding alone, which this handler resolves: a
+    layout-bearing one (`Format`) is Orbax's own read's, its layout and sharding together."""
+    return isinstance(arg, ocp.ArrayRestoreArgs) and not isinstance(arg.sharding, Format)
+
+
+def _placement(arg: ocp.ArrayRestoreArgs) -> jax.sharding.Sharding | None:
+    """Where a restore states an array is placed (`_placed`), as Orbax resolves it: its mesh and axes, else
+    its sharding; none where it states neither."""
     if arg.mesh is not None and arg.mesh_axes is not None:
         return jax.sharding.NamedSharding(arg.mesh, arg.mesh_axes)
     if isinstance(arg.sharding, ocp.metadata.ShardingMetadata):
         return arg.sharding.to_jax_sharding()
-    return arg.sharding
+    return arg.sharding if isinstance(arg.sharding, jax.sharding.Sharding) else None
 
 
 class SubmeshArrays(ocp.type_handlers.ArrayHandler):
@@ -257,11 +264,10 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
         # another stage holds is known before Orbax reads it; and the shape and dtype of one this process
         # holds none of as the restore states them, else as the step's files do (a local tier's process wrote
         # none of an array it held none of): Orbax's metadata of the step, read where either is unstated.
-        stated = [_placement(arg) for arg in args]
+        stated = [_placement(arg) if _placed(arg) else None for arg in args]
         unread = [index for index, (arg, placed) in enumerate(zip(args, stated, strict=True))
-                  if isinstance(arg, ocp.ArrayRestoreArgs)
-                  and (placed is None or (not placed.addressable_devices
-                                          and (arg.global_shape is None or arg.dtype is None)))]
+                  if _placed(arg) and (placed is None or (
+                      not placed.addressable_devices and (arg.global_shape is None or arg.dtype is None)))]
         read = dict(zip(unread, await self.metadata([infos[index] for index in unread]) if unread else [],
                         strict=True))
         placed_args = list(args)
@@ -272,7 +278,7 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
             recorded = read[index].sharding if index in read else None
             if placed is None and recorded is not None:
                 placed = recorded.to_jax_sharding()
-            if isinstance(arg, ocp.ArrayRestoreArgs) and isinstance(placed, jax.sharding.Sharding):
+            if _placed(arg) and isinstance(placed, jax.sharding.Sharding):
                 placed_args[index] = dataclasses.replace(arg, sharding=placed, mesh=None, mesh_axes=None)
                 if not placed.addressable_devices:
                     unheld[index] = (arg, placed)
