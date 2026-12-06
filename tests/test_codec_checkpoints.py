@@ -437,7 +437,8 @@ def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_write
         np.testing.assert_array_equal(codec.decode(stored, f"{linear}.weight"),
                                       codecs.dequantize_fp8_blocks(*blocks.values()))
         decoded = codec.dequantize(stored, names=codec.names(stored))
-        kept = {part: stored[part] for name in codec.names(stored) for part in codec.grid(name) if part in stored}
+        kept = {part: stored[part] for name in codec.names(stored) for part in codec.grid(name)
+                if part in stored}
         written = codecs.source_quantization(config, grid=kept).requantize(
             {name: decoded[name] for name in shards}, tuple(shards), {part: stored[part] for part in stored})
         assert_same_stored_tensors(written, {name: stored[name] for name in written})
