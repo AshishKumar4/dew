@@ -29,6 +29,8 @@ this yet: a checkpoint holding them loads its text decoder alone.
 
 from __future__ import annotations
 
+import dataclasses
+import logging
 import re
 import string
 from collections.abc import Mapping
@@ -74,6 +76,8 @@ from dew.nn.block_draft import MarkovBlockDraft
 from dew.nn.cross_pass import CrossPass
 from dew.nn.short_conv_site import ShortConvs
 
+_log = logging.getLogger(__name__)
+
 LOCAL, GLOBAL = 'sliding_attention', 'full_attention'
 """Its layer kinds: `local_layer_ids` slide, the rest attend globally."""
 
@@ -84,11 +88,14 @@ _SLIDING_TYPES = {'hybrid_sliding': True, 'hybrid': False}
 def _local_layers(text: Mapping[str, object], layers: int) -> set[int]:
     """The layers that slide: the release's `local_layer_ids`, or `layer_types` where transformers'
     config states them, which then agree. Neither stated, transformers' own pattern: each sixth layer
-    global (configuration_inkling2_loop.py:145-148)."""
+    global (configuration_inkling2_loop.py:145-148). An id past the decoder's layers names none: transformers
+    reads `layer_types` alone (modular_inkling2.py:165 drops `local_layer_ids`), which tier 2's probe cuts
+    with the depth, its ids kept whole."""
     stated = text.get('local_layer_ids')
     local = None if stated is None else set(_records.integers(stated, 'local_layer_ids'))
-    if local is not None and not local <= set(range(layers)):
-        refuse('local_layer_ids', f"its layers lie in the decoder's {layers}")
+    if local is not None and min(local, default=0) < 0:
+        refuse('local_layer_ids', "a layer's place, counted from 0")
+    local = None if local is None else {layer for layer in local if layer < layers}
     if text.get('layer_types') is not None:
         types = _records.strings(text['layer_types'], 'layer_types')
         if len(types) != layers or not set(types) <= set(_SLIDING_TYPES):
@@ -162,7 +169,10 @@ def _loop(text: Mapping[str, object], layers: int) -> Mapping[str, object] | Non
     if extra:
         refuse(f'loop_config fields {extra}', "the release's loop states none of them to compute")
     if loop.get('is_varloop'):
-        refuse('loop_config.is_varloop', "a pass count chosen at inference is not read yet")
+        # A pass count chosen at inference, which the reference reads nowhere: its loop runs `num_passes`.
+        _log.warning("Inkling 2: loop_config.is_varloop states a pass count chosen at inference, which its "
+                     "reference implementation does not compute; the loop runs the reference's %s passes",
+                     loop.get('num_passes'))
     start, end = record_int(loop, 'core_start'), record_int(loop, 'core_end')
     if not 0 <= start < end <= layers:
         refuse('loop_config', f"its core layers lie in the decoder's {layers}")
@@ -184,20 +194,37 @@ _TEXT_FIELDS = frozenset({
     'num_experts_per_tok', 'n_shared_experts', 'intermediate_size', 'mlp_gate_softcap', 'mlp_up_softcap',
     'route_scale', 'use_gate_bias', 'scoring_func', 'loop_config', 'tie_word_embeddings',
     # Stated by transformers' class and read by none of its modules (modeling_inkling2_loop.py).
-    'hidden_act'})
+    'hidden_act',
+    # Stated by a release (thinkingmachines/TML-d24-varloop-research) and read by none of the reference's
+    # modules, recorded unread (`INKLING2.unread`).
+    'tool_call_author_name_mode',
+    # Stated by Inkling-2-Small, read by neither model's code at transformers fbdb715c41eb, recorded unread
+    # (`INKLING2_SMALL.unread`).
+    'pre_norm_pre_affine', 'final_norm_pre_affine'})
 """The text config's fields as the release states them (its config.json's text_config), each read below or
 inert in the reference."""
 
 
-def _text_config(text: Mapping[str, object]) -> DecoderFields:
-    """An `inkling2_loop_text` config's `CausalTransformer` fields, refusing a field the release states none
-    of."""
-    if text.get('model_type', 'inkling2_loop_text') != 'inkling2_loop_text':
-        refuse(f"model_type {text.get('model_type')!r}", "Inkling 2's text decoder is inkling2_loop_text")
-    unknown = sorted(str(key) for key in set(text) - _TEXT_FIELDS - SERIALIZED_TEXT_FIELDS - HF_METADATA
-                     - IGNORED_FIELDS if not str(key).startswith('_'))
-    if unknown:
-        refuse(f"text_config fields {unknown}", "Inkling 2's release states none of them to compute")
+_SMALL = ('inkling2', 'inkling2_text')
+"""Inkling 2 Small's types, its wrapper's and its text decoder's (Inkling2ForConditionalGeneration at
+transformers fbdb715c41eb), whose release Mini's reading reads (`INKLING2_SMALL`)."""
+
+_SMALL_TEXT = _SMALL[1]
+
+
+def _unknown(text: Mapping[str, object]) -> list[str]:
+    """The fields of an `inkling2_loop_text` config the release states none of (`_TEXT_FIELDS`)."""
+    return sorted(str(key) for key in set(text) - _TEXT_FIELDS - SERIALIZED_TEXT_FIELDS - HF_METADATA
+                  - IGNORED_FIELDS if not str(key).startswith('_'))
+
+
+def _text_config(text: Mapping[str, object], small: bool) -> DecoderFields:
+    """An Inkling 2 text config's `CausalTransformer` fields, Mini's (`inkling2_loop_text`) or, `small`,
+    Inkling 2 Small's (`inkling2_text`), which runs no loop; a field the release states none of
+    (`_unknown`) its caller refuses, or leaves unread."""
+    own = _SMALL_TEXT if small else 'inkling2_loop_text'
+    if text.get('model_type', own) != own:
+        refuse(f"model_type {text.get('model_type')!r}", f"this Inkling 2 text decoder is {own}")
     if text.get('scoring_func', 'sigmoid') != 'sigmoid':
         refuse(f"scoring_func {text['scoring_func']!r}", "the release's router scores by sigmoid")
     if text.get('tie_word_embeddings'):
@@ -234,22 +261,30 @@ def _text_config(text: Mapping[str, object]) -> DecoderFields:
             gained=False))
     loop = _loop(text, layers)
     if loop is not None:
+        if small:
+            refuse('loop_config', "Inkling 2 Small's code runs its stack once (modeling_inkling2.py)")
         config['loop'] = loop
     return config
 
 
 def _inkling2_config(hf_config: Mapping[str, object], used: set[str]) -> DecoderFields:
-    """Read Inkling 2's config, the release's wrapper (`inkling2_loop`) or its text decoder's alone
-    (`inkling2_loop_text`), into its text decoder's fields, the wrapper's multi-token-prediction draft
-    (`mtp_config`) its block drafter (`_draft`). The wrapper's vision tower fills no field of the decoder."""
-    if hf_config.get('model_type') != 'inkling2_loop':
-        used.update(hf_config)
-        return _text_config(hf_config)
+    """Read Inkling 2's config, Mini's or Small's (`_SMALL`), the release's wrapper or its text decoder's
+    alone, into its text decoder's fields, the wrapper's multi-token-prediction draft (`mtp_config`) its
+    block drafter (`_draft`). The wrapper's vision tower fills no field of the decoder."""
+    model_type = hf_config.get('model_type')
+    small = model_type in _SMALL
+    if model_type not in ('inkling2_loop', _SMALL[0]):
+        # A field the release states none of left unread (`translate_family_config`'s), which a load refuses
+        # (`decoder_parts.translated`) and a lineage's candidates name (`structural_candidates`).
+        used.update(set(hf_config) - set(_unknown(hf_config)))
+        return _text_config(hf_config, small)
     if hf_config.get('tie_word_embeddings'):
         refuse('tie_word_embeddings', "the release's head is its own, untied from the embedding")
     used.update(('text_config', 'vision_config', 'mtp_config', 'tie_word_embeddings'))
     text = _records.record(hf_config.get('text_config'), 'text_config')
-    config = _text_config(text)
+    if unknown := _unknown(text):
+        refuse(f"text_config fields {unknown}", "Inkling 2's release states none of them to compute")
+    config = _text_config(text, small)
     if hf_config.get('mtp_config'):
         config['block_draft'] = _draft(_records.record(hf_config['mtp_config'], 'mtp_config'), text)
     return config
@@ -587,7 +622,8 @@ def _inkling2_wrapper(hf_config: Mapping[str, object], used: set[str]) -> Wrappe
     width = record_int(text, 'emb_features')
     vision = bool(hf_config.get('vision_config'))
     used.update(('image_token_id', 'vision_config'))
-    return {'model_type': 'inkling2_loop', 'text_model_type': 'inkling2_loop', 'text': text,
+    family = _SMALL[0] if hf_config.get('model_type') in _SMALL else 'inkling2_loop'
+    return {'model_type': family, 'text_model_type': family, 'text': text,
             'tower': translate_inkling_vision_config(hf_config) if vision else None,
             'projector': translate_inkling_projector_config(hf_config, width) if vision else None,
             'image_token_id': (_records.integer(hf_config.get('image_token_id', IMAGE_TOKEN),
@@ -615,6 +651,18 @@ INKLING2 = DecoderFamily(
     whole_drafter=_draft_kept,
     preserve_source_layout=True,
     wrapper=_inkling2_wrapper, wrapper_placeholders=('image_token_id',),
+    unread=frozenset({'tool_call_author_name_mode', 'loop_config.is_varloop'}),
 )
 """Inkling 2 (`inkling2_loop`): the release's text decoder, its wrapper's or alone, and the wrapper's
 vision tower and merger (`_inkling2_wrapper`)."""
+
+INKLING2_SMALL = dataclasses.replace(
+    INKLING2, model_types=_SMALL, export_model_type=_SMALL[0],
+    architecture='Inkling2ForConditionalGeneration',
+    unread=frozenset({'pre_norm_pre_affine', 'final_norm_pre_affine'}))
+"""Inkling 2 Small (`inkling2`): Mini's reading, its stack run once. Its code (modeling_inkling2.py at
+transformers fbdb715c41eb) differs from Mini's in two parameters that compute nothing: its first layer
+builds no attention input, whose read before any block is its partial alone, and its head holds its
+unpadded rows alone, the rows any head scores. Its release is laid out as Mini's (its head at the table's
+201024 rows, no first layer's query stored), which Mini's reading reads as it reads Mini's;
+tests/test_inkling2.py holds that reading to Small's code's logits."""

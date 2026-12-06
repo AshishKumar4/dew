@@ -861,8 +861,11 @@ def softmax_top_k(hf_config: Mapping[str, object], used: set[str]) -> int:
 def translated(hf_config: Mapping[str, object], family: "DecoderFamily") -> DecoderFields:
     """Translate a config as `family` reads it, refusing a drafter and any
     setting Dew does not compute."""
+    from dew import _lineage
+
     refuse_drafter(hf_config)
-    config, unknown = translate_family_config(hf_config, family)
+    # A release of a verified lineage's type read as its family reads its own (`_lineage.read_as`).
+    config, unknown = translate_family_config(_lineage.read_as(hf_config), family)
     if unknown:
         refuse(f"config fields {sorted(unknown)}",
                 "CausalTransformer has no counterpart, so translating them "
@@ -2310,6 +2313,11 @@ class DecoderFamily:
     whole_drafter: Callable[[Mapping[str, object], int], dict] | None = None
     """Where the family's prediction stages draft as one (DSpark's), the fields a config keeping `kept`
     of them states differently (`kept_depths`): the drafter whole or, at 0, none."""
+    unread: frozenset[str] = frozenset()
+    """Fields a release of the family states that its reference reads nowhere (a nested one by its dotted
+    path), admitted unread and named in a load's record (`dew.interop.Pretrained.unread`), not refused:
+    Inkling 2's `tool_call_author_name_mode` and `loop_config.is_varloop`, which transformers'
+    modeling_inkling2_loop.py reads neither of."""
     release_code: SourceCode | None = None
     """The release whose own code is the family's reference, where transformers has no class for it:
     a model exported natively (`PretrainedDecoder.from_model`) writes its `auto_map` and its modules,

@@ -39,6 +39,10 @@ COHORT = 'inkling2'
 REVISION = commit(COHORT, 'transformers')
 TINY = Path(__file__).resolve().parents[1] / 'tests' / 'fixtures' / 'hf' / 'inkling2-tiny'
 QUANTIZED = TINY.parent / 'inkling2-tiny-nvfp4'
+SMALL = TINY.parent / 'inkling2-small-tiny'
+"""Inkling 2 Small's tiny model (`--small`), from transformers' models/inkling2 at its own cohort's commit
+(`SMALL_COHORT`): `TEXT` without a loop, as Inkling-2-Small states it, in the release's names and layout."""
+SMALL_COHORT = 'inkling2-small'
 NVFP4_LAYERS = 6
 """The layers whose experts the quantized fixture stores NVFP4, the rest MXFP8, as the release stores its
 first 20 of 24."""
@@ -134,6 +138,20 @@ def _modeling():
     return configuration_inkling2_loop, modeling_inkling2_loop
 
 
+def _classes(directory: Path) -> tuple[dict, type, type]:
+    """The text config, its config class and its causal LM class of the fixture at `directory`: Inkling 2
+    Small's (`SMALL`, models/inkling2) or Mini's."""
+    if directory != SMALL:
+        configuration, modeling = _modeling()
+        return TEXT, configuration.Inkling2LoopTextConfig, modeling.Inkling2LoopForCausalLM
+    from transformers.models.inkling2 import configuration_inkling2, modeling_inkling2
+
+    unlooped = {key: value for key, value in TEXT.items() if key != 'loop_config'}
+    text = {**unlooped, 'model_type': 'inkling2_text', 'pre_norm_pre_affine': False,
+            'final_norm_pre_affine': False}
+    return text, configuration_inkling2.Inkling2TextConfig, modeling_inkling2.Inkling2ForCausalLM
+
+
 def release_tensors(model, vocabulary: int) -> dict[str, torch.Tensor]:
     """`model`'s weights in the release's names and layout, its conversion read backwards (a wrapper's
     vision tower by `_VISION_SPELLINGS`, its text decoder as a causal LM's): each attention
@@ -173,26 +191,28 @@ def release_tensors(model, vocabulary: int) -> dict[str, torch.Tensor]:
     return {name: tensor.contiguous() for name, tensor in stored.items()}
 
 
-def write_tiny() -> None:
-    """The tiny model, random, written in the release's layout and read back through transformers."""
+def write_tiny(directory: Path = TINY) -> None:
+    """The tiny model at `directory` (Mini's, or Small's at `SMALL`), random, written in the release's layout
+    and read back through transformers."""
     from safetensors.torch import save_file
 
     from dew.interop.verify import scatter_weights
 
-    configuration, modeling = _modeling()
-    TINY.mkdir(parents=True, exist_ok=True)
-    config = configuration.Inkling2LoopTextConfig(**TEXT)
+    text, configured, causal = _classes(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    config = configured(**text)
     config._attn_implementation = 'eager'
     torch.manual_seed(0)
-    model = modeling.Inkling2LoopForCausalLM(config).float().eval()
+    model = causal(config).float().eval()
     scatter_weights(model, 1234)
-    save_file(release_tensors(model, TEXT['vocab_size']), TINY / 'model.safetensors',
+    save_file(release_tensors(model, text['vocab_size']), directory / 'model.safetensors',
               metadata={'format': 'pt'})
-    wrapper = {'architectures': ['Inkling2LoopForConditionalGeneration'], 'model_type': 'inkling2_loop',
-               'text_config': TEXT}
-    (TINY / 'config.json').write_text(json.dumps(wrapper, indent=2) + '\n')
-    read = modeling.Inkling2LoopForCausalLM.from_pretrained(TINY, config=config,
-                                                            dtype=torch.float32).state_dict()
+    small = directory == SMALL
+    wrapper = {'architectures': ['Inkling2ForConditionalGeneration' if small
+                                 else 'Inkling2LoopForConditionalGeneration'],
+               'model_type': 'inkling2' if small else 'inkling2_loop', 'text_config': text}
+    (directory / 'config.json').write_text(json.dumps(wrapper, indent=2) + '\n')
+    read = causal.from_pretrained(directory, config=config, dtype=torch.float32).state_dict()
     written = model.state_dict()
     differing = sorted(set(read) ^ set(written)) or [name for name in written
                                                      if not torch.equal(read[name], written[name])]
@@ -554,10 +574,9 @@ def draw(seed: int) -> dict[str, np.ndarray]:
 def text_model(directory: Path, dtype: torch.dtype = torch.float32):
     """The fixture at `directory` as transformers reads it at `dtype` (its router's weights fp32, as its
     class keeps them), its experts dequantized where stored quantized, on eager attention."""
-    configuration, modeling = _modeling()
-    config = configuration.Inkling2LoopTextConfig(**TEXT)
-    model = modeling.Inkling2LoopForCausalLM.from_pretrained(
-        directory, config=config, dtype=dtype, attn_implementation='eager').eval()
+    text, configured, causal = _classes(directory)
+    model = causal.from_pretrained(directory, config=configured(**text), dtype=dtype,
+                                   attn_implementation='eager').eval()
     # The experts' own loop (`Inkling2LoopExperts.forward`), which runs in float64 as torch's grouped
     # products do not; its modules read the choice off the config at each call (integrations/moe.py:633).
     model.config._experts_implementation = 'eager'
@@ -568,9 +587,9 @@ def text_pair(directory: Path):
     """The fixture at `directory` in fp32 (`text_model`) and its float64 twin."""
     from _dew_torch.precision import float64_twin
 
-    _, modeling = _modeling()
+    _, _, causal = _classes(directory)
     model = text_model(directory)
-    truth = float64_twin(model, lambda: modeling.Inkling2LoopForCausalLM(model.config))
+    truth = float64_twin(model, lambda: causal(model.config))
     truth.config._experts_implementation = 'eager'
     return model, truth
 
@@ -581,12 +600,13 @@ def write_recording(directory: Path) -> None:
     from recorded_references import record_logits
 
     model, truth = text_pair(directory)
-    flag = ' --quantized' if directory == QUANTIZED else ''
+    flag = {QUANTIZED: ' --quantized', SMALL: ' --small'}.get(directory, '')
     command = ('PYTHONPATH=.inkling2:src:tools:tests .venv-3.12/bin/python tools/inkling2_fixture.py'
                f'{flag} --recording')
+    revision = commit(SMALL_COHORT, 'transformers') if directory == SMALL else REVISION
     record_logits(directory, model, truth, command, draw=draw, stepped=STEPPED,
-                  reference='Inkling2LoopForCausalLM (transformers)',
-                  revision=f'huggingface/transformers@{REVISION}', license='Apache-2.0',
+                  reference=f'{type(model).__name__} (transformers)',
+                  revision=f'huggingface/transformers@{revision}', license='Apache-2.0',
                   transformers=transformers.__version__)
 
 
@@ -602,8 +622,12 @@ if __name__ == '__main__':
                         help="record transformers' image processor's fields over drawn raw images")
     parser.add_argument('--draft', action='store_true',
                         help="the tiny multi-token-prediction draft beside the tiny decoder")
+    parser.add_argument('--small', action='store_true',
+                        help="Inkling 2 Small's tiny model, at its own cohort's transformers (SMALL_COHORT)")
     arguments = parser.parse_args()
-    if arguments.draft:
+    if arguments.small:
+        write_recording(SMALL) if arguments.recording else write_tiny(SMALL)
+    elif arguments.draft:
         write_draft_recording() if arguments.recording else write_draft()
     elif arguments.vision and arguments.processor:
         write_processor_recording()

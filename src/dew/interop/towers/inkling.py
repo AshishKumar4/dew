@@ -73,12 +73,13 @@ def _inkling_weights(hf_tensors: Mapping[str, Stored], path_of: Callable[[str], 
         weight = held(tensors[patch])
         width, pixels = weight.shape
         side = round((pixels // 3) ** 0.5)
-        tensors[patch] = held(np.asarray(weight).reshape(width, side, side, 3).transpose(0, 3, 1, 2)
-                              .reshape(width, pixels), contiguous=True)
+        # On the held tensor, values or not (`unread.held`): a load without its weights reshapes its shape.
+        reordered = weight.reshape(width, side, side, 3).transpose(0, 3, 1, 2)
+        tensors[patch] = held(reordered.reshape(width, pixels), contiguous=True)
     if _CLASS_POSITION in tensors:
         table = "embeddings.position_embedding"
-        tensors[table] = held(np.concatenate([np.asarray(held(tensors.pop(_CLASS_POSITION)))[None],
-                                              np.asarray(held(tensors[table]))]), contiguous=True)
+        position = held(tensors.pop(_CLASS_POSITION))
+        tensors[table] = held(np.concatenate([position[None], held(tensors[table])]), contiguous=True)
     return placed(tensors, path_of, param_dtype)
 
 
