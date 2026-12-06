@@ -303,8 +303,8 @@ SEEDS = {
     ('gated', 'a long sequence', 'accurate'): 8,
     ('gated', 'spread gates', 'accurate'): 8,
     ('gated', 'a fading memory', 'accurate'): 8,
-    ('gated', 'steep then mild', 'accurate'): 8,
-    ('rated', 'decays near one', 'fast'): 16,
+    ('gated', 'steep then mild', 'accurate'): 16,
+    ('rated', 'decays near one', 'fast'): 8,
     ('rated', 'decays near zero', 'fast'): 8,
     ('rated', 'the decay bound', 'fast'): 8,
     ('rated', 'aligned keys', 'fast'): 8,
@@ -312,27 +312,28 @@ SEEDS = {
     ('rated', 'saturated gates', 'fast'): 8,
     ('rated', 'a long sequence', 'fast'): 8,
     ('rated', 'spread gates', 'fast'): 8,
-    ('rated', 'a fading memory', 'fast'): 128,
-    ('rated', 'steep then mild', 'fast'): 128,
-    ('rated', 'decays near one', 'accurate'): 16,
+    ('rated', 'a fading memory', 'fast'): 8,
+    ('rated', 'steep then mild', 'fast'): 8,
+    ('rated', 'decays near one', 'accurate'): 8,
     ('rated', 'decays near zero', 'accurate'): 8,
     ('rated', 'the decay bound', 'accurate'): 32,
     ('rated', 'aligned keys', 'accurate'): 128,
-    ('rated', 'resets on chunk edges', 'accurate'): 16,
+    ('rated', 'resets on chunk edges', 'accurate'): 32,
     ('rated', 'saturated gates', 'accurate'): 8,
-    ('rated', 'a long sequence', 'accurate'): 8,
+    ('rated', 'a long sequence', 'accurate'): 32,
     ('rated', 'spread gates', 'accurate'): 32,
-    ('rated', 'a fading memory', 'accurate'): 128,
-    ('rated', 'steep then mild', 'accurate'): 128,
+    ('rated', 'a fading memory', 'accurate'): 8,
+    ('rated', 'steep then mild', 'accurate'): 32,
 }
 """Each template site's declared seeds for its forward's check 1 by form, regime and the run's forms
 (`test_recurrence_template_stability.forms_of`), sized by `seeds_for`: the gated delta net's and the rated
-scan's as a qualification sized them for the template paired with its reference, interpreted at
-23108c66b4c (DEW_CHECK1_QUALIFY); a regime the CPU does not interpret (decays near one, a long sequence, a
-fading memory, steep then mild) as sized before, the fewest for which the token-by-token reference compared
-with itself resolves the factor in both leaves. Sized that way and shared by the rated scan's two forms,
-seventeen sites drew 2 to 32 times what their check 1 sizes (256 draws where it sizes 8), and the rated scan
-under aligned keys and the accurate forms 16 where it sizes 128, a qualification's StaleSeeds."""
+scan's the most a qualification sized them for the template paired with its reference (DEW_CHECK1_QUALIFY
+at 23108c66b4c), interpreted where the CPU runs the site and natively on an A100 and a GH200 (the GPU
+tier's template stability families, REC-qual-stab-*-23108c66); the other forms' as sized before, the
+fewest for which the token-by-token reference compared with itself resolves the factor in both leaves.
+Sized that way and shared by the rated scan's two forms, twenty-three sites drew 2 to 32 times what their
+check 1 sizes (256 draws where it sizes 8), and three drew less (the rated scan under aligned keys and the
+accurate forms 16 where it sizes 128), a qualification's StaleSeeds."""
 
 TURNED_GRADIENT_SEEDS = {
     ('turned', 'decays near one'): 64,
