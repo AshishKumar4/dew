@@ -196,7 +196,12 @@ def _levels_above(query, key, value, g, weights, *, within):
         # memory zero, its decay's operands too, so no pullback meets an overflowed memory's `0 * inf`.
         emptied = (severed | inside[..., 0])[..., None, None]
         _, nan_keyed, inf_keyed = (x[:, :, 0::2, None] for x in poisoned)
-        held, held_nan = _held_memory(memory, poisoned, before, emptied, prefix_spent, value.dtype)
+        # Formed again for the gradient from the pyramid's memory (`jax.checkpoint`), its elementwise decay
+        # cheap: kept, each level's fp32 decayed memories and their masks, a whole fp32 memory a right-half
+        # chunk (128 MB at log-linear-mamba2's 64 heads over 4,096 tokens), were most of a GH200 training
+        # peak of 3,048 MB against fla's 623 (REC-m7-fusions-gh200-1d27e188, REC-m7-loglinear-prof-gh200).
+        held, held_nan = jax.checkpoint(_held_memory, static_argnums=(5,))(
+            memory, poisoned, before, emptied, prefix_spent, value.dtype)
         weight = halves(weights[..., level])[:, :, :, 1]
         nan_query, infinite_query, zero_query = (halves(x)[:, :, :, 1][:, :, :, :, None] for x in query_facts)
         reader_nan = (nan_query | jnp.isnan(weight) | (infinite_query & (weight == 0))
