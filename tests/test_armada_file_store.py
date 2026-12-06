@@ -69,7 +69,8 @@ def test_directory_prefixes_do_not_walk_class_contents(tmp_path, monkeypatch):
     def unavailable(path):
         raise OSError(errno.EIO, "storage unavailable")
     monkeypatch.setattr(os, "scandir", unavailable)
-    with pytest.raises(r2.Unavailable): list(store.prefixes("records/"))
+    with pytest.raises(r2.Unavailable):
+        list(store.prefixes("records/"))
 
 
 def test_a_conditional_write_holds_only_on_its_etag_and_a_late_or_replayed_one_never_lands(tmp_path):

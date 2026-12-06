@@ -111,7 +111,8 @@ def file_keys(prefix: str, files: list[str], token: str, *, held: str = "", excl
 def largest_records(python: str, token: str, measures, files: list[str], *, held: str = "", exclude: str = "",
                     strict: bool = False) -> dict:
     """For each thing `measures` says a record's class, test file and group (`key_parts`) measures (None:
-    nothing asked for), of this Python's last records for the requested files on the selected classes, the most those whose runs measured it held, as one record (measures.py's `largest`); none
+    nothing asked for), the largest recorded requirement across the selected classes and files (measures.py's
+    `largest`); none
     where the Worker does not list its records. With `strict`, a read the Worker does not answer is an
     `r2.R2Error`, never a file taken for unmeasured: what sizes a job before it runs (gpu_holds.py) is read
     whole or not at all (2026-11-11: one record's read did not come back as a GPU tier was composed, its part
@@ -268,8 +269,13 @@ def lane_measures(python: str, units: dict[str, tuple[str, str, str]], held: str
     if cut:
         files = {ci.grading.owning(file) for file, _, _ in units.values()}
         # A test node's records (`file::test`) among its file's: the most any of its runs held.
-        most = ci.largest_records(python, token, lambda _, name, group: (ci.grading.owning(name), ci.place_variant(group)),
-                                  sorted(files), held=held)
+        most = ci.largest_records(
+            python,
+            token,
+            lambda _, name, group: (ci.grading.owning(name), ci.place_variant(group)),
+            sorted(files),
+            held=held,
+        )
         records = {name: found if found is not None and not ci.gpu_measures.measured(found)
                    else most.get((ci.grading.owning(units[name][0]), units[name][2]), found)
                    for name, found in records.items()}

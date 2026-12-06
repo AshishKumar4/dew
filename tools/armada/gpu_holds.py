@@ -50,7 +50,9 @@ def filed(ci, files: list[str], token: str) -> dict[str, float]:
     keys = [(key, ci.grading.owning(ci.key_parts(key)[1]))
             for key in ci.lanes.file_keys(prefix, files, token, strict=True)]
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
-        found = list(pool.map(lambda key: ci.store(token).get(prefix + key, strict=True), [key for key, _ in keys]))
+        found = list(
+            pool.map(lambda key: ci.store(token).get(prefix + key, strict=True), [key for key, _ in keys])
+        )
     most: dict[str, float] = {}
     for (_, file), body in zip(keys, found, strict=True):
         need = None if body is None else json.loads(body)

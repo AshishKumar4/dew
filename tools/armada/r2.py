@@ -19,12 +19,12 @@ import contextlib
 import http.client
 import json
 import os
-import uuid
 import re
 import socket
 import threading
 import time
 import urllib.parse
+import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -466,9 +466,13 @@ class Store:
                       Body(stream, given, limit, f"the answer to {what}", timeout, until))
             yield Reply(status, dict(given), answer)
 
-    def get(self, key: str, limit: int = MAX_BYTES, until: float | None = None, *, strict: bool = False) -> bytes | None:
+    def get(
+        self, key: str, limit: int = MAX_BYTES, until: float | None = None, *, strict: bool = False
+    ) -> bytes | None:
         """The object at `key`, or None where there is none, within `until` where one is given (`request`)."""
-        with self.request("GET", key, limit=limit, until=until, headers={"X-Dew-Strict-Read": "1"} if strict else None) as reply:
+        with self.request(
+            "GET", key, limit=limit, until=until, headers={"X-Dew-Strict-Read": "1"} if strict else None
+        ) as reply:
             return None if reply.body is None else reply.body.whole()
 
     def put(self, key: str, body: bytes, until: float | None = None) -> None:
@@ -488,7 +492,7 @@ class Store:
         """Immediate child namespaces, relative to a directory prefix. A child need not hold a live object."""
         if prefix and not prefix.endswith("/"):
             raise ValueError("directory prefix must end in /")
-        yield from self._listing(prefix, until, True, directories=True)
+        yield from self._listing(prefix, until, strict=True, directories=True)
 
     def _listing(self, prefix: str, until: float | None, strict: bool, *, directories: bool) -> Iterator[str]:
         """The keys under `prefix`, without it, a page at a time, each page within `until` where one is given
@@ -512,7 +516,9 @@ class Store:
                     and all(isinstance(key, str) for key in page[field]) and "cursor" in page
                     and (page["cursor"] is None or isinstance(page["cursor"], str))):
                 raise Malformed(f"a listing of {prefix} is no page of keys and a cursor")
-            if directories and any(not v.endswith("/") or "/" in v[:-1] or not valid(v[:-1]) for v in page[field]):
+            if directories and any(
+                not v.endswith("/") or "/" in v[:-1] or not valid(v[:-1]) for v in page[field]
+            ):
                 raise Malformed("invalid immediate child prefix")
             yield from page[field]
             cursor = page["cursor"]
@@ -535,20 +541,25 @@ def _path_of_key(key: str) -> Path:
     '.' component and a directory named '*.v' must not alias internal storage."""
     parts=[]
     for part in key.split('/'):
-        if not part or part=='..':raise ValueError(f'invalid object key: {key!r}')
+        if not part or part == "..":
+            raise ValueError(f"invalid object key: {key!r}")
         part='%dot' if part=='.' else part[:-2]+'%v' if part.endswith(VERSIONS) else part
         while len(part)>200:
-            parts.append('+'+part[:200]);part=part[200:]
+            parts.append("+" + part[:200])
+            part = part[200:]
         parts.append(part)
     return Path(*parts)
 
 
 def _key_of_path(path: Path) -> str:
-    parts=[];leading=''
+    parts = []
+    leading = ""
     for part in path.parts:
         if part.startswith('+'):
-            leading+=part[1:];continue
-        part=leading+part;leading=''
+            leading += part[1:]
+            continue
+        part = leading + part
+        leading = ""
         parts.append('.' if part=='%dot' else part[:-2]+VERSIONS if part.endswith('%v') else part)
     return '/'.join(parts)
 
@@ -579,19 +590,27 @@ class FileStore:
         for _ in range(TRIES):
             version=self.newest(key)
             path=self.versions(key)/f'{version:0{WIDTH}d}'
-            try:size=path.stat().st_size if version else 0
-            except FileNotFoundError:continue
-            if size or self.newest(key)==version:return version,path,size
+            try:
+                size = path.stat().st_size if version else 0
+            except FileNotFoundError:
+                continue
+            if size or self.newest(key) == version:
+                return version, path, size
         raise Unavailable(f'{key}: its version changed during every read')
 
     def read(self,key:str,limit:int=MAX_BYTES) -> tuple[int,bytes|None]:
         for _ in range(TRIES):
             version,path,size=self.current(key)
-            if not size:return version,None
-            if size>limit:raise ValueError(f'GET {key}: {size} bytes, past the {limit} read')
-            try:data=path.read_bytes()
-            except FileNotFoundError:continue
-            if len(data)!=size:raise Unavailable(f'{key}: immutable generation changed while reading')
+            if not size:
+                return version, None
+            if size > limit:
+                raise ValueError(f"GET {key}: {size} bytes, past the {limit} read")
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                continue
+            if len(data) != size:
+                raise Unavailable(f"{key}: immutable generation changed while reading")
             return version,data
         raise Unavailable(f'{key}: its generations retired during every read')
 
@@ -616,13 +635,17 @@ class FileStore:
             marker=directory/f'{version-1:0{WIDTH}d}.superseded'
             staged=directory/f'.{uuid.uuid4().hex}'
             with staged.open('x') as out:
-                out.write(str(time.time_ns()));out.flush();os.fsync(out.fileno())
+                out.write(str(time.time_ns()))
+                out.flush()
+                os.fsync(out.fileno())
             try:
                 os.link(staged,marker)
             except FileExistsError:
                 # A trimmer may already have recorded the later moment it first saw supersession.
-                if not marker.is_file():raise
-            finally:staged.unlink()
+                if not marker.is_file():
+                    raise
+            finally:
+                staged.unlink()
         return True
 
     def written(self, key: str, body: bytes, headers: Mapping[str, str]) -> None:
@@ -642,7 +665,8 @@ class FileStore:
             return
         for _ in range(TRIES):
             version,_,size=self.current(key)
-            if not body and not size:return
+            if not body and not size:
+                return
             if self.linked(key,version+1,body):
                 return
         raise Unavailable(f"{key}: every version it reached was taken")
@@ -697,13 +721,19 @@ class FileStore:
         try:
             if method == "GET" and not key and query and "list" in query:
                 if query.get("delimiter") == "/":
-                    page = json.dumps({"prefixes": list(self.prefixes(query["list"])), "cursor": None}).encode()
+                    page = json.dumps(
+                        {"prefixes": list(self.prefixes(query["list"])), "cursor": None}
+                    ).encode()
                 else:
                     page = json.dumps({"keys": self.listed(query["list"]), "cursor": None}).encode()
                 answer = Reply(200, {}, FileBody(page, limit, "a listing"))
             elif method=='HEAD':
                 version,_,size=self.current(key)
-                answer = Reply(200,{'ETag':f'"{version}"','Content-Length':str(size)},None) if size else Reply(404,{},None)
+                answer = (
+                    Reply(200, {"ETag": f'"{version}"', "Content-Length": str(size)}, None)
+                    if size
+                    else Reply(404, {}, None)
+                )
             elif method=='GET':
                 version, data = self.read(key,limit)
                 if data is None:
@@ -723,8 +753,12 @@ class FileStore:
             raise Unavailable(f"{method} {key}: {error}") from error
         yield answer
 
-    def get(self, key: str, limit: int = MAX_BYTES, until: float | None = None, *, strict: bool = False) -> bytes | None:
-        with self.request("GET", key, limit=limit, until=until, headers={"X-Dew-Strict-Read": "1"} if strict else None) as reply:
+    def get(
+        self, key: str, limit: int = MAX_BYTES, until: float | None = None, *, strict: bool = False
+    ) -> bytes | None:
+        with self.request(
+            "GET", key, limit=limit, until=until, headers={"X-Dew-Strict-Read": "1"} if strict else None
+        ) as reply:
             return None if reply.body is None else reply.body.whole()
 
     def put(self, key: str, body: bytes, until: float | None = None) -> None:

@@ -324,7 +324,9 @@ def test_gpu_sizing_enumerates_classes_but_reads_only_the_selected_file(ci, cach
     lists = [urllib.parse.parse_qs(urllib.parse.urlsplit(s).query) for s in seen if "?list=" in s]
     roots = {f"{ci.CACHE_PREFIX}/{py}/", f"{ci.CACHE_PREFIX}-need/{py}/"}
     assert {q["list"][0] for q in lists if q.get("delimiter") == ["/"]} == roots
-    assert all(q.get("delimiter") == ["/"] or q["list"][0].endswith((file + "/", missing + "/")) for q in lists)
+    assert all(
+        q.get("delimiter") == ["/"] or q["list"][0].endswith((file + "/", missing + "/")) for q in lists
+    )
     assert not any("test_other.py" in s for s in seen)
 
 
