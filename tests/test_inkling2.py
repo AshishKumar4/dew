@@ -46,14 +46,16 @@ def decoded(model, variables, ids):
 
 @attending("reference")
 @pytest.mark.parametrize('leaf', ['logits', 'stepped_logits'])
-@pytest.mark.parametrize('fixture', ['inkling2-tiny', 'inkling2-tiny-nvfp4'])
+@pytest.mark.parametrize('fixture', ['inkling2-tiny', 'inkling2-tiny-nvfp4', 'inkling2-small-tiny'])
 def test_its_logits_are_on_par_with_transformers(fixture, leaf):
     """The release-layout load's fp32 logits, whole (`logits`) and through its cache (`stepped_logits`: 24
     ids prefilled, then one a call through the loop's per-pass caches, the depth reads' blocks and the
     short convolutions' histories), on par with transformers' fp32 run from its float64 twin (check 1),
     over its recording's seeds: Dew's own float64 whole forward is the truth, held at every seed to the
     recording's sketch. The head scores the release's unpadded rows alone; the NVFP4 and MXFP8 experts
-    decode as transformers dequantizes them (`codecs.inkling2_experts`)."""
+    decode as transformers dequantizes them (`codecs.inkling2_experts`). Inkling 2 Small's
+    (`inkling2-small-tiny`, its own code, models/inkling2, which builds no first layer's attention input and
+    a head of its unpadded rows alone) is read as Mini's release is (`INKLING2_SMALL`)."""
     loaded = load(fixture)
     wide = loaded.model.clone(dtype=jnp.float64)
     path = FIXTURES / fixture / 'recorded_logits.npz'
