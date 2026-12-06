@@ -603,8 +603,8 @@ def listed_cuts(store, prefix: str, row_variant: str, until: float) -> dict[str,
     return cuts
 
 
-def complete_cuts(identity: str, cuts: list[str]) -> list[str]:
-    """Recover one consecutive cut per ordinal. Older collection-only names can mix several recuts."""
+def complete_cuts(identity: str, cuts: list[str]) -> list[str] | None:
+    """A unique complete layout; [] for a partial one, None for ambiguous legacy provenance."""
     count, _, stamp = identity.partition(":")
     if not stamp:
         expected = ["whole"] if count == "whole" else [f"{i}-of-{count}" for i in range(1, int(count) + 1)]
@@ -619,18 +619,27 @@ def complete_cuts(identity: str, cuts: list[str]) -> list[str]:
         return []
     # A legacy layout's last ordinal ends at its collection's last node. A partial recut at a different
     # boundary cannot hide that whole path; don't combine ordinals separated by a gap or overlap.
-    paths: dict[int, tuple[int, str]] = {}
+    paths: dict[int, tuple[int, str] | None] = {0: (0, "")}
     layers = []
     for index in range(1, int(count) + 1):
-        paths = {hi: (lo, cut) for lo, hi, cut in groups.get(index, ()) if lo in paths or index == 1 and lo == 0}
-        if not paths:
+        following: dict[int, tuple[int, str] | None] = {}
+        for lo, hi, cut in groups.get(index, ()):
+            if lo in paths:
+                following[hi] = None if hi in following or paths[lo] is None else (lo, cut)
+        if not following:
             return []
-        layers.append(paths)
-    end = max(paths)
+        layers.append(following)
+        paths = following
+    if len(paths) != 1:
+        return None
+    end, = paths
     selected, ends = [], []
     for layer in reversed(layers):
         ends.append(end)
-        end, cut = layer[end]
+        edge = layer[end]
+        if edge is None:
+            return None
+        end, cut = edge
         selected.append(cut)
     partition_id = stamp.partition("-")[2]
     return selected[::-1] if not partition_id or layout_digest(ends[::-1]) == partition_id else []
@@ -682,12 +691,15 @@ def _before(ci, python: str, name: str, group: str, until: float) -> set[Cell | 
         # new to the row.
         whole = False
         for identity, held_cuts in sorted(cuts.items(), key=lambda item: item[0] != "whole"):
-            held_cuts = complete_cuts(identity, held_cuts)
-            if not held_cuts:
+            selected = complete_cuts(identity, held_cuts)
+            if selected is None:
+                whole = True  # Another stamped layout can still answer; never bootstrap an ambiguous one.
+                continue
+            if not selected:
                 continue
             whole = True
             found: set[Cell | str] = set()
-            for cut in held_cuts:
+            for cut in selected:
                 held_row = ci.row(python, name, ci.varied("" if cut == "whole" else cut.replace("-of-", "/"),
                                                           row_variant))
                 kept = cells_of(bounded_get(store, ci.baseline_key(commit, python, held_row, held), until,
