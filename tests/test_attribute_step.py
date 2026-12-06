@@ -278,8 +278,8 @@ def test_the_peak_is_dews_dense_bf16_figure_for_a_named_device(tmp_path):
 def test_the_step_program_is_the_one_the_device_timeline_spent_most_on(tmp_path):
     """The step is the program whose kernels took the device's time, though XProf's table, which attributes
     a step under command buffers in part, sums more self time to a bookkeeping program (a decision trainer's,
-    row 15703): the split is the step's. Where the table holds no row of that step, its split would be
-    empty: the run fails, naming it, rather than reporting a split of nothing."""
+    row 15703): the split is the step's. Where the table holds no row of that step and its kernels name no
+    op, their time is the split's, unattributed, and what reads the GEMMs whole unknown (row 15731)."""
     gemm = "%custom-call.1 = bf16[8,8]{1,0} custom-call()"
     step = ("15", "custom-call", "custom-call.1", gemm, "jit(step)/dot_general", "1", 400.0, "")
     bookkeeping = ("99", "fusion", "fusion.1", "%fusion.1 = f32[] fusion()", "jit(bookkeep)/add", "1", 900.0,
@@ -296,39 +296,37 @@ def test_the_step_program_is_the_one_the_device_timeline_spent_most_on(tmp_path)
         report.unlink()
     (tmp_path / "profile" / "capture-a" / "reports").rmdir()
     captured(tmp_path, [bookkeeping], 1e6)
-    assert attribute.main([*command, "--out", str(out)]) == 1
-    assert json.loads(out.read_text())["time"]["step_program"] == "15"
+    assert attribute.main([*command, "--out", str(out)]) == 0
+    time = json.loads(out.read_text())["time"]
+    assert time["step_program"] == "15" and time["by_kind_ms"] == {"unattributed": 3.0}, time
+    assert (time["gemm_fraction_of_peak"], time["gemm_lost_ms"]) == (None, None), time
 
 
 def test_a_step_xprofs_table_holds_no_row_of_is_split_from_its_own_kernels(tmp_path):
     """A decision trainer's step under command buffers has no row of XProf's table, which sums its time to
     other programs; its kernels on the timeline name the HLO op each ran (XLA's hlo_op stat), so its split
-    is theirs, each op's kind its dumped instruction's: its cuBLAS GEMM a GEMM, at the work of its one call
-    a step though a bookkeeping program's op of the same name ran ten, and an op the dump does not hold
-    unattributed, its traffic unknown (row 15713)."""
-    gemm = "%custom-call.1589 = (bf16[1024,3584]{1,0}, s8[4194304]{0}) custom-call()"
-
-    def split(base, calls: str) -> dict:
-        # The step's split beside a bookkeeping program whose op of the same name ran `calls` times.
-        base.mkdir()
-        captured(base, [("99", "custom-call", "custom-call.1589", gemm, "jit(bookkeep)/dot_general", calls,
-                         900.0, "")], 1e6)
-        traced(base, [("Stream #14(Compute)", "gemm_kernel", 0, 2, 15, "custom-call.1589"),
+    is theirs, each op's kind its dumped instruction's: its cuBLAS GEMM a GEMM, an op the dump does not hold
+    and kernels naming no op unattributed, each counted in the step's time (row 15713, 15731). The stream
+    tells each op's time and not its calls: a GEMM that launches two kernels a call is no two calls, so no
+    rate is read off it, and what reads the GEMMs whole (their loss, fraction of peak, FP8 share) is
+    unknown; its traffic too (row 15732)."""
+    traced(tmp_path, [("Stream #14(Compute)", "gemm_kernel", 0, 1, 15, "custom-call.1589"),
+                      ("Stream #14(Compute)", "gemm_reduce", 1, 2, 15, "custom-call.1589"),
                       ("Stream #14(Compute)", "loop_add", 2, 2.5, 15, "fusion.999"),
+                      ("Stream #14(Compute)", "memset", 2.5, 2.75, 15),
                       ("Stream #14(Compute)", "gemm_kernel", 3, 3.1, 99, "custom-call.1589")])
-        entry = base / "entry.json"
-        entry.write_text(json.dumps({"model_flops_per_step": 2.5e11,
-                                     "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition"}))
-        dump = dumped(base, "module_0015.jit_step.sm_8.0_gpu_after_optimizations.txt", MODULE)
-        return attributed(base, dump, "--entry", str(entry))
-
-    time, once = split(tmp_path / "ten", "10"), split(tmp_path / "one", "1")
-    assert time["step_program"] == "15" and time["by_kind_ms"] == {"gemm": 2.0, "unattributed": 0.5}, time
-    [record] = time["gemms_by_lost_time"]
-    # The GEMM's rate is its own program's calls', whatever another program's op of its name ran.
-    assert record["gflops"] == once["gemms_by_lost_time"][0]["gflops"] and record["hbm_mib"] is None, record
-    # The unattributed half millisecond may be any GEMM of any precision: what reads the GEMMs whole is
-    # unknown, the bf16 basis kept.
+    gemm = "%custom-call.1589 = (bf16[1024,3584]{1,0}, s8[4194304]{0}) custom-call()"
+    captured(tmp_path, [("99", "custom-call", "custom-call.1589", gemm, "jit(bookkeep)/dot_general", "10",
+                         900.0, "")], 1e6)
+    entry = tmp_path / "entry.json"
+    entry.write_text(json.dumps({"model_flops_per_step": 2.5e11,
+                                 "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition"}))
+    dump = dumped(tmp_path, "module_0015.jit_step.sm_8.0_gpu_after_optimizations.txt", MODULE)
+    time = attributed(tmp_path, dump, "--entry", str(entry))
+    assert time["step_program"] == "15" and time["by_kind_ms"] == {"gemm": 2.0, "unattributed": 0.75}, time
+    assert time["op_self_time_ms_per_step"] == 2.75, time
+    [gemm_op] = [record for record in time["top_ops"] if record["kind"] == "gemm"]
+    assert (gemm_op["gflops"], gemm_op["hbm_mib"], time["gemms_by_lost_time"]) == (None, None, []), gemm_op
     assert (time["gemm_fraction_of_peak"], time["gemm_lost_ms"], time["fp8_gemm_flops_per_step"],
             time["mfu_mixed_of_device_time"]) == (None, None, None, None), time
     assert time["mfu_bf16_of_device_time"] is not None, time
