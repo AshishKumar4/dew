@@ -131,6 +131,11 @@ RELEASES: Mapping[str, Mapping[str, str]] = {
     "inkling2": {
         "transformers": "git+https://github.com/huggingface/transformers@3a96649547593bacad4b65d43442ccdf15d0ae0f",
         "torch": "2.14.1"},
+    # Inkling 2 Small (`inkling2`) and Qwen 4 (`qwen4_moe`), first held at this commit
+    # (tools/inkling2_fixture.py --small, tools/lineage_reference.py).
+    "inkling2-small": {
+        "transformers": "git+https://github.com/huggingface/transformers@fbdb715c41eba47b8e507e3688f55a375be27b0e",
+        "torch": "2.14.1"},
     "vllm-dory": {"vllm": "git+https://github.com/shan18/vllm@55076950b6c155f384d6766d63563c3bc20a0e3f",
                   "torch": "2.14.0"},
     "diffusers-qwen-image": {
