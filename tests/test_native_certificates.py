@@ -873,9 +873,10 @@ FLOWS = {
           for g in GENERATIONS for form in FORMS),
         *(cell(the_attention_witness_refuses_its_faults_natively, g)
           for g in GENERATIONS),
-        *(cell(the_attention_backwards_gradients_certify_natively, g, form, backward)
-          for g in GENERATIONS for form in FORMS
-          for backward in ("fast", *(("accurate",) if form in ACCURATE_FORMS else ()))),
+        *(cell(the_attention_backwards_gradients_certify_natively, g, form, "fast")
+          for g in GENERATIONS for form in FORMS),
+        *(cell(the_attention_backwards_gradients_certify_natively, g, form, "accurate")
+          for g in GENERATIONS for form in ACCURATE_FORMS),
         *(cell(the_attention_backward_witness_refuses_its_faults_natively, g)
           for g in GENERATIONS),
         *(cell(the_attention_backward_holds_its_logits_past_their_maximum_natively, g)
