@@ -6,6 +6,7 @@ are the verdict, runs none of them: the file carries no `kernel` mark."""
 import contextlib
 import dataclasses
 import functools
+import itertools
 import json
 import logging
 import os
@@ -2053,7 +2054,8 @@ def _grouped_call(launch, *, width: int = 4096):
 
 
 class _Named(logging.Handler):
-    """The watchdog's lines (`compiling.InFlight`), each set beside an event once `wanted` are in."""
+    """The compile watchdog's lines naming `_unrun_kernels_program`'s program (`compiling.InFlight`), an event
+    set once `wanted` are in."""
 
     def __init__(self, wanted: int):
         super().__init__(logging.WARNING)
@@ -2061,7 +2063,7 @@ class _Named(logging.Handler):
         self.wanted, self.reached = wanted, threading.Event()
 
     def emit(self, record):
-        if (line := record.getMessage()).startswith("XLA "):
+        if (line := record.getMessage()).startswith("XLA ") and "jit_stepped" in line:
             self.lines.append(line)
             if len(self.lines) >= self.wanted:
                 self.reached.set()
@@ -2069,6 +2071,8 @@ class _Named(logging.Handler):
 
 @contextlib.contextmanager
 def _watchdog_lines(wanted: int):
+    """The watchdog's lines (`_Named`), from a watchdog no earlier compile left running."""
+    _watcher_ended()
     handler, logger = _Named(wanted), logging.getLogger("dew.kernels")
     logger.addHandler(handler)
     try:
@@ -2077,104 +2081,102 @@ def _watchdog_lines(wanted: int):
         logger.removeHandler(handler)
 
 
-def _guarded_program():
-    """A program one of whose kernels a run reaches only in a branch weighed as not run, which XLA compiles
-    all the same: a Pallas kernel in a conditional's branch beside a costlier one (a product of 128-wide
-    matrices), the branch a reading of the program takes (`kernel_calls`' `largest`), lowered for an H100."""
+def _minutes_pass(monkeypatch):
+    """Each reading of the watchdog's clock (`compiling`'s `time.monotonic`) a minute and a second past the
+    last, so a compile it holds falls due at once and again at each look."""
+    from dew.nn.kernels.templates import compiling
+
+    readings = itertools.count(step=61.0)
+    monkeypatch.setattr(compiling.time, "monotonic", lambda: next(readings))
+
+
+def _watcher_ended():
+    """This process's compile watchdog (`InFlight`'s thread, which ends as its last compile does) ended."""
+    for thread in threading.enumerate():
+        if thread.name == "dew-compiles-watched":
+            thread.join(30)
+            assert not thread.is_alive()
+
+
+def _compile_held(monkeypatch, until: threading.Event) -> list[bool]:
+    """XLA's compile (`jax.stages.Lowered.compile`, which `compiling.xla_compiled` calls) held until `until`
+    is set, compiling nothing: each compile's wait, whether `until` came within 30 s, appended."""
+    waited: list[bool] = []
+
+    def held(lowered, *args, **options):
+        waited.append(until.wait(30))
+
+    monkeypatch.setattr(jax.stages.Lowered, "compile", held)
+    return waited
+
+
+def _unrun_kernels_program():
+    """A program whose one kernel no run reaches, which XLA compiles all the same: a Pallas kernel in a
+    function only a loop of no trips calls, its condition a constant false (`kernel_calls` leaves it out,
+    with `unrun` holds it), lowered for an H100."""
     from jax.experimental import pallas as pl
 
     def added(x_ref, out_ref):
         out_ref[...] = x_ref[...] + 1
 
-    def unrun(x):
-        return pl.pallas_call(added, out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype), name="unrun_kernel")(x)
-
-    def multiplied(x):
-        return (jnp.outer(x, x) @ jnp.outer(x, x))[0]
+    unrun = jax.jit(pl.pallas_call(added, out_shape=jax.ShapeDtypeStruct((128,), jnp.float32),
+                                   name="unrun_kernel"))
 
     def stepped(x):
-        return jax.lax.cond(jnp.isnan(x).any(), unrun, multiplied, x)
+        return jax.lax.while_loop(lambda carried: False, unrun, x) * 2
 
     return lowered_for(stepped, (jax.ShapeDtypeStruct((128,), jnp.float32),), "sm90")
 
 
-def test_a_compile_that_runs_past_its_interval_is_named_each_interval_and_never_after():
-    """A compile XLA runs (`compiling.InFlight`, around Dew's one native compile) is named each interval it
-    runs past one, its program, every kernel XLA compiles of it (one no run reaches too: a hang may sit in
-    it) and its options, and once it ends never again, nor one ended within an interval: a compile that
-    never returns names itself, whichever thread waits on it (row 15392: two A100 processes waited hours in
-    XLA, silent)."""
+def test_a_compile_that_runs_past_its_interval_is_named_each_interval_with_every_kernel_xla_compiles(
+        monkeypatch):
+    """A compile XLA runs (`compiling.xla_compiled`, Dew's one native compile) is named each interval it runs
+    past one, its program, every kernel XLA compiles of it (one no run reaches too: a hang may sit in it,
+    row 15392's review) and its options, and one ended within an interval never: a compile that never
+    returns names itself, whichever thread waits on it (row 15392: two A100 processes waited hours in XLA,
+    silent)."""
     from dew.nn.kernels.templates import compiling
 
-    lowered, watched = _guarded_program(), compiling.InFlight(every=0.05)
+    lowered, options = _unrun_kernels_program(), {"xla_gpu_autotune_level": 0}
     with _watchdog_lines(2) as named:
-        with watched.compiling(lowered, {"xla_gpu_autotune_level": 0}):
-            assert named.reached.wait(30)
-        ended = list(named.lines)
-        watched.watcher.join(30)
-        assert named.lines == ended
-        with watched.compiling(lowered, None):
-            pass
-        watched.watcher.join(30)
-    assert len(ended) >= 2 and all("jit_stepped" in line and "unrun_kernel" in line
-                                   and "xla_gpu_autotune_level" in line for line in ended)
-    assert named.lines == ended
+        waited = _compile_held(monkeypatch, until=named.reached)
+        with monkeypatch.context() as clock:
+            _minutes_pass(clock)
+            compiling.xla_compiled(lowered, options)
+            _watcher_ended()
+    with _watchdog_lines(1) as unnamed:
+        compiling.xla_compiled(lowered, options)
+        _watcher_ended()
+    lines = named.lines
+    assert waited == [True, True] and len(lines) >= 2
+    assert all("unrun_kernel" in line and "xla_gpu_autotune_level" in line for line in lines), lines
+    assert unnamed.lines == []
 
 
-def test_a_watchdog_line_a_handler_holds_holds_no_compile():
-    """A compile ends, and another starts and ends, while a log handler holds the watchdog's line (a full
-    stderr, a handler that compiles): the line is written outside the lock a compile starts and ends under
-    (row 15392's review: a watchdog that blocked compiles could make the hang it watches for)."""
+def test_a_compile_that_ends_as_the_watchdog_reads_its_program_is_never_named(monkeypatch):
+    """A compile that ends while the watchdog reads its program (its module, `Lowered.compiler_ir`, read
+    outside its lock) is not named: the line is written only where its compile still runs (row 15392's
+    review: a finished compile named as the stalled one would send a hang's reader to the wrong program)."""
     from dew.nn.kernels.templates import compiling
 
-    class Held(logging.Handler):
-        def __init__(self):
-            super().__init__(logging.WARNING)
-            self.holding, self.released, self.inside = threading.Event(), threading.Event(), False
+    reading, ended, read = threading.Event(), threading.Event(), jax.stages.Lowered.compiler_ir
 
-        def emit(self, record):
-            if record.getMessage().startswith("XLA "):
-                self.inside = True
-                self.holding.set()
-                self.released.wait(10)
-                self.inside = False
+    def held(lowered, *args, **options):
+        # The watchdog's reading of the program, held until its compile has ended; any other thread's not.
+        if threading.current_thread().name == "dew-compiles-watched":
+            reading.set()
+            ended.wait(30)
+        return read(lowered, *args, **options)
 
-    handler, logger = Held(), logging.getLogger("dew.kernels")
-    lowered, watched = _guarded_program(), compiling.InFlight(every=0.05)
-    logger.addHandler(handler)
-    try:
-        with watched.compiling(lowered, None):
-            assert handler.holding.wait(30)
-        with watched.compiling(lowered, None):
-            pass
-        held_meanwhile = handler.inside
-    finally:
-        handler.released.set()
-        logger.removeHandler(handler)
-    watched.watcher.join(30)
-    assert held_meanwhile
-
-
-def test_a_compile_that_ends_as_the_watchdog_reads_it_is_never_named():
-    """A compile that ends while the watchdog reads its program (`InFlight`'s `named`, outside its lock) is
-    not named: the line is written only where its compile still runs (row 15392's review: a finished
-    compile named as the stalled one would send a hang's reader to the wrong program)."""
-    from dew.nn.kernels.templates import compiling
-
-    reading, ended = threading.Event(), threading.Event()
-
-    def held(lowered):
-        reading.set()
-        assert ended.wait(30)
-        return "the program read as it ended"
-
-    watched = compiling.InFlight(every=0.05, named=held)
+    lowered = _unrun_kernels_program()
     with _watchdog_lines(1) as named:
-        with watched.compiling(_guarded_program(), None):
-            assert reading.wait(30)
+        monkeypatch.setattr(jax.stages.Lowered, "compiler_ir", held)
+        waited = _compile_held(monkeypatch, until=reading)
+        _minutes_pass(monkeypatch)
+        compiling.xla_compiled(lowered, None)
         ended.set()
-        watched.watcher.join(30)
-    assert not watched.watcher.is_alive() and named.lines == []
+        _watcher_ended()
+    assert waited == [True] and named.lines == []
 
 
 def test_a_price_is_keyed_by_the_environment_variables_dew_reads_alone(monkeypatch):
