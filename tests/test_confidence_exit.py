@@ -441,7 +441,9 @@ def test_every_row_a_confidence_exit_stops_clears_its_served_threshold():
         for threshold in (float(rng.uniform(0.3, 1.0)), 1.0, nudged):
             stops, served = _sure(asked, rows, inputs, logits, threshold)
             assert all(held for stop, held in zip(stops, served, strict=True) if stop), (draw, threshold)
-            clear = np.abs(np.nan_to_num(least, nan=-1.0) - threshold) >= 1e-3 * threshold
+            # The rows outside the band of a part in 10^3 about the threshold, and those served NaN.
+            clear = (np.isnan(least) | (least <= threshold * (1 - 1e-3))
+                     | (least >= threshold * (1 + 1e-3)))
             assert [stop for stop, apart in zip(stops, clear, strict=True) if apart] == \
                 [held for held, apart in zip(served, clear, strict=True) if apart], (draw, threshold)
             stopped += sum(stops)
