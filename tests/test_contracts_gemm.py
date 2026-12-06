@@ -697,6 +697,13 @@ def test_a_symmetric_gram_and_polynomial_hold_every_order(edge):
     assert_contract(native_poly_32, (sym_bf, p_bf), (d_sym_bf, dp_bf), c_bf,
                     f"symmetric_polynomial native mosaic f32 {edge}",
                     truth_fn=plain_poly, plain_fn=_poly_wide, without=INTERPRETED_REMAT)
+    # Mixed scales: bf16 A = 2^-60 I, c = (0, 0, 2^100) and a cotangent 2^40 I pull back 2^81 I, finite,
+    # where a cotangent scaled by c2 before its products was 2^140.
+    eye = np.eye(64, dtype=np.float32)[None]
+    _, pull = jax.vjp(native_poly_32, jnp.asarray(2.0 ** -60 * eye, jnp.bfloat16),
+                      jnp.asarray([0.0, 0.0, 2.0 ** 100], jnp.float32))
+    d_mixed = pull(jnp.asarray(2.0 ** 40 * eye))[0]
+    np.testing.assert_array_equal(np.asarray(d_mixed, np.float32), 2.0 ** 81 * eye)
 
 
 @contextlib.contextmanager
