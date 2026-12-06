@@ -541,8 +541,9 @@ def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> 
     copy by (`dew.training.planning.FitSearch.gathered_copy`): a layer's, its own (`layers_3`) or a run's
     (`layers_1_2`, `layer_names.group_layers`), within `span` (`gathered_span`); of the decoder's own, every
     one where every pass exits through the coda (`Loop.exiting`), else θ where its passes read it
-    (`implicit`) and under a rule the rule's own (`loop_rule_<name>`, `_theta`), its final norm where a pass norms its state or its exit (`step_norm`, `reinject`,
-    `exit_gate`) and its exit gate where each pass gates its exit. Every other (the prelude's layers, the
+    (`implicit`) and under a rule the rule's own (`loop_rule_<name>`, `_theta`), its final norm where a pass
+    norms its state or its exit (`step_norm`, `reinject`, `exit_gate`) and its exit gate where each pass
+    gates its exit. Every other (the prelude's layers, the
     coda's where only the last pass runs it, the embedding and head an unexiting pass reads none of) is read
     where it lies."""
     runs = group_layers(path[0]) if path else None
