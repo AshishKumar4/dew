@@ -163,3 +163,22 @@ def test_a_call_of_spans_prices_its_backward_launches_and_takes_the_cheaper():
             assert all(op.price_config(ba, config, facts) is not None for config in op.candidates(ba, target))
             chosen[name] = op.derived(ba, target)
     assert not chosen["blocks"].fused and not chosen["causal"].fused, chosen
+
+
+def test_each_backward_launch_takes_the_stages_its_residency_wants():
+    """An A100's two launches at width 256 each take their own ring's stages: the dQ launch the shallower
+    ring that holds two of its programs a multiprocessor, the dK/dV launch its own depth
+    (`BackwardTiles.dkv_stages`), priced against one stage count for both, which held the dQ launch's one."""
+    tokens = 8192
+    q = jax.ShapeDtypeStruct((1, tokens, 8, 256), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, tokens, 2, 256), jnp.bfloat16)
+    residuals = jax.eval_shape(lambda: _residuals(q.shape))
+    with generation.assumed("sm80"):
+        target = generation.gpu_target()
+        spans = template.spans(tokens, tokens, 1, causal=True)
+        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
+                                                   natural=attention_mosaic.NATURAL, accurate=False)
+        ba = op.bind(*args, interpret=False)
+        chosen = op.derived(ba, target)
+        dq, dkv = (model.most for _, _, model in op._launch_models(ba, chosen, target))
+    assert chosen.dkv_stages is not None and chosen.stages < chosen.dkv.stages and dq > dkv, chosen

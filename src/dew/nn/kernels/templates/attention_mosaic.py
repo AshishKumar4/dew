@@ -1798,7 +1798,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # first, each consumer its own keys and its own draw, under the dropping call's D (FlashAttention
         # 2's).
         if self.query_only and (config.fused or config.dkv_family or config.dkv_consumers or config.dkv_blocks
-                                or config.columns != 1 or config.staged_logits):
+                                or config.dkv_stages or config.columns != 1 or config.staged_logits):
             return False
         hooked, dropped = bool(self.score_kinds), ba.arguments["drop"] is not None
         if config.fused and (self.score_mod is not None or ba.arguments["initial"] is not None or dropped
@@ -1994,8 +1994,24 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 self._one_launch(ba, target, family, fed, dkv, stages=stages),
                 self._two_launches(ba, target, family, dkv, stages=stages)) if config is not None]
             if found:
-                return found
+                shallower = (self._shallower(ba, config, target) for config in found)
+                return found + [config for config in shallower if config is not None]
         return []
+
+    def _shallower(self, ba: tokamax.BoundArguments, config: BackwardTiles,
+                   target: targets.GpuTarget) -> BackwardTiles | None:
+        """The two launches at `config` with the dQ launch's ring shallower where that holds more of its
+        programs a multiprocessor, the dK/dV launch's kept (`BackwardTiles.dkv_stages`), priced beside it
+        (`_cheaper`): each launch at its own residency, where one stage count cost the dQ launch its second
+        program for the dK/dV launch's depth (an A100's width 256: 102,416 bytes at two stages, 69,648 at
+        one); None where none does."""
+        launches = () if config.fused or config.dkv_stages else self._launch_models(ba, config, target)
+        for stages in range(config.stages - 1, 0, -1) if launches else ():
+            candidate = dataclasses.replace(config, stages=stages, dkv_stages=config.stages)
+            if (self.takes(ba, candidate, target)
+                    and self._launch_models(ba, candidate, target)[0][2].most > launches[0][2].most):
+                return candidate
+        return None
 
     def _cheaper(self, ba: tokamax.BoundArguments, candidates: list[BackwardTiles],
                  target: targets.GpuTarget) -> BackwardTiles:
@@ -2316,7 +2332,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         elif self.query_only:
             launches = []
         else:
-            dkv_stages = min(config.stages, padded_q // config.dkv.block_q)
+            dkv_stages = min(config.dkv.stages, padded_q // config.dkv.block_q)
             launches = [(dkv_family, config.dkv, _dkv_allocations(
                 dkv_family, config.dkv, width, value_width, dtype, stages=dkv_stages, columns=config.columns,
                 tiled=any(kind in TILED for kind in self.score_kinds), params=self.score_types), True, True,

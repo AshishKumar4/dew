@@ -407,21 +407,25 @@ class BackwardTiles:
     products a role issues (`placed.Tcgen05Walked`) holds a block of its issuer's rows, the dK/dV launch's
     keys first (`placed.KEYS`, 128 keys a step of 64 queries) where the dQ launch's walks its own tiles
     (`placed.QUERIES`, 128 queries a step of 64 keys, or another family's)."""
+    dkv_stages: int | None = None
+    """The dK/dV launch's own ring stages where not the config's (`dkv`): each launch at its own residency."""
 
     @property
     def dkv(self) -> "BackwardTiles":
-        """The dK/dV launch's own tiles: its layout, consumers and blocks (`dkv_family`, `dkv_consumers`,
-        `dkv_blocks`, the config's where None), each launch's layout its own (`bundles.layouts`)."""
+        """The dK/dV launch's own tiles: its layout, consumers, blocks and stages (`dkv_family`,
+        `dkv_consumers`, `dkv_blocks`, `dkv_stages`, the config's where None)."""
         block_q, block_k = self.dkv_blocks or (self.block_q, self.block_k)
         return dataclasses.replace(self, family=self.dkv_family or self.family,
                                    consumers=self.dkv_consumers or self.consumers, block_q=block_q,
-                                   block_k=block_k, dkv_family=None, dkv_consumers=None, dkv_blocks=None)
+                                   block_k=block_k, stages=self.dkv_stages or self.stages, dkv_family=None,
+                                   dkv_consumers=None, dkv_blocks=None, dkv_stages=None)
 
     @property
     def dkv_apart(self) -> bool:
         """Whether the dK/dV launch runs on a layout or a count of consumers of its own (`dkv`): its tiles
         other than the config's own, overrides naming the config's own aside."""
-        return self.dkv != dataclasses.replace(self, dkv_family=None, dkv_consumers=None, dkv_blocks=None)
+        return dataclasses.replace(self.dkv, stages=self.stages) != dataclasses.replace(
+            self, dkv_family=None, dkv_consumers=None, dkv_blocks=None, dkv_stages=None)
 
     @property
     def queries_first(self) -> bool:
