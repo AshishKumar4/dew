@@ -131,8 +131,7 @@ def largest_records(python: str, token: str, measures, files: list[str], *, held
 
     def read(key: str) -> dict | None:
         if strict:
-            found = ci.store(token).get(f"{prefix}{key}", strict=True)
-            return None if found is None else json.loads(found)
+            return ci.records.strict_record(f"{prefix}{key}", token)
         return ci.recorded(f"{prefix}{key}", token)
 
     return ci.gpu_measures.largest(keys, read, lambda key: measures(*ci.key_parts(key)))

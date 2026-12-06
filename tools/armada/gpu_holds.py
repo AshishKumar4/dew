@@ -51,11 +51,10 @@ def filed(ci, files: list[str], token: str) -> dict[str, float]:
             for key in ci.lanes.file_keys(prefix, files, token, strict=True)]
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
         found = list(
-            pool.map(lambda key: ci.store(token).get(prefix + key, strict=True), [key for key, _ in keys])
+            pool.map(lambda key: ci.records.strict_record(prefix + key, token), [key for key, _ in keys])
         )
     most: dict[str, float] = {}
-    for (_, file), body in zip(keys, found, strict=True):
-        need = None if body is None else json.loads(body)
+    for (_, file), need in zip(keys, found, strict=True):
         if need is not None and time.time() - need["at"] <= ci.records.NEED_DAYS * 86400:
             most[file] = max(most.get(file, 0.0), float(need["need"]))
     return most

@@ -466,13 +466,9 @@ class Store:
                       Body(stream, given, limit, f"the answer to {what}", timeout, until))
             yield Reply(status, dict(given), answer)
 
-    def get(
-        self, key: str, limit: int = MAX_BYTES, until: float | None = None, *, strict: bool = False
-    ) -> bytes | None:
+    def get(self, key: str, limit: int = MAX_BYTES, until: float | None = None) -> bytes | None:
         """The object at `key`, or None where there is none, within `until` where one is given (`request`)."""
-        with self.request(
-            "GET", key, limit=limit, until=until, headers={"X-Dew-Strict-Read": "1"} if strict else None
-        ) as reply:
+        with self.request("GET", key, limit=limit, until=until) as reply:
             return None if reply.body is None else reply.body.whole()
 
     def put(self, key: str, body: bytes, until: float | None = None) -> None:
@@ -753,12 +749,8 @@ class FileStore:
             raise Unavailable(f"{method} {key}: {error}") from error
         yield answer
 
-    def get(
-        self, key: str, limit: int = MAX_BYTES, until: float | None = None, *, strict: bool = False
-    ) -> bytes | None:
-        with self.request(
-            "GET", key, limit=limit, until=until, headers={"X-Dew-Strict-Read": "1"} if strict else None
-        ) as reply:
+    def get(self, key: str, limit: int = MAX_BYTES, until: float | None = None) -> bytes | None:
+        with self.request("GET", key, limit=limit, until=until) as reply:
             return None if reply.body is None else reply.body.whole()
 
     def put(self, key: str, body: bytes, until: float | None = None) -> None:
