@@ -305,11 +305,27 @@ class Realization:
 
 
 def bound_kind(statement: Statement, realization: Realization) -> Kind:
-    """The kind of the span `bind` binds `realization`'s value in: its own, else its statement's (a law's
-    `Surrogate`, any other `Protected`); a protected span that states its operation (`Protected.computes`)
-    declared with `statement`, so a reader that takes the span for that operation takes its derivative only
-    where it is this statement's (`dew.algebra.recognize`, `dew.nn.activations.LOGISTIC`)."""
-    kind = realization.kind or (Surrogate() if statement.law is not None else Protected())
+    """The kind of the span `bind` binds `realization`'s value in, as its arm binds it, stated once here: a
+    launch's `KernelGlue` and a straight-through law's `Surrogate` (its value exact), each its arm's alone; a
+    reverse law's its realization's, else `Surrogate`; a meaning's or a derived tangent's its realization's,
+    else `Protected`, a tangent's span (`Protected`, `KernelGlue`, `Algebra`). A kind an arm does not bind
+    is refused (`ValueError`), never dropped. A protected span that states its operation
+    (`Protected.computes`) is declared with `statement`, so a reader that takes the span for that operation
+    takes its derivative only where it is this statement's (`dew.algebra.recognize`,
+    `dew.nn.activations.LOGISTIC`)."""
+    law, given = statement.law, realization.kind
+    if realization.launch or isinstance(law, StraightThrough):
+        own = KernelGlue() if realization.launch else Surrogate()
+        if given is not None and given != own:
+            raise ValueError(f"{statement.contract}: its arm binds its value in a {type(own).__name__} span, "
+                             f"not {given}")
+        return own
+    if isinstance(law, Reverse):
+        return given or Surrogate()
+    kind = given or Protected()
+    if not isinstance(kind, (Protected, KernelGlue, Algebra)):
+        raise ValueError(f"{statement.contract}: a meaning's or a derived tangent's value is a tangent's "
+                         f"span, not {kind}")
     if isinstance(kind, Protected) and kind.computes is not None:
         return dataclasses.replace(kind, declared=statement)
     return kind
@@ -341,10 +357,6 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     if statement.derived is not None:
         from dew.algebra.tangents import derived_rule, numerics
 
-        if not isinstance(kind, (Protected, KernelGlue, Algebra)):
-            raise ValueError(f"{statement.contract}: a derived tangent's value is a tangent's span, "
-                             f"not {kind}")
-
         # The numerics in force where the value is called its first static argument, its rule run under them
         # wherever it runs (`derived_rule`'s): a scan's or a checkpoint's body is traced in the scope a call
         # is written in and differentiated past it, where a rule reading the numerics when it ran took the
@@ -372,9 +384,8 @@ def bind(statement: Statement, realization: Realization) -> Callable:
 
         return bound_at
     meaning = statement.meaning
-    if meaning is None or not isinstance(kind, (Protected, KernelGlue, Algebra)):
-        raise ValueError(f"{statement.contract}: a bound tangent differentiates its meaning, in a "
-                         "tangent's span")
+    if meaning is None:
+        raise ValueError(f"{statement.contract}: a bound tangent differentiates its meaning")
 
     def differentiated(*arguments):
         # The value through the bound function, so a second order differentiates the meaning again.

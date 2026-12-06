@@ -306,6 +306,24 @@ def test_a_bound_meaning_holds_every_order(edge):
                     plain_fn=lambda x: 2.0 * x * x * x)
 
 
+def test_the_binder_binds_the_span_kind_its_arm_binds_or_refuses_another():
+    """`dew.nn.derivatives.bind` binds each arm's value in the span kind it reports (`bound_kind`): a
+    launch's `KernelGlue` and a straight-through law's `Surrogate`, refusing a protected one asked of
+    either, never dropping it; a meaning's the kind its realization asks."""
+    from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
+    from dew.nn.derivatives import Realization, Statement, StraightThrough, bind, bound_kind
+
+    rounded = Statement("test_a_surrogate_holds_every_order", law=StraightThrough())
+    launch = Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=jnp.sin)
+    for statement, realization in ((rounded, Realization(jnp.round, kind=Protected())),
+                                   (launch, Realization(jnp.sin, kind=Protected(), launch=True))):
+        with pytest.raises(ValueError, match="span, not Protected"):
+            bind(statement, realization)
+    assert bound_kind(rounded, Realization(jnp.round)) == Surrogate()
+    assert bound_kind(launch, Realization(jnp.sin, launch=True)) == KernelGlue()
+    assert bound_kind(launch, Realization(jnp.sin, kind=Protected())) == Protected()
+
+
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_surrogate_holds_every_order(edge):
     """`dew.nn.derivatives.surrogate` (a custom JVP: the value one function's, the derivative a declared
