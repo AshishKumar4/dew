@@ -757,22 +757,20 @@ def test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen(tmp_pat
 
 
 def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, monkeypatch):
-    """A language model's run that trained an adapter over a looped decoder, one of its targets the loop's own
-    exit gate, starts another that removes the loop (REMOVED) and names no adapter of its own: its base stays
-    frozen, the loop's θ and gate dropped from it and every other base weight as the adapter run left it, and
-    it trains the adapter's factors but the gate's alone (train 1654's review: the removal merged the frozen
-    base into what trains; its confirm pass: the gate's binding refused the checkpoint)."""
+    """A language model's run that trained an adapter over a looped decoder starts another that removes the
+    loop (REMOVED) and names no adapter of its own: its base stays frozen, the loop's θ dropped from it and
+    every other base weight as the adapter run left it, and it trains the adapter's factors alone (train
+    1654's review: the removal merged the frozen base into what trains)."""
     from dew.config import REMOVED
     from dew.nn.backbones.decoder_stack import Loop
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     # A fresh decoder states its loop in its model (a run's loop runs a checkpoint's block).
-    loop = Loop(2, implicit=True, exit_gate=True, step_norm=False)
     looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
-                                           dtype="float32", loop=loop))
+                                           dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
     first = dataclasses.replace(lm(tmp_path, drawn=False), model=looped)
     adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
-                         lora=LoRA(rank=2, modules=("q_proj", "early_exit_gate")))
+                         lora=LoRA(rank=2, modules=("q_proj",)))
     plain = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
                                 source=SourceOptions(step="latest"), loop=REMOVED,
                                 model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
@@ -784,17 +782,42 @@ def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, 
         return {jax.tree_util.keystr(path): np.asarray(leaf)
                 for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
 
-    def kept(name: str) -> bool:
-        return "loop_theta" not in name and "early_exit_gate" not in name
-
     factors = leaves(adapter.variables["params"])
-    assert any(not kept(name) for name in factors) and any(kept(name) for name in factors), sorted(factors)
-    assert set(leaves(unlooped.variables["params"])) == {name for name in factors if kept(name)}
-    base = {name: leaf for name, leaf in leaves(adapter.variables[FROZEN]).items() if kept(name)}
+    assert set(leaves(unlooped.variables["params"])) == set(factors)
+    base = {name: leaf for name, leaf in leaves(adapter.variables[FROZEN]).items()
+            if "loop_theta" not in name}
     held = leaves(unlooped.variables[FROZEN])
     assert set(held) == set(base), sorted(set(held) ^ set(base))[:8]
     for name, leaf in base.items():
         np.testing.assert_array_equal(held[name], leaf, err_msg=name)
+
+
+def test_a_removed_loops_own_modules_leave_its_adapter_and_its_other_targets_stay(tmp_path, monkeypatch):
+    """An adapter over a looped decoder targeting a projection besides the loop's own exit gate, its loop
+    removed (`_unlooped`): the gate's target leaves with the gate and the other stays, bound to the decoder
+    without the loop; an adapter targeting the gate alone is refused, none of its targets left to train
+    (#5449's confirm pass: the gate's binding refused the source, its other target trainable)."""
+    from dew.config import _unlooped
+    from dew.interop import Pretrained
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    gated = Loop(2, implicit=True, exit_gate=True, step_norm=False)
+    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                           dtype="float32", loop=gated))
+    trained(dataclasses.replace(lm(tmp_path, drawn=False), model=looped), tmp_path, "gated",
+            trainer={"checkpoint_final": True})
+    loaded = Pretrained.load(str(tmp_path / "runs" / "gated"))
+    adapted = loaded.adapt(LoRA(rank=2, modules=("q_proj", "early_exit_gate")), key=0)
+    assert adapted.adapter is not None and ("early_exit_gate",) in adapted.adapter.targets
+    unlooped = _unlooped(adapted)
+    assert unlooped.model.loop is None and unlooped.adapter is not None
+    targets = sorted(unlooped.adapter.targets)
+    assert targets and all(path[-1] == "q_proj" for path in targets), targets
+    held = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(unlooped.variables)]
+    assert not any("early_exit_gate" in name or "loop_theta" in name for name in held)
+    with pytest.raises(ValueError):
+        _unlooped(loaded.adapt(LoRA(rank=2, modules=("early_exit_gate",)), key=0))
 
 
 def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its_loop_and_refuses_its_export(
