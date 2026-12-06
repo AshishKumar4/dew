@@ -45,7 +45,7 @@ from upstream_support import upstream_arm
 
 from dew.batch import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
-from dew.nn.kernels import generation, recurrence_chunk
+from dew.nn.kernels import generation, recurrence_chunk, targets
 from dew.nn.kernels.chunked_launch import Forked
 from dew.nn.kernels.templates import bundles, mosaic_sm90, report
 from dew.nn.kernels.templates.recurrence import selective
@@ -915,6 +915,34 @@ def test_a_chunk_walks_no_more_padding_than_the_shortest(length):
         assert selective.SELECTIVE.legal(bound, tiles, target)
     shortest = -(-length // selective.CHUNK) * selective.CHUNK
     assert -(-length // tiles.chunk) * tiles.chunk == shortest
+
+
+@pytest.mark.parametrize('generation_name', ['sm80', 'sm90'])
+def test_the_forward_chunk_hides_latency_as_its_family_does(generation_name):
+    """The forward's derived chunk on each GPU's facts at Mamba-2.8B's 2,048 tokens: on an A100 (mma.sync,
+    latency hidden by resident warps) no shorter chunk holds more of its programs a multiprocessor by their
+    shared memory (at 64 tokens it held one, its forward 1.91 ms against 1.32 at 32's three,
+    REC-m6-pins-a100-96f2d061); on a GH200 (a producer warpgroup, its loads in flight in its ring) the longest
+    chunk its block's ring holds (1.106 ms at 64 against 1.141 at 32, REC-m6-chunk-ab-gh200-af4ac72c)."""
+    from dew.nn.kernels.templates import resources
+
+    target = generation.gpu_target(generation_name)
+    operands = (jax.ShapeDtypeStruct((8, 2048, 5120), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
+        *(jax.ShapeDtypeStruct((8, 2048, 16), jnp.bfloat16),) * 2, jax.ShapeDtypeStruct((5120,), jnp.float32))
+    bound = selective.SELECTIVE.bind(*operands)
+    with generation.assumed(target):
+        tiles = selective.SELECTIVE.derived(bound, target)
+        held = {chunk: resources.shared_programs(
+            resources.resident_warpgroups(), selective.SELECTIVE._forward_bytes(bound, chunk, target),
+            targets.shared_budget(target)) for chunk in (selective.CHUNK, 64, 128) if chunk <= tiles.chunk}
+        longer = selective.SELECTIVE.staged_bytes(
+            bound, dataclasses.replace(tiles, chunk=2 * tiles.chunk), target)
+    if generation_name == 'sm80':
+        assert all(held[tiles.chunk] >= count for count in held.values()), (tiles, held)
+    else:
+        assert 2 * tiles.chunk > 128 or longer > targets.shared_budget(target), (tiles, longer)
+    assert 2048 % tiles.chunk == 0, tiles
 
 
 @lowers('sm90')

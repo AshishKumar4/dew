@@ -1150,15 +1150,18 @@ class Selective(base.Template[Tiles]):
         at three's 48 bytes (jsf-selvariants3 at d7cc40b2712); and the forward's chunk, from
         `CHUNK` the longest whose ring a block's shared memory holds (`staged_bytes`), up to a warpgroup's
         tokens (a chunk dividing every backward block), dividing the call's tokens padded to `CHUNK`'s (a
-        longer chunk walks no more padding): on an H100 Mamba-1's bf16 forward at 8x2048x5120 took 1.21 ms at
-        16 tokens a chunk, 1.14 at 32 and 1.12 to 1.14 at 64 and 128, its training step 6.51, 6.39 to 6.43 and
-        6.34 to 6.40 (sel-chunk-sxm at 5bf70d36b)."""
+        longer chunk walks no more padding), on a family that hides latency by its resident warps as many of
+        the forward's programs a multiprocessor as the chunk before it (`_held_enough`): on an H100 Mamba-1's
+        bf16 forward at 8x2048x5120 took 1.21 ms at 16 tokens a chunk, 1.14 at 32 and 1.12 to 1.14 at 64 and
+        128, its training step 6.51, 6.39 to 6.43 and 6.34 to 6.40 (sel-chunk-sxm at 5bf70d36b); on an A100
+        1.32 ms at 32 and 1.91 at 64 (REC-m6-pins-a100-96f2d061)."""
         facts, forked = self._facts(ba, target), ba.arguments.get("forked") is not None
         plans = backward_plans(facts, forked=forked)
         chunk, length = CHUNK, ba.arguments["x"].shape[1]
         padded = whole(length, CHUNK)
         while (2 * chunk <= block_scan.THREADS and padded % (2 * chunk) == 0 and self.staged_bytes(
-                ba, Tiles(2 * chunk, *plans[0]), facts) <= targets.shared_budget(facts)):
+                ba, Tiles(2 * chunk, *plans[0]), facts) <= targets.shared_budget(facts)
+               and self._held_enough(ba, chunk, facts)):
             chunk *= 2
         # A launch whose compile found a kernel spilling steps the plan that sets that kernel's registers: the
         # backward's. The forward's registers no tile sets (its chunk's loop is rolled, `UNROLLED`), so a
@@ -1224,16 +1227,49 @@ class Selective(base.Template[Tiles]):
         from dew.nn.kernels.templates import bundles
 
         arguments = ba.arguments
-        x, dt, b = (arguments[name] for name in ("x", "dt", "B"))
+        x, b = arguments["x"], arguments["B"]
         family = bundles.of(self._facts(ba, target).generation, x.dtype)
         assert family is not None, f"no bundle of the template claims {target.generation} (`eligible`)"
-        forward = resources.shared_bytes(family, forward_scope(family, config.chunk, b.shape[-1],
-                                                               (x.dtype, dt.dtype),
-                                                               arguments.get("starts") is not None,
-                                                               blocked=config.blocked))
+        forward = self._forward_bytes(ba, config.chunk, target, blocked=config.blocked)
         scratch = backward_scratch(b.shape[-1], block_positions(x.shape[1], config.positions),
                                    forked=arguments.get("forked") is not None, blocked=config.blocked)
         return max(forward, resources.shared_bytes(family, resources.Scope(program=scratch, reduces=False)))
+
+    def _forward_bytes(self, ba: tokamax.BoundArguments, chunk: int, target: targets.GpuTarget, *,
+                       blocked: bool = False) -> int:
+        """The forward's shared memory at `chunk` tokens, as the toolkit counts a program's
+        (`forward_allocations`, `resources.shared_bytes`)."""
+        from dew.nn.kernels.templates import bundles
+
+        arguments = ba.arguments
+        x, dt, b = (arguments[name] for name in ("x", "dt", "B"))
+        family = bundles.of(self._facts(ba, target).generation, x.dtype)
+        assert family is not None, f"no bundle of the template claims {target.generation} (`eligible`)"
+        packed = arguments.get("starts") is not None
+        return resources.shared_bytes(family, forward_scope(family, chunk, b.shape[-1], (x.dtype, dt.dtype),
+                                                            packed, blocked=blocked))
+
+    def _held_enough(self, ba: tokamax.BoundArguments, chunk: int, target: targets.GpuTarget) -> bool:
+        """Whether the forward's chunk may double past `chunk`: on a family whose consumers issue their own
+        loads and synchronous products (mma.sync, no producer warpgroup), which hide their latency by resident
+        warps (`resources.hidden`), only where a multiprocessor holds as many of its programs at twice the
+        chunk (an A100's Mamba-2.8B forward at B8/T2048 took 1.32 ms at 32 tokens, three programs, against
+        1.91 at 64, one); a family with a producer holds its loads in flight in its ring (a GH200's at 64,
+        one program, 1.106 ms against 1.141 at 32, three; REC-m6-chunk-ab-gh200-af4ac72c)."""
+        from dew.nn.kernels.templates import bundles
+
+        family = bundles.of(self._facts(ba, target).generation, ba.arguments["x"].dtype)
+        assert family is not None, f"no bundle of the template claims {target.generation} (`eligible`)"
+        if family.warpgroups(1) > 1:
+            return True
+        return self._forward_held(ba, 2 * chunk, target) >= self._forward_held(ba, chunk, target)
+
+    def _forward_held(self, ba: tokamax.BoundArguments, chunk: int, target: targets.GpuTarget) -> int:
+        """The channel walk forward's programs, a warpgroup each, a multiprocessor holds at once at `chunk`
+        tokens by their shared memory in `target`'s blocks (`resources.shared_programs`, the derivation's
+        multiprocessor's reservations and resident warpgroups)."""
+        shared, block = self._forward_bytes(ba, chunk, target), targets.shared_budget(target)
+        return resources.shared_programs(resources.resident_warpgroups(), shared, block)
 
     def eligible(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         """Whether a bundle of the template claims the call's GPU (interpreted, the interpreted bundle)."""
