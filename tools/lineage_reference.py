@@ -66,7 +66,10 @@ def pinned(repo: str) -> str:
     discovery, its probe and its record), so a branch moved meanwhile verifies nothing it does not record."""
     from huggingface_hub import HfApi
 
-    return HfApi().model_info(repo).sha
+    commit = HfApi().model_info(repo).sha
+    if commit is None:
+        raise SystemExit(f"{repo}: the Hub names no commit for its default branch")
+    return commit
 
 
 def _release(repo: str, revision: str) -> tuple[dict, list[str]]:

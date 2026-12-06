@@ -135,8 +135,9 @@ def structure(config: Mapping[str, object]) -> str:
             return field
         if isinstance(field, int | float):
             return type(field).__name__
-        if all(isinstance(member, str) for member in field):
-            return sorted(set(field))
+        named = [member for member in field if isinstance(member, str)]
+        if len(named) == len(field):
+            return sorted(set(named))
         return [shape(member) for member in field[:1]]
 
     shaped = shape(json.loads(json.dumps(config)))
@@ -199,8 +200,8 @@ def read_as(config: Mapping[str, object]) -> Mapping[str, object]:
         return kept(config, held.candidate_text)
     return {**kept(config, held.candidate),
             **({"text_config": kept(text, held.candidate_text)} if isinstance(text, Mapping) else {}),
-            **{key: {**config[key], "model_type": model_type} for key, model_type in held.sections
-               if isinstance(config.get(key), Mapping)}}
+            **{key: {**section, "model_type": model_type} for key, model_type in held.sections
+               if isinstance(section := config.get(key), Mapping)}}
 
 
 def unverified(model_type: str, candidate: str, repo: str | None) -> ValueError:
