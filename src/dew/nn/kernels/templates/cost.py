@@ -624,6 +624,18 @@ def spread[Count: (int, "np.ndarray")](programs: Count, over: int) -> Count:
     return -(-programs // over)
 
 
+def waved_spans(blocks: int, programs: int, wave: int) -> int:
+    """The spans a walk of `blocks` blocks is split into, `programs` programs walking each span (a launch's
+    rows by its other axes), whose launch finishes soonest as its waves run: the count `s` in `[1, blocks]`
+    least in `spread(programs * s, wave)` waves of `ceil(blocks / s)` blocks each, the fewest programs among
+    those. The fewest programs that fill a wave once, rounded up, left a tail wave running each span's walk
+    again: a row of Qwen3.5-9B's 12,288 tokens took a B300's short conv backward ten spans of 32 programs
+    for its 296-program wave, a wave and 24 programs over (0.89 TB/s against its forward's 2.9, row 15422);
+    sixty-four, seven waves of three blocks a span, walk it within 2% of the least any split takes."""
+    return min(range(1, blocks + 1), key=lambda count: (spread(programs * count, wave) * -(-blocks // count),
+                                                         count))
+
+
 def sharing(programs: int, resident: int, target: targets.GpuTarget) -> int:
     """The programs of a launch of `programs`, `resident` a multiprocessor at most, each multiprocessor of
     `target` runs at once: no more than its programs spread over the multiprocessors where it knows them

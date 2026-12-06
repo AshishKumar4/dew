@@ -382,18 +382,18 @@ def backward(x, taps, bias, valid, documents, dy, *, activation: bool, family: m
 
 def span(length: int, rows: int, programs: int, target: targets.GpuTarget) -> int:
     """The tokens a backward program of a call of `rows` rows of `length` tokens walks, `programs` a row's
-    channels taking: whole walks of the forward's (`_tokens`), as many a program as leave the fewest programs
-    that fill the device's multiprocessors once, at the most each holds of one warpgroup at a thread's most
-    registers (its file over a warpgroup of them; one where no fact states its multiprocessors). Each program
-    writes its row's and span's tap and bias partials, which a sum joins after the launch: a program to every
-    64 tokens, Qwen3.5-4B's conv's partials at four rows of 12,288 tokens were 100 MB a layer, which XLA held
-    to the step's end (row 6027's residual, 2.22 GB of a compile-only GH200's step)."""
+    channels taking: whole walks of the forward's (`_tokens`), the row's spans those whose launch finishes
+    soonest as its waves run (`cost.waved_spans`), a wave the most programs the device's multiprocessors
+    hold at once, each at most what it holds of one warpgroup at a thread's most registers (its file over a
+    warpgroup of them; one where no fact states its multiprocessors). Each program writes its row's and
+    span's tap and bias partials, which a sum joins after the launch: a program to every 64 tokens,
+    Qwen3.5-4B's conv's partials at four rows of 12,288 tokens were 100 MB a layer, which XLA held to the
+    step's end (row 6027's residual, 2.22 GB of a compile-only GH200's step)."""
     tokens = _tokens(length)
     blocks = -(-length // tokens)
     held = target.multiprocessor
     wave = cost.wave(target.multiprocessors, held.registers // (scan.THREADS * held.thread_registers))
-    spans = min(blocks, -(-wave // (rows * programs)))
-    return -(-blocks // spans) * tokens
+    return -(-blocks // cost.waved_spans(blocks, rows * programs, wave)) * tokens
 
 
 @tuning.lowered_once(("activation", "family", "interpret", "tokens"))
