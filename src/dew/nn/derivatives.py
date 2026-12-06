@@ -287,7 +287,8 @@ class Realization:
     inputs' cotangents with the parameters' gradients formed, each only where live: `_launched`);
     `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
     (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
-    values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`)."""
+    values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`);
+    `intercepted` whether a model's interception takes its derivative."""
 
     value: Callable
     kind: Kind | None = None
@@ -297,6 +298,10 @@ class Realization:
     layout: str = "elementwise"
     axes: Callable[..., int | Sequence[int] | None] | None = None
     schedule: Callable[..., tuple] | None = None
+    intercepted: bool = True
+    """Whether a model's interception (a quantization provider's custom rules, `dew._cache.unintercepted`)
+    may take its meaning's derivative: False for Dew's own arithmetic, which no model's product is (a bias's
+    spread, `precision.biased`)."""
 
 
 def bound_kind(statement: Statement, realization: Realization) -> Kind:
@@ -374,9 +379,10 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     def differentiated(*arguments):
         # The value through the bound function, so a second order differentiates the meaning again.
         *static, primals, tangents = arguments
+        jvp = jax.jvp if realization.intercepted else _cache.unintercepted(jax.jvp)
         return (bound(*_placed(static, primals, fixed)),
-                jax.jvp(lambda *operands: meaning(*_placed(static, operands, fixed)), primals,
-                        scheduled(*tangents))[1])
+                jvp(lambda *operands: meaning(*_placed(static, operands, fixed)), primals,
+                    scheduled(*tangents))[1])
 
     bound = contracted("test_a_bound_meaning_holds_every_order")(
         declared_tangent(kind, realization.value, differentiated, nondiff_argnums=fixed))
