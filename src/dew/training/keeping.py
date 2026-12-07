@@ -58,8 +58,32 @@ POSITIONAL = frozenset({"cumlogsumexp", "cummax", "cummin", "cumprod", "cumsum",
 along an axis or across devices (a cumulative one, a reversal, a collective): the batch's rows lead it as
 they lead an operand of its shape (`_rows_out`)."""
 
+
+def _positional(equation) -> bool:
+    """Whether `equation`'s result is its operands' shape, each read where it is along the leading axis: an
+    entrywise operation, one of `POSITIONAL`, or a sort along another axis (each leading index's slices
+    sorted alone, by their own keys: an argsort of the rows' keys carries their indices, `lax.sort`'s
+    iota)."""
+    name = equation.primitive.name
+    return (programs.entrywise(equation.primitive) or name in POSITIONAL
+            or (name == "sort" and equation.params["dimension"] != 0))
+
+
+def _batched(equation) -> bool:
+    """Whether `equation` is a gather or a scatter batched along its operand's leading axis and its indices'
+    (`jnp.take_along_axis`'s, a batched `jnp.searchsorted`'s): each leading index of its result read from,
+    or written into, that index of its operand by that index of its indices (and updates) alone."""
+    name, params = equation.primitive.name, equation.params
+    if name != "gather" and not name.startswith("scatter"):
+        return False
+    numbers = params["dimension_numbers"]
+    indices, window = ((numbers.start_indices_batching_dims, numbers.offset_dims) if name == "gather" else
+                       (numbers.scatter_indices_batching_dims, numbers.update_window_dims))
+    return tuple(numbers.operand_batching_dims)[:1] == tuple(indices)[:1] == (0,) and 0 not in window
+
+
 ALONG = {"all_gather": "all_gather_dimension", "psum_scatter": "scatter_dimension",
-         "reduce_scatter": "scatter_dimension", "split": "axis", "sort": "dimension"}
+         "reduce_scatter": "scatter_dimension", "split": "axis"}
 """The operations that move one axis of their operand's, named by the parameter that states it: the rows
 lead the result where that axis is not the leading one (`_rows_out`)."""
 
@@ -81,7 +105,7 @@ def _shaped(aval) -> tuple[int, ...]:
 def _leans_on_fill(equation, filled: Sequence[bool], index: int) -> bool:
     """Whether `equation`'s result at `index` leads with the rows only beside a fill of their extent
     (`_rows_out`'s entrywise exemption): its bytes then charged whole at another split (`named_saves`)."""
-    if not (programs.entrywise(equation.primitive) or equation.primitive.name in POSITIONAL):
+    if not (_positional(equation) or _batched(equation)):
         return False
     out = _shaped(equation.outvars[index].aval)
     return any(fill and _shaped(var.aval)[:1] == out[:1]
@@ -90,14 +114,26 @@ def _leans_on_fill(equation, filled: Sequence[bool], index: int) -> bool:
 
 def _fills(equation, filled: Sequence[bool]) -> bool:
     """Whether `equation` makes a value alike along its leading axis: a broadcast none of its operand's axes
-    lead, or an entrywise operation of such values and scalars alone."""
+    lead, a count along another axis (`lax.broadcasted_iota`'s, an argsort's indices before it sorts them), a
+    product led by such a value's leading axis, or an entrywise operation or a reinterpretation of its bits
+    (`bitcast_convert_type`) of such values and scalars alone."""
+    if equation.primitive.name == "iota":
+        return len(equation.params["shape"]) > 1 and equation.params["dimension"] != 0
+    if equation.primitive.name == "dot_general":
+        # A product led by a fill's own first axis, free (a bias broadcast as the product of a fill of ones
+        # with it) or batching two fills' first axes.
+        (contracting, _), (batch, other) = equation.params["dimension_numbers"]
+        if batch:
+            return tuple(batch)[:1] == tuple(other)[:1] == (0,) and all(filled)
+        return 0 not in contracting and bool(_shaped(equation.invars[0].aval)) and filled[0]
     if equation.primitive.name == "broadcast_in_dim":
         # No operand axis maps to its leading axis, or one of size one does.
         mapped = tuple(equation.params["broadcast_dimensions"])
         operand = _shaped(equation.invars[0].aval)
         return bool(_shaped(equation.outvars[0].aval)) and (0 not in mapped or operand[mapped.index(0)] == 1)
-    return programs.entrywise(equation.primitive) and all(
-        fill or not _shaped(var.aval) for var, fill in zip(equation.invars, filled, strict=True))
+    elementwise = programs.entrywise(equation.primitive) or equation.primitive.name == "bitcast_convert_type"
+    return elementwise and all(fill or not _shaped(var.aval)
+                               for var, fill in zip(equation.invars, filled, strict=True))
 
 
 def _scan_counts(params) -> tuple[int, int]:
@@ -108,22 +144,23 @@ def _scan_counts(params) -> tuple[int, int]:
 
 
 def _rows_out(equation, carried: Sequence[int | None], index: int, filled: Sequence[bool] = ()) -> int | None:
-    """How many elements of its leading axis each of the batch's rows holds in `equation`'s result at
-    `index`, where the rows are proven to lead it (its leading axis's outermost factor, so its bytes scale
-    with them), else None; `carried` states the same of each operand, None where the rows do not lead it.
-    Proven by the operation, never by a result's shape alone (a gather of fixed rows is as long as the rows
-    and stays so at a finer split): an operand's element by element (`POSITIONAL`, an entrywise operation
-    whose every operand not broadcasting its leading axis the rows lead), a move of another
-    axis (`ALONG`), a slice, update or barrier keeping the leading axis whole (`KEEPS_LEADING`), a scan's
-    carry as it entered, a reshape whose leading axis the rows still divide, its operand's rows kept first
-    (a projection's tokens, rows merged outermost with their sequence), a gather's indices' leading axis
-    where no slice axis leads its result (an embedding read by the rows' tokens), a product's left
+    """How many elements of its leading axis each of the batch's rows holds in `equation`'s result at `index`,
+    where the rows are proven to lead it (its leading axis's outermost factor, so its bytes scale with them),
+    else None; `carried` states the same of each operand, None where the rows do not lead it. Proven by the
+    operation, never by a result's shape alone (a gather of fixed rows is as long as the rows and stays so at
+    a finer split): an operand's element by element (`_positional`: an entrywise operation, one of
+    `POSITIONAL` or a sort along another axis, whose every operand not broadcasting its leading axis the rows
+    lead), a move of another axis (`ALONG`), a slice, update or barrier keeping the leading axis whole
+    (`KEEPS_LEADING`), a scan's carry as it entered, a reshape whose leading axis the rows still divide, its
+    operand's rows kept first (a projection's tokens, rows merged outermost with their sequence), a gather's
+    indices' leading axis where no slice axis leads its result (an embedding read by the rows' tokens), a
+    gather's or scatter's batched along its operands' leading axes alike (`_batched`), a product's left
     operand's first batch or free axis, a transpose's, broadcast's, reduction's, squeeze's, pad's or
-    convolution's leading axis left in place, a concatenation or stack along another axis of operands the
-    rows all lead, a conditional's result where a branch's leads with them (each branch's result one shape)
-    and a loop's carry where it enters and every trip returns it so (`named_saves`), and a
-    kernel's result whose leading dimension it states as its operand's leading axis (`outputs.OUTPUT_DIMS`,
-    the launch's own statement)."""
+    convolution's leading axis left in place, a concatenation or stack along another axis of operands the rows
+    all lead, a conditional's result where a branch's leads with them (each branch's result one shape) and a
+    loop's carry where it enters and every trip returns it so (`named_saves`), and a kernel's result whose
+    leading dimension it states as its operand's leading axis (`outputs.OUTPUT_DIMS`, the launch's own
+    statement)."""
     out, params, name = _shaped(equation.outvars[index].aval), equation.params, equation.primitive.name
     if not out:
         return None
@@ -140,20 +177,29 @@ def _rows_out(equation, carried: Sequence[int | None], index: int, filled: Seque
         rows = None if each is None or not shapes[position] else shapes[position][0] // each
         return None if not rows or length % rows else length // rows
 
-    if programs.entrywise(equation.primitive) or name in POSITIONAL:
+    def pinned(*, ranked: bool) -> int | None:
+        # The rows of every operand (of the result's rank, where `ranked`) whose leading axis is the
+        # result's, alike, a fill there pinning nothing.
+        fills = list(filled) or [False] * len(carried)
+        pinning = {each for each, shape, fill in zip(carried, shapes, fills, strict=True)
+                   if (len(shape) == len(out) or not ranked) and shape[:1] == out[:1]
+                   and not (each is None and fill)}
+        return next(iter(pinning)) if len(pinning) == 1 and None not in pinning else None
+
+    if _positional(equation):
         # Every operand of the result's rank whose leading axis is the result's leads with the rows alike: one
         # of size one there broadcasts it (a scale of a row a batch row, `[B, H, 1, 1]`, times its rows'
         # `[B, H, Q, D]`), a scalar pins nothing, nor does a fill alike along its leading axis (`filled`: a
         # bias or a mask broadcast to the rows' shape, which model code makes of their shape), and any other
         # the rows do not lead pins the result's leading extent, which a finer split then leaves as it is.
-        fills = list(filled) or [False] * len(carried)
-        pinning = {each for each, shape, fill in zip(carried, shapes, fills, strict=True)
-                   if len(shape) == len(out) and shape[:1] == out[:1] and not (each is None and fill)}
-        return next(iter(pinning)) if len(pinning) == 1 and None not in pinning else None
+        return pinned(ranked=True)
+    if _batched(equation):
+        # Its operand's, its indices' and its updates' alike along the leading axis, whatever their ranks.
+        return pinned(ranked=False)
     if name in ALONG or name == "all_to_all":
         moved = ((params["split_axis"], params["concat_axis"]) if name == "all_to_all" else
                  (params[ALONG[name]],))
-        return kept(index if name == "sort" else 0, keeps=0 not in moved)
+        return kept(0, keeps=0 not in moved)
     if name in KEEPS_LEADING:
         return kept(index if name == "optimization_barrier" else 0)
     if name == "scan":
@@ -201,10 +247,10 @@ def named_saves(jaxpr: jcore.Jaxpr, share: float, ratio: float = 1.0) -> dict[st
     which leads with the batch's rows, as a policy saves every value a name marks, so a split's rows scale
     every byte priced. A value leads with them by provenance, not by its shape: each array of the microbatch
     the step names as it forms it (`MICROBATCH_ROWS`), and each value an operation proven to keep them
-    leading makes of one (`_rows_out`), into calls and out of them, a `shard_map`'s body's among them; a
-    name any other value carries (a weight's, a state's, a product over the rows, fixed rows gathered) is
-    left out, its bytes unproven. A value outside a
-    `shard_map` is the batch's, a device holding `share` of it; one inside its body a device's own, held
+    leading makes of one (`_rows_out`), into calls and out of them, a `shard_map`'s body's and a high-level
+    operation's expansion's among them; a name any other value carries (a weight's, a state's, a product
+    over the rows, fixed rows gathered) is left out, its bytes unproven. A value outside a `shard_map` is the
+    batch's, a device holding `share` of it; one inside its body a device's own, held
     whole (the attention rule's residuals, whose launch runs there). Each value is counted once per
     invocation, whatever names it: a body two calls run is two values, and a call's result is the value its
     body returned (a name lifted out of a derivative-marked call, the one value inside it). A tangent is
@@ -236,6 +282,15 @@ class _Provenance:
         # charged whole at another split: a fill's leading extent may be the rows' or a fixed one, alike in a
         # trace.
         self.tainted: set[Value] = set()
+        # Each high-level operation's expansion, traced once (`expansion`), each invocation's values fresh.
+        self.expansions: dict[int, jcore.Jaxpr | None] = {}
+
+    def expansion(self, equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
+        """The program a high-level operation's `equation` lowers to (`programs.high_expansion`), traced once
+        however often a loop's fixed point reads its body again."""
+        if id(equation) not in self.expansions:
+            self.expansions[id(equation)] = programs.high_expansion(equation)
+        return self.expansions[id(equation)]
 
     def walk(self, body: jcore.Jaxpr, values: dict[jcore.Var, Value], times: int, *, local: bool,
              pricing: bool = True) -> None:
@@ -245,15 +300,18 @@ class _Provenance:
             name = equation.primitive.name
             called = (None if name in ("scan", "shard_map") or equation.primitive in KEPT_CALLS_EXCLUDE
                       else programs.called(equation))
+            if called is None and name == "call_hi_primitive":
+                called = self.expansion(equation)
+            leaning: frozenset[int] = frozenset()
             if equation.primitive is jcore.primitives.name_p:
                 self.named(equation, values, times, local=local, pricing=pricing)
             elif name in ("scan", "shard_map") or called is not None:
-                self.entered(equation, called, values, times, local=local, pricing=pricing)
+                leaning = self.entered(equation, called, values, times, local=local, pricing=pricing)
             elif name == "cond":
                 self.branched(equation, values, times, local=local)
             elif name == "while":
                 self.looped(equation, values, times, local=local)
-            self.made(equation, values)
+            self.made(equation, values, leaning)
 
     def named(self, equation: jcore.JaxprEqn, values: dict[jcore.Var, Value], times: int, *, local: bool,
               pricing: bool) -> None:
@@ -275,9 +333,12 @@ class _Provenance:
                                  total[1] + times * (0 if maker is None else _made(maker)))
 
     def entered(self, equation: jcore.JaxprEqn, called: jcore.Jaxpr | None, values: dict[jcore.Var, Value],
-                times: int, *, local: bool, pricing: bool) -> None:
-        """A scan's body, a `shard_map`'s or a call's, read as the step's own."""
+                times: int, *, local: bool, pricing: bool) -> frozenset[int]:
+        """A scan's body, a `shard_map`'s or a call's (a high-level operation's expansion among them, the
+        program it lowers to, `programs.high_expansion`), read as the step's own; the scan's carries its body
+        returns led by the rows only beside a fill, which its results then are (`made`)."""
         name = equation.primitive.name
+        leaning: set[int] = set()
         bodies = ((equation.params["jaxpr"].jaxpr,) if name == "scan" else
                   (called,) if called is not None else tuple(jcore.jaxprs_in_params(equation.params)))
         for sub in bodies:
@@ -289,32 +350,40 @@ class _Provenance:
                 for var, operand in zip(sub.invars[:held_over], equation.invars[:held_over], strict=True):
                     self.passed(values, operand, given[var], self.rowed.get(_token(values, operand)))
             else:
-                # A call's operands are its body's arguments.
-                given = ({} if len(sub.invars) != len(equation.invars) else
-                         {var: _token(values, operand) for var, operand in zip(sub.invars, equation.invars,
-                                                                               strict=True)})
+                # A call's operands are its body's arguments, an expansion's but the literals traced into it.
+                operands = (equation.invars if len(sub.invars) == len(equation.invars) else
+                            [operand for operand in equation.invars if isinstance(operand, jcore.Var)])
+                given = ({} if len(sub.invars) != len(operands) else
+                         {var: _token(values, operand)
+                          for var, operand in zip(sub.invars, operands, strict=True)})
             self.walk(sub, given, times * (equation.params["length"] if name == "scan" else 1),
                       local=local or name == "shard_map", pricing=pricing)
-            if name != "scan" and len(sub.outvars) == len(equation.outvars):
+            if name == "scan":
+                carries = _scan_counts(equation.params)[1]
+                leaning.update(index for index, out in enumerate(sub.outvars[:carries])
+                               if isinstance(out, jcore.Var) and given.get(out) in self.tainted)
+            elif len(sub.outvars) == len(equation.outvars):
                 # A call's results are the values its body returned.
                 returned = zip(equation.outvars, sub.outvars, strict=True)
                 values.update({out: given.get(back, Value()) if isinstance(back, jcore.Var) else Value()
                                for out, back in returned})
+        return frozenset(leaning)
 
     def branched(self, equation: jcore.JaxprEqn, values: dict[jcore.Var, Value], times: int, *,
                  local: bool) -> None:
         """A conditional: each branch read for the rows' provenance alone, its names none of the step's (the
         branch taken runs alone); a result leads with the rows where a branch's does, the others' alike or
-        unproven, as every branch's result is one shape, which the proven one's rows scale."""
-        returns, leaning = [], set()
+        unproven, as every branch's result is one shape, which the proven one's rows scale, and is a fill
+        where every branch's is (a platform's choice of how to broadcast a bias, `lax.platform_dependent`)."""
+        returns, leaning, alike = [], set(), [True] * len(equation.outvars)
         for branch in (each.jaxpr for each in programs.branches(equation)):
             given = {var: _token(values, operand)
                      for var, operand in zip(branch.invars, equation.invars[1:], strict=True)}
             self.walk(branch, given, times, local=local, pricing=False)
-            returns.append([self.rowed.get(given[out]) if isinstance(out, jcore.Var) and out in given
-                            else None for out in branch.outvars])
-            leaning.update(index for index, out in enumerate(branch.outvars)
-                           if isinstance(out, jcore.Var) and given.get(out) in self.tainted)
+            returned = [given.get(out) if isinstance(out, jcore.Var) else None for out in branch.outvars]
+            returns.append([None if each is None else self.rowed.get(each) for each in returned])
+            leaning.update(index for index, each in enumerate(returned) if each in self.tainted)
+            alike = [fill and each in self.filled for fill, each in zip(alike, returned, strict=True)]
         for index, out in enumerate(equation.outvars):
             values[out] = made = Value()
             self.makers[made] = equation
@@ -323,16 +392,20 @@ class _Provenance:
                 self.rowed[made] = led.pop()
                 if index in leaning:
                     self.tainted.add(made)
+            elif alike[index]:
+                self.filled.add(made)
 
     def looped(self, equation: jcore.JaxprEqn, values: dict[jcore.Var, Value], times: int, *,
                local: bool) -> None:
         """A while loop: its body read for the rows' provenance alone (its trip count unknown, its names none
         of the step's); a carry leads with the rows where it entered so and every trip returns it so, alike,
-        the carries that do not dropped until the rest hold."""
+        the carries that do not dropped until the rest hold, and only beside a fill where a trip returns it so
+        (`tainted`)."""
         body, held = programs.loop_programs(equation)[1].jaxpr, equation.params["body_nconsts"]
         operands = equation.invars[equation.params["cond_nconsts"]:]
         carried = [None if not isinstance(var, jcore.Var) else self.rowed.get(_token(values, var))
                    for var in operands[held:]]
+        leaning: set[int] = set()
         while True:
             given = {var: _token(values, operand)
                      for var, operand in zip(body.invars[:held], operands[:held], strict=True)}
@@ -342,15 +415,19 @@ class _Provenance:
             self.walk(body, given, times, local=local, pricing=False)
             returned = [self.rowed.get(given[out]) if isinstance(out, jcore.Var) and out in given else None
                         for out in body.outvars]
+            leaning.update(index for index, out in enumerate(body.outvars)
+                           if isinstance(out, jcore.Var) and given.get(out) in self.tainted)
             kept = [led if led == back else None for led, back in zip(carried, returned, strict=True)]
             if kept == carried:
                 break
             carried = kept
-        for out, led in zip(equation.outvars, carried, strict=True):
+        for index, (out, led) in enumerate(zip(equation.outvars, carried, strict=True)):
             values[out] = made = Value()
             self.makers[made] = equation
             if led is not None:
                 self.rowed[made] = led
+                if index in leaning:
+                    self.tainted.add(made)
 
     def passed(self, values: dict[jcore.Var, Value], operand: jcore.Var | jcore.Literal, given: Value,
                led: int | None) -> None:
@@ -361,9 +438,11 @@ class _Provenance:
         if isinstance(operand, jcore.Var) and values.get(operand) in self.tainted:
             self.tainted.add(given)
 
-    def made(self, equation: jcore.JaxprEqn, values: dict[jcore.Var, Value]) -> None:
+    def made(self, equation: jcore.JaxprEqn, values: dict[jcore.Var, Value],
+             leaning: frozenset[int] = frozenset()) -> None:
         """Each result of `equation` not yet read (`branched`, `looped`, a call's), led by the rows as the
-        operation proves (`_rows_out`), a fill where it is one (`_fills`)."""
+        operation proves (`_rows_out`), only beside a fill where its operation leans on one or its body
+        returned it so (`leaning`, a scan's carries), a fill where it is one (`_fills`)."""
         operands = [self.rowed.get(values[var]) if isinstance(var, jcore.Var) and var in values else None
                     for var in equation.invars]
         fills = [isinstance(var, jcore.Var) and values.get(var) in self.filled for var in equation.invars]
@@ -377,7 +456,7 @@ class _Provenance:
             if any(each is not None for each in operands) and (
                     led := _rows_out(equation, operands, index, fills)) is not None:
                 self.rowed[made] = led
-                if leans or _leans_on_fill(equation, fills, index):
+                if leans or index in leaning or _leans_on_fill(equation, fills, index):
                     self.tainted.add(made)
             elif _fills(equation, fills):
                 self.filled.add(made)

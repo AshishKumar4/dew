@@ -434,12 +434,14 @@ def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_t
 
 
 def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():
-    """The rows' provenance through the operations a layer makes its named values by (`keeping._rows_out`):
-    a projection's tokens merged outermost with their sequence and split back, an embedding read by the
-    rows' tokens, a broadcast scale's product and a stack, each priced at the rows'; a reshape moving the
-    rows' axis, and a product over a state's value as long as the rows, not (rows 15751, 15853)."""
+    """The rows' provenance through the operations a layer makes its named values by (`keeping._rows_out`): a
+    projection's tokens merged outermost with their sequence and split back, an embedding read by the rows'
+    tokens, a broadcast scale's product, a stack, an argsort of each row's keys and a high-level operation's
+    search of each row's, each priced at the rows'; a reshape moving the rows' axis, a product over a state's
+    value as long as the rows and a sort along the rows themselves, not (rows 15751, 15853, 15861)."""
     from jax import ad_checkpoint
 
+    from dew.nn import programs
     from dew.training.keeping import named_saves
 
     # The rows lead a projection's tokens, merged outermost with their sequence, and the value split back.
@@ -486,11 +488,37 @@ def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():
         jnp.zeros((8, 2), jnp.int32), jnp.ones((16, 4), jnp.float32)).jaxpr
     assert named_saves(embedded, 0.5) == {"embedded": (8 * 2 * 4 * 4 // 2, 8 * 2 * 4)}
 
+    # Each row's keys sorted along their own axis carry that row's order (an argsort, its indices `lax.sort`'s
+    # iota, a fill of the keys' shape): the values gathered by it lead with the rows. A sort along the rows
+    # orders them by each other's keys, a fixed extent's mix as long as the rows, and leads with nothing.
+    def ordering(keys, x):
+        rows = rows_of(x)
+        order = jnp.argsort(rows_of(keys), axis=1)
+        across = jnp.argsort(rows_of(keys), axis=0)
+        return (ad_checkpoint.checkpoint_name(jnp.take_along_axis(rows, order, axis=1), "ordered").sum()
+                + ad_checkpoint.checkpoint_name(jnp.take_along_axis(rows, across, axis=0), "across").sum())
+
+    ordered = named_saves(jax.make_jaxpr(ordering)(jnp.ones((8, 4), jnp.float32),
+                                                   jnp.ones((8, 4), jnp.float32)).jaxpr, 0.5)
+    assert set(ordered) == {"ordered"} and ordered["ordered"][0] == 8 * 4 * 4 // 2, ordered
+
+    # A high-level operation reads as the program it lowers to (`programs.high_expansion`): each row's queries
+    # found among its own sorted keys (`jnp.searchsorted` batched over the rows) lead with the rows.
+    def searching(keys, queries):
+        found = jax.vmap(lambda row, wanted: jnp.searchsorted(row, wanted, side="right", method="sort"))(
+            jnp.sort(rows_of(keys), axis=1), rows_of(queries))
+        return ad_checkpoint.checkpoint_name(found.astype(jnp.float32), "found").sum()
+
+    searched = jax.make_jaxpr(searching)(jnp.ones((8, 4), jnp.float32), jnp.ones((8, 4), jnp.float32)).jaxpr
+    assert "call_hi_primitive" in {equation.primitive.name for equation in programs.equations(searched)}
+    assert named_saves(searched, 0.5) == {"found": (8 * 4 * 4 // 2, 8 * 4)}, named_saves(searched, 0.5)
+
 
 def test_a_names_rows_are_proven_through_a_steps_control_flow():
     """The rows' provenance through a conditional (`branched`: a projection's route a branch chooses), a
     while loop (`looped`: a launch folded once inside one) and a ref a kernel writes in place, each read for
-    provenance alone, its names none of the step's (row 15751)."""
+    provenance alone, its names none of the step's, a value led by the rows only beside a fill charged whole
+    past a loop or a scan as before it (rows 15751, 15861)."""
     from jax import ad_checkpoint
 
     from dew.training.keeping import named_saves
@@ -509,18 +537,47 @@ def test_a_names_rows_are_proven_through_a_steps_control_flow():
     looped = named_saves(jax.make_jaxpr(looping)(jnp.ones((8, 4), jnp.float32)).jaxpr, 0.5)
     assert set(looped) == {"looped"} and looped["looped"][0] == 8 * 4 * 4 // 2, looped
 
+    # A carry led by the rows only beside a fill, as it enters a loop (an argsort's indices beside its count)
+    # or as a trip returns it (shifted by a fill), and a scan's carry a step shifts so, are charged whole at
+    # half the rows, as before the loop.
+    def shifting(carry):
+        return carry[0], carry[1] + jnp.broadcast_to(jnp.arange(4.0), (8, 4))
+
+    def leaning(x):
+        order = jnp.argsort(rows_of(x), axis=1).astype(jnp.float32)
+        carried, shifted = jax.lax.while_loop(lambda carry: carry[0].sum() < 0.0, shifting,
+                                              (order, rows_of(x)))
+        scanned, _ = jax.lax.scan(lambda carry, _: (shifting((carry, carry))[1], None), rows_of(x), length=2)
+        return (ad_checkpoint.checkpoint_name(carried, "carried").sum()
+                + ad_checkpoint.checkpoint_name(shifted, "shifted").sum()
+                + ad_checkpoint.checkpoint_name(scanned, "scanned").sum())
+
+    whole = named_saves(jax.make_jaxpr(leaning)(jnp.ones((8, 4), jnp.float32)).jaxpr, 0.5, ratio=0.5)
+    assert {name: held for name, (held, _) in whole.items()} == dict.fromkeys(
+        ("carried", "shifted", "scanned"), 8 * 4 * 4 // 2), whole
+
     # A product a conditional routes (a projection whose route a branch chooses) leads with the rows where a
     # branch's result does, every branch's result one shape: the other branch's, a fill of it, alike. A value
-    # made a ref and frozen again, as a kernel writing it in place leaves it, keeps them too.
+    # made a ref and frozen again, as a kernel writing it in place leaves it, keeps them too. A conditional
+    # each branch of which broadcasts a bias (a platform's choice of how: a broadcast, or a product of a fill
+    # of ones, its bits reinterpreted, with it) makes a fill, which the rows' values shifted by it lead with
+    # them beside.
     def routing(x, weight, which):
         rows = rows_of(x)
         routed = jax.lax.cond(which, lambda x: x @ weight, lambda x: jnp.zeros((8, 4), jnp.float32), rows)
+        # A fill of ones, its bits read and written again as an exact widening reads them.
+        bits = jax.lax.bitcast_convert_type(jnp.ones((8, 1), jnp.float32), jnp.int32)
+        ones = jax.lax.bitcast_convert_type(bits, jnp.float32)
+        bias = jax.lax.cond(which, lambda shift: jnp.broadcast_to(shift, (8, 4)),
+                            lambda shift: jax.lax.dot_general(ones, shift[None], (((1,), (0,)), ((), ()))),
+                            weight[0])
         return (ad_checkpoint.checkpoint_name(routed, "routed").sum()
-                + ad_checkpoint.checkpoint_name(jax.freeze(jax.new_ref(rows @ weight)), "frozen").sum())
+                + ad_checkpoint.checkpoint_name(jax.freeze(jax.new_ref(rows @ weight)), "frozen").sum()
+                + ad_checkpoint.checkpoint_name(rows + bias, "shifted").sum())
 
     routes = named_saves(jax.make_jaxpr(routing)(jnp.ones((8, 4), jnp.float32), jnp.ones((4, 4), jnp.float32),
                                                  np.ones((), bool)).jaxpr, 0.5)
-    assert routes["routed"][0] == routes["frozen"][0] == 8 * 4 * 4 // 2, routes
+    assert routes["routed"][0] == routes["frozen"][0] == routes["shifted"][0] == 8 * 4 * 4 // 2, routes
 
 
 def test_a_split_steps_named_values_are_priced_from_the_microbatch_it_slices():
