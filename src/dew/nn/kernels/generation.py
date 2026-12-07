@@ -885,8 +885,8 @@ def _perturbed_tangent(portable: Callable, operands, live: Sequence[bool], movin
 def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *, kind: TangentKind,
                    live_cotangents: bool = False, zero_cotangents: bool = False,
                    primal: Callable | None = None, nested: bool = True,
-                   unread: tuple[int, ...] = (), traced: bool = False, live_forward: bool = False
-                   ) -> Callable:
+                   unread: tuple[int, ...] = (), traced: bool = False, live_forward: bool = False,
+                   wide_orders: bool = False) -> Callable:
     """A fused kernel as one function of its operands, differentiated at every order through
     `portable`, the same arithmetic in XLA, while every level of it runs the kernels.
     `forward(*operands)` gives the kernel's output and what its backward reads (`saved`, a tree of
@@ -918,11 +918,15 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     residual a remat policy can keep, and no order differentiates the kernels' forward, whose custom VJP takes
     none (what it saves reaches `pulled` alone, whose tangent reads the operands': a jvp of a gradient through
     a named kernel reached Mosaic GPU's call, row 2655). With `traced`, orders past the first differentiate
-    `forward` and `backward` as written (row 8656: the turned rule's crossing form)."""
+    `forward` and `backward` as written (row 8656: the turned rule's crossing form). With `wide_orders` (a
+    launch the binder binds, `dew.nn.derivatives._launched`, its cotangents live), the pullback whose tangent
+    a higher order takes sums its routes as the launch's first order does, wide where routes meet and typed
+    elsewhere (`programs.wide_pullback`, row 13588)."""
     import jax
     import jax.numpy as jnp
     from jax.custom_derivatives import SymbolicZero, zero_from_primal
 
+    from dew.nn import programs
     from dew.nn.derivatives import contracted, declared_tangent
 
     def produced_jvp(primals, tangents):
@@ -946,10 +950,19 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
         _, doperands, dcotangent = tangents
 
         def pullback(operands, cotangent):
-            outputs, pull = jax.vjp(portable, *operands)
-            whole = pull(_instantiated(cotangent, outputs))
-            # `live` indexes the operands' leaves, as the reverse pass's `backward` takes them.
-            return whole if live is None else tuple(jax.tree.leaves(whole)[index] for index in live)
+            if not wide_orders or live is None:
+                outputs, pull = jax.vjp(portable, *operands)
+                whole = pull(_instantiated(cotangent, outputs))
+                # `live` indexes the operands' leaves, as the reverse pass's `backward` takes them.
+                return whole if live is None else tuple(jax.tree.leaves(whole)[index] for index in live)
+            moving, fill = programs.holes(operands, [index in live
+                                                     for index in range(len(jax.tree.leaves(operands)))])
+
+            def typed(*values):
+                return jax.tree.leaves(portable(*fill(values)))
+
+            arrived = _instantiated(cotangent, portable(*operands)) if zero_cotangents else cotangent
+            return tuple(programs.wide_pullback(typed, moving, jax.tree.leaves(arrived)))
 
         value = pulled(saved, operands, cotangent, live)
         return value, symbolic_tangent(pullback, (operands, cotangent), (doperands, dcotangent), value)

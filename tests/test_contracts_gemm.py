@@ -1488,6 +1488,39 @@ def test_a_launchs_gathered_routes_sum_their_cotangents_wide(jitted):
     assert float(pulled[0, 0]) == 0.5
 
 
+def test_a_launchs_second_order_sums_its_gathered_routes_wide_and_leaves_the_rest_typed():
+    """Forward over reverse through a launch bound by its meaning (`derivatives.portable_formed`): the
+    tangent of a bf16 token's cotangent along its matrix, the token's row read by two routes whose
+    cotangents are 256 and -255.5, sums those routes in float32 and rounds once, 0.5, as the launch's first
+    order does (`generation.linear_tangent`'s `wide_orders`, its pulled rule's tangent through
+    `programs.wide_pullback`, row 13588), where each rounded to bf16 first summed 0. A launch whose routes
+    meet nowhere (one row each, no gather) has the second order JAX's own, bit for bit."""
+    from dew.nn.derivatives import portable_formed
+
+    def routed(tokens, matrix):
+        rows = tokens[jnp.asarray([0, 0])]
+        return jnp.dot(rows.astype(jnp.float32), matrix.astype(jnp.float32))
+
+    def apart(tokens, matrix):
+        return jnp.dot(tokens.astype(jnp.float32), matrix.astype(jnp.float32))
+
+    matrix, direction = jnp.eye(4, dtype=jnp.bfloat16), jnp.eye(4, dtype=jnp.bfloat16)
+    cotangent = jnp.zeros((2, 4), jnp.float32).at[:, 0].set(jnp.asarray([256.0, -255.5]))
+
+    def second(meaning, tokens):
+        def tokens_cotangent(matrix):
+            return jax.vjp(lambda tokens: meaning(tokens, matrix), tokens)[1](cotangent)[0]
+
+        return jax.jit(lambda: jax.jvp(tokens_cotangent, (matrix,), (direction,))[1])()
+
+    found = second(portable_formed(routed), jnp.ones((1, 4), jnp.bfloat16))
+    assert found.dtype == jnp.bfloat16
+    assert float(found[0, 0]) == 0.5, found
+    rows = jnp.asarray([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(second(portable_formed(apart), rows)),
+                                  np.asarray(second(apart, rows)))
+
+
 def test_a_launchs_overlapping_maximum_windows_sum_their_cotangents_wide():
     """A launch whose meaning takes overlapping maximum windows (width 2, stride 1) over bf16 `[1, 2, 1]` into
     float32, both windows selecting the middle input: its cotangent the windows' 256 and -255.5 summed in

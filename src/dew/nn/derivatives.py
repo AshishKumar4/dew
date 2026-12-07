@@ -259,7 +259,7 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     return contracted("test_a_portable_formed_rule_holds_every_order")(linear_tangent(
         forward, reverse, meaning, kind=KernelGlue(), live_cotangents=True,
         zero_cotangents=realization.zero_cotangents, primal=primal, nested=realization.nested,
-        unread=realization.unread))
+        unread=realization.unread, wide_orders=True))
 
 
 @dataclasses.dataclass(frozen=True)
