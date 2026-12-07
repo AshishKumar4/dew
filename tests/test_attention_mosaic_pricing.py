@@ -3,6 +3,8 @@ its derivation takes the cheaper of (`MosaicBackward.derived`, row 12752), and t
 its device memory's (row 14206)."""
 
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -163,3 +165,56 @@ def test_a_call_of_spans_prices_its_backward_launches_and_takes_the_cheaper():
             assert all(op.price_config(ba, config, facts) is not None for config in op.candidates(ba, target))
             chosen[name] = op.derived(ba, target)
     assert not chosen["blocks"].fused and not chosen["causal"].fused, chosen
+
+
+def test_each_backward_launch_takes_the_stages_its_residency_wants():
+    """An A100's two launches at width 256 each take their own ring's stages: the dQ launch the shallower
+    ring that holds two of its programs a multiprocessor, the dK/dV launch its own depth
+    (`BackwardTiles.dkv_stages`), priced against one stage count for both, which held the dQ launch's one
+    (M-NA-155 times this call at both)."""
+    tokens = 8192
+    q = jax.ShapeDtypeStruct((1, tokens, 16, 256), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, tokens, 4, 256), jnp.bfloat16)
+    residuals = jax.eval_shape(lambda: _residuals(q.shape))
+    with generation.assumed("sm80"):
+        target = generation.gpu_target()
+        spans = template.spans(tokens, tokens, 1, causal=True)
+        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
+                                                   natural=attention_mosaic.NATURAL, accurate=False)
+        ba = op.bind(*args, interpret=False)
+        chosen = op.derived(ba, target)
+        dq, dkv = (model.most for _, _, model in op._launch_models(ba, chosen, target))
+    assert chosen.dkv_stages is not None and chosen.stages < chosen.dkv.stages and dq > dkv, chosen
+
+
+@pytest.mark.parametrize("arch", ["sm90", "sm100"])
+def test_a_pinned_ring_of_one_slot_on_an_asynchronous_launch_is_refused(arch):
+    """A pin of the dK/dV launch's ring (`BackwardTiles.dkv_stages`) to one slot, where its family's products
+    read a slot past their step (an H100's warpgroup MMAs) or its placed issuer scores a step ahead of the one
+    it weighs (a B200's keys first), is refused as one shared stage is: the next load would wait on a release
+    behind it, and the launch hang. So are a ring below one slot and a fused config's dK/dV stages, which its
+    one ring ignores."""
+    from test_attention_placed import KEYS_TILES
+
+    from dew.nn.kernels.templates.attention_mosaic_program import bundle_of
+
+    tokens, width = 4096, 128 if arch == "sm90" else 64
+    q = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+    residuals = jax.eval_shape(lambda: _residuals(q.shape))
+    with generation.assumed(arch):
+        target = generation.gpu_target()
+        spans = template.spans(tokens, tokens, 1, causal=True)
+        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
+                                                   natural=attention_mosaic.NATURAL, accurate=False)
+        ba = op.bind(*args, interpret=False)
+        # A B200's placed keys-first dK/dV launch (`KEYS_TILES`), which its derivation leaves for the fused.
+        placed = (KEYS_TILES["two launches"], KEYS_TILES["fused"]) if arch == "sm100" else ()
+        candidates = [*op.candidates(ba, target), *placed]
+        families = {config: bundle_of(config.dkv, jnp.bfloat16, target=target) for config in candidates}
+        two = [config for config, family in families.items() if not config.fused and config.stages > 1 and (
+            not family.operands_in_registers or family.in_flight or family.places_on_role)]
+        pins = [dataclasses.replace(config, dkv_stages=stages) for config in two for stages in (1, 0, -1)]
+        pins += [dataclasses.replace(fused, dkv_stages=fused.stages) for fused in candidates if fused.fused]
+        assert two and all(op.takes(ba, config, target) for config in two), (arch, families)
+        assert not [pin for pin in pins if op.takes(ba, pin, target)], (arch, pins)

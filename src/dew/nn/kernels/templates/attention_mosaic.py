@@ -1787,6 +1787,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return family.product_columns(products) <= (target.tmem_columns or 0)
 
     def legal(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget) -> bool:
+        if config.stages < 1 or (config.dkv_stages is not None and (config.fused or config.dkv_stages < 1)):
+            return False  # A ring of at least one slot, the dK/dV launch's own apart from the one launch's.
         # The one launch adds each tile's dQ under the first pass's D: the fast form's, a call's of equal
         # head widths, its dK/dV program queries first on the dQ launch's layout or keys first on
         # one whose consumers share a key block (`split_queries`), each consumer's share of a slot's queries
@@ -1798,7 +1800,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # first, each consumer its own keys and its own draw, under the dropping call's D (FlashAttention
         # 2's).
         if self.query_only and (config.fused or config.dkv_family or config.dkv_consumers or config.dkv_blocks
-                                or config.columns != 1 or config.staged_logits):
+                                or config.dkv_stages or config.columns != 1 or config.staged_logits):
             return False
         hooked, dropped = bool(self.score_kinds), ba.arguments["drop"] is not None
         if config.fused and (self.score_mod is not None or ba.arguments["initial"] is not None or dropped
@@ -1820,10 +1822,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # each load waiting on the release before it (`Ring.load`): a slot an asynchronous product still
         # reads past its step (`Family.in_flight`) or a placed issuer scoring a step ahead
         # (`places_on_role`, tcgen05's) is no slot to load the next step into, its release after the load
-        # it waits on (train 1515's F1).
-        if config.stages < 2 and not all(
-                layout is None or (layout.operands_in_registers and not layout.in_flight
-                                   and not layout.places_on_role) for layout in (dkv_family, dq_named)):
+        # it waits on (train 1515's F1). Each launch's ring its own depth (`dkv_stages`).
+        if any(stages < 2 and not (layout is None or (layout.operands_in_registers and not layout.in_flight
+                                                      and not layout.places_on_role))
+               for stages, layout in ((config.stages, dq_named), (config.dkv.stages, dkv_family))):
             return False
         walked_dkv = placed.walked_launch(dkv_family) == "dkv" if dkv_family.places_on_role else None
         if walked_dkv is False or (walked_dkv and not self._walked_legal(ba, config, dkv_family, config.dkv,
@@ -1994,8 +1996,22 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 self._one_launch(ba, target, family, fed, dkv, stages=stages),
                 self._two_launches(ba, target, family, dkv, stages=stages)) if config is not None]
             if found:
-                return found
+                return found + [held for held in (self._shallower(ba, c, target) for c in found) if held]
         return []
+
+    def _shallower(self, ba: tokamax.BoundArguments, config: BackwardTiles,
+                   target: targets.GpuTarget) -> BackwardTiles | None:
+        """The two launches at `config`, the dQ ring shallower where it holds more programs (`dkv_stages`)."""
+        if (config.fused or config.dkv_stages or not bundle_of(config, ba.arguments["query"].dtype,
+                                                                target=target).budgets_registers
+                or not (models := self._launch_models(ba, config, target))):
+            return None
+        for stages in range(config.stages - 1, 0, -1):
+            candidate = dataclasses.replace(config, stages=stages, dkv_stages=config.stages)
+            if (self.takes(ba, candidate, target)
+                    and self._launch_models(ba, candidate, target)[0][2].most > models[0][2].most):
+                return candidate
+        return None
 
     def _cheaper(self, ba: tokamax.BoundArguments, candidates: list[BackwardTiles],
                  target: targets.GpuTarget) -> BackwardTiles:
@@ -2064,13 +2080,17 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
+            # Serial where products wait out its math; no warps' issue intervals (they misranked M-NA-154).
+            serial = {dq: not bundle_of(config if dq else config.dkv, ba.arguments["query"].dtype,
+                                        target=target).products_overlap for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
             total = 0.0
             for kernel, launched in found:
                 work = launched.work
                 dq = assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(DQ_KERNEL)
                 total += cost.launch_seconds(work, emission.launch_programs(kernel), target,
-                                             resident=emission.resident_at(kernel, residency[dq], target))
+                                             resident=emission.resident_at(kernel, residency[dq], target),
+                                             serial=serial[dq])
                 unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total
@@ -2316,7 +2336,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         elif self.query_only:
             launches = []
         else:
-            dkv_stages = min(config.stages, padded_q // config.dkv.block_q)
+            dkv_stages = min(config.dkv.stages, padded_q // config.dkv.block_q)
             launches = [(dkv_family, config.dkv, _dkv_allocations(
                 dkv_family, config.dkv, width, value_width, dtype, stages=dkv_stages, columns=config.columns,
                 tiled=any(kind in TILED for kind in self.score_kinds), params=self.score_types), True, True,
