@@ -685,7 +685,8 @@ them, and the apply to the thread's tokens. The backward runs two a state, forwa
 def dx_sum_scale(states: int) -> float:
     """The power of two the backward sums dx's `states + 1` terms at (the skip's and each state's), each
     finite: one over the least power of two at or past their count, so no partial sum in any order leaves
-    fp32's range, and every term's significand kept (a power of two scales it exactly in range)."""
+    fp32's range, and every term's significand kept where it stays normal (a power of two scales it exactly
+    there)."""
     return 2.0 ** -states.bit_length()
 
 
@@ -1042,17 +1043,21 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                                  (walked(channel), load(resets_ref.at[row, span])))
 
             skip = parameters_ref[states, channel]
-            # dx summed from the skip's term, each state's term added in turn at its step's scale
-            # (`selective_dx_scale`), so the skip cancels a state's term before a smaller one is added, every
-            # term at the sum's headroom (`dx_sum_scale`), a power of two, so no partial sum of its
-            # `states + 1` finite terms leaves fp32's range in either order they cancel in: summed apart and
-            # the skip added past them, an A100's `-2^127` skip against two `2^127` terms overflowed to `inf`
-            # and a `2^-24` term past a cancelling pair rounded away (row 15850); summed from the skip at no
-            # headroom, a `2^127` skip and a `2^127` term reached `inf` before a `-2^127` one cancelled them
-            # (row 15860).
+            # dx summed from the skip's term, each state's term added in turn, so the skip cancels a state's
+            # term before a smaller one is added, every term at the sum's headroom (`dx_sum_scale`), a power
+            # of two, so no partial sum of its `states + 1` finite terms leaves fp32's range in either order
+            # they cancel in: summed apart and the skip added past them, an A100's `-2^127` skip against two
+            # `2^127` terms overflowed to `inf` and a `2^-24` term past a cancelling pair rounded away (row
+            # 15850); summed from the skip at no headroom, a `2^127` skip and a `2^127` term reached `inf`
+            # before a `-2^127` one cancelled them (row 15860). A state's term takes the headroom on the
+            # larger of its factors (`selective_adjoint`'s `dx_scale`), so the loop holds no step vector of
+            # its own: lifting a subnormal step's terms into the normal range held a lifted step and its
+            # inverse across the loop, which spilled an A100's backward at 8 tokens and three programs and
+            # stepped it to two programs of 16 (row 15543). A term within the headroom's binades of fp32's
+            # least normal rounds as a subnormal, the fast form's finite imprecision at that edge, which the
+            # accurate forms' sums hold (kernel-templates.md §0).
             room = jnp.float32(dx_sum_scale(states))
-            dx_init, dx_step, dx_inv = algebra.selective_dx_scale(skip, dys, dts)
-            dx_init, dx_step = dx_init * room, dx_step * room
+            dx_init = skip * dys * room
             ranged = (None if flags_ref is None else
                       flags_ref[row, channel, k // split.opens])
 
@@ -1073,7 +1078,7 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                     if documents is None else
                     documents.scans(k, n, firsts, a, written, read, entering, carried[0, n]))
                 d_value, d_step, d_b, d_c, d_rate = algebra.selective_adjoint(
-                    read + after, before, a, written, dts, xs, bs, dys, rate, dx_step=dx_step)
+                    read + after, before, a, written, dts, xs, bs, dys, rate, dx_scale=room)
                 # The rate's gradient so far read before the sum's barriers, so no thread reads another's
                 # write of it: read after, an A100's threads added the block's sum twice over (1.6e-2 of
                 # dA from float64 against the rest's 4e-7, mamba1-scan-a100-7d3152837).
@@ -1085,9 +1090,7 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                 added(dbc_ref.at[1, partial, row, n, span], d_c)
                 return dx + d_value, ddt + d_step
             dx, ddt = lax.fori_loop(0, states, state, (dx_init, jnp.zeros((positions,), jnp.float32)))
-            # The headroom undone before the step's scale: the step-scaled sum is in range where the gradient
-            # is (`selective_dx_scale` lifts only a step and skip that stay in range).
-            dx = dx * (1 / room) * dx_inv
+            dx = dx * (1 / room)
             plgpu.store(dx_ref.at[row, channel, span], dx.astype(dx_ref.dtype), optimized=False)
             plgpu.store(ddt_ref.at[row, channel, span], ddt.astype(ddt_ref.dtype), optimized=False)
             return d_skip + block_scan.summed(dys * xs, exchanged, interpret=interpret)
