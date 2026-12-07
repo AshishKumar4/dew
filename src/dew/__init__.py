@@ -20,6 +20,11 @@ GPU pool in one piece for a step's temporaries, and
 float, as a CPU and the references Dew is held to do (`dew._devices`). If you
 set any of them yourself in XLA_FLAGS, your value is kept.
 
+`import dew` also has XLA's GPU client run each call from a thread of its own
+(`PJRT_GPU_ENABLE_ASYNC_DISPATCH=1`, `dew._devices.dispatch_asynchronously`), so
+a training step's host work between its calls runs while the GPU computes. Set
+`PJRT_GPU_ENABLE_ASYNC_DISPATCH=0` before importing Dew to keep XLA's default.
+
 `import dew` leaves XLA's GPU pool at JAX's own 75%. A training process holds it
 to 95% of each GPU (`XLA_PYTHON_CLIENT_MEM_FRACTION=0.95`,
 `dew._devices.preallocate_gpu_pool`) where it prepares itself before its first
@@ -57,6 +62,7 @@ from typing import TYPE_CHECKING
 
 from dew._devices import (
     connect_at_creation as _connect_at_creation,
+    dispatch_asynchronously as _dispatch_asynchronously,
     divide_exactly as _divide_exactly,
     keep_roundings as _keep_roundings,
     ungraph_multi_gpu as _ungraph_multi_gpu,
@@ -68,6 +74,7 @@ _keep_roundings()
 _divide_exactly()
 _unpartition_gpu_pool()
 _ungraph_multi_gpu()
+_dispatch_asynchronously()
 _connect_at_creation()
 
 
