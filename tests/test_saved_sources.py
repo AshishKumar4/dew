@@ -852,30 +852,40 @@ def test_a_decision_adapter_over_a_looped_backbone_trains_its_factors_and_leaves
                                                                                                  monkeypatch):
     """A decision run training a LoRA adapter over a fresh looped backbone (an implicit loop, its θ drawn
     fresh) holds its backbone's base weights frozen apart (`FROZEN`): a training step leaves every base weight
-    as the checkpoint holds it and moves the adapter's factors (row 15718: the backbone's base sat under
-    `params`, and the step moved it)."""
+    as the checkpoint holds it and moves the adapter's factors; and so does a run started from that run
+    (`--pretrained <run>`, naming no adapter of its own), its backbone looped as the run's (row 15718: the
+    backbone's base sat under `params`, and a run started from it moved it)."""
     from dew.nn.backbones.decoder_stack import Loop
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    run = dataclasses.replace(decision(tmp_path, drawn=False), loop=Loop(2, implicit=True, step_norm=False),
-                              lora=LoRA(rank=2, modules=("q_proj",)), calibrate=False)
-    started = run.prepare().objective.init(jax.random.key(0))
-    state, _ = trained(run, tmp_path, "adapted")
+    first = dataclasses.replace(decision(tmp_path, drawn=False), loop=Loop(2, implicit=True, step_norm=False),
+                                lora=LoRA(rank=2, modules=("q_proj",)), calibrate=False)
 
     def leaves(tree) -> dict[str, np.ndarray]:
         return {jax.tree_util.keystr(path): np.asarray(leaf)
                 for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
 
-    assert FROZEN in started and FROZEN in state.variables, (started.keys(), state.variables.keys())
-    base, held = leaves(started[FROZEN]), leaves(state.variables[FROZEN])
-    assert base and set(held) == set(base), sorted(set(held) ^ set(base))[:8]
-    assert not [name for name in leaves(state.variables["params"])
-                if "backbone" in name and "lora_" not in name and "loop_theta" not in name]
-    for name, leaf in base.items():
-        np.testing.assert_array_equal(held[name], leaf, err_msg=name)
-    factors = {name: leaf for name, leaf in leaves(state.variables["params"]).items() if "lora_B" in name}
-    first = leaves(started["params"])
-    assert factors and all(np.any(leaf != first[name]) for name, leaf in factors.items()), sorted(factors)
+    def stepped(run, name: str, **fields):
+        # The run's first variables and its state after a training step: the base unmoved, the factors
+        # moved.
+        started = run.prepare().objective.init(jax.random.key(0))
+        state, _ = trained(run, tmp_path, name, **fields)
+        assert FROZEN in started and FROZEN in state.variables, (started.keys(), state.variables.keys())
+        base, held = leaves(started[FROZEN]), leaves(state.variables[FROZEN])
+        assert base and set(held) == set(base), sorted(set(held) ^ set(base))[:8]
+        assert not [each for each in leaves(state.variables["params"])
+                    if "backbone" in each and "lora_" not in each and "loop_theta" not in each]
+        for each, leaf in base.items():
+            np.testing.assert_array_equal(held[each], leaf, err_msg=each)
+        factors = {each: leaf for each, leaf in leaves(state.variables["params"]).items() if "lora_B" in each}
+        drawn = leaves(started["params"])
+        assert factors and all(np.any(leaf != drawn[each]) for each, leaf in factors.items()), sorted(factors)
+        return state
+    stepped(first, "adapted", trainer={"checkpoint_final": True})
+    later = DecisionRunConfig.cli(["--pretrained", str(tmp_path / "runs" / "adapted"), "--source.step",
+                                   "latest"], default=dataclasses.replace(first, loop=None, lora=None))
+    assert later.prepare().objective.model.backbone.loop == first.loop
+    stepped(later, "from_adapted")
 
 
 def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its_loop_and_refuses_its_export(
