@@ -104,3 +104,15 @@ def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
         assert tile is not None and tile.splits == 1, tile
         assert not launch.legal(beside, dataclasses.replace(tile, splits=2), target)
 
+
+@pytest.mark.parametrize(("rows", "runs", "stated"), [(8192, 4, 64), (8192, 2, 128), (8192, 3, None),
+                                                      (8000, 4, None), (512, 4, None)])
+def test_a_dense_kernel_gradients_split_states_its_alike_runs_steps(rows, runs, stated):
+    """A dense kernel gradient's split (`whole_steps`, its `runs` alike) states each run's steps to its
+    schedule (`mosaic_gpu.tgmm_stated`), its trips known, where its rows' steps divide into the runs alike and
+    each run is at least the tile's stages (its ring whole, as its planner sizes it); its trips traced where a
+    run would be the rest (8192 rows in 3 runs, 250 steps in 4) or shorter than the ring (512 rows in 4)."""
+    tile = tiling.Tiles(128, 128, 32, 5, 1, warpgroups=1, cluster=1, family="mma.sync", programs=2)
+    assert mosaic_gpu.tgmm_stated(None, tile, rows, runs, dense=False, whole_steps=True, tailed=False,
+                                  gather=None) == stated
+

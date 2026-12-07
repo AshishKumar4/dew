@@ -1802,8 +1802,9 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     programs = launched(family, multiprocessors, walk.slots * tiles.cluster, tail)
     return _tgmm_streamed(
         (lhs, rhs, *tables), walk_tables, (k, m, n, g), tiles=tiles, out_dtype=out_dtype,
-        dense=tgmm_states_steps(dense=dense, tailed=tail is not None, gather=gather),
-        multiprocessors=programs, interpret=interpret, prologue=prologue, prologue_operands=prologue_operands,
+        stated=tgmm_stated(walk, tiles, k, runs, dense=dense, whole_steps=whole_steps,
+                           tailed=tail is not None, gather=gather), multiprocessors=programs,
+        interpret=interpret, prologue=prologue, prologue_operands=prologue_operands,
         prologue_axes=prologue_axes, exact_sums=exact_sums, tail=tail, k_major=k_major,
         step_scales=step_scales, unstaged=unstaged, registers=registers, shared=shared, walk=walk,
         origin=origin, beside=side_by_side, beside_operands=beside)
@@ -1881,6 +1882,23 @@ def tgmm_states_steps(*, dense: bool, tailed: bool, gather: tuple | None) -> boo
     traced and its ring whole. Its planner sizes its ring by the same rule
     (`grouped_matmul.MosaicTgmm._steps`, row 15607)."""
     return dense and not tailed and gather is None
+
+
+def tgmm_stated(walk, tiles: Tiles, rows: int, runs: int, *, dense: bool, whole_steps: bool, tailed: bool,
+                gather: tuple | None) -> int | None:
+    """Dew: the steps every `tgmm` tile walks, stated to its schedule (`_tgmm_scheduled`'s `dense_steps`), so
+    its walk's trips are known (`mosaic_sm80._Walk.rotates`: its ring's slots constants): a dense call's
+    walk's (`tgmm_states_steps`), and a dense call's split's runs' (`whole_steps`, `runs` of them) where its
+    `rows` divide into them alike, each run at least its tile's stages, so its ring is whole, as its planner
+    sizes a split's runs' (`grouped_matmul.MosaicTgmm._steps`, their trips traced); else None, its trips
+    traced (a split's runs' walked as groups of a table ran an A100's 4B key kernel gradient slower at two
+    runs than unsplit, row 14427)."""
+    if tgmm_states_steps(dense=dense, tailed=tailed, gather=gather):
+        return walk.steps
+    steps, left = divmod(rows, tiles.block_k)
+    if not whole_steps or runs < 2 or tailed or gather is not None or left or steps % runs:
+        return None
+    return steps // runs if steps // runs >= tiles.stages else None
 
 
 def rows_unstaged(*, dense: bool, prologue, tabled: bool) -> bool:
@@ -1982,12 +2000,12 @@ def _tgmm_declared(lhs, rhs, sizes, shape: tuple[int, int, int], dtype, k_major:
 
 @tuning.lowered_once(('shape', 'tiles', 'out_dtype', 'multiprocessors', 'interpret', 'prologue',
                       'prologue_axes', 'exact_sums', 'walk', 'origin', 'tail', 'k_major', 'unstaged',
-                      'registers', 'shared', 'dense', 'beside'))
+                      'registers', 'shared', 'stated', 'beside'))
 def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles, out_dtype,
                    multiprocessors: int, interpret, prologue, prologue_operands: tuple, prologue_axes: tuple,
                    exact_sums: bool, walk, origin: int, tail=None, k_major: bool = False,
                    step_scales=None, unstaged: bool = False, registers: int | None = None,
-                   shared: int | None = None, dense: bool = False, beside: Beside | None = None,
+                   shared: int | None = None, stated: int | None = None, beside: Beside | None = None,
                    beside_operands: tuple = ()) -> jax.Array | tuple[jax.Array, ...]:
     """Dew: `tgmm`'s product at a tile `tiles.warpgroups` consumer roles compute, each its depth share by all
     the columns, one MMA a step (two cooperative; ping-pong: a tile whole), on its family's bundle
@@ -2001,15 +2019,14 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
     partials and storing it; interpreted, one program walks every program's tiles, a balanced tail's ordered
     (`tail.ordered`). `operands` are padded, then each one's gather table (or None); `groups` `group_blocks`'
     (`tgmm`) at `origin`, each group's steps from its first row rounded down to it (`boundaries.step_origin`),
-    `shape` its unpadded rows' and output's extents; `dense`, a dense call's (one group of its rows from row
-    0, no table), its steps stated to its schedule (`_tgmm_scheduled`); `beside`, cotangents side by side,
+    `shape` its unpadded rows' and output's extents; `stated`, the steps every tile walks, stated to its
+    schedule (`tgmm_stated`: a dense call's, or its split's alike runs'); `beside`, cotangents side by side,
     `beside_operands` past `rhs`."""
     lhs, rhs, tables = operands[0], operands[1], tuple(operands[2:])
     family = family_of(tiles, lhs.dtype)
     rewritten = rewrites(family, k_major, unstaged)
     rows, m, n, g = shape
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
-    dense_steps = walk.steps if dense else None  # the planned walk's, which `issue`'s own `walk` shadows
     consumers = tiles.warpgroups
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
     # A consumer's accumulators: its share of the rows by its columns (`tile_columns`); a cluster's tiles.
@@ -2022,8 +2039,9 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                                    prologue_dtypes=_dtypes_of(prologue_operands), out_dtype=out_dtype,
                                    k_major=k_major, step_scaled=step_scales is not None,
                                    whole=stores_whole(m, block_m))
-    prefetching = tgmm_prefetches(family, tiles, rows, lhs.dtype, generation.gpu_target(), dense=dense,
-                                  prologue=prologue, scaled=step_scales is not None, exact_sums=exact_sums,
+    prefetching = tgmm_prefetches(family, tiles, rows, lhs.dtype, generation.gpu_target(),
+                                  dense=bool(stated) and g == 1, prologue=prologue,  # a split's runs none
+                                  scaled=step_scales is not None, exact_sums=exact_sums,
                                   interpret=bool(interpret))
 
     def body(sizes_gmem, starts_gmem, ends_gmem, blocks_gmem, block_starts_gmem, order_gmem, lhs_gmem,
@@ -2036,7 +2054,7 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
             operands=(lhs_gmem, rhs_gmem, side_gmems), tail=tail, programs=pairs, grid=grid,
             tiles=tiles, stepped=stepped, prologue_axes=prologue_axes, interpreted=bool(interpret),
             k_major=k_major, scale_gmems=scale_gmems, table_gmems=table_gmems, origin=origin,
-            dense_steps=dense_steps, beside=None if beside is None else (beside, (rhs_gmem, *beside_gmems)))
+            dense_steps=stated, beside=None if beside is None else (beside, (rhs_gmem, *beside_gmems)))
 
         def scope(fixed_smems, fixed_barriers, *meeting, streams):
             halves = meeting[0] if meeting else None
@@ -2049,8 +2067,8 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
                 mine_depth = pl.ds(tiles.share_row(wg), tiles.share)
                 mine_columns = (wg * atoms_each, atoms_each, atoms_each * consumers > block_n // atom)
                 fixed_refs = [smem.at[wg] for smem in fixed_smems]
-                # A dense call's one group: rows 0 to its rows, its steps, stated (`dense`).
-                group = ((0, 0, rows, dense_steps, block_k) if dense
+                # A dense call's one group: rows 0 to its rows, its steps, stated; a split's runs theirs.
+                group = ((0, 0, rows, stated, block_k) if stated and g == 1
                          else (head, starts_gmem[g_i], ends_gmem[g_i], steps, block_k))
                 if active:
                     _sides_loaded(family, side_gmems, prologue_axes, fixed, fixed_refs,
