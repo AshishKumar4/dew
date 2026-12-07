@@ -79,10 +79,12 @@ FORWARD_MODE_ORDERS = "retained jits traced outside and inside forward mode in t
 again as the mode moves, in each order, which a compile-only prepare's one compile of each program misses."""
 
 
-UNEVEN_WALKS = ("lengths-starts", "cross-causal-lengths-starts", "causal-chunk")
+UNEVEN_WALKS = ("cross-causal-lengths-starts", "causal-chunk")
 """The call forms whose programs in one launch walk very different key-tile counts, none among them: an
 mbarrier phase or a ring slot a producer and its consumers disagree on shows on a GPU alone, whose roles run
-asynchronously, where the interpreter runs them in sequence."""
+asynchronously, where the interpreter runs them in sequence. Key lengths and starts (a row's walk cut short
+and offset, some rows walking none) are cross-causal-lengths-starts' mechanisms beside its own; a chunk's
+walks are causal-chunk's alone."""
 
 TRANSCENDENTAL = "softcap"
 """The score hook whose transcendental (tanh) a GPU computes on its approximate instruction (MUFU), which the
