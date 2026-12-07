@@ -17,7 +17,6 @@ from dew.nn.kernels import launches, targets, tuning
 from dew.nn.kernels.templates import attention_algebra as algebra, mosaic, stacked, stores, swizzling
 from dew.nn.kernels.templates.attention_mosaic_fused import (
     _statistics,
-    double_stage_width,
     dq_and_dkv,
     staged_parts,
     streamed_statistics,
@@ -52,17 +51,15 @@ def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, 
     the keys whole rows of their swizzle, the widest whose row divides it and the products' contractions
     over the tile's queries and keys (`swizzling.swizzle_for`: 64 bytes at a share of 32), fp16's two parts
     each (`staged_parts`); each consumer's fp32 stage of its adds a chunk of its columns at a time
-    (`stores.staged_columns`, split into two overlapping half-width buffers via `double_stage_width` when
-    chunked so consecutive TMA reduces overlap via `stores.buffer_waits` at unchanged shared memory); the
+    (`stores.staged_columns`, 128-byte-swizzled 32-column chunks: splitting to two 16-column buffers doubled
+    TMA reduces and barrier traffic at unchanged shared memory and lost on Hopper); the
     two loads' barriers and the exchange's (`Family.exchange`); fp16's shares' exponents, a row each of the
     weights' and of the cotangents' (`_sixteen_step`); and its query, output-cotangent, and
     streamed-statistics streams in `stages` slots (`Family.streams`)."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     columns = width // consumers
     chunk = stores.staged_columns(columns, (jnp.float32,))
-    half = double_stage_width(chunk, columns) if family.adds_through_shared else None
-    out_shape = ((consumers, 2, max(block_q, block_k), half) if half is not None
-                 else (consumers, max(block_q, block_k), chunk))
+    out_shape = (consumers, max(block_q, block_k), chunk)
     swizzle = swizzling.swizzle_for(dtype, block_k // consumers, block_q, block_k)
     parts = staged_parts(dtype)
     scoped = [family.staged_memory((block_k, width), dtype), family.staged_memory((block_k, width), dtype),
@@ -218,8 +215,8 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
                 block_k // consumers), shape=(block_q, block_k // consumers), tile_keys=block_k)
             mine = pl.ds(share * columns, columns)
             smem = out_smem.at[share]
-            dq_smem = smem.at[:, pl.ds(0, block_q)] if smem.ndim == 3 else smem.at[pl.ds(0, block_q)]
-            dkv_smem = smem.at[:, pl.ds(0, block_k)] if smem.ndim == 3 else smem.at[pl.ds(0, block_k)]
+            dq_smem = smem.at[pl.ds(0, block_q)]
+            dkv_smem = smem.at[pl.ds(0, block_k)]
 
             def add_dq(q_first, dq):
                 family.added(dq, dq_ref.at[row, pl.ds(q_first, block_q), head, mine], walk.interpret,

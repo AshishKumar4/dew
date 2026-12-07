@@ -621,28 +621,39 @@ def test_the_backward_is_on_par_at_head_widths_interpreted(width, value_width):
 
 @INTERPRETS
 def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
-    """Fast-form fused backward kernels (`_coop_launch` and `_fused_launch`) prescale bf16 queries ahead of
-    launch for ordinary power-of-two prescales in `[MIN_FUSED_PRESCALE, 1)`, leaving zero bf16 multiplies
-    inside the traced Mosaic GPU kernel body while keeping tiny custom scales on the in-kernel path and
-    staying on par with the float64 reference."""
+    """Fast-form fused backward kernels (`attention_dkv_shared` and `attention_dkv_fused`) prescale bf16
+    queries ahead of launch for ordinary power-of-two prescales in `[MIN_FUSED_PRESCALE, 1)`, leaving zero
+    bf16 multiplies inside the traced Mosaic GPU kernel body while keeping tiny custom scales on the
+    in-kernel path, deriving the Hopper dedicated TMA producer (`wgmma`) on shared-keys d256, staying on par
+    with the float64 reference across separate- and shared-key fused launches (including runtime-masked
+    documents), and preserving extreme subnormal-borderline query dK under `accurate=True`."""
     from reference_error import equations
 
     spans = template.spans(4096, 4096, 1, causal=True)
-    for width, scale, expect_inner_bf16_mul in ((256, None, False), (128, None, False),
-                                                (128, 2.0 ** -16, True)):
+    for width, scale, expect_inner_bf16_mul, expected_name in (
+            (256, None, False, "attention_dkv_shared"),
+            (128, None, False, "attention_dkv_fused"),
+            (128, 2.0 ** -16, True, "attention_dkv_fused")):
         q = jax.ShapeDtypeStruct((1, 4096, 16, width), jnp.bfloat16)
         k = jax.ShapeDtypeStruct((1, 4096, 4, width), jnp.bfloat16)
         row = jax.ShapeDtypeStruct((1, 16, 4096), jnp.float32)
         idx = jax.ShapeDtypeStruct((1, 16, 4096), jnp.int32)
         split = template.Split(jax.ShapeDtypeStruct((1, 16, 4096, width), jnp.float32), row, row, row)
         with generation.assumed("sm90"):
+            if width == 256:
+                op, ba = attention_mosaic.bind_backward(
+                    q, k, k, spans, None, q, residuals=(row, row, idx, split), scale=scale, natural=False,
+                    accurate=False)
+                derived = op.derived(ba, generation.gpu_target())
+                assert derived is not None and derived.shared_keys and derived.family == "wgmma", derived
             jaxpr = jax.make_jaxpr(
                 lambda q, k, v, do, r, s=scale: attention_mosaic.backward(
                     q, k, v, spans, None, do, residuals=r, scale=s, accurate=False))(
                 q, k, k, q, (row, row, idx, split)).jaxpr
         kernels = [eqn for eqn in equations(jaxpr)
                    if eqn.primitive.name in ("pallas_call", "core_map", "mpmd_map")]
-        assert kernels, f"expected a Mosaic GPU kernel for width={width}, scale={scale}"
+        names = [kernel.params.get("name", "") for kernel in kernels]
+        assert any(name.startswith(expected_name) for name in names), (width, scale, names)
         bf16_muls = [
             inner for kernel in kernels for inner in equations(kernel.params)
             if inner.primitive.name == "mul" and inner.outvars[0].aval.dtype == jnp.bfloat16
@@ -652,6 +663,30 @@ def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
         sm90 = generation.gpu_target()
     _check_backward("causal", SHAPES["interpreted"], form="fused", interpret=True, width=64,
                     value_width=64, target=sm90)
+    shared_config = attention_mosaic.BackwardTiles(
+        64, 64, 2, 2, fused=True, shared_keys=True, family="wgmma")
+    doc_spans = template.spans(
+        64, 64, 1, segment_ids=jnp.where(jnp.arange(64) < 32, 0, 1)[None, :])
+    _check_backward("causal", (1, 64, 2, 2), form=None, config=shared_config, interpret=True, width=128,
+                    value_width=128, target=sm90)
+    _check_backward("full", (1, 64, 2, 2), form=None, config=shared_config, interpret=True, width=128,
+                    value_width=128, spans=doc_spans, target=sm90)
+    # Extreme subnormal-borderline query under scale=2^-8: accurate retains exact normal ±2^-124 dK.
+    edge_spans = template.spans(64, 64, 1, causal=False)
+    edge_q = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[0, 0, 0, 0].set(jnp.bfloat16(2.0 ** -126))
+    edge_k = jnp.zeros((1, 64, 1, 64), jnp.bfloat16)
+    signs = jnp.where(jnp.arange(64) % 2 == 0, 1.0, -1.0).astype(jnp.bfloat16)
+    edge_v = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[0, :, 0, 0].set(signs)
+    edge_do = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[0, 0, 0, 0].set(jnp.bfloat16(2.0 ** 16))
+    with generation.assumed(sm90, interpreted=True):
+        edge_res = attention_mosaic.forward(
+            edge_q, edge_k, edge_v, edge_spans, None, scale=2.0 ** -8, residuals=template.Kept.SPLIT,
+            interpret=True)[1:]
+        edge_grads = attention_mosaic.backward(
+            edge_q, edge_k, edge_v, edge_spans, None, edge_do, residuals=edge_res, scale=2.0 ** -8,
+            accurate=True, interpret=True)
+    expected_dk = jnp.where(jnp.arange(64) % 2 == 0, 2.0 ** -124, -(2.0 ** -124)).astype(jnp.float32)
+    assert jnp.allclose(edge_grads.key[0, :, 0, 0].astype(jnp.float32), expected_dk, rtol=0.0, atol=0.0)
 
 
 DROPPING_FORWARDS = [(call, training, jnp.bfloat16) for call in CALLS

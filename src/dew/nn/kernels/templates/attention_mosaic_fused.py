@@ -385,7 +385,7 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
                              _tile_scores(walk, (q_slot, do_slot), resident, rows_of(slots, q_first), coords,
                                           whole(index), shape, masked=masked, whole_operands=True))
     cotangents, dq_shape = share.cotangents, (tiles.block_q, share.columns)
-    if masked is not None and _splits_scores(walk):
+    if _splits_scores(walk):
         _, part = _tile_scores(
             walk, (q_slot, do_slot), resident, rows_of(slots, q_first), coords, whole(index), shape,
             masked=masked,

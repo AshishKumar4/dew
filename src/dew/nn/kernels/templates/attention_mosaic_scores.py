@@ -216,13 +216,23 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             # after them: the documents' bounds and ids read ahead were held across S's issue beside its
             # register operand, and a packed d256 backward spilled at a thread's every register (row 12844).
             coords = _read(coords)
-    if masked is not None and _splits_scores(walk):
+    if _splits_scores(walk):
         # Read ahead of the products, or on a scaled walk bound after S's product (below).
         tile_coords = coords
 
         def prepare_weights(s):
-            exps, w, sl, sn = _score_weights(walk, _read(tile_coords), (), s, rows[0], rows[1],
-                                             masked=masked)
+            if masked is None:
+                exps, w, sl = lax.cond(
+                    whole,
+                    lambda: _score_weights(
+                        walk, _read(tile_coords), (), s, rows[0], rows[1], masked=False)[:3],
+                    lambda: _score_weights(
+                        walk, _read(tile_coords), (), s, rows[0], rows[1], masked=True)[:3],
+                )
+                sn = None
+            else:
+                exps, w, sl, sn = _score_weights(walk, _read(tile_coords), (), s, rows[0], rows[1],
+                                                 masked=masked)
             if on_weights is not None and not whole_operands:
                 on_weights(algebra.value_weights(exps, w, do_slot.dtype, walk.dropped))
             return w, sl, sn
@@ -247,8 +257,17 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             if after_weights is not None and not whole_operands:
                 after_weights()
         exponentials = weights
-        cotangents = _score_cotangents(_read(tile_coords), weights, dp, rows[2], rows[3], seen)
-        cotangents = gradient.pulled(cotangents, slopes, seen, ())[0]
+        if masked is None:
+            def pull_cotangents(*, is_masked: bool):
+                coords_now = _read(tile_coords)
+                sn = algebra.seen(walk.spec, coords_now, weights) if is_masked else None
+                return gradient.pulled(_score_cotangents(coords_now, weights, dp, rows[2], rows[3], sn),
+                                       slopes, sn, ())[0]
+            cotangents = lax.cond(whole, functools.partial(pull_cotangents, is_masked=False),
+                                  functools.partial(pull_cotangents, is_masked=True))
+        else:
+            cotangents = _score_cotangents(_read(tile_coords), weights, dp, rows[2], rows[3], seen)
+            cotangents = gradient.pulled(cotangents, slopes, seen, ())[0]
     else:
         if walk.scaled:
             s = family.registers_product(by_power(family.left_of(q_slot), walk.spec.prescale), held)
