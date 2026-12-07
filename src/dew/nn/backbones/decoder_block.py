@@ -652,14 +652,12 @@ DECODER_REMAT: tuple[RematPolicy | None, ...] = (
     REMAT_POLICIES['minimal_with_scan_and_conv'], REMAT_POLICIES['minimal_with_conv'],
     REMAT_POLICIES['minimal'], REMAT_POLICIES['save_dot_except_mlpwi'], REMAT_POLICIES['full'])
 """What a decoder recomputes in its backward pass when its step does not fit,
-weakest first; each rung is slower and holds less (docs/performance.md). On
-Qwen 3.5-0.8B at 8 x 3072 on an A100, 'minimal' cost 14.7% a token over none
-and kept 13.5 GiB of temporaries, 'save_dot_except_mlp' 18.4% and 6.4 GiB,
-none 59 GiB; 'all_but_recurrence_memory' recomputes a delta rule's memory,
-as fla's backward always does, and log-linear attention's level reads a level
-at a time (on an A100 one call's peak 2,734 MB against 1,723, 6.3% slower,
-REC-15770-loglinear-levels-a100-e1676ffa), the one recurrence rung, so a
-model with either takes it where its step does not fit unrecomputed;
+weakest first; each rung is slower and holds less (docs/performance.md).
+'all_but_recurrence_memory' recomputes a delta rule's memory, as fla's
+backward always does, and log-linear attention's level reads a level at a
+time (a call's peak a level's reads, for each level's formed twice), the one
+recurrence rung, so a model with either takes it where its step does not fit
+unrecomputed;
 'minimal_with_delta_proj_scan_and_conv' keeps
 a gated delta net's projections' outputs beside the next rung's saves, so a
 step that fits with them recomputes no GEMM of those layers, where the next
