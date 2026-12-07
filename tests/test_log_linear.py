@@ -101,7 +101,12 @@ def test_key_heads_serve_their_own_value_heads_packed():
                          length=LENGTH, seeds=SEEDS[True], conditioning=WEIGHED_SEEDS)
 
 
-def _tokens(length: int, where, values):
-    """A bf16 operand `[1, length, 1, 1]`, zero but at the tokens `where`, which take `values`."""
-    return jnp.zeros((1, length, 1, 1), jnp.bfloat16).at[0, jnp.asarray(where)].set(
-        jnp.asarray(values).reshape(-1, 1, 1))
+def test_the_bf16_fast_levels_are_as_exact_as_fla():
+    """A bf16 call under the fast forms, which takes fla's chunked arithmetic for its levels above a 64-token
+    block (`log_linear._fla_levels`), on par from float64 with recorded fla-core's own `chunk_log_linear_attn`
+    (`log_linear_sites`' 'fast levels/one sequence', check 1), its output and every operand's gradient, the
+    truth fla's naive form in float64: the default route of a bf16 call that packs no document, which no
+    check held (row 15787)."""
+    from log_linear_sites import the_fast_levels_are_as_exact_as_fla
+
+    the_fast_levels_are_as_exact_as_fla("fast levels/one sequence")
