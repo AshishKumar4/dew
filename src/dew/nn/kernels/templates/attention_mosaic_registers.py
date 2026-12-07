@@ -783,8 +783,9 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
         statistics = len(STATISTICS) * family.row_registers(block_q, jnp.float32)
         # A score hook's slopes held beside both products to its pullback (as the fused launch's below).
         slope_tiles = [(block_q, block_k // share, jnp.float32)] * slopes
+        dq_width = dq_strip_width(family, width // share, dtype)
         return resources.live_registers(family, carried, products + slope_tiles,
-                                        [(block_q, width // share, jnp.float32)]) + statistics
+                                        [(block_q, dq_width, jnp.float32)]) + statistics
     carried = [(block_k, width // config.columns, jnp.float32), (block_k, value_width // config.columns,
                                                                  jnp.float32)]
     if config.fused and not split:

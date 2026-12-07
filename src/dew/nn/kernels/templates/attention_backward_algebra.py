@@ -15,6 +15,20 @@ from dew.nn.kernels.templates.attention import REFERENCE_PRECISION
 from dew.nn.precision import float32_einsum
 
 
+def _softmax_weights(logits, peak, total, *, keys_first: bool = False,
+                     how: algebra.Recompute = algebra.PLAIN, accurate: bool = False,
+                     inverted: bool = False):
+    """Internal helper returning `(e, weights, over)` for `softmax_weights` and `softmax_cotangents`
+    without duplicating the per-query denominator reciprocal (row 15893)."""
+    def per_query(x):
+        return x[None, :] if keys_first else x[:, None]
+
+    e = gradient.below(logits, per_query(peak if accurate or inverted else gradient.safe_peak(peak)), how,
+                       safe=not accurate)
+    over = per_query(total if inverted else 1.0 / jnp.where(total == 0, 1.0, total))
+    return e, e * over, over
+
+
 def softmax_weights(logits, peak, total, *, keys_first: bool = False,
                     how: algebra.Recompute = algebra.PLAIN, accurate: bool = False,
                     inverted: bool = False):
@@ -23,13 +37,9 @@ def softmax_weights(logits, peak, total, *, keys_first: bool = False,
     flight (`attention_mosaic_fused._overlapped_fused_step`, row 5272). When `inverted` is True, `peak` is
     already sanitized (`gradient.safe_peak` in the fast form) and `total` is already `1 / where(total == 0,
     1, total)`, hoisted out of query-walked inner loops."""
-    def per_query(x):
-        return x[None, :] if keys_first else x[:, None]
-
-    e = gradient.below(logits, per_query(peak if accurate or inverted else gradient.safe_peak(peak)), how,
-                       safe=not accurate)
-    over = per_query(total if inverted else 1.0 / jnp.where(total == 0, 1.0, total))
-    return e, e * over
+    e, weights, _ = _softmax_weights(logits, peak, total, keys_first=keys_first, how=how,
+                                     accurate=accurate, inverted=inverted)
+    return e, weights
 
 
 def softmax_from_weights(weights, products, anchor, delta, seen=None, at_anchor=None, *,
@@ -65,11 +75,10 @@ def softmax_cotangents(logits, products, peak, total, anchor, delta, keep=None, 
     def per_query(x):
         return x[None, :] if keys_first else x[:, None]
 
-    e, weights = softmax_weights(logits, peak, total, keys_first=keys_first, how=how, accurate=accurate,
-                                 inverted=inverted)
+    e, weights, over = _softmax_weights(logits, peak, total, keys_first=keys_first, how=how,
+                                        accurate=accurate, inverted=inverted)
     if not accurate and keep is None and at_anchor is None:
         return e, weights, softmax_from_weights(weights, products, anchor, delta, seen, keys_first=keys_first)
-    over = per_query(total if inverted else 1.0 / jnp.where(total == 0, 1.0, total))
     # The dropped products rounded once before any centre reads them (`gradient.dropped_products`), as the
     # mainloop's dropout centre takes them: where kept products agree its D is exactly their product.
     dropped = gradient.dropped_products(products, keep)

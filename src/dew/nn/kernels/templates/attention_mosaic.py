@@ -1889,8 +1889,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # launch's alone, queries first over keys each its own, its consumers' dQ summed (`dq_summed`): no
         # other walk of its family is written for them (a shared key block's, `_coop_launch`, loads by one).
         if (family is not None and config.consumers > family.consumers
-                and not (config.queries_first and not config.shared_keys
-                         and dq_summed(family, config.consumers))):
+                and not (config.queries_first
+                         and (dq_summed(family, config.consumers)
+                              or (config.shared_keys and config.consumers <= family.shared_consumers)))):
             return False
         # Deterministic mode takes no one launch: its programs add into dQ (and grouped dK and dV) across
         # programs, whose fixed order would wait on programs an ordinary launch need not hold resident
@@ -2018,12 +2019,39 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         dkv = ({"dkv_family": fed[0].name, "dkv_consumers": min(fed[0].consumers, BACKWARD_CONSUMERS)}
                if fed else {})
         for stages in (2, 1):
+            shared = self._shared_launch(ba, target, family, stages=stages)
+            extra = [self._shared_launch(ba, target, family, stages=1)] if stages == 2 else []
+            extra = [c for c in extra if c is not None and (
+                shared is None or c.block_q * c.block_k > shared.block_q * shared.block_k)]
             found = [self._deepened(ba, config, target) for config in (
                 self._one_launch(ba, target, family, fed, dkv, stages=stages),
+                shared, *extra,
                 self._two_launches(ba, target, family, dkv, stages=stages)) if config is not None]
             if found:
                 return found + [held for held in (self._shallower(ba, c, target) for c in found) if held]
         return []
+
+    def _shared_launch(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, family: mosaic.Family,
+                       *, stages: int) -> BackwardTiles | None:
+        """A shared-keys one-launch schedule on a register-operand family whose consumers share keys
+        (`Family.shared_consumers`), trying `rows` at the role's rows and `fewer_rows`; None elsewhere."""
+        if not (family.operands_in_registers and family.shared_consumers > family.consumers):
+            return None
+        query, key = ba.arguments["query"], ba.arguments["key"]
+
+        def fits(config: BackwardTiles) -> bool:
+            return self._staged_helps(ba, config, target) and self.takes(ba, config, target)
+
+        def sharing(rows: int, walked: int, _consumers: int) -> BackwardTiles:
+            return BackwardTiles(walked, rows, stages, family.shared_consumers, fused=True,
+                                 family=family.name, shared_keys=True)
+
+        derive = functools.partial(_derived, least_held=_role_rows)
+        for rows in (None, *fewer_rows(family)):
+            if config := derive(family, query.dtype, key.shape[1], query.shape[1], sharing, fits,
+                                overlapped=False, rows=rows, walks=_query_walk(rows)):
+                return config
+        return None
 
     def _shallower(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                    target: targets.GpuTarget) -> BackwardTiles | None:
@@ -2324,8 +2352,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                        rounded=self.rounded,
                                        anchored=uses_anchor_key(family, ba.arguments["drop"] is not None),
                                        target=target, keys=bounding_keys(self.form, self.keys)).allocations
-            launches = [(family, config, allocs, config.shared_keys or fused_reduces(family, reduced),
-                         False, True, ())]
+            reduces = (fused_reduces(family, reduced) if not config.shared_keys or family.operands_in_registers
+                       else True)
+            launches = [(family, config, allocs, reduces, False, True, ())]
         elif self.query_only:
             launches = []
         else:
