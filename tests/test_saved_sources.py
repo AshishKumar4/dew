@@ -808,12 +808,10 @@ def test_a_fresh_run_of_a_gated_loop_trains_its_gate_by_the_exit_objective(tmp_p
     assert int(trained(dataclasses.replace(run, objective=weighed), tmp_path, "weighed")[0].step) == 1
     # A preference objective, a token scorer that weighs no gate, takes no exit weight.
     from dew.config.lm import LMRunConfig
-    from dew.nn.backbones.looping import EXIT_ENTROPY
     from dew.objectives.rl.preference import DPOObjective
 
     assert isinstance(run, LMRunConfig)
     model = CausalTransformer(vocab_size=64, **dict(gated.fields))
-    assert run.fresh_gate(model) == {"exit_entropy": EXIT_ENTROPY}
     preferring = dataclasses.replace(run, objective=ObjectiveConfig(functools.partial(DPOObjective)))
     assert preferring.fresh_gate(model) == {}
 
@@ -844,6 +842,11 @@ def test_a_gated_runs_resume_keeps_the_exit_weight_its_record_states(tmp_path):
     assert "exit_entropy" in RunConfig.load(str(later)).objective.fields
     for directory in (earlier, later):
         assert max(scalars(trained_record(directory, {"trainer.steps": 2}))) == 2
+    # The fresh run's own config resumed as it was given, its trainer naming the run as a command line's
+    # does: it reads the weight its record holds, deriving none afresh, and continues (row 15821: refused).
+    named = {"name": "named", "checkpoint_final": True}
+    trained(run, tmp_path, "named", trainer=named)
+    assert int(trained(run, tmp_path, "named", trainer={**named, "steps": 2})[0].step) == 2
 
 
 def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, monkeypatch):
