@@ -407,7 +407,7 @@ def intra_own(q, k, prefix, beta, taken, call: Call, *, scale: float, products: 
     staging, landing = _own_staged(call, keys, products=products, reads=reading, anchors=anchors)
     inputs = (q, k, *((reads,) if reading else ()), *prefix, beta, taken)
     out_type = tuple(forms[name].shape(call.heads * algebra.SUB) for name in products)
-    return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=blocks, stages=(1, 2),
                          live=chunk_liveness(len(inputs) - 1), steps=steps, model=model,
                          held=_own_held(call, keys, len(products), anchors),
@@ -800,7 +800,7 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
     terms = 2 * 2 * 3 * chunk * algebra.SUB * width
     inputs = (q, k, *((reads,) if reading else ()), *prefix, beta,
               *(algebra.own_bands(d, chunk=chunk) for d in (d_scores, d_system)), taken)
-    return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=tiles, stages=(1, 2),
                          live=chunk_liveness(len(inputs) - 1), steps=steps, model=terms,
                          held=_key_own_held(call, keys, reads=reading), staging=staging, landing=landing,

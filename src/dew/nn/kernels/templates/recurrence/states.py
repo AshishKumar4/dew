@@ -405,7 +405,7 @@ def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Opera
     grid = {'sequences': sequences, 'heads': call.heads, 'blocks': value_width // walked_width}
     if walk_call.width != width:
         grid['key_blocks'] = width // walk_call.width
-    return launch_kernel(program, call, out_type=out_type, grid=tuple(grid.values()),
+    return launch_kernel(program, call, rows=0, out_type=out_type, grid=tuple(grid.values()),
                          grid_names=tuple(grid), blocks=blocks, stages=tiles.stages,
                          ringed=True,
                          live=sequence_live(walks),

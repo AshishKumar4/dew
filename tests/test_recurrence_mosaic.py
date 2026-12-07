@@ -535,6 +535,77 @@ def test_a_ranged_calls_inverse_states_the_fp32_parts_its_merges_issue():
     assert set(ratios.values()) <= {0.0, 1.0}, ratios
 
 
+TOKEN_LED = ("states", "output", "solved", "weighted", "query_key", "keys_back", "reverse", "local_back",
+             "scores_back", "prefix", "intra", "key_scores_back", "key_memory_back", "key_values_back",
+             "key_pairs_back")
+"""The template's launches whose leading outputs a call's tokens lead (`mainloop.Rows`), by their names past
+`recurrence_`: a step's remat keeper reads their rows through them (`dew.training.keeping`)."""
+
+
+def _a_training_call(per_key: bool):
+    """A bf16 gated delta rule's forward and gradient on an H100's template (`mosaic_rule`, the fast
+    backward), two rows of 256 tokens over four value heads of two key heads, 128 wide, its decay a head's or
+    (`per_key`) a key dimension's; each operand named the step's microbatch rows (`keeping.MICROBATCH_ROWS`),
+    as a step's batch is: its traced program and its tokens."""
+    from jax import ad_checkpoint
+
+    from dew.training.keeping import MICROBATCH_ROWS
+
+    rows, length, key_heads, value_heads, width = 2, 256, 2, 4, 128
+    decays = (rows, length, value_heads, width) if per_key else (rows, length, value_heads)
+    operands = [jax.ShapeDtypeStruct((rows, length, key_heads, width), jnp.bfloat16)] * 2 + [
+        jax.ShapeDtypeStruct((rows, length, value_heads, width), jnp.bfloat16),
+        jax.ShapeDtypeStruct(decays, jnp.float32),
+        jax.ShapeDtypeStruct((rows, length, value_heads), jnp.bfloat16)]
+
+    def trained(*given):
+        batch = [ad_checkpoint.checkpoint_name(each, MICROBATCH_ROWS) for each in given]
+        out, pull = jax.vjp(lambda *taken: mosaic_rule(*taken, tiles=NARROW, bound=1.0)[0], *batch)
+        return out, pull(out)
+
+    with generation.assumed("sm90"):
+        return jax.make_jaxpr(trained)(*operands).jaxpr, rows * length
+
+
+@pytest.mark.parametrize("per_key", [False, True], ids=["decay a head", "decay a key dimension"])
+def test_a_training_calls_launches_state_their_outputs_rows_as_their_tokens(per_key):
+    """A bf16 gated delta rule's forward and gradient on an H100's template (traced, compile only), its decay
+    a head's or a key dimension's: every launch of `TOKEN_LED` it makes states its first output's leading
+    dimension as its token operand's leading axis (`outputs.OUTPUT_DIMS`, `mainloop.Rows`, `launch_kernel`'s
+    `rows`), that operand one its call's tokens lay (`[rows * length, ...]`), and so a step's remat keeper
+    offers the residual the rule names, its memory (`keeping.named_saves`, `Residual.DELTA_MEMORY`): its
+    rows followed through every launch that makes it (row 15861: they stated none, the name never offered;
+    the per-key decay's prefix, whose limbs the memory holds, stated none until its review)."""
+    import json
+
+    from jax._src.pallas.mpmd import mpmd_map_p
+    from reference_error import equations
+
+    from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
+    from dew.nn.residuals import Residual
+    from dew.training.keeping import named_saves
+
+    traced, tokens = _a_training_call(per_key)
+    reached, unstated = set(), []
+    for eqn in equations(traced):
+        name = str(eqn.params.get("name", "")) if eqn.primitive is mpmd_map_p else ""
+        launch = next((led for led in TOKEN_LED if name.startswith(f"recurrence_{led}")), None)
+        if launch is None:
+            continue
+        reached.add(launch)
+        declared = json.loads((eqn.ctx.xla_metadata or {}).get(OUTPUT_DIMS, "[]"))
+        leading = declared[0][0] if declared and declared[0] else None
+        if not (leading and leading[0][1] == 0 and eqn.invars[leading[0][0]].aval.shape[0] % tokens == 0):
+            unstated.append((name, declared))
+    # Each route's own launches: a decay a key dimension's its prefix, its sub-chunks' pairs and system
+    # (`intra`) and its keyed backward (`key_backward`), a head's its solve and query-key backward.
+    expected = ({"prefix", "intra", "states", "output", "key_memory_back"} if per_key else
+                {"states", "output", "solved", "query_key", "reverse"})
+    assert expected <= reached, reached
+    assert not unstated, unstated
+    assert Residual.DELTA_MEMORY in named_saves(traced, 0.5), named_saves(traced, 0.5)
+
+
 def test_each_launch_lowers_once_however_many_layers_call_it():
     """Two layers' bf16 gated delta rules of one shape, their forward and gradient, lowered for the GPU the
     test runs on, or off one an H100: each of the template's distinct launches is one Mosaic GPU call in the

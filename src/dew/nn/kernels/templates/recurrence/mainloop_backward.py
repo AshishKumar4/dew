@@ -26,6 +26,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
     Held,
     Operand,
+    Rows,
     Tiles,
     Walked,
     block_stored,
@@ -639,7 +640,7 @@ def _local_back(q, k, do, hi, lo, taken, call: Call, *, scale: float, dh=None, v
     grid = {'chunks': call.chunks, 'heads': call.heads}
     if slab < value_width:
         grid['values'] = value_width // slab
-    launched = launch_kernel(program, call, out_type=out_type, grid=tuple(grid.values()),
+    launched = launch_kernel(program, call, rows=0, out_type=out_type, grid=tuple(grid.values()),
                              grid_names=tuple(grid), blocks=tiles, stages=1, live=chunk_liveness(7),
                              steps=1, model=model, held=_local_back_held(call, vb), staging=staged,
                              landing=lands, persistent=True)(*inputs)
@@ -928,7 +929,7 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
     final_landing, after = final_memory_landing(call, bv)
     # A sequence and head's value blocks adjacent in the launch's order, reading its keys while L2 holds them
     # (`states._states_launched`).
-    return launch_kernel(program, call, out_type=out_type, grid=(sequences, call.heads,
+    return launch_kernel(program, call, rows=0, out_type=out_type, grid=(sequences, call.heads,
                                                                  value_width // walked_width),
                          # Two deep where the block holds both, else one: fp32's two parts and 256-wide keys
                          # took 237920 and 282848 bytes, past an H100's 232448 (fp32-plan-sm90, cdcd620ef).
@@ -1440,10 +1441,10 @@ def _query_key_outputs(call: Call, vq: int, summed: jnp.dtype) -> tuple:
     `_query_key_summed`'s)."""
     width, held = call.width, call.held
     splits = call.value_width // vq
-    keyed_out = jax.ShapeDtypeStruct((call.rows, splits * call.heads // call.group * width), summed)
+    keyed_out = Rows(call.rows, splits * call.heads // call.group * width, jnp.dtype(summed))
     terms = jax.ShapeDtypeStruct((splits * width // call.block, call.heads, call.rows), jnp.float32)
     weights = (dataclasses.replace(held, rows=call.rows).shape(call.heads * width) if splits == 1
-               else jax.ShapeDtypeStruct((call.rows, splits * call.heads * width), jnp.float32))
+               else Rows(call.rows, splits * call.heads * width, jnp.dtype(jnp.float32)))
     # The decay's terms where a gradient reaches it (`Call.decayed`).
     decayed = (terms, terms, jax.ShapeDtypeStruct((splits * width // call.block, call.heads,
                                                    call.chunks * call.block), jnp.float32))
@@ -1551,7 +1552,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, hi, lo, taken, beta, call: Ca
     # B200's CTA (44.3k cycles for three tiles against a persistent one's 11.6k a tile).
     # Two deep (30B's A100 560 -> 516 us), a tile's walk past no steps, a persistent ring's the next tile's.
     dq, dk, *rest = launch_kernel(
-        program, call, out_type=_query_key_outputs(call, vq, summed), stages=(1, min(2, call.group)),
+        program, call, rows=0, out_type=_query_key_outputs(call, vq, summed), stages=(1, min(2, call.group)),
         grid=(splits, width // call.block, call.chunks, call.heads // group),
         live=chunk_liveness(10 if ds is not None else 9),
         grid_names=("values", "blocks", "chunks", "heads"), blocks=tiles, once=once or None, steps=call.group,
@@ -1852,7 +1853,7 @@ def _scores_back(q, k, corrected, do, hi, lo, taken, beta, call: Call, *, scale:
     # The scores' gradient, scores and pairs' sums a block of pairs each up to the diagonal, each value
     # head's: the model's.
     model = pair * pair * blocks * (blocks + 1) * (value_width + (width + pair) * call.decayed)
-    ds, *decay = launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    ds, *decay = launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                                grid_names=("chunks", "heads"), blocks=tiles, stages=1, live=chunk_liveness(8),
                                steps=1, model=model, held=_scores_back_held(call, grads),
                                staging=summing_staging(call) if call.decayed else (),
@@ -1942,7 +1943,7 @@ def _system_back(a, k, v, dw, du, hi, lo, beta, taken, call: Call):
             product_fragments(call, (held, chunk, chunk), (held, chunk, chunk), rhs_transposed=True,
                               lhs_staged=True),
             product_fragments(call, (held, chunk, chunk), (held, chunk, chunk), rhs_staged=True))))
-    return launch_kernel(program, call, out_type=held.shape(call.heads * chunk),
+    return launch_kernel(program, call, rows=1, out_type=held.shape(call.heads * chunk),
                          grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=tiles, stages=1, live=chunk_liveness(10),
                          steps=1, model=model,
@@ -2002,7 +2003,7 @@ def _values_back(a, v, du, beta, taken, call: Call):
         # The inverse read transposed against a value block's gradient ('inverse_t',
         # `algebra.values_gradient`).
         + product_fragments(call, (held, chunk, chunk), (held, chunk, vb)),))
-    return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    return launch_kernel(program, call, rows=1, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=tiles, stages=1, live=chunk_liveness(4),
                          steps=1, model=model,
                          held=held_tiles, staging=staging_tiles(held, (chunk, vb)),
@@ -2118,7 +2119,7 @@ def _keys_back(a, k, dw, dl, hi, lo, beta, taken, call: Call, reads=None):
                      + held_tile(Operand(call.rows, 1, jnp.dtype(jnp.bfloat16)), chunk, chunk)
                      + [f32(chunk, chunk)] * 4 + masks(chunk, chunk) + [rows] * 2)
         held_tiles = Held(phases=(first_fp32, pair_fp32) if call.decayed else (first_fp32,))
-    return launch_kernel(program, call, out_type=out_type, grid=(blocks, call.chunks, call.heads),
+    return launch_kernel(program, call, rows=1, out_type=out_type, grid=(blocks, call.chunks, call.heads),
                          grid_names=("blocks", "chunks", "heads"), blocks=tiles, stages=1,
                          live=chunk_liveness(7),
                          steps=1, model=model, held=held_tiles,

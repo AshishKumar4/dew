@@ -17,6 +17,7 @@ from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
     Held,
+    Rows,
     Tiles,
     addressed,
     building,
@@ -395,7 +396,7 @@ def _output_types(call: Call, bv: int, out_dtype, normed: Normed | None) -> tupl
     """`output_launch`'s outputs' types and its stores' landing tiles: the output `[R, HV * Dv]` in
     `out_dtype`, landed a block of `Call.pair` rows and a value block at a time, and an emitting epilogue's
     rows' totals `[HV, R]` fp32 (`Normed.emits`), landed a block of rows at a time."""
-    out_type = jax.ShapeDtypeStruct((call.rows, call.heads * call.value_width), out_dtype)
+    out_type = Rows(call.rows, call.heads * call.value_width, jnp.dtype(out_dtype))
     landing = {"out": ((call.pair, bv), out_dtype)}
     if normed is None or not normed.emits:
         return out_type, landing
@@ -538,7 +539,7 @@ def output_launch(q, k, h, corrected, prefix: tuple, taken, beta, call: Call, ti
     # launch for the function its program is defined in, here `output_launch`).
     inputs = (q, k if scores is None else scores, h, corrected, *prefixes, taken)
     # The memories charged as it streams them (`Call.entered`): a limbed call's leading limb alone.
-    return launch_kernel(program, call, out_type=out_type, grid=(call.chunks, call.heads),
+    return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                          name="recurrence_output", grid_names=("chunks", "heads"), blocks=streamed, stages=1,
                          live=chunk_liveness(len(inputs) - 1), steps=steps, model=model,
                          held=_output_held(call, bv, swizzle, normed=normed), staging=staging,

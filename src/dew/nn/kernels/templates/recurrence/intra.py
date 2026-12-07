@@ -267,7 +267,7 @@ def _prefix(g, taken, call: Call):
     # doubling's five.
     held = (Held(phases=([f32(rows_a_step, keys)], [f32(algebra.SUB, keys)] * 3)) if running
             else Held(phases=([f32(chunk, keys)] * 5,)))
-    return launch_kernel(program, call, out_type=(gates.shape(call.heads * width),) * limbs,
+    return launch_kernel(program, call, rows=0, out_type=(gates.shape(call.heads * width),) * limbs,
                          grid=(call.chunks, call.heads, width // keys),
                          grid_names=("chunks", "heads", "blocks"), blocks=blocks, stages=1,
                          live=chunk_liveness(1), steps=steps, model=chunk * keys, held=held,
@@ -449,7 +449,8 @@ def _sub_chunk_walk(q, k, prefix, beta, taken, own: tuple, call: Call, *, scale:
     out_forms = [dataclasses.replace(call.held, rows=call.rows)] * outputs
     staging, landing = _sub_chunk_staged(call, keys, products=products)
     inputs = (q, k, *((reads,) if reading else ()), *prefix, beta, taken, *own)
-    return launch_kernel(program, call, out_type=tuple(form.shape(call.heads * chunk) for form in out_forms),
+    return launch_kernel(program, call, rows=0,
+                         out_type=tuple(form.shape(call.heads * chunk) for form in out_forms),
                          grid=(call.chunks, call.heads), grid_names=("chunks", "heads"), blocks=blocks,
                          stages=(1, 2), live=chunk_liveness(len(prefix) + 3 + reading), steps=steps,
                          model=_sub_chunk_flops(call, keys, outputs),
