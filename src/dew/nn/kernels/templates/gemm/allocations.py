@@ -191,7 +191,8 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     into = dtype if converted else rhs_dtype if own_rows else jnp.bfloat16
     decoded = ([plgpu.SMEM((tiles.warpgroups, family.in_flight + 1, tiles.share, block_k), into)] if own_rows
                else [] if not (is_packed or converted) or packed_rows
-               else [plgpu.SMEM((family.in_flight + 2, block_n, block_k), into)]
+               else [plgpu.SMEM((family.in_flight + 2, block_n, block_k), into),
+                     plgpu.CtaBarrier(num_arrivals=tiles.warpgroups)]
                if shared else [plgpu.SMEM((tiles.warpgroups, family.in_flight + 1, block_n, block_k), into)])
     count = (2 if paired or joined else 1) if products is None else products
     return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
