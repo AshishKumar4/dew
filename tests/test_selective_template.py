@@ -61,11 +61,12 @@ INTERPRETED = interprets()
 a GPU tier part's prepare states it as the node's GPU runs it (`generation_support.interprets`)."""
 
 
-SHAPES = {"interpreted": (1, 70, 256, 16), "planned": (1, 512, 128, 16),
+SHAPES = {"interpreted": (1, 70, 256, 16), "planned": (1, 512, 128, 4),
           "falcon-mamba-7b": (2, 2048, 8192, 16)}
 """Each case's rows, tokens, channels and states: a ragged chunk over two channel blocks, a channel block of
-512 tokens whose backward blocks the tuner's token counts set apart (`PLANNED_VARIANTS`), and Falcon Mamba
-7B's widths."""
+512 tokens whose backward blocks the tuner's token counts set apart (`PLANNED_VARIANTS`) at four states, the
+fewest whose rows the forward's bulk copies take whole (a variant's tiles set which thread and block take a
+token, never a state), and Falcon Mamba 7B's widths."""
 
 
 ATOMIC = "the selective scan's B and C gradients sum by atomic adds (4448)"
