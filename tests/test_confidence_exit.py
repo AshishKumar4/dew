@@ -23,8 +23,8 @@ from test_decision_packing import LABELS, PACKED, SEVERITY, SPECIALS, TEAM, TOKE
 from dew.decision import Calibration, Choice, ConfidenceExit, Decide, DecisionObjective, Temperatures
 from dew.decision.head import JointSchemaHead, LabelReadout
 from dew.decision.inputs import DecisionInputs
-from dew.decision.layout import SegmentLayout
-from dew.decision.task import PassTokens
+from dew.decision.layout import Encoded, SegmentLayout
+from dew.decision.task import PassShape, PassTokens
 from dew.inference.scoring import ScoringServer
 from dew.interop.hf_decoders import translate_config
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -449,6 +449,23 @@ def test_every_row_a_confidence_exit_stops_clears_its_served_threshold():
             stops, served = _sure(asked, rows, inputs, logits, float(distinct[widest:widest + 2].mean()))
             assert stops == served, draw
     assert stopped, "some row stops"
+
+
+def test_a_servers_passes_alike_in_windows_and_length_are_counted_together():
+    """A server's metrics name a pass shape by its windows and their length (`PassTokens.metrics`): passes
+    alike in those, whatever question and option slots each collated (an image pass's own, `_seen_pass`),
+    count their passes, their tokens and their later passes' windows together, none overwriting another's
+    (row 15802's review)."""
+    row = Encoded(tokens=(1, 2, 3), questions=(), positions=None, slots=None, state_tokens=3, state_kept=3)
+    counted = PassTokens()
+    for options, widths in ((2, [1, 0]), (4, [1, 1])):
+        shape = PassShape(length=4, rows=1, questions=1, options=options)
+        counted.add(shape, 1, [row])
+        counted.looped(shape, np.asarray(widths))
+    named = "served/passes/1x4"
+    assert counted.metrics() == {"served/real_token_share": 6 / 8, f"{named}/real_token_share": 6 / 8,
+                                 f"{named}/passes": 2.0, f"{named}/loop_width/0": 1.0,
+                                 f"{named}/loop_width/1": 3.0}
 
 
 @attending("xla")
