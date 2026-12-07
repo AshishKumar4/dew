@@ -112,35 +112,31 @@ def test_the_bf16_fast_levels_are_as_exact_as_fla():
     the_fast_levels_are_as_exact_as_fla("fast levels/one sequence")
 
 
-def test_a_rung_recomputing_the_levels_holds_fewer_temporaries_in_a_calls_backward():
-    """A bf16 call's training step under the fast forms (its levels above a 64-token block fla's chunked
-    arithmetic, `log_linear._levels_above`), compiled for a compile-only A100: under a rung recomputing the
-    levels (`residuals.recomputing`, 'log_linear_levels'), each level's read a region its backward forms
-    again, it holds fewer temporaries than kept, where its backward held every level's reads at once (row
-    15770: 3.01 GB against 1.92 at log-linear-mamba2's widths, 2,734 MB against 1,723 run). XLA's CPU
-    compile holds the two alike, so the A100's compile is the one judged."""
+def test_a_rung_recomputing_the_levels_keeps_none_of_their_reads_for_the_backward():
+    """A bf16 call under the fast forms (its levels above a 64-token block fla's chunked arithmetic,
+    `log_linear._levels_above`) keeps its levels' reads for its backward, each named
+    (`Residual.LOG_LINEAR_LEVELS`), and under a rung recomputing the levels (`residuals.recomputing`) keeps
+    none: each level's read a region its backward forms again, so one call's backward holds a level's reads
+    at a time where it held every level's (row 15770: compiled for an A100 at log-linear-mamba2's widths,
+    3.01 GB against 1.92; run, 2,734 MB against 1,723 at 6.3% more time)."""
     import dataclasses
+
+    from jax._src.ad_checkpoint import saved_residuals
 
     from dew.nn.kernels import generation
     from dew.nn.residuals import Residual, recomputing
-    from dew.training.ahead import compile_programs
 
-    rows, length, heads, key_width, value_width = 1, 1024, 8, 128, 64
-    shapes = (jax.ShapeDtypeStruct((rows, length, 1, key_width), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((rows, length, heads, value_width), jnp.bfloat16),
+    rows, length, heads, width = 1, 256, 2, 64
+    shapes = (jax.ShapeDtypeStruct((rows, length, 1, width), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((rows, length, heads, width), jnp.bfloat16),
         jax.ShapeDtypeStruct((rows, length, heads), jnp.float32),
-        jax.ShapeDtypeStruct((rows, length, heads, levels(length)), jnp.bfloat16),
-        jax.ShapeDtypeStruct((rows, length, heads, value_width), jnp.bfloat16))
+        jax.ShapeDtypeStruct((rows, length, heads, levels(length)), jnp.bfloat16))
 
-    def step(q, k, v, g, scales, do):
-        _, pull = jax.vjp(functools.partial(log_linear_attention, scale=1.0), q, k, v, g, scales)
-        return pull(do)
-
-    def temporaries(names) -> int:
+    def named_saved(names) -> list:
         with recomputing(names), generation.run_precision(
                 dataclasses.replace(generation.numerics(), forms="fast")):
-            built = compile_programs({"step": (step, shapes)}, "sm80", memory_only=True)
-        return built.programs["step"].memory.temp
+            saved = saved_residuals(functools.partial(log_linear_attention, scale=1.0), *shapes)
+        return [aval for aval, why in saved if Residual.LOG_LINEAR_LEVELS in str(why)]
 
-    kept, recomputed = temporaries(None), temporaries((Residual.LOG_LINEAR_LEVELS,))
-    assert recomputed < kept, (kept, recomputed)
+    kept, recomputed = named_saved(None), named_saved((Residual.LOG_LINEAR_LEVELS,))
+    assert kept and not recomputed, (kept, recomputed)
