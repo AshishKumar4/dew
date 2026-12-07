@@ -188,53 +188,56 @@ def test_a_step_whose_launch_spills_is_compiled_ahead_at_its_next_config(tmp_pat
     assert first["missed"][0] not in [refusal["config"] for refusal in again["planned"]["refused"]]
 
 
+def recurrent_ahead(kind: str) -> dict:
+    """A one-layer decoder of Qwen3.5-4B's gated delta net compiled ahead for a compile-only GPU of the
+    generation or the kind `kind` names (`compile_only_gpus`), in a fresh process (`RECURRENT_AHEAD`): each
+    program it lowered by name, each Mosaic GPU kernel lowered afresh by its module's text, the kind its
+    device reported, whether each launch it certified read its verdict back from the store
+    (`report.certifications`' `stored`), and each config it refused."""
+    import hashlib
+
+    from jax._src.pallas.mosaic_gpu import lowering as pallas_lowering
+    from token_support import token_rows
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+    from dew.objectives.lm import LMObjective
+    from dew.training import MeshSpec, Trainer
+    from dew.training.ahead import compile_ahead
+
+    events, modules = [], []
+    jax.monitoring.register_event_duration_secs_listener(
+        lambda event, seconds, *, fun_name=None, **_: events.append(fun_name)
+        if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" else None)
+    afresh = pallas_lowering.lower_unpipelined_jaxpr_to_module
+
+    def lowered_afresh(*args, **kwargs):
+        lowered = afresh(*args, **kwargs)
+        modules.append(hashlib.sha256(str(lowered.module).encode()).hexdigest())
+        return lowered
+
+    pallas_lowering.lower_unpipelined_jaxpr_to_module = lowered_afresh
+    # Qwen3.5-4B's linear attention: 16 key heads and 32 value heads, each 128 wide, over a row of 4,096
+    # tokens (a row of 12,288 certifies the same launches and steps the same config down, at more cost).
+    model = CausalTransformer(vocab_size=64, emb_features=512, num_layers=1, num_heads=4, head_dim=128,
+                              mlp_features=512, max_seq_len=4096, dtype="bfloat16",
+                              mixer=GatedDeltaNetMixer())
+    devices = compile_only_gpus(kind, 1, 80 * 2**30)
+    trainer = Trainer(LMObjective(model, 4096), optax.adam(1e-3), key=jax.random.key(0),
+                      mesh=MeshSpec().build(devices))
+    compile_ahead(trainer, token_rows(64, 1, 4097))
+    return {"events": events, "modules": modules, "kind": devices[0].device_kind,
+            "stored": [certification.stored for certification in report.certifications()],
+            "misses": [[miss.kernel, miss.op, repr(miss.config), miss.stepped] for miss in report.misses()]}
+
+
 RECURRENT_AHEAD = """
-import json
-import sys
-import jax
-import optax
-from token_support import token_rows
-from dew.nn.backbones.causal_transformer import CausalTransformer
-from dew.nn.kernels.generation import compile_only_gpus
-from dew.nn.kernels.templates import report
-from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
-from dew.objectives.lm import LMObjective
-from dew.training import MeshSpec, Trainer
-from dew.training.ahead import compile_ahead
-
-# Each program lowered, by name, and each Mosaic GPU kernel Pallas lowered afresh, by its module's text.
-import hashlib
-from jax._src.pallas.mosaic_gpu import lowering as pallas_lowering
-events, modules = [], []
-jax.monitoring.register_event_duration_secs_listener(
-    lambda event, seconds, *, fun_name=None, **_: events.append(fun_name)
-    if event == "/jax/core/compile/jaxpr_to_mlir_module_duration" else None)
-afresh = pallas_lowering.lower_unpipelined_jaxpr_to_module
-
-
-def lowered_afresh(*args, **kwargs):
-    lowered = afresh(*args, **kwargs)
-    modules.append(hashlib.sha256(str(lowered.module).encode()).hexdigest())
-    return lowered
-
-
-pallas_lowering.lower_unpipelined_jaxpr_to_module = lowered_afresh
-# Qwen3.5-4B's linear attention: 16 key heads and 32 value heads, each 128 wide, over a row of 12,288 tokens.
-model = CausalTransformer(vocab_size=64, emb_features=512, num_layers=1, num_heads=4, head_dim=128,
-                          mlp_features=512, max_seq_len=12288, dtype="bfloat16", mixer=GatedDeltaNetMixer())
-devices = compile_only_gpus(sys.argv[1], 1, 80 * 2**30)
-trainer = Trainer(LMObjective(model, 12288), optax.adam(1e-3), key=jax.random.key(0),
-                  mesh=MeshSpec().build(devices))
-compile_ahead(trainer, token_rows(64, 1, 12289))
-print(json.dumps({"events": events, "modules": modules, "kind": devices[0].device_kind,
-                  "stored": [certification.stored for certification in report.certifications()],
-                  "misses": [[miss.kernel, miss.op, repr(miss.config), miss.stepped]
-                             for miss in report.misses()]}))
+import json, sys
+from test_kernel_spills import recurrent_ahead
+print(json.dumps(recurrent_ahead(sys.argv[1])))
 """
-"""A one-layer decoder of Qwen3.5-4B's gated delta net compiled ahead for a compile-only GPU of the generation
-or the kind argv[1] names (`compile_only_gpus`): each program it lowered by name, each Mosaic GPU kernel
-lowered afresh by its module's text, the kind its device reported, and whether each launch it certified
-read its verdict back from the store (`report.certifications`' `stored`)."""
+"""`recurrent_ahead` in a process of its own, for the compile-only GPU argv[1] names."""
 
 
 @COMPILE_ONLY
