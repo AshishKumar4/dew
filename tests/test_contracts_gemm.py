@@ -1832,6 +1832,43 @@ def test_a_placed_upcast_a_product_reads_narrow_keeps_its_placement():
     np.testing.assert_array_equal(np.asarray(narrow), np.asarray(plain))
 
 
+def test_narrowing_reaches_every_body_xla_sees_and_leaves_a_kernels_as_written():
+    """A product of two bf16 values' upcasts within a jit, a checkpoint and a marked span reads them in bf16
+    once narrowed (`widening.narrowed_products`, by each body's own binders: row 15862), its sum float32;
+    within a Pallas kernel, whose body XLA never sees, it reads the float32 upcasts as written."""
+    from jax.experimental import pallas as pl
+    from jax.extend import core as jcore
+
+    from dew.nn import programs, widening
+    from dew.nn.derivative_kinds import Protected, marked_call_p
+    from dew.nn.derivatives import marked
+
+    def upcast_product(x, w):
+        return jax.lax.dot_general(x.astype(jnp.float32), w.astype(jnp.float32), (((1,), (0,)), ((), ())))
+
+    def kernel(x_ref, w_ref, out_ref):
+        out_ref[...] = upcast_product(x_ref[...], w_ref[...])
+
+    def program(x, w):
+        launched = pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct((8, 8), jnp.float32),
+                                  interpret=True)(x, w)
+        return (jax.jit(upcast_product)(x, w), jax.checkpoint(upcast_product)(x, w),
+                marked(Protected(), upcast_product)(x, w), launched)
+
+    operand = jnp.ones((8, 8), jnp.bfloat16)
+    narrowed = widening.narrowed_products(jax.make_jaxpr(program)(operand, operand).jaxpr)
+    calls = {jcore.primitives.jit_p: "jit", jcore.primitives.remat_p: "checkpoint", marked_call_p: "span"}
+    read = {}
+    for equation in narrowed.eqns:
+        call = "kernel" if programs.opaque(equation) else calls.get(equation.primitive)
+        for body in jcore.jaxprs_in_params(equation.params) if call else ():
+            read.setdefault(call, set()).update(
+                (*(str(atom.aval.dtype) for atom in inner.invars[:2]), str(inner.outvars[0].aval.dtype))
+                for inner in programs.equations(body) if inner.primitive is jax.lax.dot_general_p)
+    narrow, wide = ("bfloat16", "bfloat16", "float32"), ("float32", "float32", "float32")
+    assert read == {"jit": {narrow}, "checkpoint": {narrow}, "span": {narrow}, "kernel": {wide}}, read
+
+
 def test_an_fp8_codes_product_holds_every_order():
     """`gemm.fp8_codes_product` (FP8 codes' product through the template's converting launch on an A100,
     `linear_tangent`, row 8548): every order in its rows, each a draw cast to E4M3, against the codes'
