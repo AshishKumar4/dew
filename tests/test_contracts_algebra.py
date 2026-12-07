@@ -472,6 +472,41 @@ def test_a_bound_meanings_tangent_through_a_ref_keeps_every_output():
     np.testing.assert_array_equal(np.asarray(second), np.asarray(dx))
 
 
+def test_a_bound_meanings_tangent_through_an_ordered_callback_keeps_every_output():
+    """A meaning of two outputs bound by `derivatives.bind`, its second through a custom rule that saves its
+    direction on the host by one ordered callback and returns it by another, operands and results arrays
+    alone: that output's tangent is the direction, kept (`derivatives._reached` holds every output of a
+    tangent program with an effect), never a symbolic zero a walk over its values would read it as."""
+    from jax.experimental import io_callback
+
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    held = []
+
+    def saved(direction):
+        held.append(np.asarray(direction))
+        return np.zeros((), np.int32)
+
+    @jax.custom_jvp
+    def carried(x):
+        return x
+
+    @carried.defjvp
+    def _(primals, tangents):
+        (x,), (dx,) = primals, tangents
+        io_callback(saved, jax.ShapeDtypeStruct((), jnp.int32), dx, ordered=True)
+        return x, io_callback(lambda: held[-1], jax.ShapeDtypeStruct(dx.shape, dx.dtype), ordered=True)
+
+    def meaning(x):
+        return x * 1.0, carried(x)
+
+    bound = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=meaning), Realization(meaning))
+    x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
+    _, (first, second) = jax.jvp(bound, (x,), (dx,))
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(dx))
+    np.testing.assert_array_equal(np.asarray(second), np.asarray(dx))
+
+
 def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
     """A surrogate assembled over a generated module whose table lacks a declared case, or holds one no
     longer declared, is refused (a stale module), never run by one lookup as if current."""

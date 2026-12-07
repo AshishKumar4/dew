@@ -41,7 +41,7 @@ import numpy as np
 from jax._src import util as jax_util
 from jax._src.ad_checkpoint import name_p
 from jax.ad_checkpoint import checkpoint_name
-from jax.core import Tracer, eval_context, eval_jaxpr
+from jax.core import ShapedArray, Tracer, eval_context, eval_jaxpr
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero
 from jax.extend import core as jax_core
 
@@ -257,10 +257,13 @@ def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *
 def _reached(jaxpr: jax_core.Jaxpr, directions: int) -> list[bool]:
     """Whether each output of a tangent's `jaxpr` reads one of its last `directions` inputs (its
     directions) through its equations, each equation reached where any of its operands is: every output,
-    where the program anywhere holds a value no array is (a Ref a rule writes a direction into and later
-    reads back by its binder, a token), which values alone do not carry."""
-    if any(programs.computed(atom) and not isinstance(atom.aval, jax.core.ShapedArray)
-           for equation in programs.equations(jaxpr) for atom in (*equation.invars, *equation.outvars)):
+    where the program anywhere has an effect (an ordered callback a rule saves a direction to and reads it
+    back from, operands and results arrays alone) or holds a value no array is (a Ref a rule writes a
+    direction into and later reads back by its binder, a token), which values alone do not carry."""
+    if jaxpr.effects or any(
+            equation.effects or any(programs.computed(atom) and not isinstance(atom.aval, ShapedArray)
+                                    for atom in (*equation.invars, *equation.outvars))
+            for equation in programs.equations(jaxpr)):
         return [True] * len(jaxpr.outvars)
     seen = set(jaxpr.invars[len(jaxpr.invars) - directions:])
     for equation in jaxpr.eqns:
@@ -444,7 +447,18 @@ def bound_kind(statement: Statement, realization: Realization) -> Kind:
         return Surrogate()
     if isinstance(law, Reverse):
         return given or Surrogate()
+    if realization.pulled is not None:
+        return _stated_kind(statement, realization)
     return _tangent_kind(statement, realization)
+
+
+def _stated_kind(statement: Statement, realization: Realization) -> TangentKind:
+    """`bound_kind` of a stated reverse (`Realization.pulled` without a launch): its realization's kind's
+    classification alone, as a launch's rule's own spans are, so no reader takes its forward (its saved
+    values beside its value) or its reverse for the meaning or an operation the kind names
+    (`Protected.computes`)."""
+    stated = _tangent_kind(statement, realization)
+    return type(stated)() if isinstance(stated, (Protected, KernelGlue)) else stated
 
 
 def _launch_kind(statement: Statement, realization: Realization) -> KernelGlue:
@@ -516,12 +530,7 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     if (pulled := realization.pulled) is not None:
         if fixed or statement.meaning is None:
             raise ValueError(f"{statement.contract}: a stated reverse binds a meaning of its operands alone")
-        # Its spans its kind's classification alone, as a launch's rule's own are: no reader takes its
-        # forward, which returns its saved values beside its value, or its reverse for the meaning or an
-        # operation the kind names (`Protected.computes`).
-        stated = _tangent_kind(statement, realization)
-        return _stated(statement.meaning, realization, pulled,
-                       type(stated)() if isinstance(stated, (Protected, KernelGlue)) else stated)
+        return _stated(statement.meaning, realization, pulled, _stated_kind(statement, realization))
     scheduled = realization.schedule or (lambda *tangents: tangents)
     if isinstance(law, StraightThrough):
         return contracted("test_a_surrogate_holds_every_order")(surrogate(
