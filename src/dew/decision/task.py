@@ -1865,6 +1865,10 @@ class _Passes(NamedTuple):
     windows: int = 0
     real: int = 0
 
+    def joined(self, other: "_Passes") -> "_Passes":
+        """These passes and `other`'s, counted together."""
+        return _Passes(self.passes + other.passes, self.windows + other.windows, self.real + other.real)
+
 
 @dataclass
 class PassTokens:
@@ -1881,8 +1885,7 @@ class PassTokens:
     def add(self, shape: PassShape, windows: int, rows: Sequence[Encoded]) -> None:
         """Count a pass at `shape` over `rows`, computed in `windows` windows."""
         held = self.shapes.get(shape, _Passes())
-        self.shapes[shape] = _Passes(held.passes + 1, held.windows + windows,
-                                     held.real + sum(len(row.tokens) for row in rows))
+        self.shapes[shape] = held.joined(_Passes(1, windows, sum(len(row.tokens) for row in rows)))
 
     def looped(self, shape: PassShape, widths: np.ndarray) -> None:
         """Count a pass at `shape` whose loop stopped its rows (`ConfidenceExit`), each later pass by the
@@ -1894,20 +1897,28 @@ class PassTokens:
     def metrics(self) -> dict[str, float]:
         """`served/real_token_share`, of every pass's tokens the share its rows held, and each shape's
         under `served/passes/<rows>x<length>/` beside its passes, and where its loop stopped its rows, its
-        later passes by the windows each ran (`loop_width/<windows>`); none before a pass. Read from another
-        thread than the engine's that adds passes, it reads one moment's shapes (a copy taken at once)."""
+        later passes by the windows each ran (`loop_width/<windows>`); none before a pass. Shapes alike in
+        what names them, their windows and length, count together: an image pass's question and option slots
+        are its own collation's (`Decide._seen_pass`). Read from another thread than the engine's that adds
+        passes, it reads one moment's shapes (a copy taken at once)."""
         shapes, widths = dict(self.shapes), dict(self.widths)
-        computed = {shape: held.windows * shape.length for shape, held in shapes.items()}
+        passes: dict[tuple[int, int], _Passes] = {}
+        looped: dict[tuple[int, int], collections.Counter[int]] = {}
+        for shape, held in shapes.items():
+            passes[shape.rows, shape.length] = passes.get((shape.rows, shape.length), _Passes()).joined(held)
+        for shape, counted in widths.items():
+            looped.setdefault((shape.rows, shape.length), collections.Counter()).update(counted)
+        computed = {(rows, length): held.windows * length for (rows, length), held in passes.items()}
         if not sum(computed.values()):
             return {}
         shares = {}
-        for shape, held in shapes.items():
-            named = f"served/passes/{shape.rows}x{shape.length}"
-            shares.update({f"{named}/real_token_share": held.real / computed[shape],
+        for (rows, length), held in passes.items():
+            named = f"served/passes/{rows}x{length}"
+            shares.update({f"{named}/real_token_share": held.real / computed[rows, length],
                            f"{named}/passes": float(held.passes)})
             shares.update({f"{named}/loop_width/{width}": float(count)
-                           for width, count in sorted(widths.get(shape, {}).items())})
-        return {"served/real_token_share": sum(held.real for held in shapes.values())
+                           for width, count in sorted(looped.get((rows, length), {}).items())})
+        return {"served/real_token_share": sum(held.real for held in passes.values())
                 / sum(computed.values()), **shares}
 
 
