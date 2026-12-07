@@ -5,7 +5,7 @@ ratio's rule changed (`assert_fp8_below`), and what each site measured (`BELOW`)
 import functools
 
 import jax.numpy as jnp
-from check1_judge import _logged, _narrow, _with_mode
+from check1_judge import _logged, _narrow, _with_mode, stages_log
 from reference_error import (
     _arms_with,
     _drawn,
@@ -83,7 +83,7 @@ def assert_fp8_below(dew_fn, named_fn, draw, label: str, *, seeds: int, named: s
         BELOW.append({"leaf": held + name, "named": named, "seeds": len(against.mine), "ratio": ratio,
                       "interval": [low, high],
                       "reference_ratio": _pooled(parity.mine[:, index], parity.theirs[:, index])})
-    _logged(held, stage, _verdict(over, unresolved), _narrow(against), _mode_of(arms))
+    _logged(stages_log(), held, stage, _verdict(over, unresolved), _narrow(against), _mode_of(arms))
     if over:
         raise GateFailure(_with_mode(over + unresolved, _mode_of(arms)))
     if unresolved:
