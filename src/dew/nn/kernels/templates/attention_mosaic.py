@@ -78,7 +78,12 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     cheapest_category,
     ranks,
 )
-from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, dq_halves
+from dew.nn.kernels.templates.attention_mosaic_dkv import (
+    _dkv_allocations,
+    _dkv_sibling_scope,
+    _dkv_summed_allocations,
+    dq_halves,
+)
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
@@ -2204,14 +2209,14 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # FlashAttention 2's eight warps over a 128-key block (M-NA-9-a100: one consumer's 64-key program ran
         # 6.25% of the warps FlashAttention 2's did, 2.05 to 2.12 times its dQ adds; row 5272).
         if dq_summed(family, family.shared_consumers) and family.shared_consumers > family.consumers:
-            def paired(rows: int, walked: int, consumers: int) -> BackwardTiles:
-                del consumers  # the launch names its family's paired consumers
+            def paired(rows: int, walked: int, _consumers: int) -> BackwardTiles:
                 return BackwardTiles(walked, rows, stages, family.shared_consumers, fused=True,
                                      family=family.name)
 
-            if config := derive(family, query.dtype, key.shape[1], query.shape[1], paired, fits,
-                                overlapped=False):
-                return config
+            for rows in (None, *fewer_rows(family)):
+                if config := derive(family, query.dtype, key.shape[1], query.shape[1], paired, fits,
+                                    overlapped=False, rows=rows, walks=_query_walk(rows)):
+                    return config
         # Else keys first on the dQ launch's layout, its dK/dV on the fed one where there is one, the logits'
         # queries a stream of their own, then staged a step, then on the dQ launch's layout alone.
         for shared in [*({**dkv, "staged_logits": staged} for staged in (False, True) if dkv), {}]:
@@ -2319,27 +2324,30 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                        anchored=uses_anchor_key(family, ba.arguments["drop"] is not None),
                                        target=target, keys=bounding_keys(self.form, self.keys)).allocations
             launches = [(family, config, allocs, config.shared_keys or fused_reduces(family, reduced),
-                         False, True)]
+                         False, True, ())]
         elif self.query_only:
             launches = []
         else:
             dkv_stages = min(config.dkv.stages, padded_q // config.dkv.block_q)
+            summed = _dkv_summed_allocations(
+                dkv_family, config.dkv, width, value_width, columns=config.columns,
+                key_grads=sum(kind == Kind.KEY for kind in self.score_kinds))
             launches = [(dkv_family, config.dkv, _dkv_allocations(
                 dkv_family, config.dkv, width, value_width, dtype, stages=dkv_stages, columns=config.columns,
                 tiled=any(kind in TILED for kind in self.score_kinds), params=self.score_types), True, True,
-                         config.fused)]
+                         config.fused, summed)]
         if not config.fused:
             launches.append((family, config, _dq_allocations(family, config, width, value_width, dtype,
                                                              min(config.stages, padded_k // config.block_k),
                                                              params=self.score_types),
-                             True, False, False))
+                             True, False, False, ()))
         # The fused launch's warpgroups reserve fp16's running scale's reduction scratch too, as it launches
         # (`reducing`'s `scaled`: `_fused_launch`'s and `_coop_launch`'s).
         scaled = config.fused and staged_parts(dtype) > 1
         spec = self._spec(query.shape[1], key.shape[1], ids=ba.arguments.get("query_ids") is not None,
                           initial=ba.arguments.get("initial") is not None, config=config)
         start = ba.arguments["start"]
-        return [(layout, tiles.consumers, launch_scope(
+        return [(layout, tiles.consumers, _dkv_sibling_scope(launch_scope(
             layout, allocations, reducing(layout, tiles.consumers, self.score_reduces, scaled=scaled),
             reduces=reduces, values=(None if layout.budgets_registers else (
                 {"queries": ((tiles.block_q, width), dtype), "keys": ((tiles.block_k, width), dtype),
@@ -2352,8 +2360,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                   score_mod=self.score_mod, score_types=self.score_types,
                                   spec=spec, keys_first=keys_first, fused=is_fused,
                                   runs=(start.shape[-1] if start is not None and start.ndim == 3
-                                        else 1)))))))
-            for layout, tiles, allocations, reduces, keys_first, is_fused in launches]
+                                        else 1)))))), siblings))
+            for layout, tiles, allocations, reduces, keys_first, is_fused, siblings in launches]
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                      target: targets.GpuTarget) -> int:

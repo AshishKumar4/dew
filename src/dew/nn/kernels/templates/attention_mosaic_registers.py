@@ -41,6 +41,16 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 from dew.nn.programs import branches, called, equations, flattened
 
 
+def dq_strip_width(family: mosaic.Family, width: int, dtype) -> int:
+    """Column strip width for dQ on element-wise global-add register families (`CpAsync`): one swizzle
+    tile of resident keys when narrower than `width`, so each strip computes, sums across consumers, and
+    adds without holding a whole-width dQ accumulator live beside dK and dV."""
+    if family.adds_through_shared or not family.operands_in_registers:
+        return width
+    tile = swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, width))
+    return tile if tile < width and width % tile == 0 else width
+
+
 def _fused_held(logits: tuple, dtype, *, dropped: bool) -> list:
     """The tiles a fused backward launch holds beside both products and its pullback (`backward_registers`):
     a dropping call's multipliers (`algebra.drawn`); fp16's parts formed at the running scale beside the tile
@@ -781,10 +791,12 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
         # Queries first (`attention_mosaic_fused._fused_launch`), on either layout: its statistics row
         # vectors.
         statistics = len(STATISTICS) * family.row_registers(block_q, jnp.float32)
-        # Its dQ tile, its share of the columns over every consumer's keys where its program's consumers
-        # share it (`dq_shared`).
+        # Its dQ tile: its share of the columns over every consumer's keys where its program's consumers
+        # share it (`dq_shared`), or one column strip (`dq_strip_width`) on element-wise global-add register
+        # families where `_fused_step` computes and adds dQ strip by strip.
         sharers = config.consumers if dq_shared(family, config, width, dtype, head=head, keys=keys) else 1
-        dq_tile = [(block_q, width // sharers, jnp.float32)]
+        dq_width = width // sharers if sharers > 1 else dq_strip_width(family, width, dtype)
+        dq_tile = [(block_q, dq_width, jnp.float32)]
         # Its products' fragments where they read registers (`_products`): the logits' and the output
         # cotangents', then dV's, dK's and dQ's of the weights and score cotangents it stages.
         fragments = _products(
@@ -793,7 +805,7 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
             resources.Product(block_q, value_width, block_k, beside=[logits] * 2, transposed=True),
             resources.Product(block_k, block_q, value_width, beside=[logits]),
             resources.Product(block_k, block_q, width, beside=[logits]),
-            resources.Product(block_q, sharers * block_k, width // sharers, beside=dq_tile),
+            resources.Product(block_q, sharers * block_k, dq_width, beside=dq_tile),
             narrow=config.narrow)
         if not family.operands_in_registers:
             # A family reading its operands from shared memory holds the weights narrowed for dV's product

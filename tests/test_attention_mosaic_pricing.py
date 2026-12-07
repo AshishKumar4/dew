@@ -255,3 +255,38 @@ def test_each_backward_launch_prices_its_warps_and_takes_the_stages_its_residenc
         s11 = op.price_config(ba, dataclasses.replace(derived, stages=1, dkv_stages=None), facts)
         assert s12 is not None and s22 is not None and s11 is not None
         assert s12[1] < s22[1] < s11[1], (s12, s22, s11)
+
+
+def test_split_queries_dkv_budgets_post_walk_sum_scope_as_sibling_maximum():
+    """A split-queries (`feeds_itself`) dK/dV launch opens `_summed_stored` (output stage + padded
+    `across.summing` parts and barriers) after `family.scoped` exits, so `MosaicBackward.staged_bytes`
+    budgets it as a sibling maximum of the walk's allocation rather than ignoring it or adding it to the
+    walk."""
+    from dew.nn.kernels.templates import across, resources
+    from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations
+    from dew.nn.kernels.templates.attention_mosaic_program import BackwardTiles, bundle_of, launch_scope
+
+    q = jax.ShapeDtypeStruct((1, 4096, 16, 64), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 4096, 4, 64), jnp.bfloat16)
+    residuals = jax.eval_shape(lambda: _residuals(q.shape))
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        spans = template.spans(4096, 4096, 1, causal=True)
+        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
+                                                   natural=attention_mosaic.NATURAL, accurate=False)
+        ba = op.bind(*args, interpret=False)
+        config = BackwardTiles(64, 64, 1, 1, family="wgmma.fed", fused=False, staged_logits=True,
+                               dkv_blocks=(128, 256), dkv_consumers=2, dkv_stages=1)
+        dkv_family = bundle_of(config.dkv, q.dtype, target=target)
+        walk_scope = launch_scope(
+            dkv_family, _dkv_allocations(dkv_family, config.dkv, 64, 64, q.dtype, stages=1),
+            0, reduces=True)
+        walk_only = resources.shared_bytes(dkv_family, walk_scope)
+        sum_stage = dkv_family.staged_memory((256, 64), jnp.float32)
+        sum_scratch = across.summing((256, 64), 2)
+        sum_only = resources.shared_bytes(dkv_family, resources.Scope(program=(sum_stage, sum_scratch),
+                                                                      reduces=True))
+        planned = op.staged_bytes(ba, config, target)
+        assert sum_only > walk_only, (sum_only, walk_only)
+        assert planned >= sum_only, (planned, sum_only)
+        assert planned < walk_only + sum_only, (planned, walk_only, sum_only)
