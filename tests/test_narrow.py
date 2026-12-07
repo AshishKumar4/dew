@@ -491,3 +491,29 @@ def test_a_fit_over_a_state_holding_a_packed_collection_of_attribute_leaves_step
     reached = stepped.variables["params"]["attribute"]
     assert not np.array_equal(before, np.full((4, 2), 2.0)), before
     assert not np.array_equal(np.asarray(reached.values), before), reached
+
+
+def test_a_weight_a_stack_ties_at_a_layer_boundary_keeps_its_narrow_copy():
+    """A weight passed through a stack's layer-boundary tie (`formed_together`, `layer_boundary`) before its
+    one cast is read as the value the tie returns, its narrow copy kept (row 15471: the tie made the weight's
+    first use a custom derivative's, which keeps its own dtype); a custom derivative of the identity of any
+    other kind still holds its weight to its own dtype, its cotangent its rule's."""
+    from dew.nn.derivative_kinds import Ordered, Protected
+    from dew.nn.derivatives import declared_tangent, formed_together
+    from dew.training.narrow import narrowed_paths
+
+    def tied(params, x):
+        x, held = formed_together(x, params)
+        return (x.astype(jnp.bfloat16) @ held["kernel"].astype(jnp.bfloat16)).sum()
+
+    doubled = declared_tangent(Protected(), lambda value: value,
+                               lambda primals, tangents: (primals[0], 2 * tangents[0]))
+
+    def other(params, x):
+        return (x.astype(jnp.bfloat16) @ doubled(params["kernel"]).astype(jnp.bfloat16)).sum()
+
+    # The tie's kind is its own, never a protected span's of another kind, by equality or hash.
+    assert Ordered() != Protected() and hash(Ordered()) != hash(Protected())
+    params, x = {"kernel": jnp.ones((4, 4), jnp.float32)}, jnp.ones((2, 4), jnp.float32)
+    assert narrowed_paths(tied, params, x) == {("kernel",): jnp.dtype(jnp.bfloat16)}
+    assert narrowed_paths(other, params, x) == {}

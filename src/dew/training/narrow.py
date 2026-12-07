@@ -43,6 +43,7 @@ from jax.core import ShapedArray
 from jax.extend import core
 
 from dew.batch import FROZEN, Variables, merge, select, under_roots
+from dew.nn.derivatives import forms_together
 from dew.nn.kernels.options import OuterProgram, owned_program
 from dew.nn.programs import branches, called, own_derivative, scan_body
 from dew.nn.protocols import COPIES_SCOPE
@@ -128,6 +129,15 @@ def _cast_once(var, jaxpr, weights: frozenset) -> jnp.dtype | None:
             if _uses(bound, branch.jaxpr) or bound in branch.jaxpr.outvars:
                 found.add(_cast_once(bound, branch.jaxpr, frozenset()))
         return found.pop() if len(found) == 1 and None not in found else None
+    if eqn.primitive is jax.lax.optimization_barrier_p or forms_together(eqn):
+        # A barrier, or an ordering tie (a stack's layer boundary, `layer_boundary`), returns each operand as
+        # it is, its cotangent the result's: the weight is read as the value it returns; a constant of the
+        # call's own is none.
+        position = index - eqn.params.get("num_consts", 0)
+        if position < 0:
+            return None
+        returned = eqn.outvars[position]
+        return _cast_once(returned, jaxpr, weights | {returned})
     callee = _inner(eqn, index)
     if callee is None:
         return None

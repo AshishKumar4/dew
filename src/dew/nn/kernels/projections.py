@@ -322,7 +322,7 @@ def blocks_quantized(w: jax.Array, *, k_major: bool = False) -> tuple[jax.Array,
     block's 128 rows), apart from the codes, each value over its block's scale broadcast over the block, so
     no pass reads the matrix transposed but a K-major one's codes, written transposed as they are formed
     (row 4518: one reduction over a block's both axes shared the codes' fp32 matrix, which XLA then wrote
-    through a 6.7 ms transposing fusion of an 8.8 ms quantization on a GH200, M-NG-67f). A depth an
+    through a transposing fusion that cost most of the quantization again). A depth an
     Explicit axis splits in whole blocks keeps its split: each reshape splits or merges one axis, as an
     Explicit placement's reshape takes it (the single 5-D reshape was refused there)."""
     from dew.nn import fake_quant
@@ -476,14 +476,13 @@ def blockwise_chain(x: jax.Array, w_up: jax.Array, w_down: jax.Array, activation
     again, as an ungated MLP's two projections run apart in DeepSeek-V3's blockwise FP8 recipe: the down
     projection's rows quantized in the up projection's epilogue, its codes and scales stored there
     (`quantized.blockwise_fp8_epilogue`, the scales `[hidden / 128, rows]`), no pass of their own between the
-    two (row 8547). With `gate` (`w_up`'s shape), a gated MLP's: `activation(gate_product, up_product)`,
-    the gate's product stored and read by the up projection's epilogue (row 12689). Its gradients bitwise
-    the projections apart (`_chain_backward`: each projection's own surrogate, the activation XLA's in
-    both); its value bitwise theirs where the kernel's activation computes as XLA's does (an exact one,
-    ReLU's; any, interpreted), else its rows' codes those of the kernel's activation, within check 1 of
-    theirs (a GH200's GELU moved 0.38% of the codes by its tanh, M-NG-21b; testing.md's kernel against the
-    composition it replaces); `activation` is an elementwise function of `out_dtype` arrays, the MLP's.
-    `names`, `recipe_chain`'s."""
+    two (row 8547). With `gate` (`w_up`'s shape), a gated MLP's: `activation(gate_product, up_product)`, the
+    gate's product stored and read by the up projection's epilogue (row 12689). Its gradients bitwise the
+    projections apart (`_chain_backward`: each projection's own surrogate, the activation XLA's in both); its
+    value bitwise theirs where the kernel's activation computes as XLA's does (an exact one, ReLU's; any,
+    interpreted), else its rows' codes those of the kernel's activation, within check 1 of theirs (a GELU's
+    tanh moves a few codes; testing.md's kernel against the composition it replaces); `activation` is an
+    elementwise function of `out_dtype` arrays, the MLP's. `names`, `recipe_chain`'s."""
     _one_group(x, w_up, w_down, gate)
     return _chained("blockwise_fp8", x, w_up, w_down, activation, out_dtype=out_dtype, gate=gate,
                     live=x.shape[0], interpret=interpret_on_cpu, names=names)
@@ -961,10 +960,15 @@ def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple,
     (`shard_placement`): the rows as `rows_split` splits them and each matrix where the traced program's
     layout places it (`placing`, `Layout.leaf_spec`), gathered whole in the map (`on_shards`' `gathered`),
     so its gradient leaves the map reduce-scattered back to that placement; where a launch takes the product
-    of a device's own rows (`launched`'s decision, reported once inside the map). None elsewhere, the product
-    the partitioner's: no rows split alone, no layout traced under, or a product no launch takes per device
-    (an XLA-declared cell, a CPU or a TPU), which runs as it ran before (train 816 F3), its matrices gathered
-    whole before it where the step keeps its gathered weights (`held_whole`)."""
+    of a device's own rows (`launched`'s decision, reported once inside the map), or where its layer is one
+    its decoder stack tied a layer early (`dew.nn.sharding.tied_at_layer`), whose weights' reduce-scatters
+    the stack binds a layer behind: a device's own product there XLA's where no launch takes it, its partial
+    gradient formed in the map and its reduce-scatter the gather's transpose past it, as a launch's is (the
+    partitioner's product forms its gradient and its reduce-scatter as one, which no boundary defers without
+    deferring the product and holding its inputs, row 15881). None elsewhere, the product the partitioner's:
+    no rows split alone, no layout traced under, or a product no launch takes per device (an XLA-declared
+    cell, a CPU or a TPU) outside a tied layer, which runs as it ran before, its matrices
+    gathered whole before it where the step keeps its gathered weights (`held_whole`)."""
     placement = shard_placement(lhs, matrices, paths)
     if placement is None:
         return None
@@ -972,7 +976,7 @@ def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple,
     matrix = jax.ShapeDtypeStruct((lhs.shape[-1], sum(each.shape[1] for each in matrices)), matrices[0].dtype)
     product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
     taken, _ = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
-    return (split, gathered) if taken else None
+    return (split, gathered) if taken or _cache.TIED_AT_LAYER.value else None
 
 
 def held_whole(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple) -> tuple[jax.Array, ...]:
@@ -1217,7 +1221,7 @@ def _decided(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype
     and dtypes, the product and whether each is seen whole, in the context a kernel is chosen in
     (`fusion.choice_context`: the target, the kernels a block names or pins, a draw's, the refused launches),
     the facts it read recorded again wherever it is taken (row 12134: a hand-kept subset of that context
-    missed a draw's, Train 1209's red main). Its routes are collected apart (`generation.routes`' `alone`),
+    missed a draw's). Its routes are collected apart (`generation.routes`' `alone`),
     `launched` reporting them at every call."""
     from dew.algebra.fusion import DECISIONS_HELD, choice_context
 

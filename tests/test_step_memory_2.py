@@ -1,6 +1,7 @@
 """The ordering rule's guard, the cases this file holds of `step_memory.cases()` (`step_memory.shard(2)`):
-what a device holds at the trainer step's peak grows from two blocks to four by no more than the forward saves
-and the added blocks' gradients in the dtype the update reads them (`step_memory.holds`)."""
+what a device holds at the trainer step's peak grows from two blocks to four by no more than the forward
+saves, the added blocks' gradients in the dtype the update reads them and the one layer of unreduced weight
+gradients its reduce-scatters a layer behind hold (`step_memory.holds`)."""
 
 import pytest
 from step_memory import holds, shard

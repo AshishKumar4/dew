@@ -598,6 +598,20 @@ def shard_shapes(operands: Sequence[jax.Array], specs) -> tuple[jax.ShapeDtypeSt
                  for x, spec in zip(operands, specs, strict=True))
 
 
+@contextlib.contextmanager
+def tied_at_layer() -> Iterator[None]:
+    """Trace a layer whose weights its decoder stack tied at the layer before's input
+    (`dew.nn.backbones.decoder_stack.layer_boundary`): that input's cotangent leaves the layer before only
+    with these weights' reduced gradients formed, so each projection gathering them (`on_shards`) leaves out
+    its own tie, and its gradient's reduce-scatter overlaps the layer before's backward. The boundary ties the
+    layer's own parameters (its scope's): a projection of it gathering a weight held in another scope, which
+    no decoder layer's does (a looped pass reads its own run's again, which its boundary ties), would keep
+    no tie of its own. A JAX user context (`dew._cache.TIED_AT_LAYER`): what a trace reads through it is part
+    of JAX's trace context."""
+    with _cache.TIED_AT_LAYER(new_value=True):
+        yield
+
+
 def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Sequence[jax.Array | None],
               whole: Collection[int] = (), out_specs=None, gathered: Mapping[int, jax.sharding.PartitionSpec]
               = types.MappingProxyType({}), heads: Mapping[int, int] = types.MappingProxyType({}),
@@ -624,11 +638,13 @@ def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Seque
     specs = tuple(None if operand is None else placed(index, operand)
                   for index, operand in enumerate(operands))
 
-    if gathered:
+    if gathered and not _cache.TIED_AT_LAYER.value:
         # Tie the row-sharded operands' cotangents to the gathered parameters' reduced gradients outside
         # `manual_map` (row 12898): a barrier inside `local` (`with_gradients_formed`) sits before the map's
         # `psum` / `psum_scatter`, letting XLA combine every layer's unreduced weight gradients into one
-        # collective at the step's end and defer other per-layer reductions past earlier layers.
+        # collective at the step's end and defer other per-layer reductions past earlier layers. A layer its
+        # stack tied a layer early (`tied_at_layer`) is bound there instead, each reduce-scatter one layer
+        # behind its backward rather than before the layer below's (row 15471).
         operands = formed_together_at(tuple(operands), gathered)
 
     def held(*operands):
@@ -1416,6 +1432,12 @@ def scanned_run(path: Suffix, first: int, period: int) -> Iterator[None]:
         yield
     finally:
         _SCANNED_RUNS.reset(token)
+
+
+def within_scanned_run() -> bool:
+    """Whether the trace is inside a decoder's scanned run's body (`scanned_run`): its layers' values are a
+    scan's, carried or saved per iteration."""
+    return bool(_SCANNED_RUNS.get())
 
 
 def stored_path(path) -> tuple:
