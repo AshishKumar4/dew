@@ -5,7 +5,7 @@ a request's callback may reload from its own step, and a request that waits once
 answered."""
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import jax.numpy as jnp
 
@@ -131,3 +131,27 @@ def test_a_reload_of_plain_mappings_where_frozen_ones_are_served_is_taken():
     request = server.submit("y")
     server.run()
     assert request.result() == ("b", "b", "y", 2.0)
+
+
+@dataclass(frozen=True)
+class Warmed(Named):
+    """`Named` whose passes compile one program a pass, each recorded as the rows it was handed."""
+
+    warmed: list = field(default_factory=list, compare=False)
+
+    def compile_passes(self, variables, passes):
+        self.warmed.extend(list(each) for each in passes)
+        return [len(each) for each in passes]
+
+
+def test_a_plan_of_add_and_taken_alone_warms_and_runs_its_passes_as_their_rows_stand():
+    """A plan stating `add` and `taken` alone (`Counted`), as every plan of the scoring protocol did before
+    a plan could place its own pass (`PlacedPlan`): a server warms each waiting pass and runs it over its
+    rows as they stand (`finalized`), answering as before (row 15896: such a plan failed on the `final` it
+    does not state)."""
+    task = Warmed("a")
+    server = ScoringServer.from_task(task, weights(1.0))
+    answer = server.submit("xy")
+    server.compile_waiting()
+    server.run()
+    assert task.warmed == [["x", "y"]] and answer.result() == ("a", "a", "xy", 1.0)
