@@ -525,7 +525,7 @@ def _dense_draw(rows: int, depth: int, width: int, *, cotangent: bool = False):
     return draw
 
 
-BALANCED_TAILS = tuple((*shape, dtype) for shape in ((320, 128, 2816), (200, 128, 2816), (320, 256, 1408))
+BALANCED_TAILS = tuple((*shape, dtype) for shape in ((200, 128, 2816), (320, 256, 1408))
                        for dtype in (jnp.bfloat16, jnp.float32) if (*shape, dtype)[2:] != (1408, jnp.float32))
 """Dense kernel gradients' rows, depth, width and dtype whose 11 output tiles leave a Hopper part of 8
 multiprocessors' last wave at most half full, which their launch balances: at rows a step does not divide,

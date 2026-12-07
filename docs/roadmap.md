@@ -28,7 +28,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
 - The JAX fork, releases and installs. [3569, 4092]
-- P2 findings. [4860, 6267, 6301, 7087, 7190, 13508, 14191, 14297, 15127, 15380, 15431, 15488, 15664, 15665, 15666, 15728, 15775]
+- P2 findings. [4860, 6267, 6301, 7087, 7190, 13508, 14191, 14297, 15127, 15380, 15431, 15488, 15664, 15665, 15666, 15728, 15775, 15779]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093, 14095]
 - Every hand-declared derivative derived by the algebra's one binder. [15663]
@@ -110,7 +110,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - P0 findings. [15335]
 - dew-ops: the land queue, the GPU fleet and its tier. [15400, 15403, 15404, 15406, 15719]
-- P1 findings. [15343, 15346, 15436]
+- P1 findings. [15343, 15346, 15436, 15782]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15628, 15633]
 - P2 findings. [15773]
 - P3 findings. [6421, 11756]

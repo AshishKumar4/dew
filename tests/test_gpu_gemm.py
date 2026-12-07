@@ -568,8 +568,9 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
 
 
 def _cutlass_cells() -> tuple:
-    """The GPU flow's CUTLASS cells: the projection through CUTLASS's launches against XLA's, at each
-    group sizing, plain, a stack's layer and its rows scaled by a prologue."""
+    """The GPU flow's CUTLASS cells: the projection through CUTLASS's launches against XLA's, plain at each
+    group sizing, and a stack's layer and its rows scaled by a prologue at the ragged one alone: every sizing
+    takes the same stack slice (row 4074) and the same prologue, whose sizings the plain cells cover."""
     return tuple(
         Cell(f"CUTLASS runs the projection as exactly as XLA where chosen: {sizes}"
              + (", a stack's layer" if stacked else "") + (", its rows scaled" if prologued else ""),
@@ -579,7 +580,8 @@ def _cutlass_cells() -> tuple:
                     if sizes == "ragged" and not (stacked or prologued) else None),
              native={"launch": "cutlass", "groups": sizes, "stacked": stacked, "prologued": prologued})
         for sizes in grouped_gemm.SIZES if any(grouped_gemm.SIZES[sizes])
-        for stacked, prologued in ((False, False), (True, False), (False, True)))
+        for stacked, prologued in ((False, False), (True, False), (False, True))
+        if sizes == "ragged" or not (stacked or prologued))
 
 
 def test_the_gemm_matrix_holds_on_this_gpu():

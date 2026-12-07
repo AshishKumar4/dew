@@ -68,14 +68,12 @@ class InFlight:
     still running after that reading, said so of the moment it was seen, so a compile that ended meanwhile is
     never named stalled; written outside the lock, so no log handler holds a compile's start or end."""
 
-    def __init__(self, every: float = COMPILES_SAID_EVERY,
-                 named: Callable[[jax.stages.Lowered], str] = _named) -> None:
-        self.every, self.named = every, named
+    def __init__(self, every: float = COMPILES_SAID_EVERY) -> None:
+        self.every = every
         self.running: dict[int, _Running] = {}
         self.numbered = itertools.count()
         self.lock = threading.Lock()
         self.watching = False
-        self.watcher: threading.Thread | None = None
 
     @contextlib.contextmanager
     def compiling(self, lowered: jax.stages.Lowered,
@@ -87,9 +85,7 @@ class InFlight:
             self.running[number] = held
             if not self.watching:
                 self.watching = True
-                self.watcher = threading.Thread(target=self._watched, name="dew-compiles-watched",
-                                                daemon=True)
-                self.watcher.start()
+                threading.Thread(target=self._watched, name="dew-compiles-watched", daemon=True).start()
         try:
             yield
         finally:
@@ -114,7 +110,7 @@ class InFlight:
                     held.due = now + self.every
             for number, held in due:
                 if held.named is None:
-                    held.named = self.named(held.lowered)
+                    held.named = _named(held.lowered)
                 # Seen running under the lock its compile ends under, and said so of that moment outside it:
                 # a log handler that blocks (a full stderr) or compiles holds no compile's start or end.
                 with self.lock:

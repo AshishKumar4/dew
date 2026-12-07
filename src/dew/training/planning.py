@@ -35,7 +35,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew._coordination import from_every_process
 from dew._devices import device_memory, pool_share, pool_statement, stated_share
 from dew._records import JSON
-from dew.batch import Batch, at_path
+from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
 from dew.distributed.host import snapshot
 from dew.distributed.placement import Layout, MeshSpec, Placement, explicit_axes, placed_bytes
@@ -1973,7 +1973,12 @@ class FitSearch[LossT, EffectsT]:
         reads = {} if read is None else read[1].get("params", {})
         dropped = gathered_axes(tuple(axis for axis in self.token_axes if self.mesh.shape.get(axis, 1) > 1))
         held = 0
-        for path, leaf in jax.tree_util.tree_leaves_with_path(variables.get("params", {})):
+        # The trained parameters and the frozen ones an adapter's store holds apart (its base), which its
+        # view thaws into the parameters the passes read and gather alike (`dew.batch.thaw`): each gathered
+        # copy counted once, a gradient's partial sum only for what trains (row 15766).
+        leaves = [(path, leaf, trained) for collection, trained in (("params", True), (FROZEN, False))
+                  for path, leaf in jax.tree_util.tree_leaves_with_path(variables.get(collection, {}))]
+        for path, leaf, trained in leaves:
             keys = tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
             if not decoder.gathered_reads(keys):
                 continue
@@ -1988,7 +1993,7 @@ class FitSearch[LossT, EffectsT]:
             extra = whole - shard
             source = copy if isinstance(copy, jax.Array | jax.ShapeDtypeStruct) else leaf
             held += extra * source.dtype.itemsize
-            held += extra * leaf.dtype.itemsize if leaf.ndim >= 2 else 0
+            held += extra * leaf.dtype.itemsize if trained and leaf.ndim >= 2 else 0
         return held or None
 
     def sharded(self, start: Rung) -> Rung:

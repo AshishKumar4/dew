@@ -832,16 +832,20 @@ def _held_still(forward: Callable, portable: Callable, kind: TangentKind) -> Cal
 
     def tangent(primals, tangents):
         # The output's own tangent is zero: it is computed from operands held still. Its value the attached
-        # output again, so a third order takes its tangent too (8573's head review: 32 where 48).
+        # output again, so a third order takes its tangent too (8573's head review: 32 where 48). An operand
+        # no tangent reaches is held still (a symbolic zero, `symbolic_tangent`), as the nested forward's
+        # rule holds it: its zero direction never meets an infinite factor (a square root's at zero, of a
+        # side an attention's prologue reads).
         output, *operands = primals
-        return attached(output, *operands), jax.jvp(portable, tuple(operands), tuple(tangents[1:]))[1]
+        return attached(output, *operands), symbolic_tangent(portable, tuple(operands), tuple(tangents[1:]),
+                                                             output)
 
     def holding(output, *operands):
         del operands
         return output
 
     attached = contracted("test_an_embedding_lookup_holds_every_order")(
-        declared_tangent(kind, holding, tangent))
+        declared_tangent(kind, holding, tangent, symbolic_zeros=True))
 
     def run(*operands, **options):
         output, saved = forward(*jax.lax.stop_gradient(operands), **options)

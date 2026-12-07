@@ -34,6 +34,7 @@ run passing no gradient back; one program for every count, each skipped pass cos
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import functools
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -54,6 +55,7 @@ from dew.nn.dense import captures_any_method
 
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
+from ..nested import nested
 from ..pass_rules import theta_moved
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, EXITS, fixed_remat
@@ -207,12 +209,15 @@ class PassStack:
     the block's own, its sows extending them in pass order, and under `shared` the cache is the
     scan's carry, which comes back dropped. What a pass sows elsewhere (`appended`: captured
     intermediates, a name of no layer) extends the tuples it sows into at each leaf, pass by pass, as
-    the unrolled passes' sows did. Flax calls `inside` before `outside` within one trace, which holding
-    the tree relies on."""
+    the unrolled passes' sows did. Unstacked (`stacked=False`), its one view's pass is mapped alone, as one
+    call of a pass's program (`_Passes.once`) reads it: its entries unstacked, each sow made afresh and
+    appended after it, so every pass's call sees the same tree. Flax calls `inside` before `outside`
+    within one trace, which holding the tree relies on."""
 
     views: Sequence[PassView | ExitingPass]
     shared: bool = False
     appended: frozenset[str] = frozenset()
+    stacked: bool = True
     held: dict = dataclasses.field(default_factory=dict)
 
     def _per_pass(self, collection: str) -> bool:
@@ -231,9 +236,9 @@ class PassStack:
                 passes = [view.inside({collection: tree})[collection] for view in self.views]
                 named = [{name: value for name, value in entries.items() if group_layers(name) is not None}
                          for entries in passes]
-                out[collection] = {name: jax.tree.map(lambda *leaves: jnp.stack(leaves),
-                                                      *(entries[name] for entries in named))
-                                   for name in named[0]}
+                out[collection] = named[0] if not self.stacked else {
+                    name: jax.tree.map(lambda *leaves: jnp.stack(leaves),
+                                       *(entries[name] for entries in named)) for name in named[0]}
             else:
                 # Each pass sows afresh; `outside` appends its sows to the step's.
                 out[collection] = {}
@@ -245,8 +250,9 @@ class PassStack:
             if self.shared and collection == 'cache':
                 continue
             for index, view in enumerate(self.views):
-                entries = {name: jax.tree.map(lambda leaf, index=index: leaf[index], value)
-                           for name, value in tree.items()}
+                entries = dict(tree) if not self.stacked else {
+                    name: jax.tree.map(lambda leaf, index=index: leaf[index], value)
+                    for name, value in tree.items()}
                 if self._per_pass(collection):
                     out.setdefault(collection, {}).update(
                         {view.stored(name): value
@@ -855,14 +861,23 @@ class _Passes:
             model = self.model
             drawn = model.dropout_rate or model.attention_dropout_rate or adapter_dropout()
             unstacked = self.train and not drawn
-            if (len(steps) == 1 or unstacked or (loop.exiting and (self.decode or reads))
-                    or captures_any_method(self.model)):
-                # One pass is its own program; a training step's passes each their own, which stacks no
-                # pass's residuals (the module's account); a decode's exits write their codas' caches pass
-                # by pass; a capture of any method keeps what no scan stacks (a method's non-array return).
+            # A step whose quantized products round their gradients stochastically draws Qwix's stream in
+            # every pass (`QuantizedTrace.rounds_stochastically`), which one program's call draws none of: its
+            # passes are traced apart, each drawing its own, as before they were called (`once`).
+            trace = _cache.QUANTIZED_TRACE.value
+            rounds = trace is not None and trace.rounds_stochastically
+            if (len(steps) == 1 or (unstacked and (model.is_initializing() or rounds))
+                    or (loop.exiting and (self.decode or reads)) or captures_any_method(self.model)):
+                # One pass is its own program, as each is where a training step draws its parameters or
+                # its rounding; a decode's exits write their codas' caches pass by pass; a capture of any
+                # method keeps what no scan stacks (a method's non-array return).
                 for step in steps:
                     x, bank = self.unrolled(x, bank, step, self.own_view(step), exit_stop=exit_stop,
                                             enter_stop=step == cut)
+            elif unstacked:
+                # A training step's passes each their own call of one program, which stacks no pass's
+                # residuals (the module's account), the block traced once for them all.
+                x, bank = self.once(x, bank, steps, exit_stop=exit_stop, enter_stop=enter_stop)
             else:
                 x, bank = self.scanned(x, bank, steps, exit_stop=exit_stop, enter_stop=enter_stop)
         if last_apart and loop.steps > 1:
@@ -1029,12 +1044,12 @@ class _Passes:
         exits = (selected if self.exit_states else None, output if self.exit_outputs else None, gated)
         return (_stepped(loop, out, x, self.injected), bank), exits
 
-    def scanned(self, x, bank, steps: range, *, exit_stop: bool, enter_stop: bool, passes=None):
-        """The later passes `steps` under one scan over their collections (`PassStack`): each pass's what
-        it writes stacked under its block's own layer names, and where every pass exits, the exit before
-        it under its coda's (`ExitingPass`). With `passes`, a pass runs where its step is below it
-        (`_counted_step`)."""
-        model, loop, shared = self.model, self.loop, self.shared
+    def pass_stack(self, steps: range, *, stacked: bool) -> tuple[PassStack, tuple[str, ...]]:
+        """What the passes `steps` write, as `PassStack` maps it, and the collections it maps: stacked for a
+        scan of them (`scanned`), or unstacked, one pass's alone, for a call of the passes' program
+        (`once`). Each pass's collections are its view's (`PassView`), under its coda's where every pass
+        exits (`ExitingPass`)."""
+        model, loop = self.model, self.loop
         layers = model.num_layers
         first, end = self.span
         views = [PassView(pass_offset(loop, layers, step, self.block), first, end - first) for step in steps]
@@ -1046,8 +1061,46 @@ class _Passes:
         # later passes call first makes inside the scan (the final norm `_preamble` reads by).
         appended = frozenset(collection for collection in (*model.variables, 'intermediates')
                              if model.is_mutable_collection(collection)) - {*WRITTEN, 'params', 'constants'}
-        view = PassStack(views, shared=shared is not None, appended=appended)
-        mapped = (*WRITTEN, *sorted(appended))
+        stack = PassStack(views, shared=self.shared is not None, appended=appended, stacked=stacked)
+        return stack, (*WRITTEN, *sorted(appended))
+
+    def once(self, x, bank, steps: range, *, exit_stop: bool, enter_stop: bool):
+        """The later passes `steps` of a training step, each its own call of one nested program traced once
+        for them all (`_traced_once`): each pass the scan's own body (`stepped`) over its collections mapped
+        alone (`pass_stack`, unstacked) and its own θ row, so no pass's residuals are stacked, as a scan's
+        are, nor the block traced once a pass (train 1656: a seven-pass step traced it six times). What
+        each exits is sown after them in pass order, each pass's apart, as an unrolled pass sows it
+        (`sown`)."""
+        model, loop = self.model, self.loop
+        rows = _theta(model, loop, steps, rows=True)
+        program = _traced_once(self, exit_stop=exit_stop, enter_stop=enter_stop)
+        exits = []
+        for index, step in enumerate(steps):
+            view, mapped = self.pass_stack(range(step, step + 1), stacked=False)
+            theta = (_theta(model, loop, steps) if rows is None
+                     else jax.tree.map(lambda row, index=index: row[index], rows))
+            run = nn.map_variables(program, mapped_collections=mapped, trans_in_fn=view.inside,
+                                   trans_out_fn=view.outside, mutable=True)
+            (x, bank), exited = run(model, (x, bank), theta, (self.inputs, self.prelude, self.injected))
+            exits.append(exited)
+        # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading
+        # that pass's states alone: a stack of every pass's, as a scan's outputs are, sets a pass axis
+        # before a batch split over a mesh, whose rows the gate's projection cannot merge with it.
+        for leaving, output, gated in exits:
+            if output is None and gated is None:
+                continue  # an exit no head, gate or threshold reads
+            logit = self.sown(model, output, gated)
+            if logit is not None and leaving is not None:  # a gated exit a threshold's choice weighs
+                self.exited.append((leaving, logit))
+        return x, bank
+
+    def scanned(self, x, bank, steps: range, *, exit_stop: bool, enter_stop: bool, passes=None):
+        """The later passes `steps` under one scan over their collections (`PassStack`): each pass's what
+        it writes stacked under its block's own layer names, and where every pass exits, the exit before
+        it under its coda's (`ExitingPass`). With `passes`, a pass runs where its step is below it
+        (`_counted_step`)."""
+        model, loop, shared = self.model, self.loop, self.shared
+        view, mapped = self.pass_stack(steps, stacked=True)
         # Each shared pass reads the step's entering cache, else, where the step enters none, the cache
         # the first pass just opened, whose later writes the scan's dropped carry takes.
         entering_cache = None if shared is None else (shared.entering if shared.entering is not None
@@ -1224,6 +1277,45 @@ def compacted(ran: Callable, module, carry, normed, rows: jax.Array, passes: _Pa
             return put(carry, state, picked), kept
         return run
     return _sown_switch(index, tuple(bucket(size) for size in sizes), module, carry)
+
+
+def _traced_once(passes: _Passes, *, exit_stop: bool, enter_stop: bool) -> Callable:
+    """A later pass of `passes` (its scan's body, `_Passes.stepped`) as a Flax module function
+    `(module, carry, theta, operands)`, each call of which runs one nested program (`dew.nn.nested`, a jit
+    within the step's trace) traced once for every call of the same form, as Flax's lifted jit runs a
+    module's function: the module's collections, the carry, θ and the operands every pass reads (the
+    block's per-layer inputs, the prelude's publications, its injected input) its arguments, so the
+    program holds no value of the trace around it and each pass's call reuses the first's trace. A pass
+    draws no randomness here (`_Passes.fixed`: a step drawing dropout keeps the scan, one rounding its
+    quantized gradients stochastically traces its passes apart), so the program takes no PRNG."""
+    held: dict[str, Callable] = {}
+
+    def program(variable_groups, carry, theta, operands):
+        scope = held["scope"](variable_groups, ())
+        return held["pass"](scope, carry, theta, operands), held["repack"](scope)
+
+    # Its equations inlined where each call binds them, from the one trace: the step's program is the passes'
+    # straight run, as XLA compiles it once a pass, where calls of one program each partitioned at their
+    # boundary compiled slower than the passes traced apart.
+    traced = nested(program, inline=True)
+
+    def one_pass(module, carry, theta, operands):
+        own = copy.copy(passes)
+        own.inputs, own.prelude, own.injected = operands
+        return own.stepped(module, carry, theta, exit_stop=exit_stop, enter_stop=enter_stop)
+
+    def transform(each_pass, scope, carry, theta, operands):
+        def inner(scope_fn, repack_fn, variable_groups, rng_groups):
+            # The call's own scope functions, which the program reads where it is traced: the first call.
+            held.update({"scope": scope_fn, "repack": repack_fn, "pass": each_pass})
+            return traced(variable_groups, carry, theta, operands)
+
+        return lift.pack(inner, (True,), (True,), (False,), name='once')(scope)
+
+    def run(module, carry, theta, operands):
+        return lift_direct_transform(transform, (one_pass,), module, carry, theta, operands)
+
+    return run
 
 
 def _sown_switch(index, branches, module, *operands):
