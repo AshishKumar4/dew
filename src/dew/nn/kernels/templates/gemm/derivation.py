@@ -23,6 +23,7 @@ from collections.abc import Callable
 
 from jax import numpy as jnp
 
+from dew.nn.kernels import generation
 from dew.nn.kernels.templates import axes, mosaic, resources, stores, swizzling
 from dew.nn.kernels.templates.cost import stored_bytes
 from dew.nn.kernels.templates.gemm import pricing
@@ -34,7 +35,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
             units: tuple[int, int, int] = (1, 1, 1), dense: bool = False,
             programs: int | None = None, outputs: tuple = (), hooked: bool = False,
             operands: Callable | None = None, walked_rows: int | None = None,
-            walk: Callable | None = None) -> Tiles | None:
+            walk: Callable | None = None, depth_major: bool = False) -> Tiles | None:
     """The one tile a GEMM mainloop runs on an instruction family's `layouts` (`bundles.layouts`, its bundles
     in preference order, which share its facts but their loaders and registers) for a call whose output has
     `rows` rows (a group's, on average, where `grouped`: a product's rows split among its groups) and `width`
@@ -53,7 +54,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     (`hooks.ColumnLocal`: its side tiles and outputs a chunk's beside the ring); `operands(tile)`, the
     launch's operands' bytes and decoded forms its tiles are priced by (`_tile_cost`), else `dtype`'s;
     `walked_rows`, the rows its launch walks where fewer than `rows` (`linear_ce`'s), which its band reads;
-    `walk(tile)`, a dense call's walk's seconds (`pricing.SplitWalk`), ranks a ping-pong family's tiles alone.
+    `walk(tile)`, a dense call's walk's seconds (`pricing.SplitWalk`), ranks a ping-pong family's tiles alone,
+    a depth-major matrix's (`depth_major`: an input gradient's) at staged widths too (`_derived_columns`).
 
     - Layout: at each shape and step, the first layout whose planner holds it (`resources.placed`): a
       producer's where its consumers' registers hold the tile, else one whose first consumer issues the
@@ -104,13 +106,13 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     None where no tile holds."""
     # The facts the layouts share (their instruction family's); each layout's registers bound the shapes.
     family = layouts[0]
-    columns = _derived_columns(family, width, dtype, units[1])
+    walk = walk if any(layout.takes_pingpong for layout in layouts) else None  # mma.sync's: row 15790
+    columns = _derived_columns(family, width, dtype, units[1], staged=walk is not None and depth_major)
     steps = _steps(family, depths, depth, dtype, units[2])
     if not steps:
         return None  # no step the call's depth takes, so no tile (a 64-deep NVFP4 product on tcgen05's 256)
 
     padded = grouped and not dense
-    walk = walk if any(layout.takes_pingpong for layout in layouts) else None  # mma.sync's: row 15790
     price_of = functools.cache(functools.partial(  # each tile priced once (`_best_width`, `_scheduled`)
         _tile_cost, family=family, target=target, dtype=dtype, rows=rows, width=width, padded=padded,
         operands=operands, walk=walk))
@@ -146,7 +148,6 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     whole = rows >= family.role_rows if grouped else ragged or rows % (family.role_rows * most) == 0
     # balanced side, and with it each operand's reads a FLOP, at least one consumer's (CUTLASS's split, 2-7%
     # faster on every H100 scoreboard row); where no tile of theirs holds, one. Each at the most programs
-    from dew.nn.kernels import generation
     with generation.as_target(target):
         return _first_held(scheduled, family, dict.fromkeys((most if whole else 1, 1)), programs)
 
@@ -210,18 +211,27 @@ def paired_first(layouts: tuple, rows: int) -> tuple[tuple, ...]:
     return (paired, alone) if alone else (paired,)
 
 
-def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int) -> list[int]:
+def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int, *,
+                     staged: bool = False) -> list[int]:
     """Dew: `derived`'s widths, widest first: whole rows of the widest swizzle, as well as its column unit,
     where the call's width has one (the objective prices reads, not a narrower staging swizzle's, and an
-    A100's 160-wide tiles, 64-byte swizzle, ran its forwards 1.13-1.24x their 128-wide time where the reads
-    favoured them, M-FS-1, W3-a100); a narrower call (a swapped decode product's few rows) at its column
-    unit; each a whole number of the call's own unit (`unit_of_call`, its side vectors')."""
+    A100's 160-wide forward tiles, staged at a 64-byte swizzle, ran slower than its 128-wide ones where the
+    reads favoured them); a narrower call (a swapped decode product's few rows) at its column unit; each a
+    whole number of the call's own unit (`unit_of_call`, its side vectors'). `staged`, where the launch's
+    walk ranks the widths (`derived`'s `walk`) of a right operand whose blocks lie depth-major (`derived`'s
+    `depth_major`: each block's swizzle along its depth, which no width narrows), the widths its family
+    stages at a narrower step besides (`Family.staged_column_unit`): a GH200's input gradient into 2,560
+    columns at 160, two 64 x 160 accumulators a consumer and 256 rows a tile."""
     widest = min(width, family.widest_product or width)
     unit = family.column_unit(dtype)
     swizzled = math.lcm(unit, swizzling.SWIZZLE_BYTES // jnp.dtype(dtype).itemsize)
     columns = ([block_n for block_n in range(widest - widest % swizzled, 0, -swizzled)
                 if width % block_n == 0]
                or [block_n for block_n in range(widest - widest % unit, 0, -unit) if width % block_n == 0])
+    narrower = family.staged_column_unit(dtype)
+    if staged and narrower < swizzled:
+        columns = sorted({*columns, *(block_n for block_n in range(widest - widest % narrower, 0, -narrower)
+                                      if width % block_n == 0)}, reverse=True)
     return [block_n for block_n in columns if block_n % unit_of_call == 0]
 
 

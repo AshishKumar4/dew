@@ -959,6 +959,26 @@ def test_an_a100s_deep_input_gradient_keeps_its_balanced_tile(width):
     assert tile is not None and (tile.block_m, tile.block_n) == (128, 128), tile
 
 
+@pytest.mark.parametrize("depth", [9216, 8192, 4096, 10240])
+def test_a_hoppers_input_gradient_into_2560_columns_takes_two_64_by_160_accumulators_a_consumer(depth):
+    """A GH200's dense input gradient of Qwen3.5-4B's projections (12,288 rows, `depth` deep, into 2,560
+    columns), its matrix lying depth-major, derives 256 x 160 by its walk (row 15790): each consumer two
+    64 x 160 accumulators, a width its blocks stage whole though it is no whole swizzle
+    (`derivation._derived_columns`'s `staged`), its walk pricing less than 128 x 256's; the forward of the
+    same shape, its matrix's blocks swizzled along their width, derives whole swizzles."""
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    launch, groups = grouped_matmul.MosaicGmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
+    with generation.assumed(target):
+        gradient = launch.bind(spec((12288, depth)), spec((1, 2560, depth)), groups, interpret=False,
+                               out_dtype="bfloat16", trans_rhs=True, dense=True)
+        forward = launch.bind(spec((12288, depth)), spec((1, depth, 2560)), groups, interpret=False,
+                              out_dtype="bfloat16", trans_rhs=False, dense=True)
+        derived, forwards = launch.derived(gradient, target), launch.derived(forward, target)
+    assert (derived.block_m, derived.block_n) == (256, 160), derived
+    assert forwards.block_n % 64 == 0, forwards
+
+
 @pytest.mark.parametrize(("rows", "depth", "width", "alternating", "balanced"), [
     (8192, 512, 4096, True, False), (8192, 8192, 4096, False, False), (2048, 8192, 2560, False, True)])
 def test_a_hoppers_dense_product_derives_the_schedule_its_walk_prices_least(rows, depth, width, alternating,
