@@ -168,10 +168,11 @@ def test_a_call_of_spans_prices_its_backward_launches_and_takes_the_cheaper():
 def test_each_backward_launch_takes_the_stages_its_residency_wants():
     """An A100's two launches at width 256 each take their own ring's stages: the dQ launch the shallower
     ring that holds two of its programs a multiprocessor, the dK/dV launch its own depth
-    (`BackwardTiles.dkv_stages`), priced against one stage count for both, which held the dQ launch's one."""
+    (`BackwardTiles.dkv_stages`), priced against one stage count for both, which held the dQ launch's one
+    (M-NA-155 times this call at both)."""
     tokens = 8192
-    q = jax.ShapeDtypeStruct((1, tokens, 8, 256), jnp.bfloat16)
-    k = jax.ShapeDtypeStruct((1, tokens, 2, 256), jnp.bfloat16)
+    q = jax.ShapeDtypeStruct((1, tokens, 16, 256), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, tokens, 4, 256), jnp.bfloat16)
     residuals = jax.eval_shape(lambda: _residuals(q.shape))
     with generation.assumed("sm80"):
         target = generation.gpu_target()
