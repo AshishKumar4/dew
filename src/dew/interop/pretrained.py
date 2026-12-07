@@ -823,8 +823,9 @@ class Pretrained(decoders.ReleaseRecord):
         # (`deferred_packed`), which the source's format encodes back.
         held = unboxed(deferred_packed(self.variables if variables is None else variables))
         values = model_tree(self.model, held, banks=True)
-        if self.adapter is not None:
-            values = self.adapter.merge(values)
+        # A split tree is written whole: an adapter's factors merged, any other frozen weight (a partly frozen
+        # backbone's) beside the rest, read by its route under `params` (row 15718's review).
+        values = self.adapter.merge(values) if self.adapter is not None else thaw(values)
         if isinstance(self.model, Differential) and self.model.dex is not None:
             values = self.model.dex_exported(thaw(values))
         quantization = self._quantization()
