@@ -93,7 +93,9 @@ def test_a_release_whose_lineage_nothing_verified_is_refused_with_its_candidate_
 def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_published(tmp_path, monkeypatch):
     """A release a lineage file verified as Qwen 3.5's code under a new type loads through Qwen 3.5's
     family, whole and its language model alone: the model and every variable the fixture's own, its record
-    tier 2 through that family, and a save writes its config as published, under its own type, which loads
+    tier 2 through that family, the language model's alone the release's as published (row 15675: a
+    text-only load recorded the view its family reads, which no lineage names), and a save writes its
+    config as published, under its own type, which loads
     again. The same type stating anything else is refused, nothing verified of it: another activation,
     another number its structure reads by type alone, or a repository's own code (`auto_map`)."""
     release = renamed(tmp_path)
@@ -105,6 +107,7 @@ def test_a_release_of_a_verified_lineage_loads_as_its_family_and_saves_as_publis
     text, own_text = (Pretrained.load(directory, dtype="float32", text_only=True)
                       for directory in (release, SOURCE))
     assert text.model == own_text.model
+    assert text.lineage == loaded.lineage
     loaded.save(tmp_path / "saved")
     saved = json.loads((tmp_path / "saved" / "config.json").read_text())
     types = (saved["model_type"], saved["text_config"]["model_type"], saved["vision_config"]["model_type"])
