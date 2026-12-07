@@ -2080,7 +2080,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
-            # Serial where products wait out its math; no warps' issue intervals, which misranked M-NA-154's dQ.
+            # Serial where products wait out its math; no warps' issue intervals (they misranked M-NA-154).
             serial = {dq: not bundle_of(config if dq else config.dkv, ba.arguments["query"].dtype,
                                         target=target).products_overlap for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
