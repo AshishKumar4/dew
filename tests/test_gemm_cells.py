@@ -86,7 +86,7 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
         assert _route(_dense_case(board.generation, made, untimed, board.rows)) == kind, made
         for name in projections:
             route = _route(_dense_case(board.generation, made, grouped_cells.PROJECTIONS[name], board.rows))
-            expected = "mosaic" if kind == "mosaic" or board.at_parity(made, name) else "xla"
+            expected = "mosaic" if board.at_parity(made, name) else "xla"
             assert route == expected, (made, name)
 
 
