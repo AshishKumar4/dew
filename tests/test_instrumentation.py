@@ -4,6 +4,7 @@ None of the performance work is evaluable without these numbers, so they get
 the same treatment as the training maths.
 """
 
+import functools
 import itertools
 import json
 import os
@@ -320,6 +321,66 @@ def test_a_fits_last_log_rates_the_window_whose_commit_its_read_saw_finish(monke
     assert scalars["train/step_time_ms"] == 2500.0, scalars
     assert scalars["train/real_token_share"] == 0.8125, scalars
     assert held is not None and (held.begun, held.steps) == (10.0, 2), held
+
+
+@pytest.mark.parametrize("logged", [6, 4], ids=["after-the-commit", "at-the-commit"])
+def test_a_fits_last_log_rates_the_window_whose_commit_finished_before_its_read(monkeypatch, logged):
+    """The fit of `test_a_fits_last_log_rates_the_window_whose_commit_its_read_saw_finish`, its step four
+    finishing after the loop's last look and before its last log's read begins: the writer's watcher, handed
+    step four as the loop watched it (`Interval.watched_step`, `LogWriter.watch`), saw it finish at ten
+    seconds, so the read rates steps one to four over their ten seconds (train 1681's review of row 15784:
+    the read found the step done, no one having seen it finish, and rated nothing), whether its last log is
+    after the commit (at step six) or at it (step four, taken done at fifteen seconds); the loop's later
+    look leaves the earlier finish it saw, and the writer's close waits for its watcher."""
+    import threading
+    import types
+
+    from dew.state import TokenCount
+    from dew.training import interval as interval_module
+    from dew.training.interval import LogWriter, Reading, Taken, Tally, windowed
+
+    clock = [0.0]
+    monkeypatch.setattr(interval_module, "time", types.SimpleNamespace(time=lambda: clock[0]))
+    ends = {1: 1.0, 2: 3.0, 3: 6.0, 4: 10.0, 5: 15.0, 6: 21.0}
+
+    class Running:
+        """A step's loss its loop never saw done."""
+
+        def __init__(self, step):
+            self.step = step
+
+        def is_ready(self):
+            return clock[0] >= ends[self.step]
+
+        def block_until_ready(self):
+            clock[0] = max(clock[0], ends[self.step])
+            return self
+
+    writer = LogWriter()
+    log = Interval(0.0, None, window=4)
+    log.watching = functools.partial(writer.watch, noted=log.noted)
+    clock[0] = 3.5  # the loop watches step four as it dispatches it
+    log.watched_step(4, Running(4))
+    log.awaited(4)
+    clock[0] = 15.0  # the loop looks again, late, and the read begins once step four has finished
+    log.seen()
+    reading = Reading(np.float32(1.0), {}, np.float32(1.0), None, None, None, {},
+                      (np.float32(1.0), np.float32(1.0)), None, None, {},
+                      scored=TokenCount.words(logged * 4096),
+                      closed=(np.int32(4), np.int32(1), np.float32(0.0), TokenCount.words(4 * 4096)))
+    counts = Interval(0.0, None, since_log=logged, samples=8 * logged, computed=logged * 4096)
+    tallies = tuple(Tally(k, 8 * k, 4096 * k, None, 0.0, 0.0) for k in range(1, logged + 1))
+    # The log at the commit takes its step done at fifteen seconds; the one after, step six at twenty-one,
+    # waits on step four, which it has not seen done.
+    taken = (Taken(6, log, counts, reading, 21.0, tallies, ((4, Running(4)),)) if logged == 6 else
+             Taken(4, log, counts, reading, 15.0, tallies, ()))
+    read, elapsed, done, closed = taken.read(None, 0.0)
+    writer.close()
+    rated, held = windowed(done - elapsed, counts, read, closed, None)
+    assert rated is not None and (rated[0].steps, rated[1]) == (4, 10.0), rated
+    assert held is not None and held.steps == (2 if logged == 6 else 0), held
+    # Closed with its last step done, the writer waits for its watcher, which leaves no thread behind.
+    assert not [thread for thread in threading.enumerate() if thread.name == "dew-step-watcher"]
 
 
 def test_a_log_rates_the_steps_through_the_last_commit_the_loop_saw_done_and_holds_the_rest():
