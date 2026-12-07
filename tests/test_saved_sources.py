@@ -827,6 +827,8 @@ def test_a_run_changing_an_adapted_runs_loop_trains_its_factors_over_the_loop_it
     of its own: its adapter is bound to the decoder the loop now runs, its base stays frozen, every weight
     as the adapter run left it but θ, each of whose rows is the adapter run's one θ, and it trains the
     factors alone (row 15727: the adapted class cloned with the new loop planned off the old base)."""
+    from flax.traverse_util import flatten_dict
+
     from dew.nn.backbones.decoder_stack import Loop
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
@@ -844,17 +846,16 @@ def test_a_run_changing_an_adapted_runs_loop_trains_its_factors_over_the_loop_it
     stepped, _ = trained(changed, tmp_path, "changed")
     assert FROZEN in stepped.variables
 
-    def leaves(tree) -> dict[str, np.ndarray]:
-        return {jax.tree_util.keystr(path): np.asarray(leaf)
-                for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
-
-    before, after = leaves(adapter.variables[FROZEN]), leaves(stepped.variables[FROZEN])
+    # Each collection's leaves by their paths, on the host.
+    before, after, factors, moved = (
+        {path: np.asarray(leaf) for path, leaf in flatten_dict(dict(tree)).items()}
+        for tree in (adapter.variables[FROZEN], stepped.variables[FROZEN], adapter.variables["params"],
+                     stepped.variables["params"]))
     assert set(after) == set(before), sorted(set(after) ^ set(before))[:8]
-    for name, leaf in before.items():
-        expected = np.broadcast_to(leaf, (loop.steps - 1, *leaf.shape)) if "loop_theta" in name else leaf
-        np.testing.assert_array_equal(after[name], expected, err_msg=name)
-    factors, moved = leaves(adapter.variables["params"]), leaves(stepped.variables["params"])
-    assert set(moved) == set(factors) and any(np.any(moved[name] != leaf) for name, leaf in factors.items())
+    for path, leaf in before.items():
+        expected = np.broadcast_to(leaf, (loop.steps - 1, *leaf.shape)) if "loop_theta" in path else leaf
+        np.testing.assert_array_equal(after[path], expected, err_msg=str(path))
+    assert set(moved) == set(factors) and any(np.any(moved[path] != leaf) for path, leaf in factors.items())
 
 
 def test_a_removed_loops_own_modules_leave_its_adapter_and_its_other_targets_stay(tmp_path, monkeypatch):
