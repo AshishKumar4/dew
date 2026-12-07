@@ -631,10 +631,13 @@ def test_a_grouped_mlps_declared_cell_is_its_own_geometry_alone(monkeypatch):
         return gated_mlp.fuses_grouped(rows, (gate, down), None, hook, **{"unclamped_swiglu": True, **given})
 
     def declared(rows=sorted_rows, **given):
-        case = gated_mlp.grouped_case(rows, (gate, down), None, hook, unclamped_swiglu=True, **given)
-        monkeypatch.setitem(gated_mlp.FUSED_CELLS, case.cell, (gated_mlp.FUSED, "a grouped receipt"))
+        target, cell = gated_mlp.grouped_case(rows, (gate, down), None, hook, unclamped_swiglu=True,
+                                              **given).cell
+        assert cell is not None, given
+        monkeypatch.setitem(gated_mlp.FUSED_CELLS, (target, cell), (gated_mlp.FUSED, "a grouped receipt"))
 
-    with generation.assumed("sm90"):
+    # A cell is measured at the products' own precision, so none is read under a default one (the suite's).
+    with jax.default_matmul_precision(None), generation.assumed("sm90"):
         names = list(calls)
         assert not any(fused(**calls[name]) for name in names)
         # Each call's own cell declared in turn: it runs fused, every call not yet declared still apart.
