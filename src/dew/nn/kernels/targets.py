@@ -60,6 +60,14 @@ class Architecture:
     unmeasured, where the reductions are work at no rate (`dew.algebra.cost.cheaper`: a form adding more of
     them is never cheaper); four words a lane's requests (`Work.quad_reductions`) no part states (row
     14289)."""
+    whole_reduction_requests_per_clock: float | None = None
+    """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock where an
+    instruction's lanes cover each 32-byte sector whole (a warp's 32 consecutive floats of a row, 4 sectors),
+    every element-wise request's rate (`Work.global_reductions`), a sector filled in part taking the rest of
+    the half-filled rate's time (`Work.partial_reductions`, `global_reduction_requests_per_clock`): on an A100
+    measured higher than the half-filled rate, a kernel its coalesced fp32 adds bound through Mosaic GPU's
+    own atomic add, at 1 to 4 warpgroups a program and 1 to 4 programs a multiprocessor. None where
+    unmeasured, every request then at the half-filled rate."""
     pair_reduction_requests_per_clock: float | None = None
     """The L2 requests a multiprocessor's element-wise reductions into global memory make a clock where each
     lane reduces two 32-bit words (`.v2.f32`, `Work.pair_reductions`), fitted to whole kernels as
@@ -158,7 +166,7 @@ _AMPERE = Architecture(('mma.sync',), {'16bit': 2048, 'tf32': 1024},
                                       issue_interval=8.7, programs_hide_issue=False),
                        vector_per_clock=128, exponentials_per_clock=CUDA_EXPONENTIALS,
                        integer_per_clock=INTEGER_PER_CLOCK, integer_multiply_adds_per_clock=INTEGER_PER_CLOCK,
-                       global_reduction_requests_per_clock=3.0 / 16)
+                       global_reduction_requests_per_clock=3.0 / 16, whole_reduction_requests_per_clock=0.34)
 
 
 _AMPERE_CONSUMER = Architecture(('mma.sync',), {'16bit': 1024, 'tf32': 512},

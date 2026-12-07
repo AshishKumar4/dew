@@ -2,6 +2,8 @@
 counted from its body, as each warpgroup runs it."""
 
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,7 +17,7 @@ from reference_error import ahead_arm
 from dew.nn import division, programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import emission, emitted, mosaic, mosaic_sm80, operation_work, swizzling
+from dew.nn.kernels.templates import cost, emission, emitted, mosaic, mosaic_sm80, operation_work, swizzling
 from dew.nn.kernels.templates.cost import Chain, Stated, Work
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -492,7 +494,7 @@ def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
         return emission.work_of(kernel)
 
     barriered, plain = work(barriered=True), work(barriered=False)
-    reductions = ("global_reductions", "pair_reductions", "quad_reductions")
+    reductions = ("global_reductions", "partial_reductions", "pair_reductions", "quad_reductions")
     assert [getattr(barriered, name) for name in reductions] == [getattr(plain, name) for name in reductions]
     assert any(getattr(plain, name) for name in reductions)
 
@@ -504,36 +506,62 @@ def test_an_sm80_accumulators_adds_through_shared_memory_request_half_the_sector
     staging of its rows, a chunk of its columns at a time or all of them, plain or in 8 x 8 tiles
     (`mosaic_sm80.ADDED_TILE`): a warp's add reads a row's consecutive floats, or a tile's 4 rows of 8,
     half the 32-byte sectors the accumulator's own fragments request (8 rows of 4 lanes' adjacent pairs a
-    warp's add), and the staged kernel compiles for an A100."""
+    warp's add), each filled whole where each of theirs is filled in half (`Work.partial_reductions`), and
+    the staged kernel compiles for an A100."""
+    fragments, staged = (_sm80_added_work(choice, staging, tiled) for choice in (False, True))
+    assert fragments.global_reductions == fragments.partial_reductions == 2 * staged.global_reductions > 0, (
+        fragments, staged)
+    assert staged.partial_reductions == 0, staged
+    lowered_for(_sm80_added(staged=True, staging=staging, tiled=tiled), (), "sm80").compile()
+
+
+def test_an_sm80_conditionals_adds_price_as_its_costlier_arm():
+    """A conditional the count cannot decide between an sm80 accumulator's adds through a staging (whole
+    sectors) and its fragments' own (twice the sectors, each filled in half) prices its reductions on an
+    A100 as its costlier arm's, where pricing each arm's whole and half-filled requests apart would add the
+    one arm's whole ones to the other's half-filled ones (`cost.most`'s envelope of a total and its part)."""
+    a100 = cost.rates(generation.gpu_target("sm80"), device=False)
+    seconds = [cost.units(_sm80_added_work(choice, 64, tiled=False), a100)[0].reductions
+               for choice in (False, True, None)]
+    assert seconds[2] == max(seconds[:2]) > 0, seconds
+
+
+def _sm80_added(staged: bool | None, staging: int, tiled: bool):
+    """A kernel adding an sm80 accumulator (`mosaic_sm80.Mma`'s layout, 64 x 128 fp32) into global memory
+    (`mosaic_sm80.CpAsync.added`) through a shared staging `staging` columns wide (in `ADDED_TILE`s where
+    `tiled`) where `staged`, else from its fragments; where `staged` is None, a conditional between the two
+    on a float predicate of its program's index, which the count takes both arms of."""
     family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16), m_warps=4)
     shape = (64, 128)
+    kind = plgpu.SMEM((shape[0], staging), jnp.float32, transforms=(
+        plgpu.TilingTransform(mosaic_sm80.ADDED_TILE),) if tiled else ())
 
-    def launch(staged: bool):
-        kind = plgpu.SMEM((shape[0], staging), jnp.float32, transforms=(
-            plgpu.TilingTransform(mosaic_sm80.ADDED_TILE),) if tiled else ())
+    def body(o_ref):
+        def adds(smem):
+            value = plgpu.layout_cast(jnp.zeros(shape, jnp.float32), family.layout)
+            through = functools.partial(family.added, value, o_ref, interpret=False)
+            if staged is None:
+                lax.cond(lax.axis_index("p").astype(jnp.float32) > 0.5, lambda: through(smem=smem),
+                         lambda: through(smem=None))
+            else:
+                through(smem=smem if staged else None)
 
-        def body(o_ref):
-            def adds(smem):
-                value = plgpu.layout_cast(jnp.zeros(shape, jnp.float32), family.layout)
-                family.added(value, o_ref, interpret=False, smem=smem if staged else None)
+        # Allocated as a family's body allocates it, its staging noted (`swizzling.staging_of`).
+        swizzling.run_scoped(adds, kind)
 
-            # Allocated as a family's body allocates it, its staging noted (`swizzling.staging_of`).
-            swizzling.run_scoped(adds, kind)
+    return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32), grid=(2,), grid_names=("p",),
+                        compiler_params=plgpu.CompilerParams())
 
-        return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32),
-                            compiler_params=plgpu.CompilerParams())
 
-    def requests(staged: bool) -> float:
-        # Counted as an A100 lowers them: scalar adds a lane (global f32 adds take vectors from sm90).
-        with generation.assumed("sm80"):
-            traced = jax.make_jaxpr(emission.costed(launch(staged), Stated(steps=0, bytes_accessed=0)))()
-            (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
-                         if "cost_estimate" in equation.params]
-            return emission.work_of(kernel).global_reductions
-
-    fragments, staged = requests(staged=False), requests(staged=True)
-    assert fragments == 2 * staged > 0, (fragments, staged)
-    lowered_for(launch(staged=True), (), "sm80").compile()
+def _sm80_added_work(staged: bool | None, staging: int, tiled: bool) -> Work:
+    """`_sm80_added`'s kernel's count, as an A100 lowers its adds: scalar adds a lane (global f32 adds take
+    vectors from sm90)."""
+    with generation.assumed("sm80"):
+        traced = jax.make_jaxpr(emission.costed(_sm80_added(staged, staging, tiled),
+                                                Stated(steps=0, bytes_accessed=0)))()
+        (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                     if "cost_estimate" in equation.params]
+        return emission.work_of(kernel)
 
 
 def _counted_division(target, operands, forms) -> Work:
