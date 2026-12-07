@@ -847,7 +847,8 @@ class Issuer[Accumulator](abc.ABC):
 
     def held_area(self, consumers: int) -> int | None:
         """The fp32 accumulator elements `consumers` consumers hold where scratch memory rather than registers
-        bounds them (`resources.held_area`: a TPU core's VMEM); None where registers do."""
+        bounds them (`resources.held_area`: a TPU core's VMEM, tcgen05's tensor memory); None where registers
+        do."""
         return None
 
     def value_scratch(self, blocks: dict, outputs: tuple, *, summed: tuple = (), held: tuple = ()) -> tuple:

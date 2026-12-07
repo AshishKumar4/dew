@@ -383,7 +383,8 @@ def shared_programs(most: int, shared: int, block: int) -> int:
 def held_area(family: "Family", consumers: int) -> int:
     """The fp32 accumulator elements `consumers` consumers of `family` hold beside what they hold besides
     (`Family.scalar_registers`): a derived tile's rows times columns at most (`held_rows` at any columns); a
-    family's own where its values live in a core's scratch memory (`Issuer.held_area`: a TPU's VMEM)."""
+    family's own where its values live in a core's scratch memory (`Issuer.held_area`: a TPU's VMEM,
+    tcgen05's tensor memory)."""
     area = family.held_area(consumers)
     if area is not None:
         return area
