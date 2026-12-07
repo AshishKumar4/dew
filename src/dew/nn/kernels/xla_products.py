@@ -11,13 +11,13 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax.linen.dtypes import promote_dtype
+from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.custom_derivatives import SymbolicZero
 
 from ... import _facts
 from ..derivative_kinds import KernelGlue, Protected
-from ..derivatives import contracted, declared_tangent
+from ..derivatives import Realization, Statement, bind, contracted, declared_tangent, held_together
 from ..precision import accumulated, at_least_fp32, ragged, rounded_operand, scaled_partial, stated_algorithm
 from . import generation, targets
 from .templates.product import SCALE_DEPTH
@@ -405,8 +405,8 @@ def _portable_projection(x: jax.Array, kernel: jax.Array, group_sizes: jax.Array
     so an input gradient keeps its input's dtype and a kernel gradient its master's: the portable
     projection `dew.nn.moe.expert_projection`'s XLA route and the GEMM template's portable branch run.
     `out_dtype`, where given, is the dtype its sum rounds to in place of the products' (the template's
-    fp32 accumulator, which its epilogue reads). A protected span (`portable_projection`,
-    `dew.nn.derivatives.declared_tangent`): each rounded operand and barrier holds a rounding the algebra
+    fp32 accumulator, which its epilogue reads). A protected span (`portable_projection`, bound by its
+    meaning, `_portable_projection_meaning`): each rounded operand and barrier holds a rounding the algebra
     pass must not move."""
     x, kernel = promote_dtype(x, kernel, dtype=dtype)
     accumulated = xla_ragged_dot(x, kernel, group_sizes, precision=precision,
@@ -414,49 +414,40 @@ def _portable_projection(x: jax.Array, kernel: jax.Array, group_sizes: jax.Array
     return accumulated.astype(out_dtype or x.dtype)
 
 
-def _portable_projection_jvp(dtype: Dtype | None, precision: PrecisionLike, out_dtype: Dtype | None,
-                    primals: tuple[jax.Array, jax.Array, jax.Array],
-                    tangents: tuple[jax.Array, jax.Array, jax.Array]
-                    ) -> tuple[jax.Array, jax.Array | SymbolicZero]:
-    x, kernel, group_sizes = primals
-    dx, dkernel, _ = tangents
-    output = jnp.asarray(portable_projection(x, kernel, group_sizes, dtype, precision, out_dtype))
-    work = at_least_fp32(jnp.result_type(output.dtype, x.dtype, kernel.dtype))
-    compute = jnp.dtype(dtype) if dtype is not None else jnp.result_type(x.dtype, kernel.dtype)
-    # A symbolic zero tangent contributes no term, so none is formed.
-    live = [(name, tangent) for name, tangent in (('x', dx), ('kernel', dkernel))
-            if not isinstance(tangent, SymbolicZero)]
-    if not live:
-        return output, SymbolicZero(jax.typeof(output))
-    # The tangents keep their dtypes to this point whatever produced them, so an activation's bf16 cotangent
-    # is not fused into a wider expression: XLA's excess-precision simplification (`SimplifyFPConversions`,
-    # on under `xla_allow_excess_precision`, its default) drops a round trip through bf16 a fusion forms.
-    # Both live, the same barrier is the rule's dual (`with_tangents_formed`): its transpose returns `x`'s
-    # cotangent only with the kernel's gradient formed.
-    held = dict(zip((name for name, _ in live),
-                    jax.lax.optimization_barrier(tuple(tangent for _, tangent in live)),
-                    strict=True))
-    terms = []
-    # Each rounded operand is held in the work dtype, which holds the rounding whatever the operand's own
-    # (an fp16 master's largest value rounds to bf16's 65536, which fp16 does not hold).
-    if 'x' in held:
-        matrix = jnp.asarray(rounded_operand(kernel.astype(work), compute))
-        terms.append(xla_ragged_dot(
-            held['x'].astype(work), matrix.astype(work), group_sizes, precision=precision,
-            preferred_element_type=work))
-    if 'kernel' in held:
-        inputs = jnp.asarray(rounded_operand(x.astype(work), compute))
-        terms.append(xla_ragged_dot(
-            inputs.astype(work), held['kernel'].astype(work), group_sizes, precision=precision,
-            preferred_element_type=work))
-    total = terms[0] if len(terms) == 1 else terms[0] + terms[1]
-    tangent = jax.lax.optimization_barrier(total.astype(output.dtype))
-    return output, tangent
+def _portable_projection_meaning(x: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
+                                 dtype: Dtype | None, precision: PrecisionLike, out_dtype: Dtype | None = None
+                                 ) -> jax.Array:
+    """What `_portable_projection` is, the meaning its every derivative is JAX's of (`portable_projection`):
+    the grouped product of its operands each rounded to the compute dtype (`rounded_operand`, a straight-
+    through rounding, so a tangent is never rounded a second time), held in the work dtype (the widest of
+    the output, input and kernel dtypes, at least fp32: an fp16 master's largest value rounds to bf16's
+    65536, which fp16 does not hold), summed there and rounded once to the output's dtype. Its first
+    derivative is `dx @ Q(kernel) + Q(x) @ dkernel`, so an input gradient keeps its input's dtype and a
+    kernel gradient its master's; its second the product of the two directions, a bilinear form's, which
+    a typed replay of a program it is part of differentiates wide (row 15781). The rounding to the output
+    is held (`optimization_barrier`): XLA's excess-precision simplification (`SimplifyFPConversions`) would
+    drop a round trip through bf16 a fusion forms. Its compute dtype is the primal's, flax's promotion of
+    the operands themselves (`canonicalize_dtype`: a weak float32 row beside a bf16 bank computes in bf16),
+    so its tangent is of its primal's dtype."""
+    compute = jnp.dtype(canonicalize_dtype(x, kernel, dtype=dtype))
+    output = compute if out_dtype is None else jnp.dtype(out_dtype)
+    work = at_least_fp32(jnp.result_type(output, x.dtype, kernel.dtype))
+    inputs = jnp.asarray(rounded_operand(x.astype(work), compute))
+    matrix = jnp.asarray(rounded_operand(kernel.astype(work), compute))
+    summed = xla_ragged_dot(inputs, matrix, group_sizes, precision=precision, preferred_element_type=work)
+    return jax.lax.optimization_barrier(summed.astype(output))
 
 
-portable_projection = contracted("test_a_portable_grouped_projection_holds_every_order")(
-    declared_tangent(Protected(), _portable_projection, _portable_projection_jvp,
-                     nondiff_argnums=(3, 4, 5), symbolic_zeros=True))
+portable_projection = bind(
+    Statement("test_a_portable_grouped_projection_holds_every_order", meaning=_portable_projection_meaning,
+              nondiff_argnums=(3, 4, 5)),
+    # A protected span: each rounded operand and barrier of its value holds a rounding the algebra pass must
+    # not move. Its tangents (`x`'s, the kernel's, the group sizes') scheduled through one barrier, every
+    # live floating one a lone one too (`held_together`): each keeps its dtype before the derivative widens
+    # it, an activation's bf16 direction or cotangent fused into no wider expression (XLA's excess-precision
+    # simplification, `SimplifyFPConversions`, drops a round trip through bf16 a fusion forms), and, both
+    # live, the transpose returns `x`'s cotangent only with the kernel's gradient formed.
+    Realization(_portable_projection, kind=Protected(), schedule=held_together))
 
 
 def decoded_dot(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | None) -> jax.Array:

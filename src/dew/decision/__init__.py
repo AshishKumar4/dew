@@ -69,7 +69,16 @@ if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
     from dew.decision.rows import NONE_OF_THE_ABOVE, Encoding
     from dew.decision.scoring import Brier, Combined, LogLoss, RankedProbability, ScoringRule, Spherical
     from dew.decision.sources import PretrainedDecision
-    from dew.decision.task import TASK_FILE, Budget, Decide, Finalists, Knockout, Usage, Weights
+    from dew.decision.task import (
+        TASK_FILE,
+        Budget,
+        ConfidenceExit,
+        Decide,
+        Finalists,
+        Knockout,
+        Usage,
+        Weights,
+    )
 
 _EXPORTS = {
     "AURC": "dew.decision.metrics",
@@ -91,6 +100,7 @@ _EXPORTS = {
     "ChoiceAnswer": "dew.decision.questions",
     "Combined": "dew.decision.scoring",
     "Confidence": "dew.decision.questions",
+    "ConfidenceExit": "dew.decision.task",
     "Decide": "dew.decision.task",
     "DecisionHead": "dew.decision.head",
     "DecisionInputs": "dew.decision.inputs",
@@ -178,6 +188,7 @@ __all__ = [
     "ChoiceAnswer",
     "Combined",
     "Confidence",
+    "ConfidenceExit",
     "Decide",
     "DecisionHead",
     "DecisionInputs",

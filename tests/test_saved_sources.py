@@ -722,6 +722,12 @@ def leaves_alike(tree, alike) -> None:
         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(other), strict=True)
 
 
+def named_leaves(tree) -> dict[str, np.ndarray]:
+    """Each leaf of `tree` on the host, by its path in the tree."""
+    return {jax.tree_util.keystr(path): np.asarray(leaf)
+            for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
+
+
 @pytest.mark.mesh(devices=8)
 def test_a_diffusion_run_starts_from_a_saved_diffusion_run_as_from_its_task(tmp_path):
     """A diffusion run that starts from a saved diffusion run (`--pretrained <run>`, `--source.step latest`)
@@ -784,6 +790,65 @@ def test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen(tmp_pat
     assert 0 < sum(leaf.size for leaf in jax.tree.leaves(from_adapted.variables["params"])) == factors
 
 
+def test_a_fresh_run_of_a_gated_loop_trains_its_gate_by_the_exit_objective(tmp_path):
+    """A fresh language model's run whose model states a looped decoder with an exit gate, its objective
+    stating nothing of the exit, trains the gate at its first step by the exit objective's default weight
+    (`exit_settings`, `LMRunConfig.fresh_gate`): the gate, drawn at zero, moves (row 15793: the run read only
+    its own loop, so nothing trained the gate). An objective weighing the passes itself (`pass_weights`)
+    trains as it states, the exit objective not added beside it, which it would refuse."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.objectives.lm.objective import LMObjective
+
+    gated = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                          dtype="float32", loop=Loop(2, exit_gate=True, step_norm=False)))
+    run = dataclasses.replace(lm(tmp_path, drawn=False), model=gated)
+    state, _ = trained(run, tmp_path, "gated")
+    assert np.any(np.asarray(state.variables["params"]["early_exit_gate"]["kernel"]) != 0)
+    weighed = ObjectiveConfig(functools.partial(LMObjective, pass_weights="mean"))
+    assert int(trained(dataclasses.replace(run, objective=weighed), tmp_path, "weighed")[0].step) == 1
+    # A preference objective, a token scorer that weighs no gate, takes no exit weight.
+    from dew.config.lm import LMRunConfig
+    from dew.objectives.rl.preference import DPOObjective
+
+    assert isinstance(run, LMRunConfig)
+    model = CausalTransformer(vocab_size=64, **dict(gated.fields))
+    preferring = dataclasses.replace(run, objective=ObjectiveConfig(functools.partial(DPOObjective)))
+    assert preferring.fresh_gate(model) == {}
+
+
+def test_a_gated_runs_resume_keeps_the_exit_weight_its_record_states(tmp_path):
+    """A fresh gated run (`exit_settings`, `LMRunConfig.fresh_gate`) resumed from its record trains with the
+    exit objective's weight that record states, none where it states none: a run started before row 15793,
+    which trained its gate by nothing and recorded no weight, resumes on a later Dew, where a new run's
+    derived weight would compute otherwise than its checkpoint, refused (row 15793's review); a run started
+    on it records the weight it derived and resumes with it."""
+    from run_kinds import scalars, trained_record
+
+    from dew.config import RunConfig
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.objectives.lm.objective import LMObjective
+
+    gated = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                          dtype="float32", loop=Loop(2, exit_gate=True, step_norm=False)))
+    run = dataclasses.replace(lm(tmp_path, drawn=False), model=gated)
+    # One trained as an earlier Dew trained it, its gate trained by nothing, its record stating no weight.
+    unweighed = ObjectiveConfig(functools.partial(LMObjective, exit_entropy=None))
+    trained(dataclasses.replace(run, objective=unweighed), tmp_path, "earlier",
+            trainer={"checkpoint_final": True})
+    trained(run, tmp_path, "later", trainer={"checkpoint_final": True})
+    earlier, later = tmp_path / "runs" / "earlier", tmp_path / "runs" / "later"
+    record = RunConfig.load(str(earlier))
+    dataclasses.replace(record, objective=record.objective.without_fields("exit_entropy")).save(str(earlier))
+    assert "exit_entropy" in RunConfig.load(str(later)).objective.fields
+    for directory in (earlier, later):
+        assert max(scalars(trained_record(directory, {"trainer.steps": 2}))) == 2
+    # The fresh run's own config resumed as it was given, its trainer naming the run as a command line's
+    # does: it reads the weight its record holds, deriving none afresh, and continues (row 15821: refused).
+    named = {"name": "named", "checkpoint_final": True}
+    trained(run, tmp_path, "named", trainer=named)
+    assert int(trained(run, tmp_path, "named", trainer={**named, "steps": 2})[0].step) == 2
+
+
 def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, monkeypatch):
     """A language model's run that trained an adapter over a looped decoder starts another that removes the
     loop (REMOVED) and names no adapter of its own: its base stays frozen, the loop's θ dropped from it and
@@ -806,18 +871,52 @@ def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, 
     assert FROZEN in adapter.variables and FROZEN in unlooped.variables, (adapter.variables.keys(),
                                                                           unlooped.variables.keys())
 
-    def leaves(tree) -> dict[str, np.ndarray]:
-        return {jax.tree_util.keystr(path): np.asarray(leaf)
-                for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
-
-    factors = leaves(adapter.variables["params"])
-    assert set(leaves(unlooped.variables["params"])) == set(factors)
-    base = {name: leaf for name, leaf in leaves(adapter.variables[FROZEN]).items()
+    factors = named_leaves(adapter.variables["params"])
+    assert set(named_leaves(unlooped.variables["params"])) == set(factors)
+    base = {name: leaf for name, leaf in named_leaves(adapter.variables[FROZEN]).items()
             if "loop_theta" not in name}
-    held = leaves(unlooped.variables[FROZEN])
+    held = named_leaves(unlooped.variables[FROZEN])
     assert set(held) == set(base), sorted(set(held) ^ set(base))[:8]
     for name, leaf in base.items():
         np.testing.assert_array_equal(held[name], leaf, err_msg=name)
+
+
+def test_a_run_changing_an_adapted_runs_loop_trains_its_factors_over_the_loop_it_now_runs(tmp_path,
+                                                                                          monkeypatch):
+    """A language model's run that trained an adapter over an implicitly looped decoder starts another that
+    changes the loop (three passes, a θ row for each later pass: `Loop.theta_passes`) and names no adapter
+    of its own: its adapter is bound to the decoder the loop now runs, its base stays frozen, every weight
+    as the adapter run left it but θ, each of whose rows is the adapter run's one θ, and it trains the
+    factors alone (row 15727: the adapted class cloned with the new loop planned off the old base)."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                           dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
+    first = dataclasses.replace(lm(tmp_path, drawn=False), model=looped)
+    adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
+                         lora=LoRA(rank=2, modules=("q_proj",)))
+    loop = Loop(3, implicit=True, step_norm=False, theta_passes=3)
+    changed = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
+                                  source=SourceOptions(step="latest"), loop=loop,
+                                  model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
+    started = changed.prepare().objective
+    assert started.model.loop == loop
+    stepped, _ = trained(changed, tmp_path, "changed")
+    assert FROZEN in stepped.variables
+
+    # Each collection's leaves by their paths, on the host.
+    before, after, factors, moved = (
+        {path: np.asarray(leaf) for path, leaf in flatten_dict(dict(tree)).items()}
+        for tree in (adapter.variables[FROZEN], stepped.variables[FROZEN], adapter.variables["params"],
+                     stepped.variables["params"]))
+    assert set(after) == set(before), sorted(set(after) ^ set(before))[:8]
+    for path, leaf in before.items():
+        expected = np.broadcast_to(leaf, (loop.steps - 1, *leaf.shape)) if "loop_theta" in path else leaf
+        np.testing.assert_array_equal(after[path], expected, err_msg=str(path))
+    assert set(moved) == set(factors) and any(np.any(moved[path] != leaf) for path, leaf in factors.items())
 
 
 def test_a_removed_loops_own_modules_leave_its_adapter_and_its_other_targets_stay(tmp_path, monkeypatch):
@@ -846,6 +945,69 @@ def test_a_removed_loops_own_modules_leave_its_adapter_and_its_other_targets_sta
     assert not any("early_exit_gate" in name or "loop_theta" in name for name in held)
     with pytest.raises(ValueError):
         _unlooped(loaded.adapt(LoRA(rank=2, modules=("early_exit_gate",)), key=0))
+
+
+def test_a_looped_decision_adapter_run_and_the_runs_it_starts_train_its_factors_and_leave_its_base_unmoved(
+        tmp_path, monkeypatch):
+    """A decision run training a LoRA adapter over a fresh looped backbone (an implicit loop, its θ drawn
+    fresh) holds its backbone's base weights frozen apart (`FROZEN`): a training step leaves every base weight
+    as the checkpoint holds it and moves the adapter's factors; and so does a run started from that run
+    (`--pretrained <run>`, naming no adapter of its own), its backbone looped as the run's or its loop
+    removed (REMOVED). Its loop no family's layout writes, the run starts from its native release, its task's
+    bundle carrying the adapter (`PretrainedDecision.of`; row 15718: the bundle thawed its backbone, so the
+    run trained its base); an unlooped run's release is its family's, the factors merged."""
+    from dew.config import REMOVED
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    adapted_loop = Loop(2, implicit=True, step_norm=False)
+    first = dataclasses.replace(decision(tmp_path, drawn=False), lora=LoRA(rank=2, modules=("q_proj",)),
+                                loop=adapted_loop, calibrate=False)
+
+    def stepped(run, name: str, **fields):
+        # The run's first variables and its state after a training step: the base unmoved, the factors
+        # moved.
+        started = run.prepare().objective.init(jax.random.key(0))
+        state, _ = trained(run, tmp_path, name, **fields)
+        assert FROZEN in started and FROZEN in state.variables, (started.keys(), state.variables.keys())
+        base, held = named_leaves(started[FROZEN]), named_leaves(state.variables[FROZEN])
+        assert base and set(held) == set(base), sorted(set(held) ^ set(base))[:8]
+        trains = named_leaves(state.variables["params"])
+        assert not [each for each in trains
+                    if "backbone" in each and "lora_" not in each and "loop_theta" not in each]
+        for each, leaf in base.items():
+            np.testing.assert_array_equal(held[each], leaf, err_msg=each)
+        factors = {each: leaf for each, leaf in trains.items() if "lora_B" in each}
+        drawn = named_leaves(started["params"])
+        assert factors and all(np.any(leaf != drawn[each]) for each, leaf in factors.items()), sorted(factors)
+    stepped(first, "adapted", trainer={"checkpoint_final": True})
+    for loop in (None, REMOVED):
+        later = DecisionRunConfig.cli(["--pretrained", str(tmp_path / "runs" / "adapted"), "--source.step",
+                                       "latest"], default=dataclasses.replace(first, loop=loop, lora=None))
+        backbone = later.prepare().objective.model.backbone
+        assert backbone.loop == (adapted_loop if loop is None else None)
+        stepped(later, f"from_adapted_{loop}")
+
+
+def test_a_fresh_run_adapting_a_looped_decoders_exit_gate_trains_its_factors(tmp_path):
+    """A fresh language model's run training LoRA on a looped decoder's exit gate, a one-feature kernel
+    ([emb, 1]), beside a projection, draws the gate's factors at the shapes its adapted module declares
+    (`lora_A` [emb, rank], `lora_B` [rank, 1]) and trains them, its base frozen (row 15728: the draw read
+    the kernel as all input, `lora_A` [emb, 1, rank], and the run was refused at its first draw)."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.backbones.looping import EXIT_ENTROPY
+    from dew.objectives.lm.objective import LMObjective
+
+    gated = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                          dtype="float32", loop=Loop(2, exit_gate=True, step_norm=False)))
+    # The exit objective, which trains the gate, stated: a fresh model's loop is its own, not the run's.
+    objective = ObjectiveConfig(functools.partial(LMObjective, exit_entropy=EXIT_ENTROPY))
+    state, _ = trained(dataclasses.replace(lm(tmp_path, drawn=False), model=gated, objective=objective),
+                       tmp_path, "gated", lora=LoRA(rank=2, modules=("q_proj", "early_exit_gate")))
+    assert FROZEN in state.variables
+    gate = state.variables["params"]["early_exit_gate"]
+    assert (np.shape(gate["lora_A"]), np.shape(gate["lora_B"])) == ((16, 2), (2, 1))
+    assert np.any(np.asarray(gate["lora_B"]) != 0)
 
 
 def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its_loop_and_refuses_its_export(
@@ -903,6 +1065,71 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its
     assert DecisionRunConfig.load(str(tmp_path / "runs" / "unlooped")).loop == REMOVED
     unlooped = Pretrained.load(str(tmp_path / "runs" / "unlooped"))
     assert unlooped.model.loop is None and unlooped.export()
+
+
+def test_an_earlier_dews_loop_change_over_an_adapted_run_trains_its_factors_over_the_loop_it_now_runs(
+        tmp_path, monkeypatch):
+    """A run an earlier Dew recorded changing an adapted run's loop one choice at a time (its flat
+    `loop_theta_per_pass` and `loop_steps`, `config.earlier._LoopChange`) and naming no adapter of its own
+    starts as a run stating that loop does: its adapter bound to the decoder the loop now runs, its base
+    frozen, θ a row a later pass, each row the adapter run's one θ, and it trains the factors alone (row
+    15795: the adapted class cloned with the new loop planned off the old base)."""
+    import json
+
+    from flax.traverse_util import flatten_dict
+
+    from dew.checkpoints import RUN_FILE
+    from dew.config import RunConfig
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                           dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
+    first = dataclasses.replace(lm(tmp_path, drawn=False), model=looped)
+    adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
+                         lora=LoRA(rank=2, modules=("q_proj",)))
+    stated = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
+                                 source=SourceOptions(step="latest"),
+                                 model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
+    directory = tmp_path / "earlier"
+    stated.save(str(directory))
+    # Its record as an earlier Dew wrote it: the loop's change in flat fields, its passes a count.
+    record = json.loads((directory / RUN_FILE).read_text())
+    held = record.get("fields", record)
+    held.update(loop_theta_per_pass=True, loop_steps=3)
+    held.pop("loop", None)
+    (directory / RUN_FILE).write_text(json.dumps(record))
+    earlier = RunConfig.load(str(directory))
+    assert earlier.prepare().objective.model.loop.theta_passes == 3
+    stepped, _ = trained(earlier, tmp_path, "earlier_run")
+    # Each collection's leaves by their paths, on the host.
+    before, after, factors, moved = (
+        {path: np.asarray(leaf) for path, leaf in flatten_dict(dict(tree)).items()}
+        for tree in (adapter.variables[FROZEN], stepped.variables[FROZEN], adapter.variables["params"],
+                     stepped.variables["params"]))
+    assert set(after) == set(before), sorted(set(after) ^ set(before))[:8]
+    for path, leaf in before.items():
+        expected = np.broadcast_to(leaf, (2, *leaf.shape)) if "loop_theta" in path else leaf
+        np.testing.assert_array_equal(after[path], expected, err_msg=str(path))
+    assert set(moved) == set(factors) and any(np.any(moved[path] != leaf) for path, leaf in factors.items())
+
+
+def test_a_source_takes_a_model_holding_a_field_no_record_writes_in_its_place():
+    """A source's model replaced by one alike that holds a field no record writes (a callable initializer)
+    and no wrapper is taken in its place (`Pretrained.with_model`), its adapter, none, read off the
+    wrappers its class was made in alone (row 15840: the boundary recorded every field of the model and
+    refused it)."""
+    import jax.numpy as jnp
+    from flax import linen as nn
+
+    from dew.interop.pretrained import Pretrained
+
+    model = nn.Dense(1)
+    variables = model.init(jax.random.key(0), jnp.zeros((1, 1), jnp.int32))
+    source = Pretrained(model, variables, None, {}, None, {})
+    replaced = nn.Dense(1, kernel_init=lambda key, shape, dtype: jnp.zeros(shape, dtype))
+    taken = source.with_model(replaced, key=0)
+    assert taken.model is replaced and taken.adapter is None
 
 
 def test_a_source_held_packed_takes_a_looped_model_in_its_place(tmp_path, monkeypatch):

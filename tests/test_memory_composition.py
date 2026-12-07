@@ -136,6 +136,75 @@ def factor_draw(initialize, model, lora):
     return draw
 
 
+class _DroppedMemory(nn.Module):
+    """A linear memory network whose input drops half its features (Flax's `Dropout`), drawing the call's
+    `dropout` stream, as a user's network may."""
+
+    dtype: jnp.dtype | None = None
+
+    @nn.compact
+    def __call__(self, x):
+        dropped = nn.Dropout(0.5, deterministic=False)(x)
+        return nn.Dense(x.shape[-1], use_bias=False, dtype=self.dtype)(dropped)
+
+
+def test_a_looped_memory_decoders_training_step_draws_its_networks_dropout_in_every_pass():
+    """A training step of a decoder looping its memory layers, the model drawing no dropout of its own and
+    its memories' networks drawing theirs (Flax's `Dropout`), runs every pass with the call's streams: its
+    gradients are the same at one key and other at another (row 15800: a step drawing no dropout of the
+    model's ran its later passes as calls of one program, which carries no stream, and the networks'
+    dropout found none)."""
+    memory = InContextMemory(network=_DroppedMemory(), heads=2, head_features=8, chunk=4, normalize=True,
+                             learning_rate=Gate(scale=STEP))
+    model, variables, ids = _looped(memory)
+    gradients = jax.jit(_step_gradients(model, variables, ids))
+    first, again, other = (jax.tree.leaves(gradients(jax.random.key(seed))) for seed in (1, 1, 2))
+    for one, two in zip(first, again, strict=True):
+        np.testing.assert_array_equal(one, two)
+    assert any(not np.array_equal(one, two) for one, two in zip(first, other, strict=True))
+
+
+def test_a_looped_memory_decoders_step_rounding_its_inner_gradients_traces_its_passes_apart():
+    """A training step of a decoder looping its memory layers, the model drawing no dropout of its own and
+    its memories' inner products rounding their gradients stochastically (Qwix's `stochastic_rounding`
+    stream, which no scan of the passes carries), traces its passes apart, each drawing its own rounding:
+    its compiled program holds no loop of the passes, though each memory draws every stream the call gives
+    (`InContextMemory._keys`), its dropout's among them (row 15800's review: that draw sent the step to
+    the scan)."""
+    pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    model, variables, ids = _looped(None)
+    rounding = Quantization(patterns=(INNER,), bwd_qtype="int8", bwd_stochastic_rounding="uniform")
+    quantized = rounding.apply(model)
+    compiled = jax.jit(_step_gradients(quantized, variables, ids)).lower(jax.random.key(1)).compile()
+    assert not any("looped/while" in traced for instruction in hlo_instructions(compiled).values()
+                   for traced in instruction.traced)
+
+
+def _looped(memory: InContextMemory | None):
+    """A `decoder` of `memory` looping its two memory layers three times, its variables drawn and its
+    tokens."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    model = decoder(memory, loop=Loop(3, layers=(0, 2)))
+    ids = jax.random.randint(jax.random.key(3), (ROWS, LENGTH), 0, 37)
+    return model, nn.unbox(model.init(jax.random.key(0), ids)), ids
+
+
+def _step_gradients(model: nn.Module, variables, ids):
+    """`model`'s training step's gradient of its logits' squared sum over `ids`, a function of the step's key
+    (`training_rngs`: every stream a run's step gives)."""
+    from dew.objectives.base import training_rngs
+
+    def gradients(key):
+        def loss(held):
+            return jnp.sum(jnp.square(model.apply(held, ids, train=True, rngs=training_rngs(key))))
+        return jax.grad(loss)(variables)
+    return gradients
+
+
 @pytest.mark.parametrize("name", sorted(ADAPTED))
 def test_an_adapter_on_a_memorys_inner_kernels_trains_drops_and_merges(name):
     """LoRA on inner kernels of two memory layers (`dew.lora`), every head's or one head's alone: fresh,
@@ -429,7 +498,8 @@ def test_a_memory_decoder_marks_and_climbs_by_the_paths_it_can_take(capsys):
     nothing, is among them, wrapped or not, and the decoder's remat ladder skips by them. A linear
     memory on the delta rule marks the rule's port's decay, inverse and memory on the recurrence, and
     its chunk scan's carry under an input quantization of its first head, which takes it off the
-    recurrence; its ladder takes the rung recomputing the rule's memory alone. Titans' memory marks its
+    recurrence; its ladder takes the recurrence rung, which recomputes the rule's memory (its one recurrence
+    memory: no log-linear levels). Titans' memory marks its
     carry and its chunks' own values (row 6577), and its ladder has no such rung: it climbs through
     `save_dot_except_mlpwi`, which keeps the chunks, to `full`, the one rung that recomputes them."""
     from jax.ad_checkpoint import print_saved_residuals
@@ -473,9 +543,9 @@ def test_a_memory_decoder_marks_and_climbs_by_the_paths_it_can_take(capsys):
         delta, delta_rungs = kept(layer("delta_rule"))
         quantized, _ = kept(layer("delta_rule"), quantized=True)
     titans, titans_rungs = kept(layer("titans"))
-    assert set(DELTA_RESIDUALS) <= delta and "all_but_delta_memory" in delta_rungs
+    assert set(DELTA_RESIDUALS) <= delta and "all_but_recurrence_memory" in delta_rungs
     assert CARRY in quantized
-    assert {CARRY, CHUNK} <= titans and "all_but_delta_memory" not in titans_rungs
+    assert {CARRY, CHUNK} <= titans and "all_but_recurrence_memory" not in titans_rungs
     # Every rung that changes what its layers keep, in order: `save_dot_except_mlpwi` keeps the chunks (and
     # the MLP's names no more but its down projection's), `full` alone recomputes them (train 933 F2: kept
     # alike, the climb skipped one).

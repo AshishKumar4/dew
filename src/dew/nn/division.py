@@ -24,7 +24,9 @@ from dew.nn.float_bits import (
     float_bits,
     lowered_rounded,
     quiet_nan_bits,
+    raised_exactly,
     raw_fields,
+    stored_zero,
 )
 from dew.nn.programs import UNROUNDED, register_entrywise
 
@@ -280,6 +282,77 @@ def correctly_rounded_divide(numerator: jax.typing.ArrayLike, denominator: jax.t
     numerator, denominator = jnp.broadcast_arrays(jnp.asarray(numerator, jnp.float32),
                                                   jnp.asarray(denominator, jnp.float32))
     return correctly_rounded_divide_p.bind(numerator, denominator)
+
+
+ROW_DIRECT = 2.0 ** -79
+"""The least first quotient (`RN(a y)`) `row_quotient`'s direct path takes: its quotients at least 2^-80,
+each of their remainders a nonzero multiple of at least 2^-126 (a quotient's last place at least 2^-103, a
+total's at least 2^-23), so normal on a backend that flushes subnormals too."""
+
+ROW_RAISE = 90
+"""The power of two `row_quotient` raises a small quotient's numerator by (`raised_exactly`), exactly: a
+quotient down to 2^-170 lands at least 2^-80 raised, its remainders normal (any smaller one lands on zero),
+and a numerator under `ROW_DIRECT` times a total of at most 2^116 stays finite."""
+
+ROW_HALF = 2.0 ** -60
+"""Half the subnormal grid raised by `ROW_RAISE` (2^-150 2^90): a raised quotient this far from the grid
+point it lands on lies halfway between two."""
+
+
+def row_quotient(numerator: jax.Array, total: jax.Array, *, fma, reciprocal) -> jax.Array:
+    """`numerator / total`, both fp32, `total` broadcastable to `numerator` (a row's total, its other axes
+    one), IEEE division's bit for bit, from the row's reciprocal and fused multiply-adds: one division a row
+    and an element's quotient in fmas and products, a kernel's finish where a division of each element is
+    its register peak (an H100's attention forward at a head of 256, 245 live registers of 255; its stated
+    division, `dew.algebra.derive.Reduction.quotient`). `reciprocal(total)` must be `RN(1 / total)`: a
+    Mosaic kernel's `div.rn.f32` (its plain division lowers to `div.full.f32`, which is not), or
+    `correctly_rounded_divide(1, total)` in JAX. `fma(x, y, z)` is `x y + z` rounded once (a kernel's
+    `math.fma`). Its domain: a total of zero or in [1, 2^116], any numerator; operands of other dtypes
+    their own division.
+
+    With `y = RN(1/t)`, `q0 = RN(a y)` is within one and a half units of the quotient's last place, one
+    correction by its remainder `RN(a - t q0)` makes it faithful, whose remainder an fma computes exactly,
+    and Markstein's theorem (IA-64 and Elementary Functions, Theorem 8.10) makes the second correction
+    `RN(q1 + r1 y)` the quotient rounded to nearest, while each remainder lies on fp32's grid (`ROW_DIRECT`).
+    A smaller quotient is computed on its numerator raised by 2^90 from its bits (`raised_exactly`, a
+    subnormal numerator's too), correctly rounded there with its exact remainder, and landed onto fp32's
+    grid from its bits (`lowered_rounded`: a subnormal's grid, ties to even), a raised quotient lying
+    exactly halfway between two grid points (`ROW_HALF`) moved to the farther only where its remainder says
+    the true quotient lies past it: no step reads or makes a subnormal by fp32 arithmetic, so a backend
+    that flushes them (XLA's CPU) computes it as an IEEE one does (`software_divide`'s concern, row 4023).
+    A zero or NaN remainder (an exact quotient, an infinite numerator) leaves its quotient, so signed zeros
+    and `inf / t` are IEEE's; a massless row's zero total gives `a / 0` and `0 / 0` from the numerator's
+    bits (`stored_zero`)."""
+    if numerator.dtype != jnp.float32 or total.dtype != jnp.float32:
+        return numerator / total
+    inverse = reciprocal(total)
+    first = numerator * inverse
+    direct = _row_corrected(numerator, first, total, inverse, fma)
+    small = jnp.abs(first) < ROW_DIRECT
+    # The small quotients' numerators alone raised, so no other element's overflows.
+    raised = raised_exactly(jnp.where(small, numerator, jnp.zeros_like(numerator)), jnp.int32(ROW_RAISE))
+    quotient = _row_corrected(raised, raised * inverse, total, inverse, fma)
+    remainder = fma(-total, quotient, raised)
+    landed = lowered_rounded(quotient, jnp.int32(ROW_RAISE))
+    apart = quotient - raised_exactly(landed, jnp.int32(ROW_RAISE))
+    farther = (jnp.abs(apart) == ROW_HALF) & (jnp.abs(remainder) > 0) & ((remainder > 0) == (apart > 0))
+    settled = lowered_rounded(quotient + apart, jnp.int32(ROW_RAISE))
+    # A massless row's zero total: IEEE's quotient from the numerator's bits, a signed infinity or NaN for
+    # zero, which a flushing backend's product would make NaN of a subnormal numerator.
+    infinite = jnp.copysign(jnp.float32(jnp.inf), numerator) * jnp.copysign(jnp.float32(1), total)
+    massless = jnp.where(stored_zero(numerator) | jnp.isnan(numerator), jnp.float32(jnp.nan), infinite)
+    quotient = jnp.where(small, jnp.where(farther, settled, landed), direct)
+    return jnp.where(total == 0, massless, quotient)
+
+
+def _row_corrected(numerator, first, total, inverse, fma):
+    """`first` (`RN(a y)`) corrected twice by its remainder (`row_quotient`'s account): `RN(a / total)` where
+    the remainders lie on fp32's grid; each correction skipped where its remainder is zero or NaN."""
+    def step(quotient):
+        remainder = fma(-total, quotient, numerator)
+        return jnp.where(jnp.abs(remainder) > 0, fma(remainder, inverse, quotient), quotient)
+
+    return step(step(first))
 
 
 def _divide_transpose(cotangent, numerator, denominator):

@@ -156,7 +156,11 @@ class PretrainedDecision(Pretrained):
                              f"task's is a {type(task.tokenizer).__name__}")
         head = task.model.head
         decision_format(head.release_format)
-        encoder, backbone = task.model.backbone, thaw(part(task.variables, "backbone"))
+        # The backbone's weights split as the task holds them (an adapter's factors training beside its frozen
+        # base, `FROZEN`), as a decoder run's bundle holds its run's (`Pretrained.from_saved`): a run started
+        # from the bundle trains what the task's run trained, its base frozen (row 15718: thawed, a run
+        # started from an adapter run trained its base).
+        encoder, backbone = task.model.backbone, part(task.variables, "backbone")
         # A backbone a decision context reads through cross-attention is its source's, carrying the task's
         # model (`PretrainedDecoder.carrying`).
         decoder = PretrainedDecoder.carrying(encoder, backbone).bound(encoder, backbone)

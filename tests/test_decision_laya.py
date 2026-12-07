@@ -151,6 +151,33 @@ def test_the_rule_catches_a_head_that_ignores_the_question_type():
     assert not isinstance(failed.value, Inconclusive)
 
 
+def test_a_task_whose_backbone_is_partly_frozen_releases_its_frozen_weights_too(tmp_path):
+    """A task whose backbone holds some of its weights frozen and no adapter (`dew.batch.freeze`, its token
+    table and first layer `FROZEN`), as a decision run's partly frozen backbone leaves it, releases every
+    tensor the task holding them all unsplit releases, each alike (`PretrainedDecision.export`), and its
+    saved release, loaded as stored, releases them again alike (row 15718's review: a bundle keeps the
+    task's split, and the writer, which reads each weight by its route under `params`, left the frozen ones
+    out)."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.batch import FROZEN, freeze
+    from dew.decision.sources import PretrainedDecision
+    from dew.interop import Pretrained
+
+    checkpoint = tiny()
+    frozen = {name for name in checkpoint.variables["params"]["backbone"] if "embed" in name} | {"layers_0"}
+    split = freeze(checkpoint.variables, lambda path: not frozen & set(map(str, path)))
+    assert flatten_dict(dict(split[FROZEN]["backbone"]))
+    whole = PretrainedDecision.of(checkpoint).export()
+    released = PretrainedDecision.of(replace(checkpoint, variables=split))
+    released.save(tmp_path / "released")
+    reloaded = Pretrained.load(tmp_path / "released", param_dtype="auto")
+    for tensors in (released.export(), reloaded.export()):
+        assert set(tensors) == set(whole)
+        for name, tensor in whole.items():
+            np.testing.assert_array_equal(np.asarray(tensors[name]), np.asarray(tensor), err_msg=name)
+
+
 def logits(checkpoint: Decide, *, parallel: bool) -> dict[str, np.ndarray]:
     """Each question's option logits, one row per question as Laya runs them."""
     found = {}

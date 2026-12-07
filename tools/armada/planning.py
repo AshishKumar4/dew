@@ -112,9 +112,16 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
                 each_row, []), changes.setdefault(each_row, []), probes.setdefault(each_row, []),
                 placed=False)
             # Kept only where its green run is kept by its key, as the task reads it.
-            if found is not None and ci.recorded(
-                    ci.green_key(python, ci.row(python, name, group), each, found[0]["key"]),
-                    token) is not None:
+            place = ci.row(python, name, group)
+            exact = (ci.recorded(ci.green_key(python, place, each, found[0]["key"]), token)
+                     if found is not None else None)
+            if found is not None and exact is not None:
+                if ci.prepared_row(place) and not (
+                        exact_hit(exact, name, place, common, found[0]["key"], found[0].get("epoch"), reading,
+                                  inline=False)
+                        and ci.run_keys.has_prepare_baseline(python, place, each, exact["row"], token)):
+                    misses[each_row].insert(0, "this commit needs its own prepare baseline")
+                    continue
                 if coverage is not None and not ci.invocation.SITE.fullmatch(group):
                     coverage.observe(found[0].get("parts"))
                 return f"{each}:{found[0]['key']}"
@@ -281,6 +288,25 @@ def reused_classes(network: bool = False) -> list[str]:
     return held if own in held else [own, *held]
 
 
+def exact_hit(record, name: str, place: str, common: str, key: str, epoch: str | None,
+              reading: "Reading | None", *, inline: bool) -> TypeGuard[dict]:
+    """The keyed green both the planner and the task are entitled to reuse, on the observed epoch."""
+    return (isinstance(record, dict) and isinstance(record.get("row"), dict)
+            and usable_record(record, placed=False, inline=inline) and record.get("key") == key
+            and record["row"].get("name") == place and record["row"].get("exitCode") == 0
+            and ci.standing(record, epoch) and ci.fresh(record, name, common, reading))
+
+
+def hit_row(python: str, place: str, record: dict, held: str, token: str,
+            named: dict[str, tuple[str, str]] | None) -> dict | None:
+    if ci.prepared_row(place) and not ci.run_keys.has_prepare_baseline(
+            python, place, held, record["row"], token):
+        return None
+    if named is not None:
+        named[record["row"]["name"]] = (held, record["key"])
+    return {**record["row"], "cached": record["key"]}
+
+
 def reused(python: str, name: str, split: str, common: str, network: bool = False,
            kept: tuple[str, str] | None = None, reading: "Reading | None" = None,
            named: dict[str, tuple[str, str]] | None = None, *, inline: bool = False,
@@ -297,30 +323,26 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
         return None
     place = ci.row(python, name, split)
+
     if kept is not None:
         found, current = ci.recorded(ci.green_key(python, place, *kept), token), None
         try:
             current = ci.epoch(python, place, kept[0], common, token)[0]
         except ci.Unread:
             found = None
-        if (usable_record(found, placed=False, inline=inline) and found["key"] == kept[1]
-                and ci.fresh(found, name, common, reading)
-                and ci.standing(found, current)):
-            if named is not None:
-                named[found["row"]["name"]] = kept
-            return {**found["row"], "cached": found["key"]}
+        if exact_hit(found, name, place, common, kept[1], current, reading, inline=inline):
+            return hit_row(python, place, found, kept[0], token, named)
         # The read-only fleet planner resolves the exact, placement-independent token it emitted.
         # A kept task may replace it only with another placement-independent hit. Untagged execution
         # tasks alone check records against the resources of the real run.
-        if not replacement:
+        if not replacement or ci.prepared_row(place):
             return None
     hit = ci.green_record(python, name, split, common, token, ci.reused_classes(network), reading, [],
                           placed=kept is None, inline=inline)
     if hit is None:
         return None
-    if named is not None:
-        named[hit[0]["row"]["name"]] = (hit[1], hit[0]["key"])
-    return {**hit[0]["row"], "cached": hit[0]["key"]}
+    record, held = hit
+    return hit_row(python, place, record, held, token, named)
 
 
 def fresh(recorded: dict, name: str, common: str, reading: "Reading | None" = None) -> bool:
@@ -339,9 +361,6 @@ CELL_STOPS = "check1_cell_stops"
 id, where it judged two cells or more (`stopped`): the next plan draws the site whole to its cells' lowest,
 and a cell stopped past it to its own look alone (`site_entries`; test_attention_mosaic's hook site drew
 its 12 cells to 640 for one, the rest deciding at 64, 5,217 of a train's 34,241 draw-seconds)."""
-
-CELL_ID = re.compile(r"[\w+.-]+")
-"""A cell's parameter id a map task can draw alone: one `invocation.SITE` reads in its split."""
 
 
 def rate(python: str, name: str, test: str, spans: Sequence[tuple[int, int]], measured: Mapping[str, float],
@@ -466,7 +485,7 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
             stop = stops.get((name, test), Stop(0))
             # A site whose cells stopped apart draws whole to their lowest look (`cell_entries`).
             cells = (stop.cells if len(stop.cells) > 1 and "[" not in test
-                     and all(CELL_ID.fullmatch(cell) for cell in stop.cells) else {})
+                     and all(ci.invocation.CELL_ID.fullmatch(cell) for cell in stop.cells) else {})
             stopped = min(cells.values()) if cells else stop.look
             spans = ci.costs.cut_draws(mark, rates, target, pace, ceiling, stopped)
             maps = []

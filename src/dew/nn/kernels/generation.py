@@ -832,16 +832,20 @@ def _held_still(forward: Callable, portable: Callable, kind: TangentKind) -> Cal
 
     def tangent(primals, tangents):
         # The output's own tangent is zero: it is computed from operands held still. Its value the attached
-        # output again, so a third order takes its tangent too (8573's head review: 32 where 48).
+        # output again, so a third order takes its tangent too (8573's head review: 32 where 48). An operand
+        # no tangent reaches is held still (a symbolic zero, `symbolic_tangent`), as the nested forward's
+        # rule holds it: its zero direction never meets an infinite factor (a square root's at zero, of a
+        # side an attention's prologue reads).
         output, *operands = primals
-        return attached(output, *operands), jax.jvp(portable, tuple(operands), tuple(tangents[1:]))[1]
+        return attached(output, *operands), symbolic_tangent(portable, tuple(operands), tuple(tangents[1:]),
+                                                             output)
 
     def holding(output, *operands):
         del operands
         return output
 
     attached = contracted("test_an_embedding_lookup_holds_every_order")(
-        declared_tangent(kind, holding, tangent))
+        declared_tangent(kind, holding, tangent, symbolic_zeros=True))
 
     def run(*operands, **options):
         output, saved = forward(*jax.lax.stop_gradient(operands), **options)
@@ -851,35 +855,13 @@ def _held_still(forward: Callable, portable: Callable, kind: TangentKind) -> Cal
 
 
 def symbolic_tangent(portable: Callable, operands, tangents, output):
-    """`portable(*operands)`'s tangent along `tangents`, for a custom JVP rule declared with symbolic zeros:
-    `operands` a tree (a call's arguments, None leaves dropped as JAX flattens them) and `tangents` a tree
-    like it whose `SymbolicZero` leaves hold their operands still, the moving operands alone perturbed, so a
-    held one's zero direction never meets an infinite factor (`_perturbed_tangent`); with none moving,
-    `output`'s symbolic zero (`zero_from_primal`). A kernel's portable tangent (`linear_tangent`) and a
-    group's exact sum's (`dew.algebra.scan._portable_pair_jvp`) alike."""
-    import jax
-    from jax.custom_derivatives import SymbolicZero
+    """`portable(*operands)`'s tangent along `tangents`, for a custom JVP rule declared with symbolic zeros
+    (`dew.nn.derivatives.live_tangent`: `operands` a tree, None leaves dropped as JAX flattens them, the
+    moving leaves alone perturbed, none moving `output`'s symbolic zeros). A kernel's portable tangent
+    (`linear_tangent`) and a group's exact sum's (`dew.algebra.scan._portable_pair_jvp`) alike."""
+    from dew.nn.derivatives import live_tangent
 
-    directions = jax.tree.leaves(tangents, is_leaf=lambda leaf: isinstance(leaf, SymbolicZero))
-    live = [not isinstance(direction, SymbolicZero) for direction in directions]
-    return _perturbed_tangent(portable, operands, live, itertools.compress(directions, live), output)
-
-
-def _perturbed_tangent(portable: Callable, operands, live: Sequence[bool], moving, output=None):
-    """`portable`'s tangent at `operands` along `moving`, the directions of the leaves `live` masks alone,
-    the others held as constants: a zero direction would meet an infinite factor (inf * 0, NaN, where a
-    bias's own tangent was 1: rows 8757, 6740). With none live, `output`'s symbolic zeros, in its dtypes:
-    an instantiated zero met the next infinite factor past the rule (a held group of
-    `scan._portable_pairs`, its pairs zero, through a `sqrt`: 0 * (0.5 / 0), NaN; train 1484's K-F2)."""
-    import jax
-    from jax.custom_derivatives import zero_from_primal
-
-    from dew.nn import programs
-
-    if not any(live):
-        return zero_from_primal(output, symbolic_zeros=True)
-    perturbed, fill = programs.holes(operands, live)
-    return jax.jvp(lambda *values: portable(*fill(values)), tuple(perturbed), tuple(moving))[1]
+    return live_tangent(portable, operands, tangents, output)
 
 
 def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *, kind: TangentKind,
@@ -923,7 +905,7 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     import jax.numpy as jnp
     from jax.custom_derivatives import SymbolicZero, zero_from_primal
 
-    from dew.nn.derivatives import contracted, declared_tangent
+    from dew.nn.derivatives import contracted, declared_tangent, held_tangent
 
     def produced_jvp(primals, tangents):
         output, saved = produced(*primals)
@@ -968,9 +950,8 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
             return output, zero_from_primal(output)
 
         def tangent(residuals, moving):
-            operands, _ = residuals
-            return _perturbed_tangent(portable, operands, [index in live for index in range(len(directions))],
-                                      moving)
+            return held_tangent(portable, residuals[0], [index in live for index in range(len(directions))],
+                                moving, None)
 
         def transposed(residuals, cotangent):
             operands, saved = residuals

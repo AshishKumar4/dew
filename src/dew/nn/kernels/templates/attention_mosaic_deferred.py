@@ -16,8 +16,8 @@ def step(program: _Program, spec: algebra.Forward, scored: Callable, q, index, s
     values' slot (`Slots.previous`), the logits read while that product runs on (`Family.product_with`'s
     `between`), its softmax under it; the product retired before the sums' rescale, and the step's weights
     carried to the next step's, the walk's last ones the drain's (`drained`). No accumulator a product in
-    flight writes is read, no second fp32 logits tile held. With `pingpong` (`attention_mosaic_forward.
-    _PingPong`) it issues both products in its turn, taken once its key tile is in and given once both are
+    flight writes is read, no second fp32 logits tile held. With `pingpong` (`mosaic.Turns`) it issues both
+    products in its turn, taken once its key tile is in and given once both are
     issued: its partner's softmax runs under them, FlashAttention 3's two overlaps together."""
     family, tiles = program.family, program.tiles
     (acc,), weights = accumulators, carry[-1]
@@ -25,10 +25,12 @@ def step(program: _Program, spec: algebra.Forward, scored: Callable, q, index, s
 
     def issued():
         keys = slots["keys"].transpose((1, 0))
+        prev_values = slots.previous("values")
+
         def deferred():
             # The sums a value only where interpreted: a scoped walk's accumulator is a ref issued into in
             # place, which the logits' scope returns none of.
-            sums = family.deferred_products(acc, weights, slots.previous("values"))
+            sums = family.deferred_products(acc, weights, prev_values)
             if pingpong is not None:
                 pingpong.give()
             return sums if isinstance(sums, jax.Array) else None

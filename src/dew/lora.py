@@ -1386,6 +1386,13 @@ def recorded_adapter(wrappers: Sequence[Wrapper]) -> AdapterRecord | None:
     return next((wrapper for wrapper in wrappers if isinstance(wrapper, AdapterRecord)), None)
 
 
+def installed_adapter(model: nn.Module) -> AdapterRecord | None:
+    """The LoRA bound among the wrappers `model`'s class was made in (`registry.wrapper_layers`), or None:
+    read off the classes alone, never the model's fields, so a model holding one no record writes (a
+    callable initializer) is read as any other."""
+    return recorded_adapter([layer._dew_wrapper() for layer in wrapper_layers(type(model))[1]])
+
+
 def _record(bound: _Bound) -> AdapterRecord:
     """The bound adapter as a model record holds it."""
     targets = bound.targets
@@ -1490,14 +1497,20 @@ def _factors(name: str, layout: WeightLayout, variables: Variables, rank: int) -
     out, inner = layout.shape
     transpose = layout.transpose or tuple(range(len(kernel_shape)))
     stored = tuple(kernel_shape[axis] for axis in transpose)
-    split = next((k for k in range(len(stored) + 1)
-                  if math.prod(stored[:k]) == out and math.prod(stored[k:]) == inner), None)
-    contracted = len(stored) - (split or 0)
-    if (split is None or sorted(transpose[split:]) != list(range(contracted))
-            or sorted(transpose[:split]) != list(range(contracted, len(stored)))):
+
+    def splits(k: int) -> bool:
+        # The stored axes before `k` the output's, the rest the input's, which lead the kernel. Each side
+        # holds an axis: an empty side's product is 1 too, so a one-feature kernel (an exit gate's
+        # [emb, 1]) would otherwise read as all input (row 15728).
+        return (math.prod(stored[:k]) == out and math.prod(stored[k:]) == inner
+                and sorted(transpose[k:]) == list(range(len(stored) - k))
+                and sorted(transpose[:k]) == list(range(len(stored) - k, len(stored))))
+    split = next((k for k in range(1, len(stored)) if splits(k)), None)
+    if split is None:
         raise ValueError(
             f"{name} stores [out, in] {layout.shape} from a kernel of {kernel_shape} "
             f"transposed {transpose}, whose input axes do not lead the kernel")
+    contracted = len(stored) - split
     module = layout.paths[0][:-1]
     prefix = name.removesuffix(".weight")
     a, b = FACTORS

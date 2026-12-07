@@ -706,6 +706,40 @@ def test_the_4b_steps_forward_compiles_spill_free_on_tensor_memory_for_a_b200(ro
 
 
 @COMPILES_ON_CPU
+def test_a_wide_output_keeping_forward_compiles_spill_free_as_derived_for_an_h100():
+    """A causal bf16 forward 256 wide (8 query heads over 2, 4,096 tokens) keeping its output for the
+    backward (`Kept.OUTPUT`) compiles spill-free at its derived config on a compile-only H100 without
+    certification fallback (`mosaic_failures`): before `settled_store` skipped `midpoint_settled` on
+    already-saturated register epilogues, ptxas kept the 64 x 256 accumulator live across the epilogue
+    and spilled 8 bytes at two consumers' 240-register budget."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn.kernels import tuning
+
+    tokens, heads, kv_heads, width = 4096, 8, 2, 256
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, kv_heads, width), jnp.bfloat16)
+
+    def forward(query, key, value):
+        return attention_mosaic.forward(query, key, value, spans, None, residuals=template.Kept.OUTPUT)
+
+    with generation.assumed("sm90"):
+        op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL)
+        ba = op.bind(*args, residuals=template.Kept.OUTPUT, interpret=False)
+        target = generation.gpu_target()
+        config = op.derived(ba, target)
+        assert config is not None and op.legal(ba, config, target), config
+        case = KernelCase("h100 d256 kept-output forward", lambda: (forward, (query, key, key)))
+        with tuning.pinned({attention_mosaic.MosaicForward: config}):
+            found = compile_mosaic_kernels([case], "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+
+
+@COMPILES_ON_CPU
 @pytest.mark.parametrize("width", [128, 256])
 def test_the_walked_backward_of_the_4b_heads_compiles_spill_free_on_a_b200(width):
     """Qwen3.5-4B's heads (16 query heads over 4, 12,288 causal tokens) at widths 128 and 256 on a

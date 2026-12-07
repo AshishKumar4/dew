@@ -2108,17 +2108,22 @@ class DecoderRunConfig(RunConfig):
                              "decoder that loops its layers")
         if self.loop == REMOVED:
             return _unlooped(start)
-        if self.loop is not None:
-            model = model.with_loop(self.loop)
-            if self.loop.theta_passes is not None:
-                start = dataclasses.replace(start, variables=_theta_rows(start.variables,
-                                                                         self.loop.theta_passes))
-        counted = model if self.handed_passes is None else model.with_passes(self.handed_passes)
-        unlooped = isinstance(model, Looped) and model.loop is None
-        if counted is None or unlooped:
-            raise ValueError(f"this {type(model).__name__} has no loop: state the run's loop (`Loop`, its "
-                             "block of layers and passes) beside its passes")
-        return start.with_model(counted, key=self.trainer.key)
+        def changed(base):
+            # The decoder its wrappers (an adapter) wrap, under the run's loop and at its passes.
+            if self.loop is not None:
+                base = base.with_loop(self.loop)
+            counted = base if self.handed_passes is None else base.with_passes(self.handed_passes)
+            if counted is None or (isinstance(base, Looped) and base.loop is None):
+                raise ValueError(f"this {type(base).__name__} has no loop: state the run's loop (`Loop`, its "
+                                 "block of layers and passes) beside its passes")
+            return counted
+
+        if self.loop is not None and self.loop.theta_passes is not None:
+            start = dataclasses.replace(start, variables=_theta_rows(start.variables, self.loop.theta_passes))
+        # The changed decoder under its wrappers applied anew, an adapter among them reading the decoder its
+        # loop now runs (`dew.lora._View`, `rewrapped`) and bound again to it (`Pretrained.with_model`; row
+        # 15727: a clone of the adapted class planned off the old base).
+        return start.with_model(rewrapped(model, changed), key=self.trainer.key)
 
 
 REMOVED = "removed"
@@ -2185,9 +2190,9 @@ def _unlooped(start: "Pretrained") -> "Pretrained":
     named = {"/".join(path) for path in kept_paths}
     fresh = tuple(name for name in start.fresh
                   if name in named or any(path.startswith(f"{name}/") for path in named))
-    unlooped = dataclasses.replace(start, model=model, variables=variables, fresh=fresh)
-    # Its adapter, where it holds one, bound to the model without the loop (`Pretrained.bound`).
-    return unlooped if start.adapter is None else unlooped.bound(model, variables)
+    # The model without the loop in place over the weights it keeps, read off its own declaration above and
+    # drawing none, its adapter bound to it as `Pretrained.with_model` binds one (`Pretrained.bound`).
+    return dataclasses.replace(start, model=model, variables=variables, fresh=fresh).bound(model, variables)
 
 
 def _theta_rows(variables, passes: int):

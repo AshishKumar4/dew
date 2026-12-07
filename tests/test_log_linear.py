@@ -101,7 +101,42 @@ def test_key_heads_serve_their_own_value_heads_packed():
                          length=LENGTH, seeds=SEEDS[True], conditioning=WEIGHED_SEEDS)
 
 
-def _tokens(length: int, where, values):
-    """A bf16 operand `[1, length, 1, 1]`, zero but at the tokens `where`, which take `values`."""
-    return jnp.zeros((1, length, 1, 1), jnp.bfloat16).at[0, jnp.asarray(where)].set(
-        jnp.asarray(values).reshape(-1, 1, 1))
+def test_the_bf16_fast_levels_are_as_exact_as_fla():
+    """A bf16 call under the fast forms, which takes fla's chunked arithmetic for its levels above a 64-token
+    block (`log_linear._fla_levels`), on par from float64 with recorded fla-core's own `chunk_log_linear_attn`
+    (`log_linear_sites`' 'fast levels/one sequence', check 1), its output and every operand's gradient, the
+    truth fla's naive form in float64: the default route of a bf16 call that packs no document, which no
+    check held (row 15787)."""
+    from log_linear_sites import the_fast_levels_are_as_exact_as_fla
+
+    the_fast_levels_are_as_exact_as_fla("fast levels/one sequence")
+
+
+def test_a_rung_recomputing_the_levels_keeps_none_of_their_reads_for_the_backward():
+    """A bf16 call under the fast forms (its levels above a 64-token block fla's chunked arithmetic,
+    `log_linear._levels_above`) keeps its levels' reads for its backward, each named
+    (`Residual.LOG_LINEAR_LEVELS`), and under a rung recomputing the levels (`residuals.recomputing`) keeps
+    none: each level's read a region its backward forms again, so one call's backward holds a level's reads
+    at a time where it held every level's (row 15770: compiled for an A100 at log-linear-mamba2's widths,
+    3.01 GB against 1.92; run, 2,734 MB against 1,723 at 6.3% more time)."""
+    import dataclasses
+
+    from jax._src.ad_checkpoint import saved_residuals
+
+    from dew.nn.kernels import generation
+    from dew.nn.residuals import Residual, recomputing
+
+    rows, length, heads, width = 1, 256, 2, 64
+    shapes = (jax.ShapeDtypeStruct((rows, length, 1, width), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((rows, length, heads, width), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, length, heads), jnp.float32),
+        jax.ShapeDtypeStruct((rows, length, heads, levels(length)), jnp.bfloat16))
+
+    def named_saved(names) -> list:
+        with recomputing(names), generation.run_precision(
+                dataclasses.replace(generation.numerics(), forms="fast")):
+            saved = saved_residuals(functools.partial(log_linear_attention, scale=1.0), *shapes)
+        return [aval for aval, why in saved if Residual.LOG_LINEAR_LEVELS in str(why)]
+
+    kept, recomputed = named_saved(None), named_saved((Residual.LOG_LINEAR_LEVELS,))
+    assert kept and not recomputed, (kept, recomputed)

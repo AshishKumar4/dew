@@ -1006,3 +1006,104 @@ def test_a_b200_takes_cudnn_at_the_calls_it_timed_and_the_template_beside_them()
         beside = [taken(2, 2048, 2048, 8, 2, 64), taken(3, 257, 513, 8, 2, 64),
                   taken(2, 12288, 12288, 16, 4, 256, "own"), taken(1, 12288, 12288, 16, 4, 256, "cross")]
     assert timed == ["cudnn"] * 4 and beside == ["template"] * 4, (timed, beside)
+
+
+def test_a_differentiated_calls_residuals_are_what_a_policy_saving_their_name_keeps():
+    """A differentiated call's residuals, those its backward reads (its rows' maxima, denominators and anchor
+    keys and its split sums) and its output, which its output hook's own backward reads past the call (a
+    gated layer's gate), carry `Residual.ATTENTION_KEPT` at the rule's own forward, so a remat policy saving
+    that name keeps them, its output and split sums among them (`[B, Q, H, Dv]`, `[B, H, Q, Dv]` fp32), its
+    backward replays no forward (its products the plain call's, where saving none replays the forward's), and
+    the gradients under it are the plain call's bit for bit."""
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+    from reference_error import equations
+
+    from dew.nn.residuals import Residual
+
+    rows, tokens, heads, width = 1, 64, 2, 32
+    spans = template.spans(tokens, tokens, rows, causal=True)
+    draws = [jax.random.normal(jax.random.key(seed), (rows, tokens, heads, width), jnp.float32)
+             for seed in range(4)]
+    query, key, value, dout = (draw.astype(jnp.bfloat16) for draw in draws)
+
+    def attended(q, k, v):
+        return attention_route.attend(q, k, v, spans, template.Hooks(output=Hook(jnp.tanh)))
+
+    name = Residual.ATTENTION_KEPT
+    saving = jax.checkpoint(attended, policy=jax.checkpoint_policies.save_only_these_names(name))
+    replaying = jax.checkpoint(attended, policy=jax.checkpoint_policies.nothing_saveable)
+    # Besides its operands and constants, what it saves: each named where the call's rule returns it, so
+    # reported as that call's output.
+    given = ("from the argument", "from a constant")
+    held = [aval.shape for aval, source in saved_residuals(saving, query, key, value)
+            if isinstance(aval, ShapedArray) and not source.startswith(given)]
+    shapes = {(rows, tokens, heads, width), (rows, heads, tokens, width), (rows, heads, tokens)}
+    assert set(held) == shapes, held
+
+    def products_of_backward(form):
+        pull = jax.vjp(form, query, key, value)[1]
+        return sum(eqn.primitive.name == "dot_general" for eqn in equations(jax.make_jaxpr(pull)(dout).jaxpr))
+
+    plain, kept, replayed = map(products_of_backward, (attended, saving, replaying))
+    assert kept == plain < replayed, (plain, kept, replayed)
+    grads = [jax.vjp(form, query, key, value)[1](dout) for form in (attended, saving)]
+    for kept_grad, plain_grad in zip(*grads, strict=True):
+        np.testing.assert_array_equal(np.asarray(kept_grad), np.asarray(plain_grad))
+
+
+def test_an_output_residual_mosaic_call_keeps_only_batch_led_output_and_row_stats():
+    """An ungated bf16 Mosaic call (`Kept.OUTPUT`) names only its `(out, peak, total)` under
+    `Residual.ATTENTION_KEPT` (no wide fp32 split copy or constant sentinel broadcasts), replays no forward
+    launch in its backward, and declares query axis 0 as axis 0 of every Mosaic forward output (`OUTPUT_DIMS`,
+    both `Kept.OUTPUT` and `Kept.SPLIT`)."""
+    import json
+
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax._src.pallas.mpmd import mpmd_map_p
+    from jax.core import ShapedArray
+    from reference_error import equations
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
+    from dew.nn.residuals import Residual
+
+    rows, tokens, heads, width = 2, 128, 2, 64
+    spans = template.spans(tokens, tokens, rows, causal=True)
+    spec = jax.ShapeDtypeStruct((rows, tokens, heads, width), jnp.bfloat16)
+
+    def attended(q, k, v):
+        return attention_route.attend(q, k, v, spans)
+
+    def gated(q, k, v):
+        return attention_route.attend(q, k, v, spans, template.Hooks(output=Hook(jnp.tanh)))
+
+    with generation.assumed("sm90"):
+        saving = jax.checkpoint(
+            attended, policy=jax.checkpoint_policies.save_only_these_names(Residual.ATTENTION_KEPT))
+        replaying = jax.checkpoint(attended, policy=jax.checkpoint_policies.nothing_saveable)
+        given = ("from the argument", "from a constant")
+        held = sorted((aval.shape, aval.dtype) for aval, source in saved_residuals(saving, spec, spec, spec)
+                      if isinstance(aval, ShapedArray) and not source.startswith(given))
+        expected = sorted([((rows, tokens, heads, width), jnp.dtype(jnp.bfloat16)),
+                           ((rows, heads, tokens), jnp.dtype(jnp.float32)),
+                           ((rows, heads, tokens), jnp.dtype(jnp.float32))])
+        assert held == expected, held
+
+        def launches_of_backward(form):
+            traced = jax.make_jaxpr(
+                lambda q, k, v, d: jax.vjp(form, q, k, v)[1](d))(spec, spec, spec, spec).jaxpr
+            return sum(eqn.primitive is mpmd_map_p for eqn in equations(traced))
+
+        plain, kept, replayed = map(launches_of_backward, (attended, saving, replaying))
+        assert kept == plain < replayed, (plain, kept, replayed)
+
+        for form in (attended, gated):
+            traced = jax.make_jaxpr(
+                lambda q, k, v, fn=form: jax.vjp(fn, q, k, v)[0])(spec, spec, spec).jaxpr
+            maps = [eqn for eqn in equations(traced) if eqn.primitive is mpmd_map_p and eqn.outvars]
+            assert maps
+            for eqn in maps:
+                declared = json.loads((eqn.ctx.xla_metadata or {})[OUTPUT_DIMS])
+                assert len(declared) == len(eqn.outvars) and all(
+                    dims and dims[0] == [[0, 0]] for dims in declared), declared

@@ -308,10 +308,19 @@ class LMRunConfig(DecoderRunConfig):
         elif kind == "block_diffusion":
             objective = self.block_objective(model, variables, start)
         else:
-            # A rollout's method fixes the objective settings it names (`PromptRollout.method`).
-            objective = self.objective.build(
+            # A rollout's method fixes the objective settings it names (`PromptRollout.method`). A new run's
+            # fresh model whose own loop gates its exits takes the exit objective too (`fresh_gate`), its
+            # weight recorded among the objective's arguments, so a resume reads it as the run trained it
+            # (`recorded_gate`), where one started before reads none.
+            exits = self.exit_settings()
+            resumed = None if exits or source is not None else self.resumed_run()
+            gate = ({} if exits or source is not None else self.recorded_gate(model, resumed)
+                    if resumed is not None else {} if own is not None else self.fresh_gate(model))
+            if gate:
+                run = dataclasses.replace(run, objective=run.objective.with_fields(**gate))
+            objective = run.objective.build(
                 model=model if start is None else start, seq_len=tokens.seq_len, variables=variables,
-                samples=samples, processor=self.processor(), **self.exit_settings(),
+                samples=samples, processor=self.processor(), **exits,
                 **({} if self.rollout is None else self.rollout.objective_settings()))
         # Compiled once: the run's length and its cadences are read off this loader, which `train` trains on.
         loaded, held = self.compiled(objective.data(), self.chain(), self.validation)
@@ -324,6 +333,40 @@ class LMRunConfig(DecoderRunConfig):
         # The stream as the rollout reads it: one drawn ahead registers each batch as the trainer reads it.
         return Prepared(run, objective, rollout.tasks(loaded), metrics=validation, validation=held,
                         rollout=rollout)
+
+    def fresh_gate(self, model) -> dict[str, float]:
+        """The exit objective's weight (`EXIT_ENTROPY`) for the model a new run builds fresh where its own
+        loop gates its exits (`Loop.exit_gate`), which the run's loop states none of (`exit_settings`): its
+        gate, drawn at zero, is trained by that objective alone (row 15793). Only for a language model's
+        objective, which weighs it, stating neither `exit_entropy` nor `pass_weights` (each a weighing of the
+        passes, which it keeps as given); none else."""
+        from dew.nn.backbones.looping import EXIT_ENTROPY
+        from dew.nn.protocols import Looped
+
+        loop = model.loop if isinstance(model, Looped) else None
+        objective = self.objective.bound.func
+        stated = self.objective.fields
+        if (loop is None or not loop.exit_gate or not (isinstance(objective, type)
+                                                       and issubclass(objective, LMObjective))
+                or "exit_entropy" in stated or "pass_weights" in stated):
+            return {}
+        return {"exit_entropy": EXIT_ENTROPY}
+
+    def recorded_gate(self, model, directory: str) -> dict[str, float]:
+        """The exit objective's weight the record of the run this one resumes (in `directory`) holds, where
+        this run would derive it fresh (`fresh_gate`), its caller stating it no more than that run's did: the
+        weight it trained with, so its objective is rebuilt as it recorded it and its resume continues it
+        (row 15821: a resume of the unchanged config derived none and was refused); none where the record
+        holds none, a run started before the weight was derived. The record holds a derived weight as it holds
+        one its caller stated, so a resume that drops a weight its run stated continues with it too."""
+        name = self.trainer.name
+        if name is None or not self.fresh_gate(model):
+            return {}
+        with self.trainer.checkpoints(name) as checkpoints:
+            saved = self._saved_record(directory, checkpoints)
+        recorded = None if saved is None else self._saved_as(saved)
+        held = None if recorded is None else recorded.objective.fields.get("exit_entropy")
+        return {"exit_entropy": float(held)} if isinstance(held, int | float) else {}
 
     def default_metrics(self, *, validates: bool) -> tuple[MetricConfig, ...]:
         """Perplexity, where the run evaluates a validation split it holds."""

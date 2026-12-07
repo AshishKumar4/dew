@@ -129,6 +129,84 @@ FLOWS_FILE = (
 """A GPU tier file of `flows` parametrized GPU flows and one CPU test, each saying it ran."""
 
 
+def test_a_new_commit_executes_its_dry_prepare_once_before_reusing_it(
+        ci, tmp_path, monkeypatch, cache_worker):
+    from armada_support import commit
+
+    url, objects, _ = cache_worker
+    cached(monkeypatch, url)
+    monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", url)
+    monkeypatch.setenv(ci.READ_TOKEN, "token")
+    interpreter(tmp_path, "3.12")
+    dry_checkout(tmp_path)
+    file = "tests/test_gpu_flows_x.py"
+    (tmp_path / file).write_text(FLOWS_FILE.format(flows=1))
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({file + "::test_flow[0]": [0.1, None, 0]}))
+    (tmp_path / "notes.txt").write_text("one\n")
+    old = commit(tmp_path, "first checkout")
+    monkeypatch.setenv("DEW_MAINLINE", old)
+    cpu, group = ci.run_keys.device_class(), "@prepare-sm90"
+    monkeypatch.setattr(ci, "pinned_classes", lambda: [cpu])
+    name = ci.row("3.12", file, group)
+    log, out = tmp_path / "prepared.log", tmp_path / "verdict.json"
+
+    def run():
+        log.unlink(missing_ok=True)
+        assert ci.dry_prepared("3.12", ["prepare:" + file], group, out, 600, "on") == 0
+        [row] = json.loads(out.read_bytes())["rows"]
+        return row
+
+    def plan():
+        return ci.reusable("3.12", [(file, group)], ci.prepare_shared("3.12"), {})
+
+    first = run()
+    assert log.exists() and "cached" not in first
+    baseline = {k: first[k] for k in ("unprepared", "unprepared_cells") if k in first}
+    objects["/" + ci.baseline_key(old, "3.12", name, cpu)] = json.dumps(baseline).encode()
+    assert plan() and run().get("cached") and not log.exists()
+    (tmp_path / "notes.txt").write_text("two\n")
+    new = commit(tmp_path, "changed checkout")
+    ci.run_keys.head_commit.cache_clear()
+    assert not plan()
+    second = run()
+    assert log.exists() and "cached" not in second
+    assert second["prepare_publication"]["key"] == ci.baseline_key(new, "3.12", name, cpu)
+    objects["/" + second["prepare_publication"]["key"]] = json.dumps(baseline).encode()
+    hit = run()
+    assert plan() and hit.get("cached") and "prepare_publication" not in hit and not log.exists()
+    claim = plan()[file, group]
+    token = "prepare:" + ci.kept_token(file, group, claim)
+    # A summary is not the exact keyed object the task will read. Do not pack a row based only on the summary.
+    green = "/" + ci.green_key("3.12", name, cpu, hit["cached"])
+    valid = objects[green]
+    changed = json.loads(valid)
+    for field, value in (("epoch", "not-the-current-epoch"), ("exitCode", 1)):
+        stale_record = json.loads(valid)
+        (stale_record["row"] if field == "exitCode" else stale_record)[field] = value
+        objects[green] = json.dumps(stale_record).encode()
+        assert not plan()
+    changed["row"]["unprepared"] = ["different from the summary"]
+    objects[green] = json.dumps(changed).encode()
+    assert not plan()
+    objects[green] = valid
+    # The real kept token loses its commit baseline after planning. It cannot execute cold inside this
+    # packed task. Its cold replay requests this commit's baseline with ordinary records off.
+    key = "/" + second["prepare_publication"]["key"]
+    objects[key] = b"malformed baseline"
+    assert not plan() and "cached" not in run() and log.exists()
+    del objects[key]
+    log.unlink(missing_ok=True)
+    assert ci.dry_prepared("3.12", [token], "", out, 600, "on") != 0
+    [stale] = json.loads(out.read_bytes())["rows"]
+    assert (stale["name"], stale["kind"]) == (name, ci.STALE) and not log.exists()
+    monkeypatch.setenv("DEW_RECORDS", "off")
+    monkeypatch.setenv("DEW_BASELINES", new)
+    assert ci.dry_prepared("3.12", ["prepare:" + file], group, out, 600, "off") == 0
+    [replayed] = json.loads(out.read_bytes())["rows"]
+    assert log.exists() and "cached" not in replayed and replayed["prepare_publication"]["key"] == key[1:]
+
+
+
 def test_a_dry_prepares_groups_are_its_tests_by_count_in_its_task_and_its_key(
         ci, tmp_path, monkeypatch, cache_worker):
     """A dry prepare's groups (`1/3@prepare-sm90`) are its file's tests cut by their count (prepares.py's
@@ -220,6 +298,33 @@ def test_collected_prepare_groups_run_each_real_variant_node_exactly_once(ci, tm
         users = "1" if process.endswith("-users") else ""
         subprocess.run(command, env={**env, "DEW_TEST_USERS_ARITHMETIC": users}, check=True)
     assert sorted(Path("ran").read_text().splitlines()) == ["normal0", "normal1", "normal2", "users"]
+
+
+def test_legacy_merging_cut_boundaries_cannot_borrow_the_last_group_of_another_layout(
+        ci, tmp_path, monkeypatch):
+    import time
+
+    name = 'tests/test_layout.py'
+    main = 'a' * 40
+    monkeypatch.setenv('DEW_MAINLINE', main)
+    monkeypatch.setenv('DEW_XLA_CACHE_TOKEN', 'token')
+    monkeypatch.setenv('DEW_XLA_CACHE_URL', tmp_path.as_uri())
+    store = ci.r2.FileStore(tmp_path)
+    held = ci.run_keys.device_class()
+    def keep(stamp, spans):
+        for index, (lo, hi, cell) in enumerate(spans, 1):
+            cut = f'{stamp}.{lo}.{hi}.{index}/3@prepare-sm90'
+            key = ci.baseline_key(main, '3.12', ci.row('3.12', name, cut), held)
+            store.put(key, json.dumps({'unprepared': [cell]}).encode())
+    all_three = [(0, 2, 'old first'), (2, 4, 'old middle'), (4, 6, 'old final')]
+    stamp = 'p' + 'b' * 64
+    keep(stamp, all_three)
+    keep(stamp, [(0, 3, 'new first'), (3, 4, 'new middle')])
+    def before():
+        return ci.prepares.before(ci, '3.12', name, '@prepare-sm90', time.monotonic() + 10)
+    assert before() == ci.prepares.UNREAD
+    keep(stamp + '-' + ci.prepares.layout_digest([2, 4, 6]), all_three)
+    assert before() == {cell for _, _, cell in all_three}
 
 
 def test_partial_equal_count_recut_keeps_the_complete_baseline(ci, tmp_path, monkeypatch):

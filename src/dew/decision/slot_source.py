@@ -17,8 +17,9 @@ from dew.collective import read_home, writes_weights
 from dew.data.text import HFTokenizer
 from dew.interop.composite import CompositeSource, HeadComponent, NativeComponent, SourceKind
 from dew.interop.layouts import Unwritable
-from dew.interop.pretrained import Pretrained, with_overrides
+from dew.interop.pretrained import Pretrained
 from dew.interop.releases import HeadFiles
+from dew.interop.routes import with_overrides
 from dew.interop.safetensors_io import LazyTensors
 from dew.registry import dtype_name, import_path
 

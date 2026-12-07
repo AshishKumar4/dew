@@ -387,6 +387,131 @@ def _offline_loads(root, *loads: tuple[object, str]) -> list[tuple[str, int]]:
             (line.split() for line in run.stdout.splitlines() if line.startswith("load "))]
 
 
+def test_a_reused_twin_computes_bit_for_bit_what_a_fresh_one_does_whatever_ran_in_it_before():
+    """Tier 2's float64 twin of a type transformers ships runs in the process every such probe shares
+    (`dew._isolated.reused`, `verify._twin_reset`): two families' twins, built and run there in turn, the
+    first, the second and the first again, give each the logits and every gradient their twin gives in a
+    process of its own, bit for bit, so no state one probe leaves (torch's defaults, its generator, the
+    twin) reaches the next; and two uses at once, the second's twin built and run while the first's waits
+    built, each compute their own, as a use while another holds the process takes one of its own."""
+    from interop_support import tiny_config
+    from transformers import AutoModelForCausalLM
+
+    from dew._isolated import Isolated, reused
+    from dew.interop.verify import (
+        _TWIN_READS,
+        ModelSource,
+        _registered,
+        _shipped,
+        _twin_built,
+        _twin_gradients,
+        _twin_logits,
+        _twin_reset,
+    )
+
+    def built(process, model_type: str) -> np.ndarray:
+        # The family's tiny release built as its twin in `process`; the ids its probe reads.
+        config = tiny_config(model_type)
+        model = AutoModelForCausalLM.from_config(config).float()
+        scatter_weights(model)
+        weights = {name: tensor.detach().numpy() for name, tensor in model.state_dict().items()}
+        source = ModelSource.of(model_type, config.to_dict(), None, None)
+        # A shipped type, built by transformers' own mapping, registering nothing (`_shipped`).
+        assert _shipped(model_type, _registered(source, config))
+        process.call(_twin_built, source, type(config), config.to_dict(), weights, None)
+        return np.random.default_rng(0x7E1).integers(0, config.vocab_size, (2, 8)).astype(np.int64)
+
+    def outputs(process, ids: np.ndarray):
+        # The twin's logits and every gradient under one drawn cotangent.
+        logits = process.call(_twin_logits, ids)
+        cotangent = np.random.default_rng(0xC07).standard_normal(logits.shape)
+        return logits, process.call(_twin_gradients, ids, cotangent)
+
+    def alike(probed, model_type: str) -> None:
+        logits, gradients = probed
+        np.testing.assert_array_equal(logits, fresh[model_type][0])
+        assert set(gradients) == set(fresh[model_type][1])
+        for name, gradient in gradients.items():
+            np.testing.assert_array_equal(gradient, fresh[model_type][1][name], err_msg=name)
+
+    fresh = {}
+    for model_type in ("llama", "qwen2"):
+        with Isolated() as process:
+            fresh[model_type] = outputs(process, built(process, model_type))
+    for model_type in ("llama", "qwen2", "llama"):
+        with reused("tier2-twin", _twin_reset, _TWIN_READS) as process:
+            alike(outputs(process, built(process, model_type)), model_type)
+    # Two uses at once, the second built while the first's twin waits: each computes its own.
+    with reused("tier2-twin", _twin_reset, _TWIN_READS) as first:
+        ids = built(first, "llama")
+        with reused("tier2-twin", _twin_reset, _TWIN_READS) as second:
+            assert second is not first
+            alike(outputs(second, built(second, "qwen2")), "qwen2")
+        alike(outputs(first, ids), "llama")
+
+
+def test_a_reused_process_is_held_by_one_use_and_kept_only_for_what_it_was_started_under(monkeypatch):
+    """A process `dew._isolated.reused` keeps is held by one use at a time, one kept idle: a use while
+    another holds it takes a process of its own, the one given back first kept, the other ended; a later use
+    takes the kept one again. It is kept for what a process starts under: a use under another of a test's
+    cache directories, which no twin reads, takes the kept one; one under another thread count
+    (`OMP_NUM_THREADS`, one of the variables a twin reads) starts a process of its own and ends the kept one,
+    as a use under the first count again ends that one (row 15805: every launch's process was kept idle
+    until the interpreter exited). A kept process that died while idle (killed, or crashed) is reaped and
+    replaced by the next use, under what it was started under or another, which its closed pipe fails
+    none of."""
+    import os
+    import signal
+
+    from dew._isolated import reused
+    from dew.interop.verify import _TWIN_READS
+
+    def borrowed(**settings) -> int:
+        # The process a use under `settings` holds, by its id.
+        for name, value in settings.items():
+            monkeypatch.setenv(name, value)
+        with reused("tier2-twin-held", os.getpid, _TWIN_READS) as process:
+            return process.call(os.getpid)
+
+    def ended(pid: int) -> bool:
+        # Whether the process of id `pid` has exited and been reaped (`Isolated.__exit__` waits on it).
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    def died(pid: int) -> None:
+        # The kept process of id `pid` killed, and waited for until it has exited, left unreaped.
+        os.kill(pid, signal.SIGKILL)
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
+    with (reused("tier2-twin-held", os.getpid, _TWIN_READS) as first,
+          reused("tier2-twin-held", os.getpid, _TWIN_READS) as second):
+        inner, outer = second.call(os.getpid), first.call(os.getpid)
+        assert inner != outer
+    assert ended(outer) and not ended(inner)
+    assert borrowed() == inner
+    assert borrowed(DEW_DATA_CACHE="elsewhere") == inner
+    # A thread count other than the one this process holds, then that one again.
+    held = os.environ.get("OMP_NUM_THREADS")
+    threads = "3" if held == "2" else "2"
+    changed = borrowed(OMP_NUM_THREADS=threads)
+    assert changed != inner and ended(inner)
+    if held is None:
+        monkeypatch.delenv("OMP_NUM_THREADS")
+    else:
+        monkeypatch.setenv("OMP_NUM_THREADS", held)
+    again = borrowed()
+    assert again not in (inner, changed) and ended(changed)
+    # The kept process dead, then a use under what it was started under, then one under another count.
+    died(again)
+    fresh = borrowed()
+    assert fresh != again and ended(again)
+    died(fresh)
+    assert borrowed(OMP_NUM_THREADS=threads) != fresh and ended(fresh)
+
+
 def test_a_verification_of_remote_code_is_recorded_under_its_commit(tmp_path):
     """A passed verification of a repository's own code is recorded under the Hub commit the load
     fetched that code at, beside the config, transformers, torch and Dew it ran under, so the same code

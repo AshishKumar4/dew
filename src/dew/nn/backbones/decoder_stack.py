@@ -16,7 +16,7 @@ import functools
 import math
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from typing import ClassVar, Concatenate, Literal, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, Concatenate, Literal, NamedTuple
 
 import jax
 import jax.extend
@@ -69,6 +69,9 @@ from .layer_names import (
     stage_count,
 )
 from .layer_plan import LayerSpec, run_period
+
+if TYPE_CHECKING:
+    from .looping import RowStop
 
 Block = Callable[[int, str], DecoderBlock]
 """Layer `index`'s block under a module name: what the stack and its stages
@@ -429,6 +432,37 @@ class Loop:
         """Whether every pass leaves through the coda and the final norm as the last does: under an exit
         gate, which weighs each, or `exits`."""
         return self.exit_gate or self.exits
+
+    def drive(self, model: nn.Module, x: jax.Array, stack: Mapping[str, object], *, first: Callable,
+              later: Callable, state: Callable | None = None, stop: "RowStop | None" = None) -> jax.Array:
+        """`model`'s layer stack over `x` by this loop, its passes moved by a rule of the caller's own (a
+        loop whose later passes move its state otherwise than `looping.run_loop`'s: damped, relaxed, reading
+        every layer's departure), as a looped decoder's `looped` override calls it: the layers before the
+        block once, the block's first pass `first(model, a, stack)` from its input `a`, a carry (any tree of
+        arrays), each later pass `later(model, step, a, carry, stack)` (`step` 1 the second) from the carry
+        the pass before left, and the layers after the block once, over the last pass's state
+        `state(carry)` (the carry itself where None). `model` is the decoder, its `loop` this one; `stack`
+        the keywords each `model.stack` call of the call takes (`train`, `decode`, `per_layer_input`,
+        `attention_metadata`). Where the decoder's layers publish what later ones read (`provides`: shared
+        keys and values), the `stack` each pass is handed also holds its publications (`kv_store`), the
+        prelude's beside those it writes, and the coda reads the publications of the pass it runs on, as
+        `run_loop`'s passes read theirs. Each earlier pass exits through the coda into `exits` where the call
+        opens it and every pass exits (`exiting`), as `run_loop`'s passes do. It runs no exit gate, and keeps
+        no cache a pass of its own: it decodes over one pass alone.
+
+        Under `stop` (`looping.RowStop`: an inference call's own, uncached) the tokens it stops after each
+        pass it reads keep that pass's exit state, the coda run on it, and each later pass runs only where
+        some real token has not stopped, over the batch rows still looping alone (`looping.compacted`).
+        `later` and `state` then run row-wise. Each reads the module and the rows it is handed, never the
+        call's: Flax binds the module afresh inside the switch over the rows still looping
+        (`looping._sown_switch`) and refuses one closed over from outside it, and the rows are the bucket's.
+        A row's next carry is a function of its own carry, its own `a` and its own rows of `stack` alone (no
+        statistic over the batch, no draw across rows), and every array of the carry holds the rows first
+        and the tokens second `[B, S, ...]`: a carry or an input holding its rows alone runs every row
+        (`looping._token_aligned`)."""
+        from .looping import _driven
+
+        return _driven(self, model, x, stack, first=first, later=later, state=state, stop=stop)
 
     def _check_blocks(self) -> None:
         """Normalize `blocks` (a single block is `layers`'s) and refuse what several cannot hold."""
