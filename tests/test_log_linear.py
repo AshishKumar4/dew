@@ -110,3 +110,35 @@ def test_the_bf16_fast_levels_are_as_exact_as_fla():
     from log_linear_sites import the_fast_levels_are_as_exact_as_fla
 
     the_fast_levels_are_as_exact_as_fla("fast levels/one sequence")
+
+
+def test_a_rung_recomputing_the_levels_holds_fewer_temporaries_in_a_calls_backward():
+    """A bf16 call's training step under the fast forms (its levels above a 64-token block fla's chunked
+    arithmetic, `log_linear._levels_above`), compiled for this host: under a rung recomputing the levels
+    (`residuals.recomputing`, 'log_linear_levels'), each level's read a region its backward forms again, it
+    holds fewer temporaries than kept, where its backward held every level's reads at once (row 15770: 3.01
+    GB against 1.99 compiled for an A100 at log-linear-mamba2's widths, 2,734 MB against 1,723 run)."""
+    import dataclasses
+
+    from dew.nn.kernels import generation
+    from dew.nn.residuals import Residual, recomputing
+
+    rows, length, heads, width = 1, 2048, 4, 64
+    shapes = (jax.ShapeDtypeStruct((rows, length, 1, width), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((rows, length, heads, width), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, length, heads), jnp.float32),
+        jax.ShapeDtypeStruct((rows, length, heads, levels(length)), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, length, heads, width), jnp.bfloat16))
+
+    def step(q, k, v, g, scales, do):
+        out, pull = jax.vjp(functools.partial(log_linear_attention, scale=1.0), q, k, v, g, scales)
+        return pull(do)
+
+    def temporaries(names) -> int:
+        with recomputing(names), generation.run_precision(
+                dataclasses.replace(generation.numerics(), forms="fast")):
+            compiled = jax.jit(step).lower(*shapes).compile()
+        return compiled.memory_analysis().temp_size_in_bytes
+
+    kept, recomputed = temporaries(None), temporaries((Residual.LOG_LINEAR_LEVELS,))
+    assert recomputed < kept, (kept, recomputed)
