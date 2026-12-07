@@ -396,6 +396,30 @@ def test_tritons_tile_counts_every_stage_where_its_mma_reads_shared_memory_async
         assert tile.stages * step <= targets.shared_budget(target)
 
 
+def test_an_amperes_gpt_oss_forward_takes_a_half_swizzle_width_beside_its_odd_widths():
+    """gpt-oss's expert forward on an A100 (32 experts, 2880 wide: every width the widest swizzle divides it
+    by is an odd number of 64-column rows) derives a width of the half swizzle's beside them
+    (`derivation._derived_columns`: 64 x 160, which ran its grouped forward faster than the 64 x 192 its
+    widest-swizzle widths gave and than 128 x 96); Qwen3-30B-A3B's down projection, 2048 wide (an even number
+    of them), keeps the widest swizzle's widths."""
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    launch = grouped_matmul.MosaicGmm()
+    target = generation.gpu_target("NVIDIA A100-SXM4-80GB")
+
+    def derived(rows: int, experts: int, depth: int, width: int) -> tiling.Tiles:
+        call = launch.bind(bf16((rows, depth)), bf16((experts, depth, width)),
+                           jax.ShapeDtypeStruct((experts,), jnp.int32), interpret=False, out_dtype="bfloat16",
+                           trans_rhs=False, dense=False)
+        tile = launch.derived(call, target)
+        assert tile is not None
+        return tile
+
+    with generation.assumed(target):
+        odd, even = derived(32768, 32, 2880, 2880), derived(65536, 128, 768, 2048)
+    assert odd.block_n % 32 == 0 and odd.block_n % 64, odd
+    assert even.block_n % 64 == 0, even
+
+
 def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_leaves_partial():
     """gpt-oss's expert kernel gradient (2880 deep and wide: 2880 divides by no cooperative wgmma tile's 128
     rows) on an H100 derives a tile the launch takes (`legal`, `candidate`), and a two-consumer 128-row tile,

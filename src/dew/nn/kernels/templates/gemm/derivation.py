@@ -221,15 +221,22 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     walk ranks the widths (`derived`'s `walk`) of a right operand whose blocks lie depth-major (`derived`'s
     `depth_major`: each block's swizzle along its depth, which no width narrows), the widths its family
     stages at a narrower step besides (`Family.staged_column_unit`): a GH200's input gradient into 2,560
-    columns at 160, two 64 x 160 accumulators a consumer and 256 rows a tile."""
+    columns at 160, two 64 x 160 accumulators a consumer and 256 rows a tile. A width an odd number of the
+    widest swizzle's rows, on a family whose products read registers (`Issuer.operands_in_registers`, its
+    blocks staged at the swizzle their width takes), the half swizzle's widths besides: every width the widest
+    swizzle divides it by is an odd number of its rows, so a tile two roles tall holds one swizzle's width at
+    most (gpt-oss's 2880, 45 of them: an A100's grouped forward at 64 x 160 ran faster than at 64 x 192 or
+    128 x 96)."""
     widest = min(width, family.widest_product or width)
     unit = family.column_unit(dtype)
     swizzled = math.lcm(unit, swizzling.SWIZZLE_BYTES // jnp.dtype(dtype).itemsize)
     columns = ([block_n for block_n in range(widest - widest % swizzled, 0, -swizzled)
                 if width % block_n == 0]
                or [block_n for block_n in range(widest - widest % unit, 0, -unit) if width % block_n == 0])
-    narrower = family.staged_column_unit(dtype)
-    if staged and narrower < swizzled:
+    odd = family.operands_in_registers and width % swizzled == 0 and width // swizzled % 2 == 1
+    half = math.lcm(unit, swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES // 2))
+    narrower = family.staged_column_unit(dtype) if staged else half if odd else swizzled
+    if narrower < swizzled:
         columns = sorted({*columns, *(block_n for block_n in range(widest - widest % narrower, 0, -narrower)
                                       if width % block_n == 0)}, reverse=True)
     return [block_n for block_n in columns if block_n % unit_of_call == 0]
