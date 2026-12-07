@@ -760,7 +760,7 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     launchable = not _xla_whatever_its_prologue(found.launch)
     # A launch XLA's with its epilogue in it may be the template's without it: an epilogue keys a cell of its
     # own where a receipt timed it (`grouped_cells.EPILOGUED`), the bare product's cell another. An epilogue
-    # the kernel declined (untileable, or XLA's by name) was weighed with the bare product already.
+    # the kernel declined keys no cell: a launch decided XLA's beside it is XLA's without it.
     launched = found.launch is None or kernel(found.launch) or (
         kernel(found.epilogue) and found.launch.forced is None)
     routes = [found.launch, *([found.prologue] if region.prologue else [])]
