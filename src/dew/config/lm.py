@@ -359,13 +359,14 @@ class LMRunConfig(DecoderRunConfig):
         (row 15821: a resume of the unchanged config derived none and was refused); none where the record
         holds none, a run started before the weight was derived. The record holds a derived weight as it holds
         one its caller stated, so a resume that drops a weight its run stated continues with it too."""
-        if not self.fresh_gate(model):
+        name = self.trainer.name
+        if name is None or not self.fresh_gate(model):
             return {}
-        with self.trainer.checkpoints(self.trainer.name) as checkpoints:
+        with self.trainer.checkpoints(name) as checkpoints:
             saved = self._saved_record(directory, checkpoints)
         recorded = None if saved is None else self._saved_as(saved)
         held = None if recorded is None else recorded.objective.fields.get("exit_entropy")
-        return {} if held is None else {"exit_entropy": held}
+        return {"exit_entropy": float(held)} if isinstance(held, int | float) else {}
 
     def default_metrics(self, *, validates: bool) -> tuple[MetricConfig, ...]:
         """Perplexity, where the run evaluates a validation split it holds."""
