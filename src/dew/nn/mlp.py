@@ -386,7 +386,7 @@ class GatedMLP(nn.Module):
                 return None
             return self.gate_up_proj(x).reshape(*x.shape[:-1], 2, self.hidden_features)
         projections = (self.gate_proj, self.up_proj)
-        if joins(projections, Choice.GATE_UP):
+        if joins(projections, Choice.GATE_UP, x):
             return joined_dense(x, projections, axis=-2)
         return None
 

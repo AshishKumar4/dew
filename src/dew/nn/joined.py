@@ -168,12 +168,14 @@ def projection_requirements[C](of: Callable[[C], Projections], stands_in: str) -
 
 @dataclasses.dataclass(frozen=True)
 class JoinCase:
-    """The projections of one input as the join's selector reads them (`joins`): their `Projections`, and
+    """The projections of one input as the join's selector reads them (`joins`): their `Projections`,
     whether they agree in width, bias, dtype, precision, promotion and product (`uniform`: the join takes the
-    first's product for all)."""
+    first's product for all), and whether their product is float32 or wider (`wide`, as the first's call
+    promotes its input and kernel, `dense._promoted`)."""
 
     projections: Projections
     uniform: bool
+    wide: bool = False
 
     @property
     def cell(self) -> tuple[str, str]:
@@ -187,14 +189,32 @@ JOIN_SUPPORTS: tuple[Requirement[JoinCase], ...] = (
     Requirement('uniform', lambda case: case.uniform,
                 "the projections differ in width, bias, dtype, precision, promotion or product", row=INHERENT,
                 kind='handoff'),
+    Requirement('narrow', lambda case: not case.wide,
+                "their product is float32 or wider, whose sums XLA's GEMM splits along the depth as the "
+                "GEMM's width chooses: one GEMM of the joined widths sums each column otherwise than its "
+                "projection's own call, which a 16-bit product's rounding covers and a float32 one's error "
+                "shows (row 15868)", row=INHERENT, kind='handoff'),
 )
 """What one GEMM needs to stand in for the projections' own calls (`projection_requirements`), and their
 agreement in what one GEMM's columns share."""
 
 
-def join_case(projections: Sequence[nn.Module]) -> JoinCase:
-    """The `JoinCase` of `projections`."""
-    return JoinCase(projections=projections_of(projections), uniform=_agree(projections, widths=True))
+def join_case(projections: Sequence[nn.Module], x: jax.Array | jax.ShapeDtypeStruct) -> JoinCase:
+    """The `JoinCase` of `projections` over their input `x`."""
+    found = projections_of(projections)
+    wide = False
+    # Projections not all plain Denses no join takes (the `dense` requirement): their product's width is moot.
+    if found.leaves is not None and plain_denses(projections):
+        first = projections[0]
+
+        # The dtype the first's call computes its product in, its input, kernel and stored bias promoted as
+        # its call promotes them (`prepared`, `Dense._linear`), read abstractly: no cast is traced.
+        def operands(rows, kernel, bias):
+            return _promoted(first, rows, kernel, bias)[:2]
+
+        rows, promoted = jax.eval_shape(operands, x, found.leaves.kernels[0], found.leaves.stored[0])
+        wide = jnp.result_type(rows.dtype, promoted.dtype).itemsize >= 4
+    return JoinCase(projections=found, uniform=_agree(projections, widths=True), wide=wide)
 
 
 def _agree(projections: Sequence[nn.Module], *, widths: bool) -> bool:
@@ -251,15 +271,15 @@ JOINS = {choice: _join(choice) for choice in CHOICES}
 """The join's selector of each choice a layer joins projections for."""
 
 
-def joins(projections: Sequence[nn.Module], choice: Choice) -> TypeGuard[Sequence[Dense]]:
-    """Whether `projections` run as one GEMM (`joined_dense`), as the join's selector for `choice` reports it
-    (`JOINS`): where the join measured faster on the device and their calls take nothing the join does not
-    reproduce, so each a bare `Dense` (the join's `dense` requirement), which the answer states of them for
-    `joined_dense` (a guard narrows its first argument). Initialization creates each projection's parameters
-    through its own call."""
+def joins(projections: Sequence[nn.Module], choice: Choice, x: jax.Array) -> TypeGuard[Sequence[Dense]]:
+    """Whether `projections` run as one GEMM over their input `x` (`joined_dense`), as the join's selector
+    for `choice` reports it (`JOINS`): where the join measured faster on the device and their calls take
+    nothing the join does not reproduce, so each a bare `Dense` (the join's `dense` requirement), which the
+    answer states of them for `joined_dense` (a guard narrows its first argument). Initialization creates
+    each projection's parameters through its own call."""
     if projections[0].is_initializing():
         return False
-    return select(JOINS[choice], join_case(projections)).kernel == 'joined'
+    return select(JOINS[choice], join_case(projections, x)).kernel == 'joined'
 
 
 @dataclasses.dataclass(frozen=True)

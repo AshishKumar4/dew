@@ -137,16 +137,14 @@ def supported(case: dict[str, str]) -> bool:
 CASES = (
     ('sm90', 'gate_up', 'swiglu', 'none', 'plain', 'bfloat16'),
     ('sm80', 'gate_up', 'geglu', 'bias', 'scaled', 'float16'),
-    ('sm80', 'delta_gates', 'none', 'none', 'plain', 'float32'),
     ('sm90', 'qkv', 'none', 'bias', 'plain', 'float16'),
-    ('sm90', 'gate_up', 'swiglu', 'bias', 'scaled', 'float32'),
+    ('sm80', 'delta_gates', 'none', 'none', 'plain', 'bfloat16'),
     ('sm90', 'gate_up', 'geglu', 'none', 'scaled', 'bfloat16'),
-    ('sm90', 'delta_gates', 'none', 'none', 'plain', 'bfloat16'),
-    ('sm80', 'gate_up', 'swiglu', 'none', 'plain', 'float16'),
-    ('sm80', 'gate_up', 'geglu', 'bias', 'plain', 'bfloat16'),
-    ('sm90', 'qkv', 'none', 'none', 'plain', 'bfloat16'),
-    ('sm90', 'gate_up', 'geglu', 'none', 'plain', 'float32'),
+    ('sm80', 'gate_up', 'swiglu', 'none', 'scaled', 'float16'),
+    ('sm90', 'gate_up', 'swiglu', 'bias', 'plain', 'bfloat16'),
     ('sm90', 'delta_gates', 'none', 'none', 'plain', 'float16'),
+    ('sm90', 'qkv', 'none', 'none', 'plain', 'bfloat16'),
+    ('sm90', 'gate_up', 'geglu', 'none', 'plain', 'bfloat16'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("join")`, regenerated where the axes or the route's support change)."""
@@ -211,8 +209,8 @@ def per_shard(choice: str, kernel: str) -> dict:
 
 
     del kernel
-    # A 16-bit case: the template multiplies no fp32 product above the default precision (the lane's).
-    narrow = next(case for case in CASES if case[1] == choice and case[-1] != "float32")
+    # A 16-bit case, as every case is: a float32 product is not joined (`joined.JOIN_SUPPORTS` narrow).
+    narrow = next(case for case in CASES if case[1] == choice)
     case = dict(zip(AXES["join"], narrow, strict=True))
     layer = _layer(case)
     dtype = jnp.dtype(case["dtype"])

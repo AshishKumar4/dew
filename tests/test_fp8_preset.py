@@ -463,7 +463,7 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
             projections = [Dense(128, dtype=jnp.bfloat16, use_bias=False, name=name)
                            for name in ("gate", "up")]
             apart = jnp.stack([projection(x) for projection in projections], axis=-2)
-            taken = (joined_dense(x, projections, axis=-2) if joins(projections, Choice.GATE_UP)
+            taken = (joined_dense(x, projections, axis=-2) if joins(projections, Choice.GATE_UP, x)
                      else apart)
             return apart, taken
 
