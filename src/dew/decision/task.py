@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import collections
 import contextlib
 import functools
 import io
@@ -190,6 +191,81 @@ class Finalists:
                              "0 <= residual < 1")
 
 
+@dataclass(frozen=True)
+class ConfidenceExit:
+    """A looped model's scoring that stops a row's passes on its own answers (`Decide.scoring`): after pass
+    `after` the head reads each row's exit, and a row whose every answer's top calibrated probability is at
+    least `threshold` (a choice's and a score's likeliest option, a yes or no's likelier side) answers there,
+    its tokens running no later pass; every other row answers at the loop's last pass
+    (`DecisionModel.row_stop`, `sure_rows`). A row is a laid-out row, one document of its window: rows packed
+    into one window stop apart, and the window leaves the batch a later pass computes over once all of them
+    have (`dew.nn.backbones.looping.compacted`). One pass, then the unsure rows again at every pass, answers
+    alike, each pass run once, but for a row at the threshold's boundary: a row stops only where a stated
+    rounding bound proves its served probabilities clear the threshold (`sure_rows`), so a row whose served
+    top lies within float32's rounding of the threshold runs its full passes, never answering early where
+    the served one would not. It reads probabilities unrounded, where a response's are rounded to 4
+    places."""
+
+    threshold: float = 0.9
+    after: int = 1
+
+    def __post_init__(self) -> None:
+        if not 0 < self.threshold <= 1 or self.after < 1:
+            raise ValueError(f"a confidence exit reads a probability in (0, 1] after a pass from 1 on, not "
+                             f"threshold={self.threshold} after={self.after}")
+
+    @property
+    def rest_bound(self) -> np.float32:
+        """The most the other options' mass `rest` (`sure_rows`) may reach with the served top still at least
+        `threshold`, in float32 rounded down: the served top is float64's 1 / (1 + rest), within 2^-52 of it
+        relatively, so it clears the threshold where rest is at most (1 - 2^-52) / threshold - 1. Below zero
+        at a threshold of 1, which only a top float64 computes exactly clears."""
+        bound = (1 - 2.0 ** -52) / self.threshold - 1
+        held = np.float32(bound)
+        return held if held <= bound else np.nextafter(held, np.float32(-np.inf))
+
+    def sure_rows(self, logits: jax.Array, inputs: DecisionInputs, temperatures: jax.Array) -> jax.Array:
+        """Whether each token's row is sure `[B, L]`: every real question of the row (`question_segments`)
+        provably has its served top probability at or above `threshold`, as a response computes it
+        (`Calibration.probabilities`: float64 softmax of the question's logits over its options divided by
+        its type's and count's temperature). Here its option logits `logits` `[B, Q, K]` (-inf past its
+        options) are divided by `temperatures` (`Temperatures.table` over `KINDS`, the same temperature cast
+        to float32) and the other options' mass rest = sum of exp(z - max) taken in float32.
+
+        Conservative, not exact: a question is sure where rest, widened by a stated rounding bound, still
+        lies under `rest_bound`. The bound covers the float32 cast of the logits' quotient and of the
+        temperature, the difference to the maximum and its exponential (2^-21 of the largest |z| among the
+        question's real options), an exponential within 64 units in the last place and the sum's roundings
+        (2^-16 and 2^-23 an option), float64's own (far under these), and float32 flushing a term under
+        2^-126 to zero; every product and the comparison round the safe way by a factor of 4 on the bound.
+        A question whose served top lies within that bound of the threshold is unsure here though served
+        sure: its row runs its full passes. A question whose every other real option has logit -inf has a
+        served top of exactly 1 and is sure. A question whose served probabilities are NaN (an option's logit
+        NaN or +inf, or no real option of finite logit, as a one-option choice's -inf) is never sure. A row
+        of no real question is sure, and so is a token of no row (a window's padding, which no answer
+        reads), so a window's padding never keeps its passes running."""
+        width = logits.shape[-1]
+        counts = jnp.sum(inputs.options, axis=-1)
+        scaled = logits / temperatures[inputs.kinds, counts][..., None]
+        real = inputs.options
+        held = jnp.where(real, scaled, -jnp.inf)
+        likeliest = jnp.argmax(held, axis=-1)
+        largest = jnp.take_along_axis(held, likeliest[..., None], axis=-1)[..., 0]
+        # The served softmax is a number where no real option is NaN or +inf and the largest is finite.
+        numbered = (jnp.all(~real | ~(jnp.isnan(scaled) | (scaled == jnp.inf)), axis=-1)
+                    & jnp.isfinite(largest))
+        others = real & (jnp.arange(width) != likeliest[..., None]) & (held > -jnp.inf)
+        apart = jnp.where(others & numbered[..., None], held - largest[..., None], -jnp.inf)
+        rest = jnp.sum(jnp.exp(apart), axis=-1)
+        magnitude = jnp.max(jnp.where(real & jnp.isfinite(held), jnp.abs(held), 0.0), axis=-1)
+        margin = 2.0 ** -21 * magnitude + 2.0 ** -16 + 2.0 ** -23 * width
+        bounded = rest * (1 + 4 * margin) + 2 * width * 2.0 ** -126 <= self.rest_bound
+        sure = numbered & (~jnp.any(others, axis=-1) | bounded)
+        unsure = inputs.questions & ~sure
+        owned = inputs.question_segments[:, None, :] == inputs.segments[:, :, None]
+        return ~jnp.any(owned & unsure[:, None, :], axis=-1)
+
+
 LAYA_ROUNDS = Knockout()
 """Laya's rounds, a tournament's by default."""
 
@@ -331,7 +407,8 @@ def _same_tokenizer(one: "Tokenizer | str | None", other: "Tokenizer | str | Non
 class RowScores:
     """A row's scores from a pass: its raw `[Q, K]` logits, one row per question laid out in it, in slot
     order, and where its model reports them (`DecisionModel.reports_exits`) each question's 1-based exit
-    pass `[Q]` at its answer cue, else None."""
+    pass `[Q]` at its answer cue, or where a confidence exit stopped its passes the row's (`ConfidenceExit`),
+    else None."""
 
     logits: np.ndarray
     exit_passes: np.ndarray | None = None
@@ -1049,7 +1126,8 @@ class Decide(SavedRunTask, InItsForm):
                     None if held is None else max(shape.length, held), trained=False), bins=shape.rows)
             for shape in self.pass_shapes}
 
-    def compile_scoring(self, variables: Variables | None = None) -> tuple[PassShape, ...]:
+    def compile_scoring(self, variables: Variables | None = None, *,
+                        confidence_exit: ConfidenceExit | None = None) -> tuple[PassShape, ...]:
         """Compile every text pass's program (`pass_shapes`) over `variables` (the task's own by
         default), so a scorer compiles none while it serves; returns the shapes compiled. Each is a pass of
         the layout's shortest row at its shape, its options the budget's where it declares them (`Budget`),
@@ -1058,7 +1136,8 @@ class Decide(SavedRunTask, InItsForm):
         by XLA at once with the others (`dew.nn.kernels.options.compiled_together`). Unknown traffic over a
         budget declaring none has no program to know: a pass's own options decide its program, which it
         compiles as it comes; a known workload's passes compile as a server plans them
-        (`dew.inference.scoring.ScoringServer.compile_waiting`, `compile_passes`)."""
+        (`dew.inference.scoring.ScoringServer.compile_waiting`, `compile_passes`). Under `confidence_exit`
+        each program stops its rows' passes (`ConfidenceExit`)."""
         if self.budget.options is None:
             return ()
         # A layout that keeps a schema whole lays the probe out past a window, or its schema past the
@@ -1066,28 +1145,29 @@ class Decide(SavedRunTask, InItsForm):
         fits_context = self.context_length is None or all(
             len(row.context or ()) <= self.context_length for row in self._probe)
         return self._compiled(variables, [(shape, self._probe) for shape in self.pass_shapes if fits_context
-                                          and shape.length >= max(len(row.tokens) for row in self._probe)])
+                                          and shape.length >= max(len(row.tokens) for row in self._probe)],
+                              confidence_exit)
 
-    def compile_passes(self, variables: Variables | None, passes: Sequence[Sequence[Encoded]]
-                       ) -> tuple[PassShape, ...]:
+    def compile_passes(self, variables: Variables | None, passes: Sequence[Sequence[Encoded]], *,
+                       confidence_exit: ConfidenceExit | None = None) -> tuple[PassShape, ...]:
         """Compile the program each of `passes` (each a pass's text rows, as a server's plan takes them,
         `dew.inference.scoring.ScoringServer.compile_waiting`) runs over `variables`: its shape and its own
         rows' options and question slots, a pass widening them a program of its own (`_widths`), each
-        program once, all at once (`_compiled`); the shapes compiled."""
-        return self._compiled(variables, [(self._shape(rows), rows) for rows in passes])
+        program once, all at once (`_compiled`), under `confidence_exit` where given; the shapes compiled."""
+        return self._compiled(variables, [(self._shape(rows), rows) for rows in passes], confidence_exit)
 
-    def _compiled(self, variables: Variables | None, passes: Sequence[tuple[PassShape, Sequence[Encoded]]]
-                  ) -> tuple[PassShape, ...]:
-        """`passes`, each a shape and the rows a pass of it holds: each program they run (`_widths`)
-        compiled together, once; each program's shape, its options and question slots its own (two passes
-        of one shape and other widths are two programs), in `pass_shapes`' order."""
+    def _compiled(self, variables: Variables | None, passes: Sequence[tuple[PassShape, Sequence[Encoded]]],
+                  confidence_exit: ConfidenceExit | None) -> tuple[PassShape, ...]:
+        """`passes`, each a shape and the rows a pass of it holds: each program they run (`_widths`, under
+        `confidence_exit` where given) compiled together, once; each program's shape, its options and question
+        slots its own (two passes of one shape and other widths are two programs), in `pass_shapes`' order."""
         mesh = mesh_of(self.variables if variables is None else variables)
         programs = {}
         for shape, rows in passes:
             programs.setdefault((shape, *self._widths(shape, rows)), (shape, rows))
         with contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh), compiled_together():
             for shape, rows in programs.values():
-                self._forwarded(rows, variables, shape)
+                self._forwarded(rows, variables, shape, confidence_exit=confidence_exit)
         at = {shape: index for index, shape in enumerate(self.pass_shapes)}
         held = sorted((key for key in programs if key[0] in at),
                       key=lambda key: (at[key[0]], key[1], key[2] or 0))
@@ -1123,16 +1203,17 @@ class Decide(SavedRunTask, InItsForm):
             raise ValueError("a request's images go in a layout of one row")
         return rows[0], media
 
-    def _seen_pass(self, rows: Sequence[tuple[Encoded, Images]],
-                   variables: Variables | None = None) -> list[RowScores]:
+    def _seen_pass(self, rows: Sequence[tuple[Encoded, Images]], variables: Variables | None = None, *,
+                   confidence_exit: ConfidenceExit | None = None) -> list[RowScores]:
         """Each row's scores (`RowScores`) from one pass over rows that hold images, alike as
-        `Images.joined` takes them (`seen_together`)."""
+        `Images.joined` takes them (`seen_together`), under `confidence_exit` where given."""
         assert self.processor is not None, "a row of images was laid out with the processor"
         encoded = [row for row, _ in rows]
         inputs = DecisionInputs.collate(encoded, self.specials.pad, context_length=self.context_length,
                                         attention=self.layout.attention)
         held = self.variables if variables is None else variables
-        scores, exits = self._forward(held, inputs, media=Images.joined(self.processor, rows))
+        scores, exits, _ = self._forward(held, inputs, media=Images.joined(self.processor, rows),
+                                         confidence_exit=confidence_exit)
         scores, exits = np.asarray(scores), None if exits is None else np.asarray(exits)
         return [RowScores(scores[index, :len(row.questions)],
                           None if exits is None else exits[index, :len(row.questions)])
@@ -1205,15 +1286,22 @@ class Decide(SavedRunTask, InItsForm):
         return [scores.logits for scores in self._pass(rows, held)]
 
     def _pass(self, rows: Sequence[Encoded], variables: Variables | None = None,
-              shape: PassShape | None = None, counted: "PassTokens | None" = None) -> list[RowScores]:
+              shape: PassShape | None = None, counted: "PassTokens | None" = None, *,
+              confidence_exit: ConfidenceExit | None = None) -> list[RowScores]:
         """Each of `rows`' scores (`RowScores`) from one forward pass at its declared shape (`pass_shapes`,
         the shortest that holds `rows` unless `shape` is given): the rows packed first-fit into its
         windows as a run packs its rows (`packing`), each window read as a run reads one
         (`dew.decision.rows.PackedRows`, `laid_out`), so each row attends its own tokens alone and is
-        scored as it is alone, the windows placed on the weights' mesh (`RowPlan`). A server's pass counts
-        its tokens in `counted` (`PassTokens`), the windows the mesh computes among them."""
-        (logits, exits), windows, batch, plan = self._forwarded(rows, variables, shape, counted)
+        scored as it is alone, the windows placed on the weights' mesh (`RowPlan`), each row's passes
+        stopped on its own answers under `confidence_exit`. A server's pass counts its tokens in `counted`
+        (`PassTokens`), the windows the mesh computes among them, and the rows each later pass of a stopping
+        loop ran."""
+        shape = self._shape(rows) if shape is None else shape
+        (logits, exits, widths), windows, batch, plan = self._forwarded(rows, variables, shape, counted,
+                                                                        confidence_exit=confidence_exit)
         logits, exits = plan.host(logits), None if exits is None else plan.host(exits)
+        if counted is not None and widths is not None:
+            counted.looped(shape, np.asarray(widths))
         found: list[RowScores] = [RowScores(np.empty(0))] * len(rows)
         for window, (_, standing) in enumerate(windows):
             owners = np.asarray(batch["question_rows"][window])
@@ -1223,12 +1311,14 @@ class Decide(SavedRunTask, InItsForm):
         return found
 
     def _forwarded(self, rows: Sequence[Encoded], variables: Variables | None = None,
-                   shape: PassShape | None = None, counted: "PassTokens | None" = None
-                   ) -> tuple[tuple[jax.Array, jax.Array | None], list[tuple[Batch, tuple[int, ...]]], Batch,
-                              RowPlan]:
+                   shape: PassShape | None = None, counted: "PassTokens | None" = None, *,
+                   confidence_exit: ConfidenceExit | None = None
+                   ) -> tuple[tuple[jax.Array, jax.Array | None, jax.Array | None],
+                              list[tuple[Batch, tuple[int, ...]]], Batch, RowPlan]:
         """`_pass`'s forward over `rows`, before its logits are read: the logits on the weights' mesh with
-        the exit passes where the model reports them (`_forward`), each window's rows
-        (`first_fit_windows`), the windows' fields and their plan."""
+        the exit passes where the model reports them or `confidence_exit` stops its rows, and the rows each
+        later pass ran where it does (`_forward`), each window's rows (`first_fit_windows`), the windows'
+        fields and their plan."""
         from dew.data.packing import first_fit_windows
         from dew.decision.rows import PackedRows, forked_documents, model_row
 
@@ -1260,22 +1350,38 @@ class Decide(SavedRunTask, InItsForm):
         plan = RowPlan.over(mesh_of(held), shape.rows)
         if counted is not None:
             counted.add(shape, plan.count, rows)
-        return self._forward(held, plan.place(plan.pad(padded))), windows, batch, plan
+        # The places repeating a window to fill the pass's rows and its mesh's (`RowPlan.pad`), whose rows a
+        # stopping loop stops as it stops a sure row: their answers are read by none.
+        repeats = None if confidence_exit is None else plan.place(
+            plan.pad(np.arange(shape.rows) >= len(windows)) | plan.padding)
+        forwarded = self._forward(held, plan.place(plan.pad(padded)), confidence_exit=confidence_exit,
+                                  repeats=repeats)
+        return forwarded, windows, batch, plan
 
     @traced_in_its_form
-    def _forward(self, variables: Variables, inputs: DecisionInputs, *,
-                 media: ModelInputs | None = None) -> tuple[jax.Array, jax.Array | None]:
+    def _forward(self, variables: Variables, inputs: DecisionInputs, *, media: ModelInputs | None = None,
+                 confidence_exit: ConfidenceExit | None = None, repeats: jax.Array | None = None
+                 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
         """`model.logits`, compiled through Dew's compile point (`program`), each GEMM's backend chosen from
         the program's own dots (`dew.nn.kernels.templates.compiling.targeted`): a configured context
-        encoder's int8 products among them, whatever tower makes them; and each question's exit pass
-        `[B, Q]` where the model reports them (`DecisionModel.reports_exits`, its one program then
-        `exit_logits`, which a warm start or `compile_scoring` compiles as it compiles the plain one), else
+        encoder's int8 products among them, whatever tower makes them; each question's exit pass `[B, Q]`
+        where the model reports them (`DecisionModel.reports_exits`, its one program then `exit_logits`,
+        which a warm start or `compile_scoring` compiles as it compiles the plain one) or `confidence_exit`
+        stops its rows (`_confident_logits`, the windows `repeats` marks `[B]` stopped as sure ones), else
+        None; and where it does, the batch rows each later pass ran (`DecisionModel.stopped_logits`), else
         None."""
         model = self.model
+        if confidence_exit is not None:
+            # The questions' temperatures as a response divides their logits by (`Calibration`).
+            table = self.calibration.temperatures.table([kind.kind for kind in KINDS],
+                                                        inputs.options.shape[-1])
+            confident = program(_confident_logits, static_argnums=(0, 5))
+            return confident(model, variables, inputs, table, repeats, confidence_exit, media=media)
         if model.reports_exits:
             reported = program(type(model).exit_logits, static_argnums=(0,))
-            return reported(model, variables, inputs, media=media)
-        return program(type(model).logits, static_argnums=(0,))(model, variables, inputs, media=media), None
+            return *reported(model, variables, inputs, media=media), None
+        logits = program(type(model).logits, static_argnums=(0,))(model, variables, inputs, media=media)
+        return logits, None, None
 
     def tournament(self, state: JSON, questions: Mapping[str, Question], *,
                    rounds: Knockout | Finalists = LAYA_ROUNDS) -> dict[str, Answer]:
@@ -1536,13 +1642,16 @@ class Decide(SavedRunTask, InItsForm):
         answered.update({index: future.result() for index, future in futures.items()})
         return [answered[index] for index in range(len(requests))]
 
-    def scoring(self, *, details: bool = False, strict: bool = False, whole: bool = False
-                ) -> tuple["WireScoring", Variables]:
+    def scoring(self, *, details: bool = False, strict: bool = False, whole: bool = False,
+                confidence_exit: ConfidenceExit | None = None) -> tuple["WireScoring", Variables]:
         """This task as a scoring task of Jev request bodies (`dew.inference.scoring.Scoring`),
         answering each as `systemone` does with these options, and the weights it scores with. The
         scoring task holds none of them: a server holds them resident and hands them to each pass,
         and swaps both whole on a reload (`ScoringServer.reload`), so an answer always pairs this
-        task's calibration with the weights it was fitted to.
+        task's calibration with the weights it was fitted to. Over a looped backbone `confidence_exit`
+        stops each row's passes on its own answers (`ConfidenceExit`), each answer outside strict Jev
+        reporting the pass it was read at (`exit_pass`), and the server's metrics the rows each later pass
+        ran (`PassTokens`).
 
         A server over it compiles every text pass's program up front (`ScoringServer.from_task`,
         `pass_shapes`), as unknown online traffic may take any; one of a known offline workload, built
@@ -1550,7 +1659,8 @@ class Decide(SavedRunTask, InItsForm):
         steps take them (`ScoringServer.compile_waiting`, row 15396), before it runs them."""
         if strict and details:
             raise ValueError("strict answers hold Jev's fields alone, so they carry no details")
-        return WireScoring(self._weightless, details=details, strict=strict, whole=whole), self.variables
+        return WireScoring(self._weightless, details=details, strict=strict, whole=whole,
+                           confidence_exit=confidence_exit), self.variables
 
     def _read_wire(self, request: Mapping[str, object], *, strict: bool
                    ) -> tuple[JSON, dict[str, Question], list[Image.Image], JSON | None]:
@@ -1724,6 +1834,20 @@ class PassPlan:
         return list(self.placing[self.alive[0]].windows)
 
 
+def _confident_logits(model: DecisionModel, variables: Variables, inputs: DecisionInputs,
+                      temperatures: jax.Array, repeats: jax.Array | None, confidence_exit: ConfidenceExit, *,
+                      media: ModelInputs | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`model`'s option logits with each row's passes stopped on its own answers (`ConfidenceExit`, its
+    questions' `temperatures` a `Temperatures.table`), every row of a window `repeats` marks `[B]` (one
+    repeating another to fill the pass) stopped as a sure row is, each question's 1-based pass and the
+    batch rows each later pass ran (`DecisionModel.stopped_logits`): `Decide._forward`'s program."""
+    def sure(logits: jax.Array) -> jax.Array:
+        rows = confidence_exit.sure_rows(logits, inputs, temperatures)
+        return rows if repeats is None else rows | repeats[:, None]
+    stop = model.row_stop(variables, inputs, sure, after=confidence_exit.after)
+    return model.stopped_logits(variables, inputs, stop, media=media)
+
+
 class _Passes(NamedTuple):
     """One pass shape's passes so far (`PassTokens`): how many, the windows they computed, the declared
     ones and those a mesh's devices padded them to (`RowPlan.count`), and their rows' real tokens."""
@@ -1741,6 +1865,9 @@ class PassTokens:
     its own (`train/real_token_share`, row 2772)."""
 
     shapes: dict[PassShape, _Passes] = field(default_factory=dict)
+    widths: dict[PassShape, collections.Counter[int]] = field(default_factory=dict)
+    """Each shape's later passes of a stopping loop by the windows each ran (`looped`): 0 where every row had
+    stopped, the shape's padded windows where it compacted none."""
 
     def add(self, shape: PassShape, windows: int, rows: Sequence[Encoded]) -> None:
         """Count a pass at `shape` over `rows`, computed in `windows` windows."""
@@ -1748,11 +1875,19 @@ class PassTokens:
         self.shapes[shape] = _Passes(held.passes + 1, held.windows + windows,
                                      held.real + sum(len(row.tokens) for row in rows))
 
+    def looped(self, shape: PassShape, widths: np.ndarray) -> None:
+        """Count a pass at `shape` whose loop stopped its rows (`ConfidenceExit`), each later pass by the
+        windows it ran (`DecisionModel.stopped_logits`)."""
+        counted = collections.Counter(self.widths.get(shape, {}))
+        counted.update(int(width) for width in widths)
+        self.widths[shape] = counted
+
     def metrics(self) -> dict[str, float]:
         """`served/real_token_share`, of every pass's tokens the share its rows held, and each shape's
-        under `served/passes/<rows>x<length>/` beside its passes; none before a pass. Read from another
+        under `served/passes/<rows>x<length>/` beside its passes, and where its loop stopped its rows, its
+        later passes by the windows each ran (`loop_width/<windows>`); none before a pass. Read from another
         thread than the engine's that adds passes, it reads one moment's shapes (a copy taken at once)."""
-        shapes = dict(self.shapes)
+        shapes, widths = dict(self.shapes), dict(self.widths)
         computed = {shape: held.windows * shape.length for shape, held in shapes.items()}
         if not sum(computed.values()):
             return {}
@@ -1761,6 +1896,8 @@ class PassTokens:
             named = f"served/passes/{shape.rows}x{shape.length}"
             shares.update({f"{named}/real_token_share": held.real / computed[shape],
                            f"{named}/passes": float(held.passes)})
+            shares.update({f"{named}/loop_width/{width}": float(count)
+                           for width, count in sorted(widths.get(shape, {}).items())})
         return {"served/real_token_share": sum(held.real for held in shapes.values())
                 / sum(computed.values()), **shares}
 
@@ -1828,6 +1965,8 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
     decide: Decide
     passes: PassTokens = field(default_factory=PassTokens, compare=False)
     """The tokens each pass shape's text passes computed and their rows held (`PassTokens.metrics`)."""
+    confidence_exit: ConfidenceExit | None = None
+    """Where given, every pass stops each row's passes on its own answers (`Decide.scoring`)."""
 
     @property
     def model(self) -> DecisionModel:
@@ -1846,18 +1985,20 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         # The server chose these rows as one pass (`planned`), so they run as one, over the weights it
         # hands the pass; the task's compiled forwards are kept across passes.
         if rows[0].media is None:
-            return self.decide._pass([row.encoded for row in rows], variables, counted=self.passes)
+            return self.decide._pass([row.encoded for row in rows], variables, counted=self.passes,
+                                     confidence_exit=self.confidence_exit)
         return self.decide._seen_pass([(row.encoded, row.media) for row in rows if row.media is not None],
-                                      variables)
+                                      variables, confidence_exit=self.confidence_exit)
 
     def compile(self, variables: Variables) -> tuple[PassShape, ...]:
         # The text passes' programs (`Decide.pass_shapes`); a pass of images compiles on its first.
-        return self.decide.compile_scoring(variables)
+        return self.decide.compile_scoring(variables, confidence_exit=self.confidence_exit)
 
     def compile_passes(self, variables: Variables, passes: Sequence[Sequence[_Row]]) -> tuple[PassShape, ...]:
         # Each text pass's program (`Decide.compile_passes`); a pass of images compiles on its first.
         return self.decide.compile_passes(variables, [[row.encoded for row in rows] for rows in passes
-                                                      if rows[0].media is None])
+                                                      if rows[0].media is None],
+                                          confidence_exit=self.confidence_exit)
 
 
 @dataclass(frozen=True)
