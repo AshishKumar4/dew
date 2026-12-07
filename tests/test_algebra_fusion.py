@@ -801,7 +801,8 @@ def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too():
     epilogue stated: an epilogue keys a cell of its own where a receipt timed it (`grouped_cells.EPILOGUED`),
     so the product without it may be another cell's, the template's, and the search weighs the region
     without its epilogue too (`fusion._fewer`, `RegionDecision.launched`; row 15741); a launch the call
-    names XLA's is XLA's without it, and no such region is weighed."""
+    names XLA's is XLA's without it, and an epilogue the call gives XLA was weighed with the bare product
+    already: no such region is weighed for either."""
     from dew.algebra import fusion
 
     def converted(x, w):
@@ -821,6 +822,7 @@ def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too():
     assert decision.analysis is not None and decision.analysis.launch.kernel == "xla", decision
     assert [variant.places for variant in variants] == [(region.product,)], variants
     assert fewer(grouped_matmul="xla")[2] == []
+    assert fewer(gemm_epilogue="xla")[2] == []
 
 
 def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
