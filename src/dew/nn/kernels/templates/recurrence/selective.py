@@ -1467,7 +1467,10 @@ class Selective(base.Template[Tiles]):
         # forward spill leaves no config.
         split = self._split(ba, facts, Tiles(chunk, *plans[0]), training=self.pulled)
         for positions, resident in plans:
-            tiles = Tiles(chunk, positions, resident, blocked=split, affine=split)
+            # A plan whose split blocks lower nowhere walks its channels (`SplitBlocks.lowers`, which `legal`
+            # refuses): taken split, a short ragged call's sole config was refused and no kernel ran it.
+            blocked = split and split_blocks(self._length(ba), positions, affine=True).lowers
+            tiles = Tiles(chunk, positions, resident, blocked=blocked, affine=blocked)
             spilled = report.refused_at(self, ba, tiles, target)
             if not spilled:
                 return tiles
@@ -1505,6 +1508,9 @@ class Selective(base.Template[Tiles]):
         0.74 (REC-P0-M1-default-a100-6b9a913b)."""
         if not splits(ba.arguments["x"].dtype, target, forked=ba.arguments.get("forked") is not None,
                       training=training):
+            return False
+        # Neither form traced where the split's blocks lower nowhere (`SplitBlocks.lowers`).
+        if not split_blocks(self._length(ba), walked.positions, affine=True).lowers:
             return False
         walk, split = (self._forward_seconds(ba, target, dataclasses.replace(walked, blocked=form,
                                                                               affine=form))

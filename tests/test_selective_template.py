@@ -929,6 +929,24 @@ def test_a_chunk_walks_no_more_padding_than_the_shortest(length):
 
 
 @pytest.mark.parametrize('generation_name', ['sm80', 'sm90'])
+def test_a_short_ragged_inference_call_derives_a_config_it_may_take(generation_name):
+    """An unpinned bf16 inference call of one row over 257 tokens under the fast forms, Mamba-2.8B's
+    channels, derives a config its launch may take (`Selective.legal`): its derived plan's split blocks would
+    hold three tokens a thread (a 384-token opening), which lower nowhere (`SplitBlocks.lowers`), so it walks
+    its channels. Its derivation took the split where it priced below the walk and its sole config was
+    refused, no kernel taking the call (row 15856)."""
+    target = generation.gpu_target(generation_name)
+    operands = (jax.ShapeDtypeStruct((1, 257, 5120), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
+        *(jax.ShapeDtypeStruct((1, 257, 16), jnp.bfloat16),) * 2, jax.ShapeDtypeStruct((5120,), jnp.float32))
+    fast = dataclasses.replace(generation.numerics(), forms='fast')
+    with generation.assumed(target), generation.run_precision(fast):
+        bound = selective.SELECTIVE.bind(*operands)
+        tiles = selective.SELECTIVE.derived(bound, target)
+        assert tiles is not None and selective.SELECTIVE.legal(bound, tiles, target), tiles
+
+
+@pytest.mark.parametrize('generation_name', ['sm80', 'sm90'])
 def test_the_forward_chunk_hides_latency_as_its_family_does(generation_name):
     """The forward's derived chunk on each GPU's facts at Mamba-2.8B's 2,048 tokens: on an A100 (mma.sync,
     latency hidden by resident warps) no shorter chunk holds more of its programs a multiprocessor by their
