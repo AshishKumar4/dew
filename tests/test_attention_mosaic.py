@@ -631,6 +631,41 @@ def test_paired_sm80_fused_backward_strips_wide_dq_across_consumers_interpreted(
                     target=sm80, config=pin)
 
 
+@INTERPRETS
+def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
+    """Fast-form fused backward kernels (`_coop_launch` and `_fused_launch`) prescale bf16 queries ahead of
+    launch for ordinary power-of-two prescales in `[MIN_FUSED_PRESCALE, 1)`, leaving zero bf16 multiplies
+    inside the traced Mosaic GPU kernel body while keeping tiny custom scales on the in-kernel path and
+    staying on par with the float64 reference."""
+    from reference_error import equations
+
+    spans = template.spans(4096, 4096, 1, causal=True)
+    for width, scale, expect_inner_bf16_mul in ((256, None, False), (128, None, False),
+                                                (128, 2.0 ** -16, True)):
+        q = jax.ShapeDtypeStruct((1, 4096, 16, width), jnp.bfloat16)
+        k = jax.ShapeDtypeStruct((1, 4096, 4, width), jnp.bfloat16)
+        row = jax.ShapeDtypeStruct((1, 16, 4096), jnp.float32)
+        idx = jax.ShapeDtypeStruct((1, 16, 4096), jnp.int32)
+        split = template.Split(jax.ShapeDtypeStruct((1, 16, 4096, width), jnp.float32), row, row, row)
+        with generation.assumed("sm90"):
+            jaxpr = jax.make_jaxpr(
+                lambda q, k, v, do, r, s=scale: attention_mosaic.backward(
+                    q, k, v, spans, None, do, residuals=r, scale=s, accurate=False))(
+                q, k, k, q, (row, row, idx, split)).jaxpr
+        kernels = [eqn for eqn in equations(jaxpr)
+                   if eqn.primitive.name in ("pallas_call", "core_map", "mpmd_map")]
+        assert kernels, f"expected a Mosaic GPU kernel for width={width}, scale={scale}"
+        bf16_muls = [
+            inner for kernel in kernels for inner in equations(kernel.params)
+            if inner.primitive.name == "mul" and inner.outvars[0].aval.dtype == jnp.bfloat16
+        ]
+        assert bool(bf16_muls) is expect_inner_bf16_mul, (width, scale, bf16_muls)
+    with generation.assumed("sm90"):
+        sm90 = generation.gpu_target()
+    _check_backward("causal", SHAPES["interpreted"], form="fused", interpret=True, width=64,
+                    value_width=64, target=sm90)
+
+
 DROPPING_FORWARDS = [(call, training, jnp.bfloat16) for call in CALLS
                      for training in (template.Kept.NONE, template.Kept.SPLIT)]
 DROPPING_FORWARDS += [("causal", training, jnp.float16)

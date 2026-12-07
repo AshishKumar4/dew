@@ -89,6 +89,13 @@ class _Backward:
     consumers share dQ (`attention_mosaic_fused.DqShare`), whose S, dP and weights live at once beside the
     shared tile's exchange spilled 80 bytes at 240 registers, and unsplit none (compile-only H100, width
     128, 64 x 64, three stages, two consumers)."""
+    inverted: bool = False
+    """Whether query-walked launches receive precomputed row statistics (`peak` already safe in the fast form
+    and `total` already inverted as `1 / where(total == 0, 1, total)`), hoisted out of the inner tile loop."""
+    prescaled_queries: bool = False
+    """Whether a fast-form fused launch receives queries already taken by `spec.prescale` (`by_power`), so
+    its steps read them straight from shared memory without in-loop register prescaling and `walked_sums`
+    restores dK once by `1 / spec.prescale`."""
 
     def registers(self, *, dq: bool) -> int | None:
         """A consumer's registers in its launch at its program's tiles, the dQ launch's (`dq`) or a dK/dV
@@ -125,10 +132,10 @@ class _Backward:
 
     @property
     def scaled(self) -> bool:
-        """Whether the call's queries take a power of two for their logits (`by_power`): the fused launch's
-        in registers, the keys-first launch's a stream or a stage of its own (`_dkv_step`), dK the call's
-        own queries'."""
-        return self.spec.prescale != 1.0
+        """Whether the call's queries take a power of two inside the kernel for their logits (`by_power`):
+        in registers where the fused launch did not receive `prescaled_queries`, or the keys-first launch's
+        own stream or stage (`_dkv_step`)."""
+        return self.spec.prescale != 1.0 and not self.prescaled_queries
 
     @property
     def summed(self) -> tuple[bool, ...]:
@@ -210,7 +217,6 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             # register operand, and a packed d256 backward spilled at a thread's every register (row 12844).
             coords = _read(coords)
     if masked is not None and _splits_scores(walk):
-        stages_weights = on_weights is not None or after_weights is not None
         # Read ahead of the products, or on a scaled walk bound after S's product (below).
         tile_coords = coords
 
@@ -221,26 +227,23 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
                 on_weights(algebra.value_weights(exps, w, do_slot.dtype, walk.dropped))
             return w, sl, sn
 
-        if walk.scaled:
-            # Retire prescaled Q registers before scoping dP and free S before allocating dP so peak
-            # registers hold even at the deepest ring (0 spills at 231.6 KB SMEM), while overlapping dV
+        if walk.scaled or on_weights is not None:
+            # Free S before allocating dP so peak registers hold at the deepest ring while overlapping dV
             # with dP and `_score_cotangents` via `product_with`, dV's group in flight (rows 5272, 11998).
-            s = family.registers_product(by_power(family.left_of(q_slot), walk.spec.prescale), held)
-            tile_coords = _read(coords)
+            if walk.scaled:
+                s = family.registers_product(by_power(family.left_of(q_slot), walk.spec.prescale), held)
+                tile_coords = _read(coords)
+            else:
+                s = family.product(q_slot, held, shape)
             weights, slopes, seen = prepare_weights(s)
             if after_weights is not None and not whole_operands:
                 _, dp = family.product_with(do_slot, values_t, shape, after_weights)
             else:
                 dp = family.product(do_slot, values_t, shape)
-        elif stages_weights:
-            # S's weights made as dP runs on (`Issuer.summed_together`'s `then`).
+        else:
+            # S's weights made as dP runs on (`Issuer.summed_together`'s `then`), in shared-keys steps.
             (weights, slopes, seen), dp = (read() for read in family.summed_together(
                 (shape, shape), score_products, then=(prepare_weights, None)))
-            if after_weights is not None and not whole_operands:
-                after_weights()
-        else:
-            s, dp = (read() for read in family.summed_together((shape, shape), score_products))
-            weights, slopes, seen = prepare_weights(s)
             if after_weights is not None and not whole_operands:
                 after_weights()
         exponentials = weights
@@ -303,8 +306,8 @@ def _score_weights(walk: _Backward, coords: algebra.Coords, params: tuple, s, pe
     normalized weights from `s`, `peak`, and `total` (runnable while `dP` is in flight)."""
     logits, slopes, seen = _score_logits(walk, coords, params, s, masked=masked)
     exponentials, weights = derived_weights(
-        keys_first=bool(coords.keys_first), how=walk.how, accurate=walk.accurate).mapped(
-            {"logits": logits, "peak": _read(peak), "total": _read(total)})
+        keys_first=bool(coords.keys_first), how=walk.how, accurate=walk.accurate,
+        inverted=walk.inverted).mapped({"logits": logits, "peak": _read(peak), "total": _read(total)})
     return exponentials, weights, slopes, seen
 
 
@@ -349,7 +352,7 @@ def _scores(walk: _Backward, coords: algebra.Coords, params: tuple, s, dp, peak,
     if seen is not None:
         tiles["seen"] = seen
     forms = derived_cotangents(bool(coords.keys_first), multiplier is not None, seen is not None, walk.how,
-                               walk.accurate, anchored=True)
+                               walk.accurate, anchored=True, inverted=walk.inverted)
     exponentials, weights, cotangents = forms.mapped(tiles)
     return exponentials, weights, cotangents, slopes, seen
 def _rescaled_parts(walk: _Backward, acc, shift, rhs, refs: tuple, staged: tuple = ()):
@@ -528,7 +531,7 @@ def _trace_step_tile_count(*, block_q: int, block_k: int, backward: bool, natura
         prog = _Program(family, tiles, 1, 1, spec.keys, spec.form == "causal")
         walk = _Backward(prog, spec, accurate=accurate, consumers=1, interpret=False, fused=fused,
                          kinds=kinds, approx_math=not accurate, hooked=(False, False), dropped=dropped,
-                         reduces=False)
+                         reduces=False, inverted=keys_first or fused)
 
         def backward_step(s, dp, peak, total, anchor, delta, q, k, chosen, carry_row, *rest):
             extra, params = rest[:n_extra], rest[n_extra:]
