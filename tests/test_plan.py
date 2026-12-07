@@ -278,6 +278,24 @@ def test_a_provisional_plans_search_is_released_where_the_placed_search_after_it
     assert not trainer._compiler._executables, list(trainer._compiler._executables)
 
 
+def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short():
+    """A step whose whole batch misses, its miss computing four microbatches the first that fit, which XLA
+    fits at two all the same: past the fit at four the walk compiles two, which fits, and takes it, as
+    the run trains on it for hours where the forecast's split would cost it microbatches every step; no
+    forecast is a proof a split misses (row 15751's review: a walk that skipped the forecast-short split
+    settled on four)."""
+    from dew.training.planning import walked
+
+    compiled = []
+
+    def fits(split: int) -> bool:
+        compiled.append(split)
+        return split >= 2
+
+    assert walked((1, 2, 4, 8), 0, fits, lambda index: 2) == 2
+    assert compiled == [1, 4, 2]
+
+
 def test_a_batch_that_does_not_fit_whole_is_split_before_anything_is_recomputed(monkeypatch):
     """With room for the step at two microbatches and not at one, the plan
     reads the batch in microbatches under no recomputation, and the run
