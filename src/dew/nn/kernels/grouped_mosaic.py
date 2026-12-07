@@ -9,7 +9,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -2049,7 +2049,8 @@ class MosaicTgmm(_Mosaic):
              prologue_operands: tuple = (), gather: tuple | None = None, beside: tuple = (), *,
              out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS,
              exact_sums: bool = False, dense: bool = False, config: tiling.Tiles,
-             return_residuals: bool = False, whole_steps: bool = False):
+             return_residuals: bool = False,
+             whole_steps: bool = False) -> tuple[jax.Array | tuple[jax.Array, ...], None]:
         # The call as the launch runs it, its depth and width padded to whole tiles (`_aligned`), its output
         # sliced back. `whole_steps`, a dense call's split runs (`_partials`), as `mosaic_gpu.tgmm`'s;
         # `beside`, cotangents side by side, an output each (their widths whole column tiles, unpadded).
@@ -2064,14 +2065,14 @@ class MosaicTgmm(_Mosaic):
                           whole_steps=whole_steps)
         call = self._aligned(bound, target, config=config).arguments
         # The gradient, or with cotangents side by side one each (a tuple, `mosaic_gpu.tgmm`'s `beside`).
-        out: Any = mosaic_gpu.tgmm(
+        out = mosaic_gpu.tgmm(
             call['tokens'], call['cotangent'], sizes, tiles=config, out_dtype=out_dtype,
             multiprocessors=self._programs(config, target), interpret=INTERPRETED if interpret else False,
             prologue=hooks.before(), prologue_operands=call['prologue_operands'],
             prologue_axes=hooks.prologue_axes, exact_sums=exact_sums, dense=dense, gather=gather,
             whole_steps=whole_steps, beside=tuple(call.get('beside') or ()),
             **self._stated(bound, config, target))
-        if beside:
+        if isinstance(out, tuple):
             return tuple(each[:, :depth] for each in out), None
         return out[:, :depth, :width], None
 

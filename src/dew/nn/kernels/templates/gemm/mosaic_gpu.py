@@ -1848,12 +1848,12 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
     # loaded, as the call's own planning prices them (`grouped_matmul._Mosaic.unstaged`), not rewritten by
     # a role zeroing neighbours no step has (em35d: the 4B's up kernel gradient issued 6.7x cuBLAS's
     # instructions at 384 threads, its rewriting role's predicated LDSM, PRMT and SEL each step).
-    # One gradient (no cotangents side by side), so an array.
-    partials: Any = tgmm(
+    partials = tgmm(
         lhs, rhs, sliced, tiles=dataclasses.replace(tiles, splits=1), out_dtype=jnp.float32,
         multiprocessors=multiprocessors, interpret=interpret, prologue=prologue,
         prologue_operands=prologue_operands, prologue_axes=prologue_axes, exact_sums=exact_sums,
         gather=gather, whole_steps=dense, registers=registers, shared=shared, runs=tiles.splits)
+    assert not isinstance(partials, tuple)  # one gradient, no cotangents side by side
     return partials.reshape(g, tiles.splits, m, n).sum(axis=1).astype(out_dtype)
 
 
