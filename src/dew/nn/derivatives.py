@@ -286,11 +286,13 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
 
         pulled = widening.narrowed(lambda arrived, *moving: widening.wide_pullback(typed, moving, arrived))(
             arrived, *moving)
-        pairs = list(zip(live, pulled, strict=True))
-        inputs, formed = with_gradients_formed(
-            tuple(each for index, each in pairs if index < first),
-            _placed(realization.placed, count - first, [(index - first, each) for index, each in pairs
-                                                        if index >= first]))
+        inputs, gradients = [], []
+        for index, each in zip(live, pulled, strict=True):
+            if index < first:
+                inputs.append(each)
+            else:
+                gradients.append(_placed_gradient(realization.placed, count - first, index - first, each))
+        inputs, formed = with_gradients_formed(tuple(inputs), tuple(gradients))
         return (*inputs, *formed)
 
     # The launch's value, and its primal where it states one, each a span declared with its statement: the
@@ -310,21 +312,22 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
         unread=realization.unread, wide_orders=True))
 
 
-def _placed(placed: tuple, parameters: int, formed: list[tuple[int, jax.Array]]) -> tuple[jax.Array, ...]:
-    """A launch's `formed` parameter gradients (each by its leaf's position among the `parameters` leaves of
-    its last operand), each constrained to its leaf's placement in `placed` (`Realization.placed`: None its
-    own as formed, or every one where `placed` is empty), before the gradients' formation ties them: a
-    gradient formed unconstrained is summed whole, its slice to the parameter's placement past the tie,
-    which no partitioner joins into one reduce-scatter (row 15877)."""
+def _placed_gradient(placed: tuple, parameters: int, position: int, gradient: jax.Array) -> jax.Array:
+    """A launch's formed gradient of the parameter leaf at `position` among the `parameters` leaves of its
+    last operand, constrained to that leaf's placement in `placed` (`Realization.placed`: None, or an empty
+    `placed`, leaves it as formed), before the gradients' formation ties it: a gradient formed unconstrained
+    is summed whole, its slice to the parameter's placement past the tie, which no partitioner joins into
+    one reduce-scatter (row 15877)."""
     if not placed:
-        return tuple(each for _, each in formed)
+        return gradient
     if len(placed) != parameters:
         raise ValueError(f"a launch's placements state {len(placed)} parameter leaves, its last operand has "
                          f"{parameters}")
+    if (spec := placed[position]) is None:
+        return gradient
     from dew.nn import sharding  # it imports this module
 
-    return tuple(each if (spec := placed[position]) is None else sharding.constrained(each, spec)
-                 for position, each in formed)
+    return sharding.constrained(gradient, spec)
 
 
 @dataclasses.dataclass(frozen=True)
