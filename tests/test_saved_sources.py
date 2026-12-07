@@ -854,11 +854,15 @@ def test_a_fresh_run_adapting_a_looped_decoders_exit_gate_trains_its_factors(tmp
     (`lora_A` [emb, rank], `lora_B` [rank, 1]) and trains them, its base frozen (row 15728: the draw read
     the kernel as all input, `lora_A` [emb, 1, rank], and the run was refused at its first draw)."""
     from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.backbones.looping import EXIT_ENTROPY
+    from dew.objectives.lm.objective import LMObjective
 
     gated = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
                                           dtype="float32", loop=Loop(2, exit_gate=True, step_norm=False)))
-    state, _ = trained(dataclasses.replace(lm(tmp_path, drawn=False), model=gated), tmp_path, "gated",
-                       lora=LoRA(rank=2, modules=("q_proj", "early_exit_gate")))
+    # The exit objective, which trains the gate, stated: a fresh model's loop is its own, not the run's.
+    objective = ObjectiveConfig(functools.partial(LMObjective, exit_entropy=EXIT_ENTROPY))
+    state, _ = trained(dataclasses.replace(lm(tmp_path, drawn=False), model=gated, objective=objective),
+                       tmp_path, "gated", lora=LoRA(rank=2, modules=("q_proj", "early_exit_gate")))
     assert FROZEN in state.variables
     gate = state.variables["params"]["early_exit_gate"]
     assert (np.shape(gate["lora_A"]), np.shape(gate["lora_B"])) == ((16, 2), (2, 1))
