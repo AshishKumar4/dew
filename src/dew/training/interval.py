@@ -458,7 +458,9 @@ class Interval:
                 done = time.time()
             elif not self.watched or self.watched[-1][0] != step:
                 self.watched.append((step, loss))
-        taken = Taken(step, self, dataclasses.replace(self), reading, done, tuple(self.tallies))
+        # Its earlier steps the loop has not seen done, which its read waits on before its own (`Taken.read`).
+        unseen = tuple((at, value) for at, value in self.watched if at < step) if self.tallies else ()
+        taken = Taken(step, self, dataclasses.replace(self), reading, done, tuple(self.tallies), unseen)
         self.tallies = []
         if self.tokens_counted and book is not None:
             self.logged_tokens = book.tokens if self.logged_tokens is None else added_tokens(
@@ -632,6 +634,23 @@ class Taken(NamedTuple):
     done: float | None
     tallies: tuple[Tally, ...] = ()
     """The host's counts through each of its steps, where an update pools several (`Interval.tallies`)."""
+    unseen: tuple[tuple[int, _Settled], ...] = ()
+    """Its earlier steps the loop had not seen done as it took the log, each by its loss, where an update
+    pools several: its read waits on each still running first, in order, which notes when it finished
+    (`observed`)."""
+
+    def observed(self) -> dict[int, float]:
+        """When each of its steps the loop had not seen done finished (`unseen`), read where it was still
+        running: waited on in order, each done as its wait returns; one already done when its turn comes
+        is unknown, as no wait saw it finish (a fit that paused before its loop saw a commit finish, train
+        1668's review of row 15749). On the reader, which waits on the log's own later step after them, so
+        no step waits the longer."""
+        noted = {}
+        for at, loss in self.unseen:
+            if not loss.is_ready():
+                jax.block_until_ready(loss)
+                noted[at] = time.time()
+        return noted
 
     def ready(self) -> bool:
         """Whether the read would not wait on the devices."""
@@ -643,11 +662,13 @@ class Taken(NamedTuple):
         interval's seconds since `since`, the previous log's `done` (the interval's own start for the first),
         its `done`, and where an update pools several steps the last of its steps that committed one, where
         the loop saw that step done (`closed`)."""
+        noted = self.observed()
         read = on_host(self.reading, self.step)
         # Its step was done when the read returned at the latest, or where the loop first saw it done as it
         # stepped (`Interval.retired`): a reader that runs late, after the loop took the next log, would
         # otherwise end this interval past the next one's `done`, leaving that one no seconds and no rates.
         retired, earlier = self.interval.retired(self.step)
+        earlier = {**noted, **earlier}
         done = retired if self.done is None else self.done
         # A log read late is done no earlier than the one read before it.
         begun = self.counts.last_log_time if since is None else since
@@ -660,9 +681,10 @@ class Taken(NamedTuple):
     def closed(self, read: Reading, done: float, earlier: Mapping[int, float]) -> Closed | None:
         """The last of its steps that committed an update (`Reading.closed`), its counts through it and where
         the devices finished it: its own `done` where it is the log's step, else where the loop first saw it
-        done as it stepped (`earlier`, `Interval.seen`). None where none committed, or where the loop saw no
-        step that committed done before the read: those steps' seconds are rated with the next commit the
-        loop sees done, never another step's (review of row 15749)."""
+        done as it stepped (`Interval.seen`) or its read saw it finish (`observed`), `earlier`. None where
+        none committed, or where no one saw the step that committed finish: those steps' seconds are rated
+        with the next commit seen to finish, never another step's (review of row 15749); a fit's last log
+        rates none of them, no report rather than a wrong one."""
         if read.closed is None or not (place := int(read.closed[0])):
             return None
         at = done if place == len(self.tallies) else earlier.get(self.step - len(self.tallies) + place)
