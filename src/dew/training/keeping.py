@@ -346,9 +346,12 @@ class _Provenance:
                 # A scan's arguments are fresh each step, its constants and carries leading with the rows as
                 # their operands do.
                 given = {var: Value() for var in sub.invars}
-                held_over = sum(_scan_counts(equation.params))
-                for var, operand in zip(sub.invars[:held_over], equation.invars[:held_over], strict=True):
-                    self.passed(values, operand, given[var], self.rowed.get(_token(values, operand)))
+                constants, carries = _scan_counts(equation.params)
+                held_over = constants + carries
+                held = zip(sub.invars[:held_over], equation.invars[:held_over], strict=True)
+                for index, (var, operand) in enumerate(held):
+                    self.passed(values, operand, given[var], self.rowed.get(_token(values, operand)),
+                                invariant=index < constants)
             else:
                 # A call's operands are its body's arguments, an expansion's but the literals traced into it.
                 operands = (equation.invars if len(sub.invars) == len(equation.invars) else
@@ -430,13 +433,18 @@ class _Provenance:
                     self.tainted.add(made)
 
     def passed(self, values: dict[jcore.Var, Value], operand: jcore.Var | jcore.Literal, given: Value,
-               led: int | None) -> None:
+               led: int | None, *, invariant: bool = False) -> None:
         """`operand` handed to a body as `given`, the rows leading it as `led` says (its own provenance, or a
-        loop's fixed point's), a fill's taint carried with it."""
+        loop's fixed point's), a fill's taint carried with it, and a fill handed as one where the body reads
+        it unchanged every step (`invariant`: a scan's constant, a bias it adds to its carry), never a carry,
+        which a step may change (row 15901)."""
         if led is not None:
             self.rowed[given] = led
-        if isinstance(operand, jcore.Var) and values.get(operand) in self.tainted:
+        held = values.get(operand) if isinstance(operand, jcore.Var) else None
+        if held in self.tainted:
             self.tainted.add(given)
+        if invariant and held in self.filled:
+            self.filled.add(given)
 
     def made(self, equation: jcore.JaxprEqn, values: dict[jcore.Var, Value],
              leaning: frozenset[int] = frozenset()) -> None:
