@@ -357,7 +357,8 @@ class LMRunConfig(DecoderRunConfig):
         this run would derive it fresh (`fresh_gate`), its caller stating it no more than that run's did: the
         weight it trained with, so its objective is rebuilt as it recorded it and its resume continues it
         (row 15821: a resume of the unchanged config derived none and was refused); none where the record
-        holds none, a run started before the weight was derived."""
+        holds none, a run started before the weight was derived. The record holds a derived weight as it holds
+        one its caller stated, so a resume that drops a weight its run stated continues with it too."""
         if not self.fresh_gate(model):
             return {}
         with self.trainer.checkpoints(self.trainer.name) as checkpoints:
