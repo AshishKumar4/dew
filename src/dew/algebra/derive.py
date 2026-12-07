@@ -118,6 +118,13 @@ class Reduction:
     carries itself: only a declaration that states its rescale walks scaled weights, `WALKING_SCALED`),
     which the walk's rescale evaluates by where given (attention's accurate form's `carried`, its exponent's
     rounding compensated); None for the plain exponential of the difference."""
+    quotient: Callable[[jax.Array, jax.Array], jax.Array] | None = None
+    """The division its finish evaluates each of its quotients by, `quotient(a, b)`, `b` broadcastable to `a`
+    (a row's total, its other axes one, `walks.evaluator`): `a / b` in IEEE arithmetic, bit for bit, wherever
+    the declaration's finish divides (attention's: a total of at least one, finite weighted values), a
+    numerics choice of the declaration's implementation (a kernel's reciprocal of the row and a corrected
+    product, fewer live registers than a division of each element); None for JAX's division. Its walk's
+    steps and merges divide as JAX does."""
     undifferentiated: bool = False
     """Whether nothing differentiates its forms (a template's own walk, whose backward is the template's), so
     its derivation takes the rewrites only such forms may (`rules.UNDIFFERENTIATED`: a positive scale out of
