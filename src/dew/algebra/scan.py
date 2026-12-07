@@ -1734,21 +1734,19 @@ def _below(square):
 
 @functools.cache
 def _lowered_rule() -> Callable:
-    """`_doubled` differentiated at every order (`generation.linear_tangent`): reverse mode by its inverse's
-    own transpose (`_lowered`'s), forward mode and every order above it by the doubling's tangent, so a
-    `jax.jvp` of the derived forms runs where a custom VJP alone refused it."""
-    from dew.nn.kernels import generation
-
+    """`_doubled` differentiated at every order (`derivatives.bind`, a stated reverse): reverse mode by its
+    inverse's own transpose (`_lowered`'s), forward mode and every order above it by the doubling's tangent,
+    so a `jax.jvp` of the derived forms runs where a custom VJP alone refused it."""
     def forward(overlaps):
         lower = _doubled(overlaps)
         return lower, lower
 
-    def backward(lower, operands, d_lower):
+    def pulled(lower, operands, d_lower, live):
         del operands
-        return (_inverse_cotangent(lower, d_lower),)
+        return (_inverse_cotangent(lower, d_lower),) if live else ()
 
-    return contracted("test_the_derived_delta_rule_chunks_hold_their_orders")(
-        generation.linear_tangent(forward, backward, _doubled, kind=Protected()))
+    return bind(Statement("test_the_derived_delta_rule_chunks_hold_their_orders", meaning=_doubled),
+                Realization(_doubled, pulled=pulled, forward=forward))
 
 
 @functools.partial(nested, static_argnames=("axis", "reverse", "wrap", "chunk"), inline=True)
@@ -2370,22 +2368,22 @@ def _decays_of(exponents, base2: bool) -> _Decays:
 
 @functools.cache
 def _decays_rule(base2: bool) -> Callable:
-    """`_decays_value` differentiated at every order (`generation.linear_tangent`): reverse mode by
+    """`_decays_value` differentiated at every order (`derivatives.bind`, a stated reverse): reverse mode by
     `_decays_backward`, forward mode and every order above it by the decays' own tangent, so a `jax.jvp` of
     the derived forms runs where a custom VJP alone refused it."""
-    from dew.nn.kernels import generation
+    value = functools.partial(_decays_value, base2=base2)
 
     def forward(exponents):
-        decays = _decays_value(exponents, base2)
+        decays = value(exponents)
         return decays, decays
 
-    def backward(decays, operands, cotangents):
+    def pulled(decays, operands, cotangents, live):
         del operands
-        return _decays_backward(base2, decays, cotangents)
+        whole = jax.tree.leaves(_decays_backward(base2, decays, cotangents))
+        return tuple(whole[index] for index in live)
 
-    return contracted("test_the_derived_delta_rule_chunks_hold_their_orders")(
-        generation.linear_tangent(forward, backward, functools.partial(_decays_value, base2=base2),
-                                  kind=Protected()))
+    return bind(Statement("test_the_derived_delta_rule_chunks_hold_their_orders", meaning=value),
+                Realization(value, pulled=pulled, forward=forward))
 
 
 def _decays_backward(base2: bool, decays: _Decays, cotangents: _Decays):

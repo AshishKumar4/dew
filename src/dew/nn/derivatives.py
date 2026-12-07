@@ -385,7 +385,10 @@ class Realization:
     `zero_cotangents` (its own pullback's alone: the wide pullback's outputs no cotangent reaches are zeros
     at every order, `linear_tangent`'s nested derivative taking no structural selection of them), and its
     `unread` operands (positions no derivative reads), `nested` levels and `primal` value, all as
-    `generation.linear_tangent` takes them;
+    `generation.linear_tangent` takes them; without `launch`, a meaning's own first-order reverse beside
+    its value, `pulled` and `forward` as a launch's (a stated reverse: an inverse's transpose, a spread's
+    compensated sum), its forward mode and every order above the first the meaning's, its span its
+    realization's kind (`Protected` where None), no launch's barriers;
     `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
     (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
     values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`);
@@ -411,10 +414,10 @@ class Realization:
     zero_cotangents: bool = False
 
     def __post_init__(self):
-        if not self.launch and (self.unread or not self.nested or self.primal or self.pulled):
-            raise ValueError("a launch's policy (unread, nested, primal, pulled) is a launch's")
+        if not self.launch and (self.unread or not self.nested or self.primal):
+            raise ValueError("a launch's policy (unread, nested, primal) is a launch's")
         if self.pulled is None and (self.forward is not None or self.zero_cotangents):
-            raise ValueError("a launch's saved values and dropped outputs are its own pullback's (pulled)")
+            raise ValueError("a reverse's saved values and dropped outputs are its own pullback's (pulled)")
 
 
 def bound_kind(statement: Statement, realization: Realization) -> Kind:
@@ -505,6 +508,13 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         if fixed or statement.meaning is None:
             raise ValueError(f"{statement.contract}: a launch binds a meaning of its operands alone")
         return _launched(statement.meaning, realization, _launch_kind(statement, realization))
+    if realization.pulled is not None:
+        if fixed or statement.meaning is None:
+            raise ValueError(f"{statement.contract}: a stated reverse binds a meaning of its operands alone")
+        # Its spans undeclared, as a launch's rule's own are: no reader takes its forward or its reverse for
+        # the meaning.
+        return _stated(statement.meaning, realization,
+                       dataclasses.replace(kind, declared=None) if isinstance(kind, Protected) else kind)
     scheduled = realization.schedule or (lambda *tangents: tangents)
     if isinstance(law, StraightThrough):
         return contracted("test_a_surrogate_holds_every_order")(surrogate(
@@ -560,6 +570,23 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         declared_tangent(_tangent_kind(statement, realization), realization.value, differentiated,
                          nondiff_argnums=fixed, symbolic_zeros=True))
     return bound
+
+
+def _stated[Value](meaning: Callable[..., Value], realization: Realization, kind: TangentKind
+                   ) -> Callable[..., Value]:
+    """`realization`'s value with its own first-order reverse (`Realization.pulled`, reading what its
+    `forward` saves, `pulled(saved, operands, cotangent, live)` the cotangents of the `live` leaves), its
+    forward mode and every order above the first `meaning`'s, its spans `kind`, through
+    `generation.linear_tangent` without a launch's barriers (`bind`'s, a stated reverse)."""
+    from dew.nn.kernels.generation import linear_tangent
+
+    def saving_nothing(*operands):
+        return realization.value(*operands), ()
+
+    forward = saving_nothing if realization.forward is None else realization.forward
+    return contracted("test_a_stated_reverse_holds_every_order")(linear_tangent(
+        forward, realization.pulled, meaning, kind=kind, live_cotangents=True,
+        zero_cotangents=realization.zero_cotangents))
 
 
 def _placed(static: Sequence, operands: Sequence, fixed: Sequence[int]) -> list:

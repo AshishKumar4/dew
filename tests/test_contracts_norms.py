@@ -306,6 +306,35 @@ def test_a_bound_meaning_holds_every_order(edge):
                     plain_fn=lambda x: 2.0 * x * x * x)
 
 
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_stated_reverse_holds_every_order(edge):
+    """`dew.nn.derivatives.bind` of a meaning with its own first-order reverse (`Realization.pulled`, a
+    stated reverse): its gradient the pullback's, reading what its forward saves (the cube's square: three
+    times it times the cotangent), its forward mode and every order above the first JAX's of the meaning;
+    every order finite wherever float64 is a normal float32 and the cube is."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    def cube(x):
+        return x * x * x
+
+    def forward(x):
+        return cube(x), x * x
+
+    def pulled(square, operands, cotangent, live):
+        del operands
+        return (3.0 * square * cotangent,) if live else ()
+
+    bound = bind(Statement("test_a_stated_reverse_holds_every_order", meaning=cube),
+                 Realization(cube, pulled=pulled, forward=forward))
+    (x,) = normal_draw(3291, (5,), scale=EDGES[edge] ** (1 / 3))
+    (direction,) = normal_draw(3292, (5,), scale=EDGES[edge] ** (1 / 3))
+    (cotangent,) = normal_draw(3293, (5,))
+    np.testing.assert_array_equal(np.asarray(jax.vjp(bound, x)[1](cotangent)[0]),
+                                  np.asarray(3.0 * (x * x) * cotangent))
+    assert_contract(bound, (x,), (direction,), cotangent, f"a stated reverse {edge}", truth_fn=cube,
+                    plain_fn=cube)
+
+
 @pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])
 def test_a_bound_meaning_of_a_pair_differentiates_its_moving_leaf_alone(jitted):
     """`dew.nn.derivatives.bind` of a meaning whose one operand is a pair, one leaf of it frozen (an argument
