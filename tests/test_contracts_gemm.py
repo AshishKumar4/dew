@@ -1449,7 +1449,8 @@ def test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place(
 def test_a_launchs_forward_is_told_the_leaves_a_derivative_reaches():
     """A launch bound with `Realization.live_forward` (its levels not nested, as `linear_tangent` takes
     it): its forward is told the leaves a derivative reaches (`live`), a weight the gradient holds still
-    absent, its gradient its pullback's; a launch's policy on a realization that is no launch is refused."""
+    absent, its gradient its pullback's, and undifferentiated it runs its realization's value; a launch's
+    policy on a realization that is no launch, and a live forward nested, are refused."""
     from dew.nn.derivatives import Realization, Statement, bind
 
     told = []
@@ -1472,9 +1473,15 @@ def test_a_launchs_forward_is_told_the_leaves_a_derivative_reaches():
     np.testing.assert_array_equal(np.asarray(jax.grad(lambda x: launched(x, w).sum())(x)),
                                   np.full(3, 2.0, np.float32))
     assert told and told[-1] == (0,), told
+    # Undifferentiated, it runs its realization's value: no live leaves to tell a forward.
+    count = len(told)
+    np.testing.assert_array_equal(np.asarray(launched(x, w)), np.asarray(x * w))
+    assert len(told) == count, told
     for policy in ({"live_forward": True}, {"traced": True}):
         with pytest.raises(ValueError):
             Realization(lambda x, w: x * w, **policy)
+    with pytest.raises(ValueError):
+        Realization(lambda x, w: x * w, launch=True, pulled=pulled, forward=forward, live_forward=True)
 
 
 @pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])

@@ -330,8 +330,16 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     reverse = backward if realization.pulled is None else realization.pulled
     return contracted("test_a_portable_formed_rule_holds_every_order")(linear_tangent(
         forward, reverse, meaning, kind=kind, live_cotangents=True,
-        zero_cotangents=realization.zero_cotangents, primal=realization.primal, nested=realization.nested,
+        zero_cotangents=realization.zero_cotangents, primal=_primal(realization), nested=realization.nested,
         unread=realization.unread, live_forward=realization.live_forward, traced=realization.traced))
+
+
+def _primal(realization: Realization) -> Callable | None:
+    """A launch's value where no derivative is taken: its stated `primal`, else, where its forward is told
+    the live leaves (`live_forward`, which an undifferentiated call has none of), its realization's value."""
+    if realization.primal is not None or not realization.live_forward:
+        return realization.primal
+    return realization.value
 
 
 @dataclasses.dataclass(frozen=True)
@@ -429,6 +437,9 @@ class Realization:
         policy = (self.unread, not self.nested, self.primal, self.live_forward, self.traced)
         if not self.launch and any(policy):
             raise ValueError("a launch's policy (unread, nested, primal, live_forward, traced) is a launch's")
+        if self.live_forward and self.nested:
+            raise ValueError("a forward told its live leaves is not nested (nested=False): a nested level's "
+                             "forward is called without them")
         if self.pulled is None and (self.forward is not None or self.zero_cotangents):
             raise ValueError("a reverse's saved values and dropped outputs are its own pullback's (pulled)")
 
