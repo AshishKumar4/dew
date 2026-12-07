@@ -346,3 +346,26 @@ def test_a_gated_mlps_rounded_swiglu_at_two_chunks_compiles_for_a_b200_within_it
     found = compile_mosaic_kernels([case], "sm100")
     assert found and all(record.get("kernels") for record in found), found
     assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
+
+
+@pytest.mark.parametrize("target", ["sm100", "sm103"])
+def test_a_qkv_input_gradient_chains_its_products_on_tcgen05(target):
+    """A qkv projection's input gradient at a 4096-wide decoder layer's extents (4096 rows by 4096, its
+    query, key and value 4096, 1024 and 1024 wide), traced for a B200 and a B300 on this CPU: its three
+    products chain on one tcgen05 launch, at a tile whose replay (`chained.replay_tile`, its columns narrowed
+    four ways) is whole 64-column units: 256 columns, which tcgen05's accumulators in tensor memory hold
+    (row 15420: its derivation bounded them by a thread's registers, offered no such tile, and the chain fell
+    to mma.sync)."""
+    rows, hidden, widths = 4096, 4096, (4096, 1024, 1024)
+    x = jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16)
+    matrices = [jax.ShapeDtypeStruct((hidden, width), jnp.bfloat16) for width in widths]
+    cotangents = [jax.ShapeDtypeStruct((rows, width), jnp.bfloat16) for width in widths]
+
+    def gradient(x, wq, wk, wv, dq, dk, dv):
+        return jax.vjp(lambda x: gemm.gemm(x, wq, beside=(wk, wv), out_dtype=x.dtype), x)[1]((dq, dk, dv))[0]
+
+    with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.eval_shape(gradient, x, *matrices, *cotangents)
+    chained = [observed.config for observed in launches
+               if observed.arguments.arguments.get("chained") and isinstance(observed.config, tiling.Tiles)]
+    assert [config.family for config in chained] == ["tcgen05"], chained

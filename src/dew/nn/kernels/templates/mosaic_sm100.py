@@ -654,6 +654,14 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     """The accumulator turns a launch's tensor memory holds: an epilogue reads one while the products fill
     the other."""
 
+    def held_area(self, consumers: int) -> int:
+        # Its accumulators live in tensor memory, a tile's a turn of it (`turns`), its epilogue reading them
+        # out in chunks (`chunks`): a turn's columns of its rows bound a tile, not a thread's registers, which
+        # bounded no 128 x 256 tile (row 15420: a qkv input gradient's chain, whose replay narrows its columns
+        # four ways, took none on tcgen05). A launch whose turns, running sums or programs outgrow tensor
+        # memory is refused at its tile (`pricing.granular_tile`).
+        return (generation.gpu_target().tmem_columns or 0) // self.turns * self.rows * consumers
+
     def column_unit(self, dtype) -> int:
         # A packed 4-bit operand's swizzled row spans 256 of them along its depth (K-major, as tcgen05 reads
         # E2M1), not along a tile's columns: the columns step by the 128 its block scales' tiles take.
