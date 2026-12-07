@@ -183,9 +183,10 @@ def test_a_tickets_elected_and_last_lanes_move_their_words_alone():
             selp.u32 $0, 1, 0, last;
             }""", thread, count, count, result_types=i32, has_side_effects=True)
 
-    # Its atomic one lane's request into one sector, its word sent and returned, an issue of one warp.
+    # Its atomic one lane's request into one sector, filled in part, its word sent and returned, an issue of
+    # one warp.
     assert _counted(ticket) == Work(device_bytes=8 + 4, integer_operations=3 * 128, global_reductions=1,
-                                    control=32)
+                                    partial_reductions=1, control=32)
 
 
 @pytest.mark.parametrize(("origin", "sectors"), [(0, 8), (8, 9)])
@@ -196,6 +197,19 @@ def test_an_atomic_stores_requests_read_its_views_origin_in_a_sector(origin, sec
         work = inline_work.atomic_store_work(fragmented_array.WGStridedFragLayout((256,), vec_size=2), (256,),
                                              jnp.float32, (256,), (1,), origin, ADD, optimized=False)
     assert work == Work(pair_reductions=4 * sectors, device_bytes=256 * 4, control=128)
+
+
+@pytest.mark.parametrize(("origin", "requests", "partial"), [(0, 32, 0), (4, 40, 16)])
+def test_an_atomic_adds_sectors_filled_in_part_count_among_its_requests(origin, requests, partial):
+    """An sm80 fp32 add of 256 floats, a float a lane, a warp's 32 consecutive floats an instruction
+    (WG_STRIDED): from a sector's start each instruction requests 4 sectors, each filled whole, and from a
+    float into one it requests 5, the two at its ends filled in part (`Work.partial_reductions`), which an
+    A100 adds at a lower rate."""
+    with generation.assumed("sm80"):
+        work = inline_work.atomic_store_work(fragmented_array.WGStridedFragLayout((256,), vec_size=1), (256,),
+                                             jnp.float32, (256,), (1,), origin, ADD, optimized=False)
+    assert work == Work(global_reductions=requests, partial_reductions=partial, device_bytes=256 * 4,
+                        control=256)
 
 
 @pytest.mark.parametrize(("name", "dtype", "lane_bytes"), [
@@ -216,7 +230,9 @@ def test_an_atomic_store_of_an_accumulator_makes_eight_requests_a_warp_instructi
     moved = 64 * 128 * jnp.dtype(dtype).itemsize
     lane_issues = moved // lane_bytes
     requests = lane_issues // mgpu_utils.WARP_SIZE * 8
-    reductions = {"pair_reductions" if lane_bytes == 8 else "global_reductions": requests}
+    # A 32-bit word a lane fills each of its sectors by half (`Work.partial_reductions`), a pair whole.
+    reductions = ({"pair_reductions": requests} if lane_bytes == 8
+                  else {"global_reductions": requests, "partial_reductions": requests})
     assert work == Work(device_bytes=moved, control=lane_issues, **reductions)
 
 
