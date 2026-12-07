@@ -170,41 +170,20 @@ def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | 
 @dataclasses.dataclass(frozen=True)
 class Exchange:
     """A shared-memory block each of a program's consumers stages its share of and every consumer then
-    reads whole, a step at a time (FlashAttention 3's P and dS between its two MMA warpgroups at width 256):
-    its barriers (`Family.exchange`), `staged` arrived by each consumer once its share is staged, `read`
-    once its reads of the block are done. A step `claim`s the block (every consumer's reads of the last
-    step's done) only before it stages its share, past its own products, then `publish`es it and reads
-    the whole once every share is staged, then `release`s it; `open` frees the block before the first step.
-    `named`: its barriers named hardware ones (`Family.exchange`'s, a GPU's launch), which have no wait of
-    their own: a claim is the consumers' rendezvous at `read` (one BAR.SYNC; each arrives past its last
-    reads, so its completion is every consumer's reads done) and a publish theirs at `staged`, `open` and
-    `release` nothing, where shared barriers poll a phase in a loop each wait."""
+    reads whole, a step at a time (FlashAttention 3's P and dS between its two MMA warpgroups at width 256),
+    at its named barriers (`Family.exchange`'s), each a rendezvous of every consumer in one instruction
+    (BAR.SYNC). A step `claim`s the block before it stages its share, past its own products: the consumers
+    meet at `read`, each arriving past its last step's reads, so every consumer's reads of the last step's
+    block are done. It then `publish`es its share, the consumers meeting at `staged`, and reads the whole."""
 
-    family: "Family"
     staged: Any
     read: Any
-    consumers: int
-    named: bool = False
-
-    def open(self) -> None:
-        if not self.named:
-            self.family.turn(self.read, self.consumers, wait=False)
 
     def claim(self) -> None:
-        if self.named:
-            plgpu.barrier_arrive_and_wait(self.read)
-        else:
-            self.family.turn(self.read, self.consumers, arrive=False)
+        plgpu.barrier_arrive_and_wait(self.read)
 
     def publish(self) -> None:
-        if self.named:
-            plgpu.barrier_arrive_and_wait(self.staged)
-        else:
-            self.family.turn(self.staged, self.consumers)
-
-    def release(self) -> None:
-        if not self.named:
-            self.family.turn(self.read, self.consumers, wait=False)
+        plgpu.barrier_arrive_and_wait(self.staged)
 
 
 _STAGING: contextvars.ContextVar[bool] = contextvars.ContextVar("staging", default=False)
@@ -2071,13 +2050,12 @@ class Transport[Allocated, Opened](abc.ABC):
         if consumers > 1 and wait:
             plgpu.barrier_wait(schedule)
 
-    def exchange(self, consumers: int, *, named: bool = False) -> list:
-        """An exchange's allocations (`Exchange`): its two barriers of `consumers` arrivals each, its staged
-        tiles' and its reads': named hardware ones where `named` (a GPU's launch: `plgpu.CtaBarrier`, which
-        the lowering numbers past every other named barrier of the kernel), else `schedule`'s."""
-        if named:
-            return [plgpu.CtaBarrier(num_arrivals=consumers), plgpu.CtaBarrier(num_arrivals=consumers)]
-        return [self.schedule(consumers), self.schedule(consumers)]
+    def exchange(self, consumers: int) -> list:
+        """An exchange's allocations (`Exchange`), which its launch scopes and its price counts alike: its
+        staged tiles' and its reads' named hardware barriers of `consumers` arrivals each (`plgpu.CtaBarrier`,
+        no byte of shared memory, which the lowering numbers past every other named barrier of the kernel
+        and the interpreter meets as it does a shared barrier's arrival and wait)."""
+        return [plgpu.CtaBarrier(num_arrivals=consumers), plgpu.CtaBarrier(num_arrivals=consumers)]
 
     def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
                        whole: bool = False) -> list:

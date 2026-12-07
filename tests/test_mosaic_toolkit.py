@@ -274,25 +274,20 @@ EXCHANGED_STEPS = 5
 
 
 def _exchanged_steps(*, interpret):
-    """Two consumers exchanging a block a step at a time (`mosaic.Exchange`, named on a GPU: FlashAttention
-    3's P and dS between its MMA warpgroups): each step each claims the block, stages its share, `step * 10 +
-    consumer + 1`, publishes it, reads the whole and releases it; each stores the sum of its reads."""
+    """Two consumers exchanging a block a step at a time at its named barriers (`mosaic.Exchange`:
+    FlashAttention 3's P and dS between its MMA warpgroups): each step each claims the block, stages its
+    share, `step * 10 + consumer + 1`, publishes it and reads the whole; each stores the sum of its reads."""
     from dew.nn.kernels.templates import mosaic_sm90
-
-    family, named = mosaic_sm90.WGMMA, not interpret
 
     def body(out_gmem, staged, read, block, smem):
         consumer = jax.lax.axis_index("wg")
-        exchange = mosaic.Exchange(family, staged, read, 2, named=named)
-        exchange.open()
+        exchange = mosaic.Exchange(staged, read)
 
         def step(index, total):
             exchange.claim()
             block[consumer] = jnp.full((128,), 10 * index + consumer + 1, jnp.float32)
             exchange.publish()
-            total = total + block[0] + block[1]
-            exchange.release()
-            return total
+            return total + block[0] + block[1]
 
         smem[consumer] = jax.lax.fori_loop(0, EXCHANGED_STEPS, step, jnp.zeros((128,), jnp.float32))
         plgpu.commit_smem()
@@ -301,7 +296,7 @@ def _exchanged_steps(*, interpret):
 
     return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((2, 128), jnp.float32), grid=(1,),
                         grid_names=("sm",), num_threads=2, thread_name="wg",
-                        scratch_types=[*family.exchange(2, named=named), plgpu.SMEM((2, 128), jnp.float32),
+                        scratch_types=[*mosaic_sm90.WGMMA.exchange(2), plgpu.SMEM((2, 128), jnp.float32),
                                        plgpu.SMEM((2, 128), jnp.float32)],
                         compiler_params=mosaic.compiler_params(), interpret=interpret)()
 

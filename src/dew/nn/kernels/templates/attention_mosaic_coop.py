@@ -108,7 +108,7 @@ def _coop_step(walk: _Backward, share: int, resident: tuple, exchanged, rows_of,
     (`exchanged`) at its share of the keys once it claims the block (`mosaic.Exchange`: every consumer's
     reads of the last tile's done, awaited only past this tile's products and softmax), then, once every
     consumer's are published, its share of the head's columns of dV, dK and dQ over every key of the block
-    (`aᵀ @ b`, `a @ b`), dQ added into dQ (`add_dq`), and the block released."""
+    (`aᵀ @ b`, `a @ b`), dQ added into dQ (`add_dq`)."""
     k_smem = resident[0]
     family = walk.program.family
     dk_acc, dv_acc = accumulators
@@ -125,7 +125,6 @@ def _coop_step(walk: _Backward, share: int, resident: tuple, exchanged, rows_of,
                                   q_slot.at[:, mine], k_smem.at[:, mine], do_slot.at[:, mine])
     add_dq(q_first, dq)
     family.settled(0)
-    exchange.release()
     return carry, accumulators
 
 
@@ -166,7 +165,6 @@ def _sixteen_step(walk: _Backward, share: int, resident: tuple, exchanged, expon
                                                     (dk_acc, q_slot.at[:, mine])))]
     add_dq(q_first, _parts_dq(walk, (exchanged.at[2], exchanged.at[3]), k_smem.at[:, mine],
                               (tiles.block_q, mine.size), joined[1]))
-    exchange.release()
     return joined, (issued[1], issued[0])
 
 
@@ -195,9 +193,9 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
     def body(*refs, streams):
         (q_ref, k_ref, v_ref, do_ref, *stat_refs), refs = refs[:9], refs[9:]
         spans_of, refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):]
-        dq_ref, dkv_ref, k_smem, v_smem, exchanged, out_smem, loads, staged_turn, read_turn, *exponents = refs
+        dq_ref, dkv_ref, k_smem, v_smem, exchanged, out_smem, loads, staged_meet, read_meet, *exponents = refs
         dk_ref, dv_ref = stacked.views([dkv_ref], groups)
-        exchange = mosaic.Exchange(family, staged_turn, read_turn, consumers)
+        exchange = mosaic.Exchange(staged_meet, read_meet)
         row, head = family.program_index("batch"), family.program_index("heads")
         key_head = lax.div(head, heads // kv_heads)
         statistics, rows_of = _statistics(family, stat_refs, row, head, block_q, streamed=stats_streamed,
@@ -235,7 +233,6 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
             segments = functools.partial(program.segmented, step, run)
 
             shapes = ((block_k, columns), (block_k, columns))
-            exchange.open()
             dk, dv = walked_sums(walk, streams, views, (lo, hi), streamed, index, segments, shapes,
                                  scaled=bool(exponents))
             if not walk.interpret:
