@@ -24,6 +24,20 @@ A cell's `retained` residual names match the decoder rung it represents (empty u
     {"builder": "tools/timing_cases.py:gated", "cells": [{"model": "qwen3.5-4b", "kind": "train"}],
      "arms": [{"name": "fused", "implementation": "fused"}, {"name": "apart", "implementation": "apart"}]}
 
+`normed`, `swiglu`, `joined`: a standalone kernel's call at a model's width through its selector named by the
+arm, each against XLA's or the projections apart, the cells a generation's declared ones read
+(norm_swiglu's `NORM_CELLS` and `SWIGLU_CELLS`, joined's `JOINED_FASTER`): the RMS norm's residual seam
+(`form` "seam") or the linear attention's gated norm (`form` "gated", `heads` of their width), "pallas"
+or "xla"; the SiLU product of the MLP's gate and up outputs, "pallas" or "xla"; the dense MLP's gate and
+up projections (`join` "gate_up", its MLP apart) or a gated delta net's b and a gates (`join`
+"delta_gates", `heads` each), "joined" or "apart". Each its forward (`kind` "forward") or its output and
+its operands' gradients (`train`), one seeded draw per arm; the arm must take its route. These and `gated`
+read a cell's `tokens` as its rows (a step's microbatch), `TOKENS` where it names none.
+
+    {"builder": "tools/timing_cases.py:normed", "cells": [{"model": "qwen3.5-4b", "form": "gated",
+     "heads": [32, 128], "kind": "train"}],
+     "arms": [{"name": "fused", "implementation": "pallas"}, {"name": "xla", "implementation": "xla"}]}
+
 `stepped`: a perf gate step case's training step, compiled and run as a run's step is, with the
 default rule sets (`every`), one excluded (`without <set>`), or one dev-time set enabled
 (`with <set>`). A receipt compares an actual executable change against the same-session A/A.
@@ -146,35 +160,156 @@ def fused(cell: dict, implementation: str) -> tuple:
 
 def gated(cell: dict, implementation: str) -> tuple:
     """The model's dense SwiGLU layer with a named MLP route, compiled at a production width."""
-    from dew.nn.kernels import generation
+    choices = {"grouped_matmul": "mosaic"} if implementation == "fused" else {}
+    return _mlp(cell, "gated_mlp", implementation, {"gated_mlp": implementation, **choices})
+
+
+def _mlp(cell: dict, choice: str, implementation: str, choices: dict) -> tuple:
+    """`cell["model"]`'s dense SwiGLU layer at the cell's rows (`_rows`), its routes named by `choices`
+    (`generation.chosen`), the arm `choice`'s route `implementation` (`_taken`)."""
     from dew.nn.mlp import GatedMLP
     from dew.nn.residuals import recomputing
 
     hidden, width = DENSE[f"{cell['model']} down"]
     rng = np.random.default_rng(0)
-    x = jnp.asarray(rng.normal(size=(TOKENS, width)), jnp.bfloat16)
+    x = jnp.asarray(rng.normal(size=(_rows(cell), width)), jnp.bfloat16)
     kernels = tuple(jnp.asarray(rng.normal(size=shape) / np.sqrt(shape[0]), jnp.bfloat16)
                     for shape in ((width, hidden), (width, hidden), (hidden, width)))
     params = {f"{name}_proj": {"kernel": kernel}
               for name, kernel in zip(("gate", "up", "down"), kernels, strict=True)}
     layer = GatedMLP(hidden_features=hidden, out_features=width, activation="swiglu", dtype=jnp.bfloat16)
+    with recomputing((), retained=tuple(cell.get("retained", ()))):
+        return _taken(cell, layer.apply, ({"params": params}, x), rng, choice, implementation, choices)
 
-    def trained(params, x, dy):
-        out, pulled = jax.vjp(layer.apply, params, x)
-        return out, pulled(dy)
 
-    arguments: tuple = ({"params": params}, x)
-    if cell["kind"] == "train":
-        arguments = (*arguments, jnp.asarray(rng.normal(size=x.shape), x.dtype))
-    function = trained if cell["kind"] == "train" else layer.apply
-    choices = {"grouped_matmul": "mosaic"} if implementation == "fused" else {}
-    with (generation.chosen(gated_mlp=implementation, **choices), generation.routes() as routes,
-          recomputing((), retained=tuple(cell.get("retained", ())))):
-        lowered = jax.jit(function).lower(*arguments)
-    taken = {route.kernel for route in routes if route.choice == "gated_mlp"}
+EPSILON = 1e-6
+"""A norm's epsilon, its models' own."""
+
+
+def _rows(cell: dict) -> int:
+    """The rows a cell's call reads: its `tokens` where it names them (a training step's microbatch), else
+    `TOKENS`."""
+    return int(cell.get("tokens", TOKENS))
+
+
+def normed(cell: dict, implementation: str) -> tuple:
+    """`cell["model"]`'s RMS norm at the cell's rows (`_rows`) through its selector named `implementation`
+    ("pallas", the fused kernel; "xla"): the residual seam (`form` "seam": the stream's add and its norm over
+    the model's width, its weight offset by one, its statistics fp32, a decoder's pre-norm's) or the linear
+    attention's gated norm (`form` "gated": `cell["heads"]`, their count and width, a SiLU gate): bf16 rows
+    and gates, the weight an fp32 master as the norms store it (`RMSNorm`, `RMSNormGated`), which the fused
+    kernel's plan reads and its gradient keeps."""
+    from dew.nn import norms
+
+    width, rows = DENSE[f"{cell['model']} down"][1], _rows(cell)
+    rng = np.random.default_rng(0)
+
+    def drawn(*shape, scale=1.0, dtype=jnp.bfloat16):
+        return jnp.asarray(rng.normal(size=shape) * scale, dtype)
+
+    def seam(x, branch, scale):
+        return norms.stream_rms_normalized(x, branch, scale, EPSILON, jnp.bfloat16, True, False, True,
+                                           implementation=implementation)
+
+    def gated_norm(x, gate, scale):
+        return norms.gated_rms_normalized(x, gate, scale, EPSILON, jnp.bfloat16, "silu",
+                                          implementation=implementation)
+
+    if cell["form"] == "seam":
+        operands = (drawn(rows, width), drawn(rows, width), drawn(width, scale=0.1, dtype=jnp.float32))
+        return _taken(cell, seam, operands, rng, "rms_norm", implementation)
+    heads, head = cell["heads"]
+    operands = (drawn(rows, heads, head), drawn(rows, heads, head),
+                drawn(head, scale=0.1, dtype=jnp.float32) + 1)
+    return _taken(cell, gated_norm, operands, rng, "rms_norm", implementation)
+
+
+def swiglu(cell: dict, implementation: str) -> tuple:
+    """`cell["model"]`'s SiLU product of its MLP's gate and up outputs (the cell's rows, `_rows`, of its
+    hidden width, bf16) through its selector named `implementation` ("pallas", the fused kernel; "xla")."""
+    from dew.nn import activations
+
+    hidden = DENSE[f"{cell['model']} down"][0]
+    rng = np.random.default_rng(0)
+    operands = tuple(jnp.asarray(rng.normal(size=(_rows(cell), hidden)), jnp.bfloat16) for _ in range(2))
+    product = activations.gated_product("swiglu", implementation=implementation)
+    return _taken(cell, product, operands, rng, "swiglu", implementation)
+
+
+def joined(cell: dict, implementation: str) -> tuple:
+    """A join's projections of one input through its selector named `implementation` ("joined": one GEMM of
+    their kernels; "apart"): `cell["model"]`'s dense MLP's gate and up (`join` "gate_up", the MLP's own route
+    apart), or a gated delta net's b and a gates over the cell's rows (`_rows`) of the model's width (`join`
+    "delta_gates", `cell["heads"]` each, their kernels fp32 masters as a training run's)."""
+    from flax import linen as nn
+
+    from dew.nn.dense import Dense
+    from dew.nn.joined import joined_dense, joins
+    from dew.nn.kernels.generation import Choice
+
+    if cell["join"] == "gate_up":
+        return _mlp(cell, "gate_up", implementation, {"gated_mlp": "apart", "gate_up": implementation})
+
+    class Gates(nn.Module):
+        """A gated delta net's b and a gates (`dew.nn.linear`'s), joined where the join's selector says, each
+        returned apart as the layer reads them."""
+
+        heads: int
+
+        def setup(self):
+            self.b = Dense(self.heads, use_bias=False, dtype=jnp.bfloat16)
+            self.a = Dense(self.heads, use_bias=False, dtype=jnp.bfloat16)
+
+        def __call__(self, x):
+            gates = (self.b, self.a)
+            if joins(gates, Choice.DELTA_GATES):
+                b, a = jnp.moveaxis(joined_dense(x, gates, axis=-1), -1, 0)
+                return b, a
+            return self.b(x), self.a(x)
+
+    width = DENSE[f"{cell['model']} down"][1]
+    layer = Gates(cell["heads"])
+    rng = np.random.default_rng(0)
+    x = jnp.asarray(rng.normal(size=(_rows(cell), width)), jnp.bfloat16)
+    params = layer.init(jax.random.key(0), x[:1])
+    return _taken(cell, layer.apply, (params, x), rng, "delta_gates", implementation,
+                  {"delta_gates": implementation})
+
+
+def _differentiated(function, operands: tuple, kind: str, rng) -> tuple:
+    """`function` and its arguments for a cell's `kind`: `function` over `operands` ("forward"), or its output
+    and its operands' gradients at a seeded draw (`rng`) of its output's cotangent, an argument beside them
+    ("train")."""
+    if kind == "forward":
+        return function, operands
+    cotangent = jax.tree.map(lambda leaf: jnp.asarray(rng.normal(size=leaf.shape), leaf.dtype),
+                             jax.eval_shape(function, *operands))
+
+    def trained(*arguments):
+        out, pulled = jax.vjp(function, *arguments[:-1])
+        return out, pulled(arguments[-1])
+
+    return trained, (*operands, cotangent)
+
+
+def _taken(cell: dict, function, operands: tuple, rng, choice: str, implementation: str,
+           choices: dict | None = None) -> tuple:
+    """`cell`'s `function` over `operands` for its kind (`_differentiated`, its cotangent drawn from `rng`),
+    compiled, and its draw: its output's type read and its call lowered under `choices`
+    (`generation.chosen`) and any scope the caller holds, its routes those of the timed lowering alone. The
+    arm is refused where `choice`'s route is not `implementation`: a handoff is not a comparison. Its routes
+    are logged by cell, as a receipt reads them."""
+    from dew.nn.kernels import generation
+
+    with generation.chosen(**(choices or {})):
+        timed, arguments = _differentiated(function, operands, cell["kind"], rng)
+        with generation.routes() as routes:
+            lowered = jax.jit(timed).lower(*arguments)
+    taken = {route.kernel for route in routes if route.choice == choice}
     if taken != {implementation}:
-        raise ValueError(f"MLP arm {implementation!r} cannot be timed as {taken}")
-    print(f"gated {cell}: {implementation} routes: {[(r.choice, r.kernel) for r in routes]}", file=sys.stderr)
+        raise ValueError(f"{choice} {cell}: arm {implementation!r} cannot be timed as {taken}")
+    print(f"{choice} {cell}: {implementation} routes: {[(r.choice, r.kernel) for r in routes]}",
+          file=sys.stderr)
     return lowered.compile(), lambda index: arguments
 
 
