@@ -655,7 +655,7 @@ DECODER_REMAT: tuple[RematPolicy | None, ...] = (
 weakest first; each rung is slower and holds less (docs/performance.md). On
 Qwen 3.5-0.8B at 8 x 3072 on an A100, 'minimal' cost 14.7% a token over none
 and kept 13.5 GiB of temporaries, 'save_dot_except_mlp' 18.4% and 6.4 GiB,
-none 59 GiB; 'all_but_recurrence_memory' recomputes a delta rule's memory alone,
+none 59 GiB; 'all_but_recurrence_memory' recomputes a delta rule's memory,
 as fla's backward always does, and log-linear attention's level reads a level
 at a time (on an A100 one call's peak 2,734 MB against 1,723, 6.3% slower,
 REC-15770-loglinear-levels-a100-e1676ffa), the one recurrence rung, so a
