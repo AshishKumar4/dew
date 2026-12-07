@@ -103,11 +103,13 @@ from egglog import DagCostModel, EGraph, Expr, StringLike, union
 from dew._cache import ALGEBRA
 from dew.algebra import extract
 
-# A function of the extraction's, its code changed (`CHANGED_CODE`'s): the class or module it is of given it.
+# A function of the extraction's, its code changed (`CHANGED_CODE`'s, `CHANGED_AS` where named): the class or
+# module it is of given it.
 if (changed := os.environ.get("CHANGED_FUNCTION")):
     import changed_code
     owner, _, function = changed.rpartition(".")
-    setattr(getattr(extract, owner) if owner else extract, function, getattr(changed_code, function))
+    setattr(getattr(extract, owner) if owner else extract, function,
+            getattr(changed_code, os.environ.get("CHANGED_AS", function)))
 
 @dataclasses.dataclass(frozen=True, order=True)
 class Price:
@@ -148,16 +150,17 @@ print(json.dumps([programs, str(form), price.value]))
 """
 
 
-def _extracted_in_a_process(store, *arguments, seed: str = "1", changed: tuple[str, Path] | None = None
-                            ) -> list:
+def _extracted_in_a_process(store, *arguments, seed: str = "1", changed: tuple[str, Path] | None = None,
+                            changed_as: str | None = None) -> list:
     """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`: the digests
     of the programs it solved, the form it took and its price. With `changed` (a function's name and the
-    directory `CHANGED_CODE` is written to), that function's code is `CHANGED_CODE`'s."""
+    directory `CHANGED_CODE` is written to), that function's code is `CHANGED_CODE`'s (its function
+    `changed_as` where named)."""
     env = {**os.environ, "PYTHONHASHSEED": seed, "JAX_PLATFORMS": "cpu", "DEW_DERIVED_DIR": str(store)}
     if changed is not None:
         function, directory = changed
         (directory / "changed_code.py").write_text(CHANGED_CODE)
-        env.update(CHANGED_FUNCTION=function,
+        env.update(CHANGED_FUNCTION=function, CHANGED_AS=changed_as or function,
                    PYTHONPATH=os.pathsep.join(filter(None, (str(directory), env.get("PYTHONPATH")))))
     done = subprocess.run([sys.executable, "-c", EXTRACTED_IN_A_PROCESS, *arguments], capture_output=True,
                           text=True, check=False, env=env)
@@ -178,9 +181,17 @@ def _solved(*arguments):
 def _least(self, objective):
     """The program's statement (`extract._Program._least`), its code changed and its behaviour not."""
     return _least_before(self, objective)
+
+
+# The verdict's writer as a sourceless import holds it: its code runs, its source is nowhere to read.
+_unsourced = {}
+exec(compile("def _solved(*arguments):\\n    return _solved_before(*arguments)\\n", "<unsourced>", "exec"),
+     {"_solved_before": _solved_before}, _unsourced)
+_solved_unsourced = _unsourced["_solved"]
 '''
 """Functions of the extraction's with their code changed (`_extracted_in_a_process`'s `changed`): a lane's
-tree beside main's, each computing what the function it stands for computes."""
+tree beside main's, each computing what the function it stands for computes, and the verdict's writer with
+no source to read (`_solved_unsourced`)."""
 
 
 def test_an_exact_extraction_is_one_program_and_one_choice_in_every_process(tmp_path):
@@ -218,3 +229,16 @@ def test_an_exact_extractions_verdict_is_read_only_by_the_code_that_writes_it(tm
     assert _extracted_in_a_process(tmp_path / "shared", changed=("_solved", tmp_path))[0] == programs
     assert _extracted_in_a_process(tmp_path / "shared", changed=("_Program._least", tmp_path)) == [
         [], form, price]
+
+
+def test_an_exact_extraction_whose_verdict_code_has_no_source_solves_and_keeps_none(tmp_path):
+    """A process whose verdict writer's source cannot be read (a sourceless import, a checkout whose file is
+    gone: `stored.verdict_code` None) names no verdict: it reads none of the verdicts kept beside it, solving
+    every program, and keeps none, taking the same form at the same price (row 15797's review)."""
+    programs, form, price = _extracted_in_a_process(tmp_path / "shared")
+    kept = sorted((tmp_path / "shared" / "verdicts").iterdir())
+    assert programs and kept, "the extraction solved and kept no program"
+    found = _extracted_in_a_process(tmp_path / "shared", changed=("_solved", tmp_path),
+                                    changed_as="_solved_unsourced")
+    assert found == [programs, form, price]
+    assert sorted((tmp_path / "shared" / "verdicts").iterdir()) == kept

@@ -394,17 +394,23 @@ def _verdict_path(name: str) -> str:
 
 
 @functools.cache
-def verdict_code(*writers: Callable) -> str:
+def verdict_code(*writers: Callable) -> str | None:
     """The digest of the code that produces and encodes a verdict: `writers` (the solve and its result's
     handling, `dew.algebra.extract._solved`) and this module's verdict codec (`verdict`, `keep_verdict`,
     their path and frame, `_record`, `_framed`, `_summed`, and `VERDICT_FORMAT`), each function by its syntax
     without its docstring (`_syntax`), which every verdict's name holds (`dew.algebra.extract._verdict_name`):
     a verdict kept by another writer's code (a lane's tree sharing the store with main's) is none of a
     reader's, while any other code's change (a derivation's, the extractor's, the program's statement, which
-    the program's own arrays name) reads the verdicts kept before it (row 15797)."""
+    the program's own arrays name) reads the verdicts kept before it (row 15797). None where that code's
+    source cannot be read (a sourceless import, a checkout whose file is gone since it was imported): no
+    verdict is named, read or kept then, and every program is solved."""
     digest = hashlib.blake2b(f"{VERDICT_FORMAT}".encode(), digest_size=20)
-    for function in (*writers, verdict, keep_verdict, _verdict_path, _record, _framed, _summed):
-        digest.update(_syntax(function).encode())
+    try:
+        for function in (*writers, verdict, keep_verdict, _verdict_path, _record, _framed, _summed):
+            digest.update(_syntax(function).encode())
+    except (OSError, TypeError) as unread:
+        _log.info("the oracle's verdicts are neither read nor kept: their code is unread: %s", unread)
+        return None
     return digest.hexdigest()
 
 

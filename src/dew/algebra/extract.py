@@ -384,15 +384,15 @@ class _Program:
         return optimum
 
 
-def _solved(name: str, width: int, cost: np.ndarray, matrix, lower: np.ndarray, upper: np.ndarray,
+def _solved(name: str | None, width: int, cost: np.ndarray, matrix, lower: np.ndarray, upper: np.ndarray,
             integrality: np.ndarray, bounds: tuple[np.ndarray, np.ndarray]) -> tuple[float, np.ndarray]:
     """An integer program's optimum and its `width` variables' values (`_Program._least`'s): the verdict
     `name` where the store holds it (`stored.verdict`), else HiGHS's under the oracle's options
-    (`scipy.optimize.milp`), kept (`stored.keep_verdict`). A verdict's writer: its code names every verdict
-    (`_verdict_name`)."""
+    (`scipy.optimize.milp`), kept (`stored.keep_verdict`); solved and kept by no name where the verdict has
+    none (`_verdict_name`). A verdict's writer: its code names every verdict."""
     from scipy.optimize import milp
 
-    if (held := stored.verdict(name, width)) is not None:
+    if name is not None and (held := stored.verdict(name, width)) is not None:
         return held
     optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality, bounds=bounds,
                    options=dict(ALGEBRA.value.oracle))
@@ -401,18 +401,22 @@ def _solved(name: str, width: int, cost: np.ndarray, matrix, lower: np.ndarray, 
     if not optimum.success or optimum.x is None:
         raise RuntimeError(f"HiGHS proved no optimum of the extraction (status {optimum.status}): "
                            f"{optimum.message}")
-    stored.keep_verdict(name, float(optimum.fun), optimum.x)
+    if name is not None:
+        stored.keep_verdict(name, float(optimum.fun), optimum.x)
     return float(optimum.fun), optimum.x
 
 
-def _verdict_name(arrays: Sequence[np.ndarray]) -> str:
+def _verdict_name(arrays: Sequence[np.ndarray]) -> str | None:
     """The name of the oracle's verdict on the integer program `arrays` state (its costs, its rows' matrix and
     bounds, its integrality and its variables' bounds): their bytes, each with its type and shape, the
     solver's identity (`oracle`), under which HiGHS's MIP is deterministic, and the code that writes and reads
     a verdict (`stored.verdict_code` of `_solved`), so a verdict another writer's code kept (a lane's tree
     sharing the store with main's) is none of its own, while code that only states the program, which its
-    arrays name, or any other code changes no verdict's name (row 15797)."""
-    digest = hashlib.blake2b(repr((oracle(), stored.verdict_code(_solved))).encode(), digest_size=20)
+    arrays name, or any other code changes no verdict's name (row 15797); None where that code is unread."""
+    code = stored.verdict_code(_solved)
+    if code is None:
+        return None
+    digest = hashlib.blake2b(repr((oracle(), code)).encode(), digest_size=20)
     for array in arrays:
         held = np.ascontiguousarray(array)  # Each array the caller made is contiguous: no copy.
         digest.update(f"{held.dtype.str}{held.shape}".encode())
