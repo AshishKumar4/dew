@@ -1435,11 +1435,17 @@ jaxlib==0.12.2.post7 ; (os_name != 'nt' and sys_platform == 'darwin') or (sys_pl
     #   tokamax
 jaxlib==0.12.2.post11 ; sys_platform == 'linux' \
     --hash=sha256:017ddbfc5fdb2b32128215dff61586dc69437a68b2886d9b503abfc81e7cdcf6 \
+    --hash=sha256:169ee27d6955ada1a0f75d535383de0920da2759e0f305561b26598f9085ba2d \
     --hash=sha256:1f9964e6df87a935f53dc57b0d244ae4d95610a052c4e49ed9dcfd0a544a0007 \
+    --hash=sha256:6aacb4da6dc23971351f7da8f0dcaa9411da56ab0b7211691dab29c932e1baea \
+    --hash=sha256:7ab9e6ce00dfb576f11ca2c0813a70d1e7095b0c5ef5fff069598f41ac9f2092 \
     --hash=sha256:7edaf9f54cb2889aeda7364834f3bd70a672f8c3f3363ce58200c19b78fd2be7 \
     --hash=sha256:84fa35505daa2b233d7056d621019dc0e8e99a81382e0333b7d0b0ad3dcdefc0 \
+    --hash=sha256:9a180d1e641230ab73cb283cc17683b8a4f0f701b5c4b9e0d04673b01d67e0cb \
+    --hash=sha256:ac79e98eea602d27d9b9cac63888ba224ebc02cb405cf58259142d9f58cf40f7 \
     --hash=sha256:bbd063c4d4dc84de345394e7cbf5150c4f91f531676d7708426b1cdf42828337 \
-    --hash=sha256:d46ff4fe88310ee3db2b0b8418cc99bcfab1297ffda55e412fbe746e1bfc1c9b
+    --hash=sha256:d46ff4fe88310ee3db2b0b8418cc99bcfab1297ffda55e412fbe746e1bfc1c9b \
+    --hash=sha256:d53e6df34ead89c31b0b0096e082607078e5cf5da5023c7366765ee7783b4001
     # via
     #   -c locks/cpu.txt
     #   dewml (pyproject.toml)
