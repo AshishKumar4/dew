@@ -413,7 +413,7 @@ def test_a_saved_fp32_gradient_under_the_highest_precision_runs_the_numbers_its_
     names (`DELTA_RULE_RESIDUALS`) within a caller's 'highest' product precision, lowered for an H100 on
     this CPU (`kernel_compile.lowered_for`): its fast backward runs at the numbers the selector gave the
     call (`recurrence_chunk.chunk`'s `rounded`), not the accurate forms' the remat's pullback read later
-    under 'highest', whose solve no sm90 thread holds (`base.Unfitted` natively, M-JS-63)."""
+    under 'highest', whose solve no sm90 thread holds (`base.Unfitted` natively)."""
     from fla_sites import ruled
     from kernel_compile import lowered_for
 

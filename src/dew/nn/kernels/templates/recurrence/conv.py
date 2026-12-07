@@ -37,15 +37,15 @@ TOKENS = 64
 
 def _tokens(length: int) -> int:
     """The tokens a program of a call of `length` walks: `TOKENS`, or the call's own where shorter. Fixed at
-    `TOKENS`, a decode token's conv walked 64 masked tokens, 29 us a piece on an A100 against the Triton
-    conv's 10 (M-JS-18)."""
+    `TOKENS`, a decode token's conv walked 63 masked tokens past its own, several times the Triton conv's
+    time."""
     return min(TOKENS, length)
 
 
 UNROLLED = 8
 """The most tokens a turn of a walk reads at once, their inputs (and in the backward their output gradients)
-loaded before the first is used, so the loads overlap: a token a turn, each load's latency was the walk's
-(an A100's conv training step 2.11 ms against the Triton conv's 1.81, M-JS-20)."""
+loaded before the first is used, so the loads overlap: a token a turn, each load's latency was the walk's,
+and the conv's training step trailed the Triton conv's."""
 
 
 def _unrolled(steps: int) -> int:
@@ -60,9 +60,8 @@ def backward_unrolled(lanes_: int, count: int, family: mosaic.Family) -> int:
     walk's carry, its window's `count - 1` inputs and later tokens' `count - 1` gradients, its compensated
     tap and bias sums (two each of `count + 1`) and its `count` taps; and a token's gradient's own values in
     flight (the pre-activation, the activation and its gate, the gradient, its input's gradient and a window
-    product). Capped at eight channel-tokens a
-    thread, two 16-bit channels a thread walked four tokens a turn, the GH200's and A100's backward 6.5% and
-    2.2% slower than at eight (M-JS-130b), which hold."""
+    product). Capped at eight channel-tokens a thread, two 16-bit channels a thread walked four tokens a
+    turn, slower on a GH200 and an A100 than the eight they hold."""
     from dew.nn.kernels.templates import resources
 
     value = (1, lanes_, jnp.float32)
@@ -81,12 +80,10 @@ def lanes(parts, dtype) -> int:
     16-bit channels, one fp32), the most programs a conv's channels give whose warps still read whole lines,
     then the wider ones, then the narrower; the first every piece's width holds whole, a normalised piece's
     head summed in at most a warp's threads (`scan.grouped_summed`) or across the warpgroup at one a thread
-    (`scan.summed`), so a normalised 16-bit head of 128 channels takes four a thread. On Qwen3.5-27B's
-    conv, one unnormalised piece of 10,240 channels, two 16-bit channels a thread took an A100 0.1395 ms
-    forward and 0.6317 backward, a GH200 0.0655 and 0.2396, against eight's (a 128-bit transfer) 0.1688
-    and 0.6766, 0.0958 and 0.2950, four's between (M-JS-104, its probe at 13f3a3a27b5); one 16-bit channel
-    a thread, half a line a warp, a GH200's conv training step took 1.07 ms against the Triton conv's 0.77
-    (M-JS-20)."""
+    (`scan.summed`), so a normalised 16-bit head of 128 channels takes four a thread. Timed on Qwen3.5-27B's
+    conv, one unnormalised piece of 10,240 channels: there two 16-bit channels a thread were faster forward
+    and backward on an A100 and a GH200 than eight (a 128-bit transfer), four between, and one 16-bit
+    channel a thread, half a line a warp, put a GH200's conv training step behind the Triton conv's."""
     filling = max(1, scan.LINE // (scan.WARP * jnp.dtype(dtype).itemsize))
     for vector in sorted((8, 4, 2, 1), key=lambda vector: (vector < filling, abs(vector - filling))):
         span = scan.THREADS * vector
@@ -211,8 +208,8 @@ class _Piece:
     def window(read):
         """A token's window from its `count` tokens' reads (`read`), oldest first, the token last: each input
         of another document zero. A walk slides it a token at a time, one token's read a step: read anew, a
-        window's `count` inputs and documents a token put an A100's conv training step at 2.65 ms against
-        the Triton conv's 1.81 (M-JS-18)."""
+        window's `count` inputs and documents a token, `count` times the loads, put the conv's training step
+        well behind the Triton conv's."""
         document = read[-1][1]
         return [_kept(theirs == document, value) for value, theirs in read]
 
@@ -259,8 +256,8 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
     order): `x`'s channels convolved by `taps` `[C, K]` plus `bias`, activated and, a piece with a `head`,
     l2-normalised over each head, each program's channels its piece's (`lanes`). Lowered once a configuration
     (`tuning.lowered_once`): a model's layers' identical convs were each lowered again (two Mamba layers six
-    Mosaic calls to one's four, jsf-r06p). A launch a piece, a decode token's conv took three, 10.1 us on an
-    H100 against the Triton conv's one at 4.8 (M-JS-25)."""
+    Mosaic calls to one's four). A launch a piece, a decode token's conv took three launches against the
+    Triton conv's one, and slower."""
     rows, length, _ = x.shape
     count, tokens, lanes_ = taps.shape[1], _tokens(length), lanes(parts, x.dtype)
     operands = [x, taps, bias, valid, documents]
@@ -308,9 +305,9 @@ def through(x, taps, bias, valid, documents, dys: tuple, *, parts: tuple, activa
     of squares and of `u dy` the forward's (`scan.inverse_norm`'s, fp32, the root and inverse each rounded
     once); every other piece's `dy` (`dys`, one each of `parts`, any dtype) as given, each at its channels.
     Taken inside the backward's walk, the head's two sums a token were a warp's shuffles on its sequential
-    path, at 255 registers a thread: Qwen3.5-4B's conv backward 0.75 ms a layer on a GH200 against its
-    forward's 0.07 (M-JS-250). Taken by XLA from a recomputing launch's fp32 activation and joined by a
-    concatenation, the glue around the conv's launches was 0.342 ms a layer against 0.233 (M-JS-254)."""
+    path, at 255 registers a thread, and the conv's backward took many times its forward. Taken by XLA from a
+    recomputing launch's fp32 activation and joined by a concatenation, the glue around the conv's launches
+    cost more than this launch does."""
     rows, length, _ = x.shape
     count, tokens, lanes_ = taps.shape[1], _tokens(length), lanes(parts, x.dtype)
     unrolled = _unrolled(tokens)
@@ -372,7 +369,7 @@ def backward(x, taps, bias, valid, documents, dy, *, activation: bool, family: m
     output's `dy` `[B, T, C]` (any dtype), and the tap and bias gradients `[K, C]` and `[C]` fp32 (the bias's
     zero without one), each program walking its row's span of tokens (`span`) on the device the launch runs
     (the interpreted one's facts where `interpret`). A launch a piece wrote its piece's input gradient apart,
-    which XLA joined: 0.66 of an A100's 2.65 ms conv training step at Qwen3.5-0.8B's widths (M-JS-18)."""
+    which XLA joined, a large share of the conv's training step at Qwen3.5-0.8B's widths."""
     rows, length, channels = x.shape
     target = generation.interpreted_target() if interpret else generation.gpu_target()
     return _backward(x, taps, bias, valid, documents, dy, activation=activation, family=family,

@@ -146,8 +146,8 @@ def _op(hooks) -> generation.Choice:
 PARAMETER_HEADS = 16
 """The value heads an fp32 cell and a TPU cell draw (`_drawn`): its per-head parameters' gradients (a
 gate's `log_a` and `bias`, a rate) an element a head, which at the draw's two left three fp32 cells' paired
-ratios unresolved within 512 seeds (M-JS-75d), and a v6e's bf16 rated scan's rate's its reference against
-itself (M-JS-298); a GPU's 16-bit cell's rounding resolves at two."""
+ratios unresolved within 512 seeds, and a v6e's bf16 rated scan's rate's its reference against itself; a
+GPU's 16-bit cell's rounding resolves at two."""
 
 
 MODEL_WIDTHS = {"Qwen3.5-27B": {"key_heads": 16, "value_heads": 48, "key_width": 128, "value_width": 128,
@@ -302,8 +302,8 @@ SEEDS = {
     ('sm90', 'rated scan', 'mosaic_gpu', 'float32', 'one'): 512,
 }
 """Each cell's declared seeds, sized by `seeds_for` on its own GPU, paired against its oracle (`_reference`,
-the upstream run live or the token recurrence; an H100 and an A100, M-JS-75d at b44df0fea0e, and the fp32
-cells over `PARAMETER_HEADS` on an A100 and a GH200, M-JS-77 and M-JS-77b at 89af07e0eda); a cell the covering
+the upstream run live or the token recurrence; an H100 and an A100, and the fp32 cells over
+`PARAMETER_HEADS` on an A100 and a GH200); a cell the covering
 took for its red row at fdb49a44d0a its form, kernel and dtype's sized cell's until its own GPU sizes it, and
 the write gate's on the template (its bf16 training on it since 55cd6a126de) and the rated scan's fp32 one
 (row 7673) its form and dtype's on the portable math's until an H100 sizes it."""

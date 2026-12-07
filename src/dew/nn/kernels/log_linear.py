@@ -18,12 +18,11 @@ fla's chunked arithmetic (`_fla_levels`): a block's memory the left half's keys 
 to the half's end, one product a block, and its reads the right half's weighed queries against it decayed
 from there, one more (`_levels_above`), no pair within a half and no walk of memories, which the recurrence
 (`recurrence_chunk.chunk`, a decay a head, no delta rule, its memory reset at each block) spent its scores
-and walks on, 896 us of a GH200's 2008 us forward against fla's 712 whole, its documents' layout 221 more
-(M-JS-287). Any other call, and packed documents, whose blocks do not align to the row, take the
-recurrence a level. Each level above is one linear pass over the sequence, where a masked attention over
-every query and key took `T^2` of each array (a 4096-token call's scores alone 64 MiB in fp32); a level
-within, as a recurrence, laid each of its blocks as a chunk of its own, level one's 2-token blocks 32 times
-its tokens in 64-token chunks (row 1446)."""
+and walks on, more of a GH200's forward than fla's whole, its documents' layout more again. Any other call,
+and packed documents, whose blocks do not align to the row, take the recurrence a level. Each level above is
+one linear pass over the sequence, where a masked attention over every query and key took `T^2` of each array
+(a 4096-token call's scores alone 64 MiB in fp32); a level within, as a recurrence, laid each of its blocks as
+a chunk of its own, level one's 2-token blocks 32 times its tokens in 64-token chunks (row 1446)."""
 
 from __future__ import annotations
 
@@ -93,7 +92,7 @@ def log_linear_attention(query, key, value, g, level_scales, *, scale: float | N
         # The level's recurrence takes the operands as given, its output in at least fp32 (`chunk`'s
         # `dtype`): a kernel takes a 16-bit call's products whole. Widened first, every level was an fp32
         # call, which no GPU's template took (an A100's portable math; a GH200's output and states launches
-        # past their registers in every config, M-JS-125b at 3cd06f7f305).
+        # past their registers in every config).
         read, _ = chunk(hooks, Chunk(query, key * left[..., None, None], value, log_decay=g, starts=opened),
                         max_segments=blocks, dtype=work)
         out = out + read * jnp.where(left[..., None], 0.0, weights[..., level])[..., None]
@@ -160,7 +159,7 @@ def _levels_above(query, key, value, g, weights, *, within):
     keys = jnp.moveaxis(chunked(key), 3, 1)
     queries = jnp.moveaxis(chunked(query), 3, 1)
     # Whether each query holds a NaN, an infinity and a zero `[B, G, C, t]`, readers' NaN-ness from them and
-    # a weight: each level's reduction over its value heads' readers cost 2 ms of forward (M-JS-318).
+    # a weight: each level's reduction over its value heads' readers was a pass of its own in the forward.
     query_facts = tuple(jnp.any(test(queries), axis=-1) for test in (jnp.isnan, jnp.isinf, lambda q: q == 0))
     memory, poisoned = _chunk_memories(head_major(chunked(value)), keys, to_end, past)
     # Each chunk's whole decay `[B, G, C, E]`, -inf through a vanished token, and whether it holds one.
@@ -397,18 +396,17 @@ def _chunk_memories(values, keys, to_end, past):
     value zeroed before the product, its decay's operand zero there too (no pullback meets an infinite value's
     `0 * inf`), and a non-finite key kept out of the shared product (zero), a value head reading one live
     reading NaN instead after the product (`_levels_above`: a NaN written before it was the product's saved
-    operand, its transpose's zero cotangent through a reset times it NaN in a key's gradient; train 1431's
-    review), so no non-finite key across a reset is a term of any head's memory (a NaN key at token 0 cut by a
-    vanished token 1 read NaN at token 192, where the recurrence reads zero; train 1416's review) and no value
-    head's keys are formed apart (each one's masked for it took a GH200's log-linear bf16 forward from 1.10 to
-    3.15 ms, M-JS-317b). A non-finite memory or read the products form from finite operands (an overflowed
+    operand, its transpose's zero cotangent through a reset times it NaN in a key's gradient), so no
+    non-finite key across a reset is a term of any head's memory (a NaN key at token 0 cut by a vanished token
+    1 read NaN at token 192, where the recurrence reads zero) and no value head's keys are formed apart (each
+    one's masked for it, a value head's own copy of its key head's keys, repeats the product and its memory
+    for every value head). A non-finite memory or read the products form from finite operands (an overflowed
     write's `inf - inf`, a zero reader times an overflowed memory) is zeroed where its decay keeps no finite
     value, as an overflowed one is (`_dropped`), and a NaN input's kept through live spans, as the chunked
-    reference keeps it (`scan.spread`'s `_kept`; audit 2026-11-27 K02, train 1416's review). A live infinite
-    key's head reads NaN where its prefix keeps a finite value, and zero past a spent one as an overflow's
-    (train 1431's head review), where main's product read a signed infinity: an already non-finite input's
-    output is outside row 5426's envelope (`tests/contract_support.assert_contract`; row
-    13991), so no value head's keys are formed apart for it."""
+    reference keeps it (`scan.spread`'s `_kept`). A live infinite key's head reads NaN where its prefix keeps
+    a finite value, and zero past a spent one as an overflow's, where main's product read a signed infinity:
+    an already non-finite input's output is outside the contract's envelope
+    (`tests/contract_support.assert_contract`; row 13991), so no value head's keys are formed apart for it."""
     wide = values.astype(to_end.dtype)
     live = ~past
     # Whether each token's key holds a non-finite entry, and a NaN, each value head's live `[..., E, t]`.
@@ -489,9 +487,9 @@ def _level_pairs(weight, count: int):
     alone; a linear map (`generation.linear_map`) whose transpose selects and sums each level's cotangents a
     level at a time, so another level's infinite cotangent is no term of it (as a product with the levels'
     one-hot masks' zeros was, head review of fd3af8c41) and no scatter forms (autodiff's transpose of the
-    gather, 3.0 ms of a G4's 9.1 ms log-linear Mamba-2 training step against fla's 2.3 ms whole, M-JS-275),
-    every order of it a map of tangents. A level's select of the weights a level at a time took 295.7 us of a
-    GH200's log-linear Mamba-2 forward against 47.9 for the masks' product (M-JS-287)."""
+    gather, longer on a G4 than fla's whole log-linear Mamba-2 training step), every order of it a map of
+    tangents. A level's select of the weights a level at a time cost a GH200's log-linear Mamba-2 forward
+    several times the masks' product."""
     def gathered(levels, moving):
         return jnp.take_along_axis(moving, levels, axis=1)
 
@@ -508,8 +506,8 @@ def _within(q, k, v, g, weights, positions, *, scale: float, documents: int, pac
     and its `documents` more), each block's reads the derived scan's (`scan.spread`, its decays
     `scan.between`), each pair's read times its query's weight of the pair's level, its output read back at
     each token's slot; where no document is `packed` the row's tokens are its slots, its blocks the row padded
-    to whole blocks (a scatter and a gather of every operand and the output took 1.7 ms of a GH200's 4.7 ms
-    forward at Kimi's 64 value heads over 4096 tokens, M-JS-146ll)."""
+    to whole blocks (no scatter or gather of every operand and the output, each a pass over the row of its
+    own)."""
     rows, length, groups, _ = q.shape
     heads = v.shape[2]
     if packed:
@@ -555,8 +553,8 @@ def _within(q, k, v, g, weights, positions, *, scale: float, documents: int, pac
         return scan.spread(query, key, value, scan.between(decay[:, None]), weights=pairs)
 
     # A key head's value heads, its queries and keys unmapped among them, so their scores are formed once a
-    # key head (each value head repeating them formed log-linear-mamba2's 64 a block, an fp32 product of 234
-    # us in a GH200's forward, M-JS-146ll); then a block's key heads, then every row's blocks.
+    # key head (each value head repeating them formed log-linear-mamba2's 64 a block, an fp32 product each);
+    # then a block's key heads, then every row's blocks.
     value_heads = jax.vmap(head, in_axes=(None, None, 1, 1, 1), out_axes=1)
     out = jax.vmap(jax.vmap(value_heads, in_axes=1, out_axes=1))(q, k, v, g, weights)
     columns = out.shape[-1]
