@@ -44,19 +44,29 @@ type Fma = Callable[[Array, Array, Array], Array]
 """`fma(x, y, z)`: `x y + z` rounded once."""
 
 
-def row_quotient(a: Array, total: Array, *, fma: Fma) -> Array:
-    """`a / total` in float32, bit for bit, `total` broadcastable to `a` (a row's total, its other axes one),
-    its reciprocal one division a row and each element's quotient `fma(x, y, z)` (x y + z, rounded once:
-    a kernel's own) and products (the module's account); any other dtype its own division. Over host arrays
-    (NumPy's) it computes on the host, its subnormals kept, which XLA:CPU flushes to zero."""
+def ieee_reciprocal(total: Array) -> Array:
+    """`RN(1 / total)`: a division JAX and NumPy round to nearest (a Mosaic kernel's own division need not:
+    its plain one lowers to `div.full.f32`, so its caller passes its `div.rn.f32`)."""
+    return 1.0 / total
+
+
+def row_quotient(a: Array, total: Array, *, fma: Fma,
+                 reciprocal: Callable[[Array], Array] = ieee_reciprocal) -> Array:
+    """`a / total` in float32, bit for bit, both float32, `total` broadcastable to `a` (a row's total, its
+    other axes one): `reciprocal(total)`, which must be `RN(1 / total)` (`ieee_reciprocal`), once a row, and
+    each element's quotient by `fma(x, y, z)` (x y + z, rounded once: a kernel's own) and products (the
+    module's account), the scaled path's arithmetic on the small quotients' numerators alone, so no other
+    element's raises an overflow; operands of any other dtypes their own division. Over host arrays (NumPy's)
+    it computes on the host, its subnormals kept, which XLA:CPU flushes to zero."""
     xp = np if isinstance(a, np.ndarray) and isinstance(total, np.ndarray) else jnp
-    if xp.result_type(a, total) != np.float32:
+    if a.dtype != np.float32 or total.dtype != np.float32:
         return a / total
-    reciprocal = 1.0 / total
-    first = a * reciprocal
-    direct = _corrected(xp, a, first, total, reciprocal, fma)
-    scaled = a * SCALE
-    quotient = _corrected(xp, scaled, scaled * reciprocal, total, reciprocal, fma)
+    inverse = reciprocal(total)
+    first = a * inverse
+    direct = _corrected(xp, a, first, total, inverse, fma)
+    small_ones = xp.abs(first) < SMALL
+    scaled = xp.where(small_ones, a, xp.zeros_like(a)) * SCALE
+    quotient = _corrected(xp, scaled, scaled * inverse, total, inverse, fma)
     remainder = fma(-total, quotient, scaled)
     magnitude = xp.abs(quotient)
     point = xp.copysign((magnitude + GRID) - GRID, quotient)
@@ -64,14 +74,14 @@ def row_quotient(a: Array, total: Array, *, fma: Fma) -> Array:
     beyond = (xp.abs(apart) == HALF) & (xp.abs(remainder) > 0) & ((remainder > 0) == (apart > 0))
     gridded = xp.where(beyond, point + 2.0 * apart, point)
     small = xp.where(magnitude >= GRID, quotient, gridded) * (1.0 / SCALE)
-    return xp.where(xp.abs(first) < SMALL, small, direct)
+    return xp.where(small_ones, small, direct)
 
 
-def _corrected(xp, a, first, total, reciprocal, fma):
+def _corrected(xp, a, first, total, inverse, fma):
     """`first` (`RN(a y)`) corrected twice by its remainder (the module's account): `RN(a / total)` where the
     remainders lie on float32's grid; each correction skipped where its remainder is zero or NaN."""
     def step(quotient):
         remainder = fma(-total, quotient, a)
-        return xp.where(xp.abs(remainder) > 0, fma(remainder, reciprocal, quotient), quotient)
+        return xp.where(xp.abs(remainder) > 0, fma(remainder, inverse, quotient), quotient)
 
     return step(step(first))

@@ -273,6 +273,33 @@ def test_a_declarations_own_quotient_divides_its_finish_by_each_rows_total():
     np.testing.assert_array_equal(found, expected)
 
 
+def test_a_quotient_divides_at_the_divisions_own_shape():
+    """A declaration's quotient (`Reduction.quotient`) given a row's total before its broadcast, under a
+    numerator of no row axis (a literal one over the total broadcast over a width): its quotient is the
+    division's own shape, the plain division's bit for bit."""
+    from jax.extend import core as jcore
+
+    from dew.algebra import terms
+
+    def reciprocal(total):
+        return 1.0 / jnp.broadcast_to(total[:, None], (4, 3))
+
+    total = jnp.asarray([1.0, 2.0, 3.0, 4.0], jnp.float32)
+    closed = jax.make_jaxpr(reciprocal)(total)
+    numerator = closed.jaxpr.eqns[-1].invars[0]
+    assert isinstance(numerator, jcore.Literal) and numerator.aval.shape == (), closed
+    region = terms.region(closed, {})
+    seen = []
+
+    def quotient(a, b):
+        seen.append(b.shape)
+        return a / b
+
+    found = walks.evaluator(region, [*closed.consts, total], {}, quotient=quotient)(region.outputs[0])
+    assert seen == [(4, 1)], seen
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(reciprocal(total)))
+
+
 def unshifted(q, k, v, rows, keys):
     """Softmax with no maximum: no walked reduction scales the sums, each an independent sum."""
     del rows, keys

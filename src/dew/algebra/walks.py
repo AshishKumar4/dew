@@ -140,7 +140,9 @@ def evaluator(region: terms.Region[terms.Term], leaves: Sequence, known: Mapping
             made = rescale(value(args[0]), value(args[2]))
         elif (quotient is not None and (args := terms.args_of(term, terms.Term.binary)) is not None
               and terms.text(args[1]) == jax.lax.div_p.name):
-            made = quotient(value(args[0]), unbroadcast(args[2]))
+            # At the division's own shape, whatever axes the numerator lacks (a row's total broadcast over
+            # the width a numerator of one column divides).
+            made = jnp.broadcast_to(quotient(value(args[0]), unbroadcast(args[2])), region.shape(term))
         else:
             # Every leaf is read above.
             made = value_of(term, value, region, ())

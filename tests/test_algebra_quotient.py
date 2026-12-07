@@ -123,6 +123,45 @@ def test_a_row_quotient_divides_around_its_paths_edges_and_at_the_extremes(total
     assert all(np.isnan(divided) and np.isnan(mine) for _, _, divided, mine in nan), nan
 
 
+def test_a_row_quotient_raises_no_overflow_dividing_finite_extremes():
+    """Finite numerators past every small quotient (2^100, bf16's and float32's largest, either sign) by each
+    total, overflow, invalid operations and division by zero raising: no element's arithmetic raises (the
+    scaled path's reads the small quotients' numerators alone) and each quotient is float32 division's."""
+    bf16_largest = float(np.asarray(0x7F7F0000, np.uint32).view(F32))
+    extremes = np.asarray([2.0 ** 100, bf16_largest, float(np.finfo(F32).max)], F32)
+    numerators = np.concatenate([extremes, -extremes])
+    for total in TOTALS:
+        totals = np.full(numerators.shape, total, F32)
+        with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+            found = row_quotient(numerators, totals, fma=exact_fma)
+            divided = numerators / totals
+        assert np.array_equal(found.view(np.uint32), divided.view(np.uint32)), (total, found, divided)
+
+
+def test_a_row_quotient_of_operands_not_both_float32_is_their_division():
+    """A float16 numerator by a float32 total (2^126): their own division, its promotion's float32 2^-126,
+    never the float32 arithmetic run in the narrower dtype (a float16 numerator scaled by 2^90 is infinite)."""
+    numerators, totals = np.asarray([1.0], np.float16), np.asarray([2.0 ** 126], F32)
+    found = row_quotient(numerators, totals, fma=exact_fma)
+    assert found.dtype == F32 and found[0] == F32(2.0 ** -126), found
+
+
+def test_a_row_quotient_takes_its_callers_reciprocal():
+    """The reciprocal a caller passes (a kernel's own `div.rn.f32`, its plain division's `div.full.f32` not
+    rounding to nearest) is the one the quotient reads, once a row: a row's total given it."""
+    seen = []
+
+    def reciprocal(total):
+        seen.append(total.shape)
+        return 1.0 / total
+
+    numerators = np.asarray([[3.0, 5.0, 2.0 ** -140]], F32)
+    totals = np.asarray([[3.0]], F32)
+    found = row_quotient(numerators, totals, fma=exact_fma, reciprocal=reciprocal)
+    assert seen == [(1, 1)], seen
+    assert np.array_equal(found.view(np.uint32), (numerators / totals).view(np.uint32))
+
+
 def test_a_massless_rows_quotient_is_ieee_division_by_zero():
     """A row whose total is zero (no key weighed): each numerator's quotient is IEEE's, a signed infinity, or
     NaN for zero."""
