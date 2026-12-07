@@ -394,7 +394,9 @@ class Clocked:
     """A tile one warpgroup copies from the L2 into shared memory, waited on: its fixed seconds and seconds a
     byte, the multiprocessor's and the L2's, which every part of the die shares; the latency of the copies a
     walk waits on where the L2 serves them (`GpuTarget.copy_latency`, where its part measured none of its own
-    from device memory)."""
+    from device memory). Measured beside its serial programs' turns (M-NA-154): a serial launch's programs
+    priced overlapping each other's turns, and a lone one waiting out its whole copies, only on a die that
+    states it (`templates.cost.launch_seconds`)."""
 
 
 UNCLOCKED = Clocked()

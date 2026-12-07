@@ -691,9 +691,11 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     so its tensor cores' seconds and its issue slots' add where another launch's take the longer: a GH200
     ran the attention forward at B2 S8192 32/8 d128 causal at 1.930 ms on 64 x 128 tiles of two consumers,
     2.143 on 64 x 64 of two and 2.311 on 64 x 64 of three (M-NA-41d), the order its longer-of price
-    inverted (NA41). Programs of it held together on a multiprocessor overlap each other's turns, each wave
-    at the programs it holds (`resident_wave`): one alone adds its two and the copies it waits whole
-    (`waited_whole`), two or more share each unit and compute through each other's waits."""
+    inverted (NA41). On a die whose serial programs' turns are measured (`Clocked.copy`, an A100's), programs
+    of it held together on a multiprocessor overlap each other's turns, each wave at the programs it holds
+    (`resident_wave`): one alone adds its two and the copies it waits whole (`waited_whole`), two or more
+    share each unit and compute through each other's waits; elsewhere each program its two added, as before
+    (unmeasured: a Hopper's WGMMA forward at two resident programs kept at its sum)."""
     count = max(programs, 1)
     shared = {unit: getattr(work, unit) / count for unit in (*ISSUED_UNITS, "device_bytes")}
     per_program = dataclasses.replace(work, **shared, kernels=0)
@@ -701,7 +703,9 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     waves = spread(count, wave(target.multiprocessors, resident))
     at = rates(target, device=False)
     on_units = units(per_program, at)[0]
-    exposed = waited_whole(per_program, target)
+    turns = serial and target.clocks.copy is not None
+    exposed = waited_whole(per_program, target) if turns else 0.0
+    throughput = max(max(on_units), on_units.tensor + on_units.issue if serial else 0.0)
 
     multiprocessor = target.architecture.multiprocessor
     hiding = multiprocessor is None or multiprocessor.programs_hide_issue
@@ -715,9 +719,9 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
         # through (M-NA-154 on an A100, d256: its dQ launch at two resident programs and one stage 25.5 ms,
         # at one program and two stages 30.8; its dK/dV at one program, one stage 50.9, two 40.1).
         bound = latency_bound(per_program, at, target, held=(held if hiding else 1) * warps)
+        if not turns:
+            return held * max(throughput, bound)
         overlapped = held * max(max(on_units), bound)
-        if not serial:
-            return overlapped
         return max(overlapped, on_units.tensor + on_units.issue + (exposed if held == 1 else 0.0))
 
     # Its full waves at the residency it holds, then its last at the programs left (the review of

@@ -67,18 +67,22 @@ def ring_depth(barrier: jax_core.Var) -> int:
 
 def ring_slots(equation) -> int:
     """The stages of the ring a copy into shared memory with no barrier lands in (cp.async, an sm80 walk's,
-    `mosaic_sm80._ring`): its destination's leading axis where its first index takes one slot of it (a
-    ring's `at[slot]`, past its staging's tiling and swizzle, which leave that axis), whose S - 1 slots ahead
-    hide what of its copy a step outlasts; one for any other destination, a copy waited whole
-    (`Chain.whole_copies`)."""
+    `mosaic_sm80._ring`), `slot_ring` of its destination."""
     params = equation.params
     tree = params["dst_transforms_treedef"]
     start = 2 + params["src_transforms_treedef"].num_leaves
-    transforms = tree.unflatten(equation.invars[start:start + tree.num_leaves])
+    return slot_ring(equation.invars[1].aval, tree.unflatten(equation.invars[start:start + tree.num_leaves]))
+
+
+def slot_ring(destination, transforms: Sequence) -> int:
+    """The stages of the ring a copy's `destination` (a shared-memory ref's aval) seen through `transforms`
+    names one slot of: its leading axis where its first index takes one slot of it (a ring's `at[slot]`, past
+    its staging's tiling and swizzle, which leave that axis), whose S - 1 slots ahead hide what of its copy a
+    step outlasts; one for any other destination, a copy waited whole (`Chain.whole_copies`)."""
     first = next((transform for transform in transforms if isinstance(transform, indexing.NDIndexer)), None)
     if first is None or isinstance(first.indices[0], pl.Slice):
         return 1
-    return max(1, equation.invars[1].aval.shape[0])
+    return max(1, destination.shape[0])
 
 
 def slot(leaves: Sequence) -> tuple:
