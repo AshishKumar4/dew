@@ -899,6 +899,10 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
     kept = [json.loads((files / f"{i:064x}").read_bytes())["text"] for i in range(128)]
     assert kept == [x.text for x in values]
     assert (writer.queued, writer.skipped) == (128, 0)
+    # Re-publishing an existing key via written_once preserves the first writer's bytes with no stray temps.
+    writer.put(compile_evidence.PREFIX + f"{0:064x}", "test", b'{"text":"overwrite"}')
+    assert json.loads((files / f"{0:064x}").read_bytes())["text"] == "0"
+    assert not [p for p in files.iterdir() if p.name.startswith(".")]
 
 
 def test_a_nonagent_store_keeps_healthy_writes_even_after_one_write_failed(tmp_path, monkeypatch):

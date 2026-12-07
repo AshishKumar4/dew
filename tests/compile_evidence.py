@@ -12,7 +12,6 @@ or one that cannot reach it, assembles.
 """
 
 import base64
-import contextlib
 import functools
 import hashlib
 import json
@@ -20,7 +19,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -28,6 +26,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 from tool_support import load
+
+from dew._files import written_once
 
 records = load("records", "tools/armada")
 
@@ -56,17 +56,7 @@ class Publications:
             if artifacts and owned_store and owned_store == os.environ.get("DEW_XLA_CACHE_URL"):
                 target = Path(artifacts, "compile-cache-outbox", key)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".new-", delete=False) as tmp:
-                    staged = Path(tmp.name)
-                    try:
-                        tmp.write(body)
-                        tmp.flush()
-                        os.fsync(tmp.fileno())
-                        # The identical content key may already have a sealed publication.
-                        with contextlib.suppress(FileExistsError):
-                            os.link(staged, target)
-                    finally:
-                        staged.unlink(missing_ok=True)
+                written_once(target, body)
             else:
                 # A non-fleet tool has no agent/outbox. One bounded request, never a cross-kernel circuit.
                 ok = records.written(key, token, body, tries=1, until=time.monotonic() + 1)

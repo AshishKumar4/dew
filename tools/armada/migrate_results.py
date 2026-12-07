@@ -8,6 +8,7 @@ only a final, complete pass with no changed source objects qualifies cutover.
 Nothing is deleted at either end.
 """
 import concurrent.futures
+import contextlib
 import hashlib
 import json
 import sqlite3
@@ -60,35 +61,108 @@ def copy(source, token, store, item, previous):
         return key,etag,checked.headers['ETag'],checksum,size
 
 
-def migrate(db, source, token, store, prefix='', *, until=None):
-    db.executescript('CREATE TABLE IF NOT EXISTS receipt(key TEXT PRIMARY KEY,source TEXT,generation TEXT,sha TEXT,bytes INTEGER,pass INTEGER);'
-                     'CREATE TABLE IF NOT EXISTS progress(id INTEGER PRIMARY KEY,source TEXT,prefix TEXT,pass INTEGER,cursor TEXT,unstable INTEGER)')
-    progress=db.execute('SELECT source,prefix,pass,cursor,unstable FROM progress WHERE id=1').fetchone()
-    if progress and tuple(progress[:2])!=(source,prefix):raise ValueError('a different source owns this migration receipt')
-    if progress and progress[3] is not None:
-        iteration,cursor,unstable=progress[2:]
+@contextlib.contextmanager
+def _write_tx(db):
+    """Run one IMMEDIATE SQLite write transaction so concurrent opens serialize before reading ownership."""
+    started = not db.in_transaction
+    if started:
+        db.execute('BEGIN IMMEDIATE')
+    try:
+        yield
+    except BaseException:
+        if started and db.in_transaction:
+            db.rollback()
+        raise
     else:
-        iteration=(progress[2]+1 if progress else 1);cursor=None;unstable=0
-    with db:db.execute('INSERT OR REPLACE INTO progress VALUES(1,?,?,?,?,?)',
-                       (source,prefix,iteration,cursor or '',unstable))
+        if started and db.in_transaction:
+            db.commit()
+
+
+def _claim_progress(db, source, prefix, destination):
+    """Atomically initialize, claim, or validate immutable (source, prefix, destination) ownership."""
+    with _write_tx(db):
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS receipt'
+            '(key TEXT PRIMARY KEY,source TEXT,generation TEXT,sha TEXT,bytes INTEGER,pass INTEGER)'
+        )
+        db.execute(
+            'CREATE TABLE IF NOT EXISTS progress'
+            '(id INTEGER PRIMARY KEY CHECK (id = 1),source TEXT NOT NULL,prefix TEXT NOT NULL,'
+            'destination TEXT NOT NULL,pass INTEGER NOT NULL,cursor TEXT,unstable INTEGER NOT NULL)'
+        )
+        cols = {row[1] for row in db.execute('PRAGMA table_info(progress)').fetchall()}
+        if 'destination' not in cols:
+            if (db.execute('SELECT 1 FROM progress LIMIT 1').fetchone() is not None
+                    or db.execute('SELECT 1 FROM receipt LIMIT 1').fetchone() is not None):
+                raise ValueError('migration receipt is not bound to a destination store')
+            db.execute('ALTER TABLE progress ADD COLUMN destination TEXT')
+        progress = db.execute(
+            'SELECT source,prefix,destination,pass,cursor,unstable FROM progress WHERE id=1'
+        ).fetchone()
+        if progress is None:
+            if db.execute('SELECT 1 FROM receipt LIMIT 1').fetchone() is not None:
+                raise ValueError('migration receipt holds rows without destination ownership')
+            db.execute(
+                'INSERT INTO progress(id,source,prefix,destination,pass,cursor,unstable) '
+                'VALUES(1,?,?,?,?,?,?)',
+                (source, prefix, destination, 1, '', 0),
+            )
+            return 1, None, 0
+        if tuple(progress[:3]) != (source, prefix, destination):
+            raise ValueError('a different source or destination owns this migration receipt')
+        if progress[4] is not None:
+            return progress[3], progress[4], progress[5]
+        iteration = progress[3] + 1
+        updated = db.execute(
+            'UPDATE progress SET pass=?,cursor=?,unstable=? '
+            'WHERE id=1 AND source=? AND prefix=? AND destination=?',
+            (iteration, '', 0, source, prefix, destination),
+        )
+        if updated.rowcount != 1:
+            raise ValueError('a different source or destination owns this migration receipt')
+        return iteration, None, 0
+
+
+def migrate(db, source, token, store, prefix='', *, until=None):
+    destination = store.identity()
+    iteration, cursor, unstable = _claim_progress(db, source, prefix, destination)
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        for page,next_cursor in pages(source,token,prefix,cursor):
-            futures=[pool.submit(copy,source,token,store,obj,db.execute('SELECT source,generation,sha FROM receipt WHERE key=?',
-                       (obj['key'],)).fetchone()) for obj in page]
+        for page, next_cursor in pages(source, token, prefix, cursor):
+            futures = [
+                pool.submit(
+                    copy, source, token, store, obj,
+                    db.execute('SELECT source,generation,sha FROM receipt WHERE key=?',
+                               (obj['key'],)).fetchone(),
+                )
+                for obj in page
+            ]
             # Each completed object gets a receipt even if this task's wall cap
             # expires part-way through a very large page. The cursor advances only
             # after every object on the page has been classified.
             for f in futures:
-                record=f.result()
-                if record is None:unstable+=1
+                record = f.result()
+                if record is None:
+                    unstable += 1
                 else:
-                    with db:db.execute('INSERT OR REPLACE INTO receipt VALUES(?,?,?,?,?,?)',(*record,iteration))
-            with db:db.execute('INSERT OR REPLACE INTO progress VALUES(1,?,?,?,?,?)',
-                               (source,prefix,iteration,next_cursor,unstable))
-            if until is not None and next_cursor and time.monotonic()>=until:break
-    keys,bytes_=db.execute('SELECT count(*),coalesce(sum(bytes),0) FROM receipt WHERE pass=?',(iteration,)).fetchone()
-    print(f'{source}/{prefix}: pass {iteration}: {keys} verified keys, {bytes_} bytes, {unstable} changed during copy',flush=True)
-    return keys,bytes_,unstable
+                    with _write_tx(db):
+                        db.execute('INSERT OR REPLACE INTO receipt VALUES(?,?,?,?,?,?)',
+                                   (*record, iteration))
+            with _write_tx(db):
+                updated = db.execute(
+                    'UPDATE progress SET pass=?,cursor=?,unstable=? '
+                    'WHERE id=1 AND source=? AND prefix=? AND destination=?',
+                    (iteration, next_cursor, unstable, source, prefix, destination),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError('a different source or destination owns this migration receipt')
+            if until is not None and next_cursor and time.monotonic() >= until:
+                break
+    keys, bytes_ = db.execute(
+        'SELECT count(*),coalesce(sum(bytes),0) FROM receipt WHERE pass=?', (iteration,)
+    ).fetchone()
+    print(f'{source}/{prefix}: pass {iteration}: {keys} verified keys, {bytes_} bytes, '
+          f'{unstable} changed during copy', flush=True)
+    return keys, bytes_, unstable
 
 
 def main(argv):
