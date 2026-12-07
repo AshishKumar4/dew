@@ -987,6 +987,8 @@ class _LoopChange:
         `layers`, which gives a decoder with no loop one; its θ a row a later pass where it asked one
         (`theta_per_pass`), for its largest count, each row the checkpoint's one θ; its messages the
         checkpoint's own with what it stated in their place."""
+        from typing import cast
+
         from flax import linen as nn
 
         from dew.config import _theta_rows
@@ -999,8 +1001,7 @@ class _LoopChange:
                   (passes.cap,) if isinstance(passes, SampledPasses) else (passes,))
         handed = counts[-1]
         rows = max((count for count in counts if count is not None), default=None)
-        model: nn.Module = start.model
-        own = model.loop if isinstance(model, Looped) else None
+        own = start.model.loop if isinstance(start.model, Looped) else None
         if own is not None and own.theta_passes is not None:
             rows = own.theta_passes
         elif rows is None and own is not None:
@@ -1030,7 +1031,7 @@ class _LoopChange:
             start = dataclasses.replace(start, variables=_theta_rows(start.variables, theta_passes))
         # The changed decoder under its wrappers applied anew, an adapter reading the decoder its loop now
         # runs, and bound again to it, as the current route does (`DecoderRunConfig.looped`; row 15795).
-        wrapped = rewrapped(model, changed)
+        wrapped = rewrapped(cast(nn.Module, start.model), changed)
         looped = start.with_model(wrapped, key=key)
         return looped if start.adapter is None else looped.bound(wrapped, looped.variables)
 
