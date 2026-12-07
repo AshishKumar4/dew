@@ -1013,13 +1013,12 @@ def test_a_differentiated_calls_residuals_are_what_a_policy_saving_their_name_ke
     keys and its split sums) and its output, which its output hook's own backward reads past the call (a
     gated layer's gate), carry `Residual.ATTENTION_KEPT` at the rule's own forward, so a remat policy saving
     that name keeps them, its output and split sums among them (`[B, Q, H, Dv]`, `[B, H, Q, Dv]` fp32), its
-    backward replays no forward kernel (its marked spans the plain call's, where saving none replays one), and
+    backward replays no forward (its products the plain call's, where saving none replays the forward's), and
     the gradients under it are the plain call's bit for bit."""
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
     from reference_error import equations
 
-    from dew.nn.derivative_kinds import marked_call_p
     from dew.nn.residuals import Residual
 
     rows, tokens, heads, width = 1, 64, 2, 32
@@ -1042,11 +1041,11 @@ def test_a_differentiated_calls_residuals_are_what_a_policy_saving_their_name_ke
     shapes = {(rows, tokens, heads, width), (rows, heads, tokens, width), (rows, heads, tokens)}
     assert set(held) == shapes, held
 
-    def spans_of_backward(form):
+    def products_of_backward(form):
         pull = jax.vjp(form, query, key, value)[1]
-        return sum(eqn.primitive is marked_call_p for eqn in equations(jax.make_jaxpr(pull)(dout).jaxpr))
+        return sum(eqn.primitive.name == "dot_general" for eqn in equations(jax.make_jaxpr(pull)(dout).jaxpr))
 
-    plain, kept, replayed = map(spans_of_backward, (attended, saving, replaying))
+    plain, kept, replayed = map(products_of_backward, (attended, saving, replaying))
     assert kept == plain < replayed, (plain, kept, replayed)
     grads = [jax.vjp(form, query, key, value)[1](dout) for form in (attended, saving)]
     for kept_grad, plain_grad in zip(*grads, strict=True):
