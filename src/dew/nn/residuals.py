@@ -34,8 +34,12 @@ class Residual(enum.StrEnum):
     (`dew.nn.memory.CARRY`), `memory_chunk` the values a chunk of its scan
     computes for its backward (each token's inner gradients and steps), which a
     rung recomputing it has the chunk recompute from its carry. `gated_product` is the rounded activation
-    between gate/up and down; only a rung naming it retains it. A remat policy picks from these; a
-    name off the list is a typo that would otherwise recompute silently."""
+    between gate/up and down; only a rung naming it retains it. `log_linear_levels` is log-linear
+    attention's reads of its levels above a block, each level's held memory, its readers and their read
+    (`dew.nn.kernels.log_linear._levels_above`), a right half's whole of every chunk a level, which a rung
+    that saves names and not it recomputes with its block, and a rung recomputing it (`RECOMPUTED`) a level
+    at a time. A remat policy picks from these; a name off the list is a typo that would otherwise
+    recompute silently."""
 
     Q_PROJ = 'q_proj'
     K_PROJ = 'k_proj'
@@ -58,6 +62,7 @@ class Residual(enum.StrEnum):
     UP_PROJ = 'up_proj'
     GATED_PRODUCT = 'gated_product'
     DOWN_PROJ = 'down_proj'
+    LOG_LINEAR_LEVELS = 'log_linear_levels'
 
 
 QKV_RESIDUALS = (Residual.Q_PROJ, Residual.K_PROJ, Residual.V_PROJ, Residual.KV_PROJ)
@@ -114,9 +119,10 @@ RECOMPUTED: contextvars.ContextVar[tuple[str, ...] | None] = contextvars.Context
 """The residuals a decoder block's remat rung has the layers that compute them recompute, the block
 keeping every other (`dew.nn.backbones.decoder_block.RematPolicy.recompute`): a delta rule traced
 inside recomputes its memory in its backward where this names 'delta_memory'
-(`dew.nn.kernels.recurrence_chunk._blocked_rule`), and keeps it otherwise. A block sets it as it traces its
-layers (`recomputing`); held here, beside the names, so a block reads it without importing a recurrence's
-kernels."""
+(`dew.nn.kernels.recurrence_chunk._blocked_rule`), and keeps it otherwise, and log-linear attention its
+level reads a level at a time where it names 'log_linear_levels' (`recomputed_levels`). A block sets it as
+it traces its layers (`recomputing`); held here, beside the names, so a block reads it without importing a
+recurrence's kernels."""
 
 RETAINED: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("explicitly_retained", default=())
 """Names a checkpoint rung explicitly saves or offloads, including values a fused route may not write."""
@@ -137,6 +143,14 @@ def recomputed_memory() -> bool:
     (`port_kernel`, `scan_kernel`) and the run's (`template_rule`) read it alike, and a launch a compile
     refused under the rung is the one the route judges (row 4133)."""
     return Residual.DELTA_MEMORY in (RECOMPUTED.get() or ())
+
+
+def recomputed_levels() -> bool:
+    """Whether the layers traced here recompute log-linear attention's level reads in their backward
+    (`RECOMPUTED` naming 'log_linear_levels'): each level's read a region of its own
+    (`dew.nn.kernels.log_linear._levels_above`), which bounds one call's backward at a level's reads where
+    kept it held every level's."""
+    return Residual.LOG_LINEAR_LEVELS in (RECOMPUTED.get() or ())
 
 
 @contextlib.contextmanager

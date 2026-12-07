@@ -571,6 +571,7 @@ def scanned_remat() -> Iterator[None]:
 REMAT_POLICIES: Mapping[str, RematPolicy] = {
     'full': RematPolicy(),
     'all_but_delta_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY,)),
+    'all_but_recurrence_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY, Residual.LOG_LINEAR_LEVELS)),
     'minimal_with_delta_proj_scan_and_conv': RematPolicy(save=(
         *ATTENTION_RESIDUALS, Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, *MLP_RESIDUALS)),
     'minimal_with_scan_and_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.SCAN, Residual.CONV,
@@ -588,7 +589,10 @@ REMAT_POLICIES: Mapping[str, RematPolicy] = {
 }
 """MaxText's remat recipes (nnx_decoders.py, get_remat_policy), fastest and
 largest first, and Dew's `all_but_delta_memory`, which recomputes only a
-delta rule's memory, `minimal_with_delta_proj_scan_and_conv`, which keeps a
+delta rule's memory (a config's name; the ladder's rung is the next, which
+`RETIRED_RUNGS` restores it as), `all_but_recurrence_memory`, which recomputes
+it and log-linear attention's level reads a level at a time,
+`minimal_with_delta_proj_scan_and_conv`, which keeps a
 gated delta net's projections' outputs beside `minimal_with_scan_and_conv`'s,
 and `minimal_with_scan_and_conv` and `minimal_with_conv`, which keep a
 recurrence's scan output and its conv, or the conv alone, beside `minimal`'s.
@@ -643,15 +647,20 @@ def remat_policy(
 
 
 DECODER_REMAT: tuple[RematPolicy | None, ...] = (
-    None, REMAT_POLICIES['all_but_delta_memory'], REMAT_POLICIES['minimal_with_delta_proj_scan_and_conv'],
+    None, REMAT_POLICIES['all_but_recurrence_memory'],
+    REMAT_POLICIES['minimal_with_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_scan_and_conv'], REMAT_POLICIES['minimal_with_conv'],
     REMAT_POLICIES['minimal'], REMAT_POLICIES['save_dot_except_mlpwi'], REMAT_POLICIES['full'])
 """What a decoder recomputes in its backward pass when its step does not fit,
 weakest first; each rung is slower and holds less (docs/performance.md). On
 Qwen 3.5-0.8B at 8 x 3072 on an A100, 'minimal' cost 14.7% a token over none
 and kept 13.5 GiB of temporaries, 'save_dot_except_mlp' 18.4% and 6.4 GiB,
-none 59 GiB; 'all_but_delta_memory' recomputes a delta rule's memory alone,
-as fla's backward always does; 'minimal_with_delta_proj_scan_and_conv' keeps
+none 59 GiB; 'all_but_recurrence_memory' recomputes a delta rule's memory,
+as fla's backward always does, and log-linear attention's level reads a level
+at a time (on an A100 one call's peak 2,734 MB against 1,723, 6.3% slower,
+REC-15770-loglinear-levels-a100-e1676ffa), the one recurrence rung, so a
+model with either takes it where its step does not fit unrecomputed;
+'minimal_with_delta_proj_scan_and_conv' keeps
 a gated delta net's projections' outputs beside the next rung's saves, so a
 step that fits with them recomputes no GEMM of those layers, where the next
 rung recomputes every delta-net layer's projections in the backward;
@@ -677,7 +686,8 @@ past a policy the ladder names."""
 
 
 RETIRED_RUNGS: Mapping[RematPolicy, RematPolicy] = {
-    REMAT_POLICIES['save_dot_except_mlp']: REMAT_POLICIES['save_dot_except_mlpwi']}
+    REMAT_POLICIES['save_dot_except_mlp']: REMAT_POLICIES['save_dot_except_mlpwi'],
+    REMAT_POLICIES['all_but_delta_memory']: REMAT_POLICIES['all_but_recurrence_memory']}
 """Each rung an earlier `DECODER_REMAT` climbed to that this one does not hold, by the rung that took its
 place: a checkpoint's recorded climb to it restores it as itself (`decoder_recompute.restored`), so the run
 computes what the run it continues did, and climbs on from where its successor stands (`more`)."""

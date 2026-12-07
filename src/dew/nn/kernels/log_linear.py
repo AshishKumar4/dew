@@ -33,6 +33,7 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import SymbolicZero
 
 from dew.algebra import scan
@@ -42,6 +43,7 @@ from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.kernels import generation, recurrence, selection
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.precision import at_least_fp32
+from dew.nn.residuals import Residual, recomputed_levels
 
 WITHIN = 64
 """The blocks of a document's positions whose pairs one masked attention forms (`_within`), levels zero to
@@ -196,30 +198,17 @@ def _levels_above(query, key, value, g, weights, *, within):
         # memory zero, its decay's operands too, so no pullback meets an overflowed memory's `0 * inf`.
         emptied = (severed | inside[..., 0])[..., None, None]
         _, nan_keyed, inf_keyed = (x[:, :, 0::2, None] for x in poisoned)
-        # Formed again for the gradient from the pyramid's memory (`jax.checkpoint`), its elementwise decay
-        # cheap: kept, each level's fp32 decayed memories and their masks, a whole fp32 memory a right-half
-        # chunk (128 MB at log-linear-mamba2's 64 heads over 4,096 tokens), were most of a GH200 training
-        # peak of 3,048 MB against fla's 623 (REC-m7-fusions-gh200-1d27e188, REC-m7-loglinear-prof-gh200).
-        held, held_nan = jax.checkpoint(_held_memory, static_argnums=(5,))(
-            memory, poisoned, before, emptied, prefix_spent, value.dtype)
-        weight = halves(weights[..., level])[:, :, :, 1]
-        nan_query, infinite_query, zero_query = (halves(x)[:, :, :, 1][:, :, :, :, None] for x in query_facts)
-        reader_nan = (nan_query | jnp.isnan(weight) | (infinite_query & (weight == 0))
-                      | (zero_query & jnp.isinf(weight))) & ~reset
-        # A reset's or a NaN reader's query and weight zero before their product, so its transpose meets no
-        # NaN (a zero cotangent times a NaN weight was NaN in the query's gradient, train 1455's review).
-        blocked = reset | reader_nan
-        given = halves(queries)[:, :, :, 1][:, :, :, :, None].astype(g.dtype)
-        given = jnp.where(blocked[..., None], 0.0, given)
-        readers = (given * jnp.where(blocked, 0.0, weight)[..., None]).astype(query.dtype)
-        unread = (blocked[..., None]
-                  | ((prefix_spent[..., None] | local_spent)[..., None] & jnp.isinf(readers)))
-        readers = jnp.where(unread, 0.0, readers)
-        read = _read(readers, held)
-        keyed = (nan_keyed | (inf_keyed & ~prefix_spent)) & ~emptied[..., 0, 0]
-        # A NaN decay within the chunk before the reader, the reader's or the held memory's NaN-ness.
-        read_nan = reader_nan[..., None] | held_nan[..., None, :] | jnp.isnan(local)[..., None]
-        read = _read_decayed(read, local, local_spent, reset, keyed, read_nan)
+        facts = tuple(halves(x)[:, :, :, 1][:, :, :, :, None] for x in query_facts)
+        level_read = functools.partial(_level_read, dtype=value.dtype, query_dtype=query.dtype, work=g.dtype)
+        # Each level's read a region its backward forms again from the pyramid's memory and the readers'
+        # operands (`jax.checkpoint`) where the rung recomputes the levels (`recomputed_levels`): kept, one
+        # call's backward holds every level's at its peak, 3.01 GB compiled for an A100 at log-linear-mamba2's
+        # 64 heads over 4,096 tokens, 1.99 GB so (2,734 MB against 1,723 run, 6.3% slower,
+        # REC-15770-loglinear-levels-a100-e1676ffa).
+        # CSE kept from merging the region's recompute with the forward's level read, which would keep it.
+        read = (jax.checkpoint(level_read) if recomputed_levels() else level_read)(
+            memory, poisoned, before, emptied, prefix_spent, halves(weights[..., level])[:, :, :, 1], facts,
+            halves(queries)[:, :, :, 1][:, :, :, :, None], local, local_spent, reset, nan_keyed, inf_keyed)
         out = out + jnp.stack([jnp.zeros_like(read), read], axis=3).reshape(out.shape)
         memory, poisoned = _joined(memory, poisoned, whole[:, :, 1::2, :, None, None])
         # A span's vanished token dominates a NaN gate in it: summed alone, `NaN + -inf` was NaN, the reset
@@ -229,6 +218,39 @@ def _levels_above(query, key, value, g, weights, *, within):
     # Merge time and head groups separately so JAX can carry their Explicit placements through each view.
     by_token = jnp.moveaxis(out, (1, 3), (3, 4)).reshape(rows, padded, groups, heads // groups, columns)
     return by_token.reshape(rows, padded, heads, columns)[:, :length]
+
+
+def _level_read(memory, poisoned, before, emptied, prefix_spent, weight, facts, right_queries, local,
+                local_spent, reset, nan_keyed, inf_keyed, *, dtype, query_dtype, work):
+    """A level's reads (`_levels_above`'s loop): each right-half chunk's readers, its queries times their
+    level weight with a reset's, a NaN reader's and an overflowed reader past a vanished decay's zeroed,
+    reading its half's held memory (`_held_memory`), decayed within its chunk after the product
+    (`_read_decayed`), a NaN read where its reader, its held memory or its chunk's decay before it is one.
+    `dtype` the values', `query_dtype` the queries', `work` the decays'. The values its backward reads, the
+    held memory, the readers and their read, a right half's whole of every chunk, named
+    (`Residual.LOG_LINEAR_LEVELS`), so a rung that saves names keeps them or recomputes them with its block
+    and a plan prices them."""
+    # Formed again for the gradient from the pyramid's memory (`jax.checkpoint`), its elementwise decay cheap:
+    # kept, each level's fp32 decayed memories and their masks, a whole fp32 memory a right-half chunk (128 MB
+    # at log-linear-mamba2's 64 heads over 4,096 tokens), were most of a GH200 training peak of 3,048 MB
+    # against fla's 623 (REC-m7-fusions-gh200-1d27e188, REC-m7-loglinear-prof-gh200).
+    held, held_nan = checkpoint_name(jax.checkpoint(_held_memory, static_argnums=(5,))(
+        memory, poisoned, before, emptied, prefix_spent, dtype), Residual.LOG_LINEAR_LEVELS)
+    nan_query, infinite_query, zero_query = facts
+    reader_nan = (nan_query | jnp.isnan(weight) | (infinite_query & (weight == 0))
+                  | (zero_query & jnp.isinf(weight))) & ~reset
+    # A reset's or a NaN reader's query and weight zero before their product, so its transpose meets no NaN (a
+    # zero cotangent times a NaN weight was NaN in the query's gradient, train 1455's review).
+    blocked = reset | reader_nan
+    given = jnp.where(blocked[..., None], 0.0, right_queries.astype(work))
+    readers = (given * jnp.where(blocked, 0.0, weight)[..., None]).astype(query_dtype)
+    unread = blocked[..., None] | ((prefix_spent[..., None] | local_spent)[..., None] & jnp.isinf(readers))
+    readers = checkpoint_name(jnp.where(unread, 0.0, readers), Residual.LOG_LINEAR_LEVELS)
+    read = checkpoint_name(_read(readers, held), Residual.LOG_LINEAR_LEVELS)
+    keyed = (nan_keyed | (inf_keyed & ~prefix_spent)) & ~emptied[..., 0, 0]
+    # A NaN decay within the chunk before the reader, the reader's or the held memory's NaN-ness.
+    read_nan = reader_nan[..., None] | held_nan[..., None, :] | jnp.isnan(local)[..., None]
+    return _read_decayed(read, local, local_spent, reset, keyed, read_nan)
 
 
 PLAIN, GUARDED = False, True
