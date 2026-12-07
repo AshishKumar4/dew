@@ -2003,12 +2003,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         """The two launches at `config`, the dQ ring shallower where that holds more of its programs, the
         dK/dV launch's kept (`BackwardTiles.dkv_stages`), priced beside it (`_cheaper`); else None."""
         budgeted = bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers
-        launches = self._launch_models(ba, config, target) if budgeted and not (
-            config.fused or config.dkv_stages) else ()
-        for stages in range(config.stages - 1, 0, -1) if launches else ():
+        if not budgeted or config.fused or config.dkv_stages or not (
+                models := self._launch_models(ba, config, target)):
+            return None
+        for stages in range(config.stages - 1, 0, -1):
             candidate = dataclasses.replace(config, stages=stages, dkv_stages=config.stages)
             if (self.takes(ba, candidate, target)
-                    and self._launch_models(ba, candidate, target)[0][2].most > launches[0][2].most):
+                    and self._launch_models(ba, candidate, target)[0][2].most > models[0][2].most):
                 return candidate
         return None
 
@@ -2079,8 +2080,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
-            # Serial where its products wait out its math, without its warps' issue intervals, which priced an
-            # A100's dQ launch at two programs above one, where it ran 17% faster (M-NA-154: 25.5, 30.8 ms).
+            # Serial where products wait out its math; no warps' issue intervals, which misranked M-NA-154's dQ.
             serial = {dq: not bundle_of(config if dq else config.dkv, ba.arguments["query"].dtype,
                                         target=target).products_overlap for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
