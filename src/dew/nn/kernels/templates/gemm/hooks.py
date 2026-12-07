@@ -114,7 +114,8 @@ def consumer_form(jaxpr, sides: int) -> tuple:
     """What a consumer program of `sides` side arrays then the product's accumulator computes (`jaxpr`, as
     `fused_gemm` traces `consumer(values, acc)`): each equation's primitive, its operands (the accumulator,
     a side by its place, dtype and which of the accumulator's extents it spans, a constant by its type, an
-    earlier equation's output by its place, a literal by its value) and its outputs' dtypes, in order, then
+    earlier equation's output by its place, a literal by its value), its parameters (`terms.parameters_key`)
+    and its outputs' dtypes, in order, then
     the values it returns (`('outputs', operands)`: a named residual, `checkpoint_name`'s fp32 product beside
     its rounding, is an output a launch writes, train 1526's review F1); equations that only lay one
     operand's entries out again (`programs.rearranges`) passed through to it. `fused_gemm` states the program
@@ -145,6 +146,7 @@ def _program_form(jaxpr, named: dict) -> tuple:
     """`jaxpr`'s equations and outputs as `consumer_form` records them, its inputs named (`named`)."""
     import jax.extend.core as jcore
 
+    from dew.algebra import terms
     from dew.nn import programs
 
     form = []
@@ -161,7 +163,10 @@ def _program_form(jaxpr, named: dict) -> tuple:
             continue
         for at, out in enumerate(eqn.outvars):
             named[out] = ('eqn', len(form), *((at,) if at else ()))
-        form.append((eqn.primitive.name, operands, *(str(out.aval.dtype) for out in eqn.outvars)))
+        # Its parameters as a region keys an equation's (`terms.parameters_key`): a recorded operation one
+        # parameter apart (an integer power's exponent, a reduction's axes) is another form.
+        form.append((eqn.primitive.name, operands, terms.parameters_key(eqn.primitive, eqn.params)[1],
+                     *(str(out.aval.dtype) for out in eqn.outvars)))
     return (*form, ('outputs', tuple(map(operand, jaxpr.outvars))))
 
 

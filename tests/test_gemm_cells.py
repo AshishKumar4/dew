@@ -7,6 +7,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from dew.nn.kernels import generation, grouped_cells, grouped_matmul, selection
@@ -297,12 +298,54 @@ def test_an_epilogued_product_runs_its_receipts_winner_or_else_its_bare_products
         case = _dense_case("sm90", forward, matrix, rows, epilogue=epilogue)
         winner = "mosaic" if ratio <= 1 else "xla"
         assert (case.kind.epilogued, _route(case)) == (True, winner), (rows, matrix)
+    # The 4B's MLP up with GELU's tanh form before its convert (row 15741): the template's at each count
+    # timed, its bare product XLA's.
+    for rows, epilogue, matrix in grouped_cells.EPILOGUED_FORMS_GH200:
+        case = _dense_case("sm90", forward, matrix, rows, epilogue=epilogue)
+        assert (case.kind.epilogued, _route(case)) == (True, "mosaic"), (rows, matrix)
+        assert _route(_dense_case("sm90", forward, matrix, rows)) == "xla", (rows, matrix)
     for generation_name, matrix, rows, route in (("sm90", (2560, 1024), 24576, "mosaic"),
                                                 ("sm90", (4096, 2560), 12288, "xla"),
                                                 ("sm100", (2560, 64), 24576, "xla")):
         bare = _dense_case(generation_name, forward, matrix, rows)
         untimed = _dense_case(generation_name, forward, matrix, rows, epilogue=grouped_cells.CONVERTED)
         assert (_route(bare), _route(untimed), untimed.kind.epilogued) == (route, route, False), matrix
+
+
+def test_each_epilogue_cell_is_the_form_fused_gemm_states_for_its_consumer():
+    """A product's fp32 sums converted to bf16 (`CONVERTED`), two fp32 residuals added to them first
+    (`ADDED`), GELU's tanh form first (`GELU_TANH`, row 15741): each consumer as `fused_gemm` traces and
+    rewrites it states its cell's epilogue (`hooks.consumer_form`), its equations' parameters with it, so
+    the tanh form at a fifth power, its exponent alone apart, states another form and inherits no cell's
+    timing."""
+    from dew.nn.kernels import fused_gemm
+    from dew.nn.kernels.templates.gemm.hooks import consumer_form
+
+    acc = jax.ShapeDtypeStruct((128, 256), jnp.float32)
+
+    def form(consumer, values=()):
+        named, _ = fused_gemm._named(consumer, values, acc)
+        return consumer_form(fused_gemm._rewritten_consumer(named, values, acc)[2], len(values))
+
+    def gelu(power):
+        # `jax.nn.gelu(approximate=True)`'s arithmetic, its cube's exponent `power`.
+        def consumer(values, acc):
+            scale = np.sqrt(2 / np.pi).astype(acc.dtype)
+            cdf = 0.5 * (1.0 + jnp.tanh(scale * (acc + 0.044715 * acc ** power)))
+            return (acc * cdf).astype(jnp.bfloat16)
+
+        return consumer
+
+    assert form(lambda values, acc: acc.astype(jnp.bfloat16)) == grouped_cells.CONVERTED
+    added = form(lambda values, acc: (acc + values[0] + values[1]).astype(jnp.bfloat16), (acc, acc))
+    assert added == grouped_cells.ADDED
+    gelu_tanh = form(lambda values, acc: jax.nn.gelu(acc, approximate=True).astype(jnp.bfloat16))
+    assert (gelu_tanh, form(gelu(3))) == (grouped_cells.GELU_TANH, grouped_cells.GELU_TANH)
+    fifth = (('integer_pow', (('acc',),), (('y', ('int', 5)),), 'float32'), *grouped_cells.GELU_TANH[1:])
+    assert form(gelu(5)) == fifth
+    # The fifth power at a timed GELU cell's matrix and rows: no receipt's, so XLA's as the bare product.
+    rows, _, matrix = grouped_cells.EPILOGUED_FORMS_GH200[0]
+    assert _route(_dense_case("sm90", grouped_cells.Made.FORWARD, matrix, rows, epilogue=fifth)) == "xla"
 
 
 def test_a_promoted_products_route_is_its_precisions_not_a_receipts():

@@ -394,14 +394,25 @@ tokens each, no other count, so the cells hold there alone and a product over ot
 route (kernel-templates.md §1: a cell over its timed rows; row 13167's audit: 24,576 to 49,152 claimed,
 32,768 never timed; M-EM-54's 49,152 a whole step's, not each product's)."""
 
-_ROWS_SCALED = (('convert_element_type', (('rows',),), 'float32'),
-                ('mul', (('eqn', 0), ('side', 0, 'float32', ('rows',))), 'float32'))
+def _converted(operand: tuple, dtype: str) -> tuple:
+    """A convert of `operand` to `dtype` (`astype`'s) as a stated form records it (`hooks.consumer_form`):
+    its parameters' structural keys (`terms.parameters_key`), the dtype, no weak type, no placement."""
+    parameters = (('new_dtype', ('dtype', dtype)), ('sharding', ('NoneType', None)),
+                  ('weak_type', ('bool', False)))
+    return ('convert_element_type', (operand,), parameters, dtype)
+
+
+def _multiplied(left: tuple, right: tuple) -> tuple:
+    """An fp32 product of `left` and `right` as a stated form records it, its output dtype its operands'."""
+    return ('mul', (left, right), (('out_dtype', ('NoneType', None)),), 'float32')
+
+
+_ROWS_SCALED = (_converted(('rows',), 'float32'), _multiplied(('eqn', 0), ('side', 0, 'float32', ('rows',))))
 NORM_APPLIES = frozenset({
-    (*_ROWS_SCALED, ('convert_element_type', (('side', 1, 'bfloat16', ('depth',)),), 'float32'),
-     ('mul', (('eqn', 1), ('eqn', 2)), 'float32'), ('convert_element_type', (('eqn', 3),), 'bfloat16'),
-     ('outputs', (('eqn', 4),))),
-    (*_ROWS_SCALED, ('mul', (('eqn', 1), ('side', 1, 'float32', ('depth',))), 'float32'),
-     ('convert_element_type', (('eqn', 2),), 'bfloat16'), ('outputs', (('eqn', 3),)))})
+    (*_ROWS_SCALED, _converted(('side', 1, 'bfloat16', ('depth',)), 'float32'),
+     _multiplied(('eqn', 1), ('eqn', 2)), _converted(('eqn', 3), 'bfloat16'), ('outputs', (('eqn', 4),))),
+    (*_ROWS_SCALED, _multiplied(('eqn', 1), ('side', 1, 'float32', ('depth',))),
+     _converted(('eqn', 2), 'bfloat16'), ('outputs', (('eqn', 3),)))})
 """An RMS norm's apply in a bf16 product's prologue as the formed receipts timed it (`NORMED`,
 `GH200_NORMED`), each as `fused_gemm` states it (`hooks.prologue_form`): the rows widened, times each row's
 fp32 inverse root, times the norm's weight (bf16 widened, or fp32), rounded to bf16 once. A prologue stating
@@ -412,7 +423,7 @@ NORMED = ((Timed(frozenset(NORMED_08B), 12288, 12288, prologues=NORM_APPLIES), M
 on, each a formed product's forward and kernel gradient the template's. The GH200's, re-timed at today's
 cuBLAS, are `GH200_NORMED`'s."""
 
-CONVERTED = (('convert_element_type', (('acc',),), 'bfloat16'), ('outputs', (('eqn', 0),)))
+CONVERTED = (_converted(('acc',), 'bfloat16'), ('outputs', (('eqn', 0),)))
 """An epilogue M-AL-7 timed (`Timed.epilogue`, `hooks.consumer_form`): the fp32 sums converted to bf16, that
 rounding its one output."""
 
@@ -421,8 +432,8 @@ def _residual(place: int) -> tuple:
     return ('side', place, 'float32', (True, True), 2)
 
 
-ADDED = (('add', (('acc',), _residual(0)), 'float32'), ('add', (('eqn', 0), _residual(1)), 'float32'),
-         ('convert_element_type', (('eqn', 1),), 'bfloat16'), ('outputs', (('eqn', 2),)))
+ADDED = (('add', (('acc',), _residual(0)), (), 'float32'), ('add', (('eqn', 0), _residual(1)), (), 'float32'),
+         _converted(('eqn', 1), 'bfloat16'), ('outputs', (('eqn', 2),)))
 """The other (`Timed.epilogue`): two fp32 residuals the product's own extents added to its sums in turn, then
 the convert to bf16, its one output (Qwen3.5-4B's region as the program pass prices it in its fine-tune
 step)."""
@@ -473,6 +484,30 @@ its bare product's route, as every product's whose epilogue no receipt timed (th
 1024 and -> 4096, its 64-, 4096-, 8192- and 9216-deep forwards into 2560 at each count but those listed, its
 24576 x 2560 -> 1024)."""
 
+def _literal(value: str) -> tuple:
+    """An fp32 literal of a consumer's program as `hooks.consumer_form` records it."""
+    return ('literal', f'TypedNdArray({value}, dtype=float32)')
+
+
+GELU_TANH = (('integer_pow', (('acc',),), (('y', ('int', 3)),), 'float32'),
+             _multiplied(_literal('0.044715'), ('eqn', 0)), ('add', (('acc',), ('eqn', 1)), (), 'float32'),
+             _multiplied(_literal('0.7978846'), ('eqn', 2)),
+             ('tanh', (('eqn', 3),), (('accuracy', ('NoneType', None)),), 'float32'),
+             ('add', (_literal('1.'), ('eqn', 4)), (), 'float32'), _multiplied(_literal('0.5'), ('eqn', 5)),
+             _multiplied(('acc',), ('eqn', 6)), _converted(('eqn', 7), 'bfloat16'),
+             ('outputs', (('eqn', 8),)))
+"""GELU's tanh form then the convert to bf16 (`jax.nn.gelu(approximate=True)`), as `fused_gemm` states the
+epilogue (`hooks.consumer_form`): the cube, its scale and the sum, tanh, one and the half, its product with
+the sums, the convert, its one output; the cube's exponent its parameter, a fifth power another form."""
+
+FORMS_EVIDENCE = ("GH200 receipts timing the template with its epilogue fused faster than XLA's default dot "
+                  "and its epilogue's fusion at the cell's rows, check 1 passing on 8 seeds")
+EPILOGUED_FORMS_GH200 = ((12288, GELU_TANH, (2560, 9216)), (24576, GELU_TANH, (2560, 9216)),
+                         (49152, GELU_TANH, (2560, 9216)))
+"""Qwen3.5-4B's MLP up with GELU's tanh form before its convert, the template with the epilogue fused faster
+than XLA's default at each count timed (`FORMS_EVIDENCE`, row 15741): each its tokens, its epilogue and its
+matrix `[in, out]`, the template's cell."""
+
 Cell = tuple[str, Made, bool, bool]
 """A receipt's cells' generation, what they make, and whether a prologue forms their rows and an epilogue
 writes their output (`MEASURED`)."""
@@ -480,9 +515,9 @@ writes their output (`MEASURED`)."""
 
 def timings() -> tuple[Timing, ...]:
     """Every product a receipt timed (`Timing`): the 4B's (`FOUR_B_CELLS`), a TPU v5e's (`V5E_TIMED`), the
-    normed projections' (`NORMED`, `GH200_NORMED`), the epilogued ones' (`EPILOGUED`, `EPILOGUED_GH200`)
-    and each scoreboard's (`SCOREBOARDS`), the one source `MEASURED` and `grouped_matmul.DECLARED` both
-    read."""
+    normed projections' (`NORMED`, `GH200_NORMED`), the epilogued ones' (`EPILOGUED`, `EPILOGUED_GH200`,
+    `EPILOGUED_FORMS_GH200`) and each scoreboard's (`SCOREBOARDS`), the one source `MEASURED` and
+    `grouped_matmul.DECLARED` both read."""
     return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
               for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
             *(Timing('sm90', made, matrix, Timed(frozenset({matrix}), rows, rows, stored=STORED[made]),
@@ -508,6 +543,10 @@ def timings() -> tuple[Timing, ...]:
                      TEMPLATE if ratio <= 1 else REFERENCE,
                      f"{AL_EPILOGUED}: the template {ratio:.3f}x XLA's", epilogued=True)
               for rows, epilogue, matrix, ratio in EPILOGUED_GH200),
+            *(Timing('sm90', Made.FORWARD, matrix,
+                     Timed(frozenset({matrix}), rows, rows, stored='bfloat16', epilogue=epilogue), TEMPLATE,
+                     FORMS_EVIDENCE, epilogued=True)
+              for rows, epilogue, matrix in EPILOGUED_FORMS_GH200),
             *(timing for board in SCOREBOARDS for timing in board.timings()))
 
 
