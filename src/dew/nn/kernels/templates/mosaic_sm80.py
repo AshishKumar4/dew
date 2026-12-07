@@ -73,6 +73,25 @@ def _added_layout(shape: tuple[int, ...]) -> plgpu_core.SomeLayout:
     return plgpu.Layout.WG_STRIDED(tuple(shape), vec_size=1)
 
 
+def _shared_by_columns(shape: tuple[int, ...], dtype, swizzle: int, consumers: int) -> bool | None:
+    """How `consumers` share the copy of a stream's `shape` block of `dtype` its slot stages at `swizzle`
+    bytes (`_filled`): by its rows (False) where they split into whole chunks a share (whole 8-row tiles of
+    each of a warpgroup's four warps; a vector's whole 16-byte chunks); else, a block too short for that (a
+    32-deep step's [32, n] block among two consumers), by whole swizzled rows of its columns (True), each
+    consumer every row of its columns, where its slot is swizzled and each share's copy tiles at its swizzle
+    (`swizzling.copy_tiles`): a plain slot's subview is no tile, its copy's linear offsets overlapping its
+    neighbour's. None where it splits into neither."""
+    rows, columns, tiled = shape[0], shape[-1], len(shape) > 1
+    granule = 4 * 8 if tiled else 16 // jnp.dtype(dtype).itemsize
+    if rows % (consumers * granule) == 0:
+        return False
+    unit = swizzling.swizzle_columns(dtype, swizzle) if swizzle and tiled else 0
+    if unit and columns % (consumers * unit) == 0 and swizzling.copy_tiles(
+            (rows, columns // consumers), dtype, swizzle):
+        return True
+    return None
+
+
 def _staging(block: tuple, swizzle: int | None) -> tuple:
     """A stream's tile's transforms: a tile's swizzled (its own, `swizzle` where a stream names one); a side
     vector's none, in whole 16-byte cp.async chunks, and a tile's none where it is read a row at a time
@@ -215,22 +234,12 @@ def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interp
         if pipeline.consumers == 1:
             _copied(source, destination, guarded)
             continue
-        rows, threads = shape[0], pipeline.consumers
-        granule = 4 * 8 if len(shape) > 1 else 16 // jnp.dtype(destination.dtype).itemsize
-        # A block too short to share by rows (a 32-deep step's [32, n] block among two consumers) shared by
-        # whole swizzled rows of its columns instead, each consumer every row of its columns, where its slot
-        # is tiled at a swizzle each share's copy tiles (`swizzling.copy_tiles`): a plain slot's subview is
-        # no tile, its copy's linear offsets overlapping its neighbour's (the review of K01-97).
-        swizzle = swizzling.swizzle_of(destination)
-        unit = swizzling.swizzle_columns(destination.dtype, swizzle) if swizzle else 0
-        by_columns = (len(shape) > 1 and rows % (threads * granule) != 0 and unit
-                      and shape[-1] % (threads * unit) == 0
-                      and swizzling.copy_tiles((rows, shape[-1] // threads), destination.dtype, swizzle))
-        if rows % (threads * granule) and not by_columns:
-            raise NotImplementedError(f"a block of {rows} rows splits into no {threads} shares of whole "
-                                      f"{granule}-row chunks, nor its {shape[-1]} columns into tiled "
-                                      f"shares at its {swizzle}-byte swizzle")
-        part = (shape[-1] if by_columns else rows) // threads
+        threads = pipeline.consumers
+        by_columns = _shared_by_columns(shape, destination.dtype, swizzling.swizzle_of(destination), threads)
+        if by_columns is None:
+            # `CpAsync.shares` refuses such a walk where it plans, so a launch that lowers here met it.
+            raise NotImplementedError(f"a block {shape} splits into no {threads} shares of its copy")
+        part = (shape[-1] if by_columns else shape[0]) // threads
         # Each consumer's share at its own offset, one copy every consumer issues: a branch a share issued
         # each share's copy apart, which ptxas outlined into a call of 116 instructions a step on an A100
         # (M-NG-97, row 14427).
@@ -1316,6 +1325,13 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             raise ValueError("an A100's pipeline loads a step's block in one copy, not in pieces")
         return Pipeline(blocks, stages, dict(swizzles or {}), tuple(gathered), consumers)
 
+
+    def shares(self, blocks: Callable[[], dict], consumers: int) -> bool:
+        """Whether `consumers` split every stream's block of `blocks()` into a share of its copy each
+        (`_filled`, `_shared_by_columns`) at the swizzle its slot stages it at (`_staging`); one, any."""
+        return consumers == 1 or all(
+            _shared_by_columns(shape, dtype, swizzling.swizzle_in(_staging((shape, dtype), None)),
+                               consumers) is not None for shape, dtype in blocks().values())
 
     def lifetimes(self, streams: Pipeline, steps: int | None = None) -> tuple[tuple, tuple]:
         # A walk's shared memory in its own scope, the one plan its walk allocates (`_ring`); none for a walk

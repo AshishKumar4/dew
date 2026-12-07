@@ -975,8 +975,7 @@ class Issuer[Accumulator](abc.ABC):
 
     def product_scratch(self, consumers: int, widths: tuple[int, ...], lefts: tuple = (),
                         ahead: tuple[int, ...] = (), sums: tuple[int, ...] = (),
-                        together: tuple[int, ...] = (),
-                        tmem_limit: int | None = None) -> tuple | dict:
+                        together: tuple[int, ...] = (), tmem_limit: int | None = None) -> tuple | dict:
         """The memory a program's products take where the issuer keeps each product's accumulator itself
         (tcgen05's chunks: tensor memory of each product width in `widths` and a tensor-core barrier, a
         consumer role each), and stages a register left operand of each `(depth, dtype)` in `lefts` where
@@ -2244,6 +2243,10 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         """The most compute roles a launch may name (`consumers` where its derivation picks its own): a
         cp.async family's two over one collective pipeline (`mosaic_sm80.CpAsync`), more than it derives."""
         return self.consumers
+
+    def shares(self, blocks: Callable[[], dict], consumers: int) -> bool:
+        """Whether `consumers` split each copy of a walk over `blocks()` a share each: any, none copying."""
+        return True
 
     def for_generation(self, generation_name: str) -> "Family":
         """The bundle as a device of `generation_name` runs it (`bundles.groups`, its composition for that

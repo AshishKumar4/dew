@@ -173,6 +173,13 @@ def swizzle_of(ref) -> int:
                 if isinstance(transform, plgpu_core.UnswizzleRef)), default=UNSWIZZLED)
 
 
+def swizzle_in(transforms: tuple) -> int:
+    """The swizzle, in bytes, a shared-memory tile staged through `transforms` takes (an allocation's, as
+    `swizzle_of` reads it off the staged ref): 0 where they swizzle none (`UNSWIZZLED`)."""
+    return max((transform.swizzle for transform in transforms
+                if isinstance(transform, plgpu.SwizzleTransform)), default=UNSWIZZLED)
+
+
 def staging_of(ref) -> tuple[state_types.Transform, ...]:
     """The transforms `ref` reads its memory through, its allocation's staging undone first (an
     `UntilingTransform` and an `UnswizzleRef` of a tiled, swizzled block; a ref union's member's after the

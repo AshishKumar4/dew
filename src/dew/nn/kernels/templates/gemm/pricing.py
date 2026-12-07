@@ -658,7 +658,9 @@ def granular_tile(family: mosaic.Family, config: "Tiles", dtype, *, target,
                   stream_blocks: Callable[[], dict[str, tuple[tuple[int, ...], object]]] | None = None
                   ) -> bool:
     """Whether `config` satisfies `family`'s granularity, register-program residency, fixed accumulator rows,
-    and power-of-two tensor-memory column budget (shared by `_Mosaic` and `MosaicSyrk`, rows 11982, 12302)."""
+    its consumers' shares of each step's copies (`Family.shares`, which builds `stream_blocks` where it reads
+    them, once whatever else reads them), and power-of-two tensor-memory column budget (shared by `_Mosaic`
+    and `MosaicSyrk`, rows 11982, 12302)."""
     from dew.nn.kernels.templates import resources
 
     if (config.warpgroups > gemm_consumers(family)
@@ -668,9 +670,12 @@ def granular_tile(family: mosaic.Family, config: "Tiles", dtype, *, target,
             or config.block_k not in (steps or family.depths(dtype))
             or family.accumulator_rows not in (None, config.share)):
         return False
+    blocks = None if stream_blocks is None else functools.cache(stream_blocks)
+    if config.sharing > 1 and blocks is not None and not family.shares(blocks, config.sharing):
+        return False
     tensor = family.tensor_columns(tile_columns(config, family), accumulators, exact_sums)
-    if tensor and stream_blocks is not None:
-        tensor += family.stream_tensor_columns(stream_blocks(), config.stages)
+    if tensor and blocks is not None:
+        tensor += family.stream_tensor_columns(blocks(), config.stages)
     limit = target.tmem_columns or 0
     return tensor <= limit and resources.tensor_memory_allocated(tensor) * config.programs <= limit
 
