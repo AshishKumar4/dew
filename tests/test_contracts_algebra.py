@@ -398,6 +398,50 @@ def test_a_decayed_pair_holds_its_derivatives():
     assert gradient == 2
 
 
+def test_a_held_group_of_decayed_pairs_keeps_its_symbolic_zero_tangent():
+    """Two groups of decayed pairs at once (`scan._portable_pairs`, bound by its meaning), the first's left
+    factor moving and the second wholly held with zero pairs: the second's tangent stays a symbolic zero
+    (`derivatives.held_tangent`), so a square root of its zero pairs adds nothing to the derivative, which
+    is the first pair's own, 1, forward and reverse, where an instantiated zero met the root's infinite
+    slope as NaN."""
+    ones, decay = jnp.ones((1, 1), jnp.float32), jnp.ones((1, 1, 1), jnp.float32)
+
+    def total(x):
+        moving, held = scan._portable_pairs((x, ones, decay, None), (jnp.zeros_like(ones), ones, decay, None))
+        return jnp.sum(moving + jnp.sqrt(held))
+
+    _, tangent = jax.jvp(total, (ones,), (ones,))
+    assert float(tangent) == 1.0
+    assert float(jax.grad(total)(ones)[0, 0]) == 1.0
+
+
+def test_a_bound_meanings_output_its_directions_never_reach_keeps_its_symbolic_zero():
+    """A meaning of two outputs bound by `derivatives.bind`, its second through a custom rule that drops its
+    tangent (zeros of its own): that output's tangent is a symbolic zero, read from the tangent's own program
+    (`derivatives.held_tangent`), so a square root of its zero value adds nothing and the derivative is the
+    first output's, `2 x dx`, where an instantiated zero met the root's infinite slope as NaN."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    @jax.custom_jvp
+    def dropped(x):
+        return x * 0.0
+
+    dropped.defjvp(lambda primals, tangents: (dropped(*primals), jnp.zeros_like(primals[0])))
+
+    def meaning(x):
+        return x * x, dropped(x)
+
+    bound = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=meaning), Realization(meaning))
+
+    def total(x):
+        square, zero = bound(x)
+        return jnp.sum(square + jnp.sqrt(zero))
+
+    x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
+    _, tangent = jax.jvp(total, (x,), (dx,))
+    assert float(tangent) == float(jnp.sum(2 * x * dx))
+
+
 def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
     """A surrogate assembled over a generated module whose table lacks a declared case, or holds one no
     longer declared, is refused (a stale module), never run by one lookup as if current."""

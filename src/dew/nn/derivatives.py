@@ -226,14 +226,42 @@ def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *
     where a bias's own tangent was 1: rows 8757, 6740). With none live, `output`'s symbolic zeros in its
     dtypes (`zero_from_primal`): an instantiated zero met the next infinite factor past the rule (a held
     group of `dew.algebra.scan._portable_pairs`, its pairs zero, through a `sqrt`: 0 * (0.5 / 0), NaN; train
-    1484's K-F2). `jvp` is the derivative it takes (an unintercepted one, `_cache.unintercepted`, where its
-    caller's interceptions must not reach the meaning)."""
+    1484's K-F2). Where some are live, an output of several the directions do not reach keeps its symbolic
+    zero beside the others' tangents, as a rule taking each output's tangent apart did (a held group of
+    several the meaning computes at once): the tangent traced once, as JAX's own rules state it, and each of
+    its outputs no direction reaches through it (`_reached`: one a rule drops, a `stop_gradient`'s, an
+    instantiated zero) a symbolic zero. `jvp` is the derivative it takes (an unintercepted one,
+    `_cache.unintercepted`, where its caller's interceptions must not reach the meaning)."""
     from jax.custom_derivatives import zero_from_primal
 
+    zeros = zero_from_primal(output, symbolic_zeros=True)
     if not any(live):
-        return zero_from_primal(output, symbolic_zeros=True)
+        return zeros
     perturbed, fill = programs.holes(operands, live)
-    return jvp(lambda *values: fn(*fill(values)), tuple(perturbed), tuple(moving))[1]
+
+    def at(*values):
+        return fn(*fill(values))
+
+    if len(jax.tree.leaves(output)) < 2:
+        return jvp(at, tuple(perturbed), tuple(moving))[1]
+    given = (tuple(perturbed), tuple(moving))
+    closed, shape = jax.make_jaxpr(lambda primals, directions: jvp(at, primals, directions)[1],
+                                   return_shape=True)(*given)
+    flat = jax_core.jaxpr_as_fun(closed)(*jax.tree.leaves(given))
+    structure = jax.tree.structure(shape)
+    reached = _reached(closed.jaxpr, len(jax.tree.leaves(moving)))
+    return structure.unflatten([each if reaches else zero for each, reaches, zero
+                                in zip(flat, reached, structure.flatten_up_to(zeros), strict=True)])
+
+
+def _reached(jaxpr: jax_core.Jaxpr, directions: int) -> list[bool]:
+    """Whether each output of a tangent's `jaxpr` reads one of its last `directions` inputs (its
+    directions) through its equations, each equation reached where any of its operands is."""
+    seen = set(jaxpr.invars[len(jaxpr.invars) - directions:])
+    for equation in jaxpr.eqns:
+        if any(programs.computed(atom) and atom in seen for atom in equation.invars):
+            seen.update(equation.outvars)
+    return [programs.computed(atom) and atom in seen for atom in jaxpr.outvars]
 
 
 def portable_formed[Value](portable: Callable[..., Value], /) -> Callable[..., Value]:
