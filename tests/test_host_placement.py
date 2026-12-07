@@ -375,3 +375,59 @@ def test_synthetic_banks_keep_namespace_values_across_bank_sizes(kind):
     separate = source.place(one, layout=DEVICE)
     identical(unpack(separate, one.bank_sites(variables), source.shapes()),
               unpack(resident, sites, source.shapes()))
+
+
+@pytest.mark.parametrize("mode", ["plain", "holding", "scaled"])
+def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_branch(mode):
+    """A causal decoder's step of four microbatches an update, its Adam state on the host, compiled ahead for
+    one compile-only H100, plain, held back two updates at a time (`optax.MultiSteps`, taken whole or not on
+    its new state finite) or under a dynamic loss scale (its committed state's first leaf not finite read):
+    every move of the moments between host and device (XLA's copy-start) is inside the branch of the
+    conditional that commits, none in the program a microbatch that commits nothing runs (row 15785:
+    every microstep fetched and stored the whole optimizer state)."""
+    import collections
+    from typing import Any
+
+    from test_compile_ahead import gpus
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.lm import LMObjective
+    from dew.telemetry import hlo
+    from dew.training import MeshSpec
+    from dew.training.ahead import compile_ahead
+
+    seq, rows, vocab = 256, 8, 4096
+    model = CausalTransformer(vocab_size=vocab, emb_features=256, num_heads=4, mlp_features=1024,
+                              num_layers=2, max_seq_len=seq)
+    optimizer = (optax.MultiSteps(optax.adam(1e-3), 2).gradient_transformation() if mode == "holding"
+                 else optax.adam(1e-3))
+    trainer = Trainer(LMObjective(model, seq_len=seq), optimizer, key=jax.random.key(0), split=4,
+                      mesh=MeshSpec().build(gpus("sm90", 1)),
+                      advanced=TrainerAdvanced(layout=HOST, dynamic_scale=mode == "scaled"))
+    compile_ahead(trainer, {"text": (np.arange(rows * (seq + 1)).reshape(rows, seq + 1) * 7 % vocab
+                                     ).astype(np.int32)})
+    module: Any = hlo.module_proto(trainer.executable.runtime_executable().hlo_modules()[0])
+    # A predicated conditional calls its true branch first.
+    committing = {instruction.called_computation_ids[0] for computation in module.computations
+                  for instruction in computation.instructions if instruction.opcode == "conditional"}
+    moved = collections.Counter(computation.id for computation in module.computations
+                                for instruction in computation.instructions
+                                if instruction.opcode == "copy-start")
+    assert moved and set(moved) <= committing, (moved, committing)
+
+
+def test_a_held_back_update_with_an_infinite_injected_bound_on_the_host_trains_as_on_the_device():
+    """An optimizer held back two updates at a time (`optax.MultiSteps`) behind a clip whose injected bound
+    is infinite, a legal control value (`checked` reads past it), its state on the host: its updates are
+    taken, not rejected as not finite, and it trains the resident run's model exactly (review of row
+    15785: the host fields' finiteness read raw rejected every attempt)."""
+    import math
+
+    def optimizer():
+        return optax.MultiSteps(optax.chain(optax.inject_hyperparams(optax.clip)(max_delta=math.inf),
+                                            optax.adam(0.1)), 2).gradient_transformation()
+
+    on_host, on_device = (trained(layout, 0, 4, optimizer=optimizer()) for layout in (HOST, DEVICE))
+    # Four steps, every second applying the update held back.
+    assert int(on_host.updates) == int(on_device.updates) == 2, (on_host.updates, on_device.updates)
+    assert identical(on_host.variables, on_device.variables)
