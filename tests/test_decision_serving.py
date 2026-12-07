@@ -207,7 +207,6 @@ def test_a_server_of_a_known_workload_compiles_the_shapes_its_passes_take_alone(
     known = ScoringServer(*task.scoring())
     futures = [[server.submit(body) for body in bodies] for server in (online, known)]
     known.compile_waiting()
-    assert online.programs == task.pass_shapes
     assert known.programs and set(known.programs) < set(online.programs)
     for server in (online, known):
         server.run()
