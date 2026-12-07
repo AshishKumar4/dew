@@ -942,7 +942,10 @@ def test_a_training_step_rounding_its_gradients_stochastically_traces_each_later
     `stochastic_rounding` stream, `Quantization.bwd_stochastic_rounding`) draws its rounding in every pass,
     its later passes traced apart (`looping._Passes.fixed`), where one program's call would draw from no
     stream: a trace of the step calls the block's first layer once a pass, and the step's gradients are the
-    same at one rounding key and other at another."""
+    same at one rounding key and other at another. A step rounding its head's gradients alone, its block
+    drawing dropout, keeps the block's scan, whose split of the step's key a saved run's exact resume draws
+    its masks by (row 15682): a trace calls the block's first layer twice, its first pass and the scan's
+    body (row 15800's review: the policy's rounding anywhere traced the passes apart, drawing other masks)."""
     pytest.importorskip("qwix")
     from dew.objectives.base import training_rngs
     from dew.quantization import Quantization
@@ -950,19 +953,25 @@ def test_a_training_step_rounding_its_gradients_stochastically_traces_each_later
     model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3)), dtype="float32")
     ids = jax.random.randint(jax.random.key(3), (2, 8), 0, VOCAB)
     tree = nn.unbox(model.init(jax.random.key(0), ids))
-    quantized = Quantization(patterns=(".*_proj",), bwd_qtype="int8",
-                             bwd_stochastic_rounding="uniform").apply(model)
 
-    def gradients(key):
+    def rounding(patterns: tuple[str, ...]) -> Quantization:
+        return Quantization(patterns=patterns, bwd_qtype="int8", bwd_stochastic_rounding="uniform")
+
+    def gradients(quantized, tree, key):
         def loss(tree):
             return jnp.sum(jnp.square(quantized.apply(tree, ids, train=True, rngs=training_rngs(key))))
         return jax.grad(loss)(tree)
-    assert _first_layer_traces(gradients, jax.random.key(1)) == model.loop.steps
-    stepped = jax.jit(gradients)
+    rounded = functools.partial(gradients, rounding((".*_proj",)).apply(model), tree)
+    assert _first_layer_traces(rounded, jax.random.key(1)) == model.loop.steps
+    stepped = jax.jit(rounded)
     first, again, other = (jax.tree.leaves(stepped(jax.random.key(seed))) for seed in (1, 1, 2))
     for one, two in zip(first, again, strict=True):
         np.testing.assert_array_equal(one, two)
     assert any(not np.array_equal(one, two) for one, two in zip(first, other, strict=True))
+    dropped = tiny(num_layers=4, loop=model.loop, dtype="float32", attention_dropout_rate=0.1)
+    head = functools.partial(gradients, rounding(("lm_head",)).apply(dropped),
+                             nn.unbox(dropped.init(jax.random.key(0), ids)))
+    assert _first_layer_traces(head, jax.random.key(1)) == 2
 
 
 def test_a_training_step_drawing_dropout_masks_keeps_its_passes_under_the_scan():
