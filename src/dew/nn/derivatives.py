@@ -256,7 +256,12 @@ def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *
 
 def _reached(jaxpr: jax_core.Jaxpr, directions: int) -> list[bool]:
     """Whether each output of a tangent's `jaxpr` reads one of its last `directions` inputs (its
-    directions) through its equations, each equation reached where any of its operands is."""
+    directions) through its equations, each equation reached where any of its operands is: every output,
+    where the program anywhere holds a value no array is (a Ref a rule writes a direction into and later
+    reads back by its binder, a token), which values alone do not carry."""
+    if any(programs.computed(atom) and not isinstance(atom.aval, jax.core.ShapedArray)
+           for equation in programs.equations(jaxpr) for atom in (*equation.invars, *equation.outvars)):
+        return [True] * len(jaxpr.outvars)
     seen = set(jaxpr.invars[len(jaxpr.invars) - directions:])
     for equation in jaxpr.eqns:
         if any(programs.computed(atom) and atom in seen for atom in equation.invars):
@@ -511,10 +516,11 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     if realization.pulled is not None:
         if fixed or statement.meaning is None:
             raise ValueError(f"{statement.contract}: a stated reverse binds a meaning of its operands alone")
-        # Its spans undeclared, as a launch's rule's own are: no reader takes its forward or its reverse for
-        # the meaning.
+        # Its spans its kind's classification alone, as a launch's rule's own are: no reader takes its
+        # forward, which returns its saved values beside its value, or its reverse for the meaning or an
+        # operation the kind names (`Protected.computes`).
         return _stated(statement.meaning, realization,
-                       dataclasses.replace(kind, declared=None) if isinstance(kind, Protected) else kind)
+                       type(kind)() if isinstance(kind, (Protected, KernelGlue)) else kind)
     scheduled = realization.schedule or (lambda *tangents: tangents)
     if isinstance(law, StraightThrough):
         return contracted("test_a_surrogate_holds_every_order")(surrogate(
@@ -577,7 +583,9 @@ def _stated[Value](meaning: Callable[..., Value], realization: Realization, kind
     """`realization`'s value with its own first-order reverse (`Realization.pulled`, reading what its
     `forward` saves, `pulled(saved, operands, cotangent, live)` the cotangents of the `live` leaves), its
     forward mode and every order above the first `meaning`'s, its spans `kind`, through
-    `generation.linear_tangent` without a launch's barriers (`bind`'s, a stated reverse)."""
+    `generation.linear_tangent` without a launch's barriers (`bind`'s, a stated reverse). Where no
+    derivative is taken its value is the realization's own (`primal`), its forward's saving only a
+    derivative's."""
     from dew.nn.kernels.generation import linear_tangent
 
     def saving_nothing(*operands):
@@ -586,7 +594,8 @@ def _stated[Value](meaning: Callable[..., Value], realization: Realization, kind
     forward = saving_nothing if realization.forward is None else realization.forward
     return contracted("test_a_stated_reverse_holds_every_order")(linear_tangent(
         forward, realization.pulled, meaning, kind=kind, live_cotangents=True,
-        zero_cotangents=realization.zero_cotangents))
+        zero_cotangents=realization.zero_cotangents,
+        primal=None if realization.forward is None else realization.value))
 
 
 def _placed(static: Sequence, operands: Sequence, fixed: Sequence[int]) -> list:

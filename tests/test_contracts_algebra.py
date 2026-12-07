@@ -444,6 +444,34 @@ def test_a_bound_meanings_output_its_directions_never_reach_keeps_its_symbolic_z
     assert float(tangent) == float(jnp.sum(2 * x * dx))
 
 
+def test_a_bound_meanings_tangent_through_a_ref_keeps_every_output():
+    """A meaning of two outputs bound by `derivatives.bind`, its second through a custom rule that writes
+    its direction into a Ref and reads it back frozen: that output's tangent is the direction, kept
+    (`derivatives._reached` holds every output of a tangent program holding a Ref), never a symbolic zero
+    a walk over the values alone would read it as."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    @jax.custom_jvp
+    def carried(x):
+        return x
+
+    @carried.defjvp
+    def _(primals, tangents):
+        (x,), (dx,) = primals, tangents
+        held = jax.new_ref(jnp.zeros_like(dx))
+        held[...] = dx
+        return x, jax.freeze(held)
+
+    def meaning(x):
+        return x * 1.0, carried(x)
+
+    bound = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=meaning), Realization(meaning))
+    x, dx = jnp.asarray([1.5, -2.0], jnp.float32), jnp.asarray([0.25, 1.0], jnp.float32)
+    _, (first, second) = jax.jvp(bound, (x,), (dx,))
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(dx))
+    np.testing.assert_array_equal(np.asarray(second), np.asarray(dx))
+
+
 def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
     """A surrogate assembled over a generated module whose table lacks a declared case, or holds one no
     longer declared, is refused (a stale module), never run by one lookup as if current."""

@@ -335,6 +335,42 @@ def test_a_stated_reverse_holds_every_order(edge):
                     plain_fn=cube)
 
 
+def test_a_stated_reverse_runs_its_value_undifferentiated_and_names_no_operation():
+    """A stated reverse (`Realization.pulled`, `derivatives.bind`) whose realization's kind names an
+    operation (`Protected.computes`): undifferentiated it runs its own value, never its forward, which
+    saves for a derivative alone; and every span it binds, its value's, its forward's and its pullback's,
+    holds its kind's classification alone, so no reader takes a forward returning its saved values beside
+    its value for the operation."""
+    from dew.nn import programs
+    from dew.nn.derivative_kinds import Protected, marked_call_p
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    ran = []
+
+    def square(x):
+        ran.append("value")
+        return x * x
+
+    def forward(x):
+        ran.append("forward")
+        return x * x, (x,)
+
+    def pulled(saved, operands, cotangent, live):
+        del operands
+        (x,) = saved
+        return (2.0 * x * cotangent,) if live else ()
+
+    bound = bind(Statement("test_a_stated_reverse_holds_every_order", meaning=lambda x: x * x),
+                 Realization(square, kind=Protected(computes=square), pulled=pulled, forward=forward))
+    x = jnp.asarray([1.5, -2.0], jnp.float32)
+    jax.make_jaxpr(bound)(x)
+    assert ran == ["value"], ran
+    for program in (jax.make_jaxpr(bound)(x), jax.make_jaxpr(jax.grad(lambda x: bound(x).sum()))(x)):
+        kinds = [equation.params["kind"] for equation in programs.equations(program.jaxpr)
+                 if equation.primitive is marked_call_p]
+        assert kinds and all(kind == Protected() for kind in kinds), kinds
+
+
 @pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])
 def test_a_bound_meaning_of_a_pair_differentiates_its_moving_leaf_alone(jitted):
     """`dew.nn.derivatives.bind` of a meaning whose one operand is a pair, one leaf of it frozen (an argument
