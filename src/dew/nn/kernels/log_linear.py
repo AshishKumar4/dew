@@ -33,6 +33,7 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import SymbolicZero
 
 from dew.algebra import scan
@@ -42,6 +43,7 @@ from dew.nn.derivatives import contracted, declared_tangent
 from dew.nn.kernels import generation, recurrence, selection
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.precision import at_least_fp32
+from dew.nn.residuals import Residual
 
 WITHIN = 64
 """The blocks of a document's positions whose pairs one masked attention forms (`_within`), levels zero to
@@ -200,8 +202,11 @@ def _levels_above(query, key, value, g, weights, *, within):
         # cheap: kept, each level's fp32 decayed memories and their masks, a whole fp32 memory a right-half
         # chunk (128 MB at log-linear-mamba2's 64 heads over 4,096 tokens), were most of a GH200 training
         # peak of 3,048 MB against fla's 623 (REC-m7-fusions-gh200-1d27e188, REC-m7-loglinear-prof-gh200).
-        held, held_nan = jax.checkpoint(_held_memory, static_argnums=(5,))(
-            memory, poisoned, before, emptied, prefix_spent, value.dtype)
+        # The values each level's read hands its backward, its held memory, its readers and their read, named
+        # (`Residual.LOG_LINEAR_LEVELS`), so a remat rung keeps or recomputes them by the name and a plan
+        # prices them: kept, a level's are a right half's whole of every chunk.
+        held, held_nan = checkpoint_name(jax.checkpoint(_held_memory, static_argnums=(5,))(
+            memory, poisoned, before, emptied, prefix_spent, value.dtype), Residual.LOG_LINEAR_LEVELS)
         weight = halves(weights[..., level])[:, :, :, 1]
         nan_query, infinite_query, zero_query = (halves(x)[:, :, :, 1][:, :, :, :, None] for x in query_facts)
         reader_nan = (nan_query | jnp.isnan(weight) | (infinite_query & (weight == 0))
@@ -214,8 +219,8 @@ def _levels_above(query, key, value, g, weights, *, within):
         readers = (given * jnp.where(blocked, 0.0, weight)[..., None]).astype(query.dtype)
         unread = (blocked[..., None]
                   | ((prefix_spent[..., None] | local_spent)[..., None] & jnp.isinf(readers)))
-        readers = jnp.where(unread, 0.0, readers)
-        read = _read(readers, held)
+        readers = checkpoint_name(jnp.where(unread, 0.0, readers), Residual.LOG_LINEAR_LEVELS)
+        read = checkpoint_name(_read(readers, held), Residual.LOG_LINEAR_LEVELS)
         keyed = (nan_keyed | (inf_keyed & ~prefix_spent)) & ~emptied[..., 0, 0]
         # A NaN decay within the chunk before the reader, the reader's or the held memory's NaN-ness.
         read_nan = reader_nan[..., None] | held_nan[..., None, :] | jnp.isnan(local)[..., None]

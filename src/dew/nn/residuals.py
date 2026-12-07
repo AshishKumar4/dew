@@ -32,8 +32,11 @@ class Residual(enum.StrEnum):
     (`dew.nn.memory.CARRY`), `memory_chunk` the values a chunk of its scan
     computes for its backward (each token's inner gradients and steps), which a
     rung recomputing it has the chunk recompute from its carry. `gated_product` is the rounded activation
-    between gate/up and down; only a rung naming it retains it. A remat policy picks from these; a
-    name off the list is a typo that would otherwise recompute silently."""
+    between gate/up and down; only a rung naming it retains it. `log_linear_levels` is log-linear
+    attention's reads of its levels above a block, each level's held memory, its readers and their read
+    (`dew.nn.kernels.log_linear._levels_above`), a right half's whole of every chunk a level, which a rung
+    that saves names and not it recomputes with its block. A remat policy picks from these; a name off the
+    list is a typo that would otherwise recompute silently."""
 
     Q_PROJ = 'q_proj'
     K_PROJ = 'k_proj'
@@ -55,6 +58,7 @@ class Residual(enum.StrEnum):
     UP_PROJ = 'up_proj'
     GATED_PRODUCT = 'gated_product'
     DOWN_PROJ = 'down_proj'
+    LOG_LINEAR_LEVELS = 'log_linear_levels'
 
 
 QKV_RESIDUALS = (Residual.Q_PROJ, Residual.K_PROJ, Residual.V_PROJ, Residual.KV_PROJ)
