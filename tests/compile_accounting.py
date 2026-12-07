@@ -137,6 +137,16 @@ class CompileAccounting:
         hits, misses, unstorable = (stored.get(k, 0) for k in ("hit", "miss", "unstorable"))
         result.update(derivation_hits=hits, derivation_misses=misses, derivation_unstorable=unstorable)
         print(f"derivation store: {hits} hits, {misses} misses, {unstorable} unstorable", flush=True)
+        # The exact extractions' solves by their verdicts' outcome (`dew.algebra.records.verdicts`): a warm
+        # store's reuse apart from a cold solve, a refused verdict's and an unkeyable one's.
+        algebra_records = sys.modules.get("dew.algebra.records")
+        verdicts = algebra_records.verdicts() if algebra_records is not None else {}
+        held, solved, refused, unkeyable = (verdicts.get(outcome, 0)
+                                            for outcome in ("held", "solved", "refused", "unkeyable"))
+        result.update(oracle_held=held, oracle_solved=solved, oracle_refused=refused,
+                      oracle_unkeyable=unkeyable)
+        print(f"oracle verdicts: {held} held, {solved} solved, {refused} refused, {unkeyable} unkeyable",
+              flush=True)
         writer = sys.modules.get("compile_evidence")
         result.update(optional_compile_writes_queued=writer.WRITES.queued if writer else 0,
                       optional_compile_writes_skipped=writer.WRITES.skipped if writer else 0)
