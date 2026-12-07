@@ -6,9 +6,11 @@ consumer's passing of steps it reads none of (`passed`), and a step's slots of t
 `WholeSlots`; `Beside` its once streams' beside them). The families and walks that compose them are
 `mosaic`'s."""
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 import jax
@@ -29,6 +31,37 @@ Ref = state_types.AbstractRef | state_types.TransformedRef
 
 CLUSTER = "cluster"
 """The axis a launch's cluster of programs runs along (`Family.kernel`'s `cluster`)."""
+
+
+_UNREAD: contextvars.ContextVar[bool] = contextvars.ContextVar("unread", default=False)
+"""Whether the ring loads being built fill slots no thread still reads (`unread`): their copies take no
+warpgroup barrier before each (`Ring.copy`)."""
+
+
+@contextlib.contextmanager
+def unread() -> Iterator[None]:
+    """The ring loads built within it fill slots no thread still reads, so their copies skip the warpgroup
+    barrier Pallas's warpgroup semantics put before each (its auto barrier, one BAR.SYNC over the issuing
+    warpgroup's four warps a copy, so every thread's reads of the destination are done). A refill waits for
+    its slot's release (`Ring.free`), at which every thread of every consumer arrives once its own reads are
+    done (a warpgroup's mbarrier arrivals a thread each, under Mosaic GPU's lane lowering, each a release):
+    a loading consumer's refills (`fed.Feed.refilled`) and a producer warpgroup's loads (`produced`), which
+    reads no slot, and whose first fills follow its scope's entry, which every warpgroup meets (a collective
+    `run_scoped`). A loading consumer's first fills keep it (`fed.Feed.primed`): its rings' scope may reuse
+    memory its own threads were reading."""
+    token = _UNREAD.set(True)
+    try:
+        yield
+    finally:
+        _UNREAD.reset(token)
+
+
+def produced(body: Callable[[], None]) -> Callable[[], None]:
+    """`body`, a producer warpgroup's role, its ring loads built `unread`."""
+    def run() -> None:
+        with unread():
+            body()
+    return run
 
 
 class Pieces(tuple):
@@ -547,15 +580,16 @@ class Ring:
             for index, tile in enumerate(view.tiles):
                 pl.when(view.which == index)(functools.partial(self.copy, slot, tile))
             return
+        unsynced = _UNREAD.get()
         if not isinstance(view, Pieces):
             plgpu.copy_gmem_to_smem(view, self.smem.at[slot], self.full.at[slot],
-                                    collective_axes=self.multicast)
+                                    collective_axes=self.multicast, unsafe_no_auto_barrier=unsynced)
             return
         rows = self.block[0] // len(view)
         for index, piece in enumerate(view):
             for source, destination in self.parts(slot, index * rows, piece):
                 plgpu.copy_gmem_to_smem(source, destination, self.full.at[slot],
-                                        collective_axes=self.multicast)
+                                        collective_axes=self.multicast, unsafe_no_auto_barrier=unsynced)
 
     def parts(self, slot, start: int, piece) -> list[tuple]:
         """A piece's copies into `slot`'s rows from `start` (`load`), each a source and its destination, as

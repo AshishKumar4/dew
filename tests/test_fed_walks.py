@@ -4,14 +4,17 @@ rows, their sums meeting before one store; interpreted, lowered for their GPUs, 
 gate (tests/test_gpu_gemm.py)."""
 
 import functools
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import INTERPRETS
+from jax._src import config as jax_config
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
+from kernel_compile import lowered_for
 from reference_error import ahead_arm
 
 from dew.nn.kernels.templates import across, bundles, swizzling
@@ -114,6 +117,33 @@ def _fed_operands():
 def _fed_expected(p, x):
     product = np.asarray(p, np.float32) @ np.asarray(x, np.float32)
     return product, 2 * product
+
+
+def test_a_fed_walks_refills_lower_no_warpgroup_barrier_before_their_copies():
+    """A walk whose loading consumer refills each slot once every consumer has given it back
+    (`fed.Feed.refilled`) lowers its refills' TMA copies with no warpgroup barrier before them: the slot's
+    release, an arrival of every thread of every consumer once its reads are done, already orders each read
+    of it before the copy. Its first fills keep theirs (`Feed.primed`). Lowered for an H100: of the walk's
+    loads, in the order the walk issues them, two rings' `STAGES` first fills each carry the barrier, then
+    each ring's one refill none."""
+    from jax.experimental.mosaic.gpu import dialect_lowering
+
+    asked = dialect_lowering._auto_barrier_for
+    barriered = []
+
+    def recorded(ctx, op):
+        taken = asked(ctx, op)
+        if op.name == "mosaic_gpu.async_load":
+            barriered.append(taken)
+        return taken
+
+    p, x = (jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in _fed_operands())
+    # Lowered afresh, not read back from the lowering cache another process kept.
+    with (mock.patch.object(dialect_lowering, "_auto_barrier_for", recorded),
+          jax_config.jax_pallas_lowering_cache_dir(None)):
+        lowered_for(functools.partial(_fed_products, interpret=False), (p, x), "sm90")
+    # In the walk's order: its first fills, the rings' `STAGES` steps each, then its refills.
+    assert barriered == [True] * 2 * STAGES + [False] * 2, barriered
 
 
 @INTERPRETS
