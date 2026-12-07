@@ -292,10 +292,11 @@ def test_a_launchs_native_shared_verdict_is_reused_but_a_changed_kernel_is_not(t
     assert cold and not any(stored for _, stored, _ in cold), cold
     assert warm and all(stored for _, stored, _ in warm), warm
     scaled = tree / "dew" / "nn" / "kernels" / "templates" / "attention.py"
-    source = scaled.read_text()
-    assert "return width ** -0.5 if scale is None else scale" in source
-    scaled.write_text(source.replace("return width ** -0.5 if scale is None else scale",
-                                     "return 0.5 * width ** -0.5 if scale is None else scale"))
+    scaled.write_text(
+        scaled.read_text()
+        + "\n_witness_logit_scale = logit_scale\n"
+        + "def logit_scale(width: int, scale: float | None) -> float:\n"
+        + "    return 0.5 * _witness_logit_scale(width, scale)\n")
     changed = run()
     assert changed and not any(stored for _, stored, _ in changed), changed
 
