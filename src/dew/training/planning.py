@@ -26,6 +26,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
+import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
@@ -64,6 +65,7 @@ from dew.state import TrainState, apart, together
 from dew.telemetry.compiles import Ledger
 from dew.telemetry.instrumentation import compiled_memory, weight_gathers
 from dew.telemetry.profile import Profiler, active_profile
+from dew.training import keeping
 from dew.training.ahead import handed
 from dew.training.distributed import batch_divisor
 from dew.training.interval import latest
@@ -200,6 +202,11 @@ class Candidate:
     """The bytes its step's arguments take of each of this process's devices as XLA counts them (its
     prepared state's trees and its batch, placed), which a search before the state is placed reads its
     compile's limit by (`FitSearch.limited`)."""
+    traced: jcore.Jaxpr | None = None
+    """Its step's own traced program, the last trace, whose names a jump prices keeping beside its place's
+    saves (`FitSearch.kept`, `keeping.named_saves`), read only by a jump."""
+    share: float = 1.0
+    """The share of a microbatch's rows a device holds, its batch's leading leaf as placed."""
 
     @property
     def lowered(self) -> jax.stages.Lowered:
@@ -1944,6 +1951,25 @@ class FitSearch[LossT, EffectsT]:
             self.moved(at, candidates[jump.first], jump.freed, jump.short)
         return split
 
+    def kept(self, place: Rung, candidate: Candidate | None, room: int,
+             ratio: float) -> list[tuple[str, int]]:
+        """What `place`, a remat that saves by a list of names, keeps beside its saves within `room` (what
+        its quote clears the shortfall by, a device's bytes): each name its step's forward marks values by
+        (`keeping.named_saves` of the step its quote priced, `ratio` of its rows at the place's) that the
+        place recomputes, chosen within `room` (`keeping.chosen`), as every process reads them (`gather`:
+        those every one keeps), in one order every process installs (sorted), each process's bytes its own
+        to charge. Its compile is the judge, one compile with the place's own (row 15751: a jump priced its
+        place to clear a step's miss with room to spare and kept none of the norm, gate and attention values
+        its backward then made again). Empty where the place saves by no list, or the step's trace names
+        nothing more it can price."""
+        kept = keeping.saved(place.modules)
+        named = {} if kept is None or candidate is None or candidate.traced is None else keeping.named_saves(
+            candidate.traced, jax.tree.leaves(candidate.micro)[0].shape[0], candidate.share)
+        taken = keeping.chosen([(name, int(held * ratio), made) for name, (held, made) in named.items()
+                                if name not in (kept or ()) and held > 0], room)
+        common = set.intersection(*(set(each) for each in self.gather([name for name, _ in taken])))
+        return sorted((name, held) for name, held in taken if name in common)
+
     def gathered_copy(self, candidate: Candidate) -> int | None:
         """The bytes a device of this process holds more where the step reads its looped decoder's block
         gathered once (`planned_gathering`: one reduce-scatter of its gradient a layer where each pass
@@ -2341,8 +2367,16 @@ class FitSearch[LossT, EffectsT]:
         if all(self.gather(copy is not None and frees - short >= copy)):
             jump, frees = dataclasses.replace(jump, loop_gathered=True), frees - (copy or 0)
             self.at(jump)
+        # What the place keeps beside its saves within what its quote clears the shortfall by (`kept`), the
+        # same one compile: no keep is asked apart from it.
+        kept = self.kept(jump, candidate, frees - short, priced_at / candidates[index])
+        if kept:
+            jump = dataclasses.replace(jump, modules=keeping.saving(jump.modules, [name for name, _ in kept]))
+            frees -= sum(held for _, held in kept)
+            self.at(jump)
         self.jump = {"jumped": jump not in self.asked, "rung": self.current(), "split": candidates[index],
-                     "priced_at": priced_at, "short": short, "freed": frees, **missed}
+                     "priced_at": priced_at, "short": short, "freed": frees,
+                     **({"kept": dict(kept)} if kept else {}), **missed}
         self.at(start)
         if jump in self.asked:
             self.jump["why"] = "asked already"

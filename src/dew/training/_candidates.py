@@ -397,6 +397,14 @@ def _arguments(candidate: Candidate, rows: Batch, mesh: Mesh | AbstractMesh | No
     return {device: placed_bytes(arguments, device=device, memory="device") for device in jax.local_devices()}
 
 
+def _rows_share(given: Batch) -> float:
+    """The share of a microbatch's rows a device holds, its batch's leading leaf as placed (`given`)."""
+    leaf = next(iter(jax.tree.leaves(given)), None)
+    if leaf is None or not leaf.shape or getattr(leaf, "sharding", None) is None:
+        return 1.0
+    return leaf.sharding.shard_shape(leaf.shape)[0] / leaf.shape[0]
+
+
 def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,
                                 schedule: Schedule, placement, replicated, split: int, narrow: bool, *,
                                 mesh: Mesh | AbstractMesh | None = None,
@@ -445,19 +453,30 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         products.append(product)
         return traced
 
+    # The step's own traced program, the last traced: where a derivative rule's forward makes the
+    # residuals it names, which its loss's forward alone never makes (`keeping.named_saves`, read off
+    # it by a jump alone).
+    programs: list[jcore.Jaxpr] = []
+
+    def kept_trace(*arguments):
+        made = jitted.trace(*arguments)
+        programs[:] = [made.jaxpr.jaxpr]
+        return made
+
     lower = Routed(functools.partial(
-        lambda *arguments: noted(lambda: jitted.trace(*arguments).lower(lowering_platforms=platforms)),
+        lambda *arguments: noted(lambda: kept_trace(*arguments).lower(lowering_platforms=platforms)),
         *apart(prepared), given, part))
     tuned = settings.tune_kernels and platforms is None
     if tuned:
         lowered, kernels = tuning.tune(lower, measure=True), lower.report()
     else:
         # The tuner is off: each launch takes its derived config, nothing settled or read.
-        made, found = routed(lambda: noted(lambda: jitted.trace(*apart(prepared), given, part)))
+        made, found = routed(lambda: noted(lambda: kept_trace(*apart(prepared), given, part)))
         lowered = made.lower(lowering_platforms=platforms)
         kernels = kernel_report(found, lowered)
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held, built, lowered, kernels,
-                          joined=max(joined, default=0), head_product=products[-1] if products else None)
+                          joined=max(joined, default=0), head_product=products[-1] if products else None,
+                          traced=programs[-1] if programs else None, share=_rows_share(given))
     return dataclasses.replace(candidate, sampled=_sampled(stepping, candidate, batch, placement, replicated,
                                                            split, platforms))
 
