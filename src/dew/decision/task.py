@@ -1203,17 +1203,26 @@ class Decide(SavedRunTask, InItsForm):
             raise ValueError("a request's images go in a layout of one row")
         return rows[0], media
 
-    def _seen_pass(self, rows: Sequence[tuple[Encoded, Images]], variables: Variables | None = None, *,
+    def _seen_pass(self, rows: Sequence[tuple[Encoded, Images]], variables: Variables | None = None,
+                   counted: "PassTokens | None" = None, *,
                    confidence_exit: ConfidenceExit | None = None) -> list[RowScores]:
         """Each row's scores (`RowScores`) from one pass over rows that hold images, alike as
-        `Images.joined` takes them (`seen_together`), under `confidence_exit` where given."""
+        `Images.joined` takes them (`seen_together`), under `confidence_exit` where given. A server's pass
+        counts its tokens in `counted` (`PassTokens`), at the shape it collates (a row a window, as long as
+        its longest row), and the windows each later pass of a stopping loop ran, as a text pass does."""
         assert self.processor is not None, "a row of images was laid out with the processor"
         encoded = [row for row, _ in rows]
         inputs = DecisionInputs.collate(encoded, self.specials.pad, context_length=self.context_length,
                                         attention=self.layout.attention)
         held = self.variables if variables is None else variables
-        scores, exits, _ = self._forward(held, inputs, media=Images.joined(self.processor, rows),
-                                         confidence_exit=confidence_exit)
+        scores, exits, widths = self._forward(held, inputs, media=Images.joined(self.processor, rows),
+                                              confidence_exit=confidence_exit)
+        if counted is not None:
+            shape = PassShape(length=inputs.tokens.shape[1], rows=len(encoded),
+                              questions=inputs.questions.shape[-1], options=inputs.options.shape[-1])
+            counted.add(shape, len(encoded), encoded)
+            if widths is not None:
+                counted.looped(shape, np.asarray(widths))
         scores, exits = np.asarray(scores), None if exits is None else np.asarray(exits)
         return [RowScores(scores[index, :len(row.questions)],
                           None if exits is None else exits[index, :len(row.questions)])
@@ -1988,7 +1997,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
             return self.decide._pass([row.encoded for row in rows], variables, counted=self.passes,
                                      confidence_exit=self.confidence_exit)
         return self.decide._seen_pass([(row.encoded, row.media) for row in rows if row.media is not None],
-                                      variables, confidence_exit=self.confidence_exit)
+                                      variables, counted=self.passes, confidence_exit=self.confidence_exit)
 
     def compile(self, variables: Variables) -> tuple[PassShape, ...]:
         # The text passes' programs (`Decide.pass_shapes`); a pass of images compiles on its first.
