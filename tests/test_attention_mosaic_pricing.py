@@ -194,11 +194,13 @@ def test_a_pinned_ring_of_one_slot_on_an_asynchronous_launch_is_refused(arch):
     it weighs (a B200's keys first), is refused as one shared stage is: the next load would wait on a release
     behind it, and the launch hang. So are a ring below one slot and a fused config's dK/dV stages, which its
     one ring ignores."""
+    from test_attention_placed import KEYS_TILES
+
     from dew.nn.kernels.templates.attention_mosaic_program import bundle_of
 
-    tokens = 4096
-    q = jax.ShapeDtypeStruct((1, tokens, 16, 128), jnp.bfloat16)
-    k = jax.ShapeDtypeStruct((1, tokens, 4, 128), jnp.bfloat16)
+    tokens, width = 4096, 128 if arch == "sm90" else 64
+    q = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
     residuals = jax.eval_shape(lambda: _residuals(q.shape))
     with generation.assumed(arch):
         target = generation.gpu_target()
@@ -206,7 +208,9 @@ def test_a_pinned_ring_of_one_slot_on_an_asynchronous_launch_is_refused(arch):
         op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
                                                    natural=attention_mosaic.NATURAL, accurate=False)
         ba = op.bind(*args, interpret=False)
-        candidates = op.candidates(ba, target)
+        # A B200's placed keys-first dK/dV launch (`KEYS_TILES`), which its derivation leaves for the fused.
+        placed = (KEYS_TILES["two launches"], KEYS_TILES["fused"]) if arch == "sm100" else ()
+        candidates = [*op.candidates(ba, target), *placed]
         families = {config: bundle_of(config.dkv, jnp.bfloat16, target=target) for config in candidates}
         two = [config for config, family in families.items() if not config.fused and config.stages > 1 and (
             not family.operands_in_registers or family.in_flight or family.places_on_role)]
