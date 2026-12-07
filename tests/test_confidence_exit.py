@@ -19,6 +19,7 @@ from model_support import TINY_DECODER, attending, model_draw
 from reference_error import as_given, assert_as_exact, dew_path
 from test_decision_packing import LABELS, PACKED, SEVERITY, SPECIALS, TEAM, TOKENIZER, URGENT
 
+from dew.batch import unboxed
 from dew.decision import (
     Calibration,
     Choice,
@@ -273,7 +274,8 @@ def test_a_served_confidence_exit_answers_a_joint_schema_read_as_its_context():
     warms and answers each request: at its first pass under a threshold every answer meets, at its last
     under one none does (row 15822: the stop was bound before the context's pass, which its head pools the
     spans from, and refused, the server's warm-up raising)."""
-    looped, _ = _tasks("context", _variables("context", 0))
+    # Its weights as they enter Dew (`dew.batch.unboxed`), as a server holds them.
+    looped, _ = _tasks("context", unboxed(_variables("context", 0)))
     bodies = [{"state": state, "questions": {name: question.wire() for name, question in questions.items()}}
               for state, questions in _requests(4)]
     for threshold, passes in ((1e-6, 1), (1.0, STEPS)):
