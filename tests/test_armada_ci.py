@@ -238,6 +238,48 @@ def test_a_task_reuses_a_green_row_only_on_the_cpu_class_and_inputs_it_ran_on(ci
     assert run("GenuineIntel-6-143") == 12
 
 
+def test_a_failed_exact_green_seal_travels_in_the_result_and_is_not_a_cache_hit(
+        ci, tmp_path, monkeypatch, cache_worker, capsys):
+    file = "tests/test_late_seal.py"
+    written(tmp_path, {"test_late_seal.py": "def test_real():\n    assert True\n"})
+    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
+    config = json.loads((ROOT / ".armada.json").read_bytes())
+    config["task"]["cpu"] = {"vendor": "GenuineIntel", "family": 6, "model": 143}
+    Path(".armada.json").write_text(json.dumps(config))
+    monkeypatch.setenv(ci.READ_TOKEN, "token")
+    commit(tmp_path, "ordinary row before lost seal")
+    ci.run_keys.head_commit.cache_clear()
+    monkeypatch.setenv("DEW_PUBLISH_RESULT_POINTERS", "1")
+    cache_worker[2].refusing.add("-green/")
+    ci.task("3.12", [file], "", out, 120)
+    row, = json.loads(out.read_text())["rows"]
+    request = row["result_pointer"]
+    assert row["exitCode"] == 0 and request["record"]["key"] == request["green"]
+    common = ci.shared("3.12")
+    assert ci.recorded(ci.record_key("3.12", row["name"], request["class"], common), "token")
+    assert ci.reused("3.12", file, "", common) is None
+    # Even an exact seal at this key must be from the current epoch before the planner can keep it.
+    monkeypatch.delenv("DEW_PUBLISH_RESULT_POINTERS")
+    cache_worker[2].refusing.clear()
+    key = ci.green_key("3.12", row["name"], request["class"], request["green"])
+    store = ci.records.store("token")
+    record = {**request["record"], "row": {k: v for k, v in row.items() if k != "result_pointer"}}
+    store.put(key, json.dumps({**record, "epoch": "revoked"}).encode())
+    assert not ci.reusable("3.12", [(file, "")], common, {})
+    store.put(key, json.dumps(record).encode())
+    assert ci.reusable("3.12", [(file, "")], common, {})
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["ci.py", "plan", "--target=300", f"--timings={tmp_path / 'none.json'}"])
+    assert ci.main() == 0
+    assert json.loads(capsys.readouterr().out)["result_pointer_outbox"] == 1
+    # Reused rows also attach their durable outbox pointer when pointer publication is active.
+    monkeypatch.setenv("DEW_PUBLISH_RESULT_POINTERS", "1")
+    ci.task("3.12", [file], "", out, 120)
+    reused_row, = json.loads(out.read_text())["rows"]
+    assert reused_row["cached"] == request["green"]
+    assert reused_row["result_pointer"] == {"class": request["class"], "green": request["green"]}
+
+
 def test_a_direct_main_reuses_the_prior_graded_lineage_hidden_by_a_lane(
         ci, tmp_path, monkeypatch, cache_worker):
     name = "tests/test_lineage.py"
@@ -250,12 +292,19 @@ def test_a_direct_main_reuses_the_prior_graded_lineage_hidden_by_a_lane(
     written(tmp_path, {"test_lineage.py": source})
     out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
     base = commit(tmp_path, "prior main")
+    monkeypatch.setenv("DEW_PUBLISH_RESULT_POINTERS", "1")
     # Each real fleet task starts a fresh interpreter on its own checkout.
     ci.run_keys.head_commit.cache_clear()
     ci.task("3.12", [name], "", out, 120)
     place = ci.row("3.12", name, "")
-    pointer = ci.recorded(ci.main_key(base, "3.12", place, ci.run_keys.device_class()), "token")
-    assert pointer is not None, json.loads(out.read_text())
+    row, = json.loads(out.read_text())["rows"]
+    request = row["result_pointer"]
+    main_key = ci.main_key(base, "3.12", place, request["class"])
+    assert ci.recorded(main_key, "token") is None  # the worker only sealed its result row
+    green = ci.recorded(ci.green_key("3.12", place, request["class"], request["green"]), "token")
+    assert green["row"]["exitCode"] == 0 and "result_pointer" not in green["row"]
+    pointer = {"key": request["green"]}
+    ci.records.store("token").put(main_key, json.dumps(pointer).encode())
     (tmp_path / name).write_text(source.replace("fixtures/main", "fixtures/lane"))
     commit(tmp_path, "lane reads different inputs")
     ci.run_keys.head_commit.cache_clear()

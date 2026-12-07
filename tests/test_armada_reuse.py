@@ -108,6 +108,28 @@ def test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_e
     assert [len((tmp_path / f"runs-{name}").read_text()) for name in ("a", "b", "c")] == [1, 1, 2]
 
 
+def test_an_inactive_cpu_class_listed_first_never_masks_the_active_class_miss_cause(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """When .armada.json or CLASSES lists an inactive CPU class ahead of the serving class, an edited file's
+    miss still reports the active class's changed input rather than the inactive class's missing shared epoch."""
+    assert ci.CLASSES[0] == "GenuineIntel-6-106"
+    verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker,
+                                  "AuthenticAMD-25-17", "GenuineIntel-6-143")
+    armada_task(ci, monkeypatch, verdict)
+    (tmp_path / "tests/test_c.py").write_text((tmp_path / "tests/test_c.py").read_text() + "\nCHANGED = 1\n")
+    common = ci.shared("3.12")
+    missed: dict[str, int] = {}
+    changed: dict[str, float] = {}
+    impact: dict = {}
+    kept = ci.reusable("3.12", [("tests/test_a.py", ""), ("tests/test_b.py", ""), ("tests/test_c.py", "")],
+                       common, missed, changed, impact=impact)
+    assert sorted(kept) == [("tests/test_a.py", ""), ("tests/test_b.py", "")]
+    assert missed == {ci.records.MISSED["inputs"]: 1}
+    assert impact["missed_by_file"] == {"tests/test_c.py": 1}
+    assert any(part.startswith("tests/test_c.py") for part in changed)
+    assert "shared: unrecorded" not in changed
+
+
 SCRIPT = str(ROOT / "tools/armada/ci.py")
 
 
