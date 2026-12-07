@@ -55,8 +55,8 @@ def narrowed[**Given, Made](fn: Callable[Given, Made]) -> Callable[Given, Made]:
     return run
 
 
-def wide_pullback(fn: Callable[..., list], primals: Sequence, cotangents: Sequence) -> list:
-    """The cotangents of `primals` under `fn` (a list of arrays of them) at its outputs' `cotangents`: JAX's
+def wide_pullback(fn: Callable, primals: Sequence, cotangent) -> list:
+    """The cotangents of `primals` under `fn` (a tree of arrays of them) at its outputs' `cotangent`: JAX's
     reverse program of `fn` (`jax.vjp`), its forward run as typed and its residuals the ones it keeps, each
     in its own dtype (every coefficient the forward's own value, each rounding the forward states taken),
     every sum of its cotangents' routes (a row gathered twice, a value two products read) summed in float32
@@ -69,13 +69,15 @@ def wide_pullback(fn: Callable[..., list], primals: Sequence, cotangents: Sequen
     policy, their routes rounded as the program states them: an equation the widening does not enter (a
     loop's, a custom VJP's backward (`custom_lin`) or a custom rule's primal, a custom batching rule:
     `_typed_bound`) and a collective (`COLLECTIVES`: a psum across devices among them), a typed boundary whose
-    operands, communication and rounding stay its program's, a local sum its value reaches upcasting it. An
-    output no reverse pass reached (its cotangent None) pulls back zeros of its type, the output's own as
-    this vjp traced it (its sharding and manual axes)."""
+    operands, communication and rounding stay its program's, a local sum its value reaches upcasting it.
+    `cotangent` is read by the tree of `fn`'s outputs as this vjp traced them (`flatten_up_to`): an array
+    output's entry its cotangent, or None where no reverse pass reached it, which pulls back zeros of the
+    output's own type (its sharding and manual axes); a structural None output holds none (row 15871)."""
     outputs, pull = jax.vjp(fn, *primals)
-    arrived = [jnp.zeros_like(output) if cotangent is None else cotangent
-               for cotangent, output in zip(cotangents, outputs, strict=True)]
-    closed = jax.make_jaxpr(pull)(arrived)
+    flat, structure = jax.tree.flatten(outputs)
+    arrived = [jnp.zeros_like(output) if each is None else each
+               for each, output in zip(structure.flatten_up_to(cotangent), flat, strict=True)]
+    closed = jax.make_jaxpr(pull)(structure.unflatten(arrived))
     pulled = _widened(closed.jaxpr, closed.consts, arrived, [True] * len(arrived),
                       [False] * len(closed.jaxpr.outvars), {})
     return [cotangent.astype(primal.dtype) for cotangent, primal in zip(pulled, primals, strict=True)]
