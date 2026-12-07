@@ -187,23 +187,53 @@ def layout_digest(ends: Sequence[int]) -> str:
     return hashlib.sha256(json.dumps(ends, separators=(",", ":")).encode()).hexdigest()
 
 
-def partition(nodes: Sequence[str], seconds: Mapping[str, float], bound: float) -> list[tuple[str, float]]:
-    """Disjoint nonempty ranges over one complete collected process. A single over-bound node is indivisible."""
-    if not nodes:
+def partition(
+    nodes: Sequence[str],
+    seconds: Mapping[str, float] | None,
+    bound: float | None,
+    *,
+    wanted: AbstractSet[str] | None = None,
+) -> list[tuple[str, float]]:
+    """Disjoint nonempty hashed ranges over one complete collected process.
+
+    With `wanted` set, covers only `wanted` members of `nodes` while keeping the full collection's digest so
+    `members_of` validates every cut. A single over-bound node is indivisible; `bound=None` groups each
+    contiguous run without splitting by cost.
+    """
+    if not nodes or (wanted is not None and not wanted):
         return []
     ordered = sorted(nodes)
+    costs = seconds or {}
     stamp = hashlib.sha256(json.dumps(ordered, separators=(",", ":")).encode()).hexdigest()
-    cuts = []
-    begin, weight = 0, 0.0
+    cuts: list[tuple[int, int, float]] = []
+    begin: int | None = None
+    weight = 0.0
     for i, node in enumerate(ordered):
-        cost = seconds.get(node, PREPARE_SECONDS)
-        if i > begin and weight + cost > bound:
+        if wanted is not None and node not in wanted:
+            if begin is not None:
+                cuts.append((begin, i, weight))
+                begin, weight = None, 0.0
+            continue
+        cost = float(costs.get(node, PREPARE_SECONDS))
+        if begin is None:
+            begin, weight = i, cost
+        elif bound is not None and weight + cost > bound:
             cuts.append((begin, i, weight))
-            begin, weight = i, 0.0
-        weight += cost
-    cuts.append((begin, len(ordered), weight))
+            begin, weight = i, cost
+        else:
+            weight += cost
+    if begin is not None:
+        cuts.append((begin, len(ordered), weight))
+    if not cuts:
+        return []
     layout = layout_digest([hi for _, hi, _ in cuts])
     return [(f"p{stamp}-{layout}.{lo}.{hi}.{i}/{len(cuts)}", cost) for i, (lo, hi, cost) in enumerate(cuts, 1)]
+
+
+def cuts_for(nodes: Sequence[str], wanted: AbstractSet[str], seconds: Mapping[str, float] | None = None,
+             bound: float | None = None) -> list[str]:
+    """Disjoint nonempty hashed cuts covering only `wanted` members of `nodes`, accepted by `members_of`."""
+    return [cut for cut, _ in partition(nodes, seconds, bound, wanted=wanted)]
 
 
 def members_of(cut: str, nodes: Sequence[str]) -> list[str]:
@@ -439,6 +469,7 @@ def graded(rows: list[dict], unprepared: Mapping[str, list[dict]], before: Abstr
         # Said once: a reused row's output holds its banner (`capped_banner`) already.
         if capped and (found.get("output") or "").startswith(head := capped_banner(capped)):
             found = {**found, "output": found["output"][len(head):].lstrip("\n")}
+        new: list[dict] = []
         if not isinstance(before, str):
             # main's decision_laya prepare capped its five tests, which a run that reached them failed
             # alike at main's commit (2026-11-25): no run of main's says how they go. A baseline keeping its
@@ -479,7 +510,29 @@ def graded(rows: list[dict], unprepared: Mapping[str, list[dict]], before: Abstr
         fields = ({"unprepared_cells": sorted((cell_of(record) for record in held),
                                               key=lambda cell: tuple(field or "" for field in cell))}
                   if structured else {})
-        judged.append(as_ran({**found, "unprepared": cells, **fields, **red, **said}, stale))
+        causes: list[str] = []
+        blamed: set[str] = set()
+        complete = not capped
+        if found.get("exitCode"):
+            cause = str(found.get("kind") or "whole")
+            causes.append(cause)
+            if cause == "nodes" and found.get("failed"):
+                blamed.update(found["failed"])
+            else:
+                complete = False
+        if new:
+            causes.append("new_unprepared")
+            if structured:
+                blamed.update(record["test"] for record in new)
+            else:
+                complete = False
+        if red.get("baseline_unread"):
+            causes.append(stale)
+            complete = False
+        typed = ({"prepare_causes": sorted(set(causes)),
+                  **({"prepare_nodes": sorted(blamed)} if complete and blamed else {})}
+                 if causes else {})
+        judged.append(as_ran({**found, "unprepared": cells, **fields, **red, **said, **typed}, stale))
     return judged
 
 
