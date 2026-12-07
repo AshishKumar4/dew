@@ -41,7 +41,7 @@ from flax import linen as nn
 
 from dew import _lineage, _records
 from dew._files import write_atomically
-from dew._model_types import config_wrapper, wrapper
+from dew._model_types import WRAPPERS, config_wrapper, wrapper
 from dew.batch import Variables
 from dew.interop.config_records import NativeFields, native_fields
 from dew.interop.decoder_families import ENTRIES
@@ -633,6 +633,25 @@ _QWEN35_KEYS = ConfigLayout(
     ConfigField("language_model_only", "language_model_only", default=False,
                 value=lambda model: False))
 
+_QWEN35_ARCHITECTURES = {"qwen3_5": "Qwen3_5ForConditionalGeneration",
+                         "qwen3_5_moe": "Qwen3_5MoeForConditionalGeneration",
+                         "qwen4_exp": "Qwen4ExpForConditionalGeneration"}
+"""The architecture Dew writes each Qwen 3.5-kind wrapper as (`_qwen35_family`): which types are of that
+kind is `dew._model_types.WRAPPERS`' to say, and a type of it absent here is read and not written."""
+
+
+def _qwen35_family(family: str) -> "WrapperFamily":
+    """A Qwen 3.5-kind wrapper `family` (`Wrapper.qwen35`): Qwen 3.5's reader, and its release layout where
+    Dew writes the type (`_QWEN35_ARCHITECTURES`)."""
+    architecture = _QWEN35_ARCHITECTURES.get(family)
+    return WrapperFamily(_qwen35_wrapper, None if architecture is None else WrapperLayout(
+        architecture, _QWEN35_KEYS, tied_default=False,
+        # The merger's output width, which Qwen 3.5's vision_config states (`merger_projector`).
+        vision_keys=ConfigLayout(ConfigField("out_hidden_size", "out_hidden_size",
+                                             value=_projected("out_width"))),
+        corrections=(TextCorrection(("full_attention",), ("mrope_section",), _qwen35_mrope, _qwen35_rope),)))
+
+
 _GEMMA3_LAYOUT = WrapperLayout(
     "Gemma3ForConditionalGeneration", ConfigLayout(
         _token("image_token_index", "image_token_id", "image_token_id"),
@@ -676,15 +695,7 @@ WRAPPER_FAMILIES: Mapping[str, WrapperFamily] = {
         corrections=(TextCorrection(None, ("bidirectional_blocks",),
                                     _bidirectional({"bidirectional_blocks": True}, default="vision"),
                                     _states_vision),))),
-    **{family: WrapperFamily(_qwen35_wrapper, WrapperLayout(
-        architecture, _QWEN35_KEYS, tied_default=False,
-        # The merger's output width, which Qwen 3.5's vision_config states (`merger_projector`).
-        vision_keys=ConfigLayout(ConfigField("out_hidden_size", "out_hidden_size",
-                                             value=_projected("out_width"))),
-        corrections=(TextCorrection(("full_attention",), ("mrope_section",), _qwen35_mrope, _qwen35_rope),)))
-       for family, architecture in (("qwen3_5", "Qwen3_5ForConditionalGeneration"),
-                                    ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
-                                    ("qwen4_exp", "Qwen4ExpForConditionalGeneration"))},
+    **{family: _qwen35_family(family) for family, kind in WRAPPERS.items() if kind.qwen35},
     "gemma3n": WrapperFamily(_gemma3n_wrapper), "sensenova_loop": WrapperFamily(_sensenova_loop_wrapper),
     "muse_glimmer": WrapperFamily(_muse_glimmer_wrapper), "lfm3_vl": WrapperFamily(_lfm3_vl_wrapper),
     **dict.fromkeys(_TEXT_VLMS, WrapperFamily(_text_vlm_wrapper)),
