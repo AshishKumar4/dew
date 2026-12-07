@@ -428,28 +428,43 @@ def _elementwise(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
 
 
 def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
-    """Whether `equation` calls an entrywise function as JAX jits one it defines (`jax.nn.silu`) over values
-    of `shape` and operands following its tiles (`_follows`): a `jit` of JAX's default inlining
-    (`Inline.AUTO`, which XLA inlines where it lowers), placed as its caller is (no compute placement, XLA
-    metadata, sharding, layout, donation or compiler option of its own), of no effect or constant, every
-    equation of its body entrywise (`programs.entrywise`) over arrays alone (row 15741: the SiLU's call
-    ended its product's region where GELU's tanh form, traced inline, was its epilogue). A call kept apart
-    past lowering (`Inline.XLA_LATE`) or placed apart is its region's boundary."""
-    if equation.primitive is not jcore.primitives.jit_p or equation.effects or not _plain(equation):
+    """Whether `equation` calls an entrywise function (`_called_body`) over values of `shape` and operands
+    following its tiles (`_follows`), placed as its caller is (no compute placement or XLA metadata of its
+    own, `_plain`), of no effect, every equation of its body entrywise (`programs.entrywise`) over arrays
+    alone (row 15741: the SiLU's call ended its product's region where GELU's tanh form, traced inline, was
+    its epilogue). A call kept apart past lowering (`Inline.XLA_LATE`) or placed apart is its region's
+    boundary."""
+    body = _called_body(equation)
+    if body is None or equation.effects or not _plain(equation):
         return False
+    return (all(entrywise(inner.primitive) and not inner.effects and _plain(inner) for inner in body.eqns)
+            and all(isinstance(var.aval, ShapedArray) for var in (*body.invars, *body.outvars))
+            and all(_shape(var) == shape for var in equation.outvars)
+            and all(_follows(_shape(var), shape) for var in equation.invars))
+
+
+def _called_body(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
+    """The body of a call an epilogue may open, None for any other equation: a `jit` as JAX jits a function
+    it defines (`jax.nn.silu`), of its default inlining (`Inline.AUTO`, which XLA inlines where it lowers)
+    and no constant, sharding, layout, donation or compiler option of its own; or Dew's one logistic
+    (`forms.dews_logistic`: `activations.logistic`, its span or its declaration), whose declared derivative
+    the launch's consumer keeps as the epilogue's (`fused_gemm._declared`) while its tiles compute the
+    span's body (row 15741: Dew's sigmoid gates' logistic ended its product's region). A span of any other
+    kind is its own boundary: protection is the marker's, never its body's (docs/design/algebra.md)."""
     params = equation.params
+    if (span := forms.dews_logistic(equation)) is not None:
+        body = span.params["call_jaxpr"]
+        return None if body.constvars else body
+    if equation.primitive is not jcore.primitives.jit_p:
+        return None
     shardings = (*params["in_shardings"], *params["out_shardings"])
     layouts = (*params.get("in_layouts", ()), *params.get("out_layouts", ()))
     if (params.get("inline", jax.Inline.AUTO) is not jax.Inline.AUTO or params["jaxpr"].consts
             or any(params["donated_invars"]) or params.get("compiler_options_kvs")
             or any(sharding is not UNSPECIFIED for sharding in shardings)
             or any(layout is not None for layout in layouts)):
-        return False
-    body = params["jaxpr"].jaxpr
-    return (all(entrywise(inner.primitive) and not inner.effects and _plain(inner) for inner in body.eqns)
-            and all(isinstance(var.aval, ShapedArray) for var in (*body.invars, *body.outvars))
-            and all(_shape(var) == shape for var in equation.outvars)
-            and all(_follows(_shape(var), shape) for var in equation.invars))
+        return None
+    return params["jaxpr"].jaxpr
 
 
 def _plain(equation: jcore.JaxprEqn) -> bool:

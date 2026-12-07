@@ -266,6 +266,27 @@ def softmax_primal(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     return primal
 
 
+def dews_logistic(equation: jcore.JaxprEqn) -> jcore.JaxprEqn | None:
+    """The span of Dew's one logistic (`activations.logistic`) where `equation` is it, None for any other
+    equation: the span itself, of the kind the binder binds the logistic in (`activations.LOGISTIC_KIND`,
+    `derivatives.bound_kind`), or its declaration, a declared derivative whose primal is that single span
+    and whose rule is no barrier, the call written in its place differentiating it alike
+    (`precision.logistic_and_slope`). A span of any other kind, another protected one among them, is its
+    own boundary (docs/design/algebra.md: protection is the marker's)."""
+    from dew.nn.activations import LOGISTIC_KIND
+    from dew.nn.derivative_kinds import marked_call_p
+
+    span = equation
+    if equation.primitive is jcore.primitives.custom_jvp_call_p:
+        primal = equation.params["call_jaxpr"].jaxpr
+        if len(primal.eqns) != 1 or list(primal.outvars) != list(primal.eqns[0].outvars):
+            return None
+        (span,) = primal.eqns
+    if span.primitive is not marked_call_p or span.params["kind"] != LOGISTIC_KIND:
+        return None
+    return span
+
+
 _JAX_NN_SOURCE = inspect.getsourcefile(jax.nn.softmax) or ""
 """The file `jax.nn.softmax` is defined in (`jax._src.nn.functions`), which its custom JVP's primal is traced
 from (`softmax_primal`)."""
