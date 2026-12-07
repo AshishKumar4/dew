@@ -362,9 +362,6 @@ id, where it judged two cells or more (`stopped`): the next plan draws the site 
 and a cell stopped past it to its own look alone (`site_entries`; test_attention_mosaic's hook site drew
 its 12 cells to 640 for one, the rest deciding at 64, 5,217 of a train's 34,241 draw-seconds)."""
 
-CELL_ID = re.compile(r"[\w+.-]+")
-"""A cell's parameter id a map task can draw alone: one `invocation.SITE` reads in its split."""
-
 
 def rate(python: str, name: str, test: str, spans: Sequence[tuple[int, int]], measured: Mapping[str, float],
          timings: Mapping[str, float], *, weighed: bool) -> "Cost | None":
@@ -488,7 +485,7 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
             stop = stops.get((name, test), Stop(0))
             # A site whose cells stopped apart draws whole to their lowest look (`cell_entries`).
             cells = (stop.cells if len(stop.cells) > 1 and "[" not in test
-                     and all(CELL_ID.fullmatch(cell) for cell in stop.cells) else {})
+                     and all(ci.invocation.CELL_ID.fullmatch(cell) for cell in stop.cells) else {})
             stopped = min(cells.values()) if cells else stop.look
             spans = ci.costs.cut_draws(mark, rates, target, pace, ceiling, stopped)
             maps = []

@@ -84,7 +84,11 @@ per_task=P)` on a test whose work is N units of its own, split the same way (a w
 either as armada's map and judge (ci.py's `site_entries`): map tasks of P units each over the units its
 stages or its work take, and one judge."""
 
-SITE = re.compile(r"(?P<test>(?:\w+\.)*test\w*(?:\[[\w+.-]+\])?)"
+CELL_ID = re.compile(r"[\w+.-]+")
+"""A test's parameter id as a site's group spells it (`SITE`), and a cell a map task can draw alone
+(planning.py's `site_entries`): word characters, `+`, `.` and `-`."""
+
+SITE = re.compile(rf"(?P<test>(?:\w+\.)*test\w*(?:\[{CELL_ID.pattern}\])?)"
                   r"(?:\.draws-(?P<start>\d+)-(?P<stop>\d+)|(?P<inline>\.inline))?")
 """A check-1 site's group in its rows' names (ci.py's `row`), which its tasks' split carries: its test's name
 in its file (ci.py's `sites`), with its parameter's id where the mark is a `pytest.param`'s (`test[id]`, an id
