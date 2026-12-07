@@ -246,7 +246,19 @@ def members_of(cut: str, nodes: Sequence[str]) -> list[str]:
     return ordered[int(low):int(high)]
 
 
-PREPARE_MARKS = "gpu and not network and not check1_shards and not shards"
+PREPARE_EXCLUDED = ("network", "check1_shards", "shards", "compiles_at_run")
+"""Marks excluded from dry-prepare planning and split validation (row 15485)."""
+
+PREPARE_MARKS = " and ".join(["gpu", *(f"not {mark}" for mark in PREPARE_EXCLUDED)])
+
+
+def is_prepare_item(item, *, users: bool) -> bool:
+    """Single dry-prepare membership predicate shared by planning and split validation (row 15485)."""
+    return (
+        bool(item.get_closest_marker("gpu"))
+        and bool(item.get_closest_marker("users_process")) == users
+        and not any(item.get_closest_marker(mark) for mark in PREPARE_EXCLUDED)
+    )
 
 
 def collected_plan(ci, python: str, timings: dict, stamped: dict):

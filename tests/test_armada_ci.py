@@ -708,3 +708,46 @@ def test_dry_prepare_cuts_for_and_typed_causes_attribute_without_unrelated_nodes
     assert unread["kind"] == ci.grading.STALE
     assert unread["prepare_causes"] == [ci.grading.STALE] and "prepare_nodes" not in unread
 
+
+def test_dry_prepare_excludes_compiles_at_run_across_planning_and_split(ci, tmp_path):
+    """Dry-prepare planning and split validation share one membership rule that excludes `compiles_at_run`
+    nodes, so files whose only GPU tests compile at run plan zero prepare tasks (row 15485)."""
+    mixed = "tests/test_prepare_mixed.py"
+    at_run_only = "tests/test_prepare_at_run_only.py"
+    written(tmp_path, {
+        "test_prepare_mixed.py": (
+            "import pytest\n"
+            "@pytest.mark.gpu\n"
+            "@pytest.mark.parametrize('i', range(2))\n"
+            "def test_lane(i):\n    open('ran', 'a').write(f'lane{i}\\n')\n"
+            "@pytest.mark.gpu\n"
+            "@pytest.mark.users_process\n"
+            "def test_users():\n    open('ran', 'a').write('users\\n')\n"
+            "@pytest.mark.gpu\n"
+            "@pytest.mark.compiles_at_run(reason='runtime only')\n"
+            "def test_at_run():\n    raise AssertionError('no prepare work')\n"
+        ),
+        "test_prepare_at_run_only.py": (
+            "import pytest\n"
+            "@pytest.mark.gpu\n"
+            "@pytest.mark.compiles_at_run(reason='runtime only')\n"
+            "def test_only_at_run():\n    pass\n"
+        ),
+    })
+    interpreter(tmp_path, "3.12")
+    entries = ci.prepares.entries(ci, "3.12", {}, 750, "off", {})
+    planned_files = {ci.parsed_row(row)[1] for e in entries for row in e["rows"]}
+    assert planned_files == {mixed}
+    selected = ci.collection.selected("3.12", ci.prepares.PREPARE_MARKS,
+                                      [mixed, at_run_only], tolerant=True).nodes
+    assert at_run_only not in selected
+    assert len(selected[mixed]["lane"]) == 2 and selected[mixed]["users"] == [f"{mixed}::test_users"]
+    env = {**os.environ, "DEW_SPLIT_EVENLY": "1", "PYTHONPATH": str(Path(ci.prepares.__file__).parent)}
+    for _, group, _ in ci.prepares.planned(selected, {}, "3.12", "@", 750):
+        cut, process = group.split("@")
+        cmd = [".venv-3.12/bin/python", "-m", "pytest", "-q", "-p", "split", f"--ci-group={cut}", mixed]
+        users = "1" if process.endswith("-users") else ""
+        subprocess.run(cmd, env={**env, "DEW_TEST_USERS_ARITHMETIC": users}, check=True)
+    assert sorted((tmp_path / "ran").read_text().splitlines()) == ["lane0", "lane1", "users"]
+
+
