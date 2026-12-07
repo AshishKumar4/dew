@@ -853,8 +853,9 @@ def test_a_decision_adapter_over_a_looped_backbone_trains_its_factors_and_leaves
     """A decision run training a LoRA adapter over a fresh looped backbone (an implicit loop, its θ drawn
     fresh) holds its backbone's base weights frozen apart (`FROZEN`): a training step leaves every base weight
     as the checkpoint holds it and moves the adapter's factors; and so does a run started from that run
-    (`--pretrained <run>`, naming no adapter of its own), its backbone looped as the run's (row 15718: the
-    backbone's base sat under `params`, and a run started from it moved it)."""
+    (`--pretrained <run>`, naming no adapter of its own), its backbone looped as the run's or its loop removed
+    (REMOVED) (row 15718: the backbone's base sat under `params`, and a run started from it moved it)."""
+    from dew.config import REMOVED
     from dew.nn.backbones.decoder_stack import Loop
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
@@ -882,10 +883,12 @@ def test_a_decision_adapter_over_a_looped_backbone_trains_its_factors_and_leaves
         assert factors and all(np.any(leaf != drawn[each]) for each, leaf in factors.items()), sorted(factors)
         return state
     stepped(first, "adapted", trainer={"checkpoint_final": True})
-    later = DecisionRunConfig.cli(["--pretrained", str(tmp_path / "runs" / "adapted"), "--source.step",
-                                   "latest"], default=dataclasses.replace(first, loop=None, lora=None))
-    assert later.prepare().objective.model.backbone.loop == first.loop
-    stepped(later, "from_adapted")
+    for loop in (None, REMOVED):
+        later = DecisionRunConfig.cli(["--pretrained", str(tmp_path / "runs" / "adapted"), "--source.step",
+                                       "latest"], default=dataclasses.replace(first, loop=loop, lora=None))
+        backbone = later.prepare().objective.model.backbone
+        assert backbone.loop == (first.loop if loop is None else None)
+        stepped(later, f"from_adapted_{loop}")
 
 
 def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its_loop_and_refuses_its_export(
