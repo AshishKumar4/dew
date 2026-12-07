@@ -1034,8 +1034,10 @@ def test_a_differentiated_calls_residuals_are_what_a_policy_saving_their_name_ke
     name = Residual.ATTENTION_KEPT
     saving = jax.checkpoint(attended, policy=jax.checkpoint_policies.save_only_these_names(name))
     replaying = jax.checkpoint(attended, policy=jax.checkpoint_policies.nothing_saveable)
+    # Besides its operands and constants, what it saves: each named where the call's rule returns it, so
+    # reported as that call's output.
     held = [aval.shape for aval, source in saved_residuals(saving, query, key, value)
-            if isinstance(aval, ShapedArray) and str(name) in source]
+            if isinstance(aval, ShapedArray) and not source.startswith(("from the argument", "from a constant"))]
     shapes = {(rows, tokens, heads, width), (rows, heads, tokens, width), (rows, heads, tokens)}
     assert set(held) == shapes, held
 
