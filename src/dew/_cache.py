@@ -528,6 +528,12 @@ REPLICAS_APART = _context(default_value=())
 set every replica holds alike within each such replica, so a program traced for one mesh's links is never
 run for another's."""
 
+REMATTED = _context(None)
+"""The retained residual names of an enclosing block checkpoint (`dew.nn.backbones.decoder_block`'s
+`_rematted`) as a tuple, or None outside block replay, keyed on as `GATHERED` is: attention routing reads
+it as it traces, so a trace cached under one replay or retention state is never replayed under another
+(row 15878)."""
+
 KERNEL_SEEN = _context(None)
 """The collection a lowering records its kernel launches into as it traces them
 (`dew.nn.kernels.tuning.seen`): JAX keys its trace caches on its identity, so a

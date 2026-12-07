@@ -127,6 +127,10 @@ recurrence's kernels."""
 RETAINED: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("explicitly_retained", default=())
 """Names a checkpoint rung explicitly saves or offloads, including values a fused route may not write."""
 
+REMATTED = _cache.REMATTED
+"""The retained names of an enclosing block checkpoint (`DecoderBlock._rematted`) as a tuple, or None
+outside block replay (`dew._cache.REMATTED`, which JAX keys traces on)."""
+
 
 def recurrence_output(x):
     """A recurrence's output `x` under both names a remat policy reads it by: `Residual.SCAN`, the
@@ -154,12 +158,14 @@ def recomputed_levels() -> bool:
 
 
 @contextlib.contextmanager
-def recomputing(names: tuple[str, ...] | None, *, retained: tuple[str, ...] = ()):
-    """Install a rung's recomputed and retained names; None restores a trace with no rung."""
+def recomputing(names: tuple[str, ...] | None, *, retained: tuple[str, ...] = (), rematted: bool = False):
+    """Install a rung's recomputed and retained names and whether an enclosing block checkpoint replays
+    the forward (`rematted`); None restores a trace with no rung."""
     token = RECOMPUTED.set(names)
     saved = RETAINED.set(retained)
     try:
-        yield
+        with REMATTED(new_value=tuple(retained) if rematted else None):
+            yield
     finally:
         RETAINED.reset(saved)
         RECOMPUTED.reset(token)
