@@ -232,10 +232,10 @@ def test_derived_category_matches_derived_launch_form_without_retaining_operands
 
 @pytest.mark.parametrize(("heads", "kv_heads"), [(8, 2), (16, 4)])
 def test_each_backward_launch_prices_its_warps_and_takes_the_stages_its_residency_wants(heads, kv_heads):
-    """On an A100 at width 256, `MosaicBackward.price_config` passes each launch's warps to
-    `cost.launch_seconds` so the multiprocessor's measured `issue_interval` and `resident_issue_share`
-    enter its latency bound, ranking one-stage dQ (two resident programs) plus two-stage dK/dV ahead of
-    two-stage dQ and deriving `stages=1, dkv_stages=2` at both 8/2 and 16/4 heads."""
+    """On an A100 at width 256, `MosaicBackward.price_config` derives the coalesced fused launch ahead of
+    two-launch candidates while still pricing each two-launch's warps through `cost.launch_seconds` so
+    one-stage dQ (two resident programs) plus two-stage dK/dV ranks ahead of two-stage dQ and one-stage
+    dK/dV at both 8/2 and 16/4 heads."""
     tokens, width = 8192, 256
     q = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((1, tokens, kv_heads, width), jnp.bfloat16)
@@ -247,14 +247,16 @@ def test_each_backward_launch_prices_its_warps_and_takes_the_stages_its_residenc
                                                    natural=attention_mosaic.NATURAL, accurate=False)
         ba = op.bind(*args, interpret=False)
         derived = op.derived(ba, target)
-        assert derived is not None and not derived.fused, derived
-        assert (derived.stages, derived.dkv_stages) == (1, 2), derived
+        assert derived is not None and derived.fused, derived
         facts = attention_mosaic._priced(target)
-        s12 = op.price_config(ba, derived, facts)
-        s22 = op.price_config(ba, dataclasses.replace(derived, stages=2, dkv_stages=None), facts)
-        s11 = op.price_config(ba, dataclasses.replace(derived, stages=1, dkv_stages=None), facts)
-        assert s12 is not None and s22 is not None and s11 is not None
-        assert s12[1] < s22[1] < s11[1], (s12, s22, s11)
+        fused = op.price_config(ba, derived, facts)
+        two = next(c for c in op.candidates(ba, target)
+                   if not c.fused and (c.stages, c.dkv_stages) == (1, 2))
+        s12 = op.price_config(ba, two, facts)
+        s22 = op.price_config(ba, dataclasses.replace(two, stages=2, dkv_stages=None), facts)
+        s11 = op.price_config(ba, dataclasses.replace(two, stages=1, dkv_stages=None), facts)
+        assert fused is not None and s12 is not None and s22 is not None and s11 is not None
+        assert fused[1] < s12[1] < s22[1] < s11[1], (fused, s12, s22, s11)
 
 
 def test_split_queries_dkv_budgets_post_walk_sum_scope_as_sibling_maximum():
