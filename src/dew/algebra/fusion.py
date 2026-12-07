@@ -435,14 +435,7 @@ def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     equation of its body entrywise (`programs.entrywise`) over arrays alone (row 15741: the SiLU's call
     ended its product's region where GELU's tanh form, traced inline, was its epilogue). A call kept apart
     past lowering (`Inline.XLA_LATE`) or placed apart is its region's boundary."""
-    from dew.algebra.terms import equation_configs
-
-    if equation.primitive is not jcore.primitives.jit_p or equation.effects:
-        return False
-    # Placed as its caller is: no compute placement (a stream or host annotation JAX wraps the call in) and
-    # no XLA metadata of its own, read from the configs the equation was traced under.
-    if (equation_configs(equation.ctx)["compute_on_context_manager"] is not None
-            or equation.ctx.xla_metadata):
+    if equation.primitive is not jcore.primitives.jit_p or equation.effects or not _plain(equation):
         return False
     params = equation.params
     shardings = (*params["in_shardings"], *params["out_shardings"])
@@ -453,10 +446,22 @@ def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
             or any(layout is not None for layout in layouts)):
         return False
     body = params["jaxpr"].jaxpr
-    return (all(entrywise(inner.primitive) and not inner.effects for inner in body.eqns)
+    return (all(entrywise(inner.primitive) and not inner.effects and _plain(inner) for inner in body.eqns)
             and all(isinstance(var.aval, ShapedArray) for var in (*body.invars, *body.outvars))
             and all(_shape(var) == shape for var in equation.outvars)
             and all(_follows(_shape(var), shape) for var in equation.invars))
+
+
+def _plain(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` was traced placed as its caller is: no compute placement (a stream or host
+    annotation JAX wraps it in) and no XLA metadata of its own (`set_xla_metadata`: a no-contraction
+    directive), read from the configs it was traced under (`terms.equation_configs`). A fused consumer binds
+    an opened call's equations without their contexts (`fused_gemm._evaluated`), so a call joins an epilogue
+    only where it and every equation within it is plain."""
+    from dew.algebra.terms import equation_configs
+
+    return (equation_configs(equation.ctx)["compute_on_context_manager"] is None
+            and not equation.ctx.xla_metadata)
 
 
 def _named_value(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:

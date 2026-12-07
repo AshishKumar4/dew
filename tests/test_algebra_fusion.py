@@ -823,16 +823,23 @@ def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too():
     assert fewer(grouped_matmul="xla")[2] == []
 
 
-@pytest.mark.parametrize("activation", ["silu", "gelu", "kept apart"])
+@pytest.mark.parametrize("activation", ["silu", "gelu", "kept apart", "uncontracted"])
 def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
     """A product's activation before its convert on an H100 whose template the call names: `jax.nn.silu`
     (a call JAX jits as it defines it, of entrywise equations alone) and GELU's tanh form (traced inline) are
     each the launch's epilogue (`fusion._entrywise_called`, row 15741: the SiLU's call ended its product's
-    region); the same SiLU in a call kept apart past lowering (`jax.Inline.XLA_LATE`) is the region's
-    boundary, the product a launch of its own and the call after it."""
+    region); the same SiLU in a call kept apart past lowering (`jax.Inline.XLA_LATE`), or with a
+    no-contraction directive on its equations inside the call (`set_xla_metadata`), which a fused consumer
+    would drop, is the region's boundary, the product a launch of its own and the call after it."""
+    from jax.experimental.xla_metadata import set_xla_metadata
+
+    def uncontracted(value):
+        with set_xla_metadata(xla_no_contract=True):
+            return value * jax.nn.sigmoid(value)
+
     sigmoid_times = jax.jit(lambda value: value * jax.nn.sigmoid(value), inline=jax.Inline.XLA_LATE)
     applied = {"silu": jax.nn.silu, "gelu": lambda value: jax.nn.gelu(value, approximate=True),
-               "kept apart": sigmoid_times}[activation]
+               "kept apart": sigmoid_times, "uncontracted": jax.jit(uncontracted)}[activation]
 
     def activated(x, w):
         product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
@@ -842,7 +849,7 @@ def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
         jax.jit(algebra.rewritten(activated, kernels=True)).trace(x, w)
     fused = any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found)
-    assert fused == (activation != "kept apart"), [(route.choice, route.kernel) for route in found]
+    assert fused == (activation in ("silu", "gelu")), [(route.choice, route.kernel) for route in found]
 
 
 def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
