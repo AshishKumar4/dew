@@ -1278,11 +1278,10 @@ def _verified(hf_config: Mapping[str, object], source: ModelSource,
                                f"({type(error).__name__}: {error})") from error
         registered = _registered(source, config)
         # A type transformers ships runs its twin in the process every such probe shares, as fresh as a new
-        # one (`_twin_reset`); a source's remote code and a type a module or script registers runs its own,
-        # whose build may register with transformers' auto classes and attach what no reset undoes.
-        shipped = registered is not None and all(kind.__module__.split(".")[0] == "transformers"
-                                                 for kind in registered)
-        with reused("tier2-twin", _twin_reset) if shipped else Isolated() as twin:
+        # one (`_twin_reset`), built by transformers' own mapping, registering nothing there; a source's
+        # remote code and a type a module or script registers runs its own, which registers it.
+        shipped = _shipped(model_type, registered)
+        with reused("tier2-twin", _twin_reset, _TWIN_READS) if shipped else Isolated() as twin:
             probed = _Source(reference, twin)
             try:
                 weights = {key: value.detach().cpu().numpy() for key, value in reference.state_dict().items()}
@@ -1291,13 +1290,36 @@ def _verified(hf_config: Mapping[str, object], source: ModelSource,
                     twin.call(multiprocessing.spawn.prepare, prepared_script())
                 # The config as it serializes, without the implementations a build resolved onto it (its
                 # experts', its attention's), which the twin's process resolves for itself.
-                twin.call(_twin_built, source, type(config), config.to_dict(), weights, registered)
+                twin.call(_twin_built, source, type(config), config.to_dict(), weights,
+                          None if shipped else registered)
                 probed.logits(probe_ids(_VOCAB))
             except Exception as error:
                 raise _unavailable(model_type, f"{name} does not run its shrunken config "
                                    f"({type(error).__name__}: {error})") from error
             return _candidates(model_type, name, reasons, sized, probed, fields,
                                assembled=conventions is CONVENTIONS)
+
+
+_TWIN_READS = ("OMP_", "MKL_", "OPENBLAS_", "KMP_", "GOMP_", "TORCH", "PYTORCH_", "ATEN_", "TRANSFORMERS_",
+               "PYTHON")
+"""The environment variables a twin's process reads as it starts that its results depend on: its math
+libraries' and torch's threads and settings, transformers' and Python's own (`dew._isolated.reused`); a
+test's cache directories, which the twin of a shipped type never reads, are not among them."""
+
+
+def _shipped(model_type: str, registered: tuple[type, object] | None) -> bool:
+    """Whether `registered` (`_registered`) is the config class and causal LM transformers' own mapping holds
+    for `model_type`: each named there for the type (`CONFIG_MAPPING_NAMES`,
+    `MODEL_FOR_CAUSAL_LM_MAPPING_NAMES`) and defined in transformers, not a class a module or script
+    registered at runtime under a shipped name."""
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+    from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
+
+    if registered is None:
+        return False
+    names = (CONFIG_MAPPING_NAMES.get(model_type), MODEL_FOR_CAUSAL_LM_MAPPING_NAMES.get(model_type))
+    return all(getattr(kind, "__name__", None) == named and kind.__module__.split(".")[0] == "transformers"
+               for kind, named in zip(registered, names, strict=True))
 
 
 def _registered(source: ModelSource, config: PretrainedConfig) -> tuple[type, object] | None:

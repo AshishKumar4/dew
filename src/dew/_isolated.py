@@ -18,6 +18,7 @@ import os
 import pickle
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from multiprocessing.connection import Connection
@@ -72,40 +73,57 @@ class Isolated:
         return value
 
 
-_REUSED: dict[tuple[str, int], Isolated] = {}
-"""The processes `reused` keeps, by their name and the process that started each."""
+_IDLE: dict[tuple, Isolated] = {}
+"""The processes `reused` keeps between uses, each by its name, the process that started it and what it was
+started under (`_launched`); a process in use is held by its use alone."""
+
+_LEASES = threading.Lock()
+"""Held while a use takes a process from `_IDLE` or gives one back."""
+
+
+def _launched(name: str, reads: tuple[str, ...]) -> tuple:
+    """What a process `reused` starts under `name` reads as it starts, which a use reads it under again: this
+    process (a forked child starts its own), its `sys.path` and working directory, and each environment
+    variable it inherits whose name begins with one of `reads`."""
+    environment = tuple(sorted((key, value) for key, value in os.environ.items() if key.startswith(reads)))
+    return (name, os.getpid(), tuple(sys.path), os.getcwd(), environment)
 
 
 @contextmanager
-def reused(name: str, reset: Callable[[], None]) -> Iterator[Isolated]:
-    """A process of this module's kept for the session under `name`, which every use of the name in this
-    process shares (`Isolated`, fresh at its first use), `reset` (a module-level function) called in it as
-    each use begins, so a use reads it as a fresh process would. A process a forked child would inherit is
-    its parent's: each process starts its own. A use that raises, or whose `reset` raises, ends the process
-    and drops it, so the next starts one fresh; the kept ones end as the interpreter exits. For callers whose
-    calls `reset` returns to a fresh process's state (a tier 2 twin of a type transformers ships,
-    `dew.interop.verify`); one that needs a process none ran in before (`dew.communicators`) takes an
-    `Isolated` of its own."""
-    key = (name, os.getpid())
-    process = _REUSED.get(key)
-    if process is None:
-        process = _REUSED[key] = Isolated()
+def reused(name: str, reset: Callable[[], None], reads: tuple[str, ...]) -> Iterator[Isolated]:
+    """A process of this module's (`Isolated`) kept for the session under `name`, held by one use at a time:
+    a use takes the one kept for the name and what a process would start under now (`_launched`: `reads`
+    the prefixes of the environment variables its calls' results read as it starts, its threads' counts
+    among them), else starts one, and `reset` (a module-level function) is called in it as the use begins,
+    so the use reads it as a fresh process would; a use while another holds it starts its own, kept after
+    where none is. A use that raises, or whose `reset` raises, ends its process, so a later one starts fresh;
+    the kept ones end as the interpreter exits. For callers whose calls `reset` returns to a fresh process's
+    state (a tier 2 twin of a type transformers ships, `dew.interop.verify`); one that needs a process none
+    ran in before (`dew.communicators`) takes an `Isolated` of its own."""
+    key = _launched(name, reads)
+    with _LEASES:
+        process = _IDLE.pop(key, None)
+    process = Isolated() if process is None else process
     try:
         process.call(reset)
         yield process
     except BaseException:
-        del _REUSED[key]
         process.__exit__(RuntimeError, None, None)
         raise
+    with _LEASES:
+        kept = _IDLE.setdefault(key, process) is process
+    if not kept:
+        process.__exit__(None, None, None)
 
 
 @atexit.register
 def _ended() -> None:
-    """End every process `reused` kept that this process started."""
-    for (_, started), process in list(_REUSED.items()):
-        if started == os.getpid():
-            process.__exit__(None, None, None)
-    _REUSED.clear()
+    """End every process `reused` keeps that this process started."""
+    with _LEASES:
+        for key, process in list(_IDLE.items()):
+            if key[1] == os.getpid():
+                process.__exit__(None, None, None)
+        _IDLE.clear()
 
 
 def prepared_script() -> dict:
