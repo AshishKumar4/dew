@@ -1183,6 +1183,45 @@ def test_fast_selective_replays_a_nonfinite_state_sum_inside_its_channel_block()
     np.testing.assert_array_equal(final, h)
 
 
+def the_split_scan_walks_a_ragged_lengths_last_token() -> None:
+    """The split scan pinned at three tokens a thread (`Tiles(32, 3, 1, blocked=True, affine=True)`) over
+    2,049 tokens, through the public route (`recurrence_chunk.selective_scan`), with an impulse at the last
+    token alone: its write `dt x B = 1` lands in every state (the final state 1, the last output `C h = 16`
+    over sixteen states), and the final state's pullback reaches it (`dx` there 16, each state's `dB` 128 over
+    its channels). Its padding and its forward each derived their own blocks: padded to 2,304 tokens, its
+    forward walked 2,048, the last token lost and the backward reading an entering state no forward block
+    kept (row 15817; one geometry, `selective.split_blocks`). Runs interpreted on CPU and natively in
+    `test_gpu_recurrence.selective_cells`."""
+    from dew.nn.kernels import tuning
+
+    def routed(*operands):
+        tiles = selective.Tiles(32, 3, 1, blocked=True, affine=True)
+        with generation.chosen(selective_scan="mosaic_gpu"), tuning.pinned({selective.Selective: tiles}):
+            return recurrence_chunk.selective_scan(*operands, None, portable=portable)
+
+    rows, length, channels, states = 1, 2049, 128, 16
+    bf16, last = jnp.bfloat16, length - 1
+    x = jnp.zeros((rows, length, channels), bf16).at[:, last, :].set(1.0)
+    b = jnp.zeros((rows, length, states), bf16).at[:, last, :].set(1.0)
+    a = jnp.full((channels, states), -1.0, jnp.float32)
+    c = jnp.ones((rows, length, states), bf16)
+    d = jnp.zeros((channels,), jnp.float32)
+    h0 = jnp.zeros((rows, channels, states), jnp.float32)
+    dy = jnp.zeros((rows, length, channels), bf16)
+    dfinal = jnp.ones_like(h0)
+    (y, final), dx, _, _, db, *_ = jax.jit(lambda *args: with_gradients(routed)(*args[:-1], args[-1]))(
+        x, x, a, b, c, d, h0, (dy, dfinal))
+    np.testing.assert_array_equal(np.asarray(final, np.float64), 1.0)
+    np.testing.assert_array_equal(np.asarray(y, np.float64)[:, last, :], 16.0)
+    np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, last, :], 16.0)
+    np.testing.assert_array_equal(np.asarray(db, np.float64)[:, last, :], 128.0)
+
+
+def test_the_split_scan_walks_a_ragged_lengths_last_token_interpreted():
+    """`the_split_scan_walks_a_ragged_lengths_last_token` interpreted on CPU."""
+    the_split_scan_walks_a_ragged_lengths_last_token()
+
+
 def test_unforked_blocked_forward_preserves_held_state_and_skip_edge_cases():
     """Public `recurrence_chunk.selective_scan` regressions for `blocked_forward` (row 7878):
     1. Multi-token (`32 x -4`) and single-token (`log_d = -128`) deep decays with entering state `2^120` keep
