@@ -73,6 +73,36 @@ def test_a_grouped_gemm_holds_every_order(edge):
 
 
 @pytest.mark.parametrize("edge", EDGES)
+def test_a_paired_products_kernel_gradients_hold_every_order(edge):
+    """`gemm.gemm` of a pair (`paired`: each matrix's product its own output), whose two kernel gradients run
+    as one launch over their cotangents side by side where Mosaic GPU's takes them (`gemm._gemm_t_beside`,
+    bound by the products apart): every order runs in the rows and both matrices, finite wherever float64 is
+    a normal float32 and wherever the plain products are (each row's product with its group's matrix, by a
+    mask, its float64 run the truth), at values whose products near float32's ends."""
+    sizes = jnp.asarray([3, 0, 5], jnp.int32)
+    groups = jnp.repeat(jnp.arange(3), sizes, total_repeat_length=8)
+    shapes = ((8, 16), (3, 16, 4), (3, 16, 4))
+
+    def inputs(seed: int, scale: float) -> tuple:
+        # Each stream salted apart (`normal_draw`'s salt): one seed's cotangent is no other's input.
+        (cotangent,) = normal_draw([1960, seed], (8, 8))
+        return (normal_draw([1958, seed], *shapes, scale=scale),
+                normal_draw([1959, seed], *shapes, scale=scale), cotangent)
+
+    def pair(rows, first, second):
+        return jnp.concatenate(gemm.gemm(rows, first, sizes, paired=second, out_dtype=rows.dtype,
+                                         out_dtypes=(rows.dtype,) * 2), axis=-1)
+
+    def plain(rows, first, second):
+        hot = jax.nn.one_hot(groups, 3, dtype=rows.dtype)
+        return jnp.concatenate([jnp.einsum("rg,rk,gkn->rn", hot, rows, matrices)
+                                for matrices in (first, second)], axis=-1)
+
+    assert_drawn_contract(pair, inputs, EDGES[edge], f"a pair's kernel gradients {edge}", truth_fn=plain,
+                          plain_fn=plain)
+
+
+@pytest.mark.parametrize("edge", EDGES)
 def test_a_normed_product_holds_every_order(edge):
     """A pre-norm's RMS norm and its projection as one product (`normed_product`, its derivative the norm's
     and the projection's, its eager twin's through the binder's launch, `derivatives.bind`), each family's

@@ -295,10 +295,10 @@ class Tgmm(_Triton):
 
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array,
-             prologue_operands: tuple = (), gather: tuple | None = None, *, out_dtype: str, interpret: bool,
-             hooks: Hooks = NO_HOOKS,
+             prologue_operands: tuple = (), gather: tuple | None = None, beside: tuple = (), *,
+             out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS,
              exact_sums: bool = False, dense: bool = False, config: Tile, return_residuals: bool = False):
-        del gather  # table rows are Mosaic GPU's alone (`tables`)
+        del gather, beside  # table rows and cotangents side by side are Mosaic GPU's alone
         if dense:
             # One group of every row: the plain tiled kernel (`Gmm._fwd`).
             from .templates.gemm import triton_dense

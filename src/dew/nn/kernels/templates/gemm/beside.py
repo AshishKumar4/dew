@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Dew: matrices side by side (`mosaic_gpu.gmm`'s `beside`): one launch's column tiles over several matrices'
-columns in order (`Beside`, its kernel refs `BesideRefs`), each tile stored into its own matrix's output; what
-a launch refuses of them (`refusal`)."""
+"""Dew: matrices side by side (`mosaic_gpu.gmm`'s `beside`), and a kernel gradient's cotangents side by
+side (`mosaic_gpu.tgmm`'s): one launch's column tiles over several arrays' columns in order (`Beside`, its
+kernel refs `BesideRefs`), each tile stored into its own array's output; what a launch refuses of them
+(`refusal`)."""
 
 import dataclasses
 import functools
@@ -54,6 +55,41 @@ class Beside(Partition):
             raise ValueError(refused)
         block_n = tile_columns(tiles, family)
         return cls(cls.started(widths, block_n), widths, block_n, transpose_rhs)
+
+    @classmethod
+    def gradients(cls, cotangents: tuple, tiles: Tiles, family: mosaic.Family, *,
+                  parts: tuple) -> "Beside | None":
+        """Kernel gradients' cotangents side by side (`tgmm`'s `rhs` and its `beside`, each `[rows, width]`,
+        their rows and dtype one), refused as `refusal` says; None for one. Each one's gradient is an output
+        of its own, the rows read once for them all."""
+        if len(cotangents) == 1:
+            return None
+        first = cotangents[0]
+        if any(other.shape[0] != first.shape[0] or other.dtype != first.dtype for other in cotangents[1:]):
+            raise ValueError(f"cotangents side by side share the rows and dtype of {first.shape} "
+                             f"{first.dtype}")
+        widths = tuple(cotangent.shape[1] for cotangent in cotangents)
+        refused = refusal(tiles, family, widths, parts=parts)
+        if refused is not None:
+            raise ValueError(refused)
+        block_n = tile_columns(tiles, family)
+        return cls(cls.started(widths, block_n), widths, block_n, transpose_rhs=False)
+
+    def stepped(self, gmems: tuple, column_tile, index_map: Callable) -> rings.Among:
+        """In a kernel gradient's kernel, a launch's column tile's step view: each cotangent's block at its
+        own column tile (`gmems` in order), the one the tile reads chosen as a ring loads it."""
+        which = self.which(column_tile)
+        return rings.Among(lambda step: which, tuple(
+            (gmem.at[:, pl.ds((column_tile - start) * self.block_n, self.block_n)], index_map)
+            for gmem, start in zip(gmems, self.starts, strict=True)))
+
+    def placed(self, store: Callable, place: tuple, column_tile, outs: tuple) -> None:
+        """A kernel gradient's tile at `place` (`mosaic_gpu._tgmm_place`, its column its fourth entry) stored
+        (`store(out, place)`) into its own cotangent's output of `outs`, at its own columns."""
+        which = self.which(column_tile)
+        for index, (start, out) in enumerate(zip(self.starts, outs, strict=True)):
+            local = (*place[:3], place[3] - start * self.block_n, *place[4:])
+            pl.when(which == index)(functools.partial(store, out, local))
 
     @property
     def width(self) -> int:
@@ -122,7 +158,7 @@ def refusal(tiles: Tiles, family: mosaic.Family, widths: tuple[int, ...], *,
     (`Transport.selects_sources`: cp.async's pipeline takes each stream's one array, `mosaic_sm80`); and each
     width whole column tiles, one at least (a matrix of no columns is no column tile of the launch, its
     products apart). Exact sums are a tile's accumulation alone, whichever matrix it reads, so they are taken.
-    The launch's refusal (`gmm`) and the router's eligibility read it alike."""
+    The launch's refusal (`gmm`, `tgmm`) and the router's eligibility read it alike."""
     if any(part is not None for part in parts):
         return ("matrices side by side take no hooks, pair, scales, tables, transposed or packed rows, "
                 "swapped launch")

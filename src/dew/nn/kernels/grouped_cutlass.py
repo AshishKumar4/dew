@@ -188,11 +188,11 @@ class CutlassTgmm(_Cutlass):
         return dataclasses.replace(tile, cluster=1)
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array,
-             prologue_operands: tuple = (), gather: tuple | None = None, *, out_dtype: str, interpret: bool,
-             hooks: Hooks = NO_HOOKS,
+             prologue_operands: tuple = (), gather: tuple | None = None, beside: tuple = (), *,
+             out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS,
              exact_sums: bool = False, dense: bool = False, config: tiling.Tiles,
              return_residuals: bool = False):
-        del gather, interpret, exact_sums, dense, config  # as `CutlassGmm._fwd`'s
+        del gather, beside, interpret, exact_sums, dense, config  # as `CutlassGmm._fwd`'s
         tokens = _formed(tokens, prologue_operands, hooks)
         importlib.import_module('dew_cutlass').registered()
         out = jax.ShapeDtypeStruct((sizes.shape[0], tokens.shape[1], cotangent.shape[1]),

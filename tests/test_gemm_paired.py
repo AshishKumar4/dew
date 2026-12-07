@@ -10,12 +10,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import generations
+from generation_support import generations, runs
 from map_judge import marked_seeds
 from reference_error import ahead_arm, assert_as_exact, with_gradients
 from test_gemm_template import SEEDS, _rounded_through
 
-from dew.nn.kernels import gemm, generation, grouped_launch, xla_products
+from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning, xla_products
 from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
 from dew.nn.kernels.templates.hooks import Hook
 
@@ -435,3 +435,82 @@ def test_a_chained_launchs_bounded_walk_states_its_common_walk():
         module = jax.jit(launch).trace(*operands).lower(lowering_platforms=("cuda",)).as_text(dialect="hlo")
     counted = hlo_flops(module)
     assert counted is not None and (counted.unsized, counted.hardware) == (1, flagged.flops)
+
+
+@runs("sm90")
+def test_a_pairs_kernel_gradients_run_as_one_launch_over_their_cotangents_side_by_side():
+    """A paired product's two kernel gradients through `gemm`'s reverse mode (`_gradients_together`) on an
+    H100, interpreted where the process interprets: one kernel gradient launch over both cotangents side by
+    side (`tuning.seen`: a Mosaic kernel gradient whose `beside` holds the second's), the rows read once, each
+    gradient its matrix's, bitwise XLA's over small integers (every product and sum exact)."""
+    draw = np.random.default_rng(1958)
+    x = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
+    gate, up = (jnp.asarray(draw.integers(-2, 3, (128, 256)), jnp.bfloat16) for _ in range(2))
+    cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, 256)), jnp.bfloat16) for _ in range(2))
+
+    def pair(x, gate, up):
+        return gemm.gemm(x, gate, None, paired=up, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16,) * 2,
+                         interpret_on_cpu=True)
+
+    def gradients(kernel):
+        with generation.chosen(grouped_matmul=kernel):
+            _, pull = jax.vjp(pair, x, gate, up)
+            return pull(cotangents)[1:]
+
+    with generation.assumed("sm90"), tuning.seen() as launches:
+        got = gradients("mosaic")
+    # Every branch traces (`xla_products.dispatched`), so the products apart trace beside the launch taken.
+    besides = {len(seen.arguments.arguments.get("beside") or ()) for seen in launches
+               if isinstance(seen.op, grouped_matmul.MosaicTgmm)}
+    assert 1 in besides, besides
+    with generation.assumed("sm90"):
+        want = gradients("xla")
+    for found, expected in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
+
+
+def test_a_vmapped_grouped_pairs_kernel_gradients_take_each_batches_own_groups():
+    """A grouped paired product's reverse mode vmapped over a batch whose group sizes differ batch to batch
+    (a pipeline stage's): each batch's kernel gradients, as the products apart compute them for its own
+    groups, its sizes an operand of the cotangents side by side (`gemm._gemm_t_beside`), never a constant a
+    batching rule lifts."""
+    draw = np.random.default_rng(1959)
+    x = jnp.asarray(draw.integers(-2, 3, (3, 16, 8)), jnp.float32)
+    gate, up = (jnp.asarray(draw.integers(-2, 3, (3, 2, 8, 4)), jnp.float32) for _ in range(2))
+    sizes = jnp.asarray([[16, 0], [5, 11], [9, 7]], jnp.int32)
+    cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (3, 16, 4)), jnp.float32) for _ in range(2))
+
+    def gradients(x, gate, up, sizes, d_gate, d_up):
+        _, pull = jax.vjp(lambda x, gate, up: gemm.gemm(x, gate, sizes, paired=up, out_dtype=jnp.float32,
+                                                       out_dtypes=(jnp.float32,) * 2), x, gate, up)
+        return pull((d_gate, d_up))[1:]
+
+    got = jax.vmap(gradients)(x, gate, up, sizes, *cotangents)
+    for batch in range(3):
+        want = gradients(x[batch], gate[batch], up[batch], sizes[batch],
+                         *(each[batch] for each in cotangents))
+        for found, expected in zip(got, want, strict=True):
+            np.testing.assert_array_equal(np.asarray(found[batch]), np.asarray(expected))
+
+
+@runs("sm90")
+def test_a_pairs_kernel_gradients_no_launch_takes_side_by_side_run_apart_on_a_named_launch():
+    """Mosaic GPU's launch named for a pair whose cotangents are no whole column tiles side by side (200
+    columns each, `beside.refusal`), each of which its own launch pads: the reverse mode runs them apart,
+    each its own kernel gradient launch, rather than raising the named launch's refusal of the compound
+    call (`gemm_route._mosaic_route`'s optional form)."""
+    x = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+    matrix = jax.ShapeDtypeStruct((128, 200), jnp.bfloat16)
+
+    def gradients(x, gate, up):
+        _, pull = jax.vjp(lambda x, gate, up: gemm.gemm(x, gate, None, paired=up, out_dtype=jnp.bfloat16,
+                                                       out_dtypes=(jnp.bfloat16,) * 2, interpret_on_cpu=True),
+                          x, gate, up)
+        return pull((jnp.ones((256, 200), jnp.bfloat16),) * 2)[1:]
+
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches):
+        shapes = jax.eval_shape(gradients, x, matrix, matrix)
+    assert [each.shape for each in shapes] == [(128, 200)] * 2
+    kernel_gradients = [seen for seen in launches if isinstance(seen.op, grouped_matmul.MosaicTgmm)]
+    assert kernel_gradients and not any(seen.arguments.arguments.get("beside") for seen in kernel_gradients)
+

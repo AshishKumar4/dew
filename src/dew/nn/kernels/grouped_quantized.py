@@ -336,8 +336,8 @@ class MosaicStepScaledTgmm(MosaicTgmm):
     K_MAJOR: ClassVar[bool] = True
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array, prologue_operands: tuple = (),
-             gather: tuple | None = None, *, out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS,
-             exact_sums: bool = False, dense: bool = False, step_scales: tuple = (),
+             gather: tuple | None = None, beside: tuple = (), *, out_dtype: str, interpret: bool,
+             hooks: Hooks = NO_HOOKS, exact_sums: bool = False, dense: bool = False, step_scales: tuple = (),
              config: tiling.Tiles, return_residuals: bool = False, whole_steps: bool = False):
         # Bound as a kernel gradient states its operands, rows first: the rows-contiguous operands' transposes
         # (`gemm.blockwise_fp8_kernel_gradient`), which XLA folds into the kernel's own operands, read back as
@@ -346,7 +346,7 @@ class MosaicStepScaledTgmm(MosaicTgmm):
         # call's walk is its planner's and its kernel's alike (`dense`, row 15668).
         from .templates.gemm import mosaic_gpu
 
-        del prologue_operands, gather, hooks, return_residuals, whole_steps
+        del prologue_operands, gather, beside, hooks, return_residuals, whole_steps
         target = generation.gpu_target()
         bound = self.bind(tokens, cotangent, sizes, out_dtype=out_dtype, interpret=interpret,
                           exact_sums=exact_sums, dense=dense, step_scales=step_scales)
