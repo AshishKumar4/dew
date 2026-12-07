@@ -29,7 +29,8 @@ def exact_fma(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
     error = (product - (total - virtual)) + (addend - virtual)
     rounded = total.astype(F32)
     held = rounded.astype(np.float64)
-    toward = np.nextafter(rounded, np.where(total > held, F32(np.inf), F32(-np.inf)))
+    with np.errstate(over="ignore"):  # float32's largest's neighbour past it is infinite, as it is
+        toward = np.nextafter(rounded, np.where(total > held, F32(np.inf), F32(-np.inf)))
     midway = (total != held) & (total == (held + toward.astype(np.float64)) / 2)
     beyond = midway & (error != 0) & ((error > 0) == (toward.astype(np.float64) > held))
     return np.where(beyond, toward, rounded)
@@ -140,7 +141,8 @@ def test_a_row_quotient_raises_no_overflow_dividing_finite_extremes():
 
 def test_a_row_quotient_of_operands_not_both_float32_is_their_division():
     """A float16 numerator by a float32 total (2^126): their own division, its promotion's float32 2^-126,
-    never the float32 arithmetic run in the narrower dtype (a float16 numerator scaled by 2^90 is infinite)."""
+    never the float32 arithmetic run in the narrower dtype (a float16 numerator scaled by 2^90 is
+    infinite)."""
     numerators, totals = np.asarray([1.0], np.float16), np.asarray([2.0 ** 126], F32)
     found = row_quotient(numerators, totals, fma=exact_fma)
     assert found.dtype == F32 and found[0] == F32(2.0 ** -126), found

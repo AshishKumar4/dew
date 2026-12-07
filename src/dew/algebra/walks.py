@@ -97,19 +97,19 @@ def evaluator(region: terms.Region[terms.Term], leaves: Sequence, known: Mapping
             given[index] = given[index].load()
         return given[index]
 
-    def unbroadcast(term: terms.Term) -> jax.Array:
-        # A broadcast operand's value before its broadcast, its broadcast axes one (`quotient`'s).
+    def unbroadcast(term: terms.Term) -> tuple[jax.Array, tuple[int, ...]]:
+        # A broadcast operand's value before its broadcast, its broadcast axes one (`quotient`'s), and its
+        # shape broadcast.
         args = terms.args_of(term, terms.Term.shaped)
-        if args is None:
-            return value(term)
-        primitive, params = region.params[terms.integer(args[2])]
+        primitive, params = (None, {}) if args is None else region.params[terms.integer(args[2])]
         if primitive is not jax.lax.broadcast_in_dim_p:
-            return value(term)
+            made = value(term)
+            return made, jnp.shape(made)
         source, dimensions = value(args[0]), tuple(params["broadcast_dimensions"])
         kept = [1] * len(params["shape"])
         for axis, extent in zip(dimensions, source.shape, strict=True):
             kept[axis] = extent
-        return jax.lax.broadcast_in_dim(source, tuple(kept), dimensions)
+        return jax.lax.broadcast_in_dim(source, tuple(kept), dimensions), tuple(params["shape"])
 
     def value(term: terms.Term) -> jax.Array:
         key = terms.key(term)
@@ -140,9 +140,11 @@ def evaluator(region: terms.Region[terms.Term], leaves: Sequence, known: Mapping
             made = rescale(value(args[0]), value(args[2]))
         elif (quotient is not None and (args := terms.args_of(term, terms.Term.binary)) is not None
               and terms.text(args[1]) == jax.lax.div_p.name):
-            # At the division's own shape, whatever axes the numerator lacks (a row's total broadcast over
-            # the width a numerator of one column divides).
-            made = jnp.broadcast_to(quotient(value(args[0]), unbroadcast(args[2])), region.shape(term))
+            # At the division's own shape, whatever axes the numerator lacks (a literal over a row's total
+            # broadcast over a width).
+            numerator, (denominator, broadcast) = value(args[0]), unbroadcast(args[2])
+            made = jnp.broadcast_to(quotient(numerator, denominator),
+                                    jnp.broadcast_shapes(jnp.shape(numerator), broadcast))
         else:
             # Every leaf is read above.
             made = value_of(term, value, region, ())

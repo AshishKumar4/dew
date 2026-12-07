@@ -287,7 +287,7 @@ def test_a_quotient_divides_at_the_divisions_own_shape():
     total = jnp.asarray([1.0, 2.0, 3.0, 4.0], jnp.float32)
     closed = jax.make_jaxpr(reciprocal)(total)
     numerator = closed.jaxpr.eqns[-1].invars[0]
-    assert isinstance(numerator, jcore.Literal) and numerator.aval.shape == (), closed
+    assert isinstance(numerator, jcore.Literal) and np.shape(numerator.val) == (), closed
     region = terms.region(closed, {})
     seen = []
 
