@@ -8,6 +8,7 @@ widens one. Integer arithmetic on a float's bits alone, which `dew.nn.precision`
 from __future__ import annotations
 
 import contextlib
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -15,7 +16,10 @@ import numpy as np
 from jax.core import ShapedArray
 from jax.typing import DTypeLike
 
+from dew.nn.nested import nested
 
+
+@functools.partial(nested, static_argnames=('dtype',))
 def exact_power2(n: jax.typing.ArrayLike, dtype: DTypeLike = jnp.float32) -> jax.Array:
     """`2^n` in `dtype`, exactly, for an integral `n` within its normal exponents, set in its exponent bits at
     the format's own bias (its encoding of 1.0's), and +0 at `minexp - 1` in a format whose biased exponent 0
@@ -88,6 +92,7 @@ def stored_zero(x: jax.Array) -> jax.Array:
     return (words & words.dtype.type(magnitude)) == 0
 
 
+@nested
 def raw_fields(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """A float `x`'s bits as the unsigned integer of its width (a format a byte or wider), and its raw fields
     in that type: its sign bit in place (0 in a format with none, E8M0), its biased exponent shifted down
@@ -177,6 +182,7 @@ def split_bits(dtype) -> tuple[type, int, int]:
     return unsigned, ~((1 << low) - 1) & np.iinfo(unsigned).max, low
 
 
+@nested
 def float_bits(x: jax.Array) -> tuple[jax.Array, ...]:
     """A float `x` of IEEE's binary formats (fp16, bfloat16, fp32, float64) from its bits, each a signed
     integer of its width: its sign bit, its biased exponent, its fraction, its fraction normalized as a
@@ -203,6 +209,7 @@ def binade_of(x: jax.Array) -> jax.Array:
     return jnp.where((biased == 0) & (fraction == 0), -1024, exponent).astype(jnp.int32)
 
 
+@nested
 def raised_exactly(x: jax.Array, k: jax.Array) -> jax.Array:
     """An fp32 `x` times `2^k` (`k` int32, at least 0, broadcast against `x`), exactly, from its bits: a
     subnormal `x` normalized by its significand's leading bit, so a process whose float32 multiply flushes a
@@ -298,6 +305,7 @@ def rounded_float32(sign: jax.Array, significand: jax.Array, exponent: jax.Array
     return rounded_binary(sign, significand, exponent, jnp.float32, last=last, infinite=infinite, nan=nan)
 
 
+@functools.partial(nested, static_argnames=('dtype',))
 def rounded_binary(sign: jax.Array, significand: jax.Array, exponent: jax.Array, dtype: DTypeLike, *,
                    tail: jax.Array | int = 0, last: jax.Array | None = None,
                    infinite: jax.Array | bool = False, nan: jax.Array | bool = False) -> jax.Array:
@@ -428,6 +436,7 @@ def _bit_length(x: jax.Array) -> jax.Array:
     return length + (x != 0).astype(jnp.int32)
 
 
+@nested
 def lowered_rounded(x: jax.Array, k: jax.Array) -> jax.Array:
     """`x` (fp32) times `2^-k` (`k` int32, at least 0, broadcast against `x`) rounded once to nearest even
     into fp32 however far below its least normal (`rounded_float32`): a process whose float32 multiply or

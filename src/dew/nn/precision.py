@@ -473,17 +473,31 @@ def power2(x: jax.typing.ArrayLike, k: jax.typing.ArrayLike, reach: float | None
     `floor(k / 2)` and the rest, each set in its exponent bits by `whole_power2`, no integer conversion, the
     rest first: below zero it is the truncated half the conversions take first, above it no factor rounds
     short of an overflow either factor's order reaches, so the value is theirs bit for bit (a NaN `k`, no
-    integer, aside); a non-integral `k` keeps the conversions' truncation."""
+    integer, aside); a non-integral `k` keeps the conversions' truncation. Traced once a form (`_power2`)."""
+    # A Python integer held before it converts: one past float32's range raised in its host conversion.
+    if isinstance(k, int):
+        held = _power2_bound(at_least_fp32(jnp.asarray(x).dtype), reach)
+        k = min(max(k, -held), held)
+    return _power2(x, k, reach, integral=integral)
+
+
+def _power2_bound(dtype: DTypeLike, reach: float | None) -> float:
+    """`power2`'s bound on `k` in `dtype`: its saturating bound, within `reach` where given."""
+    limits = jnp.finfo(dtype)
+    bound = limits.maxexp - (limits.minexp - limits.nmant) + 2
+    return bound if reach is None else min(reach, bound)
+
+
+@functools.partial(nested, static_argnames=('reach', 'integral'))
+def _power2(x: jax.typing.ArrayLike, k: jax.typing.ArrayLike, reach: float | None, *,
+            integral: bool) -> jax.Array:
+    """`power2` with a Python integer `k` held within its bound: a nested program (`nested`), traced once
+    for each form of its arguments within an enclosing trace, its body reading no context."""
     # Held at least in float32: an 8-bit float promotes implicitly to nothing.
     dtype = at_least_fp32(jnp.asarray(x).dtype)
     x = jnp.asarray(x, dtype)
-    limits = jnp.finfo(dtype)
-    least, largest = limits.minexp, limits.maxexp - 1
-    held = (largest + 1) - (least - limits.nmant) + 2 if reach is None else min(
-        reach, (largest + 1) - (least - limits.nmant) + 2)
-    # A Python integer held before it converts: one past float32's range raised in its host conversion.
-    if isinstance(k, int):
-        k = min(max(k, -held), held)
+    least = jnp.finfo(dtype).minexp
+    held = _power2_bound(dtype, reach)
     # An integral `k`'s float halves where its bound is an integer, so a clipped `k` stays one, in whatever
     # dtype the clip promotes to; a fractional bound's, which the integer halves truncate, theirs.
     halves = (held <= two_factor_reach(dtype) and integral and dtype == jnp.float32
