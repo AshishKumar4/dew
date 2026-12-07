@@ -494,8 +494,9 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     futures = [server.submit({"state": "the card was charged twice", "questions": {"team": TEAM.wire()},
                               "images": [picture]}) for picture in pictures]
     server.run()
-    assert all({answer["exit_pass"] for answer in future.result()["answers"].values()} == {STEPS}
-               for future in futures)
+    responses: list[dict] = [future.result() for future in futures]
+    assert all({answer["exit_pass"] for answer in response["answers"].values()} == {STEPS}
+               for response in responses)
     metrics = server.metrics()
     passes = sum(value for name, value in metrics.items() if name.endswith("/passes"))
     widths = {name.rsplit("/", 1)[1]: value for name, value in metrics.items() if "/loop_width/" in name}
