@@ -159,19 +159,25 @@ def test_a_row_quotient_of_operands_not_both_float32_is_their_division():
 
 def test_a_row_quotient_takes_its_callers_reciprocal_once_a_row():
     """The reciprocal its caller passes (a kernel's own `div.rn.f32`, its plain division's `div.full.f32` not
-    rounding to nearest) is the one the quotient reads, once a row: given the row's total."""
-    seen = []
+    rounding to nearest) is the one the quotient reads, once a row: over four rows of eight numerators, the
+    traced program divides once, the rows' [4, 1] totals into one, never at the numerators' broadcast
+    [4, 8] extent, and each row's quotients are IEEE division's by its own total bit for bit, normal and
+    subnormal."""
+    from dew.nn.division import correctly_rounded_divide_p
+    from dew.nn.programs import equations
 
-    def reciprocal(total):
-        seen.append(total.shape)
-        return RECIPROCAL(total)
-
-    numerators = np.asarray([[3.0, 5.0, 2.0 ** -140]], F32)
+    totals = np.asarray([[3.0], [5.0], [7.0], [1.5]], F32)
+    tiny = np.asarray([2.0 ** -140, -(2.0 ** -140), 2.0 ** -149], F32)
+    normal = np.random.default_rng(160).standard_normal((4, 5)).astype(F32)
+    numerators = np.concatenate([normal, np.broadcast_to(tiny, (4, 3))], axis=1)
     with jax.enable_x64(new_val=True):
-        found = np.asarray(row_quotient(jnp.asarray(numerators), jnp.asarray([[3.0]], jnp.float32),
-                                        fma=exact_fma, reciprocal=reciprocal))
-    assert seen == [(1, 1)], seen
-    assert np.array_equal(found.view(np.uint32), (numerators / F32(3.0)).view(np.uint32))
+        traced = jax.make_jaxpr(_jitted())(numerators, totals)
+        found = np.asarray(_jitted()(jnp.asarray(numerators), jnp.asarray(totals)))
+    divisions = [equation for equation in equations(traced.jaxpr)
+                 if equation.primitive is correctly_rounded_divide_p]
+    assert [[tuple(operand.aval.shape) for operand in equation.invars] for equation in divisions] == [
+        [(4, 1), (4, 1)]]
+    assert np.array_equal(found.view(np.uint32), (numerators / totals).view(np.uint32))
 
 
 def test_a_massless_rows_quotient_is_ieee_division_by_zero():
