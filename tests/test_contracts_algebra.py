@@ -404,7 +404,9 @@ def test_a_held_group_of_decayed_pairs_keeps_its_symbolic_zero_tangent():
     (`derivatives.held_tangent`), so a square root of its zero pairs adds nothing to the derivative, which
     is the first pair's own, 1, forward and reverse, where an instantiated zero met the root's infinite
     slope as NaN."""
-    ones, decay = jnp.ones((1, 1), jnp.float32), jnp.ones((1, 1, 1), jnp.float32)
+    # A block of one row, one key and one channel each (`[block, rows, channels]`, the decay's
+    # `[block, rows, keys, channels]`), the groups joined along their blocks as a walk joins them.
+    ones, decay = jnp.ones((1, 1, 1), jnp.float32), jnp.ones((1, 1, 1, 1), jnp.float32)
 
     def total(x):
         moving, held = scan._portable_pairs((x, ones, decay, None), (jnp.zeros_like(ones), ones, decay, None))
@@ -412,7 +414,7 @@ def test_a_held_group_of_decayed_pairs_keeps_its_symbolic_zero_tangent():
 
     _, tangent = jax.jvp(total, (ones,), (ones,))
     assert float(tangent) == 1.0
-    assert float(jax.grad(total)(ones)[0, 0]) == 1.0
+    assert float(jax.grad(total)(ones).sum()) == 1.0
 
 
 def test_a_bound_meanings_output_its_directions_never_reach_keeps_its_symbolic_zero():
