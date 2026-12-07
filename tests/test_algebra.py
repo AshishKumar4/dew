@@ -286,18 +286,16 @@ def test_a_verdict_kept_by_another_process_after_a_miss_counts_the_solve_as_cold
     from dew.algebra import extract, records, stored
 
     monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
-    read = stored.verdict
 
     def raced(name, width):
-        found = read(name, width)
+        found = stored.verdict(name, width)
         stored.keep_verdict(name, 1.0, np.ones(width))
         return found
 
-    monkeypatch.setattr(stored, "verdict", raced)
     one = np.ones(1)
     with records.scope():
         optimum, _ = extract._solved("0" * 40, 1, one, csr_array(np.ones((1, 1))), one, np.asarray([np.inf]),
-                                     one, (np.zeros(1), np.full(1, 2.0)))
+                                     one, (np.zeros(1), np.full(1, 2.0)), read=raced)
         assert records.verdicts() == {"solved": 1}, records.verdicts()
     assert optimum == 1.0
 

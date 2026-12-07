@@ -1400,6 +1400,7 @@ def test_a_recurrences_kernels_are_asked_apart_for_each_placement_of_its_operand
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.algebra import recognize
+    from dew.algebra.forms import aval
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     placements = {"replicated": PartitionSpec(), "split": PartitionSpec(None, "data")}
@@ -1419,7 +1420,7 @@ def test_a_recurrences_kernels_are_asked_apart_for_each_placement_of_its_operand
             traced.clear()
             for name in order:
                 recognize._recurrence_kernels(call, operands[name], (), vjp=False)
-            expected = [tuple(var.aval.sharding.spec for var in operands[name]) for name in order]
+            expected = [tuple(aval(var).sharding.spec for var in operands[name]) for name in order]
             assert traced == expected and expected[0] != expected[1], (order, traced)
 
 
