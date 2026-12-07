@@ -1573,9 +1573,9 @@ def _second_order(meaning, tokens, matrix):
 def test_a_launchs_gathered_routes_sum_their_cotangents_wide(jitted):
     """A launch bound by its meaning (`_launch`) whose meaning reads one bf16 token's row by two routes (a
     gather) into an fp32 product: the token's cotangent the routes' cotangents 256 and -255.5 summed in
-    float32 and rounded once, 0.5, as a kernel's pullback sums its routes (row 12396), where
-    the routes' cotangents each rounded to bf16 first (-255.5 to -256) summed 0 (row 15786: a launch's wide
-    pullback, `widening.wide_pullback`)."""
+    float32 and rounded once, 0.5, as a kernel's pullback sums its routes, where the routes' cotangents
+    each rounded to bf16 first (-255.5 to -256) summed 0 (a launch's wide pullback,
+    `widening.wide_pullback`)."""
 
     matrix = jnp.eye(4, dtype=jnp.bfloat16)
     staged = jax.jit if jitted else (lambda function: function)

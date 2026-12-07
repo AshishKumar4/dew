@@ -286,10 +286,10 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     frozen operand's never is). Its forward saves nothing; its backward recomputes the meaning as typed and
     pulls back with its routes' sums wide (`widening.wide_pullback`): every coefficient the forward's, each
     sum of routes (a row gathered twice, a value two products read) taken in float32 over routes no rounding
-    reached and rounded once, as a kernel's pullback sums them (row 12396: the routes' 256 and -255.5 each
-    rounded first summed 0, not 0.5), the work no sum reads typed, each product reading the narrow values
+    reached and rounded once, as a kernel's pullback sums them (the routes' 256 and -255.5 each rounded
+    first summed 0, not 0.5), the work no sum reads typed, each product reading the narrow values
     its wide operands upcast (`widening.narrowed`: bf16 inputs summed in float32), under any jit: Dew's
-    launches' reverse precision policy (row 15786). Forward mode and the orders above the first are
+    launches' reverse precision policy. Forward mode and the orders above the first are
     `meaning`'s as typed. A launch stating its own pullback (`Realization.pulled`, a kernel's: gemm's
     templates) takes it in that backward's place, with its forward's saved values: its arrival, its
     gradients' formation, its precision and its operands' order its own (no parameter tree last).
