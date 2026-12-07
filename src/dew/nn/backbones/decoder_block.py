@@ -16,6 +16,7 @@ import jax
 import jax.numpy as jnp
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
+from jax.ad_checkpoint import checkpoint_name
 
 from dew._model_types import LAYER_SCALAR_COLLECTIONS
 from dew._records import JSON
@@ -195,6 +196,12 @@ def residual_normed(norm: Callable[..., jax.Array], x: jax.Array) -> jax.Array:
     fused kernel reads to run on each shard of an automatic mesh, where an unplaced call is XLA's (row 822);
     another norm as it is."""
     return norm(x, axes=RESIDUAL) if isinstance(norm, SeamNorm) else norm(x)
+
+
+def prenormed(normed: jax.Array) -> jax.Array:
+    """A pre-norm's output as its sublayer reads it, named (`Residual.NORMED`): a rung keeping it hands the
+    backward the rows its projections' weight gradients read, where any other replays the norm for them."""
+    return checkpoint_name(normed, Residual.NORMED)
 
 
 @runtime_checkable
@@ -572,6 +579,9 @@ REMAT_POLICIES: Mapping[str, RematPolicy] = {
     'full': RematPolicy(),
     'all_but_delta_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY,)),
     'all_but_recurrence_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY, Residual.LOG_LINEAR_LEVELS)),
+    'minimal_with_normed_delta_proj_scan_and_conv': RematPolicy(save=(
+        *ATTENTION_RESIDUALS, Residual.NORMED, Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV,
+        *MLP_RESIDUALS)),
     'minimal_with_delta_proj_scan_and_conv': RematPolicy(save=(
         *ATTENTION_RESIDUALS, Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, *MLP_RESIDUALS)),
     'minimal_with_scan_and_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.SCAN, Residual.CONV,
@@ -592,7 +602,8 @@ largest first, and Dew's `all_but_delta_memory`, which recomputes only a
 delta rule's memory (a config's name; the ladder's rung is the next, which
 `RETIRED_RUNGS` restores it as), `all_but_recurrence_memory`, which recomputes
 it and log-linear attention's level reads a level at a time,
-`minimal_with_delta_proj_scan_and_conv`, which keeps a
+`minimal_with_normed_delta_proj_scan_and_conv`, which keeps each pre-norm's output (`Residual.NORMED`)
+beside the next one's saves, `minimal_with_delta_proj_scan_and_conv`, which keeps a
 gated delta net's projections' outputs beside `minimal_with_scan_and_conv`'s,
 and `minimal_with_scan_and_conv` and `minimal_with_conv`, which keep a
 recurrence's scan output and its conv, or the conv alone, beside `minimal`'s.
@@ -648,6 +659,7 @@ def remat_policy(
 
 DECODER_REMAT: tuple[RematPolicy | None, ...] = (
     None, REMAT_POLICIES['all_but_recurrence_memory'],
+    REMAT_POLICIES['minimal_with_normed_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_scan_and_conv'], REMAT_POLICIES['minimal_with_conv'],
     REMAT_POLICIES['minimal'], REMAT_POLICIES['save_dot_except_mlpwi'], REMAT_POLICIES['full'])
@@ -658,6 +670,10 @@ backward always does, and log-linear attention's level reads a level at a
 time (a call's peak a level's reads, for each level's formed twice), the one
 recurrence rung, so a model with either takes it where its step does not fit
 unrecomputed;
+'minimal_with_normed_delta_proj_scan_and_conv' keeps each pre-norm's output
+beside the next rung's saves, so its backward replays no norm for the rows its
+projections' weight gradients read, where the next rung replays each layer's
+norms (a seam norm's included);
 'minimal_with_delta_proj_scan_and_conv' keeps
 a gated delta net's projections' outputs beside the next rung's saves, so a
 step that fits with them recomputes no GEMM of those layers, where the next
@@ -1254,7 +1270,7 @@ class DecoderBlock(nn.Module):
         elif isinstance(state, _Plain) and isinstance(self.input_layernorm, SeamNorm):
             state, normed = self._stream_normed(self.input_layernorm, state, None)
         else:
-            normed = self.input_layernorm(read)
+            normed = self._attention_input(read)
         if self.wiring.normed_residual:
             state = state._replace(x=normed)
         mixer_routes, routes = self._routes(per_layer_input)
@@ -1292,7 +1308,8 @@ class DecoderBlock(nn.Module):
                     # The attention's norm, of the feed-forward's own merged input where it has one.
                     mlp_input = normed if bank is None else self._attention_input(read)
                 else:
-                    mlp_input = self.post_attention_layernorm(read) if self.wiring.pre_norms else read
+                    mlp_input = (prenormed(self.post_attention_layernorm(read)) if self.wiring.pre_norms
+                                 else read)
                 if self.wiring.normed_residual:
                     state = state._replace(x=mlp_input)
             with projection_role("mlp"):  # The feed-forward's projections, as a recipe takes them by role.
@@ -1356,13 +1373,15 @@ class DecoderBlock(nn.Module):
         """Mixer input site `name`'s states from its `read`: through its own input norm where its depth
         read is its own (`depth_sites`, a site past the first), else as the layer's attention reads them."""
         if self.depth_sites and name in self.site_norms and self.wiring.pre_norms and self.attention_norm:
-            return self.site_norms[name](read)
+            return prenormed(self.site_norms[name](read))
         return self._attention_input(read)
 
     def _attention_input(self, read: jax.Array) -> jax.Array:
         """The states a sublayer reads, `read`, as the layer's attention reads them: through its
-        input norm where it pre-norms its attention, else as they are."""
-        return self.input_layernorm(read) if self.wiring.pre_norms and self.attention_norm else read
+        input norm where it pre-norms its attention (`prenormed`), else as they are."""
+        if not (self.wiring.pre_norms and self.attention_norm):
+            return read
+        return prenormed(self.input_layernorm(read))
 
     @nn.nowrap
     def _joined(self, state: _BlockState) -> tuple[SeamNorm, _Plain] | None:
@@ -1383,7 +1402,7 @@ class DecoderBlock(nn.Module):
         the branch in its forward and the stream's cotangent in its reverse;
         the values are `_write`'s and the norm's."""
         stream, normed = norm.seam(state.x, branch, axes=RESIDUAL)
-        return state._replace(x=constrain(stream, RESIDUAL)), normed
+        return state._replace(x=constrain(stream, RESIDUAL)), prenormed(normed)
 
     def _residual_scales(self):
         """Initialize the output scalar and the learned vectors on the two residual branches."""

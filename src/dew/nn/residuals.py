@@ -12,9 +12,11 @@ from dew import _cache
 
 
 class Residual(enum.StrEnum):
-    """A value a block names as it runs (`checkpoint_name`), each after the projection that
-    produced it: `kv_proj` is latent attention's fused `kv_b_proj`, `output_gate` a gated attention's
-    gate (`gate_proj`) before it scales the context, `attention_output` the
+    """A value a block names as it runs (`checkpoint_name`), each after the op that produced it:
+    `normed` a pre-norm's output as its sublayer's projections read it, the rows each of their weights'
+    gradients reads, which a rung keeping it spares the norm's replay in the backward (a seam norm's too,
+    `dew.nn.norms.RMSNorm.seam`), `kv_proj` latent attention's fused `kv_b_proj`, `output_gate` a gated
+    attention's gate (`gate_proj`) before it scales the context, `attention_output` the
     attention call's result (`scaled_dot_product_attention`'s, local
     attention's), which a remat policy saves rather than replay the kernel
     (`dew.nn.dit`), `attention_kept` what the attention rule's backward reads of its forward (its
@@ -41,6 +43,7 @@ class Residual(enum.StrEnum):
     at a time. A remat policy picks from these; a name off the list is a typo that would otherwise
     recompute silently."""
 
+    NORMED = 'normed'
     Q_PROJ = 'q_proj'
     K_PROJ = 'k_proj'
     V_PROJ = 'v_proj'

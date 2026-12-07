@@ -546,10 +546,10 @@ def test_a_memory_decoder_marks_and_climbs_by_the_paths_it_can_take(capsys):
     assert set(DELTA_RESIDUALS) <= delta and "all_but_recurrence_memory" in delta_rungs
     assert CARRY in quantized
     assert {CARRY, CHUNK} <= titans and "all_but_recurrence_memory" not in titans_rungs
-    # Every rung that changes what its layers keep, in order: `save_dot_except_mlpwi` keeps the chunks (and
-    # the MLP's names no more but its down projection's), `full` alone recomputes them (train 933 F2: kept
-    # alike, the climb skipped one).
-    assert titans_rungs == [None, "minimal", "save_dot_except_mlpwi", "full"]
+    # Every rung that changes what its layers keep, in order: the norms' outputs kept, then not (`minimal`),
+    # `save_dot_except_mlpwi` keeps the chunks (and the MLP's names no more but its down projection's), `full`
+    # alone recomputes them (train 933 F2: kept alike, the climb skipped one).
+    assert titans_rungs == [None, NORMED_RUNG, "minimal", "save_dot_except_mlpwi", "full"]
 
 
 @pytest.mark.parametrize("mixer", ["gated_delta_net", "kimi_delta_attention"])
@@ -627,44 +627,78 @@ def test_a_served_memory_rounds_its_moving_gradients_from_its_requests_stream(me
         assert not np.array_equal(likelihoods(moved), likelihoods(first))
 
 
+NORMED_RUNG = "minimal_with_normed_delta_proj_scan_and_conv"
+"""The rung keeping each pre-norm's output (`Residual.NORMED`)."""
+
+
+def _two_layers(remat: str | None = None, *, delta: bool = True):
+    """Two layers of a gated delta net's decoder, or an attention decoder's, at `remat`."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.registry import mixers
+
+    fields = {"linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 8,
+              "linear_value_head_dim": 8}
+    return CausalTransformer(vocab_size=64, emb_features=64, num_layers=2, num_heads=2, mlp_features=128,
+                             max_seq_len=32, **({"mixer": mixers.build("gated_delta_net", **fields)}
+                                                if delta else {}),
+                             **({} if remat is None else {"remat": remat}))
+
+
+def _climbed(model) -> list:
+    """`model`'s rung and every rung its ladder climbs to, by their records."""
+    climbed = [model]
+    while (stronger := climbed[-1].recompute_more()) is not None:
+        climbed.append(stronger)
+    return [rung.recompute_record() for rung in climbed]
+
+
+def _formed(remat: str | None, primitive: str, *, delta: bool = True) -> int:
+    """The `primitive` equations the step's gradient of `_two_layers` at `remat` holds, its backward's
+    recomputed ones among them."""
+    model = _two_layers(remat, delta=delta)
+    ids = jnp.asarray(np.arange(2 * 16).reshape(2, 16) % 64, jnp.int32)
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+    traced = jax.make_jaxpr(jax.grad(lambda params: jnp.sum(
+        model.apply({**variables, "params": params}, ids))))(variables["params"])
+    return sum(equation.primitive.name == primitive for equation in equations(traced, platform="cpu"))
+
+
 def test_a_rung_keeping_a_delta_nets_projections_recomputes_none_of_their_products():
     """A gated delta net's decoder climbs from 'all_but_delta_memory' to the rung that keeps the net's
     projections' outputs (`Residual.DELTA_PROJ`) beside 'minimal_with_scan_and_conv''s saves, whose backward
     recomputes none of the projections that rung's recomputes; an attention decoder, which marks no such
     output, never stands on it (row 15472: a step that fit with them recomputed every delta-net layer's
     projections)."""
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.registry import mixers
-
-    fields = {"linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 8,
-              "linear_value_head_dim": 8}
-
-    def decoder(remat: str | None = None, *, delta: bool = True) -> CausalTransformer:
-        return CausalTransformer(vocab_size=64, emb_features=64, num_layers=2, num_heads=2, mlp_features=128,
-                                 max_seq_len=32, **({"mixer": mixers.build("gated_delta_net", **fields)}
-                                                    if delta else {}),
-                                 **({} if remat is None else {"remat": remat}))
-
-    def ladder(model: CausalTransformer) -> list:
-        climbed = [model]
-        while (stronger := climbed[-1].recompute_more()) is not None:
-            climbed.append(stronger)
-        return [rung.recompute_record() for rung in climbed]
-
     rung = "minimal_with_delta_proj_scan_and_conv"
-    assert ladder(decoder("all_but_delta_memory"))[:3] == ["all_but_delta_memory", rung,
-                                                            "minimal_with_scan_and_conv"]
-    assert rung not in ladder(decoder(delta=False))
-
-    def products(remat: str) -> int:
-        """The products the step's gradient forms, its backward's recomputed ones among them."""
-        model = decoder(remat)
-        ids = jnp.asarray(np.arange(2 * 16).reshape(2, 16) % 64, jnp.int32)
-        variables = nn.unbox(model.init(jax.random.key(0), ids))
-        traced = jax.make_jaxpr(jax.grad(lambda params: jnp.sum(
-            model.apply({**variables, "params": params}, ids))))(variables["params"])
-        return sum(equation.primitive.name == "dot_general" for equation in equations(traced, platform="cpu"))
-
+    assert _climbed(_two_layers("all_but_delta_memory"))[:4] == [
+        "all_but_delta_memory", NORMED_RUNG, rung, "minimal_with_scan_and_conv"]
+    assert rung not in _climbed(_two_layers(delta=False))
     # Each of the two layers' five projections (queries, keys and values as one; its output gate; its two
     # gates, apart on a CPU; its output) formed once, where the next rung's backward forms each again.
-    assert products("minimal_with_scan_and_conv") - products(rung) == 2 * 5
+    assert _formed("minimal_with_scan_and_conv", "dot_general") - _formed(rung, "dot_general") == 2 * 5
+
+
+@pytest.mark.parametrize("delta", [True, False], ids=["gated delta net", "attention"])
+def test_a_rung_keeping_its_pre_norms_outputs_replays_none_of_them(delta):
+    """A decoder climbs from 'all_but_recurrence_memory' to the rung that keeps each pre-norm's output
+    (`Residual.NORMED`) beside 'minimal_with_delta_proj_scan_and_conv''s saves, a gated delta net's and an
+    attention decoder's alike, whose backward replays none of the pre-norms the next rung's backward replays
+    for the rows its projections' weight gradients read: each layer's two, a seam norm's among them (row
+    15425)."""
+    climbed = _climbed(_two_layers("all_but_recurrence_memory", delta=delta))
+    assert climbed[1] == NORMED_RUNG, climbed
+    # The norms inside a layer's mixer (its queries' and keys' heads, a delta net's own) are replayed on both
+    # rungs alike: two layers' two pre-norms, each one root, are the difference.
+    assert _formed("minimal_with_delta_proj_scan_and_conv", "rsqrt", delta=delta) - _formed(
+        NORMED_RUNG, "rsqrt", delta=delta) == 2 * 2
+
+
+def test_a_decoder_norming_no_sublayers_input_never_stands_on_the_normed_rung():
+    """A decoder none of whose blocks runs a pre-norm (one layer reading its attention's input unnormed, with
+    no feed-forward) marks no pre-norm's output, so its ladder never compiles the rung keeping them."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    bare = CausalTransformer(vocab_size=64, emb_features=64, num_layers=1, num_heads=2, mlp_features=0,
+                             max_seq_len=32, first_attention_norm=False)
+    assert "normed" not in bare.marked_residuals()
+    assert NORMED_RUNG not in _climbed(bare)
