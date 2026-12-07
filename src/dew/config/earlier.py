@@ -997,9 +997,7 @@ class _LoopChange:
                   (passes.cap,) if isinstance(passes, SampledPasses) else (passes,))
         handed = counts[-1]
         rows = max((count for count in counts if count is not None), default=None)
-        # The decoder its wrappers (an adapter) wrap, whose loop the earlier run changed.
-        base = rewrapped(start.model, kept=lambda _: None)
-        own = base.loop if isinstance(base, Looped) else None
+        own = start.model.loop if isinstance(start.model, Looped) else None
         if own is not None and own.theta_passes is not None:
             rows = own.theta_passes
         elif rows is None and own is not None:
