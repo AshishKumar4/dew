@@ -174,12 +174,32 @@ def test_a_new_commit_executes_its_dry_prepare_once_before_reusing_it(
     objects["/" + second["prepare_publication"]["key"]] = json.dumps(baseline).encode()
     hit = run()
     assert plan() and hit.get("cached") and "prepare_publication" not in hit and not log.exists()
-    # A baseline removed after planning does not turn the retained row into a new baseline.
+    claim = plan()[file, group]
+    token = "prepare:" + ci.kept_token(file, group, claim)
+    # A summary is not the exact keyed object the task will read. Do not pack a row based only on the summary.
+    green = "/" + ci.green_key("3.12", name, cpu, hit["cached"])
+    valid = objects[green]
+    changed = json.loads(valid)
+    changed["row"]["unprepared"] = ["different from the summary"]
+    objects[green] = json.dumps(changed).encode()
+    assert not plan()
+    objects[green] = valid
+    # The real kept token loses its commit baseline after planning. It cannot execute cold inside this
+    # packed task. Its cold replay requests this commit's baseline with ordinary records off.
     key = "/" + second["prepare_publication"]["key"]
-    del objects[key]
-    assert "cached" not in run() and log.exists()
     objects[key] = b"malformed baseline"
     assert not plan() and "cached" not in run() and log.exists()
+    del objects[key]
+    log.unlink(missing_ok=True)
+    assert ci.dry_prepared("3.12", [token], "", out, 600, "on") != 0
+    [stale] = json.loads(out.read_bytes())["rows"]
+    assert (stale["name"], stale["kind"]) == (name, ci.STALE) and not log.exists()
+    monkeypatch.setenv("DEW_RECORDS", "off")
+    monkeypatch.setenv("DEW_BASELINES", new)
+    assert ci.dry_prepared("3.12", ["prepare:" + file], group, out, 600, "off") == 0
+    [replayed] = json.loads(out.read_bytes())["rows"]
+    assert log.exists() and "cached" not in replayed and replayed["prepare_publication"]["key"] == key[1:]
+
 
 
 def test_a_dry_prepares_groups_are_its_tests_by_count_in_its_task_and_its_key(

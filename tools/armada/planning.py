@@ -113,13 +113,16 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
                 placed=False)
             # Kept only where its green run is kept by its key, as the task reads it.
             place = ci.row(python, name, group)
-            if found is not None and ci.prepared_row(place) and not ci.run_keys.has_prepare_baseline(
-                    python, place, each, found[0]["row"], token):
-                misses[each_row].insert(0, "this commit needs its own prepare baseline")
-                continue
-            if found is not None and ci.recorded(
-                    ci.green_key(python, place, each, found[0]["key"]),
-                    token) is not None:
+            exact = (ci.recorded(ci.green_key(python, place, each, found[0]["key"]), token)
+                     if found is not None else None)
+            if found is not None and exact is not None:
+                if ci.prepared_row(place) and not (
+                        usable_record(exact, placed=False, inline=False, epoch=found[0].get("epoch"))
+                        and exact.get("key") == found[0]["key"] and exact["row"].get("name") == place
+                        and ci.fresh(exact, name, common, reading)
+                        and ci.run_keys.has_prepare_baseline(python, place, each, exact["row"], token)):
+                    misses[each_row].insert(0, "this commit needs its own prepare baseline")
+                    continue
                 if coverage is not None and not ci.invocation.SITE.fullmatch(group):
                     coverage.observe(found[0].get("parts"))
                 return f"{each}:{found[0]['key']}"
@@ -326,7 +329,7 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
         # The read-only fleet planner resolves the exact, placement-independent token it emitted.
         # A kept task may replace it only with another placement-independent hit. Untagged execution
         # tasks alone check records against the resources of the real run.
-        if not replacement:
+        if not replacement or ci.prepared_row(place):
             return None
     hit = ci.green_record(python, name, split, common, token, ci.reused_classes(network), reading, [],
                           placed=kept is None, inline=inline)
