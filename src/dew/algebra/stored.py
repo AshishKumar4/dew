@@ -373,6 +373,11 @@ def verdict(name: str, width: int) -> tuple[float, np.ndarray] | None:
     return optimum, chosen
 
 
+def verdict_kept(name: str) -> bool:
+    """Whether the store holds a file for the verdict `name`, read or not (`verdict`: one it refused)."""
+    return os.path.isfile(_verdict_path(name))
+
+
 def keep_verdict(name: str, optimum: float, chosen: np.ndarray) -> None:
     """The oracle's verdict `name`, `optimum` at `chosen`, written where the store is written, as `written`
     writes an entry (not flushed: a torn one is no verdict, `verdict`); none where it is the read-only store

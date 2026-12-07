@@ -1,9 +1,11 @@
 """What the algebra did, recorded as it is done: each region's rewrite (`engine.AlgebraReport`: a window's, a
 derivation's, a scan's token or chunk programs'), each program's whole pass in seconds (`program._passed`),
-and each stored derivation's lookup by its outcome (`dew.algebra.stored`). The kernel report reads them beside
-the kernels' misses (`dew.nn.kernels.templates.report.rewrites`, `passes`, `stored`) and holds them apart in
-its scopes (`scope`, `recording`, `proposing`): recorded here, where the derivations' code reads none of the
-report's, so a change to the kernels' report keys no derivation afresh (`dew.algebra.stored.key`)."""
+each stored derivation's lookup by its outcome (`dew.algebra.stored`) and each exact extraction's solve by
+its verdict's (`dew.algebra.extract._solved`, `verdicts`, which a session's receipt reads). The kernel report
+reads them beside the kernels' misses (`dew.nn.kernels.templates.report.rewrites`, `passes`, `stored`) and
+holds them apart in its scopes (`scope`, `recording`, `proposing`): recorded here, where the derivations' code
+reads none of the report's, so a change to the kernels' report keys no derivation afresh
+(`dew.algebra.stored.key`)."""
 
 from __future__ import annotations
 
@@ -29,6 +31,12 @@ StoredOutcome = Literal["hit", "miss", "unstorable"]
 derived afresh past an entry that failed to read, or derived afresh and not written (a program or a value
 its key or codec does not state)."""
 
+VerdictOutcome = Literal["held", "solved", "refused", "unkeyable"]
+"""An exact extraction's integer program at its solve (`dew.algebra.extract._solved`): its verdict read from
+the store, no solve made; solved, none held; solved again past a verdict the store held but refused (not its
+own text, another layout, width or no finite optimum); or solved with no verdict named (its writer's source
+unread, `stored.verdict_code`)."""
+
 
 @dataclasses.dataclass
 class Records:
@@ -40,6 +48,7 @@ class Records:
     passes: collections.deque[float] = dataclasses.field(
         default_factory=lambda: collections.deque(maxlen=RECORDS_HELD))
     stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
+    verdicts: collections.Counter[VerdictOutcome] = dataclasses.field(default_factory=collections.Counter)
 
 
 @dataclasses.dataclass
@@ -50,6 +59,7 @@ class Recorded:
     rewritten: list[AlgebraReport] = dataclasses.field(default_factory=list)
     passes: list[float] = dataclasses.field(default_factory=list)
     stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
+    verdicts: collections.Counter[VerdictOutcome] = dataclasses.field(default_factory=collections.Counter)
 
 
 _PROCESS = Records()
@@ -102,6 +112,16 @@ def record_stored(outcome: StoredOutcome) -> None:
             held.stored[outcome] += 1
 
 
+def record_verdict(outcome: VerdictOutcome) -> None:
+    """Record one exact extraction's solve by its `outcome` (`VerdictOutcome`), the store's work done whether
+    or not a replacement it was made for is kept, as `record_stored` records a derivation's."""
+    if outcome not in get_args(VerdictOutcome):
+        raise ValueError(f"no verdict's outcome {outcome!r}")
+    with _GUARD:
+        for held in (_current(), *_STORED_RECORDING.get()):
+            held.verdicts[outcome] += 1
+
+
 def rewrites() -> tuple[AlgebraReport, ...]:
     """The regions rewritten as this process's programs traced (`record_rewrite`), the latest `RECORDS_HELD`:
     a `scope`'s own within it."""
@@ -120,6 +140,12 @@ def stored() -> Mapping[StoredOutcome, int]:
     """Each stored derivation's lookup by its outcome (`record_stored`): a `scope`'s own within it."""
     with _GUARD:
         return dict(_current().stored)
+
+
+def verdicts() -> Mapping[VerdictOutcome, int]:
+    """Each exact extraction's solve by its outcome (`record_verdict`): a `scope`'s own within it."""
+    with _GUARD:
+        return dict(_current().verdicts)
 
 
 @contextlib.contextmanager
@@ -152,9 +178,9 @@ def scope() -> Iterator[None]:
 def proposing[Into: Recorded](proposal: Into) -> Iterator[Into]:
     """Within the block, a replacement's proposal (the kernel report's `_proposing`): its rewrites and passes
     `proposal`'s alone until it is kept (`commit`), none reaching the records or a `recording` before; its
-    stored lookups, the store's work done either way, counted in the records' count and every `recording`
-    open at once."""
-    token = _SCOPE.set(Records(stored=_current().stored))
+    stored lookups and verdicts, the store's work done either way, counted in the records' count and every
+    `recording` open at once."""
+    token = _SCOPE.set(Records(stored=_current().stored, verdicts=_current().verdicts))
     held = _RECORDING.set((proposal,))
     try:
         yield proposal
