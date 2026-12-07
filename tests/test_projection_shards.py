@@ -228,7 +228,8 @@ def test_a_projection_no_launch_takes_in_a_tied_layer_runs_per_shard():
     own), traced in a layer its decoder stack tied a layer early (`sharding.tied_at_layer`, row 15471): it
     runs per shard as a launch's does (`mapped_shards`), its kernel gathered whole in the map and its partial
     gradient formed there, the reduce-scatter the gather's transpose past it, which the stack's boundary
-    binds a layer behind; outside a tied layer it is the partitioner's, no map (row 15881)."""
+    binds a layer behind; outside a tied layer it is the partitioner's, no map (row 15881), and so is a
+    kernel its layout replicates in a tied layer, which has no gather to defer (row 15908)."""
     import contextlib
 
     from kernel_compile import _device
@@ -245,16 +246,23 @@ def test_a_projection_no_launch_takes_in_a_tied_layer_runs_per_shard():
     placed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=jax.sharding.NamedSharding(mesh, spec))
               for shape, spec in zip(shapes, specs, strict=True)]
 
-    def traced(tied: bool):
+    def traced(tied: bool, layout=LAYOUT, operands=placed):
         with (generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), jax.set_mesh(mesh),
-              nn.logical_axis_rules(DEFAULT_RULES), placing(LAYOUT), _declared(),
+              nn.logical_axis_rules(DEFAULT_RULES), placing(layout), _declared(),
               tied_at_layer() if tied else contextlib.nullcontext()):
             step = with_gradients(_call({"axis": "fsdp"}))
-            return jax.make_jaxpr(step)(*placed), jax.jit(step).lower(*placed).compile()
+            return jax.make_jaxpr(step)(*operands), jax.jit(step).lower(*operands).compile()
+
+    def mapped(closed) -> int:
+        return sum(equation.primitive.name == "shard_map" for equation in equations(closed.jaxpr))
 
     maps = {}
     for tied in (True, False):
         closed, compiled = traced(tied)
-        maps[tied] = sum(equation.primitive.name == "shard_map" for equation in equations(closed.jaxpr))
+        maps[tied] = mapped(closed)
         assert "reduce-scatter" in {op for op, _ in collectives(compiled)}, (tied, collectives(compiled))
     assert maps[True] > 0 == maps[False], maps
+    # Its kernel replicated by a layout that splits no leaf of its size: the partitioner's, tied or not.
+    whole = [jax.ShapeDtypeStruct(each.shape, each.dtype, sharding=jax.sharding.NamedSharding(
+        mesh, PartitionSpec() if index == 1 else each.sharding.spec)) for index, each in enumerate(placed)]
+    assert mapped(traced(tied=True, layout=Layout(min_shard=2**40), operands=whole)[0]) == 0

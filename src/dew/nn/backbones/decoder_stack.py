@@ -57,6 +57,7 @@ from ..sharding import (
     scanned_run,
     stored_at,
     tied_at_layer,
+    weights_apart,
     within_scanned_run,
 )
 from .decoder_block import DecoderBlock, RematPolicy, scanned_remat
@@ -718,13 +719,12 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
     forward that keeps intermediates, through host-resident banks scans with
     the fetch mapped onto each row under remat (`run_stack`). A training step's run of one ties the input of
     the run before it to its parameters (`layer_boundary`) and reads them as tied."""
-    # A training step's runs over a mesh of several devices, whose weights' gradients a reduce-scatter forms:
-    # on one device none moves, and the projections run as they did.
-    # Nor inside a scanned run's body (a period's layers each a run of one): there a tie makes the scan's
-    # backward save the tied parameters a layer per iteration, its temporaries the larger (row 15471's probe).
-    mesh = jax.sharding.get_abstract_mesh()
-    ties = (train and not decode and not fetching and prior_bank is None and not mesh.empty
-            and mesh.size > 1 and not within_scanned_run())
+    # A training step's runs whose weights the layout places apart (`weights_apart`), whose gradients a
+    # reduce-scatter forms: replicated (one device, or an Auto data-parallel mesh's), none moves, and the
+    # projections run as they did (row 15908). Nor inside a scanned run's body (a period's layers each a run
+    # of one): there a tie makes the scan's backward save the tied parameters a layer per iteration, its
+    # temporaries the larger (row 15471's probe).
+    ties = train and not decode and not fetching and prior_bank is None and not within_scanned_run()
     # The parameters the boundary before this run tied, which it reads in place of its own (`layer_boundary`,
     # `tied_runs`).
     tying, tied = tied_runs(groups), None
@@ -769,7 +769,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 step, mapped_collections=True, trans_in_fn=fetched, init=False, mutable=True)))
         following = runs[position + 1] if position + 1 < len(runs) else None
         held, tied = tied, None
-        if ties and position + 1 in tying and following is not None and "params" in following.variables:
+        if ties and position + 1 in tying and following is not None and weights_apart(following):
             x, tied = layer_boundary(x, following)
         if count == 1:
             layer_input = None if inputs is None else inputs.layer(0)

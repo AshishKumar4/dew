@@ -103,29 +103,37 @@ def tied(model, ids: jax.ShapeDtypeStruct | jax.Array, variables) -> int:
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize(("layer_types", "scan", "ties"), [
-    (("attention",) * 4, "plain", 3), (("attention",), "plain", 0), (("attention",) * 4, "scanned", 0),
-    (("attention", "sliding") * 2, "scanned", 0), (("sliding",) + ("attention",) * 3, "scanned", 0)],
+@pytest.mark.parametrize(("layer_types", "scan", "axis", "ties"), [
+    (("attention",) * 4, "plain", "fsdp", 3), (("attention",), "plain", "fsdp", 0),
+    (("attention",) * 4, "scanned", "fsdp", 0), (("attention", "sliding") * 2, "scanned", "fsdp", 0),
+    (("sliding",) + ("attention",) * 3, "scanned", "fsdp", 0), (("attention",) * 4, "plain", "data", 0)],
     ids=["four runs of one", "one layer", "one scanned run", "a period scanned",
-         "a run of one, then scanned"])
-def test_a_training_stack_ties_a_run_of_one_layer_only_after_another(layer_types, scan, ties):
-    """A decoder's training forward over two devices, traced: its stack ties the boundary before a run of one
-    layer that follows another (`tied_runs`, `layer_boundary`), so four unrolled layers tie three, none before
-    a call's first run (a lone layer keeps its projections' own ties, row 15471), none across a
-    scanned run (a layer of one then three scanned ties nothing: its backward a tie before the scan would hold
-    the next layer's unreduced gradients through) and none inside a scanned run's body, a period's layers
-    each a run of one there (`within_scanned_run`).
+         "a run of one, then scanned", "weights replicated"])
+def test_a_training_stack_ties_a_run_of_one_layer_only_after_another(layer_types, scan, axis, ties):
+    """A decoder's training forward over two devices, its run's layout placing its weights (`placing`),
+    traced: its stack ties the boundary before a run of one layer that follows another (`tied_runs`,
+    `layer_boundary`), so four unrolled layers tie three where the layout places their weights apart (fully
+    sharded over `fsdp`), none before a call's first run (a lone layer keeps its projections' own ties,
+    row 15471), none across a scanned run (a layer of one then three scanned ties nothing: its
+    backward a tie before the scan would hold the next layer's unreduced gradients through), none inside a
+    scanned run's body, a period's layers each a run of one there (`within_scanned_run`), and none where
+    the layout replicates the weights (an Auto data-parallel mesh's: no reduce-scatter to defer, row 15908).
     Counted as `forms_together`'s calls in the traced forward."""
+    from dew.distributed.placement import Layout
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.kernels import generation
+    from dew.nn.sharding import placing
 
     kinds = {kind: {"window": 4} if kind == "sliding" else {} for kind in set(layer_types)}
     model = CausalTransformer(vocab_size=37, emb_features=32, num_layers=len(layer_types), num_heads=4,
                               mlp_features=64, max_seq_len=16, layer_types=layer_types, kinds=kinds)
     ids = jnp.zeros((2, 8), jnp.int32)
-    mesh = jax.make_mesh((2,), ("data",), devices=jax.devices()[:2])
+    # A trainer's mesh: its axes Auto, whose layout places the weights (`MeshSpec.build`).
+    mesh = jax.make_mesh((2,), (axis,), devices=jax.devices()[:2], axis_types=(jax.sharding.AxisType.Auto,))
 
-    with jax.set_mesh(mesh), generation.chosen(layer_scan=scan):
+    # The layout places each weight by its shape (no axes declared): over fsdp, every weight split; over data,
+    # whole on each device.
+    with jax.set_mesh(mesh), generation.chosen(layer_scan=scan), placing(Layout(min_shard=1)):
         assert tied(model, ids, model.init(jax.random.key(0), ids)) == ties
 
 

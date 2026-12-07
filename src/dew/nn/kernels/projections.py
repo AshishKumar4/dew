@@ -58,6 +58,7 @@ from dew.nn.sharding import (
     on_shards,
     placed_layout,
     shard_shapes,
+    spread_apart,
     stored_path,
 )
 
@@ -976,7 +977,12 @@ def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple,
     matrix = jax.ShapeDtypeStruct((lhs.shape[-1], sum(each.shape[1] for each in matrices)), matrices[0].dtype)
     product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
     taken, _ = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
-    return (split, gathered) if taken or _cache.TIED_AT_LAYER.value else None
+    # In a tied layer, a matrix the layout places apart, whose gather's transpose the boundary defers; a
+    # replicated one has none to defer and stays the partitioner's (row 15908).
+    mesh = jax.sharding.get_abstract_mesh()
+    apart = _cache.TIED_AT_LAYER.value and any(spread_apart(spec, mesh, matrices[index - 1])
+                                               for index, spec in gathered.items())
+    return (split, gathered) if taken or apart else None
 
 
 def held_whole(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple) -> tuple[jax.Array, ...]:
