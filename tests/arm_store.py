@@ -87,23 +87,25 @@ def _first_draws(draw, seeds: Iterable[int], label: str) -> list:
     order: each seed's shapes read from its draw traced abstractly (`jax.eval_shape`: no array made), its real
     draw made for a new one alone, so site `label`'s programs are those of these draws, each its first seed's,
     as every draw's would be (row 12431: a Gemma vocabulary's 1,280 draws of a 64 MiB head, all for one
-    program). The seeds drawn in full to learn their shapes are counted, a `ConcreteDraws` warning."""
+    program). The seeds drawn in full to learn their shapes are counted, a `ConcreteDraws` warning, and each
+    is kept only where its shapes are new, as any other draw is, so no two kept draws share their shapes."""
     firsts, concrete, seen = [], 0, set()
     for seed in seeds:
         # A dry prepare past its cap stops before a draw (`tier_wire.stop_past_cap`).
         stop_past_cap()
+        drawn = None
         try:
             shapes = jax.eval_shape(functools.partial(drawn_on_the_host, draw, seed))
         except _CONCRETE:
             # A draw that reads a concrete value decides its shape on the host: its real draw keys it.
             concrete += 1
-            firsts.append(drawn_on_the_host(draw, seed))
-            continue
+            drawn = drawn_on_the_host(draw, seed)
+            shapes = jax.eval_shape(lambda made: made, drawn)
         leaves, tree = jax.tree.flatten(shapes)
         key = (str(tree), tuple((leaf.shape, str(leaf.dtype), leaf.weak_type) for leaf in leaves))
         if key not in seen:
             seen.add(key)
-            firsts.append(drawn_on_the_host(draw, seed))
+            firsts.append(drawn_on_the_host(draw, seed) if drawn is None else drawn)
     if concrete:
         warnings.warn(f"{label}: {concrete} of its draws read a concrete value of what they draw, each drawn "
                       f"in full to learn its shapes", ConcreteDraws, stacklevel=2)

@@ -165,6 +165,23 @@ def test_a_sites_prepare_draws_each_of_its_seeds_once(tmp_path):
         range(1, staged_units(8)), 1), counts
 
 
+def test_a_sites_prepare_keeps_one_of_its_concrete_draws_of_each_shapes():
+    """A draw that reads a concrete value of what it draws, its shapes decided on the host, is drawn in full
+    at every seed (`ConcreteDraws`), and its prepare keeps one draw of each shapes it finds, as it keeps of
+    any other draw's (row 15598: every such draw was kept, each input tree live through the prepare at
+    once)."""
+    from arm_store import ConcreteDraws, _first_draws
+
+    def draw(seed):
+        drawn = jax.random.normal(jax.random.key(seed), (4,))
+        # Its rows decided by a value it draws: traced abstractly, it reads a concrete one.
+        return jnp.zeros((1 + int(drawn[0] > 0), 3), jnp.float32)
+
+    with pytest.warns(ConcreteDraws):
+        firsts = _first_draws(draw, range(8), "a concrete draw")
+    assert sorted(np.shape(each) for each in firsts) == sorted({np.shape(draw(seed)) for seed in range(8)})
+
+
 def test_sites_sharing_their_programs_compile_each_once_in_a_gpu_parts_prepare(tmp_path, monkeypatch):
     """Two check-1 sites of a GPU tier part's prepare whose arms and truth lower to one program each (a
     family's regimes sharing their arms at one shape, each regime's site its own functions) compile each

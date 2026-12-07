@@ -42,12 +42,28 @@ class ReleaseParity:
     """Each recorded `gradient.<name>`'s head parameter, by its path in the head's tree."""
     blocks: bool = False
     """Whether the release reads its rows in blocks, whose numbering its engine recorded (`blocks`)."""
-    attention: str = "reference"
-    """The attention kernel the release runs on (`generation.chosen(attention=...)`), as its own tests run
-    it."""
+    kernels: Mapping[str, str] = field(default_factory=lambda: {"attention": "reference"})
+    """The kernels the release runs on (`generation.chosen(**kernels)`): its attention's, as its own tests
+    run it, and a port's where the recording is the port's upstream."""
     every_slot: bool = False
     """Whether the recording states its scores at every option slot `[R, Q, O]`, 0 past the real options,
     rather than at the real ones alone."""
+    inputs: Path | None = None
+    """The recording whose same site holds this one's draws, where this one keeps its outputs alone
+    (`record_case(..., store_inputs=False)`): an upstream recorded over the requests another recording laid
+    out."""
+    cuda: tuple[int, int] | None = None
+    """The CUDA compute capability its kernels run natively from (`generation.cuda_at_least`), where it is
+    judged and elsewhere skipped, an upstream's own kernels recorded on CUDA: a port runs its interpreted
+    arithmetic off CUDA, not the upstream's. None for one judged everywhere."""
+
+
+def recorded_inputs(path: Path, site: str) -> Callable[[int], dict[str, np.ndarray]]:
+    """A seed's inputs as the recording at `path` holds them at `site` (`indexed_recording`'s `inputs_of`)."""
+    prefix = f"{site}.input."
+    drawn = {name.removeprefix(prefix): value for name, value in recording(path).items()
+             if name.startswith(prefix)}
+    return lambda seed: {name: value[seed] for name, value in drawn.items()}
 
 
 def assert_answers_as_its_engine(parity: ReleaseParity, scratch: Path) -> None:
@@ -64,7 +80,9 @@ def assert_answers_as_its_engine(parity: ReleaseParity, scratch: Path) -> None:
     # A release of an engine outside Dew states no task of Dew's: its bundle's (`Decide.of`).
     task = Decide.of(Pretrained.load(parity.release(scratch), dtype="float32"))
     seeds = declared_seeds(parity.recording)[parity.site]
-    draw, reference, truth = indexed_recording(recording(parity.recording), parity.site, seeds)
+    draw, reference, truth = indexed_recording(
+        recording(parity.recording), parity.site, seeds,
+        inputs_of=None if parity.inputs is None else recorded_inputs(parity.inputs, parity.site))
     requests = json.loads(parity.requests.read_text())
 
     @jax.jit
