@@ -13,9 +13,8 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn import float_bits, precision
-from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, surrogate
-from dew.nn.kernels import gemm, generation, grouped_quantized, selection, xla_products
+from dew.nn.derivatives import Realization, Statement, bind, contracted, surrogate
+from dew.nn.kernels import gemm, grouped_quantized, selection, xla_products
 from dew.nn.kernels.formats import TernaryWeights, scale_factor
 from dew.nn.kernels.templates.gemm import grouped_spec, launched_whole
 from dew.nn.kernels.templates.gemm.factored import factored, int8_epilogue
@@ -97,9 +96,10 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     codes = (dataclasses.replace(weights, scale=jnp.ones((), jnp.float32)), group_sizes)
     if mosaic:
         one = jnp.ones((), jnp.float32)
-        rules = gemm._packed_weight_rules(launch, lambda w: bank(w, one), interpret_on_cpu, dense=dense)
-        product = contracted("test_a_ternary_weight_product_holds_every_order")(
-            generation.linear_tangent(*rules, live_cotangents=True, kind=KernelGlue()))
+        value, pulled, portable = gemm._packed_weight_rules(launch, lambda w: bank(w, one), interpret_on_cpu,
+                                                            dense=dense)
+        product = bind(Statement("test_a_ternary_weight_product_holds_every_order", meaning=portable),
+                       Realization(value, launch=True, pulled=pulled))
         operands = (words, sizes)
     else:
         # The codes decoded in the product, its derivative's too: what it holds is the words (row 14220).
