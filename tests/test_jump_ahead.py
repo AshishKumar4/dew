@@ -81,6 +81,10 @@ def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch, 
     plan = searched(decoder(room))
     probes = plan["probes"]
     assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
+    # The jump's place is the ladder's own: a keep spent from its forecast quote can cost a place its fit
+    # (row 15751), so a jump keeps nothing beside the place's saves.
+    jump = plan["jump"]
+    assert "kept" not in jump and jump["rung"]["remat"] in (*REMAT_POLICIES, None), jump
 
 
 HEAVY_TEXT = {"text": (np.arange(4 * (SEQ + 1)).reshape(4, SEQ + 1) * 7 % 256).astype(np.int32)}
