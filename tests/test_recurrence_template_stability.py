@@ -224,7 +224,7 @@ def the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime,
         label = label if forms is None else f'{label} ({forms} forms)'
         # Check 1 (`assert_as_exact` and `the_template_is_as_exact_as_fla`) refuses any non-finite leaf on
         # every draw using the prepared executables; a duplicate `assert_finite` pre-pass outside check 1
-        # compiled unprepared on held GPUs (480 s on A100, 562 s on H100). The distance against the portable
+        # compiled unprepared on held GPUs, minutes on an A100 and an H100. The distance against the portable
         # math runs outside its sites, skipped during a GPU tier's prepare.
         preparing = tier_wire.preparing()
         if fla_recorded(hooks):
@@ -272,12 +272,10 @@ def test_each_form_the_template_takes_stays_finite_and_on_par_interpreted(name, 
     tiles most, held as its GPU flow cell is: finite, and its output and final memory on par from float64
     with its reference arm. Held finite alone, a write gate without the delta rule rounded as the SSD is
     (`recurrence_chunk.chunk_rounding`) put its final memory 2.1e4 times the portable math's distance from
-    float64 unseen off a GPU (row 3962). Whole, the cells took 27 to 151 s (Kimi delta attention's aligned
-    keys 128, the rated scan's decays near zero under the accurate forms 151, stab-case at d51a2d2cf): a site
-    each, sharded over the most seeds a cell declares, eight draws a task, where every cell's 64 a task
-    took 966.6 s, Kimi delta attention's decays near zero 329 of it (train 625's CI, armada job
-    20261105212801-7b615468), and a cell's sixteen 638 s, past a train's bound (train de27b8e32's CI, row
-    7458)."""
+    float64 unseen off a GPU (row 3962). Whole, the cells' costs differ severalfold (Kimi delta attention's
+    aligned keys and the rated scan's decays near zero under the accurate forms the longest): a site each,
+    sharded over the most seeds a cell declares, eight draws a task, where every cell's 64 a task and a
+    cell's sixteen ran past a train's bound (row 7458)."""
     the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime, 'forward', forms)
 
 
@@ -293,14 +291,12 @@ interpreted, and their gradients everywhere, which the GPU tier runs whole (test
 SHARDED_ORDINARY = (('vector delta', 'resets on chunk edges'), ('vector delta', 'the decay bound'),
                     ('scalar delta', 'resets on chunk edges'), ('vector delta', 'saturated gates'))
 """The ordinary regimes' cases past a task whole, each a check-1 site of its own recorded seeds over map
-tasks: Kimi delta attention's 32 seeds of 23 interpreted chunks (its 18 documents laid apart) at 10 s a draw
-(16 before its unit queries' recording), and its 64 seeds under the decay bound at 2.2 s (179 and
-146 s whole at CI's rate, train of 2026-11-14 05:20Z); the gated delta net with a decay a head, its 32 draws
-under resets on chunk edges (125 s whole, train 1196's CI, row 11974); and Kimi delta attention's 32
-recorded seeds under saturated gates (its fla recording's, `the_template_is_as_exact_as_fla`; 131 s whole,
-train 1286's CI, row 12969). Their marks are literal parameters (`pytest.param`), as the plan reads a site's
-from the source. The gated delta net's and the rated scan's sites are a task's whole at their sized seeds
-(`SEEDS`, 8 to 32)."""
+tasks: Kimi delta attention's 32 seeds of 23 interpreted chunks (its 18 documents laid apart, its unit queries
+recorded) and its 64 seeds under the decay bound; the gated delta net with a decay a head, its 32 draws under
+resets on chunk edges (row 11974); and Kimi delta attention's 32 recorded seeds under saturated gates (its fla
+recording's, `the_template_is_as_exact_as_fla`; row 12969), each past a task whole. Their marks are literal
+parameters (`pytest.param`), as the plan reads a site's from the source. The gated delta net's and the rated
+scan's sites are a task's whole at their sized seeds (`SEEDS`, 8 to 32)."""
 
 
 COVERED_ORDINARY = {'decays near one': None, 'steep then mild': 'vector delta'}
@@ -332,7 +328,7 @@ def test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_inter
     interpreted and on an H100. Its 128 draws held that alone in a test of eight of them, the same programs on
     the same draws (a duplicate census). Sharded together over the most seeds
     a case declares, every map task set up all 36 cases and drew each one's second stage past its own seeds
-    whatever its first decided: 590 of a 714 s task's seconds drawing (train of 2026-11-14 05:20Z)."""
+    whatever its first decided, most of the task drawing."""
     the_template_stays_finite_and_on_par_where_chunked_forms_break(name, regime, 'forward', forms)
 
 
@@ -381,8 +377,8 @@ def test_kimis_unit_keys_under_tiny_gates_at_the_floor_stays_finite_interpreted(
 
 
 @COMPILES_ON_CPU
-# Four draws a task: a task's setup and compiles 165 cold CPU-s, a draw 30 (REC-inv-a-pertask-*-0a991055;
-# a draw a task paid the setup eight times, two took 125 to 151 s at 3c408b8a5, row 12442).
+# Four draws a task: a task's setup and compiles cost several draws (a draw a task paid the setup eight
+# times, row 12442).
 @pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_kimis_faint_cross_terms_are_as_exact_as_fla_interpreted():
     """Kimi delta attention's 16-bit gradient through the template, interpreted, over one key under faint

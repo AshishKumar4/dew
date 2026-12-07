@@ -210,7 +210,7 @@ def _levels_above(query, key, value, g, weights, *, within):
         out = out + jnp.stack([jnp.zeros_like(read), read], axis=3).reshape(out.shape)
         memory, poisoned = _joined(memory, poisoned, whole[:, :, 1::2, :, None, None])
         # A span's vanished token dominates a NaN gate in it: summed alone, `NaN + -inf` was NaN, the reset
-        # lost and the NaN read past it (train 1423's review).
+        # lost and the NaN read past it.
         whole_cut = whole_cut[:, :, 0::2] | whole_cut[:, :, 1::2]
         whole = jnp.where(whole_cut, -jnp.inf, whole[:, :, 0::2] + whole[:, :, 1::2])
     # Merge time and head groups separately so JAX can carry their Explicit placements through each view.
@@ -229,16 +229,15 @@ def _level_read(memory, poisoned, before, emptied, prefix_spent, weight, facts, 
     (`Residual.LOG_LINEAR_LEVELS`), so a rung that saves names keeps them or recomputes them with its block
     and a plan prices them."""
     # Formed again for the gradient from the pyramid's memory (`jax.checkpoint`), its elementwise decay cheap:
-    # kept, each level's fp32 decayed memories and their masks, a whole fp32 memory a right-half chunk (128 MB
-    # at log-linear-mamba2's 64 heads over 4,096 tokens), were most of a GH200 training peak of 3,048 MB
-    # against fla's 623 (REC-m7-fusions-gh200-1d27e188, REC-m7-loglinear-prof-gh200).
+    # kept, each level's fp32 decayed memories and their masks, a whole fp32 memory a right-half chunk, were
+    # most of a GH200 training peak several times fla's.
     held, held_nan = checkpoint_name(jax.checkpoint(_held_memory, static_argnums=(5,))(
         memory, poisoned, before, emptied, prefix_spent, dtype), Residual.LOG_LINEAR_LEVELS)
     nan_query, infinite_query, zero_query = facts
     reader_nan = (nan_query | jnp.isnan(weight) | (infinite_query & (weight == 0))
                   | (zero_query & jnp.isinf(weight))) & ~reset
     # A reset's or a NaN reader's query and weight zero before their product, so its transpose meets no NaN (a
-    # zero cotangent times a NaN weight was NaN in the query's gradient, train 1455's review).
+    # zero cotangent times a NaN weight was NaN in the query's gradient).
     blocked = reset | reader_nan
     given = jnp.where(blocked[..., None], 0.0, right_queries.astype(work))
     readers = (given * jnp.where(blocked, 0.0, weight)[..., None]).astype(query_dtype)
@@ -259,7 +258,7 @@ def _read(readers, held):
     """Each reader's read of its chunk's held memory, `[B, G, n, r, E, t, P]` (the product's own layout): the
     plain product (`_product`), its derivatives each term a zero factor annihilates, so an overflowed reader
     (an infinite one its finite query and weight formed) meets another output's zero cotangent as zero, not
-    `inf * 0` (train 1455's review), its finite channels' partials kept (train 1466's)."""
+    `inf * 0`, its finite channels' partials kept."""
     return _product('bgnretk,bgnrepk->bgnretp', PLAIN, None, readers, held)
 
 
@@ -314,8 +313,8 @@ def _product_value(spec: str, guarded: bool, placement, a, b):
 
 def _product_tangent(spec: str, guarded: bool, placement, primals, tangents):
     """`_product`'s value and tangent, bilinear: each moving operand's product with the other held, guarded
-    (a zero direction annihilating an infinite operand: the surviving finite channel's tangent, train 1466's
-    review), a linear map whose transposes are the transposed products, guarded and placed as their operand
+    (a zero direction annihilating an infinite operand: the surviving finite channel's tangent), a linear
+    map whose transposes are the transposed products, guarded and placed as their operand
     (`_product_value`), each summed as its operand varies and in its dtype (`sharding.summed_like`), the map's
     own derivative its products' (`generation.linear_map`'s `traced_tangent`): every order a guarded
     product."""
@@ -359,12 +358,12 @@ def _held_memory(memory, poisoned, before, emptied, prefix_spent, dtype):
     in `dtype`, and their rows' NaN-ness `[..., P]`. A NaN input's NaN-ness is carried apart from the numbers
     (`poisoned`, `_chunk_memories`): the held memory's rows a live NaN input reaches and a NaN decay before
     the chunk, their numbers zero in every product and decay (a pullback's zero cotangent times a NaN operand
-    was NaN across a reset: train 1450's review), the read's NaN set once after them. An overflowed memory
+    was NaN across a reset), the read's NaN set once after them. An overflowed memory
     alone (an infinity, or a NaN its products form from finite operands) is zeroed where its decay keeps no
     finite fp32 value (`prefix_spent`, `_dropped`), and an `emptied` chunk's (every read of it discarded); a
     finite one decays as it is (`scan.scaled_exp`, its decay's derivative the cotangent times its decayed
-    value, as the plain formula's): four live decays of -80 took an overflowed read of 2^70 by 2^70 to NaN
-    (train 1379's review)."""
+    value, as the plain formula's): four live decays of -80 took an overflowed read of 2^70 by 2^70 to
+    NaN."""
     left = memory[:, :, 0::2, None]
     rows_nan = poisoned[0][:, :, 0::2, None]
     held_nan = (rows_nan | jnp.isnan(before)[..., None]) & ~emptied[..., 0]
@@ -377,7 +376,7 @@ def _read_decayed(read, local, local_spent, reset, keyed, read_nan):
     """The reads `read` decayed by `local` within their chunk: a reset's zero; a keyed (a non-finite key's)
     or NaN read (`read_nan`) no operand of its decay (its finite keys' dot may overflow), its NaN set after;
     an overflowed read zero where its decay keeps no finite fp32 value (`local_spent`), as a reader of 2^128
-    times its emptied memory was NaN (train 1379's review)."""
+    times its emptied memory was NaN."""
     discarded = (reset[..., None] | keyed[..., None, None] | read_nan
                  | (local_spent[..., None] & ~jnp.isfinite(read)))
     decayed = scan.scaled_exp(jnp.where(discarded, 0.0, read), jnp.where(discarded, 0.0, local[..., None]))
