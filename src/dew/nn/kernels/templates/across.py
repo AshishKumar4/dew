@@ -155,6 +155,16 @@ def lane_value(value: ir.Value, lane: int) -> ir.Value:
                                  result_types=i32, convergent=True)
 
 
+def parts_pitch(columns: int) -> int:
+    """The floats each row of a tile's part spans (`summing`): `columns`, or past them to the nearest pitch
+    of 8 or 24 floats past a multiple of 32, where a warp's fragment stores, 4 rows of 8 floats a phase, fill
+    each bank once; rows a multiple of 32 floats long put the 4 rows on the same banks, 16 past one 2 on
+    each."""
+    if columns % 32 in (8, 24):
+        return columns
+    return columns + min((target - columns) % 32 for target in (8, 24))
+
+
 def summing(shape: tuple[int, ...], consumers: int) -> dict:
     """`summed_across`' allocations for `pl.run_scoped` (collective across the consumers, in a scope after
     the walk's, whose shared memory it reuses): every consumer's fp32 part but the first's, the barrier they
@@ -162,7 +172,9 @@ def summing(shape: tuple[int, ...], consumers: int) -> dict:
     consumer, whose part is the sum."""
     if consumers == 1:
         return {}
-    return {'parts': plgpu.SMEM((consumers - 1, *shape), jnp.float32),
+    # A tile's rows `parts_pitch` floats apart (`summed_across` reads its columns before the pad).
+    padded = (*shape[:-1], parts_pitch(shape[-1])) if len(shape) == 2 else shape
+    return {'parts': plgpu.SMEM((consumers - 1, *padded), jnp.float32),
             'ready': plgpu.Barrier(num_arrivals=consumers - 1, num_barriers=1),
             'read': plgpu.Barrier(num_arrivals=1, num_barriers=1)}
 
@@ -178,9 +190,13 @@ def summed_across(value, scratch: dict, wg, consumers: int, store: Callable) -> 
         return
     parts, ready, read = scratch['parts'], scratch['ready'], scratch['read']
 
+    def part(index):
+        # A part's columns, before its rows' pad (`summing`).
+        return parts.at[index, :, pl.ds(0, value.shape[-1])] if value.ndim == 2 else parts.at[index]
+
     @pl.when(wg > 0)
     def _():
-        parts[wg - 1] = value
+        part(wg - 1)[...] = value
         plgpu.barrier_arrive(ready.at[0])
         plgpu.barrier_wait(read.at[0])
 
@@ -189,7 +205,7 @@ def summed_across(value, scratch: dict, wg, consumers: int, store: Callable) -> 
         plgpu.barrier_wait(ready.at[0])
         total = value
         for other in range(consumers - 1):
-            total = total + parts[other]
+            total = total + part(other)[...]
         plgpu.barrier_arrive(read.at[0])
         store(total)
 

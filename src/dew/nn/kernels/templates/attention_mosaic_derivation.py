@@ -339,7 +339,7 @@ def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mo
 
 
 _BACKWARD_PRICE_WORK: collections.OrderedDict[
-    Hashable, Held[tuple[tuple[bool, emission.Work, int, int | None], ...] | None]
+    Hashable, Held[tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None]
 ] = collections.OrderedDict()
 """Hookless backward pricing work keyed by `(hookless_op, operand_specs, config, target, contexts)` so
 paramless score-hook variants reuse the plain backward's traced kernel work."""
@@ -352,8 +352,8 @@ def backward_price_work(
     config: BackwardTiles,
     target: targets.GpuTarget,
     dq_prefix: str,
-) -> tuple[tuple[bool, emission.Work, int, int | None], ...] | None:
-    """Trace `hookless`'s backward launch at `config` and return `(is_dq, work, programs, held)` per
+) -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
+    """Trace `hookless`'s backward launch at `config` and return `(is_dq, work, programs, held, warps)` per
     emitted kernel, cached across calls sharing the same hookless launch, operand shapes, config, target
     and derivation contexts (`_cache.holding`)."""
     leaves, structure = jax.tree.flatten(operands)
@@ -362,7 +362,7 @@ def backward_price_work(
                                       for leaf in leaves))
     work_key = (hookless, operand_specs, config, target, derivation_contexts())
 
-    def trace_work() -> tuple[tuple[bool, emission.Work, int, int | None], ...] | None:
+    def trace_work() -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
         identity = report._identity(hookless, ba, target)
 
         def priced(*args):
@@ -376,7 +376,8 @@ def backward_price_work(
             return None
         return tuple(
             (assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
-             launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target))
+             launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target),
+             launched.warps)
             for kernel, launched in found)
 
     return _cache.holding(_BACKWARD_PRICE_WORK, work_key, trace_work, DERIVATIONS_HELD)

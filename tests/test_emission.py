@@ -15,7 +15,7 @@ from reference_error import ahead_arm
 from dew.nn import division, programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import emission, emitted, mosaic, operation_work
+from dew.nn.kernels.templates import emission, emitted, mosaic, mosaic_sm80, operation_work, swizzling
 from dew.nn.kernels.templates.cost import Chain, Stated, Work
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -335,6 +335,27 @@ def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measur
     assert (two < one, two == one) == (overlapped, not overlapped)
 
 
+def test_an_a100s_resident_programs_hide_a_sixth_of_each_others_issue_intervals():
+    """A launch whose issue slots wait out its warps' intervals (one warp a scheduler, `cost.latency_bound`)
+    prices two programs held on an A100 multiprocessor at their calibrated hiding: another program's warps
+    hide part of a program's intervals (`Multiprocessor.resident_issue_share`), so two held together take
+    less than two one at a time, where the parent priced them at no hiding, and more than an H100's, whose
+    programs, unmeasured, hide them whole."""
+    from dew.nn.kernels.templates import cost
+
+    def held_over_alone(part: str) -> float:
+        target = generation.gpu_target(part)
+        programs = 2 * target.multiprocessors
+        work = Work(operations=programs * 4e8)
+        alone, two = (cost.launch_seconds(work, programs, target, resident=resident, warps=4)
+                      for resident in (1, 2))
+        return two / alone
+
+    a100, h100 = held_over_alone("NVIDIA A100-SXM4-40GB"), held_over_alone("NVIDIA H100 80GB HBM3")
+    # Two held programs hide part of each other's intervals on an A100, all of them on an H100.
+    assert h100 < a100 < 1, (a100, h100)
+
+
 def _read_twice(product, z):
     """`product + z` times `product`: one multiply's output read by an add and by a multiply."""
     return (product + z) * product
@@ -495,6 +516,45 @@ def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
     reductions = ("global_reductions", "pair_reductions", "quad_reductions")
     assert [getattr(barriered, name) for name in reductions] == [getattr(plain, name) for name in reductions]
     assert any(getattr(plain, name) for name in reductions)
+
+
+@pytest.mark.parametrize(("staging", "tiled"), [(64, False), (128, False), (64, True)],
+                         ids=["chunked", "whole", "tiled"])
+def test_an_sm80_accumulators_adds_through_shared_memory_request_half_the_sectors(staging, tiled):
+    """An sm80 accumulator's atomic adds into global memory (`mosaic_sm80.CpAsync.added`) through a shared
+    staging of its rows, a chunk of its columns at a time or all of them, plain or in 8 x 8 tiles
+    (`mosaic_sm80.ADDED_TILE`): a warp's add reads a row's consecutive floats, or a tile's 4 rows of 8,
+    half the 32-byte sectors the accumulator's own fragments request (8 rows of 4 lanes' adjacent pairs a
+    warp's add), and the staged kernel compiles for an A100."""
+    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16), m_warps=4)
+    shape = (64, 128)
+
+    def launch(staged: bool):
+        kind = plgpu.SMEM((shape[0], staging), jnp.float32, transforms=(
+            plgpu.TilingTransform(mosaic_sm80.ADDED_TILE),) if tiled else ())
+
+        def body(o_ref):
+            def adds(smem):
+                value = plgpu.layout_cast(jnp.zeros(shape, jnp.float32), family.layout)
+                family.added(value, o_ref, interpret=False, smem=smem if staged else None)
+
+            # Allocated as a family's body allocates it, its staging noted (`swizzling.staging_of`).
+            swizzling.run_scoped(adds, kind)
+
+        return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32),
+                            compiler_params=plgpu.CompilerParams())
+
+    def requests(staged: bool) -> float:
+        # Counted as an A100 lowers them: scalar adds a lane (global f32 adds take vectors from sm90).
+        with generation.assumed("sm80"):
+            traced = jax.make_jaxpr(emission.costed(launch(staged), Stated(steps=0, bytes_accessed=0)))()
+            (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                         if "cost_estimate" in equation.params]
+            return emission.work_of(kernel).global_reductions
+
+    fragments, staged = requests(staged=False), requests(staged=True)
+    assert fragments == 2 * staged > 0, (fragments, staged)
+    lowered_for(launch(staged=True), (), "sm80").compile()
 
 
 def _counted_division(target, operands, forms) -> Work:
