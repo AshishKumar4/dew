@@ -276,6 +276,32 @@ def test_an_exact_extractions_solves_are_counted_by_their_verdicts_outcome(tmp_p
     assert unsourced == {"unkeyable": cold["solved"]}
 
 
+def test_a_verdict_kept_by_another_process_after_a_miss_counts_the_solve_as_cold(tmp_path, monkeypatch):
+    """An integer program whose verdict another process keeps just after this one's read found none
+    (`stored.verdict` missing, then `keep_verdict` from elsewhere): its solve counts as cold (`solved`), the
+    outcome of the one read it made, never `refused`, which a second look at the store, finding the
+    newcomer's file, called it (row 15830's review)."""
+    from scipy.sparse import csr_array
+
+    from dew.algebra import extract, records, stored
+
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
+    read = stored.verdict
+
+    def raced(name, width):
+        found = read(name, width)
+        stored.keep_verdict(name, 1.0, np.ones(width))
+        return found
+
+    monkeypatch.setattr(stored, "verdict", raced)
+    one = np.ones(1)
+    with records.scope():
+        optimum, _ = extract._solved("0" * 40, 1, one, csr_array(np.ones((1, 1))), one, np.asarray([np.inf]),
+                                     one, (np.zeros(1), np.full(1, 2.0)))
+        assert records.verdicts() == {"solved": 1}, records.verdicts()
+    assert optimum == 1.0
+
+
 def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past_it():
     """A reciprocal squared 16 times (`x^-65536`) read by the factored view (`factored.normalized`, an error
     search's `normalized` candidate): its quotient's divisors pass the view's degree (`factored.DEGREE`), so

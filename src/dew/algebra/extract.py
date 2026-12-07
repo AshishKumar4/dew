@@ -396,11 +396,12 @@ def _solved(name: str | None, width: int, cost: np.ndarray, matrix, lower: np.nd
 
     if name is None:
         records.record_verdict("unkeyable")
-    elif (held := stored.verdict(name, width)) is not None:
-        records.record_verdict("held")
-        return held
     else:
-        records.record_verdict("refused" if stored.verdict_kept(name) else "solved")
+        found = stored.verdict(name, width)
+        if found.held is not None:
+            records.record_verdict("held")
+            return found.held
+        records.record_verdict("refused" if found.refused else "solved")
     optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality, bounds=bounds,
                    options=dict(ALGEBRA.value.oracle))
     if optimum.status == 2:
