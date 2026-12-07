@@ -8,7 +8,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Kernels and performance
 
-- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5363, 5623, 5634, 5666, 13557, 13562, 13588, 13743, 13751, 15242, 15847, 15848]
+- GEMM cells at parity: the template the default on every NVIDIA cell. [1295, 153, 2109, 5363, 5623, 5634, 5666, 13557, 13562, 13588, 13743, 13751, 15242, 15848]
 - One recurrence algebra, the template for every form and product, and port retirement. [2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14370, 14462, 14493]
 - The kernel challenge's lessons in the templates. [5271]
