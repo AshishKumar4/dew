@@ -24,12 +24,11 @@ fold's reach, and its overflowed rows again shifting under headroom). Its legali
 import dataclasses
 import functools
 from collections.abc import Callable, Sequence
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.float_bits import TWO_FACTOR_REACH
 from dew.nn.kernels import generation, launches, targets
@@ -238,7 +237,7 @@ def logits_ahead(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, *
 
 def pairs_turns(family: mosaic.Family, tiles: Tiles) -> bool:
     """Whether a launch's two consumers take their turns on the tensor cores in pairs of barriers
-    (`Family.meeting`, `_PingPong`): by default, unless its pin says not (`Tiles.turns`), on a family whose
+    (`Family.meeting`, `mosaic.Turns`): by default, unless its pin says not (`Tiles.turns`), on a family whose
     producer loads every step (`Family.takes_pingpong`). A walk that defers its weighted values takes them so
     (FlashAttention 3's warp-scheduler barriers: on named barriers at parity with the deferring walk alone,
     0.998-1.047x a GH200's d128 forward's, M-NA-126); another takes its turns at the pair's first
@@ -246,64 +245,15 @@ def pairs_turns(family: mosaic.Family, tiles: Tiles) -> bool:
     return tiles.turns is not False and tiles.consumers == 2 and family.takes_pingpong
 
 
-class _PingPong(NamedTuple):
-    """A deferring walk's turns on the tensor cores (`pairs_turns`, FlashAttention 3's warp-scheduler
-    barriers): a consumer takes its turn at its own barrier, which its arrival and its partner's open
-    (`take`), before it issues a step's products, and opens its partner's after issuing them (`give`), so the
-    two issue in turn and each one's softmax runs under the other's products; a step it passes
-    (`Family.walk_own`'s) takes and gives its turn alike (`passed`). Consumer 1 opens consumer 0's first
-    turn before the walk (`start`), and consumer 0 takes the turn past its last after it (`end`): every phase
-    of both barriers is whole at a walk's end, a persistent launch's tile's too. On a GPU the barriers are
-    named hardware ones (`plgpu.CtaBarrier`, `named`: a turn one BAR.SYNC, a hand-off one BAR.ARRIVE, as
-    FlashAttention 3's `warp_scheduler_barrier_sync`/`_arrive`), where shared-memory barriers took a phase
-    load, a fence, an atomic arrival and a polling loop each (M-NG-97); interpreted, shared ones (`meeting`).
-    """
-
-    family: mosaic.Family
-    barriers: Any
-    consumer: jax.Array | int
-    named: bool
-
-    def _taken(self, at) -> None:
-        if self.named:
-            plgpu.barrier_arrive_and_wait(self.barriers.at[at])
-        else:
-            self.family.turn(self.barriers.at[at], 2)
-
-    def _given(self, at) -> None:
-        if self.named:
-            plgpu.barrier_arrive(self.barriers.at[at])
-        else:
-            self.family.turn(self.barriers.at[at], 2, wait=False)
-
-    def take(self) -> None:
-        self._taken(self.consumer)
-
-    def give(self) -> None:
-        self._given(1 - self.consumer)
-
-    def passed(self) -> None:
-        self.take()
-        self.give()
-
-    def start(self) -> None:
-        pl.when(self.consumer == 1)(lambda: self._given(0))
-
-    def end(self) -> None:
-        pl.when(self.consumer == 0)(lambda: self._taken(0))
-
-
 def turn_barriers(family: mosaic.Family, tiles: Tiles, *, deferred: bool, interpret: bool):
     """A launch's consumers' turns' allocation: two named hardware barriers of the pair where a `deferred`
-    walk takes its turns in pairs (`pairs_turns`, `_PingPong`), whose turns arrive and wait in one
+    walk takes its turns in pairs (`pairs_turns`, `mosaic.Turns`), whose turns arrive and wait in one
     instruction; two shared ones where it is interpreted or another walk's turns arrive and wait apart
-    (`Family.meeting`, `Family.turn`'s `arrive`/`wait`: a named barrier has no wait of its own); else the
-    family's one (`Family.schedule`)."""
+    (`Family.turn_barriers`' unnamed, `Family.turn`'s `arrive`/`wait`: a named barrier has no wait of its
+    own); else the family's one (`Family.schedule`)."""
     if not pairs_turns(family, tiles):
         return family.schedule(tiles.consumers)
-    if interpret or not deferred:
-        return family.meeting(tiles.consumers)
-    return plgpu.CtaBarrier(num_arrivals=2, num_barriers=2)
+    return family.turn_barriers(tiles.consumers, named=deferred and not interpret)
 
 
 def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_width: int, dtype,
@@ -1350,7 +1300,7 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
               relay=None, codes: _Codes | None = None, value_width: int,
               first_at: Callable | None = None, decided: after_walk.Decided | None = None,
               past_walks: Callable | None = None, segmented: bool = False, walking=None,
-              reach: tuple | None = None, pingpong: "_PingPong | None" = None):
+              reach: tuple | None = None, pingpong: "mosaic.Turns | None" = None):
     """A consumer's query block (batch row, head and key head `place`): its walk of the key tiles it reads
     through the family's streams (`algebra.plain_step` a step) from the hooks' initial state, the score hook
     on each tile, passing the `streamed` range its partner alone reads; its output under the output hook,
@@ -1365,7 +1315,7 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
     `decided`: its verdict reads its walk's bound too (`_bound_unit`). `walking`: a persistent tile's walk
     (`persistent.PersistentWalk`, `attention_mosaic_launch._persisted`) of the key tiles `reach`, its pair's,
     which it walks whole, its own masked past its reach. `pingpong`: a deferring walk's turns on the tensor
-    cores with its partner (`_PingPong`), each step's and each passed one's."""
+    cores with its partner (`mosaic.Turns`), each step's and each passed one's."""
     row, head, _ = place
     family, tiles = program.family, program.tiles
     if relay is not None:
@@ -1803,8 +1753,8 @@ def _walk_of(family: mosaic.Family, streams, lo, hi, counted, *, interpret: bool
 
     return walk
 
-def _paired_walk(paired: "_PingPong | None", walk: Callable[[], tuple]) -> tuple:
-    """`walk()` between a deferring walk's first and last turns where it takes them in pairs (`_PingPong`'s
+def _paired_walk(paired: "mosaic.Turns | None", walk: Callable[[], tuple]) -> tuple:
+    """`walk()` between a deferring walk's first and last turns where it takes them in pairs (`mosaic.Turns`'s
     `start` and `end`), so every phase of both barriers is whole at its end; `walk()` alone otherwise."""
     if paired is None:
         return walk()

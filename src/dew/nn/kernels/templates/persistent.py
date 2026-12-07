@@ -18,7 +18,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from dew.nn import derivative_kinds, derivatives
 
 if TYPE_CHECKING:
-    from dew.nn.kernels.templates.mosaic import Family
+    from dew.nn.kernels.templates.mosaic import Family, Turns
 
 
 class Scheduled(NamedTuple):
@@ -135,27 +135,27 @@ def tiled(tiles: tuple[int, ...], schedule: Callable, visit: Callable, *, axis: 
 
 
 def consumed(family: Family, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
-             store: Callable, index, walking: Callable, *, axis: str, turns=None) -> tuple[jax.Array, ...]:
+             store: Callable, index, walking: Callable, *, axis: str,
+             turns: Turns | None = None) -> tuple[jax.Array, ...]:
     """Consumer role `index`'s tiles of a persistent kernel (`tiled`'s), issued and finished in turn
     (`Family.persist`'s `issue` and `finish`): each tile's accumulators `issue(index, tile, walk,
     active=...)`, `walk` its steps' (`walking(counter, scheduled, done)`, a `PersistentWalk` built where the
     tile is visited) where it streams any, a walk of none (`unwalked`) where not, then `finish(index, tile,
     accs, store, active=...)`. Returns the counter and the turn past the last tile (`tiled`'s).
 
-    With `turns` (`Family.meeting`'s two barriers of two consumers' arrivals: ping-pong, `persist`'s
-    `pingpong`), each tile is its owner's alone, the active tiles' turn counted (`done`) alternating between
-    the two consumers, so each walks its own tiles at the shared counter and passes over its partner's. Its
-    products take the tensor cores in turn: an owner arrives at its own barrier and waits for its partner's
-    arrival there, issues the tile, then arrives at its partner's barrier, and finishes the tile while its
-    partner issues the next (FlashAttention-3's alternation; consumer 1 arrives once at consumer 0's barrier
-    before its first tile, so consumer 0 goes first). No arrival overruns a phase: a consumer's next arrival
-    at a barrier comes after its own wait at its other barrier, which needs its partner's arrival there, which
-    comes only after the partner's wait at this barrier completed the phase before. Past the last tile, the
-    consumer the next tile would be its arrives at its own barrier once more and waits there, completing and
-    observing the phase its partner's last arrival opened (consumer 1's first, where no tile ran), so no
-    barrier ends with an arrival pending or a phase its waiter has not seen."""
+    With `turns` (`mosaic.Turns`, consumer `index`'s: ping-pong, `persist`'s `pingpong`), each tile is its
+    owner's alone, the active tiles' turn counted (`done`) alternating between the two consumers, so each
+    walks its own tiles at the shared counter and passes over its partner's. Its products take the tensor
+    cores in turn: an owner takes its turn, issues the tile, gives its partner the next, and finishes the
+    tile while its partner issues the next (FlashAttention-3's alternation; consumer 1 gives once before its
+    first tile, so consumer 0 goes first). No arrival overruns a phase: a consumer's next arrival at a
+    barrier comes after its own take at its other barrier, which needs its partner's arrival there, which
+    comes only after the partner's take at this barrier completed the phase before. An inactive tile takes no
+    turn. Past the last tile, the consumer the next tile would be its takes once more, completing the phase
+    its partner's last give opened (consumer 1's first, where no tile ran), so no barrier ends with an
+    arrival pending or a phase its waiter has not seen."""
     if turns is not None:
-        pl.when(index == 1)(lambda: family.turn(turns.at[0], 2, wait=False))
+        turns.start()
 
     def visit(counter, scheduled: Scheduled, done):
         active, tile = scheduled.active, scheduled.tile
@@ -168,12 +168,12 @@ def consumed(family: Family, tiles: tuple[int, ...], schedule: Callable, issue: 
             pl.when(active)(lambda: run(walk, active=True))
             pl.when(~active)(lambda: run(unwalked(family), active=False))
             return
-        mine, alternating = done % 2 == index, turns
+        mine, paired = done % 2 == index, turns
 
         def owned():
-            family.turn(alternating.at[index], 2)
+            paired.take()
             accumulators = issue(index, tile, walk, active=True)
-            family.turn(alternating.at[1 - index], 2, wait=False)
+            paired.give()
             finish(index, tile, accumulators, store, active=True)
 
         pl.when(active & mine)(owned)
@@ -181,5 +181,5 @@ def consumed(family: Family, tiles: tuple[int, ...], schedule: Callable, issue: 
 
     counter, done = tiled(tiles, schedule, visit, axis=axis)
     if turns is not None:
-        pl.when(done % 2 == index)(lambda: family.turn(turns.at[index], 2))
+        turns.end(done % 2)
     return counter, done

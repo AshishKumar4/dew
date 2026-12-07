@@ -311,7 +311,7 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
         located = functools.partial(located_at, program)
         # A deferring walk takes no turns at one barrier (a turn a step after issuing both products, a meeting
         # of the two, lost to the overlap alone on a GH200, 1.68 FA3's time against 1.31, M-NA-92); where
-        # pinned it takes them in pairs (`fwd._PingPong`). Another walk's turns at the pair's first.
+        # pinned it takes them in pairs (`mosaic.Turns`). Another walk's turns at the pair's first.
         turns = not program.deferred and (not program.ahead if tiles.turns is None else tiles.turns)
         paired = fwd.pairs_turns(family, tiles)
         schedule = refs.schedule.at[0] if paired else refs.schedule
@@ -364,7 +364,7 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                           row if read.sources is None else read.sources[row], lax.div(head, group),
                               tiles.block_k, interpret), value_width=value_width, decided=refs.decided,
                       past_walks=walked, segmented=segmented, walking=walking, reach=reach,
-                      pingpong=(fwd._PingPong(family, refs.schedule, index, named=not interpret)
+                      pingpong=(mosaic.Turns(family, refs.schedule, index, named=not interpret)
                                 if paired and program.deferred else None))
 
         if persistent:
