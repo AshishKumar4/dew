@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 class Partition:
     """Dew: extents end to end, each whole tiles (`starts`: each one's first tile): a launch's tiles over
     several arrays in order, tile t the one `which(t)`'s, its own tile `t - starts[which(t)]`. Matrices side
-    by side partition a launch's column tiles (`mosaic_gpu.Beside`); chained products its steps
+    by side partition a launch's column tiles (`beside.Beside`); chained products its steps
     (`Chained`)."""
 
     starts: tuple[int, ...]

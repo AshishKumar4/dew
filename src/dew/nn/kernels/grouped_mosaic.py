@@ -1674,8 +1674,8 @@ class MosaicGmm(_Mosaic):
 
     def _takes_beside(self, ba, config: tiling.Tiles, target=None) -> bool:
         """Whether `config` runs the call's matrices side by side (`gmm_call`'s `beside`), as the launch
-        refuses them (`mosaic_gpu.beside_refusal`): the call's parts, its swap and its scales among them."""
-        from .templates.gemm import mosaic_gpu, pricing
+        refuses them (`beside.refusal`): the call's parts, its swap and its scales among them."""
+        from .templates.gemm import beside, pricing
 
         arguments, hooks = ba.arguments, ba.arguments['hooks']
         widths = tuple(each.shape[1 if arguments['trans_rhs'] else 2]
@@ -1684,7 +1684,7 @@ class MosaicGmm(_Mosaic):
                  arguments.get('gather'), arguments.get('scatter'), config.swapped or None,
                  self._scaled or None)
         family = pricing.family_of(config, arguments['tokens'].dtype, target)
-        return mosaic_gpu.beside_refusal(config, family, widths, parts=parts) is None
+        return beside.refusal(config, family, widths, parts=parts) is None
 
     def _fwd(self, tokens: jax.Array, kernel: jax.Array, sizes: jax.Array,
              prologue_operands: tuple = (), epilogue_operands: tuple = (), paired: jax.Array | None = None,

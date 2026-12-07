@@ -92,6 +92,13 @@ from dew.nn.kernels.templates.gemm.allocations import (
     stores_whole,
     tgmm_allocations,
 )
+from dew.nn.kernels.templates.gemm.beside import (
+    Beside,
+    BesideRefs,
+    matrix_columns,
+    rhs_index,
+    stored as stored_beside,
+)
 from dew.nn.kernels.templates.gemm.boundaries import (
     stage_rewrite,
     step_origin,
@@ -102,7 +109,6 @@ from dew.nn.kernels.templates.gemm.boundaries import (
 )
 from dew.nn.kernels.templates.gemm.chained import (
     Chained,
-    Partition,
     flag_row,
     flags_declared,
     guarded_walk,
@@ -489,7 +495,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                     reading=reading, epilogue=epilogue, flags=(flags_gmem, pair, tiles.sharing, tiles.splits),
                     sides=sides, awaited=awaits.awaited(active),
                     partials=None if tail is None else (workspace, ready, pairs))
-                _stored(finished, tile, out, beside)
+                stored_beside(finished, tile, out, beside)
             walks = (tiles.splits * walk.grid[0] * walk.grid[1],) if tail is None else (tail.segments, pairs)
             family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
@@ -646,11 +652,11 @@ def _prefetched(tiles: Tiles, grid: tuple, depth: int, transpose_rhs: bool, inte
         del lhs_gmem
         _, column_tile = tail_of.planar_snake(lax.axis_index("programs"), grid, 1, tiles.grid_block_n)
         if beside is None:
-            view = (_matrix_columns(matrix_gmem.at[0], column_tile, block_n=tiles.block_n,
-                                    transpose_rhs=transpose_rhs), _rhs_index(transpose_rhs))
+            view = (matrix_columns(matrix_gmem.at[0], column_tile, block_n=tiles.block_n,
+                                    transpose_rhs=transpose_rhs), rhs_index(transpose_rhs))
         else:
             (side_by_side,), _ = beside.read((matrix_gmem,), refs)  # its refs bound as the body binds them
-            view = side_by_side.columns(0, column_tile, _rhs_index(transpose_rhs))
+            view = side_by_side.columns(0, column_tile, rhs_index(transpose_rhs))
         return [rings.viewed(view, block, step) for step in range(min(tiles.stages, depth // tiles.block_k))]
 
     return {'prefetched': prefetched}
@@ -1344,7 +1350,7 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
     scales' at the tile's rows."""
     rows = pl.ds(row_start, tiles.block_m)
     family = family_of(tiles, _products_dtype(lhs_gmem, matrix_gmems, packed_rows))
-    rhs_index = _rhs_index(transpose_rhs)
+    matrix_index = rhs_index(transpose_rhs)
     # The joined rows (`gmm`'s `joined`) are viewed as the rows are.
     joined = matrix_gmems.get(JOINED)
     matrix_gmems = {name: gmem for name, gmem in matrix_gmems.items() if name != JOINED}
@@ -1354,16 +1360,16 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
         rows_of = {'rows': lhs_gmem, **({} if joined is None else {JOINED: joined})}
         return {**{name: (gmem.at[pair_rows], lambda j: rings.Paired((0, first + j), 0))
                    for name, gmem in rows_of.items()},
-                **{name: (_matrix_columns(gmem.at[group.matrix], column_tile, block_n=columns,
+                **{name: (matrix_columns(gmem.at[group.matrix], column_tile, block_n=columns,
                                           transpose_rhs=transpose_rhs),
-                          lambda j: rings.Paired(rhs_index(first + j), 0 if transpose_rhs else 1))
+                          lambda j: rings.Paired(matrix_index(first + j), 0 if transpose_rhs else 1))
                    for name, gmem in matrix_gmems.items()}}
     # A product's rows and matrix: each its block of a ref and its step's index, ordinary or chained.
     row_block, row_step = (lambda gmem: gmem.at[rows]), (lambda j: (0, first + j))
-    matrix_of = functools.partial(_matrix_columns, column_tile=column_tile, block_n=tiles.block_n,
+    matrix_of = functools.partial(matrix_columns, column_tile=column_tile, block_n=tiles.block_n,
                                   transpose_rhs=transpose_rhs)
     matrix_block, matrix_step = ((lambda gmem: matrix_of(gmem.at[group.matrix])),
-                                 (lambda j: rhs_index(first + j)))
+                                 (lambda j: matrix_index(first + j)))
 
     # Chained products' rows and matrices the same views, each step's from the product it falls in
     # (`Chained.view`, its step translated to the product's own).
@@ -1667,123 +1673,6 @@ def _rewritten(family: mosaic.Issuer, prologue, axes_of: tuple, mine, tiles_of: 
 def _split(refs: tuple, prologue: int, epilogue: int) -> tuple:
     """Dew: a kernel's refs after its operands: the prologue's side operands, the epilogue's, the outputs."""
     return refs[:prologue], refs[prologue:prologue + epilogue], refs[prologue + epilogue:]
-
-
-@dataclasses.dataclass(frozen=True)
-class Beside(Partition):
-    """Dew: matrices side by side (`gmm`'s `rhs` and its `beside`), each of the call's groups, depth and
-    orientation and a width of its own (`widths`), whole tiles of `block_n` columns: one launch's column tiles
-    over their columns in order, column tile t the matrix `which(t)`'s, its column tile `t - starts[which]`
-    (`starts`, each one's first), its accumulators stored into that one's output alone. A launch's static
-    configuration, no array of its own: its matrices are the launch's operands, in the kernel its refs
-    (`read`, `BesideRefs`)."""
-
-    widths: tuple[int, ...]
-    block_n: int
-    transpose_rhs: bool
-
-    @classmethod
-    def taken(cls, matrices: tuple, tiles: Tiles, family: mosaic.Family, *, transpose_rhs: bool,
-              parts: tuple) -> "Beside | None":
-        """`matrices` (`rhs` and `gmm`'s `beside`) side by side where there are more than one, refused as
-        `beside_refusal` says; None for one."""
-        if len(matrices) == 1:
-            return None
-        widths = tuple(matrix.shape[1 if transpose_rhs else 2] for matrix in matrices)
-        refusal = beside_refusal(tiles, family, widths, parts=parts)
-        if refusal is not None:
-            raise ValueError(refusal)
-        block_n = tile_columns(tiles, family)
-        return cls(cls.started(widths, block_n), widths, block_n, transpose_rhs)
-
-    @property
-    def width(self) -> int:
-        """Their columns together, the launch's."""
-        return sum(self.widths)
-
-    def stored(self, finished: Callable, tile: tuple, outputs: tuple) -> None:
-        """A column tile's accumulators stored (`finished`) into its own matrix's output (`outputs`), at its
-        own columns."""
-        which = self.which(tile[2])
-        for index, start in enumerate(self.starts):
-            local = (*tile[:2], tile[2] - start, *tile[3:])
-            pl.when(which == index)(functools.partial(finished, local, o_gmems=(outputs[index],)))
-
-    def read(self, matrix_gmems: tuple, refs: tuple) -> tuple[tuple, tuple]:
-        """In the kernel, the launch's matrix streams (`matrix_gmems`), the first reading each column tile's
-        own matrix (`BesideRefs`: the first's ref and the others', the next of `refs`), and the refs past
-        them."""
-        others, refs = refs[:len(self.starts) - 1], refs[len(self.starts) - 1:]
-        return (BesideRefs(self, (matrix_gmems[0], *others)), *matrix_gmems[1:]), refs
-
-    def declared(self, lhs, matrices: tuple, dtype, m: int) -> tuple:
-        """Each of `matrices`' output, `[rows, its width]` in `dtype`, its rows `lhs`'s sized by the
-        launch."""
-        rows = outputs.axis(lhs, 0).sized(m)
-        return tuple(outputs.output(dtype, rows, outputs.axis(matrix, 1 if self.transpose_rhs else 2))
-                     for matrix in matrices)
-
-
-@dataclasses.dataclass(frozen=True)
-class BesideRefs:
-    """Dew: matrices side by side (`beside`) in a kernel, `gmems` their refs in order: a step's block read
-    from the tile's matrix (`columns`)."""
-
-    beside: Beside
-    gmems: tuple
-
-    def columns(self, group_matrix, column_tile, index_map: Callable) -> rings.Among:
-        """A group's view at a launch's column tile: each matrix's at its own column tile, its step's block at
-        `index_map`'s indices, the one the tile reads (at every step) chosen as a ring loads it
-        (`rings.Among`)."""
-        beside = self.beside
-        which = beside.which(column_tile)
-        return rings.Among(lambda step: which, tuple(
-            (_matrix_columns(gmem.at[group_matrix], column_tile - start, block_n=beside.block_n,
-                             transpose_rhs=beside.transpose_rhs), index_map)
-            for gmem, start in zip(self.gmems, beside.starts, strict=True)))
-
-
-def _stored(finished: Callable, tile: tuple, out: tuple, beside: Beside | None) -> None:
-    """Dew: a tile's accumulators stored (`finished`) into `out`, or where its columns are matrices side by
-    side, into its own matrix's output (`Beside.stored`)."""
-    if beside is None:
-        finished(tile, o_gmems=out)
-    else:
-        beside.stored(finished, tile, out)
-
-
-def beside_refusal(tiles: Tiles, family: mosaic.Family, widths: tuple[int, ...], *,
-                   parts: tuple) -> str | None:
-    """Dew: why a launch at `tiles` on `family` cannot run matrices of `widths` side by side (`Beside`), None
-    where it can: one would read or store a column tile as more than its own matrix's with hooks, a pair,
-    scales, tables, transposed or packed rows or a swapped launch (`parts`, None where the call has none), a
-    depth split, on a family whose products span a pair (each CTA its half of the pair's columns, which may
-    lie in two matrices), or one whose transport selects no step's source among arrays
-    (`Transport.selects_sources`: cp.async's pipeline takes each stream's one array, `mosaic_sm80`); and each
-    width whole column tiles, one at least (a matrix of no columns is no column tile of the launch, its
-    products apart). Exact sums are a tile's accumulation alone, whichever matrix it reads, so they are taken.
-    The launch's refusal (`gmm`) and the router's eligibility read it alike."""
-    if any(part is not None for part in parts):
-        return ("matrices side by side take no hooks, pair, scales, tables, transposed or packed rows, "
-                "swapped launch")
-    if tiles.splits > 1 or family.pairs_product or not family.selects_sources:
-        return "matrices side by side take no depth split, a pair's products or a pipeline's walk"
-    columns = tile_columns(tiles, family)
-    if any(width % columns or not width for width in widths):
-        return f"matrices side by side are whole tiles of {columns} columns each, one at least: {widths}"
-    return None
-
-
-def _matrix_columns(gmem, column_tile, *, block_n: int, transpose_rhs: bool):
-    """Dew: a group's matrix at a column tile: its rows (`transpose_rhs`'s `[width, depth]`) or columns."""
-    columns = pl.ds(column_tile * block_n, block_n)
-    return gmem.at[columns] if transpose_rhs else gmem.at[:, columns]
-
-
-def _rhs_index(transpose_rhs: bool):
-    """A pipeline step's block of the matrix's column tile: its depth block `step`."""
-    return (lambda step: (0, step)) if transpose_rhs else (lambda step: (step, 0))
 
 
 def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *, tiles: Tiles, out_dtype,
@@ -2112,10 +2001,8 @@ def _tgmm_streamed(operands: tuple, groups: tuple, shape: tuple, *, tiles: Tiles
 
     def body(sizes_gmem, starts_gmem, ends_gmem, blocks_gmem, block_starts_gmem, order_gmem, lhs_gmem,
              rhs_gmem, *refs):
-        table_gmems, refs = _tables_placed(tables, refs)
-        *side_gmems, o_gmem = refs
-        side_gmems, workspace = (side_gmems, None) if tail is None else (side_gmems[:-1], side_gmems[-1])
-        scale_gmems, side_gmems = scales_of.apart(side_gmems, step_scales is not None)
+        table_gmems, side_gmems, scale_gmems, workspace, o_gmem = _tgmm_refs(
+            tables, refs, tail=tail, scaled=step_scales is not None)
         ready = None if tail is None else family.partials_ready((pair, pairs, consumers), bool(interpret))
         schedule = functools.partial(
             _tgmm_scheduled, groups=(sizes_gmem, blocks_gmem, block_starts_gmem, order_gmem),
@@ -2241,6 +2128,17 @@ def _tables_placed(tables: tuple, refs: tuple) -> tuple:
         placed.append(None if table is None else refs[0])
         refs = refs if table is None else refs[1:]
     return tuple(placed), refs
+
+
+def _tgmm_refs(tables: tuple, refs: tuple, *, tail, scaled: bool) -> tuple:
+    """Dew: a `tgmm` kernel's refs past its rows and cotangent, named: its gather tables' (`_tables_placed`),
+    its side operands', its step scales' (where `scaled`), a balanced `tail`'s partials (None without one),
+    and its output's."""
+    table_gmems, refs = _tables_placed(tables, refs)
+    *side_gmems, o_gmem = refs
+    side_gmems, workspace = (side_gmems, None) if tail is None else (side_gmems[:-1], side_gmems[-1])
+    scale_gmems, side_gmems = scales_of.apart(side_gmems, scaled)
+    return table_gmems, side_gmems, scale_gmems, workspace, o_gmem
 
 
 def _sides_loaded(family: mosaic.Family, side_gmems: list, prologue_axes: tuple, fixed: tuple, refs: list,
