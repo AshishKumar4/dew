@@ -695,7 +695,16 @@ def dx_sum_scale(states: int) -> float:
     """The power of two the backward sums dx's `states + 1` terms at (the skip's and each state's), each
     finite: one over the least power of two at or past their count, so no partial sum in any order leaves
     fp32's range, and every term's significand kept where it stays normal (a power of two scales it exactly
-    there)."""
+    there). Summed from the skip's term, each state's added in turn, the skip cancels a state's term before a
+    smaller one is added: summed apart and the skip added past them, an A100's `-2^127` skip against two
+    `2^127` terms overflowed to `inf` and a `2^-24` term past a cancelling pair rounded away (row 15850);
+    summed from the skip at no headroom, a `2^127` skip and a `2^127` term reached `inf` before a `-2^127`
+    one cancelled them (row 15860). A state's term takes the headroom on the larger of its factors
+    (`algebra.selective_adjoint`'s `dx_scale`), so the walk holds no step vector of its own: lifting a
+    subnormal step's terms into the normal range held a lifted step and its inverse across the loop, which
+    spilled an A100's backward at 8 tokens and three programs and stepped it to two programs of 16 (row
+    15543). A term within the headroom's binades of fp32's least normal rounds as a subnormal, the fast
+    form's finite imprecision at that edge, which the accurate forms' sums hold (kernel-templates.md §0)."""
     return 2.0 ** -states.bit_length()
 
 
@@ -1056,19 +1065,7 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                                  (walked(channel), load(resets_ref.at[row, span])))
 
             skip = parameters_ref[states, channel]
-            # dx summed from the skip's term, each state's term added in turn, so the skip cancels a state's
-            # term before a smaller one is added, every term at the sum's headroom (`dx_sum_scale`), a power
-            # of two, so no partial sum of its `states + 1` finite terms leaves fp32's range in either order
-            # they cancel in: summed apart and the skip added past them, an A100's `-2^127` skip against two
-            # `2^127` terms overflowed to `inf` and a `2^-24` term past a cancelling pair rounded away (row
-            # 15850); summed from the skip at no headroom, a `2^127` skip and a `2^127` term reached `inf`
-            # before a `-2^127` one cancelled them (row 15860). A state's term takes the headroom on the
-            # larger of its factors (`selective_adjoint`'s `dx_scale`), so the loop holds no step vector of
-            # its own: lifting a subnormal step's terms into the normal range held a lifted step and its
-            # inverse across the loop, which spilled an A100's backward at 8 tokens and three programs and
-            # stepped it to two programs of 16 (row 15543). A term within the headroom's binades of fp32's
-            # least normal rounds as a subnormal, the fast form's finite imprecision at that edge, which the
-            # accurate forms' sums hold (kernel-templates.md §0).
+            # dx summed from the skip's term, each state's added in turn, at its headroom (`dx_sum_scale`).
             room = jnp.float32(dx_sum_scale(states))
             dx_init = skip * dys * room
             ranged = (None if flags_ref is None else
