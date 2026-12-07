@@ -138,7 +138,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         merging it, where they hold (`_holds`), else None: none for a swapped or split tile, which balances
         none, and none asked of the register model where no tail is planned (a priced walk deducts the
         tail's saving, `pricing.Walk.priced`'s `tail`); `planned`, the call as `config` runs it (`_ran`)."""
-        if config.swapped or config.splits > 1:
+        from .templates.gemm import pricing
+
+        # Asked before the call is aligned to the tile (`_ran`), which pads an unaligned operand.
+        if config.swapped or config.splits > 1 or not pricing.merges(
+                config, ba.arguments['tokens'].dtype, dense=self._merging_dense(ba), target=target):
             return None
         ran, tile = self._ran(ba, config, target) if planned is None else planned
         plan = self._tail_plan(ba, ran, tile, target)
@@ -146,6 +150,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             return None
         merging = self._registers(ran, tile, merging=True, target=target)
         return (plan, merging) if self._holds(ran, tile, merging, target) else None
+
+    def _merging_dense(self, ba) -> bool:
+        """Whether `ba` is one product whose last wave a balanced tail may split (`pricing.merges`' `dense`):
+        a dense call's, no second matrix paired with it or beside it, no scales its steps read."""
+        call = ba.arguments
+        return (bool(call.get('dense')) and call.get('paired') is None and not call.get('beside')
+                and not self._scaled)
 
     def _planned_tail(self, ba, config: tiling.Tiles, target) -> tail_of.Tail | None:
         """The balanced tail the launch at `config` takes (`_balancing`), whose saving its priced walk
@@ -165,8 +176,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         from .templates.gemm import pricing, quantized, row_tiles
 
         call = ran.arguments
-        dense = (bool(call.get('dense')) and call.get('paired') is None
-                 and not call.get('beside') and not self._scaled)
+        dense = self._merging_dense(ran)
         dtype = call['tokens'].dtype
         if not pricing.merges(config, dtype, dense=dense, target=target) or config.swapped:
             return None
@@ -536,9 +546,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     def _walks_alone(self, ba) -> bool:
         """Whether `ba` is one dense product walked alone (the walk `pricing.SplitWalk` prices): every row one
         group's, no second matrix paired with it, beside it or chained to it, no scales its steps read."""
-        call = ba.arguments
-        return (bool(call.get('dense')) and call.get('paired') is None and not call.get('beside')
-                and not call.get('chained') and not self._scaled)
+        return self._merging_dense(ba) and not ba.arguments.get('chained')
 
     def _priced(self, ba, tile: tiling.Tiles, target):
         """The launch's walk of `ba` at `tile` (`pricing.Walk`, the one its kernel states) as its planner
