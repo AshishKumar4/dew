@@ -822,6 +822,44 @@ def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, 
         np.testing.assert_array_equal(held[name], leaf, err_msg=name)
 
 
+def test_a_run_changing_an_adapted_runs_loop_trains_its_factors_over_the_loop_it_now_runs(tmp_path,
+                                                                                          monkeypatch):
+    """A language model's run that trained an adapter over an implicitly looped decoder starts another that
+    changes the loop (three passes, a θ row for each later pass: `Loop.theta_passes`) and names no adapter
+    of its own: its adapter is bound to the decoder the loop now runs, its base stays frozen, every weight
+    as the adapter run left it but θ, each of whose rows is the adapter run's one θ, and it trains the
+    factors alone (row 15727: the adapted class cloned with the new loop planned off the old base)."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                           dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
+    first = dataclasses.replace(lm(tmp_path, drawn=False), model=looped)
+    adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
+                         lora=LoRA(rank=2, modules=("q_proj",)))
+    loop = Loop(3, implicit=True, step_norm=False, theta_passes=3)
+    changed = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
+                                  source=SourceOptions(step="latest"), loop=loop,
+                                  model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
+    started = changed.prepare().objective
+    assert started.model.loop == loop
+    stepped, _ = trained(changed, tmp_path, "changed")
+    assert FROZEN in stepped.variables
+
+    # Each collection's leaves by their paths, on the host.
+    before, after, factors, moved = (
+        {path: np.asarray(leaf) for path, leaf in flatten_dict(dict(tree)).items()}
+        for tree in (adapter.variables[FROZEN], stepped.variables[FROZEN], adapter.variables["params"],
+                     stepped.variables["params"]))
+    assert set(after) == set(before), sorted(set(after) ^ set(before))[:8]
+    for path, leaf in before.items():
+        expected = np.broadcast_to(leaf, (loop.steps - 1, *leaf.shape)) if "loop_theta" in path else leaf
+        np.testing.assert_array_equal(after[path], expected, err_msg=str(path))
+    assert set(moved) == set(factors) and any(np.any(moved[path] != leaf) for path, leaf in factors.items())
+
+
 def test_a_removed_loops_own_modules_leave_its_adapter_and_its_other_targets_stay(tmp_path, monkeypatch):
     """An adapter over a looped decoder targeting a projection besides the loop's own exit gate, its loop
     removed (`_unlooped`): the gate's target leaves with the gate and the other stays, bound to the decoder
