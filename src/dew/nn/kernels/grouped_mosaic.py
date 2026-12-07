@@ -127,18 +127,31 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
               planned: tuple | None = None) -> tuple[int | None, tail_of.Tail | None]:
         """A consumer thread's registers at `config` and its balanced `Tail` plan (or None); `planned`, the
         call as `config` runs it where its caller holds it (`_ran`)."""
-        ran, tile = self._ran(ba, config, target) if planned is None else planned
-        plan = None if config.splits > 1 or config.swapped else self._tail_plan(ba, ran, tile, target)
-        if plan is not None:
-            merging = self._registers(ran, tile, merging=True, target=target)
-            if self._holds(ran, tile, merging, target):
-                return merging, plan
-        return self._registers(ran, tile, merging=False, target=target), None
+        planned = self._ran(ba, config, target) if planned is None else planned
+        if (balanced := self._balancing(ba, config, target, planned)) is not None:
+            return balanced[1], balanced[0]
+        return self._registers(*planned, merging=False, target=target), None
 
-    def _balancing(self, ba, config: tiling.Tiles, target) -> tail_of.Tail | None:
-        """The balanced tail the launch at `config` takes (`_tail`), whose saving its priced walk deducts
-        (`pricing.Walk.priced`'s `tail`): none for a swapped or split tile, which balances none."""
-        return None if config.swapped or config.splits > 1 else self._tail(ba, config, target)[1]
+    def _balancing(self, ba, config: tiling.Tiles, target,
+                   planned: tuple | None = None) -> tuple[tail_of.Tail, int | None] | None:
+        """The balanced tail the launch at `config` takes (`_tail_plan`) and a consumer thread's registers
+        merging it, where they hold (`_holds`), else None: none for a swapped or split tile, which balances
+        none, and none asked of the register model where no tail is planned (a priced walk deducts the
+        tail's saving, `pricing.Walk.priced`'s `tail`); `planned`, the call as `config` runs it (`_ran`)."""
+        if config.swapped or config.splits > 1:
+            return None
+        ran, tile = self._ran(ba, config, target) if planned is None else planned
+        plan = self._tail_plan(ba, ran, tile, target)
+        if plan is None:
+            return None
+        merging = self._registers(ran, tile, merging=True, target=target)
+        return (plan, merging) if self._holds(ran, tile, merging, target) else None
+
+    def _planned_tail(self, ba, config: tiling.Tiles, target) -> tail_of.Tail | None:
+        """The balanced tail the launch at `config` takes (`_balancing`), whose saving its priced walk
+        deducts (`pricing.Walk.priced`'s `tail`)."""
+        balanced = self._balancing(ba, config, target)
+        return None if balanced is None else balanced[0]
 
     def _tail_programs(self, ba, config: tiling.Tiles, target) -> int:
         return (self._programs(config, target) if self.STAGED_ROWS
@@ -615,7 +628,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         tiles (`_aligned` given no tile): the tile a launch runs whether its depth and width are padded or
         run partial (`_partial_axes`); its tiles priced by `operands` where given (a swapped binding's by
         the call's own swapped walk: `MosaicGmm._tile`), else `ba`'s (`_priced_operands`), and ranked by
-        `walk` where given, else a dense call's own (`_walk_seconds`: its waves and epilogue,
+        `walk` where given, else, for one dense product walked alone (`_walks_alone`: the walk its launch
+        prices, no second product a step), its own (`_walk_seconds`: its waves and epilogue,
         `derivation.derived`'s `walk`)."""
         from .templates.gemm import derivation, hooks
 
@@ -626,7 +640,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         rows, depth, width = self._generated_extents(ba)
         # Each tile planned and taken staging its outputs as its epilogue reads them out (`_staged`).
         formed = functools.partial(self._staged, ba, target=target)
-        if walk is None and call.arguments.get('dense'):
+        if walk is None and self._walks_alone(call):
             walk = functools.partial(self._walk_seconds, call, target=target)
         # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile
         # (`derivation.paired_first`), each its own derivation, the first that holds a tile taken.
@@ -1324,11 +1338,13 @@ class MosaicGmm(_Mosaic):
         is (`_priced`: the call's own operands, swapped); None where it runs as it is."""
         swapped = self._swapped(ba, target)
         # No ping-pong tile: a swapped tile's rows are each consumer's half (`_pingpong_refuses`). Each tile
-        # walked as the call's swapped launch walks it (`_priced`).
+        # of one product walked alone ranked as the call's swapped launch walks it (`_priced`).
+        walk = ((lambda tile: self._walk_seconds(ba, dataclasses.replace(tile, swapped=True), target))
+                if self._walks_alone(ba) else None)
         tile = None if swapped is None else self._derived(swapped, target, admits=lambda tile: (
             self._left_fits(ba, tile, target) and tile.block_m <= SWAPPED_ROWS and not tile.pingpong),
             operands=lambda tile: self._operand_bytes(ba, dataclasses.replace(tile, swapped=True)),
-            walk=lambda tile: self._walk_seconds(ba, dataclasses.replace(tile, swapped=True), target))
+            walk=walk)
         return None if tile is None else dataclasses.replace(tile, swapped=True)
 
     def _tile(self, ba, target) -> tiling.Tiles | None:
@@ -1425,7 +1441,7 @@ class MosaicGmm(_Mosaic):
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target),
                            serial=pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums')
-                           else 0.0, tail=self._balancing(ba, tile, target))
+                           else 0.0, tail=self._planned_tail(ba, tile, target))
 
     def _slice_bytes(self, ba, config: tiling.Tiles, target) -> int:
         """One depth slice's fp32 partials as a split launch at `config` declares them
@@ -1896,7 +1912,7 @@ class MosaicTgmm(_Mosaic):
         their passes (`SplitWalk.passes`), its balanced tail's saving the call's own (`_tail`)."""
         from .templates.gemm import pricing
 
-        tail = self._balancing(ba, tile, target)
+        tail = self._planned_tail(ba, tile, target)
         ba = self._aligned(ba, target, config=tile)
         depth, _, width = self._generated_extents(ba)
         tokens, cotangent = ba.arguments['tokens'], ba.arguments['cotangent']

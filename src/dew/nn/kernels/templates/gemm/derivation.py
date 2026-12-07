@@ -111,8 +111,9 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
         return None  # no step the call's depth takes, so no tile (a 64-deep NVFP4 product on tcgen05's 256)
 
     padded = grouped and not dense
-    price_of = functools.partial(_tile_cost, family=family, target=target, dtype=dtype, rows=rows,
-                                 width=width, padded=padded, operands=operands, walk=walk)
+    price_of = functools.cache(functools.partial(  # each tile priced once (`_best_width`, `_scheduled`)
+        _tile_cost, family=family, target=target, dtype=dtype, rows=rows, width=width, padded=padded,
+        operands=operands, walk=walk))
 
     def tiled(consumers: int, programs: int, sharing: int, layouts: tuple) -> tuple[Tiles | None, bool]:
         """The tile `consumers` take at `programs` a multiprocessor on `layouts`, `sharing` of them splitting
@@ -234,15 +235,17 @@ def _tile_cost(tile: Tiles, *, family: mosaic.Family, target, dtype, rows: int, 
     rank its tiles alike. `operands(tile)`, where given, the launch's operands' bytes and decoded forms
     (`grouped_matmul.MosaicGmm._operand_bytes`: a packed or converted matrix's, row 5387), else `dtype`'s.
     `walk(tile)`, where given, the launch's walk's seconds at the tile (`derived`'s `walk`: its waves and its
-    epilogue), which then stands for its seconds per element-step."""
+    epilogue), which then stands for its seconds per element-step, infinite where the device states no
+    rate."""
+    row_tile, columns = pricing.tile_rows(tile, family), pricing.tile_columns(tile, family)
+    if walk is not None:
+        walked = walk(tile)
+        return None if math.isinf(walked) else (walked, 1.0 / tile.block_m + 1.0 / columns)
     itemsize = jnp.dtype(dtype).itemsize
     itemsizes, decoded = ((itemsize, itemsize), (None, None)) if operands is None else operands(tile)
     seconds = pricing.step_seconds(tile, target, itemsizes, decoded, issued=dtype)
     if seconds is None:
         return None
-    row_tile, columns = pricing.tile_rows(tile, family), pricing.tile_columns(tile, family)
-    if walk is not None:
-        return walk(tile), 1.0 / tile.block_m + 1.0 / columns
     row_work = (rows + row_tile / 2) if padded else (axes.whole(rows, row_tile))
     col_pad = (axes.whole(width, columns)) / max(width, 1)
     return (seconds * row_work * col_pad / (tile.block_m * columns * tile.block_k),
