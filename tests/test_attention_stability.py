@@ -1509,6 +1509,23 @@ def test_a_quotient_narrows_to_16_bits_as_its_exact_value_does(dtype):
     alone = algebra.midpoint_settled(jnp.asarray(rounded), jnp.asarray(acc), jnp.asarray(divisor), narrow)
     found = np.asarray(alone.astype(narrow).astype(jnp.float32), np.float64)
     np.testing.assert_array_equal(found[midpoint], expected[midpoint])
+    # A register epilogue whose quotient was already saturated within `narrow` cannot reach the overflow
+    # midpoint (even on infinite or NaN sums), so `settled_store(..., held=narrow)` matches running
+    # `midpoint_settled` bit for bit, while an unsaturated call (`held=None`) still settles the midpoint.
+    registered = algebra.Forward("full", 1, ids=False, scale=1.0, narrowed=narrow, registered=True)
+    extra_acc = np.asarray([np.inf, -np.inf, np.nan, 0.0, -0.0], np.float32)
+    extra_div = np.asarray([1.0, 2.0, 1.0, 0.0, 1.0], np.float32)
+    all_acc = jnp.asarray(np.concatenate([acc, extra_acc]))
+    all_div = jnp.asarray(np.concatenate([divisor, extra_div]))
+    with np.errstate(all="ignore"):
+        all_out = jnp.asarray(np.concatenate([rounded, extra_acc / extra_div]))
+    sat = template.saturated(all_out, algebra.finite(all_acc), narrow)
+    skipped = algebra.settled_store(registered, sat, all_acc, all_div, hooked=False, held=narrow)
+    explicit = algebra.midpoint_settled(sat, all_acc, all_div, narrow)
+    np.testing.assert_array_equal(np.asarray(skipped).view(np.uint32), np.asarray(explicit).view(np.uint32))
+    unheld = algebra.settled_store(registered, jnp.asarray(rounded), jnp.asarray(acc), jnp.asarray(divisor),
+                                   hooked=False, held=None)
+    np.testing.assert_array_equal(np.asarray(unheld).view(np.uint32), np.asarray(alone).view(np.uint32))
     held = narrowing_settled(jnp.float32(jnp.finfo(narrow).max), jnp.float32(65522.0),
                                      jnp.float32(1.0), narrow)
     assert held == jnp.finfo(narrow).max
