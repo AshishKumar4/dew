@@ -14,7 +14,7 @@ import contextlib
 import contextvars
 import dataclasses
 import threading
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Literal, get_args
 
 from dew import _cache
@@ -105,21 +105,23 @@ def record_pass(seconds: float) -> None:
 def record_stored(outcome: StoredOutcome) -> None:
     """Record one stored derivation's lookup by its `outcome`: the store's reading or writing, done whether or
     not a replacement it was made for is kept, recorded as the kept program's at once (`proposing`)."""
-    if outcome not in get_args(StoredOutcome):
-        raise ValueError(f"no stored derivation's outcome {outcome!r}")
-    with _GUARD:
-        for held in (_current(), *_STORED_RECORDING.get()):
-            held.stored[outcome] += 1
+    _count(outcome, StoredOutcome, lambda held: held.stored)
 
 
 def record_verdict(outcome: VerdictOutcome) -> None:
     """Record one exact extraction's solve by its `outcome` (`VerdictOutcome`), the store's work done whether
     or not a replacement it was made for is kept, as `record_stored` records a derivation's."""
-    if outcome not in get_args(VerdictOutcome):
-        raise ValueError(f"no verdict's outcome {outcome!r}")
+    _count(outcome, VerdictOutcome, lambda held: held.verdicts)
+
+
+def _count(outcome: str, outcomes, counter: Callable[[Records | Recorded], collections.Counter]) -> None:
+    """One `outcome` (one of the `outcomes` literal's) counted in this context's records and every `recording`
+    a stored outcome reaches (`_STORED_RECORDING`), in the `counter` each holds."""
+    if outcome not in get_args(outcomes):
+        raise ValueError(f"no outcome {outcome!r} among {get_args(outcomes)}")
     with _GUARD:
         for held in (_current(), *_STORED_RECORDING.get()):
-            held.verdicts[outcome] += 1
+            counter(held)[outcome] += 1
 
 
 def rewrites() -> tuple[AlgebraReport, ...]:

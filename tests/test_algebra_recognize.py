@@ -1396,6 +1396,7 @@ def test_a_recurrences_kernels_are_asked_apart_for_each_placement_of_its_operand
     on one Explicit mesh, replicated and split, in either order: each placement's probe traces its call at
     its own types (`forms.typed`), where a key of shapes and dtypes alone handed the second placement the
     first's probe, traced at the other's types (row 15820)."""
+    from jax.core import ShapedArray
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.algebra import recognize
@@ -1405,7 +1406,8 @@ def test_a_recurrences_kernels_are_asked_apart_for_each_placement_of_its_operand
     traced = []
 
     def call(*values):
-        traced.append(tuple(jax.typeof(value).sharding.spec for value in values))
+        avals = [jax.typeof(value) for value in values]
+        traced.append(tuple(aval.sharding.spec for aval in avals if isinstance(aval, ShapedArray)))
         return values[0]
 
     with jax.set_mesh(mesh):
