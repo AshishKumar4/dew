@@ -2270,7 +2270,7 @@ def vanished(exponents, base2: bool = False) -> tuple[jax.Array, jax.Array]:
     loses a later -1 to its rounding). The one reading of the threshold: a walk's chunk (`_walked`), a
     chunk's spans (`_decays_value`) and a turned call's turns' gradient (`templates.recurrence.turned`) go
     through it, where three copies of it left the turned gradient's prefixes summing vanished tokens (row
-    8426, audit KPM-02)."""
+    8426)."""
     cut = exponents <= vanishing(exponents.dtype, base2)
     return jnp.where(cut, 0.0, exponents), cut
 
