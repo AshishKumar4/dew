@@ -2,6 +2,8 @@
 counted from its body, as each warpgroup runs it."""
 
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -17,6 +19,7 @@ from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import emission, emitted, mosaic, operation_work
 from dew.nn.kernels.templates.cost import Chain, Stated, Work
+from dew.nn.nested import nested
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
 
@@ -495,6 +498,88 @@ def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
     reductions = ("global_reductions", "pair_reductions", "quad_reductions")
     assert [getattr(barriered, name) for name in reductions] == [getattr(plain, name) for name in reductions]
     assert any(getattr(plain, name) for name in reductions)
+
+
+def _thread_hash(i, rounds: int = 6):
+    """Integer arithmetic of a thread's index alone (`emission._static`): `rounds` of a hash's multiply-xor,
+    each round's two operations reading the round before's value."""
+    for k in range(rounds):
+        i = ((i * jnp.int32(0x45D9F3B + k)) ^ (i >> 7)) & jnp.int32(0x7FFFFFFF)
+    return (i & jnp.int32(0xFF)).astype(jnp.float32)
+
+
+@pytest.mark.parametrize("rounds", [6, 40])
+@pytest.mark.parametrize("nesting", ["inline", "nested"])
+def test_a_helpers_static_work_counts_once_for_each_value_it_computes(nesting, rounds):
+    """A helper's static work (of a thread's index alone) counted as an A100's compile computes it: called
+    twice on the same index, once, its second call's merged with its first (the compile's CSE: an A100's
+    SASS of the two calls held one call's integer instructions, row 15676), inline or as a nested program,
+    and in a loop's every trip once for the launch (hoisted); called on two indices, twice (the SASS twice
+    one call's); at 40 rounds as at 6, its numbering keyed shallow (each round's two operations read the
+    round before's value, which a key naming its operands' whole keys would repeat twice a round)."""
+    hashed = functools.partial(_thread_hash, rounds=rounds)
+    helper = nested(hashed) if nesting == "nested" else hashed
+    vector = jax.ShapeDtypeStruct((128,), jnp.float32)
+
+    def counted(arm: str) -> float:
+        def body(x_ref, y_ref, o_ref):
+            i = lax.broadcasted_iota(jnp.int32, (128,), 0)
+            x, y = x_ref[...], y_ref[...]
+            if arm == "one":
+                o_ref[...] = x + helper(i)
+            elif arm == "equal":
+                o_ref[...] = x + helper(i) + y + helper(i)
+            elif arm == "distinct":
+                o_ref[...] = x + helper(i) + y + helper(i ^ jnp.int32(5))
+            else:
+                o_ref[...] = lax.fori_loop(0, 16, lambda _, acc: acc + x + helper(i) + y + helper(i),
+                                           jnp.zeros_like(x))
+
+        launch = plgpu.kernel(body, out_type=vector, compiler_params=plgpu.CompilerParams())
+        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(vector, vector)
+        (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                     if "cost_estimate" in equation.params]
+        return emission.work_of(kernel).integer_operations
+
+    one = counted("one")
+    assert counted("equal") == counted("looped") == one < counted("distinct"), (nesting, one)
+
+
+def _low_and_high(x):
+    """A word's low byte and high bits: two fields from one read, each a mask or a shift of its bits."""
+    bits = lax.bitcast_convert_type(x, jnp.uint32)
+    return bits & jnp.uint32(0xFF), bits >> jnp.uint32(8)
+
+
+@pytest.mark.parametrize("nesting", ["inline", "nested"])
+def test_a_helpers_folded_and_unread_work_counts_none(nesting):
+    """What an A100's compile drops of a helper counts none, inline or as a nested program, as it inlines the
+    nested one into its caller: its work on a literal alone, which the compile folds (the SASS of such a
+    call held a bare kernel's, row 15676), and a field its caller reads none of (a nested call's body
+    counted toward the outputs its caller reads, as an inline one's dead code is dropped)."""
+    helper = nested(_thread_hash) if nesting == "nested" else _thread_hash
+    fields = nested(_low_and_high) if nesting == "nested" else _low_and_high
+    vector = jax.ShapeDtypeStruct((128,), jnp.float32)
+
+    def counted(arm: str) -> float:
+        def body(x_ref, o_ref):
+            x = x_ref[...]
+            if arm == "literal":
+                o_ref[...] = x + helper(jnp.int32(3))
+            elif arm == "low":
+                o_ref[...] = x + fields(x)[0].astype(jnp.float32)
+            else:
+                bits = lax.bitcast_convert_type(x, jnp.uint32)
+                o_ref[...] = x + (bits & jnp.uint32(0xFF)).astype(jnp.float32)
+
+        launch = plgpu.kernel(body, out_type=vector, compiler_params=plgpu.CompilerParams())
+        traced = jax.make_jaxpr(emission.costed(launch, Stated(steps=0, bytes_accessed=0)))(vector)
+        (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                     if "cost_estimate" in equation.params]
+        return emission.work_of(kernel).integer_operations
+
+    assert counted("literal") == 0, nesting
+    assert counted("low") == counted("direct") > 0, nesting
 
 
 def _counted_division(target, operands, forms) -> Work:
