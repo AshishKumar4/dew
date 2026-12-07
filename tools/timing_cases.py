@@ -262,7 +262,7 @@ def joined(cell: dict, implementation: str) -> tuple:
 
         def __call__(self, x):
             gates = (self.b, self.a)
-            if joins(gates, Choice.DELTA_GATES):
+            if joins(gates, Choice.DELTA_GATES, x):
                 b, a = jnp.moveaxis(joined_dense(x, gates, axis=-1), -1, 0)
                 return b, a
             return self.b(x), self.a(x)

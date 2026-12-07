@@ -165,6 +165,29 @@ def owners(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# tools/timing_cases.py
+# ---------------------------------------------------------------------------
+
+def test_the_delta_gates_timing_cells_time_one_function_joined_and_apart():
+    """A gated delta net's b and a gates as the timing harness times them (`joined`'s "delta_gates" cells,
+    the layer built through its own initialization, row 15895) compile and run in each arm, each on the route
+    it names (the builder refuses another), and compute one function: the output and every gradient of the
+    joined arm are the apart arm's to a 16-bit product's rounding, so the arms differ in how the gates
+    multiply, never in what."""
+    tool = load("timing_cases")
+    cell = {"model": "qwen3.5-4b", "join": "delta_gates", "heads": 4, "tokens": 16, "kind": "train"}
+    ran = {}
+    for arm in ("joined", "apart"):
+        call, draw = tool.joined(cell, arm)
+        ran[arm] = jax.tree.leaves(jax.tree.map(np.asarray, call(*draw(0))))
+    assert len(ran["joined"]) == len(ran["apart"]) == 5
+    for joined, apart in zip(ran["joined"], ran["apart"], strict=True):
+        wide = apart.astype(np.float32)
+        np.testing.assert_allclose(joined.astype(np.float32), wide, rtol=2 ** -7,
+                                   atol=2 ** -7 * float(np.abs(wide).max()))
+
+
+# ---------------------------------------------------------------------------
 # tools/trace_window.py
 # ---------------------------------------------------------------------------
 
