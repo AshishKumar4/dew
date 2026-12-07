@@ -41,6 +41,7 @@ from .grouped_cells import (
     CUTLASS_FORWARD,
     GH200_KINDS,
     MEASURED,
+    NORM_SIDES,
     REFERENCE,
     SCOREBOARDS,
     TEMPLATE,
@@ -327,7 +328,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
              if timed.holds(matrix, rows, arithmetic, stored, epilogue)), None)
 
     hooks = options['hooks']
-    formed_by = timed(formed=True) if hooks.prologue is not None else None
+    formed_by = timed(formed=True) if normed_prologue(hooks) else None
     # Products side by side, paired or chained are one launch's, a cell of their own, keyed by their joined
     # matrix where a receipt timed it (`TOGETHER`), whatever their first matrix's.
     compound = _compound(call)
@@ -359,6 +360,15 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     # A pair, matrices side by side or chained products: Mosaic GPU's launch alone takes them
     # (`_mosaic_takes`).
     return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None)
+
+
+def normed_prologue(hooks: Hooks) -> bool:
+    """Whether a call's prologue reads the sides a norm's apply reads as the formed receipts timed it
+    (`grouped_cells.NORM_SIDES`: a value of each row's, its statistics, then one of each depth's, its
+    weight): a prologue reading other sides or none (a shift, an activation) is no formed cell (row 15864: a
+    shift's took the norm's winner). The sides, not the arithmetic: a prologue of a row's scale and a depth's
+    bias reads as a norm's until a prologue states its form as an epilogue does (`StatedEpilogue`)."""
+    return hooks.prologue is not None and tuple(map(tuple, hooks.prologue_axes)) == NORM_SIDES
 
 
 def stated_consumers(epilogue) -> tuple | None:

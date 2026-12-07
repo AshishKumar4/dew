@@ -389,6 +389,11 @@ tokens each, no other count, so the cells hold there alone and a product over ot
 route (kernel-templates.md §1: a cell over its timed rows; row 13167's audit: 24,576 to 49,152 claimed,
 32,768 never timed; M-EM-54's 49,152 a whole step's, not each product's)."""
 
+NORM_SIDES = (('rows',), ('depth',))
+"""The sides a norm's apply in a product's prologue reads, as the formed receipts timed it (`NORMED`,
+`GH200_NORMED`): a value of each row's (its statistics) then one of each depth's (its weight); a call whose
+prologue reads other sides is no formed cell (`grouped_matmul.normed_prologue`)."""
+
 NORMED = ((Timed(frozenset(NORMED_08B), 12288, 12288), M_EM_65, ('sm80',)),)
 """The normed projections' receipts the template won: what they timed, the receipt, the generations they ran
 on, each a formed product's forward and kernel gradient the template's. The GH200's, re-timed at today's
