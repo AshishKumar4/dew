@@ -952,20 +952,23 @@ class _Passes:
             # A pass at or before the cut exits without passing its own gradient back.
             exit_stop, enter_stop = cut is not None and steps.stop - 1 <= cut, steps.start == cut
             # A training step whose block draws dropout masks, its own or the running adapter's branches'
-            # (`adapter_dropout`: an adapter on this decoder or on a model holding it, any target), or draws
-            # from any stream of the call's (`draws`, its first pass's: a memory mixer's network's dropout,
-            # row 15800), keeps the scan, whose split of the step's key (`split_rngs`, below Linen's own
-            # fold, which no public form reads) a saved run's exact resume draws its masks by (row 15682):
-            # one program's call draws from no stream (`once`).
+            # (`adapter_dropout`: an adapter on this decoder or on a model holding it, any target), keeps the
+            # scan, whose split of the step's key (`split_rngs`, below Linen's own fold, which no public form
+            # reads) a saved run's exact resume draws its masks by (row 15682).
             model = self.model
-            drawn = model.dropout_rate or model.attention_dropout_rate or adapter_dropout() or self.draws
-            unstacked = self.train and not drawn
+            dropped = model.dropout_rate or model.attention_dropout_rate or adapter_dropout()
             # A step whose quantized products round their gradients stochastically draws Qwix's stream in
-            # every pass (`QuantizedTrace.rounds_stochastically`), which one program's call draws none of: its
-            # passes are traced apart, each drawing its own, as before they were called (`once`).
+            # every pass (`QuantizedTrace.rounds_stochastically`), which neither one program's call nor the
+            # scan carries: where it drops no masks of its own its passes are traced apart, each drawing every
+            # stream it reads, as before they were called (`once`), and an initialization's alike.
             trace = _cache.QUANTIZED_TRACE.value
             rounds = trace is not None and trace.rounds_stochastically
-            if (len(steps) == 1 or (unstacked and (model.is_initializing() or rounds))
+            apart = self.train and not dropped and (model.is_initializing() or rounds)
+            # Any other step whose block draws from a stream of the call's (`draws`, its first pass's: a
+            # memory mixer's network's dropout, row 15800) keeps the scan too: one program's call draws from
+            # no stream (`once`).
+            unstacked = self.train and not dropped and not self.draws
+            if (len(steps) == 1 or apart
                     or (loop.exiting and (self.decode or reads)) or captures_any_method(self.model)):
                 # One pass is its own program, as each is where a training step draws its parameters or
                 # its rounding; a decode's exits write their codas' caches pass by pass; a capture of any
@@ -1293,19 +1296,13 @@ def counted_branch(step, passes, backprop_steps: int | None) -> jax.Array:
     return jnp.where(step >= passes, 0, jnp.where(step < passes - backprop_steps, 1, 2)).astype(jnp.int32)
 
 
-_ROUTED_STREAMS = frozenset({'params', 'stochastic_rounding'})
-"""The streams whose draws route a step's passes by rules of their own (`_Passes.fixed`): an initialization's
-parameters, and a quantized product's stochastic rounding (`QuantizedTrace.rounds_stochastically`), which
-traces the passes of a step drawing no other stream apart and leaves a step's that draws one its scan."""
-
-
 def _draws(module: nn.Module) -> int:
-    """How many keys `module` and every module below it have drawn from the call's streams but those routed
-    by rules of their own (`_ROUTED_STREAMS`) so far (`make_rng`): Flax counts each scope's draws by stream
-    in a tree beside its children's, which a lifted transform shares with the scopes it lifts
+    """How many keys `module` and every module below it have drawn from the call's streams but `params`
+    (an initialization's, which draws parameters) so far (`make_rng`): Flax counts each scope's draws by
+    stream in a tree beside its children's, which a lifted transform shares with the scopes it lifts
     (`flax.core.lift.pack`), so a pass that draws adds to it."""
     def counted(counters) -> int:
-        return sum(counted(held) if isinstance(held, dict) else 0 if stream in _ROUTED_STREAMS else held
+        return sum(counted(held) if isinstance(held, dict) else 0 if stream == 'params' else held
                    for stream, held in counters.items())
     return 0 if module.scope is None else counted(module.scope.rng_counters)
 
