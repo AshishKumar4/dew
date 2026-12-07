@@ -90,13 +90,12 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
             assert route == expected, (made, name)
 
 
-def test_a_gh200s_4b_input_gradients_run_cublas_where_the_template_ran_behind_it():
-    """Qwen3.5-4B's input gradients on a GH200 at 12,288 tokens, which GEMM-15736-gh200-walked timed the
-    template 1.046-1.100x behind nvjet cuBLAS at (`grouped_cells.FOUR_B_GH200`): each runs XLA's dot, its
-    receipt's own cell, its matrix over its 12,288 rows, the query's forward among them. The input gradients'
-    kind is held (`HELD_KINDS`, row 15799), so the same products at rows no receipt timed keep the template,
-    the forward's kind XLA's as before; the up's at 24,576 tokens, where M-EM-36 timed the template ahead
-    (0.943x, `FOUR_B_CELLS`), still the template's."""
+def test_a_gh200s_products_run_cublas_where_a_receipt_timed_the_template_behind_it():
+    """The GH200 products a receipt timed slower on the template than on XLA's dot
+    (`grouped_cells.GH200_CELLS`): each runs XLA's dot, its receipt's own cell, its matrix over its timed
+    rows, a forward among them. The input gradients' kind is held (`HELD_KINDS`, row 15799), so the same
+    products at rows no receipt timed keep the template, the forward's kind XLA's as before; a product
+    M-EM-36 timed the template ahead at its own rows (`FOUR_B_CELLS`) still the template's."""
     gradient, forward = grouped_cells.Made.INPUT_GRADIENT, grouped_cells.Made.FORWARD
     for made, matrix in ((gradient, (2560, 9216)), (gradient, (9216, 2560)), (gradient, (2560, 8192)),
                          (gradient, (2560, 4096)), (gradient, (4096, 2560)), (gradient, (2560, 10240)),
