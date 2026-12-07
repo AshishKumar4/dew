@@ -740,6 +740,13 @@ class RunConfig:
     shape's translation resolves what it can, `earlier_run`), so the value this build resolves is its
     value."""
 
+    DERIVED: ClassVar[Mapping[str, tuple[str, ...]]] = {}
+    """The arguments a new run of this kind derives for a class it binds (`Bound`), by the field that binds
+    it: an LM run's objective's exit weight (`dew.config.lm.LMRunConfig.fresh_gate`). A run records each
+    among that class's defaults (`Bound.defaults`), which its resume reads back as it reads every default
+    (`_defaulted_as`); a record an earlier Dew wrote holds it among the arguments its run stated, which a
+    resume that leaves it unset reads as that default too (row 15839)."""
+
     UNSEEDED: ClassVar[str] = SCHEDULE
     """How a run of this kind reads a mix saved unseeded and seeded now, as the refusal of its resume names
     it (`PlanOrderChanged.routed`): the data layer's `mix(..., seed=None)`; a decision run's mixture's
@@ -1240,13 +1247,17 @@ class RunConfig:
     def _defaulted_as(self, recorded: Self) -> Self:
         """This run with each class it binds (`Bound`: its model, its objective) that `recorded`, the
         saved run it resumes, binds too, defaulting every argument it leaves unstated as `recorded` did:
-        the defaults a run records are the ones it trained under (`Bound.defaults`), and an argument
-        the class gained since keeps the default it takes now."""
+        the defaults a run records are the ones it trained under (`Bound.defaults`), a derived one an
+        earlier Dew recorded as stated among them (`DERIVED`), and an argument the class gained since keeps
+        the default it takes now."""
         changed = {}
         for field in dataclasses.fields(self):
             mine, theirs = getattr(self, field.name), getattr(recorded, field.name, None)
             if isinstance(mine, Bound) and isinstance(theirs, Bound) and mine.name == theirs.name:
-                kept = {name: value for name, value in theirs.defaults.items() if name not in mine.fields}
+                stated = [name for name in self.DERIVED.get(field.name, ()) if name in theirs.fields]
+                derived = {name: theirs.field_records[name] for name in stated}
+                kept = {name: value for name, value in {**theirs.defaults, **derived}.items()
+                        if name not in mine.fields}
                 changed[field.name] = dataclasses.replace(mine, defaults={**mine.defaults, **kept})
         return dataclasses.replace(self, **changed) if changed else self
 

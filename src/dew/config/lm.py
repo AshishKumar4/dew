@@ -181,6 +181,10 @@ class PromptRollout:
 class LMRunConfig(DecoderRunConfig):
     """A decoder's run (`DecoderRunConfig`) plus the settings specific to language models."""
 
+    DERIVED: ClassVar[Mapping[str, tuple[str, ...]]] = {"objective": ("exit_entropy",)}
+    """`RunConfig.DERIVED`: its objective's exit weight, which a new run of a gated loop derives
+    (`fresh_gate`)."""
+
     RESUMABLE: ClassVar[tuple[str, ...]] = (*DecoderRunConfig.RESUMABLE, "prompt", "max_new_tokens",
                                             "sampling")
 
@@ -310,14 +314,14 @@ class LMRunConfig(DecoderRunConfig):
         else:
             # A rollout's method fixes the objective settings it names (`PromptRollout.method`). A new run's
             # fresh model whose own loop gates its exits takes the exit objective too (`fresh_gate`), its
-            # weight recorded among the objective's arguments, so a resume reads it as the run trained it
-            # (`recorded_gate`), where one started before reads none.
+            # weight recorded among the objective's defaults (`Bound.defaults`), which a resume reads back as
+            # every default its run trained under (`RunConfig._defaulted_as`), deriving none afresh.
             exits = self.exit_settings()
-            resumed = None if exits or source is not None else self.resumed_run()
-            gate = ({} if exits or source is not None else self.recorded_gate(model, resumed)
-                    if resumed is not None else {} if own is not None else self.fresh_gate(model))
+            fresh = not exits and source is None and own is None and self.resumed_run() is None
+            gate = self.fresh_gate(model) if fresh else {}
             if gate:
-                run = dataclasses.replace(run, objective=run.objective.with_fields(**gate))
+                run = dataclasses.replace(run, objective=dataclasses.replace(
+                    run.objective, defaults={**run.objective.defaults, **gate}))
             objective = run.objective.build(
                 model=model if start is None else start, seq_len=tokens.seq_len, variables=variables,
                 samples=samples, processor=self.processor(), **exits,
@@ -351,22 +355,6 @@ class LMRunConfig(DecoderRunConfig):
                 or "exit_entropy" in stated or "pass_weights" in stated):
             return {}
         return {"exit_entropy": EXIT_ENTROPY}
-
-    def recorded_gate(self, model, directory: str) -> dict[str, float]:
-        """The exit objective's weight the record of the run this one resumes (in `directory`) holds, where
-        this run would derive it fresh (`fresh_gate`), its caller stating it no more than that run's did: the
-        weight it trained with, so its objective is rebuilt as it recorded it and its resume continues it
-        (row 15821: a resume of the unchanged config derived none and was refused); none where the record
-        holds none, a run started before the weight was derived. The record holds a derived weight as it holds
-        one its caller stated, so a resume that drops a weight its run stated continues with it too."""
-        name = self.trainer.name
-        if name is None or not self.fresh_gate(model):
-            return {}
-        with self.trainer.checkpoints(name) as checkpoints:
-            saved = self._saved_record(directory, checkpoints)
-        recorded = None if saved is None else self._saved_as(saved)
-        held = None if recorded is None else recorded.objective.fields.get("exit_entropy")
-        return {"exit_entropy": float(held)} if isinstance(held, int | float) else {}
 
     def default_metrics(self, *, validates: bool) -> tuple[MetricConfig, ...]:
         """Perplexity, where the run evaluates a validation split it holds."""
