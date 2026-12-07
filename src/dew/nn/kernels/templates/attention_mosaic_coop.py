@@ -47,18 +47,16 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
 
 def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                       reduced: int = 0, streamed: int | None = None,
-                      target: targets.GpuTarget | None = None,
-                      interpret: bool = False) -> tuple[list, dict]:
+                      target: targets.GpuTarget | None = None) -> tuple[list, dict]:
     """The shared-keys launch's allocations as `Family.scoped` takes them, in `_coop_launch`'s order: the
     program's resident keys and values; a tile's weights and score cotangents, every consumer's share of
     the keys whole rows of their swizzle (`Family.relay_swizzle` on register-operand families, else the
     widest whose row divides the share and contractions via `swizzling.swizzle_for`), fp16's two parts
     each (`staged_parts`); each consumer's fp32 stage of its adds a chunk of its columns at a time
     (`stores.staged_columns`, tiled via `Family.added_staging` on element-wise add families); the
-    two loads' barriers and the exchange's (`Family.exchange`, named hardware barriers on register-operand
-    families when compiled); fp16's shares' exponents, a row each of the weights' and of the cotangents'
-    (`_sixteen_step`); and its query, output-cotangent, and streamed-statistics streams in `stages` slots
-    (`Family.streams`)."""
+    two loads' barriers and the exchange's (`Family.exchange`, named hardware barriers); fp16's shares'
+    exponents, a row each of the weights' and of the cotangents' (`_sixteen_step`); and its query,
+    output-cotangent, and streamed-statistics streams in `stages` slots (`Family.streams`)."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     columns = width // consumers
     chunk = stores.staged_columns(columns, (jnp.float32,))
@@ -68,11 +66,10 @@ def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, 
     swizzle = (family.relay_swizzle if family.operands_in_registers
                else swizzling.swizzle_for(dtype, block_k // consumers, block_q, block_k))
     parts = staged_parts(dtype)
-    named = family.operands_in_registers and not interpret
     scoped = [family.staged_memory((block_k, width), dtype), family.staged_memory((block_k, width), dtype),
               family.staged_memory((2 * parts, block_q, block_k), dtype, swizzle),
               out_stage,
-              family.load_barriers(2), *family.exchange(consumers, named=named)]
+              family.load_barriers(2), *family.exchange(consumers)]
     if parts > 1:
         scoped.append(family.staged_memory((2, consumers, block_q), jnp.float32))
     if streamed is None:
@@ -112,7 +109,7 @@ def _coop_step(walk: _Backward, share: int, resident: tuple, exchanged, rows_of,
     (`exchanged`) at its share of the keys once it claims the block (`mosaic.Exchange`: every consumer's
     reads of the last tile's done, awaited only past this tile's products and softmax), then, once every
     consumer's are published, its share of the head's columns of dV, dK and dQ over every key of the block
-    (`aᵀ @ b`, `a @ b`), dQ added into dQ (`add_dq`), and the block released."""
+    (`aᵀ @ b`, `a @ b`), dQ added into dQ (`add_dq`)."""
     k_smem = resident[0]
     family = walk.program.family
     dk_acc, dv_acc = accumulators
@@ -140,7 +137,6 @@ def _coop_step(walk: _Backward, share: int, resident: tuple, exchanged, rows_of,
                                       q_slot.at[:, mine], k_smem.at[:, mine], do_slot.at[:, mine])
         add_dq(q_first, dq)
     family.settled(0)
-    exchange.release()
     return carry, accumulators
 
 
@@ -188,7 +184,6 @@ def _sixteen_step(walk: _Backward, share: int, resident: tuple, exchanged, expon
     else:
         add_dq(q_first, _parts_dq(walk, (exchanged.at[2], exchanged.at[3]), k_smem.at[:, mine],
                                   (tiles.block_q, mine.size), joined[1]))
-    exchange.release()
     return joined, (issued[1], issued[0])
 
 
@@ -234,10 +229,9 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
     def body(*refs, streams):
         (q_ref, k_ref, v_ref, do_ref, *stat_refs), refs = refs[:9], refs[9:]
         spans_of, refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):]
-        dq_ref, dkv_ref, k_smem, v_smem, exchanged, out_smem, loads, staged_turn, read_turn, *exponents = refs
+        dq_ref, dkv_ref, k_smem, v_smem, exchanged, out_smem, loads, staged_meet, read_meet, *exponents = refs
         dk_ref, dv_ref = stacked.views([dkv_ref], groups)
-        exchange = mosaic.Exchange(family, staged_turn, read_turn, consumers,
-                                   named=family.operands_in_registers and not walk.interpret)
+        exchange = mosaic.Exchange(staged_meet, read_meet)
         row, head = family.program_index("batch"), family.program_index("heads")
         key_head = lax.div(head, heads // kv_heads)
         statistics, rows_of = _statistics(family, stat_refs, row, head, block_q, streamed=stats_streamed,
@@ -251,7 +245,6 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
         run = program.whole_run(k_first, q_steps, spans_of)
         def cooperate(share: int, index):
             # Each consumer's columns its own, so each slices its tiles at offsets it holds statically.
-            exchange.open()
             own_k = block_k // consumers
             _load_shared_kv(family, k_ref, v_ref, k_smem, v_smem, loads, exchange,
                             row, k_first, key_head, block_k, share, consumers)
@@ -299,7 +292,7 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
     stats_streamed = streamed_statistics(family, program.tiles, width, query.dtype, stages, reduced=reduced,
                                          allocations_of=_coop_allocations, anchored=False)
     scoped, rings = _coop_allocations(family, program.tiles, width, query.dtype, stages,
-                                      reduced=reduced, streamed=stats_streamed, interpret=walk.interpret)
+                                      reduced=reduced, streamed=stats_streamed)
 
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings)

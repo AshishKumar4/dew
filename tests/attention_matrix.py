@@ -325,7 +325,6 @@ CASES = (
     ('sm80', '256', 'gqa-8-4', 'causal', 'plain', 'one', 'bfloat16', 'fast'),
     ('sm80', '256', 'mha', 'documents', 'plain', 'one', 'bfloat16', 'fast'),
     ('sm80', '64', 'mha', 'causal', 'plain', 'one', 'bfloat16', 'fast'),
-    ('sm80', '128', 'gqa-8-4', 'causal', 'plain', 'shared-keys', 'bfloat16', 'fast'),
     ('sm80', '256', 'mha', 'causal', 'plain', 'one', 'float16', 'fast'),
 )
 """The cells' cases, each its axis values in `AXES`' order: the cases ledger rows name and every pair of axis

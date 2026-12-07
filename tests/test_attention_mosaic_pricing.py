@@ -224,14 +224,14 @@ def test_derived_category_matches_derived_launch_form_and_two_launch_alternate(a
     assert attention_matrix.pin_of(case) is not None
     wide_two = {"generation": arch, "width": "256", "heads": "gqa-8-4", "mask": "causal", "hook": "plain",
                 "launch": "two", "dtype": "bfloat16", "form": "fast"}
+    assert not attention_matrix.supported(wide_two)
+    with pytest.raises(ValueError):
+        attention_matrix.pin_of(wide_two)
     if arch == "sm90":
-        assert attention_matrix.supported(wide_two)
-        two_pin = attention_matrix.pin_of(wide_two)
-        assert two_pin is not None and not two_pin.fused and two_pin.columns > 1, two_pin
-    else:
-        assert not attention_matrix.supported(wide_two)
-        with pytest.raises(ValueError):
-            attention_matrix.pin_of(wide_two)
+        narrow_two = {**wide_two, "width": "128"}
+        assert attention_matrix.supported(narrow_two)
+        two_pin = attention_matrix.pin_of(narrow_two)
+        assert two_pin is not None and not two_pin.fused and two_pin.columns == 1, two_pin
 
 
 @pytest.mark.parametrize(("heads", "kv_heads"), [(8, 2), (16, 4)])

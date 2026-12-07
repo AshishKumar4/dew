@@ -101,8 +101,8 @@ class DqShare:
     (`tile`, `[bq, keys]`) at its own keys' columns (`own`), the keys its dQ's product reads (`keys`,
     `[keys, columns]`, its share of the head's columns) and the exchange of the tile among its program's
     consumers (`exchange`): where they share dQ (`dq_shared`), every consumer's keys and its share of the
-    columns, each step's tile claimed, published and released at the exchange's barriers; elsewhere its own
-    tile and keys, every column, no exchange."""
+    columns, each step's tile claimed and published at the exchange's barriers; elsewhere its own tile and
+    keys, every column, no exchange."""
 
     tile: Any
     keys: Any
@@ -128,12 +128,6 @@ class DqShare:
         """Its own cotangents staged, every consumer's awaited before its dQ's product reads them."""
         if self.exchange is not None:
             self.exchange.publish()
-
-    def release(self) -> None:
-        """Its dQ's product done reading the tile (its dK's reads its own columns alone, which no other
-        consumer stages)."""
-        if self.exchange is not None:
-            self.exchange.release()
 
 
 def fused_reduces(family: mosaic.Family, reduced: int) -> bool:
@@ -491,11 +485,9 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
             span = pl.ds(col, dq_chunk)
             dq_part = family.looped_product(share.tile, share.keys.at[:, span], (tiles.block_q, dq_chunk))
             add_dq(q_first, dq_part, (span, share.columns))
-        share.release()
         return carry, (dk_acc, dv_acc)
     dq, accumulators = dq_and_dkv(walk, (dk_acc, dv_acc), staged.at[0], cotangents,
                                   q_slot, share.keys, do_slot, looped=True, dq_lhs=share.tile)
-    share.release()
     add_dq(q_first, dq)
     return carry, accumulators
 
@@ -619,7 +611,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
         dq_ref, dk_ref, dv_ref, refs = _out_refs(refs, groups if grouped else None)
         held = _held_refs(refs, summed=summed, fused_across=plan.fused_across, shared=plan.shared)
         row, head = family.program_index("batch"), family.program_index("heads")
-        exchange = held.exchange(family, consumers)
+        exchange = held.exchange()
         key_head = lax.div(head, group)
         statistics, rows_of = _statistics(family, stat_refs, row, head, block_q, streamed=plan.streamed,
                                           anchored=anchored)
@@ -707,13 +699,10 @@ class _Held(NamedTuple):
     exchanged: tuple
     """The cotangents' tile's exchange barriers where its consumers share dQ (`Family.exchange`'s)."""
 
-    def exchange(self, family: mosaic.Family, consumers: int) -> mosaic.Exchange | None:
-        """The cotangents' tile's exchange among its `consumers` (`mosaic.Exchange`), None where they share
+    def exchange(self) -> mosaic.Exchange | None:
+        """The cotangents' tile's exchange among its consumers (`mosaic.Exchange`), None where they share
         no dQ."""
-        if not self.exchanged:
-            return None
-        staged, read = self.exchanged
-        return mosaic.Exchange(family, staged, read, consumers)
+        return mosaic.Exchange(*self.exchanged) if self.exchanged else None
 
 
 def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int, *,
@@ -784,8 +773,8 @@ def _resident(family: mosaic.Family, held: _Held, kv_views: Callable, role, inde
     """Consumer `role`'s resident keys and values (`index` as its program runs it; their views
     `kv_views(consumer)`), loaded, and its share of dQ (`DqShare`): where its program's consumers share dQ
     (`exchange`), its rows of the pair's keys, every other consumer's load awaited too (its dQ reads them
-    all), its `columns` of them and its keys' columns of the cotangents' tile, the tile's exchange opened;
-    elsewhere its own keys and staged cotangents."""
+    all), its `columns` of them and its keys' columns of the cotangents' tile; elsewhere its own keys and
+    staged cotangents."""
     k_loaded, v_loaded = held.loads
     block_k = held.values.shape[-2]
 
@@ -800,8 +789,7 @@ def _resident(family: mosaic.Family, held: _Held, kv_views: Callable, role, inde
     if exchange is None:
         return resident, DqShare(held.staged.at[index].at[1], keys_of(index))
     family.loaded(tuple((kv_views(other)[0], keys_of(other), k_loaded.at[other])
-                        for other in range(exchange.consumers) if other != role), issued=False)
-    exchange.open()
+                        for other in range(held.values.shape[0]) if other != role), issued=False)
     return resident, DqShare(held.cotangents, held.keys.at[:, pl.ds(role * columns, columns)],
                              pl.ds(role * block_k, block_k), exchange)
 
