@@ -1681,14 +1681,16 @@ def test_a_launchs_collective_route_stays_typed_beside_a_local_route():
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_launchs_placed_parameter_gradient_is_reduce_scattered():
+def test_a_launchs_placed_parameter_gradient_is_constrained_where_its_formation_reads_it():
     """A launch of `x w` bound by its meaning, its rows split over a data axis as fully sharded data
     parallelism splits them and its weight split over it as its layout places it, stating that placement
-    (`Realization.placed`): the weight's gradient, a sum over the split rows, leaves its backward
-    reduce-scattered to the weight's placement, never summed whole by an all-reduce and sliced past the
-    gradients' formation tie (row 15877); a placement of another count of parameter leaves is refused."""
+    (`Realization.placed`): the weight's gradient, a sum over the split rows, is constrained to that
+    placement where the gradients' formation tie reads it, so the partitioner reduce-scatters it to the
+    weight's placement before the tie rather than summing it whole and slicing it past (row 15877; a
+    projection's own witness, `test_projection_shards`, holds the compiled step); unplaced, no constraint
+    meets the tie. A placement of another count of parameter leaves is refused."""
+    from jax.extend import core as jcore
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
-    from sharded import collective_axes
 
     from dew.nn.derivatives import Realization, Statement, bind
 
@@ -1698,19 +1700,29 @@ def test_a_launchs_placed_parameter_gradient_is_reduce_scattered():
     def product(x, w):
         return jnp.dot(x, w, preferred_element_type=jnp.float32)
 
-    def compiled(placed):
+    x = jax.ShapeDtypeStruct((8, 16), jnp.float32, sharding=split)
+    w = jax.ShapeDtypeStruct((16, 4), jnp.float32, sharding=split)
+
+    def gradient(placed):
         launched = bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=product),
                         Realization(product, launch=True, placed=placed))
-        x = jax.ShapeDtypeStruct((8, 16), jnp.float32, sharding=split)
-        w = jax.ShapeDtypeStruct((16, 4), jnp.float32, sharding=split)
-        with jax.set_mesh(mesh):
-            return jax.jit(lambda x, w: jax.grad(lambda w: launched(x, w).sum())(w),
-                           out_shardings=split).lower(x, w).compile()
+        return lambda x, w: jax.grad(lambda w: launched(x, w).sum())(w)
 
-    found = {kind for kind, _ in collective_axes(compiled((PartitionSpec("data"),)), mesh, values=True)}
-    assert "reduce-scatter" in found and "all-reduce" not in found, found
+    def constrained_into_formation(placed) -> bool:
+        # A placement constraint whose result the formation's barrier reads, in any body of the program.
+        def held(jaxpr) -> bool:
+            constrained = {var for equation in jaxpr.eqns if equation.primitive.name == "sharding_constraint"
+                           for var in equation.outvars}
+            return any(equation.primitive is jax.lax.optimization_barrier_p
+                       and constrained & set(equation.invars) for equation in jaxpr.eqns) or any(
+                held(inner) for inner in jcore.subjaxprs(jaxpr))
+
+        with jax.set_mesh(mesh):
+            return held(jax.make_jaxpr(gradient(placed))(x, w).jaxpr)
+
+    assert constrained_into_formation((PartitionSpec("data"),)) and not constrained_into_formation(())
     with pytest.raises(ValueError):
-        compiled((PartitionSpec("data"), None))
+        constrained_into_formation((PartitionSpec("data"), None))
     # Refused with the parameter held still too: the input's cotangent alone is formed.
     launched = bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=product),
                     Realization(product, launch=True, placed=(PartitionSpec("data"), None)))
