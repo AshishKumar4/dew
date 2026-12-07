@@ -160,8 +160,10 @@ def _extracted_in_a_process(store, *arguments, seed: str = "1", changed: tuple[s
     if changed is not None:
         function, directory = changed
         (directory / "changed_code.py").write_text(CHANGED_CODE)
-        env.update(CHANGED_FUNCTION=function, CHANGED_AS=changed_as or function,
+        env.update(CHANGED_FUNCTION=function,
                    PYTHONPATH=os.pathsep.join(filter(None, (str(directory), env.get("PYTHONPATH")))))
+        if changed_as is not None:
+            env["CHANGED_AS"] = changed_as
     done = subprocess.run([sys.executable, "-c", EXTRACTED_IN_A_PROCESS, *arguments], capture_output=True,
                           text=True, check=False, env=env)
     assert done.returncode == 0, done.stderr[-3000:]
