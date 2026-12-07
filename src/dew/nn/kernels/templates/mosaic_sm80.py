@@ -46,17 +46,23 @@ from dew.nn.kernels.templates import (
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
 
+ADDED_ROWS = 16
+"""The rows of a staged chunk an add rereads at a time (`CpAsync.added`): each of a warpgroup's threads holds
+an eighth of a row's floats beside the accumulator its value still holds, where a whole chunk's reread
+held as many floats a thread again as the chunk's fragments (a recurrence's sums kernel, rereading its whole
+chunk at once, spilled on sm86 and sm89)."""
+
 
 def _stages_adds(staging, value: jax.Array) -> bool:
     """Whether `staging` (shared memory, or None) stages `value`'s atomic adds (`CpAsync.added`): the
-    value's rows in its dtype, its columns a whole number of the staging's, each chunk a whole number of
-    the warpgroup's floats (`_added_layout`)."""
+    value's rows in its dtype, a whole number of `ADDED_ROWS`, its columns a whole number of the staging's,
+    each reread a whole number of the warpgroup's floats (`_added_layout`)."""
     if staging is None or staging.ndim != 2 or staging.dtype != value.dtype:
         return False
     rows, width = staging.shape
     width = min(width, value.shape[1])
     return (rows == value.shape[0] and value.shape[1] % width == 0
-            and rows * width % mgpu_utils.WARPGROUP_SIZE == 0)
+            and rows % ADDED_ROWS == 0 and ADDED_ROWS * width % mgpu_utils.WARPGROUP_SIZE == 0)
 
 
 def _added_layout(shape: tuple[int, ...]) -> plgpu_core.SomeLayout:
@@ -1174,6 +1180,15 @@ def _tf32_product(ctx, acc, left, right):
     return mgpu.mma(acc, left, right)
 
 
+def _reread_added(chunk, place, block, carry):
+    """`CpAsync.added`'s `block`-th `ADDED_ROWS` rows of a staged `chunk` reread a row's consecutive floats a
+    warp (`_added_layout`) and added into `place`'s, a `lax.fori_loop` body."""
+    rows = pl.ds(pl.multiple_of(block * ADDED_ROWS, ADDED_ROWS), ADDED_ROWS)
+    reread = plgpu.load(chunk.at[rows], layout=_added_layout((ADDED_ROWS, chunk.shape[1])), optimized=False)
+    plgpu.atomic_add(place.at[rows], reread, optimized=False)
+    return carry
+
+
 class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
     """The execution policy before Hopper (`mosaic.Transport`): one or two compute warpgroups a program and
     no producer, its loads cp.async copies into each walk's own slots (`_streamed`; two consumers run one
@@ -1568,8 +1583,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             # Every thread's fragment staged before any reads another's, and every read done before the
             # next chunk overwrites the staging.
             mosaic.synced(interpret=False)
-            plgpu.atomic_add(place, plgpu.load(chunk, layout=_added_layout(piece.shape), optimized=False),
-                             optimized=False)
+            lax.fori_loop(0, piece.shape[0] // ADDED_ROWS, functools.partial(_reread_added, chunk, place), 0)
             mosaic.synced(interpret=False)
 
 
