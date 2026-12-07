@@ -682,6 +682,13 @@ across the warp, three warpgroup barriers, a shared store and load of the warps'
 them, and the apply to the thread's tokens. The backward runs two a state, forward and reverse."""
 
 
+def dx_sum_scale(states: int) -> float:
+    """The power of two the backward sums dx's `states + 1` terms at (the skip's and each state's), each
+    finite: one over the least power of two at or past their count, so no partial sum in any order leaves
+    fp32's range, and every term's significand kept (a power of two scales it exactly in range)."""
+    return 2.0 ** -states.bit_length()
+
+
 def backward_registers(positions: int, *, forked: bool = False) -> int:
     """The registers a backward thread holds at `positions` tokens: its token vectors (`BACKWARD_CARRIED`,
     `BACKWARD_STATE`, and a `forked` call's `BACKWARD_FORKED`), each `positions` fp32 words, its scalars
@@ -1036,11 +1043,16 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
 
             skip = parameters_ref[states, channel]
             # dx summed from the skip's term, each state's term added in turn at its step's scale
-            # (`selective_dx_scale`), so the skip cancels a state's term before a smaller one is added and no
-            # partial sum overflows where the gradient does not: summed apart and the skip added past them,
-            # an A100's `-2^127` skip against two `2^127` terms overflowed to `inf`, and a `2^-24` term past a
-            # cancelling pair rounded away (row 15850).
+            # (`selective_dx_scale`), so the skip cancels a state's term before a smaller one is added, every
+            # term at the sum's headroom (`dx_sum_scale`), a power of two, so no partial sum of its
+            # `states + 1` finite terms leaves fp32's range in either order they cancel in: summed apart and
+            # the skip added past them, an A100's `-2^127` skip against two `2^127` terms overflowed to `inf`
+            # and a `2^-24` term past a cancelling pair rounded away (row 15850); summed from the skip at no
+            # headroom, a `2^127` skip and a `2^127` term reached `inf` before a `-2^127` one cancelled them
+            # (row 15860).
+            room = jnp.float32(dx_sum_scale(states))
             dx_init, dx_step, dx_inv = algebra.selective_dx_scale(skip, dys, dts)
+            dx_init, dx_step = dx_init * room, dx_step * room
             ranged = (None if flags_ref is None else
                       flags_ref[row, channel, k // split.opens])
 
@@ -1073,7 +1085,9 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                 added(dbc_ref.at[1, partial, row, n, span], d_c)
                 return dx + d_value, ddt + d_step
             dx, ddt = lax.fori_loop(0, states, state, (dx_init, jnp.zeros((positions,), jnp.float32)))
-            dx = dx * dx_inv
+            # The headroom undone before the step's scale: the step-scaled sum is in range where the gradient
+            # is (`selective_dx_scale` lifts only a step and skip that stay in range).
+            dx = dx * (1 / room) * dx_inv
             plgpu.store(dx_ref.at[row, channel, span], dx.astype(dx_ref.dtype), optimized=False)
             plgpu.store(ddt_ref.at[row, channel, span], ddt.astype(ddt_ref.dtype), optimized=False)
             return d_skip + block_scan.summed(dys * xs, exchanged, interpret=interpret)
@@ -1467,7 +1481,10 @@ class Selective(base.Template[Tiles]):
         # forward spill leaves no config.
         split = self._split(ba, facts, Tiles(chunk, *plans[0]), training=self.pulled)
         for positions, resident in plans:
-            tiles = Tiles(chunk, positions, resident, blocked=split, affine=split)
+            # A plan whose split blocks lower nowhere walks its channels (`SplitBlocks.lowers`, which `legal`
+            # refuses): taken split, a short ragged call's sole config was refused and no kernel ran it.
+            blocked = split and split_blocks(self._length(ba), positions, affine=True).lowers
+            tiles = Tiles(chunk, positions, resident, blocked=blocked, affine=blocked)
             spilled = report.refused_at(self, ba, tiles, target)
             if not spilled:
                 return tiles
@@ -1505,6 +1522,9 @@ class Selective(base.Template[Tiles]):
         0.74 (REC-P0-M1-default-a100-6b9a913b)."""
         if not splits(ba.arguments["x"].dtype, target, forked=ba.arguments.get("forked") is not None,
                       training=training):
+            return False
+        # Neither form traced where the split's blocks lower nowhere (`SplitBlocks.lowers`).
+        if not split_blocks(self._length(ba), walked.positions, affine=True).lowers:
             return False
         walk, split = (self._forward_seconds(ba, target, dataclasses.replace(walked, blocked=form,
                                                                               affine=form))

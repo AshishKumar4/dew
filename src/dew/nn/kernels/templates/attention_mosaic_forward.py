@@ -285,17 +285,22 @@ def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_
     # family that scopes them apart, in their slots (`stages_after_walks`).
     stage = None
     if residuals:
-        # Read out of tensor memory a chunk of their columns at a time where the family keeps its sums there
-        # (`scopes_products`), through a stage of one chunk (`stores.staged_columns`, CUTLASS's sub-tiled
-        # epilogue): a training program at width 256 on two consumers fits a B200's block so, where the
-        # whole split sums' stage refused it.
-        chunk = stores.staged_columns(value_width, (jnp.float32,)) if scopes_products(family) else value_width
+        # Stage split sums a chunk of their columns at a time where the family's stores take chunks
+        # (`Family.stores_chunks`, `stores.staged_columns`, CUTLASS's sub-tiled epilogue): a wide
+        # training program on two consumers fits within shared memory without a whole-width fp32 stage.
+        chunk = stores.staged_columns(value_width, (jnp.float32,)) if family.stores_chunks else value_width
         stage = family.staged_memory((consumers, block_q, chunk), jnp.float32)
     elif not peaks and not _stores_through_query(family, width, value_width, dtype, out_dtype):
         out_dt = out_dtype or dtype
         if (swizzle := output_stage_swizzle(family, value_width, out_dt)) is not None:
             chunk = stores.staged_columns(value_width, (out_dt,), swizzle=swizzle)
             stage = family.staged_memory((consumers, block_q, chunk), out_dt, swizzle)
+        elif family.stores_chunks:
+            # Families whose TMA stores chunk narrower staging (`stores.stored`) need only one
+            # swizzle-width chunk (e.g. 32 fp32 columns = 128 B/row), avoiding a whole-width fp32 stage
+            # when an output hook widens `out_dtype` on a wide head.
+            chunk = stores.staged_columns(value_width, (out_dt,))
+            stage = family.staged_memory((consumers, block_q, chunk), out_dt)
         else:
             stage = family.staged_memory((consumers, block_q, value_width), out_dt)
     # Or over its rings' slots where its consumers alone read them (`Family.stages_over_rings`).

@@ -26,14 +26,14 @@ def consumed(tile, *sides):
 
 def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[int, int], rows: int,
                 dtype=jnp.bfloat16, stored=None, precision=jax.lax.Precision.DEFAULT,
-                epilogue=None) -> grouped_matmul.GroupedCase:
+                epilogue=None, normed: bool = False) -> grouped_matmul.GroupedCase:
     """The `GroupedCase` of a dense product of `dtype` operands on `generation_name` making `made` of `matrix`
     `[in, out]` over `rows` tokens into `stored` (the receipts' own output dtype, `grouped_cells.STORED`,
     where None), its product declared at `precision` (the default, whatever the suite configures, where not
     given), its call asking each step's sums apart where that product is promoted (as `gemm._gemm_call`
     passes it), a forward's or an input gradient's output written through an `epilogue` stating those
     consumers (`grouped_cells.CONVERTED`, `ADDED`), each fp32 side it adds the product's own extents, where
-    given."""
+    given; its rows formed by an RMS norm in its prologue where `normed`."""
     from dew.nn.kernels.templates.product import declared
 
     width_in, width_out = matrix
@@ -43,9 +43,16 @@ def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[in
     product = declared(dtype, precision, outputs=(stored,))
     with generation.assumed(generation_name):
         if made == grouped_cells.Made.KERNEL_GRADIENT:
+            formed = {}
+            if normed:
+                from dew.nn.kernels.templates.gemm.hooks import Hooks
+
+                sides = (jax.ShapeDtypeStruct((rows,), jnp.float32), shaped((width_in,)))
+                formed = {"prologue_operands": sides,
+                          "hooks": Hooks(prologue=_rms_normed, prologue_axes=(("rows",), ("depth",)))}
             call = grouped_matmul.tgmm_call(shaped((rows, width_in)), shaped((rows, width_out)), sizes,
                                             out_dtype=stored, interpret=False, dense=True,
-                                            promoted=product.promoted)
+                                            promoted=product.promoted, **formed)
         else:
             transposed = made == grouped_cells.Made.INPUT_GRADIENT
             tokens = shaped((rows, width_out if transposed else width_in))
@@ -58,10 +65,22 @@ def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[in
                 stated = {"epilogue_operands": sides,
                           "hooks": Hooks(epilogue=StatedEpilogue(consumed, epilogue),
                                          epilogue_axes=(("rows", "columns"),) * len(sides))}
+            if normed:
+                from dew.nn.kernels.templates.gemm.hooks import Hooks
+
+                sides = (jax.ShapeDtypeStruct((rows,), jnp.float32), shaped((width_in,)))
+                stated = {"prologue_operands": sides,
+                          "hooks": Hooks(prologue=_rms_normed, prologue_axes=(("rows",), ("depth",)))}
             call = grouped_matmul.gmm_call(tokens, shaped((1, width_in, width_out)), sizes, out_dtype=stored,
                                            trans_rhs=transposed, interpret=False, dense=True,
                                            promoted=product.promoted, **stated)
         return grouped_matmul.grouped_case(*call, product=product, whole=True)
+
+
+def _rms_normed(x, mean_square, weight):
+    """An RMS norm's apply as a normed projection's prologue: rows scaled by their inverse root, depth by the
+    weight."""
+    return (x.astype(jnp.float32) * jax.lax.rsqrt(mean_square)[:, None] * weight[None, :]).astype(x.dtype)
 
 
 def _route(case: grouped_matmul.GroupedCase) -> str:
@@ -92,10 +111,9 @@ def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
     """Each GH200 dense product re-timed at today's cuBLAS (`grouped_cells.GH200_DENSE`) is its receipt's
     own cell, its matrix over its rows, and runs the route its receipts hold: XLA's dot where the template ran
     behind past parity, the template where it was at parity or faster (`GH200_TEMPLATE_WON`,
-    `generation.PARITY`). At rows no receipt timed, a kind its board
-    names (`GH200_KINDS`) is XLA's, its input gradients the template's (row 15799); a cell no re-timing
-    replaced keeps its route (a 2560 -> 1024 input gradient timed apart at
-    other rows, the template's), flagged by `stale` rather than dropped."""
+    `generation.PARITY`). At rows no receipt timed, its forwards, input gradients (since row 15799) and kernel
+    gradients are XLA's (`GH200_KINDS`); a cell no re-timing replaced keeps its route (a 2560 -> 1024 input
+    gradient timed apart at other rows, the template's), flagged by `stale` rather than dropped."""
     for made, matrices in grouped_cells.GH200_DENSE.items():
         for matrix, timed in matrices.items():
             for rows in timed:
@@ -112,6 +130,24 @@ def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
     for matrix in ((2560, 9216), (2560, 8192)):
         case = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, matrix, 12288)
         assert _route(case) == "mosaic", matrix
+    untimed = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, (2560, 9216), 6144)
+    assert untimed.kind.matrix is None and _route(untimed) == "xla"
+
+
+def test_a_gh200s_normed_projections_run_the_norm_apart_at_todays_cublas():
+    """The GH200's normed projections re-timed at today's cuBLAS (`grouped_cells.GH200_NORMED`), whose norm in
+    the template's prologue ran behind the norm then XLA's dot, run XLA's dot at the rows timed (row 15859);
+    rows between them none timed formed, so no formed cell recognizes them and a 4096 -> 6144 kernel gradient
+    at 8,192 takes its bare receipt's route (the template's); an A100's (`NORMED`) keep the template."""
+    for timed in grouped_cells.GH200_NORMED:
+        for matrix in sorted(timed.matrices):
+            case = _dense_case("sm90", grouped_cells.Made.FORWARD, matrix, timed.most, normed=True)
+            assert case.kind.formed and _route(case) == "xla", (matrix, timed.most)
+    interior = _dense_case("sm90", grouped_cells.Made.KERNEL_GRADIENT, (4096, 6144), 8192, normed=True)
+    assert not interior.kind.formed and _route(interior) == "mosaic"
+    (a100, _, _), = grouped_cells.NORMED
+    matrix = sorted(a100.matrices)[0]
+    assert _route(_dense_case("sm80", grouped_cells.Made.FORWARD, matrix, a100.most, normed=True)) == "mosaic"
 
 
 def test_a_gh200s_template_cells_an_older_cublas_won_follow_their_retimed_receipts():
@@ -161,6 +197,23 @@ def test_the_stale_cell_report_is_untested_where_no_cublas_version_reads(raised,
     monkeypatch.setattr(report.jax, "devices", list)
     monkeypatch.setattr(report.grouped_cells, "installed", asked)
     assert report.main() == 2
+
+
+def test_the_stale_cell_report_counts_the_other_gemm_products_cells(monkeypatch):
+    """tools/stale_cells.py on a GH200 at the build its dense cells were re-timed at, its dense receipts
+    aside: the NVFP4 and blockwise FP8 cells its receipts declare, which record no build, are stale (exit 1),
+    not a generation no receipt timed (row 15858)."""
+    from tool_support import load
+
+    report = load("stale_cells")
+    gpu = type("Gpu", (), {"platform": "gpu", "device_kind": "NVIDIA GH200 480GB",
+                           "compute_capability": "9.0"})
+    monkeypatch.setattr(report.jax, "devices", lambda: [gpu()])
+    monkeypatch.setattr(report.grouped_cells, "installed", lambda: grouped_cells.GH200_BUILD)
+    monkeypatch.setattr(report.generation, "device_generation", lambda: "sm90")
+    monkeypatch.setattr(report.grouped_cells, "timings", tuple)
+    monkeypatch.setattr(report.grouped_cells, "TOGETHER", ())
+    assert report.main() == 1
 
 
 RECEIPTS = {f"{matrix[0]}x{matrix[1]} at {timed.fewest}": (timed, matrix)

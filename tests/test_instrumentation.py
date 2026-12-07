@@ -383,6 +383,55 @@ def test_a_fits_last_log_rates_the_window_whose_commit_finished_before_its_read(
     assert not [thread for thread in threading.enumerate() if thread.name == "dew-step-watcher"]
 
 
+def test_a_log_at_its_commit_waits_for_the_watchers_finish_the_loop_saw_later(monkeypatch):
+    """A log taken at step four, the watcher having seen the step finish at ten seconds but publishing it
+    only once the log's read waits for it, after the loop saw the step done at fifteen and took the log
+    (`Interval.take`): its read waits for the watcher's note of every step handed to it through its take
+    before it ends the interval, so the interval ends at ten seconds (row 15857: it ended at fifteen,
+    retiring the step without waiting, and the late note was refused)."""
+    import types
+
+    from dew.training import interval as interval_module
+
+    clock = [3.5]
+    monkeypatch.setattr(interval_module, "time", types.SimpleNamespace(time=lambda: clock[0]))
+
+    class Finished:
+        """Step four's loss, done at ten seconds."""
+
+        def is_ready(self):
+            return clock[0] >= 10.0
+
+    log = Interval(0.0, None, window=4)
+    log.watching = lambda step, loss: None  # the watcher's thread, which publishes below
+    loss = Finished()
+    log.watched_step(4, loss)
+    clock[0] = 15.0  # the loop sees step four done and takes the log at it
+    taken = log.take(4, loss, {}, np.ones((), bool), (None, None), {}, {})
+    # The watcher publishes once the read waits for it, the read's wait still the interval's own.
+    waiting, awaited = threading.Event(), log.awaited
+
+    def entered(step: int) -> None:
+        if step >= 4:  # a wait that covers step four, not one that waits on nothing
+            waiting.set()
+        awaited(step)
+
+    log.awaited = entered
+
+    def publish():
+        waiting.wait()
+        log.noted(4, 10.0)
+
+    watcher = threading.Thread(target=publish)
+    watcher.start()
+    try:
+        _, _, done, _ = taken.read(None, 0.0)
+    finally:
+        waiting.set()  # a read that never waits ends first, the note after it
+        watcher.join()
+    assert done == 10.0, done
+
+
 def test_a_log_rates_the_steps_through_the_last_commit_the_loop_saw_done_and_holds_the_rest():
     """Read as a run's writer reads them (`Taken.read`, `windowed`), the logs of an update of four steps,
     every three steps, each step a second on the devices and computing 4,096 tokens, each window's last

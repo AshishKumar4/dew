@@ -1109,12 +1109,22 @@ def on_first_read(jaxpr: jcore.Jaxpr, consts, given: Sequence, loads: Sequence[C
         return values[atom]
 
     for equation in jaxpr.eqns:
-        operands = [read(atom) for atom in equation.invars]
-        with equation.ctx.manager:
-            made = equation.primitive.bind(*operands, **equation.primitive.get_bind_params(equation.params))
-        outputs = made if equation.primitive.multiple_results else [made]
-        values.update(zip(equation.outvars, outputs, strict=True))
+        values.update(zip(equation.outvars, bound(equation, [read(atom) for atom in equation.invars]),
+                          strict=True))
     return [read(atom) for atom in jaxpr.outvars]
+
+
+def bound(equation: jcore.JaxprEqn, operands: Sequence, params: Mapping | None = None) -> list:
+    """`equation` bound over `operands` as JAX evaluates one (`jax.core.eval_jaxpr`): its parameters as its
+    primitive binds them (`get_bind_params`: a staged custom rule's functions rebuilt from its programs) under
+    its own context; `params` in place of its own where given. Its results as a list: each evaluator of a
+    program's equations binds them here (`on_first_read`, `on_tile`, `dew.nn.widening`,
+    `dew.algebra.forms`)."""
+    primitive = equation.primitive
+    stated = primitive.get_bind_params(equation.params if params is None else params)
+    with equation.ctx.manager:
+        made = primitive.bind(*operands, **stated)
+    return list(made) if primitive.multiple_results else [made]
 
 
 def on_tile(jaxpr: jcore.Jaxpr, consts, logical: tuple, tile: tuple, *args) -> list:
@@ -1151,8 +1161,5 @@ def on_tile(jaxpr: jcore.Jaxpr, consts, logical: tuple, tile: tuple, *args) -> l
             continue
         # Each program it runs within it, a call's or each branch's (`programs.with_bodies`), retraced.
         params = with_bodies({key: shaped(value) for key, value in equation.params.items()}, retraced)
-        with equation.ctx.manager:
-            made = equation.primitive.bind(*given, **equation.primitive.get_bind_params(params))
-        outputs = made if equation.primitive.multiple_results else [made]
-        values.update(zip(equation.outvars, outputs, strict=True))
+        values.update(zip(equation.outvars, bound(equation, given, params), strict=True))
     return [read(atom) for atom in jaxpr.outvars]

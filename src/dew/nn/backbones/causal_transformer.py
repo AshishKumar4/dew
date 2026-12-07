@@ -1420,7 +1420,7 @@ class CausalTransformer(LinearProducts):
           how many of its `loop`'s passes a training call runs, from one
           program of `loop.steps` (`looping.run_loop`): a count drawn per
           microbatch. None runs every pass.
-        - `loop_stop` (`looping.RowStop`) stops a scoring call's passes by its
+        - `loop_stop` (`loop_stopping.RowStop`) stops a scoring call's passes by its
           own rule, each stopped token's state its stopping pass's exit state
           (a decision's confidence exit, `DecisionModel.row_stop`); `looped`
           is handed it as its `stop` where given.

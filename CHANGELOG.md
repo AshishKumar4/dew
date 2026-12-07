@@ -7,6 +7,17 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A Dew kernel's reverse-mode derivative sums its cotangent routes in float32. Its forward is
+  computed as the kernel's meaning computes it, with every rounding kept. Where routes meet (a row
+  gathered twice, a value two products read), each route reaches the sum unrounded, the sum runs in
+  float32, and the result rounds once, as a kernel's own pullback does. A token's row gathered twice
+  with cotangents 256 and -255.5 now gets 0.5 in bf16, where it used to get 0. Work that feeds no
+  such sum keeps the meaning's own precision, so a dense product's derivative and its memory are as
+  before. A declared tangent rule's routes (the portable grouped projection's) and a kernel's second
+  derivative (forward over reverse) sum the same way. Sums inside a collective (`psum`), a loop, or a
+  custom VJP's backward keep the precision their program states. The derivative's matrix products still
+  read their bf16 or float16 inputs and accumulate in float32, under `jax.jit` as under `dew.jit`.
+
 - CI executes a GPU dry prepare to establish a missing baseline instead of copying cells from a cached run.
 
 - Test scheduling uses measured pytest work across file recuts and execution-cache policy changes.

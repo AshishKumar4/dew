@@ -95,7 +95,25 @@ class Surrogate:
 
 @dataclasses.dataclass(frozen=True)
 class KernelGlue:
-    """A kernel derivative's XLA around its launches: rewritten as any other math, its launches opaque."""
+    """A kernel derivative's XLA around its launches: rewritten as any other math, its launches opaque. A
+    launch the binder binds with a meaning (`dew.nn.derivatives.bind`, `Realization.launch`) carries that
+    statement (`declared`), its call's statics and the call's layout (`layout(function, *arrays)`: any
+    function, the meaning among them, called as the span calls its own over the span's arrays, its operand
+    tree, keywords and constants placed: a call of tuples of sides and tables as a flat one), so a reader
+    of its span reaches the meaning its derivatives are XLA's of; none is compared or hashed, so every such
+    span keys as its function alone (a call's meaning made at each use keys no span apart)."""
+
+    declared: Statement | None = dataclasses.field(default=None, compare=False)
+    statics: tuple[tuple[int, object], ...] = dataclasses.field(default=(), compare=False)
+    layout: Callable | None = dataclasses.field(default=None, compare=False)
+
+
+def undeclared[K](kind: K) -> K:
+    """`kind`'s classification alone, every statement of its span's call dropped: a protected span's named
+    operation (`computes`), statement and statics, a launch's statement, statics and layout. What a span is
+    bound with once its body or its operands no longer hold what those state: one whose operands a lifted
+    value leads (`dew.nn.derivatives.marked`), one a wide pullback widened (`dew.nn.widening`)."""
+    return type(kind)() if isinstance(kind, Protected | KernelGlue) else kind
 
 
 @dataclasses.dataclass(frozen=True)
