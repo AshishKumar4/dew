@@ -45,7 +45,7 @@ from upstream_support import upstream_arm
 
 from dew.batch import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
-from dew.nn.kernels import generation, recurrence_chunk, targets
+from dew.nn.kernels import generation, recurrence_algebra, recurrence_chunk, targets
 from dew.nn.kernels.chunked_launch import Forked
 from dew.nn.kernels.templates import bundles, mosaic_sm90, report
 from dew.nn.kernels.templates.recurrence import selective
@@ -146,17 +146,27 @@ def held_to(portable_arm, draws, starts, label: str, template_arm):
 def test_a_rate_past_float32s_range_scans_as_the_recurrence_interpreted(case):
     """The template's output, final state and every input's gradient at a rate whose `A log2(e)` passes
     float32's range over a ragged chunk (`selective_support.rate_past_the_range`, both vanishing decays and
-    `e^-3` decays at subnormal `dt = 2^-126`) on par from float64 with the recurrence a token at a time
-    (`selective_support.stepwise`, check 1; rows 8491, 8722)."""
-    template = taken_scan(jnp.float32)
+    `e^-3` decays at the least normal `dt = 2^-126`) on par from float64 with the recurrence a token at a
+    time (`selective_support.stepwise`, check 1; rows 8491, 8722). At `dt = 2^-126` every term of `dx` lies
+    within the backward's headroom of fp32's least normal, the fast form's edge (`selective.backward`, row
+    15543), which the accurate forms' portable scan holds (test_mamba's rate past the range): there `dx` is
+    left out of the judged leaves."""
+    template = jax.jit(with_gradients(taken_scan(jnp.float32)))
     exact = jax.jit(with_gradients(stepwise))
-    assert_as_exact(jax.jit(with_gradients(template)), exact,
-                    functools.partial(rate_past_the_range, case),
+
+    def judged(fn):
+        def without_dx(*arguments):
+            out, _, *rest = fn(*arguments)
+            return out, *rest
+
+        return without_dx if case == "a decay of e^-3" else fn
+
+    assert_as_exact(judged(template), judged(exact), functools.partial(rate_past_the_range, case),
                     f"the selective template at a rate past float32's range, {case}", seeds=FEWEST_SEEDS,
-                    truth_fn=exact)
+                    truth_fn=judged(exact))
 
 
-LARGE_INPUTS = ("normal step", "zero step", "skip cancelling", "subnormal skip cancelling", "subnormal step",
+LARGE_INPUTS = ("normal step", "zero step", "skip cancelling", "subnormal skip cancelling",
                 "decaying skip cancelling")
 """The large-input gates' cases (`large_input_gates_keep_dx_finite`), each its draws' own stream."""
 
@@ -164,11 +174,12 @@ LARGE_INPUTS = ("normal step", "zero step", "skip cancelling", "subnormal skip c
 def large_input_gates_keep_dx_finite(case: str, seeds: int):
     """Large `B` across four states on a selector-supported shape (`length=32`, `states=4`) through the
     public `recurrence_chunk.selective_scan` route (`mosaic_gpu`) with normal (`2^-4`), zero (`0.0`),
-    skip-cancelling (`dt = 1`, `D = -2^127`, `A = 0` or `-3`), subnormal skip-cancelling (`dt = 2^-110`,
-    `D = -2^-10`, `B = (2^100, 2^71)`), or subnormal (`dt = 2^-130`, `B = (2^120, 0)`) steps: its output,
-    final state and every input's gradient on par from float64 with an independent range-safe reference
-    over `seeds` draws (check 1; rows 8722, 9072, 9089, base reviews b9f004f74 F7, da734bf54 F3, c486fe8d7
-    F1)."""
+    skip-cancelling (`dt = 1`, `D = -2^127`, `A = 0` or `-3`) or small skip-cancelling (`dt = 2^-110`,
+    `D = -2^-10`, `B = (2^100, 2^71)`) steps: its output, final state and every input's gradient on par from
+    float64 with an independent range-safe reference over `seeds` draws (check 1; rows 8722, 9072, 9089,
+    base reviews b9f004f74 F7, da734bf54 F3, c486fe8d7 F1). A subnormal step's normal terms are held
+    natively (`the_channel_walks_backward_holds_fp32s_range`), where an interpreter flushing subnormal
+    operands takes them as zero (row 15543)."""
     def draw(seed):
         rng = np.random.default_rng([8722, seed, LARGE_INPUTS.index(case)])
         length, channels, states = 32, 128, 4
@@ -191,12 +202,6 @@ def large_input_gates_keep_dx_finite(case: str, seeds: int):
             dt = np.ones((1, length, channels), np.float32)
             skip = np.full((channels,), -(2.0 ** 127) * factor, np.float32)
             b[:, :, :2] = (2.0 ** 127) * factor
-        elif case == "subnormal step":
-            factor = np.float32(rng.uniform(0.5, 1.0))
-            dt = np.full((1, length, channels), 2.0 ** -130, np.float32)
-            skip = np.zeros((channels,), np.float32)
-            b[:, :, 0] = (2.0 ** 120) * factor
-            b[:, :, 1] = 0.0
         else:
             factor = np.float32(rng.uniform(0.5, 1.0))
             dt = np.full((1, length, channels), 2.0 ** -110, np.float32)
@@ -219,7 +224,7 @@ def large_input_gates_keep_dx_finite(case: str, seeds: int):
         with jax.enable_x64(new_val=True):
             out = exact(*jax.tree.map(lambda arr: arr.astype(jnp.float64), operands))
         return jax.tree.map(lambda arr: arr.astype(jnp.float32), out)
-    reference = range_safe if case in ("subnormal skip cancelling", "subnormal step") else exact
+    reference = range_safe if case == "subnormal skip cancelling" else exact
     assert_as_exact(jax.jit(with_gradients(routed)), reference, draw,
                     f"the selective template at large B, {case}", seeds=seeds, truth_fn=exact)
 
@@ -373,6 +378,80 @@ def test_the_template_is_as_exact_as_its_reference_over_packed_documents_interpr
     (`on_route`)."""
     with on_route(route):
         the_template_is_as_exact_as_its_reference("interpreted", packed=True)
+
+
+STEPPED = {"walk": None, "split": selective.Tiles(selective.CHUNK, 8, 3, blocked=True, affine=True)}
+"""The forwards a stepped call takes (`selective.Scan.stepped`): the channel walk, and the split float2 scan
+over token blocks with its blocked backward."""
+
+
+def stepped_draw(seed: int, packed: bool):
+    """`draw`'s inputs with the step's bf16 pre-activation and its fp32 bias `[D]` in the step's place, last
+    among them (`algebra.selective_step`), at the interpreted shape: steps about softplus(N(-3, 1))."""
+    (x, _, a, b, c, skip), starts, dy = draw(jnp.bfloat16, seed, *SHAPES["interpreted"], packed)
+    rng = np.random.default_rng([15339, seed])
+    pre = rng.standard_normal(x.shape).astype(np.float32).astype(jnp.bfloat16)
+    bias = (rng.standard_normal(x.shape[-1]) - 3.0).astype(np.float32)
+    return (x, pre, a, b, c, skip, bias), starts, dy
+
+
+@pytest.mark.parametrize("forward", list(STEPPED))
+@pytest.mark.parametrize("packed", [False, True], ids=["one row", "packed"])
+@pytest.mark.check1_shards(seeds=8, per_task=4)
+def test_a_stepped_call_is_as_exact_as_the_step_formed_before_it_interpreted(forward, packed):
+    """The template given the step's pre-activation and its bias (`selective_scan`'s `dt_bias`), its walks
+    forming the step as they read it (`Scan.stepped`, mamba_ssm's `delta_bias` with `delta_softplus`): its
+    output and every input's gradient, the pre-activation's and the bias's included, on par from float64 with
+    the portable scan's of the step formed before it (`algebra.selective_step`, check 1), on each forward it
+    takes (`STEPPED`), over one row and packed documents (row 15339)."""
+    tiles = STEPPED[forward]
+    planned = ({} if tiles is None else {"chunk": tiles.chunk, "plan": (tiles.positions, tiles.resident),
+                                         "blocked": tiles.blocked, "affine": tiles.affine})
+    template = taken_scan(jnp.bfloat16, **planned)
+    starts = stepped_draw(0, packed)[1]
+
+    def stepped(x, pre, a, b, c, skip, bias):
+        return template(x, pre, a, b, c, skip, starts=starts, dt_bias=bias)[0]
+
+    def formed(x, pre, a, b, c, skip, bias):
+        return portable(x, recurrence_algebra.selective_step(pre, bias), a, b, c, skip, starts=starts)[0]
+
+    def draws(seed):
+        inputs, _, dy = stepped_draw(seed, packed)
+        return (*inputs, dy)
+
+    reference = jax.jit(with_gradients(formed))
+    assert_as_exact(run_to_run(jax.jit(with_gradients(stepped)), ATOMIC), reference, draws,
+                    f"the selective template forming its step, {forward}{', packed' if packed else ''}",
+                    seeds=FEWEST_SEEDS, truth_fn=reference)
+
+
+def test_a_stepped_calls_bias_gradient_is_the_formed_steps_interpreted():
+    """A stepped call's bias gradient (`Scan.stepped`) is the formed step's (`algebra.selective_step`'s,
+    `precision.biased`'s fp32 sum over every token, row 14320) from the same step gradient: the template's
+    with `dt_bias` against the template's given the step `selective_step` formed, bit for bit where their
+    steps' gradients are, within check 1 of float64 at bf16 (row 15339)."""
+    template = taken_scan(jnp.bfloat16)
+
+    def stepped(x, pre, a, b, c, skip, bias):
+        return template(x, pre, a, b, c, skip, dt_bias=bias)[0]
+
+    def formed(x, pre, a, b, c, skip, bias):
+        return template(x, recurrence_algebra.selective_step(pre, bias), a, b, c, skip)[0]
+
+    def draws(seed):
+        inputs, _, dy = stepped_draw(seed, packed=False)
+        return (*inputs, dy)
+
+    def truth(x, pre, a, b, c, skip, bias):
+        return portable(x, recurrence_algebra.selective_step(pre, bias), a, b, c, skip)[0]
+
+    def bias_gradient(fn):
+        # The bias's gradient, the last of the inputs' (`with_gradients`).
+        return jax.jit(lambda *drawn: with_gradients(fn)(*drawn)[-1])
+
+    assert_as_exact(bias_gradient(stepped), bias_gradient(formed), draws, "a stepped call's bias gradient",
+                    seeds=FEWEST_SEEDS, truth_fn=bias_gradient(truth))
 
 
 def the_template_holds_its_hardest_regime(regime: str):
@@ -1064,8 +1143,11 @@ def the_channel_walks_backward_holds_fp32s_range() -> None:
     from the skip reached `2^128 = inf` before it cancelled, and (5) a skip of `-1` against terms `1` and
     `2^-24`, `dx = 2^-24`, which the states summed before the skip rounded away (row 15850); (4) a skip of
     `2^127` against states of `2^127` and `-2^127`, `dx = 2^127`, which the skip and the first state summed
-    at no headroom took to `inf` (row 15860); each `dx` its terms' exact sum rounded once (`aligned_sum`).
-    Runs interpreted on CPU and natively in `test_gpu_recurrence.selective_cells`."""
+    at no headroom took to `inf` (row 15860); (6) at fp32 operands a least-normal `B` under a step of
+    `2^126` against a skip of `-1`, `dx = 2^-23`, and (7) a term `2^127 * 2` past fp32's largest against a
+    skip of `-2^127`, `dx = 2^127` (row 15543); each `dx` its terms' exact sum rounded once (`aligned_sum`);
+    and natively (8) a subnormal step's normal term. Runs interpreted on CPU and natively in
+    `test_gpu_recurrence.selective_cells`."""
     def trained(*values):
         def scanned(*operands):
             with generation.chosen(selective_scan="mosaic_gpu"):
@@ -1122,10 +1204,103 @@ def the_channel_walks_backward_holds_fp32s_range() -> None:
         exact = aligned_sum([[jnp.float32(skip), one], *([one, jnp.float32(w), one] for w in written)])
         np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], float(exact))
 
+    # (6) fp32 operands: a least-normal `B = (1 + 2^-23) 2^-126` under a step of `2^126` against a skip of
+    # `-1`, `dx = 2^-23`, which a term scaled to the headroom before its step lost to the subnormals.
+    f32 = jnp.float32
+    least = float(np.float32(1 + 2.0 ** -23) * np.float32(2.0 ** -126))
+    dt = jnp.zeros((rows, length, channels), f32).at[:, -1, :].set(2.0 ** 126)
+    b = jnp.zeros((rows, length, states), f32).at[:, -1, 0].set(least)
+    _, dx, *_ = run(jnp.zeros((rows, length, channels), f32), dt, a, b, jnp.ones((rows, length, states), f32),
+                    jnp.full((channels,), -1.0, f32), h0, (dy.astype(f32), dfinal))
+    exact = aligned_sum([[f32(-1.0), f32(1.0)], [f32(1.0), f32(least), f32(2.0 ** 126)]])
+    np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], float(exact))
+    # (7) A term past fp32's largest, `g B dt = 2^127 * 2`, against a skip of `-2^127`, `dx = 2^127`, which a
+    # term taken unscaled before the headroom overflowed.
+    dt = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(2.0)
+    b = jnp.zeros((rows, length, states), bf16).at[:, -1, 0].set(2.0 ** 127)
+    _, dx, *_ = run(jnp.zeros((rows, length, channels), bf16), dt, a, b, c,
+                    jnp.full((channels,), -(2.0 ** 127), f32), h0, (dy, dfinal))
+    exact = aligned_sum([[f32(-(2.0 ** 127)), f32(1.0)], [f32(1.0), f32(2.0 ** 127), f32(2.0)]])
+    np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], float(exact))
+    if INTERPRETED:
+        return
+    # (8) Natively, a subnormal step `2^-130` under `B = 2^120`: its term `g B dt = 2^-10` normal, which an
+    # interpreter that flushes subnormal operands (XLA's CPU) takes as zero.
+    dt = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(2.0 ** -130)
+    b = jnp.zeros((rows, length, states), bf16).at[:, -1, 0].set(2.0 ** 120)
+    _, dx, *_ = run(jnp.zeros((rows, length, channels), bf16), dt, a, b, c, d, h0, (dy, dfinal))
+    np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], 2.0 ** -10)
+
 
 def test_the_channel_walks_backward_holds_fp32s_range_interpreted():
     """`the_channel_walks_backward_holds_fp32s_range` interpreted on CPU."""
     the_channel_walks_backward_holds_fp32s_range()
+
+
+@COMPILES_ON_CPU
+@lowers('sm80')
+def test_the_channel_walks_backward_holds_three_programs_of_8_tokens_on_an_a100_spill_free():
+    """The channel walk's backward at 8 tokens a thread and three programs a multiprocessor compiles
+    spill-free for an A100: its state loop holds no step vector of dx's own, its terms taking the sum's
+    headroom on the larger of their two factors (row 15543: a subnormal step's lifted step and its inverse
+    held there spilled, and the derivation stepped to 16 tokens at two programs)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn.kernels import tuning
+
+    rows, length, channels, states = 2, 2048, 256, 16
+    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((channels, states), jnp.float32),
+        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
+        jax.ShapeDtypeStruct((channels,), jnp.float32))
+
+    def trained(*given):
+        def scanned(*args):
+            with (generation.chosen(selective_scan="mosaic_gpu"),
+                  tuning.pinned({selective.Selective: selective.Tiles(64, 8, 3)})):
+                return recurrence_chunk.selective_scan(*args, None, None, portable=portable)[0]
+
+        out, pull = jax.vjp(scanned, *given)
+        return pull(out)
+
+    (record,) = compile_mosaic_kernels([KernelCase('selective backward, 8 tokens at 3 programs',
+                                                   lambda: (trained, operands))], 'sm80')
+    assert not mosaic_failures([record]), mosaic_failures([record])
+    (backward,) = [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']]
+    assert backward['spilled'] == 0, backward
+
+
+MAMBA_STEP_TEMPORARIES = 18
+"""Mamba-2.8B's mixer training step's planned temporaries on an A100 at eight rows of 2048 tokens
+(`test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100`), in bf16 `[B, S, D]` tensors: its step
+formed in fp32 before the scan planned past it (row 15339)."""
+
+
+@COMPILES_ON_CPU
+@lowers('sm80')
+def test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100():
+    """Mamba-2.8B's mixer training step (2560 wide, 5120 channels of 16 states, a rank-160 step) at eight
+    rows of 2048 bf16 tokens, compiled for an A100: its planned temporaries within `MAMBA_STEP_TEMPORARIES`
+    bf16 `[B, S, D]` tensors, its step formed inside the scan's walks from its pre-activation and bias
+    (`selective.Scan.stepped`, mamba_ssm's `delta_bias` with `delta_softplus`): formed before the scan, the
+    step `[B, S, D]` in fp32 was held in both the walks' layouts for the backward (row 15339)."""
+    from kernel_compile import lowered_for
+
+    layer = Mamba(emb_features=2560, intermediate_size=5120, state_size=16, time_step_rank=160,
+                  dtype=jnp.bfloat16)
+    rows, length, channels = 8, 2048, 5120
+    x = jax.ShapeDtypeStruct((rows, length, 2560), jnp.bfloat16)
+    with generation.assumed('sm80'):
+        params = jax.eval_shape(layer.init, jax.random.key(0), x)
+
+    def step(params, x):
+        return jax.grad(lambda p, x: jnp.sum(jnp.asarray(layer.apply(p, x), jnp.float32)),
+                        argnums=(0, 1))(params, x)
+
+    held = lowered_for(step, (params, x), 'sm80').compile().memory_analysis().temp_size_in_bytes
+    tensors = held / (rows * length * channels * jnp.dtype(jnp.bfloat16).itemsize)
+    assert tensors <= MAMBA_STEP_TEMPORARIES, f"{tensors:.2f} bf16 [B, S, D] tensors of temporaries"
 
 
 def the_unforked_blocked_forward_holds_edge_cases(*, affine: bool = False) -> None:

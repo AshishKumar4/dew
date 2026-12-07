@@ -28,12 +28,13 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn import derivative_kinds, derivatives
-from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2, raised_exactly
+from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
 from dew.nn.kernels.templates.product import Blocks, Exact, Support, Transposed
 from dew.nn.precision import (
     at_least_fp32,
+    biased,
     compensated_add,
     compensated_sum,
     exact_float32,
@@ -42,6 +43,8 @@ from dew.nn.precision import (
     power2,
     renormalized_add,
     rounding_alone,
+    softplus,
+    softplus_series,
     two_product,
     two_sum,
     uncontracted,
@@ -1570,6 +1573,26 @@ def system_gradient(lower, keys: TileLoad, columns: int, values: TileLoad, block
     return jnp.where(strict, d_l * decayed(gate, low, column_gate, column_low), 0.0).astype(dtype)
 
 
+def selective_step(pre, bias):
+    """Mamba's step from its pre-activation `pre` (`dt_proj`'s product, in its own dtype) and its bias `[D]`
+    (broadcast over `pre`'s leading axes): `softplus(pre + bias)`, `pre` widened to at least fp32 and the bias
+    added there as a layer adds it (`precision.biased`: its gradient summed over every token in fp32, row
+    14320), then Dew's one softplus, as mamba_ssm's kernels take `delta_bias` with `delta_softplus`. The one
+    form of the step every path takes: the portable scan's and a sequence-sharded layer's before their scan,
+    the template's inside its walks (`selective_step_value`, its value), whose backward pulls the step's
+    gradient back through this function's derivatives, the binder's (`precision.softplus`'s derived tangent,
+    `biased`'s), not a slope of its own (`selective._scan_backward`, row 15663)."""
+    wide = at_least_fp32(jnp.result_type(pre))
+    return softplus(biased(pre.astype(wide), jnp.asarray(bias).astype(wide)))
+
+
+def selective_step_value(pre, bias):
+    """`selective_step`'s value as a kernel's body forms it, which differentiates nothing: the pre-activation
+    in fp32 plus the fp32 bias (`biased`'s value), then `precision.softplus_series` (`precision.softplus`'s
+    value), the template's walks forming each token's step as they read it (`selective.Scan.stepped`)."""
+    return softplus_series(pre.astype(jnp.float32) + bias)
+
+
 def selective_decay(step, rate, kept=None):
     """Mamba's selective scan's decay of a state by a token, `exp(dt A)` of its `rate` `A`, zero at a
     document's first token (`kept` 0, where given): the one decay form of the scan's every path (the
@@ -1611,37 +1634,27 @@ def selective_read(states: list, c: list, skip, value):
     return pairwise_sum([c_n * state for c_n, state in zip(c, states, strict=True)]) + skip * value
 
 
-_SELECTIVE_SUBNORMAL_STEP = 2.0 ** -100
-_SELECTIVE_DX_SCALE = 2.0 ** 64
-
-
-def selective_dx_scale(skip, dy, step):
-    """Derive once per block `(dx_init, dx_step, inv_scale)` for a selective scan backward's `dx` state sum:
-    on subnormal-step lanes (`|step| < 2^-100`) whose `skip * dy` fits below `2^60`, lift both `skip * dy`
-    and `step` by `2^64` via `float_bits.raised_exactly` (bit-safe on flush-to-zero backends, row 9089) and
-    return `inv_scale = 2^-64`; otherwise return `(skip * dy, step, 1.0)` (row 8722, base reviews da734bf54
-    F3, b65e3cab4 F8, b0601005b F6)."""
-    base = skip * dy
-    scaled = ((jnp.abs(step) < jnp.float32(_SELECTIVE_SUBNORMAL_STEP))
-              & (jnp.abs(base) < jnp.float32(2.0 ** 60)))
-    shift = jnp.where(scaled, jnp.int32(64), jnp.int32(0))
-    return (raised_exactly(base, shift),
-            raised_exactly(step, shift),
-            jnp.where(scaled, jnp.float32(1.0 / _SELECTIVE_DX_SCALE), jnp.float32(1.0)))
-
-
-def selective_adjoint(cotangent, before, decay, written, step, value, b, dy, rate, *, dx_step=None) -> tuple:
+def selective_adjoint(cotangent, before, decay, written, step, value, b, dy, rate, *, dx_scale=None) -> tuple:
     """One state's gradients of the selective scan through a token, from the cotangent the token's state
     takes `cotangent` (`g_t = C_t dy_t + a_{t+1} g_{t+1}`, its read and what the tokens after pass back),
     the state before it `before` (`h_{t-1}`), its `decay` (`selective_decay`'s), `written` (`dt x B`), and the
     token's `step`, `value`, `b`, `dy` and the state's `rate` `A`: `(dx, ddt, dB, dC, drate)`, the rate's
     a token's term its schedule sums. `exp(dt A)`'s derivative in `dt` is `A` times it, in `A` `dt` times
-    it. Where `dx_step` is given (`selective_dx_scale`), it scales only `dx`'s `step` factor so per-state
-    terms and `skip * dy` stay normal across the state sum (row 8722, base review b0601005b F6)."""
+    it. `dx_scale`, where given, is the power of two `dx`'s term is taken at (the backward's state sum's
+    headroom, `selective.dx_sum_scale`), on the larger of its two factors `cotangent B` and `step`, so the
+    sum holds no scaled step of its own and the term rounds once, as the reference's wherever it stays
+    normal: scaled past the product, a `cotangent B` of `2^127` under a step of 2 overflowed where the
+    headroom holds it; scaled on `cotangent B`, a least-normal one under a step of `2^126` lost its last bit
+    as a subnormal."""
     through = cotangent * before * decay
     d_written = cotangent * b
-    return (d_written * (step if dx_step is None else dx_step), d_written * value + through * rate,
-            cotangent * step * value, dy * (decay * before + written), through * step)
+    if dx_scale is None:
+        d_value = d_written * step
+    else:
+        larger = jnp.abs(d_written) >= jnp.abs(step)
+        d_value = (d_written * jnp.where(larger, dx_scale, 1.0)) * (step * jnp.where(larger, 1.0, dx_scale))
+    return (d_value, d_written * value + through * rate, cotangent * step * value,
+            dy * (decay * before + written), through * step)
 
 
 def gated_values_back(u_grad, values, beta) -> tuple[jax.Array, jax.Array]:

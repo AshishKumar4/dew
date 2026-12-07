@@ -6,10 +6,10 @@ Declarations: dew.algebra.recurrence_cases.chunk_carry, dew.algebra.recurrence_c
   dew.algebra.recurrence_cases.kda_strict_band, dew.algebra.recurrence_cases.key_memory_decay,
   dew.algebra.recurrence_cases.prefix_difference, dew.algebra.recurrence_cases.scores,
   dew.algebra.recurrence_cases.selective_adjoint, dew.algebra.recurrence_cases.selective_decay,
-  dew.algebra.recurrence_cases.selective_dx_scale, dew.algebra.recurrence_cases.selective_lifted_adjoint,
-  dew.algebra.recurrence_cases.selective_read, dew.algebra.recurrence_cases.selective_state_tangent,
-  dew.algebra.recurrence_cases.selective_token, dew.algebra.recurrence_cases.skipped_back,
-  dew.algebra.recurrence_cases.ssd_chunk_forward, dew.algebra.recurrence_cases.ssd_chunk_pullback.
+  dew.algebra.recurrence_cases.selective_read, dew.algebra.recurrence_cases.selective_scaled_adjoint,
+  dew.algebra.recurrence_cases.selective_state_tangent, dew.algebra.recurrence_cases.selective_token,
+  dew.algebra.recurrence_cases.skipped_back, dew.algebra.recurrence_cases.ssd_chunk_forward,
+  dew.algebra.recurrence_cases.ssd_chunk_pullback.
 Rule sets: identities, contracted, stable, linear, reuse, joined.
 egglog 14.0.0.post2; measured on cpu.
 
@@ -42,15 +42,14 @@ from dew.algebra.shared_derived import (
     shared_branch_1,
     shared_branch_2,
     shared_branch_3,
-    shared_component_2,
-    shared_component_12,
+    shared_component_11,
     shared_component_13,
     shared_component_14,
     shared_component_18,
     shared_component_19,
     shared_component_25,
-    shared_component_29,
-    shared_component_37,
+    shared_component_27,
+    shared_component_30,
     shared_component_38,
     shared_component_46,
     shared_component_47,
@@ -250,7 +249,13 @@ def _scores_0(x1, x2, x3):
 
 
 def _selective_adjoint_0(x1, x2, x3, x4, x5, x6, x7, x8, x9):
-    v11, v13, v16 = shared_component_38(x1, x2, x3, x7, x5, x6, x9)
+    v10 = _generated.bound(lax.mul_p, x1, x2, out_dtype=None)
+    v11 = _generated.bound(lax.mul_p, v10, x3, out_dtype=None)
+    v12 = _generated.bound(lax.mul_p, x1, x7, out_dtype=None)
+    v13 = _generated.bound(lax.mul_p, v12, x5, out_dtype=None)
+    v14 = _generated.bound(lax.mul_p, v12, x6, out_dtype=None)
+    v15 = _generated.bound(lax.mul_p, v11, x9, out_dtype=None)
+    v16 = _generated.bound(lax.add_p, v14, v15)
     v18, v21, v22 = shared_component_55(x1, x5, x6, x3, x2, x4, x8, v11)
     return (v13, v16, v18, v21, v22)
 
@@ -266,38 +271,6 @@ def _selective_decay_1(x1, x2, x3):
     v5 = lax.exp_p.bind(v4, accuracy=None)
     v6 = _generated.bound(lax.mul_p, v5, x3, out_dtype=None)
     return (v6,)
-
-
-def _selective_dx_scale_0(x1, x2, x3):
-    v4 = _generated.bound(lax.mul_p, x1, x2, out_dtype=None)
-    v5 = lax.abs_p.bind(x3)
-    v6 = _generated.bound(lax.lt_p, v5, np.array(float.fromhex('0x1.0000000000000p-100'), dtype=x1.dtype))
-    v7 = lax.abs_p.bind(v4)
-    v8 = _generated.bound(lax.lt_p, v7, np.array(float.fromhex('0x1.0000000000000p+60'), dtype=x1.dtype))
-    v9 = _generated.bound(lax.and_p, v6, v8)
-    v10 = np.array(64, dtype=jnp.dtype('int32'))
-    v11 = np.array(0, dtype=jnp.dtype('int32'))
-    v12 = lax.broadcast_in_dim_p.bind(v10, shape=(x2.shape[0],), broadcast_dimensions=(), sharding=None)
-    v13 = lax.broadcast_in_dim_p.bind(v11, shape=(x2.shape[0],), broadcast_dimensions=(), sharding=None)
-    v14 = _generated.bound(lax.select_n_p, v9, v13, v12)
-    v67, = shared_component_2(
-        v4, v14, jnp.dtype('uint32'), 2147483648, lax.shift_right_logical_p, 23, 255, 8388607,
-        jnp.dtype('int32'), 31, 0, lax.shift_left_p, 127, -126, 1, 254, jnp.dtype('float32'))
-    v120, = shared_component_2(
-        x3, v14, jnp.dtype('uint32'), 2147483648, lax.shift_right_logical_p, 23, 255, 8388607,
-        jnp.dtype('int32'), 31, 0, lax.shift_left_p, 127, -126, 1, 254, jnp.dtype('float32'))
-    v121 = np.array(float.fromhex('0x1.0000000000000p-64'), dtype=x1.dtype)
-    v122 = np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype)
-    v123 = lax.broadcast_in_dim_p.bind(v121, shape=(x2.shape[0],), broadcast_dimensions=(), sharding=None)
-    v124 = lax.broadcast_in_dim_p.bind(v122, shape=(x2.shape[0],), broadcast_dimensions=(), sharding=None)
-    v125 = _generated.bound(lax.select_n_p, v9, v124, v123)
-    return (v67, v120, v125)
-
-
-def _selective_lifted_adjoint_0(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10):
-    v12, v14, v17 = shared_component_38(x1, x2, x3, x7, x10, x6, x9)
-    v19, v22, v23 = shared_component_55(x1, x5, x6, x3, x2, x4, x8, v12)
-    return (v14, v17, v19, v22, v23)
 
 
 def _selective_read_0(
@@ -327,11 +300,19 @@ def _selective_read_0(
     return (v67,)
 
 
+def _selective_scaled_adjoint_0(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10):
+    v12, v29, v32 = shared_component_27(
+        x1, x2, x3, x7, x5, x1, x10, x6, x9, jnp.dtype('float32'), (x1.shape[0],), ())
+    v34, v37, v38 = shared_component_55(x1, x5, x6, x3, x2, x4, x8, v12)
+    return (v29, v32, v34, v37, v38)
+
+
 def _selective_state_tangent_0(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12):
-    _, v16, v19 = shared_component_38(x3, x4, x5, x9, x12, x8, x11)
-    v20 = _generated.bound(lax.add_p, x1, v16)
-    v21 = _generated.bound(lax.add_p, x2, v19)
-    return (v20, v21)
+    _, v31, v34 = shared_component_27(
+        x3, x4, x5, x9, x7, x1, x12, x8, x11, jnp.dtype('float32'), (x1.shape[0],), ())
+    v35 = _generated.bound(lax.add_p, x1, v31)
+    v36 = _generated.bound(lax.add_p, x2, v34)
+    return (v35, v36)
 
 
 def _selective_token_0(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14):
@@ -395,7 +376,7 @@ def _ssd_chunk_forward_0(x1, x2, x3, x4, x5):
         x4, x1, x1, x2, x3, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), jnp.dtype('float32'),
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0))
     v152 = lax.transpose_p.bind(x5, permutation=(1, 0))
-    v159, v160, v163 = shared_component_29(
+    v159, v160, v163 = shared_component_30(
         v50, x1, x3, v152, (x1.shape[0], 1), (0,), (x1.shape[0], x1.shape[1]), (0, 1), jnp.dtype('float32'),
         (), jnp.dtype('int32'))
     v166, = lax.switch(v163, (shared_branch_0, shared_branch_1), v89, v160, v159, v152)
@@ -412,7 +393,7 @@ def _ssd_chunk_forward_1(x1, x2, x3, x4, x5):
         x4, x1, x1, x2, x3, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), jnp.dtype('float32'),
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0))
     v152 = lax.transpose_p.bind(x5, permutation=(1, 0))
-    v159, v160, v163 = shared_component_29(
+    v159, v160, v163 = shared_component_30(
         v50, x1, x3, v152, (x1.shape[0], 1), (0,), (x1.shape[0], x2.shape[1]), (0, 1), jnp.dtype('float32'),
         (), jnp.dtype('int32'))
     v166, = lax.switch(v163, (shared_branch_0, shared_branch_1), v89, v160, v159, v152)
@@ -427,7 +408,7 @@ def _ssd_chunk_pullback_0(x1, x2, x3, x4, x5, x6, x7):
     (
         v10, v11, v13, v44, v46, v52, v70, v76, v91, v96, v101, v116, v121, v126, v139, v143, v147, v153,
         v159, v160, v167, v174, v175, v178,
-    ) = shared_component_37(
+    ) = shared_component_38(
         x4, x1, x2, x3, x6, x7, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), jnp.dtype('float32'),
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0), (x1.shape[0], 1),
         (x1.shape[0], x1.shape[1]), (x1.shape[0], x1.shape[1]))
@@ -440,7 +421,7 @@ def _ssd_chunk_pullback_0(x1, x2, x3, x4, x5, x6, x7):
         v70, x1, v200, v121, v126, v52, x3, x6, v91, x5, (x1.shape[0], 1), (0,), (x1.shape[0], x1.shape[1]),
         (0, 1), jnp.dtype('float32'), (), (x1.shape[0], x1.shape[1]), jnp.dtype('int32'))
     v241, = lax.switch(v238, (shared_branch_0, shared_branch_1), v91, v235, v234, x5)
-    v253, v257, v260, v262, v266, v311, v314, v315 = shared_component_12(
+    v253, v257, v260, v262, v266, v311, v314, v315 = shared_component_11(
         v96, v241, v101, x1, v52, x1, v153, v44, x6, v211, v160, x3, v192, x2, v218, v227, v76, x7, v139,
         v143, v147, (x1.shape[0], 1), (0,), (x1.shape[0], x1.shape[1]), (0, 1), jnp.dtype('float32'), (),
         (1, 0), (56, 0), (v227.shape[0], v227.shape[1]), (48, 0), (56, v227.shape[1]), (40, 0),
@@ -462,7 +443,7 @@ def _ssd_chunk_pullback_1(x1, x2, x3, x4, x5, x6, x7):
     (
         v10, v11, v13, v44, v46, v52, v70, v76, v91, v96, v101, v116, v121, v126, v139, v143, v147, v153,
         v159, v160, v167, v174, v175, v178,
-    ) = shared_component_37(
+    ) = shared_component_38(
         x4, x1, x2, x3, x6, x7, jnp.dtype('int32'), (x1.shape[0], x1.shape[0]), jnp.dtype('float32'),
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0), (x1.shape[0], 1),
         (x1.shape[0], x2.shape[1]), (x1.shape[0], x1.shape[0]))
@@ -475,7 +456,7 @@ def _ssd_chunk_pullback_1(x1, x2, x3, x4, x5, x6, x7):
         v70, x1, v200, v121, v126, v52, x3, x6, v91, x5, (x1.shape[0], 1), (0,), (x1.shape[0], x1.shape[0]),
         (0, 1), jnp.dtype('float32'), (), (x1.shape[0], x2.shape[1]), jnp.dtype('int32'))
     v241, = lax.switch(v238, (shared_branch_0, shared_branch_1), v91, v235, v234, x5)
-    v253, v257, v260, v262, v266, v311, v314, v315 = shared_component_12(
+    v253, v257, v260, v262, v266, v311, v314, v315 = shared_component_11(
         v96, v241, v101, x1, v52, x1, v153, v44, x6, v211, v160, x3, v192, x2, v218, v227, v76, x7, v139,
         v143, v147, (x1.shape[0], 1), (0,), (x1.shape[0], x2.shape[1]), (0, 1), jnp.dtype('float32'), (),
         (1, 0), (56, 0), (v227.shape[0], v227.shape[1]), (48, 0), (56, v227.shape[1]), (40, 0),
@@ -663,32 +644,6 @@ def selective_decay(*operands, policy: str = 'default', target: str = 'sm90'):
     return _generated.call(_selective_decay_forms, operands, policy, target)
 
 
-_selective_dx_scale_forms = _generated.Forms(single=False, cases={
-    ('default', 'sm90', (((), 'float32'), *(((64,), 'float32'),) * 2)):
-        _selective_dx_scale_0,
-    ('default', 'sm90', (((), 'float32'), *(((128,), 'float32'),) * 2)):
-        _selective_dx_scale_0,
-})
-
-
-def selective_dx_scale(*operands, policy: str = 'default', target: str = 'sm90'):
-    """selective_dx_scale's generated form for `policy` and `target` at its operands' case."""
-    return _generated.call(_selective_dx_scale_forms, operands, policy, target)
-
-
-_selective_lifted_adjoint_forms = _generated.Forms(single=False, cases={
-    ('default', 'sm90', (*(((128,), 'float32'),) * 8, ((), 'float32'), ((128,), 'float32'))):
-        _selective_lifted_adjoint_0,
-    ('default', 'sm90', (*(((256,), 'float32'),) * 8, ((), 'float32'), ((256,), 'float32'))):
-        _selective_lifted_adjoint_0,
-})
-
-
-def selective_lifted_adjoint(*operands, policy: str = 'default', target: str = 'sm90'):
-    """selective_lifted_adjoint's generated form for `policy` and `target` at its operands' case."""
-    return _generated.call(_selective_lifted_adjoint_forms, operands, policy, target)
-
-
 _selective_read_forms = _generated.Forms(single=True, cases={
     ('default', 'sm90', (*(((64,), 'float32'),) * 16, *(((), 'float32'),) * 16, *(((64,), 'float32'),) * 2)):
         _selective_read_0,
@@ -703,10 +658,23 @@ def selective_read(*operands, policy: str = 'default', target: str = 'sm90'):
     return _generated.call(_selective_read_forms, operands, policy, target)
 
 
+_selective_scaled_adjoint_forms = _generated.Forms(single=False, cases={
+    ('default', 'sm90', (*(((128,), 'float32'),) * 8, *(((), 'float32'),) * 2)):
+        _selective_scaled_adjoint_0,
+    ('default', 'sm90', (*(((256,), 'float32'),) * 8, *(((), 'float32'),) * 2)):
+        _selective_scaled_adjoint_0,
+})
+
+
+def selective_scaled_adjoint(*operands, policy: str = 'default', target: str = 'sm90'):
+    """selective_scaled_adjoint's generated form for `policy` and `target` at its operands' case."""
+    return _generated.call(_selective_scaled_adjoint_forms, operands, policy, target)
+
+
 _selective_state_tangent_forms = _generated.Forms(single=False, cases={
-    ('default', 'sm90', (*(((64,), 'float32'),) * 10, ((), 'float32'), ((64,), 'float32'))):
+    ('default', 'sm90', (*(((64,), 'float32'),) * 10, *(((), 'float32'),) * 2)):
         _selective_state_tangent_0,
-    ('default', 'sm90', (*(((128,), 'float32'),) * 10, ((), 'float32'), ((128,), 'float32'))):
+    ('default', 'sm90', (*(((128,), 'float32'),) * 10, *(((), 'float32'),) * 2)):
         _selective_state_tangent_0,
 })
 
