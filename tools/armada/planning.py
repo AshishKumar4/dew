@@ -341,7 +341,8 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
                           placed=kept is None, inline=inline)
     if hit is None:
         return None
-    return hit_row(python, place, *hit, token, named)
+    record, held = hit
+    return hit_row(python, place, record, held, token, named)
 
 
 def fresh(recorded: dict, name: str, common: str, reading: "Reading | None" = None) -> bool:
