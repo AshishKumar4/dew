@@ -7,6 +7,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- CI executes a GPU dry prepare to establish a missing baseline instead of copying cells from a cached run.
+
 - Test scheduling uses measured pytest work across file recuts and execution-cache policy changes.
 
 - GPU lane sizing lists the requested test files across recorded device classes instead of walking every test record.
