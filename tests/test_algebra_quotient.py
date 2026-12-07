@@ -1,14 +1,12 @@
 """A quotient by a row's total from its reciprocal (`dew.algebra.quotient.row_quotient`) against IEEE float32
-division, bit for bit, its fused multiply-add exact (`exact_fma`): every subnormal numerator of either sign by
-totals a power of two and not (its ties and its subnormal grid), every numerator around the subnormal
-quotients' boundary and the direct path's, float32's extremes, signed zeros, infinities, NaN and a massless
-row's total of zero, and random numerators over float32's whole range by random totals."""
+division, bit for bit, on the host (XLA:CPU flushes subnormals to zero, NumPy keeps them), its fused
+multiply-add exact (`exact_fma`): every subnormal numerator of either sign by totals a power of two and not
+(its ties and its subnormal grid), every numerator around the subnormal quotients' boundary and the direct
+path's, float32's extremes, signed zeros, infinities, NaN and a massless row's total of zero, and random
+numerators over float32's whole range by random totals."""
 
-import functools
 from fractions import Fraction
 
-import jax
-import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -18,28 +16,29 @@ F32 = np.float32
 CHUNK = 1 << 21
 
 
-def exact_fma(x, y, z):
+def exact_fma(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
     """`x y + z` of float32s rounded once to float32, ties to even, subnormals its own: the product and the
     sum exact in float64 as a pair (Knuth's two-sum), rounded to float32 by float64's rounding where that is
-    one rounding, and moved off a float32 midpoint float64's sum lands on exactly by the sum's error's sign.
-    Traced under x64."""
-    product = x.astype(jnp.float64) * y.astype(jnp.float64)
-    addend = z.astype(jnp.float64)
+    one rounding, and moved off a float32 midpoint float64's sum lands on exactly by the sum's error's
+    sign."""
+    x, y, z = np.broadcast_arrays(x, y, z)
+    product = x.astype(np.float64) * y.astype(np.float64)
+    addend = z.astype(np.float64)
     total = product + addend
     virtual = total - product
     error = (product - (total - virtual)) + (addend - virtual)
-    rounded = total.astype(jnp.float32)
-    held = rounded.astype(jnp.float64)
-    toward = jnp.nextafter(rounded, jnp.where(total > held, jnp.inf, -jnp.inf).astype(jnp.float32))
-    midway = (total != held) & (total == (held + toward.astype(jnp.float64)) / 2)
-    beyond = midway & (error != 0) & ((error > 0) == (toward.astype(jnp.float64) > held))
-    return jnp.where(beyond, toward, rounded)
+    rounded = total.astype(F32)
+    held = rounded.astype(np.float64)
+    toward = np.nextafter(rounded, np.where(total > held, F32(np.inf), F32(-np.inf)))
+    midway = (total != held) & (total == (held + toward.astype(np.float64)) / 2)
+    beyond = midway & (error != 0) & ((error > 0) == (toward.astype(np.float64) > held))
+    return np.where(beyond, toward, rounded)
 
 
-@functools.cache
-def _quotients():
-    """`row_quotient` with `exact_fma`, jitted under x64, over a chunk of numerators and one total."""
-    return jax.jit(lambda a, total: row_quotient(a, total, fma=exact_fma))
+def _quotient(numerators: np.ndarray, total) -> np.ndarray:
+    """`row_quotient` of `numerators` by one `total`, its fma `exact_fma`, on the host."""
+    with np.errstate(all="ignore"):
+        return row_quotient(numerators.astype(F32), np.full(numerators.shape, total, F32), fma=exact_fma)
 
 
 def _differing(numerators: np.ndarray, total) -> list[tuple[float, float, float, float]]:
@@ -47,16 +46,13 @@ def _differing(numerators: np.ndarray, total) -> list[tuple[float, float, float,
     total, the division's quotient and the row quotient's."""
     total = F32(total)
     found = []
-    with jax.enable_x64(True), np.errstate(all="ignore"):
-        for start in range(0, len(numerators), CHUNK):
-            chunk = numerators[start:start + CHUNK].astype(F32)
-            padded = np.zeros(CHUNK, F32)
-            padded[:len(chunk)] = chunk
-            mine = np.asarray(_quotients()(jnp.asarray(padded), jnp.full((CHUNK,), total, jnp.float32)))
-            mine = mine[:len(chunk)]
+    for start in range(0, len(numerators), CHUNK):
+        chunk = numerators[start:start + CHUNK].astype(F32)
+        mine = _quotient(chunk, total)
+        with np.errstate(all="ignore"):
             divided = chunk / total
-            wrong = np.nonzero(mine.view(np.uint32) != divided.view(np.uint32))[0]
-            found += [(float(chunk[i]), float(total), float(divided[i]), float(mine[i])) for i in wrong[:8]]
+        wrong = np.nonzero(mine.view(np.uint32) != divided.view(np.uint32))[0]
+        found += [(float(chunk[i]), float(total), float(divided[i]), float(mine[i])) for i in wrong[:8]]
     return found
 
 
@@ -85,8 +81,7 @@ def test_the_exact_fma_rounds_once():
     near = (x.astype(np.float64) * y.astype(np.float64)).astype(F32)
     z = np.where(rng.random(count) < 0.5, -near, rng.uniform(-1, 1, count) * near).astype(F32)
     z[:200] = (rng.integers(1, 1 << 23, 200) * 2.0 ** -149).astype(F32)
-    with jax.enable_x64(True):
-        found = np.asarray(jax.jit(exact_fma)(jnp.asarray(x), jnp.asarray(y), jnp.asarray(z)))
+    found = exact_fma(x, y, z)
     expected = np.asarray([_fraction_fma(*triple) for triple in zip(x, y, z, strict=True)], F32)
     assert np.array_equal(found.view(np.uint32), expected.view(np.uint32))
 
@@ -133,9 +128,7 @@ def test_a_massless_rows_quotient_is_ieee_division_by_zero():
     NaN for zero."""
     numerators = np.asarray([1.0, -3.5, 2.0 ** -149, -(2.0 ** -149), 3e38], F32)
     assert _differing(numerators, 0.0) == []
-    with jax.enable_x64(True):
-        zero = np.asarray(_quotients()(jnp.zeros(CHUNK, jnp.float32), jnp.zeros(CHUNK, jnp.float32)))
-    assert np.isnan(zero).all()
+    assert np.isnan(_quotient(np.zeros(2, F32), 0.0)).all()
 
 
 def test_a_row_quotient_divides_random_numerators_by_random_totals():

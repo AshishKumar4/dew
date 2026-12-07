@@ -240,6 +240,14 @@ def _identity(reduction: Term, dtype) -> float:
     return -math.inf if jnp.issubdtype(dtype, jnp.floating) else float(jnp.iinfo(dtype).min)
 
 
+def _numerics(declaration: derivation.Reduction) -> dict:
+    """The declaration's own numerics its walk's forms evaluate by (`Reduction.exponential`, `rescale`), as
+    `evaluator` takes them; its finish takes its own quotient beside them (`Reduction.quotient`)."""
+    return {"exponential": None if declaration.exponential is None else
+            (derivation.EXPONENTIALS[declaration.exponent], declaration.exponential),
+            "rescale": declaration.rescale}
+
+
 def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: engine.Saturation) -> Derived:
     """`declaration`'s monoid forms along its walked axis (the module's account), saturated beside the
     engine's sets `accurate` admits under `saturation`'s limits, each tile shape's rewrite in the kernel
@@ -247,10 +255,7 @@ def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: eng
     names = tuple(declaration.operands)
     walked_axes = {name: axes.index(declaration.walked) for name, axes in declaration.operands.items()
                    if declaration.walked in axes}
-    # The declaration's own numerics its forms evaluate by (`Reduction.exponential`, `rescale`).
-    declared = {"exponential": None if declaration.exponential is None else
-                (derivation.EXPONENTIALS[declaration.exponent], declaration.exponential),
-                "rescale": declaration.rescale}
+    declared = _numerics(declaration)
     held: collections.OrderedDict = collections.OrderedDict()
     classes: collections.OrderedDict[Hashable, Held[dict | None]] = collections.OrderedDict()
 

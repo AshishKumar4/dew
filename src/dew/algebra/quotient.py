@@ -20,6 +20,9 @@ from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+
+type Array = jax.Array | np.ndarray
 
 SMALL = 2.0 ** -100
 """The least first quotient (`RN(a y)`) the direct path takes: its remainders exact, its corrections
@@ -37,36 +40,38 @@ HALF = 2.0 ** -60
 """Half the scaled subnormal grid: a scaled quotient this far from its grid point lies halfway."""
 
 
-Fma = Callable[[jax.Array, jax.Array, jax.Array], jax.Array]
+type Fma = Callable[[Array, Array, Array], Array]
 """`fma(x, y, z)`: `x y + z` rounded once."""
 
 
-def row_quotient(a: jax.Array, total: jax.Array, *, fma: Fma) -> jax.Array:
+def row_quotient(a: Array, total: Array, *, fma: Fma) -> Array:
     """`a / total` in float32, bit for bit, `total` broadcastable to `a` (a row's total, its other axes one),
     its reciprocal one division a row and each element's quotient `fma(x, y, z)` (x y + z, rounded once:
-    a kernel's own) and products (the module's account); any other dtype JAX's division."""
-    if jnp.result_type(a, total) != jnp.float32:
+    a kernel's own) and products (the module's account); any other dtype its own division. Over host arrays
+    (NumPy's) it computes on the host, its subnormals kept, which XLA:CPU flushes to zero."""
+    xp = np if isinstance(a, np.ndarray) and isinstance(total, np.ndarray) else jnp
+    if xp.result_type(a, total) != np.float32:
         return a / total
     reciprocal = 1.0 / total
     first = a * reciprocal
-    direct = _corrected(a, first, total, reciprocal, fma)
+    direct = _corrected(xp, a, first, total, reciprocal, fma)
     scaled = a * SCALE
-    quotient = _corrected(scaled, scaled * reciprocal, total, reciprocal, fma)
+    quotient = _corrected(xp, scaled, scaled * reciprocal, total, reciprocal, fma)
     remainder = fma(-total, quotient, scaled)
-    magnitude = jnp.abs(quotient)
-    point = jnp.copysign((magnitude + GRID) - GRID, quotient)
+    magnitude = xp.abs(quotient)
+    point = xp.copysign((magnitude + GRID) - GRID, quotient)
     apart = quotient - point
-    beyond = (jnp.abs(apart) == HALF) & (jnp.abs(remainder) > 0) & ((remainder > 0) == (apart > 0))
-    gridded = jnp.where(beyond, point + 2.0 * apart, point)
-    small = jnp.where(magnitude >= GRID, quotient, gridded) * (1.0 / SCALE)
-    return jnp.where(jnp.abs(first) < SMALL, small, direct)
+    beyond = (xp.abs(apart) == HALF) & (xp.abs(remainder) > 0) & ((remainder > 0) == (apart > 0))
+    gridded = xp.where(beyond, point + 2.0 * apart, point)
+    small = xp.where(magnitude >= GRID, quotient, gridded) * (1.0 / SCALE)
+    return xp.where(xp.abs(first) < SMALL, small, direct)
 
 
-def _corrected(a, first, total, reciprocal, fma):
+def _corrected(xp, a, first, total, reciprocal, fma):
     """`first` (`RN(a y)`) corrected twice by its remainder (the module's account): `RN(a / total)` where the
     remainders lie on float32's grid; each correction skipped where its remainder is zero or NaN."""
     def step(quotient):
         remainder = fma(-total, quotient, a)
-        return jnp.where(jnp.abs(remainder) > 0, fma(remainder, reciprocal, quotient), quotient)
+        return xp.where(xp.abs(remainder) > 0, fma(remainder, reciprocal, quotient), quotient)
 
     return step(step(first))
