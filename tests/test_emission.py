@@ -17,7 +17,7 @@ from reference_error import ahead_arm
 from dew.nn import division, programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import emission, emitted, mosaic, operation_work
+from dew.nn.kernels.templates import emission, emitted, mosaic, mosaic_sm80, operation_work, swizzling
 from dew.nn.kernels.templates.cost import Chain, Stated, Work
 from dew.nn.nested import nested
 
@@ -580,6 +580,45 @@ def test_a_helpers_folded_and_unread_work_counts_none(nesting):
 
     assert counted("literal") == 0, nesting
     assert counted("low") == counted("direct") > 0, nesting
+
+
+@pytest.mark.parametrize(("staging", "tiled"), [(64, False), (128, False), (64, True)],
+                         ids=["chunked", "whole", "tiled"])
+def test_an_sm80_accumulators_adds_through_shared_memory_request_half_the_sectors(staging, tiled):
+    """An sm80 accumulator's atomic adds into global memory (`mosaic_sm80.CpAsync.added`) through a shared
+    staging of its rows, a chunk of its columns at a time or all of them, plain or in 8 x 8 tiles
+    (`mosaic_sm80.ADDED_TILE`): a warp's add reads a row's consecutive floats, or a tile's 4 rows of 8,
+    half the 32-byte sectors the accumulator's own fragments request (8 rows of 4 lanes' adjacent pairs a
+    warp's add), and the staged kernel compiles for an A100."""
+    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16), m_warps=4)
+    shape = (64, 128)
+
+    def launch(staged: bool):
+        kind = plgpu.SMEM((shape[0], staging), jnp.float32, transforms=(
+            plgpu.TilingTransform(mosaic_sm80.ADDED_TILE),) if tiled else ())
+
+        def body(o_ref):
+            def adds(smem):
+                value = plgpu.layout_cast(jnp.zeros(shape, jnp.float32), family.layout)
+                family.added(value, o_ref, interpret=False, smem=smem if staged else None)
+
+            # Allocated as a family's body allocates it, its staging noted (`swizzling.staging_of`).
+            swizzling.run_scoped(adds, kind)
+
+        return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32),
+                            compiler_params=plgpu.CompilerParams())
+
+    def requests(staged: bool) -> float:
+        # Counted as an A100 lowers them: scalar adds a lane (global f32 adds take vectors from sm90).
+        with generation.assumed("sm80"):
+            traced = jax.make_jaxpr(emission.costed(launch(staged), Stated(steps=0, bytes_accessed=0)))()
+            (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                         if "cost_estimate" in equation.params]
+            return emission.work_of(kernel).global_reductions
+
+    fragments, staged = requests(staged=False), requests(staged=True)
+    assert fragments == 2 * staged > 0, (fragments, staged)
+    lowered_for(launch(staged=True), (), "sm80").compile()
 
 
 def _counted_division(target, operands, forms) -> Work:
