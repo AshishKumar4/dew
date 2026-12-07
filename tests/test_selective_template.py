@@ -1495,32 +1495,38 @@ def test_the_split_scan_walks_a_ragged_lengths_last_token_interpreted():
     the_split_scan_walks_a_ragged_lengths_last_token()
 
 
-def test_unforked_blocked_forward_preserves_held_state_and_skip_edge_cases():
-    """Public `recurrence_chunk.selective_scan` regressions for `blocked_forward` (row 7878):
-    1. Multi-token (`32 x -4`) and single-token (`log_d = -128`) deep decays with entering state `2^120` keep
-       primal outputs, final state, and last-token `dC` finite, non-zero, and accurate against float64.
-    2. Direct unforked `selective_scan(..., chunk=48)` does not reject on chunk divisibility."""
-    from reference_error import assert_fp32_reduction_bound
-
-    family = bundles.of('sm90', jnp.float32)
-    rows, length, channels, states = 1, 32, 128, 16
+def _deep_held_state(rate: float = -4.0, length: int = 32):
+    """`blocked_forward`'s deep-decay regressions' operands (row 7878): one row of `length` fp32 tokens over
+    128 channels of 16 states, a zero input, its step one, its rates `rate`, its readout the first state's,
+    its entering state `2^120` in that state, and the last token's cotangent its first channel's;
+    `(x, dt, A, B, C, D, h0)` and the cotangents `(dy, dfinal)`."""
+    rows, channels, states = 1, 128, 16
     x = jnp.zeros((rows, length, channels), jnp.float32)
     dt = jnp.ones((rows, length, channels), jnp.float32)
-    a = jnp.full((channels, states), -4.0, jnp.float32)
+    a = jnp.full((channels, states), rate, jnp.float32)
     b = jnp.zeros((rows, length, states), jnp.float32)
     c = jnp.zeros((rows, length, states), jnp.float32).at[:, :, 0].set(1.0)
     d = jnp.zeros((channels,), jnp.float32)
     h0 = jnp.zeros((rows, channels, states), jnp.float32).at[:, :, 0].set(np.float32(2.0 ** 120))
     dy = jnp.zeros_like(x).at[:, -1, 0].set(1.0)
-    dfinal = jnp.zeros_like(h0)
+    return (x, dt, a, b, c, d, h0), (dy, jnp.zeros_like(h0))
 
-    # Public routed single-token log_d = -128 at token 0 with entering state 2^120 (exp(-128) == 0 in fp32).
-    dt_one = jnp.zeros((rows, length, channels), jnp.float32).at[:, 0, :].set(1.0)
-    a_one = jnp.full((channels, states), -128.0, jnp.float32)
+
+def test_a_deep_single_token_decay_keeps_held_state_finite():
+    """The public `recurrence_chunk.selective_scan` at a single token's `log_d = -128` (`exp(-128)` is zero in
+    fp32's normal range) over an entering state of `2^120` (`blocked_forward`, row 7878): its output, final
+    state and last-token `dC` finite, non-zero and within fp32 reduction rounding of float64."""
+    from reference_error import assert_fp32_reduction_bound
+
+    (x, _, a_one, b, c, d, h0), cotangents = _deep_held_state(rate=-128.0)
+    length = x.shape[1]
+    # The deep decay at the first token alone.
+    dt_one = jnp.zeros_like(x).at[:, 0, :].set(1.0)
     (y_one, final_one), *grads_one = jax.jit(
         lambda *args: with_gradients(_routed_selective)(*args[:-1], args[-1])
-    )(x, dt_one, a_one, b, c, d, h0, (dy, dfinal))
+    )(x, dt_one, a_one, b, c, d, h0, cotangents)
     expected_deep = np.float64(np.float32(2.0 ** 120)) * np.exp(np.float64(-128.0))
+    rows, channels = x.shape[0], x.shape[-1]
     assert np.all(np.isfinite(np.asarray(y_one))) and np.all(np.asarray(y_one) != 0)
     assert np.all(np.isfinite(np.asarray(final_one))) and np.all(np.asarray(final_one[:, :, 0]) != 0)
     assert_fp32_reduction_bound(np.asarray(y_one, np.float64), np.full(y_one.shape, expected_deep),
@@ -1533,13 +1539,28 @@ def test_unforked_blocked_forward_preserves_held_state_and_skip_edge_cases():
     assert_fp32_reduction_bound(np.array([dc_one]), np.array([expected_deep]), np.array([abs(expected_deep)]),
                                 length)
 
-    # Multi-token control (32 x -4) through public route + direct chunk=48 divisibility control.
+
+def test_a_deep_decay_over_many_tokens_keeps_held_state_finite():
+    """The public `recurrence_chunk.selective_scan` over 32 tokens of `log_d = -4` from an entering state of
+    `2^120` (`blocked_forward`, row 7878): its last output, final state and last-token `dC` finite and
+    non-zero."""
+    operands, cotangents = _deep_held_state()
     (y, final), *grads = jax.jit(
         lambda *args: with_gradients(_routed_selective)(*args[:-1], args[-1])
-    )(x, dt, a, b, c, d, h0, (dy, dfinal))
+    )(*operands, cotangents)
     assert np.all(np.isfinite(np.asarray(y))) and np.all(np.asarray(y[:, -1, :]) != 0)
     assert np.all(np.isfinite(np.asarray(final))) and np.all(np.asarray(final[:, :, 0]) != 0)
     assert np.isfinite(float(np.asarray(grads[4])[0, -1, 0])) and float(np.asarray(grads[4])[0, -1, 0]) > 0.0
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=2)
+def test_a_48_token_chunks_deep_held_state_decay_is_as_exact_as_the_portable_scan_interpreted():
+    """`selective.selective_scan` in 48-token chunks (`blocked`, a chunk no power of two, not refused) over a
+    deep decay (`log_d` about -4 a token) from an entering state about `2^120` (`blocked_forward`, row 7878):
+    its output, final state and every gradient on par from float64 with the portable scan's (check 1)."""
+    family = bundles.of('sm90', jnp.float32)
+    (x, dt, _, b, c, d, _), cotangents = _deep_held_state()
+    channels, states = x.shape[-1], c.shape[-1]
 
     def direct_chunk48(x_, dt_, a_, b_, c_, d_, h0_):
         return selective.selective_scan(x_, dt_, a_, b_, c_, d_, h0_, family=family, chunk=48,
@@ -1550,8 +1571,8 @@ def test_unforked_blocked_forward_preserves_held_state_and_skip_edge_cases():
         mag = np.float32(rng.uniform(0.75, 1.25) * 2.0 ** 120) if seed else np.float32(2.0 ** 120)
         rate = jnp.full((channels, states), np.float32(rng.uniform(-4.1, -3.9)) if seed else -4.0,
                         jnp.float32)
-        h_in = jnp.zeros((rows, channels, states), jnp.float32).at[:, :, 0].set(mag)
-        return (x, dt, rate, b, c, d, h_in), (dy, dfinal)
+        h_in = jnp.zeros((x.shape[0], channels, states), jnp.float32).at[:, :, 0].set(mag)
+        return (x, dt, rate, b, c, d, h_in), cotangents
 
     def arm(fn):
         return lambda args, cot: with_gradients(fn)(*args, cot)
