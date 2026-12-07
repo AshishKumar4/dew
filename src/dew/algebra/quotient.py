@@ -1,0 +1,72 @@
+"""A quotient by a row's total from the row's reciprocal (`row_quotient`): IEEE float32 division bit for bit,
+one division a row and fused multiply-adds an element, the derived finish's division a kernel states
+(`dew.algebra.derive.Reduction.quotient`) where a division of each element is its register peak (an H100's
+attention forward at a head of 256: 245 live of 255, 203 with the row's reciprocal).
+
+With `y = RN(1/t)`, `q0 = RN(a y)` is within one and a half units of the quotient's last place, and one
+correction `q1 = RN(q0 + RN(a - t q0) y)` brings it within one: a faithful quotient, whose remainder
+`r1 = a - t q1` an fma computes exactly. Markstein's theorem (P. Markstein, IA-64 and Elementary Functions,
+Theorem 8.10) then gives `RN(q1 + r1 y) = RN(a / t)`. The remainder is exact while the quotient's units lie
+on float32's grid: its least part `ulp(t) ulp(q1)` is a multiple of 2^-149 wherever `|q1| >= 2^-103`, so a
+quotient below `SMALL` is computed on a numerator scaled by `SCALE` (exactly), its scaled quotient correctly
+rounded there with its exact remainder, then rounded to the subnormal grid it lands on: to the nearest grid
+point, ties to even, by a magic addition (`GRID`), a scaled quotient lying exactly halfway between two grid
+points (`HALF`) moved past it only where its remainder says the true quotient lies beyond. A remainder of
+zero, or a NaN one (an infinite numerator, or a massless row's total of zero, whose reciprocal is infinite),
+leaves the quotient as it is: a signed zero keeps its sign, and `inf / t`, `a / 0` and `0 / 0` are IEEE's.
+Its domain: a total of zero or in [1, 2^126], any numerator."""
+
+from collections.abc import Callable
+
+import jax
+import jax.numpy as jnp
+
+SMALL = 2.0 ** -100
+"""The least first quotient (`RN(a y)`) the direct path takes: its remainders exact, its corrections
+normal."""
+
+SCALE = 2.0 ** 90
+"""The scaled path's factor on the numerator, exact: a quotient down to 2^-152 lands at least 2^-62 scaled,
+the direct path's exact grid, and a numerator under `SMALL` times a total of at most 2^126 stays finite."""
+
+GRID = 2.0 ** -36
+"""The least normal float32 scaled (2^-126 2^90), and the magic addend whose sum with a smaller scaled
+quotient's magnitude has a last place of the scaled subnormal grid (2^-149 2^90 = 2^-59)."""
+
+HALF = 2.0 ** -60
+"""Half the scaled subnormal grid: a scaled quotient this far from its grid point lies halfway."""
+
+
+Fma = Callable[[jax.Array, jax.Array, jax.Array], jax.Array]
+"""`fma(x, y, z)`: `x y + z` rounded once."""
+
+
+def row_quotient(a: jax.Array, total: jax.Array, *, fma: Fma) -> jax.Array:
+    """`a / total` in float32, bit for bit, `total` broadcastable to `a` (a row's total, its other axes one),
+    its reciprocal one division a row and each element's quotient `fma(x, y, z)` (x y + z, rounded once:
+    a kernel's own) and products (the module's account); any other dtype JAX's division."""
+    if jnp.result_type(a, total) != jnp.float32:
+        return a / total
+    reciprocal = 1.0 / total
+    first = a * reciprocal
+    direct = _corrected(a, first, total, reciprocal, fma)
+    scaled = a * SCALE
+    quotient = _corrected(scaled, scaled * reciprocal, total, reciprocal, fma)
+    remainder = fma(-total, quotient, scaled)
+    magnitude = jnp.abs(quotient)
+    point = jnp.copysign((magnitude + GRID) - GRID, quotient)
+    apart = quotient - point
+    beyond = (jnp.abs(apart) == HALF) & (jnp.abs(remainder) > 0) & ((remainder > 0) == (apart > 0))
+    gridded = jnp.where(beyond, point + 2.0 * apart, point)
+    small = jnp.where(magnitude >= GRID, quotient, gridded) * (1.0 / SCALE)
+    return jnp.where(jnp.abs(first) < SMALL, small, direct)
+
+
+def _corrected(a, first, total, reciprocal, fma):
+    """`first` (`RN(a y)`) corrected twice by its remainder (the module's account): `RN(a / total)` where the
+    remainders lie on float32's grid; each correction skipped where its remainder is zero or NaN."""
+    def step(quotient):
+        remainder = fma(-total, quotient, a)
+        return jnp.where(jnp.abs(remainder) > 0, fma(remainder, reciprocal, quotient), quotient)
+
+    return step(step(first))

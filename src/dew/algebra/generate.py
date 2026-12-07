@@ -533,24 +533,7 @@ def _as_written(function: Callable) -> Callable:
     the compiler fuses no two operations and contracts no product into a sum (a multiply-add rounds once
     where the product and the sum round apart: `2^64 * 2^64 - 2^127` overflows as written, and is `2^127`
     contracted)."""
-    def run(*values):
-        flat, tree = jax.tree.flatten(values)
-        closed, shape = jax.make_jaxpr(lambda *leaves: function(*jax.tree.unflatten(tree, leaves)),
-                                       return_shape=True)(*flat)
-        body = programs.flattened(closed.jaxpr)[0]
-        held: dict = dict(zip(body.constvars, closed.consts, strict=True))
-        held.update(zip(body.invars, flat, strict=True))
-
-        def read(atom):
-            return atom.val if isinstance(atom, jcore.Literal) else held[atom]
-
-        for equation in body.eqns:
-            found = equation.primitive.bind(*map(read, equation.invars), **equation.params)
-            found = tuple(found) if equation.primitive.multiple_results else (found,)
-            held.update(zip(equation.outvars, jax.lax.optimization_barrier(found), strict=True))
-        return jax.tree.unflatten(jax.tree.structure(shape), [read(atom) for atom in body.outvars])
-
-    return run
+    return _by_equation(function, lambda leaf: leaf, jax.lax.optimization_barrier)
 
 
 def _flushing(function: Callable) -> Callable:
@@ -562,21 +545,29 @@ def _flushing(function: Callable) -> Callable:
             return value
         return jnp.where(jnp.abs(value) < jnp.finfo(value.dtype).tiny, jnp.zeros_like(value), value)
 
+    return _by_equation(function, flushed, lambda found: tuple(map(flushed, found)))
+
+
+def _by_equation(function: Callable, entered: Callable, made: Callable[[tuple], Sequence]) -> Callable:
+    """`function` evaluated one equation of its program at a time, its calls opened (`programs.flattened`):
+    each input leaf as `entered` gives it, each equation's results (a tuple, in their order) as `made` gives
+    them, its outputs in `function`'s structure (`_as_written`'s barriers, `_flushing`'s flush)."""
     def run(*values):
-        closed = jax.make_jaxpr(function)(*values)
+        flat, tree = jax.tree.flatten(values)
+        closed, shape = jax.make_jaxpr(lambda *leaves: function(*jax.tree.unflatten(tree, leaves)),
+                                       return_shape=True)(*flat)
         body = programs.flattened(closed.jaxpr)[0]
         held: dict = dict(zip(body.constvars, closed.consts, strict=True))
-        held.update(zip(body.invars, map(flushed, values), strict=True))
+        held.update(zip(body.invars, map(entered, flat), strict=True))
 
         def read(atom):
             return atom.val if isinstance(atom, jcore.Literal) else held[atom]
 
         for equation in body.eqns:
             found = equation.primitive.bind(*map(read, equation.invars), **equation.params)
-            found = found if equation.primitive.multiple_results else (found,)
-            held.update(zip(equation.outvars, map(flushed, found), strict=True))
-        leaves = [read(atom) for atom in body.outvars]
-        return leaves[0] if len(leaves) == 1 else tuple(leaves)
+            found = tuple(found) if equation.primitive.multiple_results else (found,)
+            held.update(zip(equation.outvars, made(found), strict=True))
+        return jax.tree.unflatten(jax.tree.structure(shape), [read(atom) for atom in body.outvars])
 
     return run
 
