@@ -449,7 +449,8 @@ def _projection_formed(*tangents) -> tuple:
             if not isinstance(tangent, SymbolicZero) and jnp.issubdtype(tangent.dtype, jnp.inexact)]
     if not live:
         return tangents
-    held = dict(zip(live, jax.lax.optimization_barrier(tuple(tangents[index] for index in live)), strict=True))
+    formed = jax.lax.optimization_barrier(tuple(tangents[index] for index in live))
+    held = dict(zip(live, formed, strict=True))
     return tuple(held.get(index, tangent) for index, tangent in enumerate(tangents))
 
 
