@@ -370,6 +370,15 @@ def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short():
     assert compiled == [1, 4, 2]
 
 
+def rows_of(x):
+    """`x` as a step's microbatch, named as the step names it where it forms it (`distributed.microbatch`)."""
+    from jax import ad_checkpoint
+
+    from dew.training.keeping import MICROBATCH_ROWS
+
+    return ad_checkpoint.checkpoint_name(x, MICROBATCH_ROWS)
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_them():
     """A forward over eight rows naming a matrix product's output in each of a scan's four steps; a tanh
@@ -380,11 +389,7 @@ def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_t
     not at all, as a policy saving it would save the unpriced value too (row 15751 and its review)."""
     from jax import ad_checkpoint
 
-    from dew.training.keeping import MICROBATCH_ROWS, named_saves
-
-    def rows_of(x):
-        # The step's microbatch, as it names it where it forms it (`distributed.microbatch`).
-        return ad_checkpoint.checkpoint_name(x, MICROBATCH_ROWS)
+    from dew.training.keeping import named_saves
 
     def layer(hidden, weight):
         return ad_checkpoint.checkpoint_name(hidden @ weight, "hidden"), None
@@ -420,11 +425,60 @@ def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_t
         jnp.ones((8, 4), jnp.float32), jnp.ones((4, 4), jnp.float32)).jaxpr
     assert named_saves(jaxpr, 0.5) == {"kept_inside": (4 * 4 * 4, 4 * 4)}
 
+    # Only the microbatch the step names leads with its rows: an argument as long as the rows that is no
+    # part of it (a state leaf of a row's length) leads with nothing.
+    state = jax.make_jaxpr(lambda x, held: ad_checkpoint.checkpoint_name(jnp.tanh(held), "state").sum()
+                           + rows_of(x).sum())(jnp.ones((8, 4), jnp.float32), jnp.ones((8, 4), jnp.float32))
+    state = state.jaxpr
+    assert named_saves(state, 0.5) == {}
+
+
+def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():
+    """The rows' provenance through the operations a layer makes its named values by (`keeping._rows_out`):
+    a projection's tokens merged outermost with their sequence and split back, an embedding read by the
+    rows' tokens, a broadcast scale's product and a stack, each priced at the rows'; a reshape moving the
+    rows' axis, and a product over a state's value as long as the rows, not (rows 15751, 15853)."""
+    from jax import ad_checkpoint
+
+    from dew.training.keeping import named_saves
+
     # The rows lead a projection's tokens, merged outermost with their sequence, and the value split back.
     merged = jax.make_jaxpr(lambda x, weight: ad_checkpoint.checkpoint_name(
         (rows_of(x).reshape(16, 4) @ weight).reshape(8, 2, 4), "unflattened").sum())(
         jnp.ones((8, 2, 4), jnp.float32), jnp.ones((4, 4), jnp.float32)).jaxpr
     assert named_saves(merged, 0.5) == {"unflattened": (8 * 2 * 4 * 4 // 2, 8 * 2 * 4)}
+
+    # A product broadcasting a scale of a row a batch row (`[8, 1, 1]`) over the rows' values (`[8, 4, 2]`),
+    # or over a fill alike along its rows (a bias broadcast to their shape), leads with the rows, as a stack
+    # of row values along another axis does; over a value the rows do not lead, as long (a state's), it
+    # leads with nothing, that value's leading extent a finer split leaves as it is.
+    def scaled(x, y, state):
+        rows, values = rows_of(x), rows_of(y)
+        bias = jnp.broadcast_to(jnp.arange(8.0).reshape(1, 4, 2), (8, 4, 2))
+        return (ad_checkpoint.checkpoint_name(jax.lax.mul(values, rows), "scaled").sum()
+                + ad_checkpoint.checkpoint_name(jax.lax.mul(bias, rows), "biased").sum()
+                + ad_checkpoint.checkpoint_name(jax.lax.mul(state, rows), "pinned").sum()
+                + ad_checkpoint.checkpoint_name(jax.lax.stack([rows, rows + 1.0], axis=3),
+                                                "stacked").sum())
+
+    shaped = jnp.ones((8, 4, 2), jnp.float32)
+    traced = jax.make_jaxpr(scaled)(jnp.ones((8, 1, 1), jnp.float32), shaped, shaped).jaxpr
+    scaling = named_saves(traced, 0.5)
+    assert set(scaling) == {"scaled", "biased", "stacked"}, scaling
+    assert scaling["scaled"][0] == scaling["biased"][0] == 8 * 4 * 2 * 4 // 2, scaling
+    # At half the rows the product of the rows' values halves; the one beside a fill, whose leading extent
+    # may be the rows' or a fixed one alike in a trace, is charged whole.
+    halved = named_saves(traced, 0.5, ratio=0.5)
+    assert (halved["scaled"][0], halved["biased"][0]) == (8 * 4 * 2 * 4 // 4, 8 * 4 * 2 * 4 // 2), halved
+
+    # A reshape that moves the rows' axis from first before merging leads with them no more: its [8, 8]
+    # result is as large at a finer split, the rows its last factor (row 15853).
+    def moving(x):
+        return ad_checkpoint.checkpoint_name(jax.lax.reshape(rows_of(x), (8, 8), dimensions=(1, 2, 0)),
+                                             "moved").sum()
+
+    moved = jax.make_jaxpr(moving)(jnp.ones((8, 4, 2), jnp.float32)).jaxpr
+    assert named_saves(moved, 0.5) == {}
 
     # An embedding read by the rows' tokens leads with the rows, as its indices do.
     embedded = jax.make_jaxpr(lambda ids, table: ad_checkpoint.checkpoint_name(table[rows_of(ids)],
@@ -432,12 +486,41 @@ def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_t
         jnp.zeros((8, 2), jnp.int32), jnp.ones((16, 4), jnp.float32)).jaxpr
     assert named_saves(embedded, 0.5) == {"embedded": (8 * 2 * 4 * 4 // 2, 8 * 2 * 4)}
 
-    # Only the microbatch the step names leads with its rows: an argument as long as the rows that is no
-    # part of it (a state leaf of a row's length) leads with nothing.
-    state = jax.make_jaxpr(lambda x, held: ad_checkpoint.checkpoint_name(jnp.tanh(held), "state").sum()
-                           + rows_of(x).sum())(jnp.ones((8, 4), jnp.float32), jnp.ones((8, 4), jnp.float32))
-    state = state.jaxpr
-    assert named_saves(state, 0.5) == {}
+
+def test_a_names_rows_are_proven_through_a_steps_control_flow():
+    """The rows' provenance through a conditional (`branched`: a projection's route a branch chooses), a
+    while loop (`looped`: a launch folded once inside one) and a ref a kernel writes in place, each read for
+    provenance alone, its names none of the step's (row 15751)."""
+    from jax import ad_checkpoint
+
+    from dew.training.keeping import named_saves
+
+    # A carry a loop of unknown trips keeps leading with the rows leads with them past it; one it reads
+    # whole into a sum, not.
+    def trip(carry):
+        return jnp.tanh(carry[0]) + 1.0, carry[1] + carry[0].sum()
+
+    def looping(x):
+        kept, summed = jax.lax.while_loop(lambda carry: carry[0].sum() < 4.0, trip,
+                                          (rows_of(x), jnp.zeros((8, 4), jnp.float32)))
+        return (ad_checkpoint.checkpoint_name(kept, "looped").sum()
+                + ad_checkpoint.checkpoint_name(summed, "summed").sum())
+
+    looped = named_saves(jax.make_jaxpr(looping)(jnp.ones((8, 4), jnp.float32)).jaxpr, 0.5)
+    assert set(looped) == {"looped"} and looped["looped"][0] == 8 * 4 * 4 // 2, looped
+
+    # A product a conditional routes (a projection whose route a branch chooses) leads with the rows where a
+    # branch's result does, every branch's result one shape: the other branch's, a fill of it, alike. A value
+    # made a ref and frozen again, as a kernel writing it in place leaves it, keeps them too.
+    def routing(x, weight, which):
+        rows = rows_of(x)
+        routed = jax.lax.cond(which, lambda x: x @ weight, lambda x: jnp.zeros((8, 4), jnp.float32), rows)
+        return (ad_checkpoint.checkpoint_name(routed, "routed").sum()
+                + ad_checkpoint.checkpoint_name(jax.freeze(jax.new_ref(rows @ weight)), "frozen").sum())
+
+    routes = named_saves(jax.make_jaxpr(routing)(jnp.ones((8, 4), jnp.float32), jnp.ones((4, 4), jnp.float32),
+                                                 np.ones((), bool)).jaxpr, 0.5)
+    assert routes["routed"][0] == routes["frozen"][0] == 8 * 4 * 4 // 2, routes
 
 
 def test_a_split_steps_named_values_are_priced_from_the_microbatch_it_slices():

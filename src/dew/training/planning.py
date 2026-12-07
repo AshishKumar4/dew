@@ -1960,8 +1960,8 @@ class FitSearch[LossT, EffectsT]:
         every process calls), sorted, each process's bytes its own. Empty where the place saves by no list."""
         kept = keeping.saved(place.modules)
         named = {} if kept is None or candidate is None or candidate.traced is None else keeping.named_saves(
-            candidate.traced, candidate.share)
-        taken = keeping.chosen([(name, int(held * ratio), made) for name, (held, made) in named.items()
+            candidate.traced, candidate.share, ratio)
+        taken = keeping.chosen([(name, held, made) for name, (held, made) in named.items()
                                 if name not in (kept or ())], room)
         common = set.intersection(*(set(each) for each in self.gather([name for name, _ in taken])))
         return sorted((name, held) for name, held in taken if name in common)
