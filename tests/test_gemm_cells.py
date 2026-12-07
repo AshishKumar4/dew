@@ -91,10 +91,10 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
 def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
     """Each GH200 dense product re-timed at today's cuBLAS (`grouped_cells.GH200_DENSE`) is its receipt's
     own cell, its matrix over its rows, and runs the faster route: XLA's dot where the template ran behind,
-    the template where it was no slower (`GH200_TEMPLATE_WON`). At rows no receipt timed, a kind its board
-    names (`GH200_KINDS`) is XLA's, its input gradients the template's (row 15799); a cell no re-timing
-    replaced keeps its route (a 2560 -> 1024 input gradient timed apart at
-    other rows, the template's), flagged by `stale` rather than dropped."""
+    the template where it was no slower (`GH200_TEMPLATE_WON`). At rows no receipt timed, its forwards, input
+    gradients (since row 15799) and kernel gradients are XLA's (`GH200_KINDS`); a cell no re-timing replaced
+    keeps its route (a 2560 -> 1024 input gradient timed apart at other rows, the template's), flagged by
+    `stale` rather than dropped."""
     for made, matrices in grouped_cells.GH200_DENSE.items():
         for matrix, timed in matrices.items():
             for rows in timed:
@@ -107,6 +107,8 @@ def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
             assert untimed.kind.matrix is None and _route(untimed) == kind, (made, matrix)
     kept = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, (2560, 1024), 24576)
     assert kept.kind.span == (24576, 24576) and _route(kept) == "mosaic"
+    untimed = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, (2560, 9216), 6144)
+    assert untimed.kind.matrix is None and _route(untimed) == "xla"
 
 
 def test_a_gh200s_template_cells_an_older_cublas_won_follow_their_retimed_receipts():

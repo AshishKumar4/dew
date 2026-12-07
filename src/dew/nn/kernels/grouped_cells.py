@@ -612,15 +612,14 @@ GH200_TEMPLATE_WON = frozenset({
 """The `GH200_DENSE` products the template was no slower at than XLA's dot, each at its rows."""
 
 GH200_KINDS: dict[Made, str] = dict.fromkeys(
-    (Made.FORWARD, Made.KERNEL_GRADIENT),
+    (Made.FORWARD, Made.INPUT_GRADIENT, Made.KERNEL_GRADIENT),
     f"{GH200_EVIDENCE}: the template behind XLA's dot at every re-timed product but its few wins")
-"""The GH200's dense kinds XLA's dot takes whole, each with why (`grouped_matmul._declared`): those the
-template runs behind at the products `GH200_DENSE` re-timed, their products it won its own cells. Its input
-gradients keep the template though it lags there too (row 15799): a projection none of whose products
-launches the template takes the binder's launch arm (`derivatives.portable_formed`), which holds more a
-layer than gemm's own reverse at a rematerialized step's peak, and with every sm90 dense kind XLA's,
-tests/step_memory.py's mamba and kpool_sparse_attention steps outgrew their bound; they join once it holds
-no more."""
+"""The GH200's dense kinds XLA's dot takes whole, each with why (`grouped_matmul._declared`): its
+forwards, input and kernel gradients (an exact kernel gradient's sums keyed apart), the template behind at
+the products `GH200_DENSE` re-timed, its products it won its own cells. A projection
+none of whose products launches the template takes the binder's launch arm (`derivatives.portable_formed`),
+whose reverse holds only the parameters back until its cotangent arrives (row 15799), so a step of them
+holds no more than gemm's own reverse."""
 
 
 MEASURED = _measured()
