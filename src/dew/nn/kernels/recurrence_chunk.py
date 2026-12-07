@@ -788,9 +788,8 @@ class Extent(NamedTuple):
 
 TIMED = Extent(1, 4096, packed=False)
 """The extent every declared cell's receipt timed (`PORT_CELLS`): one unpacked row of 4096 tokens,
-tools/benchmark_recurrence.py's `Shape` at its default batch and length, as M-JS-106's B200 rows
-(690a7e87d85) ran it. A call of another is no declared cell's, and its kernels take it in their order (row
-8991)."""
+tools/benchmark_recurrence.py's `Shape` at its default batch and length, as the B200 cells' rows ran it. A
+call of another is no declared cell's, and its kernels take it in their order (row 8991)."""
 
 
 class PortCell(NamedTuple):
@@ -807,64 +806,43 @@ class PortCell(NamedTuple):
 
 
 B200 = "on a B200, by device time"
-"""Where the sm100 cells' receipts measured (M-JS-106 at 690a7e87d85: js106 one round, js106c five)."""
+"""Where the sm100 cells' receipts measured."""
 
 PORT_CELLS: dict[tuple[str | None, PortCell], tuple[Kernel[PortCase], str]] = {
     ('sm100', PortCell('bfloat16', 'forward', per_key=False, keys=(16, 128), values=(48, 128),
                          extent=TIMED)): (
-        FLA_PORT, f"{B200}, the port's forward 0.394 ms against the template's 0.725 on Qwen3.5-27B's gated "
-                  "delta net (js106c)"),
+        FLA_PORT, f"{B200}, the port's forward faster than the template's on Qwen3.5-27B's gated delta net"),
     ('sm100', PortCell('bfloat16', 'forward', per_key=False, keys=(16, 128), values=(32, 128),
                          extent=TIMED)): (
-        FLA_PORT, f"{B200}, the port's forward 0.276 ms against the template's 0.399 on Qwen3-Next's gated "
-                  "delta net (js106)"),
+        FLA_PORT, f"{B200}, the port's forward faster than the template's on Qwen3-Next's gated delta net"),
     ('sm100', PortCell('bfloat16', 'forward', per_key=True, keys=(32, 128), values=(32, 128),
                          extent=TIMED)): (
-        FLA_PORT, f"{B200}, the port's forward 1.118 ms against the template's 2.510 on Kimi Linear's delta "
-                  "attention (js106c)"),
+        FLA_PORT, f"{B200}, the port's forward faster than the template's on Kimi Linear's delta attention"),
     ('sm100', PortCell('bfloat16', 'training', per_key=False, keys=(16, 128), values=(48, 128),
                          extent=TIMED)): (
-        FLA_PORT, f"{B200}, the port's forward and gradient 1.747 ms against the template's 1.889 on "
-                  "Qwen3.5-27B's gated delta net (js106c)"),
+        FLA_PORT, f"{B200}, the port's forward and gradient faster than the template's on Qwen3.5-27B's "
+                  "gated delta net"),
     ('sm100', PortCell('bfloat16', 'training', per_key=True, keys=(32, 128), values=(32, 128),
                          extent=TIMED)): (
-        FLA_PORT, f"{B200}, the port's forward and gradient 4.317 ms against the template's 6.642 on Kimi "
-                  "Linear's delta attention (js106c)"),
+        FLA_PORT, f"{B200}, the port's forward and gradient faster than the template's on Kimi Linear's "
+                  "delta attention"),
 }
 """The cells, each a device generation and what a launch's shard computes (`PortCase.cell`: a receipt
 routes the shapes it timed on the generation it timed them on), where a receipt shows Dew's port of fla's
 kernels (`fla_rule`; "the port" below) faster than the recurrence template, each its old route's kernel
-and that receipt; every time below sets the template against that port, not against upstream fla's own
-kernels or FlashQLA's
-(tools/benchmark_recurrence.py's `fla` and `flashqla` arms): the delta rule's selector runs the port on them
-where it takes the call (`Op.declared`); the list shrinks as the template wins its
-cells, and no cell is picked or ranked at run time. A Blackwell's forward at each timed shape is the port's;
-its training the port's at Qwen3.5-27B's gated delta net and Kimi Linear's delta attention, the template's at
-Qwen3-Next's gated delta net, 1.196 ms against the port's 1.422 (js106). Every other cell is the
-template's. Warpgroup MMA's forward of Kimi delta attention, the last, is the template's, 1.154 ms against
-the port's 1.571 on a GH200 480GB and 1.647 against 2.412 on an H100 PCIe (M-JS-43b-gh200 and
--h100pcie at e52d05f558f: exclusive, two rounds alternating the arms; the cell's receipt had the port's
-1.406 against the template's 1.624 on an H100 80GB HBM3 at c70aaa8, window-h100-c70aaa8-b8109ee). A gated
-delta net's cells are all the template's. An A100's forward of Kimi delta attention is the template's, 5.06
-ms against
-the port's 8.81 (JS-kdacells-a100-a928ea2b4), and its training, 11.12 ms against 15.92
-(batch-window-a100-b2ad84c61). Warpgroup MMA's training of Kimi delta attention is the template's, its
-forward and gradient 3.926 ms a call against the port's 4.726 on an H100 80GB HBM3 and 3.916 against 4.694 on
-a GH200 480GB (FS-RECROUTES-h100 and -gh200 at 26d3fdf5df: cold, exclusive, two rounds alternating the arms'
-order). A gated delta net's training is the template's, its
-keys launch a key block a program and its query/key launch's memory sum a product: its forward and gradient
-on an H100 2.46 ms against the port's 3.12
-on Qwen3.5-27B's gated delta net and 1.92 against 2.44 on Qwen3-Next's (JS-train80-h100-db2c4aca0), and on an
-A100 SXM4 40GB 3.46 against 4.21 and 2.50 against 3.24 (JS-2075cellsd-a100-863706e94).
-An A100's forward is the template's, its walks' 16-bit stores coalesced (`swizzling.coalesced`): 0.931 ms
-against the port's 0.981 on Qwen3.5-27B's gated delta net and 0.692 against 0.759 on Qwen3-Next's, each in a
-process of its own, three rounds (JS-2075cellsd-a100-863706e94; the port's Qwen3-Next forward took 0.650 in
-two runs that followed a training run in one process, JS-2075cells-a100-491c05798).
-An H100's forward is the template's, its solve launch two programs a multiprocessor on warpgroup MMA's layout
-without a producer (`mainloop.widest_layout`): on an H100 80GB HBM3 0.364 ms against the port's 0.514 on
-Qwen3.5-27B's gated delta net and 0.279 against 0.327 on Qwen3-Next's (JS-solvefed-h100-92eacee68; on an
-H100 PCIe, before its states and output launches kept a producer, 0.520 against 0.691,
-JS-fed3-h100-9d3a38de3)."""
+and that receipt; every comparison below sets the template against that port, not against upstream fla's
+own kernels or FlashQLA's (tools/benchmark_recurrence.py's `fla` and `flashqla` arms): the delta rule's
+selector runs the port on them where it takes the call (`Op.declared`); the list shrinks as the template
+wins its cells, and no cell is picked or ranked at run time. A Blackwell's forward at each timed shape is
+the port's; its training the port's at Qwen3.5-27B's gated delta net and Kimi Linear's delta attention, the
+template's at Qwen3-Next's gated delta net. Every other cell is the template's, each timed faster than the
+port: warpgroup MMA's forward and training of Kimi delta attention on an H100 and a GH200 (exclusive, two
+rounds alternating the arms), an A100's forward and training of Kimi delta attention, a gated delta net's
+training on an H100 and an A100 (its keys launch a key block a program and its query/key launch's memory
+sum a product), an A100's forward (its walks' 16-bit stores coalesced, `swizzling.coalesced`, each in a
+process of its own, three rounds) and an H100's (its solve launch two programs a multiprocessor on
+warpgroup MMA's layout without a producer, `mainloop.widest_layout`) on Qwen3.5-27B's and Qwen3-Next's gated
+delta nets."""
 
 def _trains(call: base.Call | None) -> bool:
     """Whether the recurrence template's gradient runs the call (`Mosaic.trains`)."""
@@ -1198,8 +1176,8 @@ def _walk_once(facts: tuple, *, width: int, recomputed: bool, held: int, context
     `added` and `turned` (`_walk`'s), and `context`, what the forms' derivation reads (`setting.context`: the
     target, numerics, precision and checks a split is priced and traced under), which the walk reads no
     other way: JAX's trace cache keys on none of Dew's, and the split one context derives is no other's.
-    Traced at every call, each layer's walk took 0.65 s of a trace again (jsf-gdn-layers: 8 equal layers'
-    training step 5.2 s, 1 layer's 0.63 s). Run unrecorded (`dew._cache.unrecorded`): the walk is portable
+    Traced at every call, each layer's walk was traced again, a model's equal layers each paying the whole
+    trace. Run unrecorded (`dew._cache.unrecorded`): the walk is portable
     math, launching nothing and dispatching no op of its own, its routes its caller's, so it traces once under
     every receipt its caller records into, where each receipt's identity keyed it a trace of its own (row
     6740)."""
@@ -1573,10 +1551,9 @@ def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chun
     each enters, `E_r = F_{r-1} E_{r-1} + Z_{r-1}`; a slice that starts a document (its first token's
     `starts`) enters from zero. `rule(query, key, value, g, beta, state, *, starts)` returns `(output, final
     memory)`; `chunk_size` its chunk, the transfer's too. Taken as `rule`'s final memory from `[0 | I]`
-    with values `[v | 0]` in fp32 operands, the summary cost 6.2 to 6.7 times its pass (M-JS-142) and the
-    27B's 9.99 ms on a GH200 at 4096 tokens against 2.15 for the layer's bf16 operands, whose transfer,
-    though, rounded its identity block's products to bf16 at 3.5 times the pass's distance from float64
-    (M-JS-143c)."""
+    with values `[v | 0]` in fp32 operands, the summary cost several times its pass; with the layer's bf16
+    operands instead, its transfer rounded its identity block's products to bf16, past the pass's distance
+    from float64."""
     batch, _, heads, columns = value.shape
     width = key.shape[-1]
     wide = at_least_fp32(value.dtype)
@@ -2187,18 +2164,18 @@ def chunk_rounding(delta: bool, dtype, *, released: bool = False) -> bool:
     that release's rounding, the delta rule's, fla's (TF32 products in an fp32 call), and fla's simple GLA
     without it (`released`, `simple_gla`): its states and scores bf16 at each product, its sums fp32 (fla
     0.5.2 ops/common/chunk_h.py:84-151, chunk_o.py:88-139), where held whole in fp32's three parts lightning
-    attention ran 4.9 times fla's forward and 2.6 times its training on a GH200 (row 6823, M-JS-129); under
+    attention ran several times fla's forward and twice its training on a GH200 (row 6823); under
     the accurate forms it keeps them whole, its bar the recurrence a token at a time. A form no release
     holds has no port, its bar the portable math at full fp32: an fp32 call's
     two bf16 parts put its training step 30 to 69 times the portable math's distance from float64 on every
-    leaf, interpreted and on a GH200 alike (row 184's write gate cell, jsf-cellcpu, M-JS-9), and its forward
+    leaf interpreted, and on a GH200 alike (row 184's write gate cell), and its forward
     57 to 77 times (test_recurrence_mosaic's hooks7, hooks12 and hooks26 and the step-gated packed cell), so
     it takes three; a 16-bit call's rounded numbers are mamba_ssm's, the SSD's, which its scan's route alone
     asks (`_rated_scan`). Rounded there, a write gate without the delta rule passed its values between
     launches in bf16, its final memory 2.1e4 times the portable math's distance from float64 under aligned
-    keys (interpreted at 2b595ff93, 9593 to 46978 times on an H100, gpuflow-a-abfff38d9); passed in the fast
+    keys (interpreted; further still on an H100); passed in the fast
     forms' two bf16 parts, 26 times (the stability suite's scalar write), and Mamba-3's bf16 layer's output
-    and final state 46 and 29 times (jsf-theme4-head at 269dc1a2a1a, audit A5): no fast form of these is
+    and final state 46 and 29 times: no fast form of these is
     as exact as the portable math, so the fast forms leave them whole."""
     return fast_rounding(dtype) and (delta or released)
 
@@ -2339,8 +2316,7 @@ SELECTIVE_SUPPORTS: tuple[Requirement[SelectiveCase], ...] = (
 `shard_map` that checks varying axes, a GPU of a family its bundles cover, 16-bit or fp32 operands, whole
 blocks of channels, at most `SELECTIVE_STATES` states, a chunk's tokens at least (a decode step hands off
 to the portable math), and the run's fast forms. Off Hopper too: on an A100 it beat the portable scan in
-every cell, forward 4.0 to 9.1 times, training 11.2 to 13.8 (Mamba 130M and 2.8B at 2k and 8k tokens,
-W84-a100, M-JS-23)."""
+every cell, forward and training, severalfold (Mamba 130M and 2.8B at 2k and 8k tokens)."""
 
 SELECTIVE: Op[SelectiveCase] = Op(Choice.SELECTIVE_SCAN, (Kernel('mosaic_gpu', SELECTIVE_SUPPORTS),
                                                      Kernel('xla', (), generic=True)))
