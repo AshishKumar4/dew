@@ -618,7 +618,8 @@ def reached(maxima: jax.Array, *, unseen: bool) -> jax.Array:
     return jnp.where(maxima == -jnp.inf, 0.0, reach) if unseen else reach
 
 
-type Launch[O, F] = Callable[..., tuple[O, jax.Array, None] | tuple[O, None, F]]
+type Launch[O, F] = Callable[
+    ..., tuple[O, jax.Array, None] | tuple[O, None, F] | tuple[O, None, None]]
 """A whole launch of a call in a form (`walked_launches`), `launch(form, live, into=None)`: its outputs and
 each row's running maximum; or, a launch whose programs state their rows' rewalk flags themselves (`F`, its
 mainloop's own), its outputs, no maxima and those flags, which it takes back as `live`; `into` refs holding
@@ -694,7 +695,6 @@ def units_of(spec: Forward | windows.Units) -> windows.Units:
     return windows.Units(scale=spec.scale, compensated=False)
 
 
-
 def finished_merged(spec: Forward | windows.Units, stacked: Partial, axis: int) -> Partial:
     """Finished states over disjoint keys (`slice_state`'s, their outputs normalized, or merges of them)
     stacked on `axis` as one merge of them, the algebra's law of finished means (`dew.algebra.means`, its
@@ -708,8 +708,6 @@ def finished_merged(spec: Forward | windows.Units, stacked: Partial, axis: int) 
     before its mass or tangent is taken, `means.merged_state`)."""
     output, total, anchor = means.merged_state(stacked.acc, stacked.total, stacked.m, units_of(spec), axis)
     return Partial(output, anchor, total)
-
-
 
 
 def finished_merged_chunked(spec: Forward | windows.Units, load: Callable[[jax.Array], tuple],
@@ -758,42 +756,34 @@ def rewalked_form(spec: Forward) -> Forward:
     return unfolded(spec)
 
 
-def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *, in_place: bool = False) -> O:
-    """`walked`'s fold guard over whole launches, for a mainloop whose program walks its keys once (a
-    producer streams them, so no program walks again): `launch(form, live)` runs the call in `form` and
-    returns its outputs and each row's running maximum in the walk's units, `[..., Q]`. Where the fold
-    reaches (`Forward.reaches`) and some row's maximum passes `FOLD_REACH`, the call walks again in the
-    natural form (`unfolded`), decided over the whole call; ordinary inputs take the one plain launch, their
-    cost unchanged but for this check. Every launch's sums are held at each row's scale in its one walk
-    where they could pass fp32's largest (`SCALED_WALK`), no guard.
-
-    `in_place` (a masked walk's, `launch(form, live, into=refs)`, walking its live rows' keys alone) takes one
-    more launch every time, no branch, whose predicate the host would read (row 1978: 0.280 ms wall against
-    0.015 on the device), a launch of empty walks costing its prologue: the rows the fold's reach passes
-    `FOLD_REACH` (`reached`) walked natural into the plain launch's outputs, every other row's bits left (the
-    fold's exponential two instructions an element against the natural form's sixty, ET-FOLDED-h100:
-    Qwen3-8B's decode at 32 rows of 32768 keys, 1.35 ms folded against 2.11, the H100's floor 1.28).
-
-    Elsewhere the rare walk is a loop of at most one trip (`once`), which takes the plain launch's outputs
-    as its carry in their own buffer: a branch's common side copied them into its result every call
-    (ET-MEMCPY-h100: the output and its rows, 45 us of Qwen3-8B's causal forward on an H100)."""
-    plain = launch(spec, None)
+def walked_launches[O, F](spec: Forward, launch: Launch[O, F], *, in_place: bool = False,
+                          into: O | None = None, active: jax.Array | None = None) -> O:
+    """`walked`'s fold guard over whole launches, for a mainloop whose program walks its keys once:
+    `launch(form, live)` runs the call in `form` and returns its outputs and row maxima `[..., Q]` (or
+    per-row rewalk flags). Where `Forward.reaches` holds and any row passes `FOLD_REACH`, the call walks
+    again in `unfolded(spec)`. `in_place` runs a masked second launch into the first launch's outputs without
+    a host-sync branch. With `into` and a device `active` predicate (row 15740), Pass 1 writes into `into`
+    only when `active != 0` and Pass 2 rewalks into `into` masked (`in_place`) or device-gated on
+    `(active != 0) & (reach >= FOLD_REACH)`. Elsewhere the rare walk runs via `once`."""
+    held = None if into is None else jax.tree.map(jax.new_ref, into)
+    plain = launch(spec, None) if held is None else launch(spec, None, into=held, active=active)
     outputs = plain[0]
     if not spec.reaches:
-        return outputs
+        return outputs if held is None else jax.tree.map(jax.freeze, held)
     if in_place:
-        # A launch whose programs state its rows' rewalk flags themselves (`rewalks`) gives them in its
-        # maxima's place: no array operation between the launches (ET-DPROF-h100: the two fusions forming
-        # them took 6.3 us of a batch-1 decode step's 30.7).
         live, form = (plain[2], rewalked_form(spec)) if plain[1] is None else rewalks(spec, plain[1])
-        held = jax.tree.map(jax.new_ref, outputs)
-        launch(form, live, into=held)
-        return jax.tree.map(jax.freeze, held)
+        target = jax.tree.map(jax.new_ref, outputs) if held is None else held
+        launch(form, live, into=target, **({} if held is None else {"active": active}))
+        return jax.tree.map(jax.freeze, target)
     maxima = plain[1]
     assert maxima is not None, "a launch states its rows' rewalk flags in a masked walk alone"
-    # The call's own rows alone: a padded query's maximum is -inf, a row that reads nothing (`seen`).
     reach = reach_of(maxima if spec.queries is None else maxima[..., :spec.queries],
                      unseen=spec.form == "spans")
+    if held is not None:
+        triggered = reach >= FOLD_REACH
+        rewalk = (triggered[None] if active is None else (active != 0) & triggered).astype(jnp.int32)
+        launch(unfolded(spec), None, into=held, active=rewalk)
+        return jax.tree.map(jax.freeze, held)
     natural = unfolded(spec)
     return once(reach >= FOLD_REACH, lambda folded: launch(natural, None)[0], outputs)
 

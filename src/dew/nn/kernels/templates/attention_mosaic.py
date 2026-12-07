@@ -94,6 +94,7 @@ from dew.nn.kernels.templates.attention_mosaic_forward import (
     logits_ahead,
     rewalks_in_place,
     ring_stages,
+    scaled_forward,
 )
 from dew.nn.kernels.templates.attention_mosaic_fused import (
     dq_summed,
@@ -115,6 +116,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     bounding_keys,
     bundle,
     bundle_of,
+    entrywise_hook,
     extents,
     fewer_rows,
     forward_reduces,
@@ -565,7 +567,8 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _fwd(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial,
              drop=None, table=None, sources=None, scales=None, query_params=(), *, residuals: Kept,
-             interpret: bool, config: Tiles, return_residuals: bool = False):
+             interpret: bool, config: Tiles, return_residuals: bool = False,
+             into_raw: tuple[jax.Array, ...] | None = None, active: jax.Array | None = None):
         hooks, spans, decides, family, products, form, scaled = self._walk_setup(
             query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial, drop,
             table, sources, scales, query_params, residuals=residuals, interpret=interpret, config=config,
@@ -574,32 +577,28 @@ class MosaicForward(_Mainloop[Tiles]):
                              family=family):
             raise NotImplementedError(reason)
 
-        def launched():
-            spec, launch, finished, in_place = self._walk_dispatch(
+        def dispatched():
+            return self._walk_dispatch(
                 query, key, value, spans, hooks, residuals=residuals, family=family, products=products,
                 form=form, scaled=scaled, decides=decides, table=table, sources=sources, scales=scales)
-            return finished(algebra.walked_launches(spec, launch, in_place=in_place))
 
         if scaled or decides or self.bounded or hooks.rounds is not None or not algebra.headroom(value.dtype):
-            return launched(), None
-        # A call some row of which can be scaled (`algebra.may_scale`) launches the scaled op's kernels (its
-        # own config, `scaled`), every other call, every ordinary input's, this op's unscaled ones, bit for
-        # bit the scaled walk's there.
+            spec, launch, finished, in_place = dispatched()
+            return finished(algebra.walked_launches(spec, launch, in_place=in_place, into=into_raw,
+                                                    active=active)), None
         may = algebra.may_scale(product.joined(value, self.parts), keys_axis=1,
                                 initial=None if initial is None else initial.acc,
                                 amplified=1.0 if drop is None else drop.reach)
         arguments = (query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial,
                      drop, table, sources, scales, query_params)
-
-        def rare():
-            # A pin of this op's where the scaled op takes it (`pinnable`, which checks `proposes` for scaled
-            # ops, row 11992), else its own derived config: its registers and shared memory are not the
-            # common op's.
-            scaled_op = dataclasses.replace(self, scaled=True)
-            scaled_ba = scaled_op.bind(*arguments, residuals=residuals, interpret=interpret)
-            with tuning.pinned_where_taken(scaled_op, scaled_ba) as taken:
-                return taken(*arguments, residuals=residuals, interpret=interpret)
-        return jax.lax.cond(may, rare, launched), None
+        scaled_op = dataclasses.replace(self, scaled=True)
+        scaled_ba = scaled_op.bind(*arguments, residuals=residuals, interpret=interpret)
+        eligible = (residuals is not Kept.SPLIT and self.splits == 1
+                    and table is None and not self.in_key)
+        return scaled_forward(
+            scaled_op, scaled_ba, arguments, residuals=residuals, interpret=interpret, may=may,
+            dispatched=dispatched, family=family, spans=spans, hooks=hooks, scales=scales,
+            target=self.launch_target(), in_place_eligible=eligible), None
 
     def pinnable(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
         """A scaled forward's pin must also fit its register model (`proposes`) so `pinned_where_taken` sets
@@ -628,6 +627,16 @@ class MosaicForward(_Mainloop[Tiles]):
     def tuning_config(self, config: Hashable) -> Hashable:
         return dataclasses.replace(config, mode=None) if isinstance(config, Tiles) and config.mode else config
 
+    def _output_spec(self) -> tuple | None:
+        return None if self.output_mod is None else (self.output_mod, self.output_kinds, self.output_dtypes)
+
+    def _pointwise_output(self, family: mosaic.Family, config: Tiles, query, value) -> bool:
+        spec = self._output_spec()
+        if spec is None:
+            return False
+        tile = (config.block_q, _width(value.shape[-1], family, query.dtype))
+        return entrywise_hook(spec[0], spec[1], spec[2], tile) is not None
+
     def _with_mode(self, ba, config: Tiles, target: targets.GpuTarget) -> Tiles:
         """Bind the program, not its prices. Another part can reuse its assembler verdict when it
         makes the same decisions. Recompute a stored offer's mode at the actual call's extents."""
@@ -637,9 +646,11 @@ class MosaicForward(_Mainloop[Tiles]):
         if args.get("residuals") is Kept.SPLIT:
             return config
         family = bundle_of(config, args["query"].dtype, target=target)
-        in_place = rewalks_in_place(family, args["query"], args["value"], masked=self.masked,
-                                    has_output_mod=self.output_mod is not None,
-                                    in_key=self.reads_key_slot(family), target=target)
+        in_place = rewalks_in_place(
+            family, args["query"], args["value"], masked=self.masked,
+            has_output_mod=self.output_mod is not None, in_key=self.reads_key_slot(family), target=target,
+            pointwise_output=self._pointwise_output(family, config, args["query"], args["value"]),
+            tiles=config)
         config = self._deferring(ba, family, config, target)
         return dataclasses.replace(config, mode=(self.deciding(ba, config, target=target), in_place))
 
@@ -1120,7 +1131,8 @@ class MosaicForward(_Mainloop[Tiles]):
                       if config.block_k % block == 0)
         in_place = (config.mode[1] if config.mode is not None else rewalks_in_place(
             family, query, value, masked=self.masked, has_output_mod=self.output_mod is not None,
-            in_key=self.reads_key_slot(family), target=target))
+            in_key=self.reads_key_slot(family), target=target,
+            pointwise_output=self._pointwise_output(family, config, query, value), tiles=config))
         for tiles in relaunches:
             if not (self._launch_legal(ba, tiles, target, decides=decides)
                     and self.proposes(ba, tiles, target,
@@ -1203,7 +1215,8 @@ class MosaicForward(_Mainloop[Tiles]):
         # The forward's plan of its columns (`forward_block_plan`): its output's dtype and the hook's place,
         # which no program of the hook decides.
         plan = forward_block_plan(full_v, config.columns, out_dtype,
-                                  has_output_mod=self.output_mod is not None, training=training)
+                                  has_output_mod=self.output_mod is not None, training=training,
+                                  output=self._output_spec(), rows=config.block_q)
         # A paged call's key tile of several pages loaded as its launch loads it (`paged_reads`).
         page = _page(ba)
         deciding = self.deciding(ba, config, target=target) if decides is None else decides

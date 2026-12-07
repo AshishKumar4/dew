@@ -163,7 +163,8 @@ def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, valu
     w = block.epilogue_chunk(family, value_width, dtype, rows=block_q, training=residuals,
                              masked=masked) or value_width
     r, live = family.row_registers(block_q, jnp.float32), resources.live_registers
-    hooked = peak_hook_tiles(block.program.jaxpr, (block_q, value_width), chunk=w) if block.pointwise else ()
+    hooked = (peak_hook_tiles(block.program.jaxpr, block.tile or (block_q, value_width), chunk=w)
+              if block.pointwise else ())
     settles = jnp.dtype(ed).itemsize == 2 and not block.output_hook
     hook_dtype = block.program.out_avals[0].dtype if block.pointwise else jnp.float32
     finished = [(block_q, w, hook_dtype)] * (2 if settles else 1)
