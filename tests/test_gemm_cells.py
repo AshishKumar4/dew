@@ -158,6 +158,23 @@ def test_the_stale_cell_report_is_untested_where_no_cublas_version_reads(raised,
     assert report.main() == 2
 
 
+def test_the_stale_cell_report_counts_the_other_gemm_products_cells(monkeypatch):
+    """tools/stale_cells.py on a GH200 at the build its dense cells were re-timed at, its dense receipts
+    aside: the NVFP4 and blockwise FP8 cells its receipts declare, which record no build, are stale (exit 1),
+    not a generation no receipt timed (row 15858)."""
+    from tool_support import load
+
+    report = load("stale_cells")
+    gpu = type("Gpu", (), {"platform": "gpu", "device_kind": "NVIDIA GH200 480GB",
+                           "compute_capability": "9.0"})
+    monkeypatch.setattr(report.jax, "devices", lambda: [gpu()])
+    monkeypatch.setattr(report.grouped_cells, "installed", lambda: grouped_cells.GH200_BUILD)
+    monkeypatch.setattr(report.generation, "device_generation", lambda: "sm90")
+    monkeypatch.setattr(report.grouped_cells, "timings", tuple)
+    monkeypatch.setattr(report.grouped_cells, "TOGETHER", ())
+    assert report.main() == 1
+
+
 RECEIPTS = {f"{matrix[0]}x{matrix[1]} at {timed.fewest}": (timed, matrix)
             for timed in grouped_cells.EPILOGUED for matrix in sorted(timed.matrices)}
 """Each product M-AL-7 timed with its epilogue fused (`grouped_cells.EPILOGUED`), its receipt and matrix."""

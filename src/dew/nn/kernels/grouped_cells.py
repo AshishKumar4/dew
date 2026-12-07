@@ -383,6 +383,9 @@ M_EM_2 = ("M-EM-2 (A100-SXM4-40GB at 1095 MHz, base/kernels 59b96a9b4c2, 400 rol
           "1.193, down 1.090; Mixtral up 0.795, down 1.090; GPT-OSS-20B up 1.244); M-FS-30-a100 (main "
           "45131ca01): Qwen3-30B-A3B down 1.025, up 1.181, GPT-OSS-20B up 1.138")
 """The A100's grouped forward, which CUTLASS's launches hold (row 5623)."""
+CUTLASS_FORWARD = {'sm80': M_EM_2}
+"""The generations whose grouped forward CUTLASS's launches hold, each with its receipt
+(`grouped_matmul._declared`)."""
 
 FOUR_B_TIMED = Timed(frozenset(FOUR_B), 24576, 24576)
 """The rows M-EM-36, M-EM-52, em35d and the B200 grid timed the 4B's projections at (`FOUR_B_CELLS`): 24,576
@@ -637,6 +640,16 @@ def stale(build: Reference) -> tuple[Timing | Together, ...]:
     these receipts and a kind left unmeasured would take the template whole."""
     return tuple(receipt for receipt in (*timings(), *TOGETHER)
                  if receipt.generation.startswith("sm") and receipt.reference != build)
+
+
+def unstamped() -> tuple[tuple[str, str, str], ...]:
+    """The GPU cells the other GEMM products' receipts declare, none stamped with the build it ran, so stale
+    at every build as `stale`'s unrecorded ones are: each `(generation, product, cell)`, an NVFP4 product's
+    (`NVFP4_CELLS`), a blockwise FP8 one's (`BLOCKWISE_CELLS`) and a grouped forward on CUTLASS
+    (`CUTLASS_FORWARD`)."""
+    return (*((generation, "nvfp4", rows.value) for generation, rows in NVFP4_CELLS),
+            *((generation, "blockwise fp8", repr(product)) for generation, product in BLOCKWISE_CELLS),
+            *((generation, "grouped forward", "on CUTLASS") for generation in CUTLASS_FORWARD))
 
 
 class PackedRows(enum.Enum):
