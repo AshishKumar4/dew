@@ -22,11 +22,14 @@ class Tail:
     (`balanced`): the whole waves each program walks first, a tile a wave, as the snake orders them; then
     the remaining tiles' steps, `iterations` of them, shared out as `partitions` contiguous ranges, each
     program whose range crosses into a tile leaving its partial, the last of them to arrive adding them
-    (CUTLASS's data-parallel and stream-K hybrid)."""
+    (CUTLASS's data-parallel and stream-K hybrid); `saved`, the seconds its pricing found balancing them saves
+    against walking them (`balanced`; none where a receipt, not its price, chose it), which the launch's walk
+    deducts (`pricing.SplitWalk.saved`)."""
     waves: int
     iterations: int
     partitions: int
     steps: int
+    saved: float = 0.0
 
     def bounds(self) -> np.ndarray:
         """Each program's first step of the tail's iterations and the end, `partitions + 1` of them: its
@@ -142,8 +145,8 @@ def balanced(tiles: int, steps: int, programs: int, traffic: Traffic, *, handoff
     # The cheapest, the first of equal prices (stream-K's), each priced once.
     price, _, partitions = min((shared(Tail(waves, iterations, partitions, steps)), at, partitions)
                                for at, partitions in enumerate(_partitions(tail, steps, programs)))
-    return (Tail(waves, iterations, partitions, steps) if price < _walked(steps, tail, distinct, traffic)
-            else None)
+    walked = _walked(steps, tail, distinct, traffic)
+    return Tail(waves, iterations, partitions, steps, saved=walked - price) if price < walked else None
 
 
 def _partitions(tail: int, steps: int, programs: int) -> tuple[int, ...]:

@@ -33,7 +33,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
             candidate, launch_of, grouped: bool, depths: tuple[int, ...] | None = None, ragged: bool = False,
             units: tuple[int, int, int] = (1, 1, 1), dense: bool = False,
             programs: int | None = None, outputs: tuple = (), hooked: bool = False,
-            operands: Callable | None = None, walked_rows: int | None = None) -> Tiles | None:
+            operands: Callable | None = None, walked_rows: int | None = None,
+            walk: Callable | None = None) -> Tiles | None:
     """The one tile a GEMM mainloop runs on an instruction family's `layouts` (`bundles.layouts`, its bundles
     in preference order, which share its facts but their loaders and registers) for a call whose output has
     `rows` rows (a group's, on average, where `grouped`: a product's rows split among its groups) and `width`
@@ -51,7 +52,9 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     `hooked`, whether a column-local epilogue's hook computes them, its tile read out a chunk at a time
     (`hooks.ColumnLocal`: its side tiles and outputs a chunk's beside the ring); `operands(tile)`, the
     launch's operands' bytes and decoded forms its tiles are priced by (`_tile_cost`), else `dtype`'s;
-    `walked_rows`, the rows its launch walks where fewer than `rows` (`linear_ce`'s), which its band reads.
+    `walked_rows`, the rows its launch walks where fewer than `rows` (`linear_ce`'s), which its band reads;
+    `walk(tile)`, the seconds the launch's own walk takes at a tile (a dense call's, `pricing.SplitWalk`),
+    which then ranks its tiles and their schedule (`_scheduled`) in place of their reads a FLOP.
 
     - Layout: at each shape and step, the first layout whose planner holds it (`resources.placed`): a
       producer's where its consumers' registers hold the tile, else one whose first consumer issues the
@@ -107,16 +110,19 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     if not steps:
         return None  # no step the call's depth takes, so no tile (a 64-deep NVFP4 product on tcgen05's 256)
 
-    def tiled(consumers: int, programs: int) -> tuple[Tiles | None, bool]:
-        """The tile `consumers` take at `programs` a multiprocessor, and whether it is the balanced one
-        staged busy: at the widest width its registers hold, its rows at their balance."""
-        role = math.lcm(family.role_rows * consumers, units[0])
+    padded = grouped and not dense
+    price_of = functools.partial(_tile_cost, family=family, target=target, dtype=dtype, rows=rows,
+                                 width=width, padded=padded, operands=operands, walk=walk)
+
+    def tiled(consumers: int, programs: int, sharing: int, layouts: tuple) -> tuple[Tiles | None, bool]:
+        """The tile `consumers` take at `programs` a multiprocessor on `layouts`, `sharing` of them splitting
+        its rows (`Tiles.sharing`: every one, or one where each takes tiles of its own), and whether it is the
+        balanced one staged busy: at the widest width its registers hold, its rows at their balance."""
+        role = math.lcm(family.role_rows * sharing, units[0])
         most_rows = max(role, rows // 2 // role * role if grouped else axes.whole(rows, role))
-        padded = grouped and not dense
         shaped = functools.partial(_shaped, consumers=consumers, programs=programs, rows=rows, width=width,
-                                   multiprocessors=multiprocessors, grouped=padded, walked=walked_rows)
-        price_of = functools.partial(_tile_cost, family=family, target=target, dtype=dtype, rows=rows,
-                                     width=width, padded=padded, operands=operands)
+                                   multiprocessors=multiprocessors, grouped=padded, walked=walked_rows,
+                                   pingpong=sharing < consumers)
         held_tile = functools.partial(_held_tile, role=role, steps=steps, shaped=shaped, depth=depth,
                                       itemsize=jnp.dtype(dtype).itemsize,
                                       candidate=candidate, launch_of=launch_of, layouts=layouts,
@@ -126,9 +132,11 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
         # (64 x 192 ran 1.21-1.30x XLA's time against 128 x 128's 1.10-1.14, FSA100POST32). Where no width
         # stages busy at its balance, the widest staging busy at all, then the widest that holds.
         side = _side(layouts, consumers, role, most_rows, columns, rows, target, dtype, steps, padded=padded,
-                     operands=operands)
-        widths = _held_widths(layouts, consumers, columns, role, most_rows, side)
-        return _best_width(widths, held_tile, side, price_of=price_of)
+                     operands=operands, sharing=sharing)
+        widths = _held_widths(layouts, consumers, columns, role, most_rows, side, sharing=sharing)
+        return _best_width(widths, held_tile, side, price_of=price_of, walked=walk is not None)
+
+    scheduled = functools.partial(_scheduled, tiled, layouts, priced=None if walk is None else price_of)
     # whose groups average fewer rows than one role (a decode step's experts, a few routed rows each), whose
     # further consumers would compute padding alone; where groups average a role's rows, a routing's groups
     # past it keep the further consumers' rows real. Row 3622, H100 (FS-3622-AB1/AB2-h100): one consumer ran
@@ -139,7 +147,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     # faster on every H100 scoreboard row); where no tile of theirs holds, one. Each at the most programs
     from dew.nn.kernels import generation
     with generation.as_target(target):
-        return _first_held(tiled, family, dict.fromkeys((most if whole else 1, 1)), programs)
+        return _first_held(scheduled, family, dict.fromkeys((most if whole else 1, 1)), programs)
 
 
 def _first_held(tiled: Callable, family: mosaic.Family, consumers_tried,
@@ -156,6 +164,32 @@ def _first_held(tiled: Callable, family: mosaic.Family, consumers_tried,
         if tile := tile or next((tile for tile, _ in held if tile is not None), None):
             return tile
     return None
+
+
+def _scheduled(tiled: Callable, layouts: tuple, consumers: int, programs: int, *,
+               priced: Callable | None) -> tuple[Tiles | None, bool]:
+    """Dew: `derived`'s tile of `consumers` at `programs` a multiprocessor (`tiled(consumers, programs,
+    sharing, layouts)`): their cooperative tile, each consumer a share of its rows; or, where the launch
+    prices its walk (`priced`, `_tile_cost` of `derived`'s `walk`) and a layout's producer loads every tile
+    (`Family.takes_pingpong`), two consumers' ping-pong tile on those layouts (`Tiles.pingpong`: each its own
+    tile from one consumer's registers, its epilogue under the other's products, CUTLASS's sm90 ping-pong),
+    where its walk prices less, the busy (balanced) one first. A walk prices its last wave at a full wave's
+    sharing (`cost.busiest_programs`) and a cooperative tile's epilogue after its products, where a ping-pong
+    tile's two turns store it under the next tile's (`pricing.walk_turns`, `pricing.SplitWalk.seconds`),
+    neither of which a FLOP's reads price: a 4096 x 2560 output walks 320 tiles of 128 x 256 over a GH200's
+    132 multiprocessors, 2.42 waves taking three, and a cooperative tile's epilogue holds its tensor cores
+    idle while it stores."""
+    cooperative = tiled(consumers, programs, consumers, layouts)
+    alternating = tuple(layout for layout in layouts if layout.takes_pingpong)
+    if priced is None or consumers != CONSUMERS or not alternating:
+        return cooperative
+    held = [(tile, balanced) for tile, balanced in (cooperative, tiled(consumers, programs, 1, alternating))
+            if tile is not None]
+    busy = [each for each in held if each[1]] or held
+    prices = [(price, each) for each in busy if (price := priced(each[0])) is not None]
+    if not prices or len(prices) < len(busy):
+        return cooperative
+    return min(prices, key=lambda priced_tile: priced_tile[0])[1]
 
 
 def paired_first(layouts: tuple, rows: int) -> tuple[tuple, ...]:
@@ -191,19 +225,24 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
 
 
 def _tile_cost(tile: Tiles, *, family: mosaic.Family, target, dtype, rows: int, width: int,
-               padded: bool, operands: Callable | None = None) -> tuple[float, float] | None:
+               padded: bool, operands: Callable | None = None,
+               walk: Callable | None = None) -> tuple[float, float] | None:
     """One tile's seconds per useful output element-step (`pricing.step_seconds`, weighted by tile padding as
     `_padded_side` weighs grouped rows, tie-broken by operand reads per FLOP `1/M + 1/N`): the single cost
     model every family's derivation reads (docs/design/kernel-templates.md §7, rows 11944, 11983); None
     where `target` states no tensor rate. Leaving out the call's constant `rows` factor lets even `rows == 0`
     rank its tiles alike. `operands(tile)`, where given, the launch's operands' bytes and decoded forms
-    (`grouped_matmul.MosaicGmm._operand_bytes`: a packed or converted matrix's, row 5387), else `dtype`'s."""
+    (`grouped_matmul.MosaicGmm._operand_bytes`: a packed or converted matrix's, row 5387), else `dtype`'s.
+    `walk(tile)`, where given, the launch's walk's seconds at the tile (`derived`'s `walk`: its waves and its
+    epilogue), which then stands for its seconds per element-step."""
     itemsize = jnp.dtype(dtype).itemsize
     itemsizes, decoded = ((itemsize, itemsize), (None, None)) if operands is None else operands(tile)
     seconds = pricing.step_seconds(tile, target, itemsizes, decoded, issued=dtype)
     if seconds is None:
         return None
     row_tile, columns = pricing.tile_rows(tile, family), pricing.tile_columns(tile, family)
+    if walk is not None:
+        return walk(tile), 1.0 / tile.block_m + 1.0 / columns
     row_work = (rows + row_tile / 2) if padded else (axes.whole(rows, row_tile))
     col_pad = (axes.whole(width, columns)) / max(width, 1)
     return (seconds * row_work * col_pad / (tile.block_m * columns * tile.block_k),
@@ -331,11 +370,14 @@ def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidat
 
 
 def _best_width(widths: list[tuple[int, int]], held_tile: Callable, side: int, *,
-                price_of: Callable) -> tuple[Tiles | None, bool]:
+                price_of: Callable, walked: bool = False) -> tuple[Tiles | None, bool]:
     """Pick the least-priced busy tile across `widths` under the shared cost model (`_tile_cost`), or the
-    first balanced busy tile where the target states no tensor rate."""
+    first balanced busy tile where the target states no tensor rate; balanced where it is the widest width's
+    tile at its balanced rows or, priced by the launch's walk (`walked`), one whose walk prices less than that
+    tile's (a narrower tile filling the waves the widest leaves short)."""
     busy_at, fallback = None, None
     best: tuple[tuple[float, float], Tiles] | None = None
+    balanced_price = None
     for block_n, held_rows in widths:
         tile, staged = held_tile(block_n, held_rows)
         if tile is not None and staged:
@@ -344,32 +386,48 @@ def _best_width(widths: list[tuple[int, int]], held_tile: Callable, side: int, *
                 if tile.block_m >= min(held_rows, side):
                     return tile, block_n == widths[0][0]
                 busy_at = busy_at or tile
-            elif best is None or price < best[0]:
+                continue
+            if block_n == widths[0][0] and tile.block_m >= min(held_rows, side):
+                balanced_price = price
+            if best is None or price < best[0]:
                 best = (price, tile)
         else:
             fallback = fallback or tile
     if best is not None:
-        chosen = best[1]
-        balanced = chosen.block_n == widths[0][0] and chosen.block_m >= min(widths[0][1], side)
+        price, chosen = best
+        balanced = balanced_price is not None and (price == balanced_price
+                                                   or (walked and price < balanced_price))
         return chosen, balanced
     return busy_at or fallback, False
 
 
 def _held_widths(layouts: tuple, consumers: int, columns: list[int], role: int, most_rows: int,
-                 side: int) -> list[tuple[int, int]]:
+                 side: int, *, sharing: int) -> list[tuple[int, int]]:
     """`derived`'s widths at `consumers` and the rows each holds in its consumers' registers (its Shape):
     every column width up to the widest the area holds at the rows `side` (`_balanced_side`,
     `_padded_side`), each holding a role's rows, its registers the most generous of `layouts`' (a layout
-    holding fewer gives way at placement, `resources.placed`)."""
+    holding fewer gives way at placement, `resources.placed`); `sharing` of them splitting a tile's rows
+    (`_held_area`), each consumer's share no more than the rows a family fixes its accumulators at
+    (`Family.accumulator_rows`, tcgen05's 128, which no other share's tile is granular at)."""
     if not columns:
         return []
-    area = max(resources.held_area(layout, consumers) for layout in layouts)
+    area = max(_held_area(layout, consumers, sharing) for layout in layouts)
     widest = next((block_n for block_n in columns if block_n * side <= area), columns[-1])
+    fixed = layouts[0].accumulator_rows
+    tallest = most_rows if fixed is None else min(most_rows, fixed * sharing)
 
     def held(block_n: int) -> int:
-        return min(most_rows, max(resources.held_rows(layout, consumers, block_n) for layout in layouts))
+        return min(tallest, max(resources.held_rows(layout, consumers, block_n) // consumers * sharing
+                                for layout in layouts))
 
     return [(block_n, held(block_n)) for block_n in columns if block_n <= widest and held(block_n) >= role]
+
+
+def _held_area(layout: mosaic.Family, consumers: int, sharing: int) -> int:
+    """The fp32 accumulator elements a tile of `consumers` consumers of `layout` holds, `sharing` of them
+    splitting its rows (`Tiles.sharing`): every consumer's registers (`resources.held_area`) where they
+    share each tile, one consumer's where each holds a tile of its own (ping-pong)."""
+    return resources.held_area(layout, consumers) // consumers * sharing
 
 
 def _steps(family: mosaic.Family, depths: tuple[int, ...] | None, depth: int | None, dtype,
@@ -381,20 +439,21 @@ def _steps(family: mosaic.Family, depths: tuple[int, ...] | None, depth: int | N
 
 
 def _side(layouts: tuple, consumers: int, role: int, most_rows: int, columns: list[int], rows: int, target,
-          dtype, steps: list[int], *, padded: bool, operands: Callable | None = None) -> int:
-    """`derived`'s rows at `consumers`: a grouped call's weighing its groups' padding (`_padded_side`), every
-    other call's balancing its reads (`_balanced_side`)."""
+          dtype, steps: list[int], *, padded: bool, sharing: int, operands: Callable | None = None) -> int:
+    """`derived`'s rows at `consumers`, `sharing` of them splitting a tile's rows: a grouped call's weighing
+    its groups' padding (`_padded_side`), every other call's balancing its reads (`_balanced_side`)."""
     if padded:
         return _padded_side(layouts, consumers, role, most_rows, columns, rows, target, dtype, steps,
                             operands)
-    return _balanced_side(layouts, consumers, role, most_rows)
+    return _balanced_side(layouts, consumers, role, most_rows, sharing=sharing)
 
 
-def _balanced_side(layouts: tuple, consumers: int, role: int, most_rows: int) -> int:
-    """`derived`'s balanced rows at `consumers`: the square root of the accumulator area their registers
-    hold (`resources.held_area`, `layouts`' most generous), which reads each operand fewest times a FLOP
-    (1/rows + 1/columns at rows x columns = area), in whole roles, at least one, no more than the call's."""
-    area = max(resources.held_area(layout, consumers) for layout in layouts)
+def _balanced_side(layouts: tuple, consumers: int, role: int, most_rows: int, *, sharing: int) -> int:
+    """`derived`'s balanced rows at `consumers`, `sharing` of them splitting a tile's rows: the square root
+    of the accumulator area their registers hold (`_held_area`, `layouts`' most generous), which reads each
+    operand fewest times a FLOP (1/rows + 1/columns at rows x columns = area), in whole roles, at least one,
+    no more than the call's."""
+    area = max(_held_area(layout, consumers, sharing) for layout in layouts)
     return max(role, min(most_rows, math.isqrt(area) // role * role))
 
 
@@ -414,7 +473,7 @@ def _padded_side(layouts: tuple, consumers: int, role: int, most_rows: int, colu
     faster than 128 x 128 at Qwen3-30B-A3B's and GPT-OSS-20B's routings (SHAPE1-a100's 64 x 256 at 1.13x
     predates that split, its four warps each reading the columns' block whole). The balanced side
     (`_balanced_side`) where the target states no tensor rate."""
-    balanced = _balanced_side(layouts, consumers, role, most_rows)
+    balanced = _balanced_side(layouts, consumers, role, most_rows, sharing=consumers)
     area = max(resources.held_area(layout, consumers) for layout in layouts)
     best: tuple[float, int] | None = None
     # No rows past those the narrowest width's accumulator area holds: a taller tile holds no width.
@@ -432,13 +491,14 @@ def _padded_side(layouts: tuple, consumers: int, role: int, most_rows: int, colu
 
 
 def _shaped(layout, block_m: int, block_n: int, step: int, *, consumers: int, programs: int, rows: int,
-            width: int, multiprocessors: int, grouped: bool, walked: int | None = None) -> Tiles:
+            width: int, multiprocessors: int, grouped: bool, walked: int | None = None,
+            pingpong: bool = False) -> Tiles:
     """`derived`'s tile of a shape and step on `layout`: a pair of multiprocessors a cluster runs two row
     tiles of one group where its layout's loads multicast and the call's rows (a group's on average, a
     kernel gradient's output rows) hold a tile's, which then read the block they share once (a product's
     matrix, a kernel gradient's cotangent); a pair is two consumers' (`Tiles`), so a one-consumer tile, the
     fallback, runs alone; a layout whose products span a pair (`mosaic.Transport.pairs_product`, tcgen05's
-    2-SM MMA) runs every tile on its pair."""
+    2-SM MMA) runs every tile on its pair; `pingpong`, its consumers each taking tiles of their own."""
     multicast = consumers > 1 and rows >= block_m
     cluster = layout.cluster if layout.pairs_product or multicast else 1
     # The cluster tile's extents, the one statement the scheduler, its pricing and its launch read
@@ -450,4 +510,4 @@ def _shaped(layout, block_m: int, block_n: int, step: int, *, consumers: int, pr
     band = resources.band(multiprocessors * programs, tile_rows, tile_columns, -(-width // tile_columns),
                           row_tiles=-(-(walked or rows) // tile_rows), grouped=grouped, cluster=cluster)
     return Tiles(block_m, block_n, step, 2, band, warpgroups=consumers, cluster=cluster, family=layout.name,
-                 programs=programs)
+                 programs=programs, pingpong=pingpong)
