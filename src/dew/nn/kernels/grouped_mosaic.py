@@ -129,15 +129,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         call as `config` runs it where its caller holds it (`_ran`)."""
         planned = self._ran(ba, config, target) if planned is None else planned
         if (balanced := self._balancing(ba, config, target, planned)) is not None:
-            return balanced[1], balanced[0]
+            return balanced[1], balanced[0].tail
         return self._registers(*planned, merging=False, target=target), None
 
     def _balancing(self, ba, config: tiling.Tiles, target,
-                   planned: tuple | None = None) -> tuple[tail_of.Tail, int | None] | None:
-        """The balanced tail the launch at `config` takes (`_tail_plan`) and a consumer thread's registers
-        merging it, where they hold (`_holds`), else None: none for a swapped or split tile, which balances
-        none, and none asked of the register model where no tail is planned (a priced walk deducts the
-        tail's saving, `pricing.Walk.priced`'s `tail`); `planned`, the call as `config` runs it (`_ran`)."""
+                   planned: tuple | None = None) -> tuple[tail_of.Quote, int | None] | None:
+        """The balanced tail the launch at `config` takes, quoted (`_tail_plan`), and a consumer thread's
+        registers merging it, where they hold (`_holds`), else None: none for a swapped or split tile, which
+        balances none, and none asked of the register model where no tail is planned (a priced walk deducts
+        the tail's saving, `pricing.Walk.priced`'s `tail`); `planned`, the call as `config` runs it
+        (`_ran`)."""
         from .templates.gemm import pricing
 
         # Asked before the call is aligned to the tile (`_ran`), which pads an unaligned operand.
@@ -158,8 +159,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return (bool(call.get('dense')) and call.get('paired') is None and not call.get('beside')
                 and not self._scaled)
 
-    def _planned_tail(self, ba, config: tiling.Tiles, target) -> tail_of.Tail | None:
-        """The balanced tail the launch at `config` takes (`_balancing`), whose saving its priced walk
+    def _planned_tail(self, ba, config: tiling.Tiles, target) -> tail_of.Quote | None:
+        """The balanced tail the launch at `config` takes, quoted (`_balancing`), whose saving its priced walk
         deducts (`pricing.Walk.priced`'s `tail`)."""
         balanced = self._balancing(ba, config, target)
         return None if balanced is None else balanced[0]
@@ -168,8 +169,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return (self._programs(config, target) if self.STAGED_ROWS
                 else self._launched(config, bool(ba.arguments['interpret']), target))
 
-    def _tail_plan(self, ba, ran, config: tiling.Tiles, target):
-        """The balanced `Tail` of the call as it runs (`ran`, aligned to its tiles) at `config`, or None
+    def _tail_plan(self, ba, ran, config: tiling.Tiles, target) -> tail_of.Quote | None:
+        """The balanced tail of the call as it runs (`ran`, aligned to its tiles) at `config`, quoted, or None
         (`pricing.dense_tail`): its grid and workspace from the aligned extents, a receipt's timed tail (a
         kernel gradient's) matched on the call's own (`ba`'s: a width of 9,215 is no timed 9,216, train
         1540's review F1)."""
@@ -647,9 +648,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         call, ba = ba, self._aligned(ba, target, config=None)
         rows, depth, width = self._generated_extents(ba)
         # Each tile planned and taken staging its outputs as its epilogue reads them out (`_staged`).
-        formed = functools.partial(self._staged, ba, target=target)
+        # Formed once a tile, the one tile its legality, its planned resources, its walk's price and the
+        # launch read.
+        formed = functools.cache(functools.partial(self._staged, ba, target=target))
         if walk is None and self._walks_alone(call):
             walk = functools.partial(self._walk_seconds, call, target=target)
+        quoted = None if walk is None else (lambda tile: walk(formed(tile)))
         # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile
         # (`derivation.paired_first`), each its own derivation, the first that holds a tile taken.
         for tried in (tried for layouts in self._groups(ba, target)
@@ -670,7 +674,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       hooked=(hooks.column_local(ba.arguments['hooks'].epilogue)
                                               and not ba.arguments['hooks'].out_forms),
                                       operands=self._priced_operands(ba) if operands is None else operands,
-                                      walk=walk)
+                                      walk=quoted)
             if tile is not None:
                 return formed(tile)
         return None
