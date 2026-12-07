@@ -70,6 +70,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _score_weights,
     _scores,
     _splits_scores,
+    launch_grid,
 )
 from dew.nn.kernels.templates.hooks import Side
 
@@ -675,10 +676,13 @@ def _dkv_kernel(walk: _Backward, entry, graded: list[Kind], query, key, value, d
     dkv_shape = (rows, heads_of, keys) if head_first(family, jnp.float32) else (rows, keys, heads_of)
     dk, dv = (outputs.output(jnp.float32, *dkv_shape, column_share(array, share))
               for array, (_, share) in zip((key, value), shares, strict=True))
+    grid, grid_names = launch_grid(family, heads, batch,
+                                   keys_padded // (holders(family, consumers) * tiles.block_k), "k_tiles",
+                                   causal=walk.spec.form == "causal")
     return family.kernel(
         entry, out_type=(dk, dv),
-        grid=(heads, batch, keys_padded // (holders(family, consumers) * tiles.block_k)),
-        grid_names=("heads", "batch", "k_tiles"), consumers=consumers, interpret=walk.interpret,
+        grid=grid,
+        grid_names=grid_names, consumers=consumers, interpret=walk.interpret,
         approx_math=walk.approx_math,
         name=name,
         reducing_warpgroups=reducing(family, consumers, walk.reduces),
