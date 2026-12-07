@@ -44,10 +44,9 @@ def anchors_on(family: mosaic.Issuer) -> bool:
     its products read their operands from shared memory (`mosaic.Issuer.operands_in_registers` False:
     warpgroup MMA's, tcgen05's), not where a consumer loads them into its registers (mma.sync's). Kimi
     Linear's bf16 forward at 4096 tokens, anchored against each pair its own decay: a GH200's intra_own
-    12.1% faster (M-JS-291b), an A100's 10.9% slower, its forward 1801.8 us against 1757.0 and its training
-    step 6227.3 against 6147.8 (M-JS-291c at 3354a54356a). The anchored block holds fewer programs a
-    multiprocessor on every family (an H100's 3 against 6, an A100's 3 against 5), so residency does not
-    decide it; sm100's and the mma.sync families' other than sm80 unmeasured."""
+    faster, an A100's slower, its forward and its training step slower with it. The anchored block holds
+    fewer programs a multiprocessor on every family (an H100's 3 against 6, an A100's 3 against 5), so
+    residency does not decide it; sm100's and the mma.sync families' other than sm80 unmeasured."""
     return not family.operands_in_registers
 
 

@@ -80,8 +80,8 @@ def _prefetched_ends(call: Call, prefix: tuple, head, n) -> tuple:
     """`_states`' chunk `n`'s prefix under a decay a key dimension: its last token's halves for each key
     slice, as the memory's rows' vectors (`Call.block`: the memory's decay across the chunk,
     `_gated_write`), loaded a step ahead (`sequence_walk`'s `prefetch`). Read in the step, after the
-    memory's stores, their load was 14% of a GH200's Kimi Linear states launch's samples, the next
-    instruction waiting on it (M-JS-272)."""
+    memory's stores, their load was a large share of a GH200's Kimi Linear states launch's stalls, the next
+    instruction waiting on it."""
     family, last = call.family, n * call.chunk + call.chunk - 1
     return tuple(tuple(family.rows_of(ref.at[last, pl.ds(head * call.width + i * call.block, call.block)])
                        for ref in prefix) for i in range(call.width // call.block))
@@ -167,7 +167,7 @@ def _states_held(call: Call, values: Operand, keys: Operand, bv: int) -> Held:
             *held_tile(values, pair, bv),
             # A block's gated keys read transposed against its values (`keys_gated_carried`'s 'write').
             *product_fragments(call, (gated, call.block, pair), (values, pair, bv))],))
-    # As the lowered peak counts it (jsf-states-held): the corrected and written values, the values' block,
+    # As the lowered peak counts it: the corrected and written values, the values' block,
     # a memory slice for the product, its fragments, the product's sums (a key block's, every block's where
     # a family's products overlap), and in parts (an fp32 call's) the split's remainder, the peeled last
     # write's row and column; under a decay a key dimension, its prefix and decay rows. Their row vectors

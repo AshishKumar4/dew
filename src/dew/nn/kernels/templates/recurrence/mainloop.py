@@ -119,12 +119,12 @@ def values_unit(family: mosaic.Family, value_width: int, *, kept: bool, per_key:
     dimension's or the family's products read their operands from registers and the values fit one tile. A
     decay a key dimension's key memory backward walks key blocks down to 8 rows, whose memories' cp.async
     copies tile only at whole 128-byte rows, an A100's at a 16-wide value tile refused ('Number of tiles is
-    not a multiple of 4', jsf-narrow80; a per-head launch's memories take a tile's 64 rows). mma.sync's
+    not a multiple of 4'; a per-head launch's memories take a tile's 64 rows). mma.sync's
     query-key backward at a 16-wide value tile spilled on calls within one tile, which walk one value block
-    either way (keys 16 and values 8 wide, 16 and 64 value heads a key head: 255 registers and a 200- to
-    232-byte frame against a stated 232, M-JS-195), where at a whole tile it was refused at derivation; past
-    one tile its whole value tiles keep the padding's work off, Nemotron-H 4B's 80-wide values training in
-    3799.4 us a step on an A100 against 4628.8 at 96 (M-JS-195)."""
+    either way (keys 16 and values 8 wide, 16 and 64 value heads a key head: 255 registers and a frame past
+    its stated count), where at a whole tile it was refused at derivation; past one tile its whole value
+    tiles keep the padding's work off, Nemotron-H 4B's 80-wide values training faster on an A100 than at
+    96."""
     whole = per_key or (family.operands_in_registers and value_width <= block_of(family))
     return block_of(family) if kept and whole else value_unit(family)
 
@@ -229,8 +229,8 @@ def per_key_refusal(dtype, *, rounded: bool) -> str | None:
     fp32 recurrence rounds each pair's (1.98 times its distance from float64 in an fp32 call, fam-t). That
     bars an fp32 call at its exact products (the accurate forms, the portable math's at IEEE: fp32 where
     accurate), not one under the run's fast forms (`rounded`, `recurrence_chunk.chunk_rounding`),
-    whose bar is fla's TF32 (fla_kda 1,887 to 4,849 times the fp32 recurrence's distance on an A100 and a
-    GH200, M-JS-90)."""
+    whose bar is fla's TF32 (fla_kda's thousands of times the fp32 recurrence's distance on an A100 and a
+    GH200)."""
     if jnp.dtype(dtype) == jnp.float32 and not rounded:
         return "an fp32 call's decay a key dimension at exact products is the portable math's"
     return None
@@ -374,7 +374,7 @@ ROUNDED_PREFIX_REACH = 2.0 ** 10
 """The largest base-2 prefix a chunk's decays reach where a decay a key dimension's rounded sum alone stands
 for its compensated pair in any call (`prefix_limbs`): half an ulp there, 2^-14, a pair's decay's relative
 1e-5, below a bf16 product's rounding; check 1 held it against fla at every Kimi delta attention cell and
-stability regime (scratch jsf-prefixC)."""
+stability regime."""
 
 LOG2_DECAY_FLOOR = -160.0
 """The least base-2 log decay a token a decay a key dimension's rounded prefix takes where no bound holds its
@@ -456,8 +456,8 @@ def limbed(gated_keys: bool, dtype, *, alone: bool) -> bool:
     """Whether a call's chunk boundaries pass in `LIMBS` bf16 limbs rather than one (`Call.limbed`): each
     entered memory, its gradient, and its write's gated keys (`algebra.keys_gated_carried`) for a bf16
     keys-gated training call (not `alone`). At 64-token chunks (4x mamba_ssm's 256 at Nemotron-H 4B), one
-    limb left `dA` 1.74-1.96x mamba_ssm's float64 error on A100 (M-JS-300c); two limbs on memories, gradients
-    and gated keys cut it to 0.003x (row 7877; partial sets 0.84-1.43x, row 14301), and no device holds
+    limb left `dA` past mamba_ssm's float64 error on A100; two limbs on memories, gradients and gated keys
+    put it far within it (row 7877; partial sets between, row 14301), and no device holds
     256 tokens (`template.chunk_of`: <= 128). Forward alone stays on par at one limb; no fp16 call without
     the delta rule trains on the template (`mainloop_backward.fast_backward_form`)."""
     return gated_keys and jnp.dtype(dtype) == jnp.bfloat16 and not alone
@@ -575,8 +575,8 @@ class Call:
     @property
     def walks_values(self) -> bool:
         """Whether `_reverse` forms `dv` (delta rule's `w^T dv` and per-key decay's `key_reverse_carried`);
-        without them `_local_back` computes `dv` per chunk in parallel (cut Lightning's A100 reverse 3x,
-        M-JS-341)."""
+        without them `_local_back` computes `dv` per chunk in parallel (cut Lightning's A100 reverse
+        severalfold)."""
         return self.delta or self.per_key
 
     @property
@@ -631,8 +631,8 @@ class Call:
         """A value tile's width where a launch takes the values' whole width a block at a time: the widest
         dividing both the tile's width and the values' (`values_unit`'s multiple, `prepared`). Padded to the
         tile's width, Nemotron-H 4B's 80-wide heads ran 128 wide, the forward's every launch 1.6 times the
-        columns and 0.30 ms of XLA's pads and slices around its 1.25 on an A100 (ssd-kernels-a100-d8d788006),
-        a training step's 0.40 ms of them around its 2.42 on an H100 (M-JS-38b)."""
+        columns and XLA's pads and slices around it a large share of the forward on an A100 and of a training
+        step on an H100."""
         return math.gcd(self.value_width, self.block)
 
     @property
@@ -663,9 +663,9 @@ class Call:
         """The memories as the output launch reads them (`output.output_launch`), and the fast backward its
         memory decay's sum (`mainloop_backward._memory_sum`): `memories`, their leading limb alone where they
         pass in limbs (`limbed`), as mamba_ssm's output reads its `prev_states` rounded once and as a forward
-        alone holds them. Each reads a chunk's memory once: the outputs on par so (M-JS-300c), the decay's
-        sum 5.5e-5 of Nemotron-H 4B's rate gradient's error at one limb against the port's whole 0.072 (row
-        7877), where the rate's ranges (`algebra.memory_gradients`) read both limbs."""
+        alone holds them. Each reads a chunk's memory once: the outputs on par so, the decay's sum a sliver of
+        Nemotron-H 4B's rate gradient's error at one limb against the port's (row 7877), where the rate's
+        ranges (`algebra.memory_gradients`) read both limbs."""
         return self.memories.leading if self.limbed else self.memories
 
 
@@ -772,7 +772,7 @@ def block_stored(call: Call, ref, row, column, smem, width: int | None = None):
 def prefix_reader(call: Call, refs: dict, head, *, streamed: bool, first):
     """Reader of a chunk's prefix a `Call.pair` block at a time: `read(slots)` returns `(rows, columns)`
     loading block `b` from stream slots (`streamed`) or global memory at `head, first` on demand so vectors
-    do not stay live across steps (reading all in a prologue spilled 400 B on A100 at 128, M-JS-339)."""
+    do not stay live across steps (reading all in a prologue spilled on an A100 at 128)."""
     family, pair = call.family, call.pair
 
     def at(slots, name, b):
@@ -822,7 +822,7 @@ def halves_tiled(family: mosaic.Family, staging):
     as layout inference stages them. A 96-column value block staged at its rows' 64 bytes, 32 bf16 columns a
     tile, failed to lower on tcgen05 at either dtype ("The M or N MMA instruction size was chosen to be 48,
     which is not a multiple of the tiling of the non-contracting dimension 32", Nemotron-H 4B's SSD forward
-    at a value block of 96, armada jsf-lower96b), as its streams were capped (`Tcgen05Chunks.streams`). It
+    at a value block of 96), as its streams were capped (`Tcgen05Chunks.streams`). It
     restages by a tile's shape, not by the product reading it: a left operand or a tile read into registers
     that meets the condition takes the narrower swizzle too, correct at some of its bandwidth."""
     def tiled(tile: plgpu_core.GPUMemoryRef):
@@ -1153,8 +1153,7 @@ def _products_scoped(call: Call, blocks: dict, staging: tuple, consumers: int, i
     width one of its tiles' (its streams', its staging's) or the chunk's, the widths of the sums its walk
     holds across its steps (`sums`, `mosaic.Walk.sums`) and of the groups it sums together (`together`,
     `Issuer.summed_together`'s, each its own accumulator); None where it issues none (a launch of elementwise
-    work alone, `own_pairs`': an sm100's tensor memory scoped for none cost one 16 bytes of spills,
-    jsf-sm100-redgreen)."""
+    work alone, `own_pairs`': an sm100's tensor memory scoped for none cost one spills)."""
     if not issues:
         return None
     return consumers, _product_widths(blocks, staging, call.chunk), (), (), sums, together
@@ -1270,9 +1269,9 @@ def _walk_laid(call: Call, scope: Callable[[int], resources.Scope], registers: i
     """`_laid`'s plan of a launch over `grid` and its stated registers: a `persistent` program walking more
     tiles than the launch's programs carries its next tile across the walk (`_persisted`), its index, its
     coordinates a grid axis each and its liveness, a register each, and is planned again with them.
-    Unstated, the 4B gated delta net's packed output, its walk looping, stated 168 a consumer and spilled 16
-    bytes there on an H100, none at 176, and none at 168 where its programs held every tile (jsf-out4b9: its
-    SASS 56 SYNCS and 50 branches against 32 and 15; row 6495)."""
+    Unstated, the 4B gated delta net's packed output, its walk looping, stated 168 a consumer and spilled
+    there on an H100, none at 176, and none at 168 where its programs held every tile (its SASS's syncs and
+    branches the extra; row 6495)."""
     tiles = math.prod(grid)
     found, programs, planning = _laid(call, scope, registers, tiles, stages=None if persistent else stages,
                                       consumers=consumers, entry=entry, most_programs=most_programs)
@@ -1737,18 +1736,17 @@ def key_block(call: Call, held: Callable[[int], Held], staged: Callable[[int], t
     streams a block at a time (`streamed(block)`, its walked streams there), the block a multiprocessor holds
     most programs of (`_planned_launch`, at its register model and its shared memory), the widest of those.
     Its walks wait on their products' latency: the intra launch's 248 registers a thread and 143 KB held an
-    H100 at one program a multiprocessor, its schedulers without a warp to issue 64% of its cycles
-    (kda-ncu2-h100-bc481d7de). A launch whose roles reduce across their warps implicitly counts their
-    `reducing` share of scratch (`resources.Scope.reducing_warpgroups`), and its staging read past its walk
-    (`after_walks`, `launch_kernel`'s) where it has any."""
+    H100 at one program a multiprocessor, its schedulers without a warp to issue most of its cycles. A
+    launch whose roles reduce across their warps implicitly counts their `reducing` share of scratch
+    (`resources.Scope.reducing_warpgroups`), and its staging read past its walk (`after_walks`,
+    `launch_kernel`'s) where it has any."""
     if streamed is None:
         return fitting_block(call, held, staged, call.family.depths(jnp.bfloat16)[0],
                              _key_unit(call, contracted=contracted))
     resident = functools.partial(_resident, call, held, staged, streamed, reducing=reducing,
                                  after_walks=after_walks)
     # Where no block holds a program, the narrowest, as `fitting_block` falls back: the widest, which the
-    # register-unchecked gate compiled, spilled 2784 bytes where the narrowest's need was the question
-    # (row 5298, jsf-sm100-redgreen).
+    # register-unchecked gate compiled, spilled where the narrowest's need was the question (row 5298).
     return max(key_blocks(call, contracted=contracted),
                key=lambda block: (resident(block), block if resident(block) else -block))
 
@@ -1822,8 +1820,8 @@ def _doubling_held(call: Call) -> list:
     merge and read back after it, the inverse beside one result: counted three tiles there, the model stated
     180 registers for Kimi delta attention's solve and 186 for the 27B gated delta net's where ptxas held
     them spill-free at 128 and 144. On wgmma and mma.sync, which accumulate in registers, a third tile is the
-    measured need: counted two, the 27B's stated 146 and 176 on sm90 and sm80 where ptxas needed 152 and 192
-    (jsf-allcomp at d1398afdffa, jsf-solve-new, jsf-solve-new2). Two parts (`FAST_PARTS`, one accumulator in
+    measured need: counted two, the 27B's stated registers on sm90 and sm80 fell short of what ptxas
+    needed. Two parts (`FAST_PARTS`, one accumulator in
     place, `Issuer`) hold one operand's at a time: both at once stated 264 registers for a ranged bf16 call's
     solve apart, which ptxas held spill-free at 255 on an H100 and an A100 (fast32e at cdcd620ef); three
     parts, each product its own accumulator, both (as one, an fp32 call's solve spilled 1588 bytes a thread on
@@ -1905,8 +1903,7 @@ def _weighted_held(call: Call, block: int) -> Held:
     held = dataclasses.replace(call.held, rows=call.rows)
     # Under a decay a key dimension with the delta rule, a value block's steps before the key blocks': the
     # inverse, a value tile, its write-gated fp32 copy beside the product's accumulator and fragments (an
-    # H100's ptxas asked 58 registers of the 48 its residency left with the gated copy unstated,
-    # jsf-kdaintra6).
+    # H100's ptxas asked more registers than its residency left with the gated copy unstated).
     vb = call.value_block
     # The key block's last-token prefix, a column's vector a limb, read before the step's wait and held
     # through its value block's product (`_weighted`): a column vector's lanes hold its columns as a
@@ -1931,7 +1928,7 @@ def _weighted_held(call: Call, block: int) -> Held:
 def _last_prefix(call: Call, prefix_refs: tuple, row, column, keyed: int) -> tuple:
     """`_weighted`'s key block's last token's prefix, a column's vector a limb from `column` on, read from
     global memory ahead of its step's slots' wait, its latency the wait's: read after the values' weights,
-    the next instruction waited on it, 3% of a GH200's Kimi Linear weighted launch's samples (M-JS-272)."""
+    the next instruction waited on it in a GH200's Kimi Linear weighted launch."""
     ends = pl.ds(column, keyed)
     return tuple(call.family.columns_of(ref.at[row + call.chunk - 1, ends]) for ref in prefix_refs)
 
@@ -1946,10 +1943,10 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
     shorter's), the inverse and the write gates loaded once a chunk for both where the family holds once
     streams apart (`mosaic.Walk.once`), as fla_kda's recompute_w_u (fla-core 0.5.2) forms w and u in one
     program: formed beside the key walk's first step, the values' products held an H100 thread at 248
-    registers and one program a multiprocessor (kda-ncu-h100-1170e4d25); a launch of their own read the
-    inverse and the write gates again, its 75 us beside the walk's 239 on an A100 against recompute_w_u's
-    208 (M-JS-212); their steps before the keys', the inverse reloaded every step and the idle row's blocks
-    copied at their clamped index (#3761's review)."""
+    registers and one program a multiprocessor; a launch of their own read the inverse and the write gates
+    again, the two launches together past recompute_w_u on an A100; their steps before the keys', the
+    inverse reloaded every step and the idle row's blocks copied at their clamped index (#3761's
+    review)."""
     chunk = call.chunk
     width, value_width, family = call.width, call.value_width, call.family
     held = dataclasses.replace(call.held, rows=call.rows)
@@ -1960,7 +1957,7 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
                        functools.partial(_weighted_staged, call),
                        functools.partial(_weighted_streamed, call)) if call.per_key else call.block)
     # Under a decay a key dimension with the delta rule, the call's value block beside each step's key block:
-    # as many narrow value blocks as key blocks ran Kimi Linear's 6.5% slower on a GH200 (M-JS-264b).
+    # as many narrow value blocks as key blocks ran Kimi Linear's slower on a GH200.
     key_steps = width // keyed if call.per_key else 1
     vb = call.value_block
     value_steps = value_width // vb if call.per_key and call.delta else 0
