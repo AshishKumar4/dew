@@ -92,12 +92,19 @@ def test_a_gh200s_4b_input_gradients_run_cublas_where_the_template_ran_behind_it
     """Qwen3.5-4B's input gradients on a GH200 at 12,288 tokens, which GEMM-15736-gh200-walked timed the
     template 1.046-1.100x behind nvjet cuBLAS at (`grouped_cells.FOUR_B_GH200`): each runs XLA's
     dot, there and at rows no receipt timed; the up's at 24,576 tokens, where M-EM-36 timed the template
-    ahead (0.943x, `FOUR_B_CELLS`), still the template's."""
-    gradient = grouped_cells.Made.INPUT_GRADIENT
-    for matrix in ((2560, 9216), (9216, 2560), (2560, 8192), (2560, 4096), (4096, 2560), (2560, 10240)):
-        for rows in (12288, 6144):
-            assert _route(_dense_case("sm90", gradient, matrix, rows)) == "xla", (matrix, rows)
-    assert _route(_dense_case("sm90", gradient, (2560, 9216), 24576)) == "mosaic"
+    ahead (0.943x, `FOUR_B_CELLS`), still the template's. Each product is its receipt's own cell, its matrix
+    over its 12,288 rows, the query's forward among them, so a miskeyed timing cannot hide behind the kind."""
+    gradient, forward = grouped_cells.Made.INPUT_GRADIENT, grouped_cells.Made.FORWARD
+    for made, matrix in ((gradient, (2560, 9216)), (gradient, (9216, 2560)), (gradient, (2560, 8192)),
+                         (gradient, (2560, 4096)), (gradient, (4096, 2560)), (gradient, (2560, 10240)),
+                         (forward, (2560, 10240))):
+        timed = _dense_case("sm90", made, matrix, 12288)
+        assert (timed.kind.matrix, timed.kind.span) == (matrix, (12288, 12288)), (made, matrix)
+        assert _route(timed) == "xla", (made, matrix)
+        untimed = _dense_case("sm90", made, matrix, 6144)
+        assert untimed.kind.matrix is None and _route(untimed) == "xla", (made, matrix)
+    at_parity = _dense_case("sm90", gradient, (2560, 9216), 24576)
+    assert at_parity.kind.span == (24576, 24576) and _route(at_parity) == "mosaic"
 
 
 RECEIPTS = {f"{matrix[0]}x{matrix[1]} at {timed.fewest}": (timed, matrix)
