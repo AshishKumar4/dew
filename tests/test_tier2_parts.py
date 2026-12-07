@@ -387,6 +387,52 @@ def _offline_loads(root, *loads: tuple[object, str]) -> list[tuple[str, int]]:
             (line.split() for line in run.stdout.splitlines() if line.startswith("load "))]
 
 
+def test_a_reused_twin_computes_bit_for_bit_what_a_fresh_one_does_whatever_ran_in_it_before():
+    """Tier 2's float64 twin of a type transformers ships runs in the process every such probe shares
+    (`dew._isolated.reused`, `verify._twin_reset`): two families' twins, built and run there in turn, the
+    first, the second and the first again, give each the logits and every gradient their twin gives in a
+    process of its own, bit for bit, so no state one probe leaves (torch's defaults, its generator, the
+    twin) reaches the next."""
+    from interop_support import tiny_config
+    from transformers import AutoModelForCausalLM
+
+    from dew._isolated import Isolated, reused
+    from dew.interop.verify import (
+        ModelSource,
+        _registered,
+        _twin_built,
+        _twin_gradients,
+        _twin_logits,
+        _twin_reset,
+    )
+
+    def probe(process, model_type: str):
+        # The family's tiny release built and its twin run, in `process`.
+        config = tiny_config(model_type)
+        model = AutoModelForCausalLM.from_config(config).float()
+        scatter_weights(model)
+        weights = {name: tensor.detach().numpy() for name, tensor in model.state_dict().items()}
+        source = ModelSource.of(model_type, config.to_dict(), None, None)
+        registered = _registered(source, config)
+        process.call(_twin_built, source, type(config), config.to_dict(), weights, registered)
+        rng = np.random.default_rng(0x7E1)
+        ids = rng.integers(0, config.vocab_size, (2, 8)).astype(np.int64)
+        logits = process.call(_twin_logits, ids)
+        return logits, process.call(_twin_gradients, ids, rng.standard_normal(logits.shape))
+
+    fresh = {}
+    for model_type in ("llama", "qwen2"):
+        with Isolated() as process:
+            fresh[model_type] = probe(process, model_type)
+    for model_type in ("llama", "qwen2", "llama"):
+        with reused("tier2-twin", _twin_reset) as process:
+            logits, gradients = probe(process, model_type)
+        np.testing.assert_array_equal(logits, fresh[model_type][0])
+        assert set(gradients) == set(fresh[model_type][1])
+        for name, gradient in gradients.items():
+            np.testing.assert_array_equal(gradient, fresh[model_type][1][name], err_msg=name)
+
+
 def test_a_verification_of_remote_code_is_recorded_under_its_commit(tmp_path):
     """A passed verification of a repository's own code is recorded under the Hub commit the load
     fetched that code at, beside the config, transformers, torch and Dew it ran under, so the same code

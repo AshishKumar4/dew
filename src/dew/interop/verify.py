@@ -52,7 +52,7 @@ from flax import traverse_util as flax_traverse
 
 from dew import _lineage, _records
 from dew._code import whole_digest
-from dew._isolated import Isolated, prepared_script
+from dew._isolated import Isolated, prepared_script, reused
 from dew.interop import codecs, decoder_config, decoder_parts, hf_decoders as decoders, parts, sources
 from dew.interop.decoder_families import ENTRIES
 from dew.interop.probe import BATCH, LENGTH, probe_ids
@@ -897,6 +897,33 @@ def _twin_built(origin: ModelSource, kind: type[PretrainedConfig], stated: Mappi
     _TWIN['twin'] = source_twin(reference, lambda: origin.causal_lm(widened_config(copy.deepcopy(config))))
 
 
+_FRESH: dict[str, tuple] = {}
+"""The twin process's torch state as it started (`_twin_reset`)."""
+
+
+def _twin_reset() -> None:
+    """In a reused twin's process (`dew._isolated.reused`), as a probe's use of it begins: the last probe's
+    twin dropped, and torch's process-wide state as the process held it fresh, captured at its first use,
+    set again: its default dtype, its deterministic algorithms and whether they only warn, its threads,
+    whether it records gradients, and its random generator's state, so a probe computes in it what it
+    computes in a process of its own."""
+    import torch
+
+    _TWIN.clear()
+    state = (torch.get_default_dtype(), torch.are_deterministic_algorithms_enabled(),
+             torch.is_deterministic_algorithms_warn_only_enabled(), torch.get_num_threads(),
+             torch.is_grad_enabled(), torch.get_rng_state())
+    if not _FRESH:
+        _FRESH["state"] = state
+        return
+    dtype, deterministic, warn_only, threads, grad, generator = _FRESH["state"]
+    torch.set_default_dtype(dtype)
+    torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+    torch.set_num_threads(threads)
+    torch.set_grad_enabled(grad)
+    torch.set_rng_state(generator)
+
+
 def _twin_logits(ids: np.ndarray) -> np.ndarray:
     """In the twin's process: its float64 logits over `ids` (`twin_logits`)."""
     return twin_logits(_TWIN['twin'], ids)
@@ -1250,7 +1277,12 @@ def _verified(hf_config: Mapping[str, object], source: ModelSource,
             raise _unavailable(model_type, f"{name} does not run its shrunken config "
                                f"({type(error).__name__}: {error})") from error
         registered = _registered(source, config)
-        with Isolated() as twin:
+        # A type transformers ships runs its twin in the process every such probe shares, as fresh as a new
+        # one (`_twin_reset`); a source's remote code and a type a module or script registers runs its own,
+        # whose build may register with transformers' auto classes and attach what no reset undoes.
+        shipped = registered is not None and all(kind.__module__.split(".")[0] == "transformers"
+                                                 for kind in registered)
+        with reused("tier2-twin", _twin_reset) if shipped else Isolated() as twin:
             probed = _Source(reference, twin)
             try:
                 weights = {key: value.detach().cpu().numpy() for key, value in reference.state_dict().items()}

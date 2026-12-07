@@ -13,11 +13,13 @@ unrun; and a call inside a daemon process (a pool's worker) starts it, which a `
 daemon may not.
 """
 
+import atexit
 import os
 import pickle
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from multiprocessing.connection import Connection
 
 
@@ -68,6 +70,42 @@ class Isolated:
         if failed:
             raise IsolatedFailure(value)
         return value
+
+
+_REUSED: dict[tuple[str, int], Isolated] = {}
+"""The processes `reused` keeps, by their name and the process that started each."""
+
+
+@contextmanager
+def reused(name: str, reset: Callable[[], None]) -> Iterator[Isolated]:
+    """A process of this module's kept for the session under `name`, which every use of the name in this
+    process shares (`Isolated`, fresh at its first use), `reset` (a module-level function) called in it as
+    each use begins, so a use reads it as a fresh process would. A process a forked child would inherit is
+    its parent's: each process starts its own. A use that raises, or whose `reset` raises, ends the process
+    and drops it, so the next starts one fresh; the kept ones end as the interpreter exits. For callers whose
+    calls `reset` returns to a fresh process's state (a tier 2 twin of a type transformers ships,
+    `dew.interop.verify`); one that needs a process none ran in before (`dew.communicators`) takes an
+    `Isolated` of its own."""
+    key = (name, os.getpid())
+    process = _REUSED.get(key)
+    if process is None:
+        process = _REUSED[key] = Isolated()
+    try:
+        process.call(reset)
+        yield process
+    except BaseException:
+        del _REUSED[key]
+        process.__exit__(RuntimeError, None, None)
+        raise
+
+
+@atexit.register
+def _ended() -> None:
+    """End every process `reused` kept that this process started."""
+    for (_, started), process in list(_REUSED.items()):
+        if started == os.getpid():
+            process.__exit__(None, None, None)
+    _REUSED.clear()
 
 
 def prepared_script() -> dict:
