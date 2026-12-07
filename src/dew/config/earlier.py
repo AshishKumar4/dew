@@ -5,12 +5,16 @@ gained since keeps for runs that predate it (`_earlier_default`)."""
 import dataclasses
 import sys
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from dew import _records, registry
 from dew._records import JSON, earlier_fields
 from dew.data import records
 from dew.nn.numerics import Numerics, numerics_of
 from dew.registry import from_record, models, objectives
+
+if TYPE_CHECKING:
+    from dew.interop.pretrained import Pretrained
 
 type _Fields = dict[str, _records.JSON]
 
@@ -981,14 +985,12 @@ class _LoopChange:
     message_rank: int | None = None
     message_additive: bool | None = None
 
-    def applied(self, start, passes, key):
+    def applied(self, start: "Pretrained", passes, key):
         """`start` (a loaded `Pretrained`) with its loop changed as the earlier run changed it, run at the
         count it held and handed on (`passes`, a `PassPolicy`): a looped checkpoint's own block, or
         `layers`, which gives a decoder with no loop one; its θ a row a later pass where it asked one
         (`theta_per_pass`), for its largest count, each row the checkpoint's one θ; its messages the
         checkpoint's own with what it stated in their place."""
-        from typing import cast
-
         from flax import linen as nn
 
         from dew.config import _theta_rows
@@ -1031,7 +1033,7 @@ class _LoopChange:
             start = dataclasses.replace(start, variables=_theta_rows(start.variables, theta_passes))
         # The changed decoder under its wrappers applied anew, an adapter reading the decoder its loop now
         # runs, and bound again to it, as the current route does (`DecoderRunConfig.looped`; row 15795).
-        wrapped = rewrapped(cast(nn.Module, start.model), changed)
+        wrapped = rewrapped(start.model, changed)
         looped = start.with_model(wrapped, key=key)
         return looped if start.adapter is None else looped.bound(wrapped, looped.variables)
 
