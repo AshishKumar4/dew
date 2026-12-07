@@ -11,24 +11,70 @@ and not the declarations' (`dew._code`)."""
 from __future__ import annotations
 
 import dataclasses
+import json
 from collections.abc import Callable, Hashable
+from typing import TYPE_CHECKING
 
 from jax.extend.core import create_call_primitive
 
+if TYPE_CHECKING:
+    from dew.nn.derivatives import Statement
 
-@dataclasses.dataclass(frozen=True)
+
+@dataclasses.dataclass(frozen=True, eq=False)
 class Protected:
     """A span the algebra pass keeps as it is: an error-free transform's (`dew.nn.precision`), whose
     residual a reassociation would cancel; or, where it names what it `computes`, one operation of Dew's
     in at least float32 and rounded once to its operand's dtype (`dew.nn.precision.logistic_value`, Dew's
     one logistic, `dew.nn.activations.logistic`), which the algebra's normal form reads as that operation
-    (`dew.algebra.normal_form`), its arithmetic Dew's wherever it is fused. Such a span bound with a
+    (`dew.algebra.normal_form`), its arithmetic Dew's wherever it is fused. Every protected span bound with a
     derivative of its own is `declared` with that derivative's statement (`dew.nn.derivatives.bound_kind`,
-    set there alone), so a reader that takes the span for its operation takes its derivative for the
-    operation's only where the statement is the one Dew's own binding of it states (`dew.algebra.recognize`:
-    `dew.nn.activations.LOGISTIC`)."""
+    set there alone), so a reader of the span reaches its meaning (a typed replay's widening); a reader that
+    takes one naming what it computes for its operation takes its derivative for the operation's only where
+    the statement is the one Dew's own binding of it states (`dew.algebra.recognize`:
+    `dew.nn.activations.LOGISTIC`). A declared span states its call's static arguments too (`statics`, each
+    position and value, `dew.nn.derivatives.bound_span`), so a reader tracing the statement's meaning places
+    them as the binder does. The kind is compared and hashed by what it computes and its statement (`key`),
+    its statement by its own equality where it hashes, as a frozen statement does (the recognizer's
+    logistic, `dew.algebra.recognize`, whatever numerics its call states), else as its identity states it;
+    never by its statics, a call's own (its span's function holds them), nor by a hash a statement's
+    callable lacks."""
     computes: Callable | None = None
-    declared: Hashable | None = None
+    declared: Statement | None = None
+    statics: tuple[tuple[int, object], ...] = ()
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, Protected) and self.key() == other.key()
+
+    def __hash__(self) -> int:
+        return hash(self.key())
+
+    def key(self) -> tuple:
+        """What the kind is compared and hashed by: what it `computes` and its statement as `_keyed` holds it,
+        read once a kind at its first comparison."""
+        if self.declared is None:
+            return (self.computes,)
+        held = self.__dict__.get("keyed")
+        if held is None:
+            held = (self.computes, _keyed(self.declared))
+            object.__setattr__(self, "keyed", held)
+        return held
+
+
+def _keyed(value) -> Hashable:
+    """`value` as a protected kind's key holds it: itself where it hashes, compared by its own equality; else
+    its identity's statement (`dew._stated.stated`), read only then, so binding a kind (at its module's
+    import) states nothing; else an object equal to no other, never to another value's."""
+    try:
+        hash(value)
+    except TypeError:
+        from dew._stated import Unestablished, stated  # read at a comparison: it reaches the kernels
+
+        try:
+            return json.dumps(stated(value, "a protected span's declaration"), sort_keys=True)
+        except Unestablished:
+            return object()
+    return value
 
 
 def stated_operation(equation) -> Callable | None:

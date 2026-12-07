@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import collections
 import contextvars
+import copy
 import dataclasses
 import functools
 import inspect
@@ -326,15 +327,39 @@ def bound_kind(statement: Statement, realization: Realization) -> Kind:
 
 def _tangent_kind(statement: Statement, realization: Realization) -> TangentKind:
     """`bound_kind` of a meaning's or a derived tangent's arm: its realization's kind, else `Protected`, a
-    tangent's span (`TangentKind`), refused (`ValueError`) where it is another; a protected one that states
-    its operation declared with `statement`."""
+    tangent's span (`TangentKind`), refused (`ValueError`) where it is another; a protected one declared with
+    `statement`, so a reader of the span reaches its meaning (the logistic's recognition, a typed replay's
+    widening)."""
     kind = realization.kind or Protected()
     if not isinstance(kind, (Protected, KernelGlue, Algebra)):
         raise ValueError(f"{statement.contract}: a meaning's or a derived tangent's value is a tangent's "
                          f"span, not {kind}")
-    if isinstance(kind, Protected) and kind.computes is not None:
+    if isinstance(kind, Protected):
         return dataclasses.replace(kind, declared=statement)
     return kind
+
+
+def _called(kind: Protected, statics: tuple[tuple[int, object], ...], plain: bool) -> Protected:
+    """A declared protected `kind` as one call of it binds it: its call's `statics` beside its statement,
+    held as a copy of their own (a list the caller mutates past the trace changes neither them nor the
+    kind's key, `Protected.key`), where a reader rebuilds the call from the span's arrays and those statics
+    alone (`plain`: each other positional argument one array, no keyword); undeclared where it does not, or
+    where no statement holds the statics (a value of the enclosing trace among them), no statement standing
+    without what its call passed. The span traced as before either way."""
+    from dew._stated import Unestablished, stated
+
+    undeclared = dataclasses.replace(kind, declared=None, statics=())
+    if not plain:
+        return undeclared
+    if not statics:
+        return kind
+    try:
+        stated(statics, "a protected span's statics")
+        held = copy.deepcopy(statics)
+    except (Unestablished, TypeError, copy.Error) as unheld:
+        _log.debug("a protected span's statics no statement holds: its statement left out: %s", unheld)
+        return undeclared
+    return dataclasses.replace(kind, statics=held)
 
 
 def bind(statement: Statement, realization: Realization) -> Callable:
@@ -543,6 +568,7 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
         if not places:
             return function(*args, **kwargs)
         held = [leaves[index] for index in places]
+        statics = tuple((position, arg) for position, arg in enumerate(bound.args) if position in fixed)
         # The span closes over its constants and their places alone, each a value an identity states
         # (`_span_key`), never the call's arrays (row 11003: a closure over the bound arguments, no
         # statement holding it, traced every error-free transform afresh).
@@ -550,8 +576,13 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
             _bound_span, function, structure, places,
             tuple(None if index in places else leaf for index, leaf in enumerate(leaves)),
             tuple(leaf.perturbed if isinstance(leaf, CustomVJPPrimal) else None for leaf in held),
-            tuple((position, arg) for position, arg in enumerate(bound.args) if position in fixed),
-            len(bound.args))
+            statics, len(bound.args))
+        # A declared protected span states its call's statics beside its statement, so a reader tracing the
+        # statement's meaning places them as the binder does (`Protected.statics`).
+        if isinstance(kind, Protected) and kind.declared is not None:
+            plain = not bound.kwargs and len(leaves) == len(places) == len(operands) and all(
+                leaf is operand for leaf, operand in zip(leaves, operands, strict=True))
+            return marked(_called(kind, statics, plain), span, saving=saving)(*map(_array, held))
         return marked(kind, span, saving=saving)(*map(_array, held))
     return call
 
