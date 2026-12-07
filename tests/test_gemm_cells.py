@@ -91,11 +91,11 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
 
 
 def test_a_gh200s_products_run_cublas_where_a_receipt_timed_the_template_behind_it():
-    """The GH200 products a receipt timed slower on the template than on XLA's dot at 12,288 tokens
-    (`grouped_cells.GH200_CELLS`): each runs XLA's dot, its receipt's own cell, its matrix over its 12,288
+    """The GH200 products a receipt timed slower on the template than on XLA's dot
+    (`grouped_cells.GH200_CELLS`): each runs XLA's dot, its receipt's own cell, its matrix over its timed
     rows, a forward among them. The input gradients' kind is held (`HELD_KINDS`, row 15799), so the same
     products at rows no receipt timed keep the template, the forward's kind XLA's as before; a product
-    M-EM-36 timed the template ahead at 24,576 tokens (`FOUR_B_CELLS`) still the template's."""
+    M-EM-36 timed the template ahead at its own rows (`FOUR_B_CELLS`) still the template's."""
     gradient, forward = grouped_cells.Made.INPUT_GRADIENT, grouped_cells.Made.FORWARD
     for made, matrix in ((gradient, (2560, 9216)), (gradient, (9216, 2560)), (gradient, (2560, 8192)),
                          (gradient, (2560, 4096)), (gradient, (4096, 2560)), (gradient, (2560, 10240)),

@@ -599,9 +599,9 @@ matrix) to its winner's route and the receipt, each a cell where its winner is n
 (`grouped_matmul.DECLARED`)."""
 
 GH200_CELLS_EVIDENCE = ("a GH200 receipt timing the template against XLA's dot, its cuBLAS autotuned in the "
-                        "same session, at 12,288 tokens: XLA's dot faster")
+                        "same session, at the cell's rows: XLA's dot faster")
 GH200_CELLS_ROWS = 12288
-"""The tokens the GH200 receipt timed its products at (`GH200_CELLS`), no other count: each product a cell
+"""The rows the GH200 receipt timed its products at (`GH200_CELLS`), no other count: each product a cell
 over these rows alone."""
 GH200_CELLS: tuple[tuple[Made, tuple[int, int]], ...] = (
     (Made.INPUT_GRADIENT, (2560, 9216)),
