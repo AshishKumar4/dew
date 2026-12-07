@@ -224,8 +224,8 @@ def compensated_columns(pairs, running) -> None:
     (a chunk's rows taken a block at a time, the sum's order its rows' own), a column a thread in its own
     registers, its loads and stores its own words (no two of a warp's in one bank), and the warpgroup met
     once when done. The terms staged, and the threads met, before: a Pallas store a row at a time met the
-    warpgroup at each, 44% of a running prefix's warp time an emulated GH200's (M-JS-145e). Additions alone,
-    so no multiply contracts into them."""
+    warpgroup at each, much of a running prefix's warp time an emulated GH200's. Additions alone, so no
+    multiply contracts into them."""
     plgpu.inline_mgpu(arg_types=(plgpu.RefType(),) * 2, return_type=())(
         lambda ctx, *refs: _compensated_columns(*refs))(pairs, running)
 
@@ -408,8 +408,8 @@ def _interpreted(decays, writes, carried, reverse: bool, exclusive: bool):
 
 def _fused(x, y, z):
     """`x y + z` rounded once (`math.fma`, the hardware's FFMA): the scan's every join and apply, where a
-    multiply rounded apart from its add issued two instructions (an A100's selective backward 30.2 FMULs and
-    14.4 FADDs a token and state against mamba_ssm's 13.5 and 1.6, its FFMAs 3.8 to their 8.3; M-JS-241)."""
+    multiply rounded apart from its add issued two instructions (an A100's selective backward's multiplies
+    and adds apart outnumbering mamba_ssm's, its fused ones fewer)."""
     return mlir_math.fma(x, y, z)
 
 
