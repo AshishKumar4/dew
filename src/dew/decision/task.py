@@ -1853,8 +1853,7 @@ def _confident_logits(model: DecisionModel, variables: Variables, inputs: Decisi
     def sure(logits: jax.Array) -> jax.Array:
         rows = confidence_exit.sure_rows(logits, inputs, temperatures)
         return rows if repeats is None else rows | repeats[:, None]
-    stop = model.row_stop(variables, inputs, sure, after=confidence_exit.after)
-    return model.stopped_logits(variables, inputs, stop, media=media)
+    return model.stopped_logits(variables, inputs, sure, after=confidence_exit.after, media=media)
 
 
 class _Passes(NamedTuple):

@@ -20,7 +20,18 @@ from PIL import Image
 from reference_error import as_given, assert_as_exact, dew_path
 from test_decision_packing import LABELS, PACKED, SEVERITY, SPECIALS, TEAM, TOKENIZER, URGENT
 
-from dew.decision import Calibration, Choice, ConfidenceExit, Decide, DecisionObjective, Temperatures
+from dew.batch import unboxed
+from dew.decision import (
+    Calibration,
+    Choice,
+    ConfidenceExit,
+    Decide,
+    DecisionObjective,
+    Schema,
+    State,
+    Temperatures,
+    Text,
+)
 from dew.decision.head import JointSchemaHead, LabelReadout
 from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import Encoded, SegmentLayout
@@ -30,6 +41,7 @@ from dew.interop.hf_decoders import translate_config
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.looping import RowStop
+from dew.nn.cross_attention import CrossAttention
 from dew.nn.protocols import EXIT_PASSES, EXITS
 
 FIXTURES = Path(__file__).with_name("fixtures") / "hf"
@@ -64,9 +76,16 @@ ARMS = {
     "joint": (SegmentLayout.joint_row(max_len=1536), CausalTransformer,
               lambda: JointSchemaHead(32, width=32, routing_layers=1, layers=1, heads=2, feedforward=64)),
     "driven": (PACKED, _Damped, lambda: LabelReadout(32, LABELS.ids(TOKENIZER, 3))),
+    "context": (SegmentLayout.joint_row(max_len=1536, segments=(Text("STATE:\n"), State(),
+                                                               Schema(stream="context"), Text("\n"))),
+                functools.partial(CausalTransformer, cross_attention=CrossAttention((0, 1), 1536)),
+                lambda: JointSchemaHead(32, width=32, routing_layers=1, layers=1, heads=2, feedforward=64)),
 }
 """A request's every question in one row, each read under its labels at its own cue; a joint schema head,
-which pools each question's span; and the labels over a loop that drives its own passes."""
+which pools each question's span; the labels over a loop that drives its own passes, each judged by check 1;
+and a joint schema read as its row's context, in a pass of the backbone's own its cross-attention reads, the
+head pooling each question's span from that pass, which a server answers
+(`test_a_served_confidence_exit_answers_a_joint_schema_read_as_its_context`)."""
 
 
 def _objective(arm: str, dtype) -> DecisionObjective:
@@ -144,7 +163,7 @@ def _candidates(least: np.ndarray) -> list[float]:
 
 
 @attending("xla")
-@pytest.mark.parametrize("arm", list(ARMS))
+@pytest.mark.parametrize("arm", ["labels", "joint", "driven"])
 def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its_last_where_not(arm):
     """Scoring under a confidence exit answers each row as the loop's first pass does where every answer of
     that pass is at least the threshold sure, and as its last pass does where not: its logits on par with
@@ -247,6 +266,26 @@ def test_a_served_confidence_exit_reads_each_request_at_one_pass_and_the_unsure_
     metrics = server.metrics()
     later = sum(value for name, value in metrics.items() if "/loop_width/" in name)
     assert later == (STEPS - 1) * sum(value for name, value in metrics.items() if name.endswith("/passes"))
+
+
+@attending("xla")
+def test_a_served_confidence_exit_answers_a_joint_schema_read_as_its_context():
+    """A server under a confidence exit over a looped backbone whose joint rows read their schemas as their
+    contexts (`Schema(stream="context")`), its head pooling each question's span from the context's pass,
+    warms and answers each request: at its first pass under a threshold every answer meets, at its last
+    under one none does (row 15822: the stop was bound before the context's pass, which its head pools the
+    spans from, and refused, the server's warm-up raising)."""
+    # Its weights as they enter Dew (`dew.batch.unboxed`), as a server holds them.
+    looped, _ = _tasks("context", unboxed(_variables("context", 0)))
+    bodies = [{"state": state, "questions": {name: question.wire() for name, question in questions.items()}}
+              for state, questions in _requests(4)]
+    for threshold, passes in ((1e-6, 1), (1.0, STEPS)):
+        server = ScoringServer(*looped.scoring(confidence_exit=ConfidenceExit(threshold)))
+        futures = [server.submit(body) for body in bodies]
+        server.run()
+        responses: list[dict] = [future.result() for future in futures]
+        assert all({answer["exit_pass"] for answer in response["answers"].values()} == {passes}
+                   for response in responses)
 
 
 def _sharing(kind, **loop) -> CausalTransformer:
