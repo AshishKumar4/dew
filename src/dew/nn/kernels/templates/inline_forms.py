@@ -9,7 +9,9 @@ registers read where they lie, no instruction; and an fp32 register tile rounded
 an instruction (`satfinite_bf16`: PTX's `cvt.rn.satfinite.bf16x2.f32`)."""
 
 
+import dataclasses
 import functools
+from collections.abc import Callable
 
 import numpy as np
 from jax import numpy as jnp
@@ -22,6 +24,25 @@ from jaxlib.mlir.dialects import llvm as mgpu_llvm
 from dew.algebra import bits
 
 
+@dataclasses.dataclass(frozen=True)
+class RegisterForm:
+    """An inline body of this module's (`plgpu.inline_mgpu`'s): `body(ctx, *tiles)` on its operands' registers
+    alone, each lane's own in and out, no barrier, wait or memory access, which a reader of a kernel's
+    synchronization (the ring protocol's checker) skips by its type. `inline_work.body_work` holds a body's
+    count while its form lives (row 12991), so a body every call shares has one form every call shares (a
+    module's, a cached body's)."""
+
+    body: Callable
+
+    def __call__(self, ctx, *tiles):
+        return self.body(ctx, *tiles)
+
+
+def _inlined(form: RegisterForm, arg_types: tuple, return_type: tuple) -> Callable:
+    """`form` inlined over operands of `arg_types` (`plgpu.inline_mgpu`)."""
+    return plgpu.inline_mgpu(arg_types=arg_types, return_type=return_type)(form)
+
+
 def registers(form: bits.BitForm, words, layout) -> tuple:
     """Each output register of `form` over `words` (uint32, a register tile in `layout`), as `form.traced`
     gives them, each a uint32 tile in `layout`: one PTX block a word computing every register
@@ -32,7 +53,7 @@ def registers(form: bits.BitForm, words, layout) -> tuple:
     def decoded(ctx, words):
         return _asm((words,), form.ptx_registers(), len(form.outputs))
 
-    return plgpu.inline_mgpu(arg_types=(layout,), return_type=(typed,) * len(form.outputs))(decoded)(words)
+    return _inlined(RegisterForm(decoded), (layout,), (typed,) * len(form.outputs))(words)
 
 
 def quotients(numerator, denominator, layout):
@@ -51,7 +72,7 @@ def quotients(numerator, denominator, layout):
         del ctx
         return _asm(tiles, f"div.rn.f32 $0, $1, {divisor};", 1, kind="f")
 
-    inlined = plgpu.inline_mgpu(arg_types=(layout,) * len(operands), return_type=(typed,))(divided)
+    inlined = _inlined(RegisterForm(divided), (layout,) * len(operands), (typed,))
     return inlined(*operands)[0]
 
 
@@ -80,7 +101,7 @@ def paired(codes, layout):
             out[index] = mgpu_vector.from_elements(byte, [mgpu_arith.trunci(i8, both)])
         return (mgpu_fragments.FragmentedArray(_registers=out, _layout=packed.to_mgpu(), _is_signed=False),)
 
-    return plgpu.inline_mgpu(arg_types=(layout,), return_type=(typed,))(pairs)(codes)[0]
+    return _inlined(RegisterForm(pairs), (layout,), (typed,))(codes)[0]
 
 
 def split_groups(tile, group: int, layout) -> tuple:
@@ -97,13 +118,13 @@ def split_groups(tile, group: int, layout) -> tuple:
                          f"{group}-column runs")
     typed = plgpu.ShapeDtypeStruct((rows, columns // 2), jnp.dtype(tile.dtype), layout=layout)
     split = _split_runs(group // atom)
-    return tuple(plgpu.inline_mgpu(arg_types=(layout,), return_type=(typed, typed))(split)(tile))
+    return tuple(_inlined(split, (layout,), (typed, typed))(tile))
 
 
 @functools.cache
-def _split_runs(per: int):
+def _split_runs(per: int) -> RegisterForm:
     """The inline body splitting a tile's registers into its runs of `per` of its layout's column tiles
-    (`split_groups`), one body a `per`: `inline_work.body_work` holds a body's count by the body, so equal
+    (`split_groups`), one form a `per`: `inline_work.body_work` holds a body's count by its form, so equal
     calls reuse it (row 12991)."""
 
     def split(ctx, tile):
@@ -113,7 +134,7 @@ def _split_runs(per: int):
                                                     _layout=tile.layout, _is_signed=tile.is_signed)
                      for half in (0, 1))
 
-    return split
+    return RegisterForm(split)
 
 
 def satfinite_bf16(value, layout):
@@ -124,12 +145,11 @@ def satfinite_bf16(value, layout):
     to two clamps an element (`max.NaN`, `min.NaN`) before the pair's conversion: 272 of Kimi delta
     attention's intra walk's 1552 issues a step, its staged parts' (`product.bf16_parts`, M-JS-272)."""
     typed = plgpu.ShapeDtypeStruct(value.shape, jnp.dtype(jnp.bfloat16), layout=layout)
-    return plgpu.inline_mgpu(arg_types=(layout,), return_type=(typed,))(_satfinite_bf16)(value)[0]
+    return _inlined(_SATFINITE_BF16, (layout,), (typed,))(value)[0]
 
 
 def _satfinite_bf16(ctx, tile):
-    """`satfinite_bf16`'s inline body, one for every call: `inline_work.body_work` holds a body's count by the
-    body, so equal calls reuse it (row 12991)."""
+    """`satfinite_bf16`'s inline body (`_SATFINITE_BF16`)."""
     del ctx
     i32 = mgpu_ir.IntegerType.get_signless(32)
     out = np.empty_like(tile.registers)
@@ -148,6 +168,10 @@ def _satfinite_bf16(ctx, tile):
         packed = mgpu_vector.from_elements(mgpu_ir.VectorType.get([count // 2], i32), words)
         out[index] = mgpu_vector.bitcast(mgpu_ir.VectorType.get([count], mgpu_ir.BF16Type.get()), packed)
     return (mgpu_fragments.FragmentedArray(_registers=out, _layout=tile.layout, _is_signed=None),)
+
+
+_SATFINITE_BF16 = RegisterForm(_satfinite_bf16)
+"""`satfinite_bf16`'s inline form, one for every call (`RegisterForm`)."""
 
 
 def halved(layout):
