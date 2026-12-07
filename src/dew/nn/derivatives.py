@@ -286,12 +286,16 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
 
         pulled = widening.narrowed(lambda arrived, *moving: widening.wide_pullback(typed, moving, arrived))(
             arrived, *moving)
+        placed = realization.placed
+        if placed and len(placed) != count - first:
+            raise ValueError(f"a launch's placements state {len(placed)} parameter leaves, its last operand "
+                             f"has {count - first}")
         inputs, gradients = [], []
         for index, each in zip(live, pulled, strict=True):
             if index < first:
                 inputs.append(each)
             else:
-                gradients.append(_placed_gradient(realization.placed, count - first, index - first, each))
+                gradients.append(_placed_gradient(placed[index - first] if placed else None, each))
         inputs, formed = with_gradients_formed(tuple(inputs), tuple(gradients))
         return (*inputs, *formed)
 
@@ -312,18 +316,12 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
         unread=realization.unread, wide_orders=True))
 
 
-def _placed_gradient(placed: tuple, parameters: int, position: int, gradient: jax.Array) -> jax.Array:
-    """A launch's formed gradient of the parameter leaf at `position` among the `parameters` leaves of its
-    last operand, constrained to that leaf's placement in `placed` (`Realization.placed`: None, or an empty
-    `placed`, leaves it as formed), before the gradients' formation ties it: a gradient formed unconstrained
-    is summed whole, its slice to the parameter's placement past the tie, which no partitioner joins into
-    one reduce-scatter (row 15877)."""
-    if not placed:
-        return gradient
-    if len(placed) != parameters:
-        raise ValueError(f"a launch's placements state {len(placed)} parameter leaves, its last operand has "
-                         f"{parameters}")
-    if (spec := placed[position]) is None:
+def _placed_gradient(spec: jax.sharding.PartitionSpec | None, gradient: jax.Array) -> jax.Array:
+    """A launch's formed gradient of a parameter leaf, constrained to that leaf's placement `spec`
+    (`Realization.placed`'s; None leaves it as formed), before the gradients' formation ties it: a gradient
+    formed unconstrained is summed whole, its slice to the parameter's placement past the tie, which no
+    partitioner joins into one reduce-scatter (row 15877)."""
+    if spec is None:
         return gradient
     from dew.nn import sharding  # it imports this module
 

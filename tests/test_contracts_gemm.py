@@ -1711,6 +1711,11 @@ def test_a_launchs_placed_parameter_gradient_is_reduce_scattered():
     assert "reduce-scatter" in found and "all-reduce" not in found, found
     with pytest.raises(ValueError):
         compiled((PartitionSpec("data"), None))
+    # Refused with the parameter held still too: the input's cotangent alone is formed.
+    launched = bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=product),
+                    Realization(product, launch=True, placed=(PartitionSpec("data"), None)))
+    with pytest.raises(ValueError):
+        jax.grad(lambda x: launched(x, jnp.ones((16, 4))).sum())(jnp.ones((8, 16)))
 
 
 @pytest.mark.mesh(devices=2)
