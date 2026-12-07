@@ -903,7 +903,7 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     `forward` and `backward` as written (row 8656: the turned rule's crossing form). With `wide_orders` (a
     launch the binder binds, `dew.nn.derivatives._launched`, its cotangents live), the pullback whose tangent
     a higher order takes sums its routes as the launch's first order does, wide where routes meet and typed
-    elsewhere (`programs.wide_pullback`, row 13588)."""
+    elsewhere (`widening.wide_pullback`, row 13588)."""
     import jax
     import jax.numpy as jnp
     from jax.custom_derivatives import SymbolicZero, zero_from_primal
@@ -982,10 +982,10 @@ def _portable_pullback(portable: Callable, operands, cotangent, live: tuple[int,
     (as the reverse pass's `backward` takes them), every operand's where None; an output no reverse pass
     reached (None, with `zero_cotangents`) pulled back as zeros of its type (`_unreached_zeros`). `wide` (a
     bound launch's `wide_orders`, its cotangents live) sums its routes as the launch's first order does
-    (`programs.wide_pullback`), JAX's own VJP else."""
+    (`widening.wide_pullback`), JAX's own VJP else."""
     import jax
 
-    from dew.nn import programs
+    from dew.nn import programs, widening
 
     if not wide or live is None:
         outputs, pull = jax.vjp(portable, *operands)
@@ -998,7 +998,7 @@ def _portable_pullback(portable: Callable, operands, cotangent, live: tuple[int,
         return jax.tree.leaves(portable(*fill(values)))
 
     arrived = _unreached_zeros(cotangent, portable(*operands)) if zero_cotangents else cotangent
-    return tuple(programs.wide_pullback(typed, moving, jax.tree.leaves(arrived)))
+    return tuple(widening.wide_pullback(typed, moving, jax.tree.leaves(arrived)))
 
 
 def _unreached_zeros(cotangent, outputs):

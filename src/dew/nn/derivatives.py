@@ -47,7 +47,7 @@ from jax.extend import core as jax_core
 
 from dew import _cache
 from dew._facts import Held
-from dew.nn import programs
+from dew.nn import programs, widening
 from dew.nn.derivative_kinds import (
     Algebra,
     KernelGlue,
@@ -254,11 +254,11 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     (`with_cotangent_arrived`) and returns the inputs' cotangents only with the parameters' gradients formed
     (`with_gradients_formed`), each formed only where a reverse pass differentiates it (`live_cotangents`: a
     frozen operand's never is). Its forward saves nothing; its backward recomputes the meaning as typed and
-    pulls back with its routes' sums wide (`programs.wide_pullback`): every coefficient the forward's, each
+    pulls back with its routes' sums wide (`widening.wide_pullback`): every coefficient the forward's, each
     sum of routes (a row gathered twice, a value two products read) taken in float32 over routes no rounding
     reached and rounded once, as a kernel's pullback sums them (row 12396: the routes' 256 and -255.5 each
     rounded first summed 0, not 0.5), the work no sum reads typed, each product reading the narrow values
-    its wide operands upcast (`programs.narrowed`: bf16 inputs summed in float32), under any jit: Dew's
+    its wide operands upcast (`widening.narrowed`: bf16 inputs summed in float32), under any jit: Dew's
     launches' reverse precision policy (row 15786). Forward mode and the orders above the first are
     `meaning`'s as typed. A launch stating its own pullback (`Realization.pulled`, a kernel's: gemm's
     templates) takes it in that backward's place, with its forward's saved values: its arrival, its
@@ -279,7 +279,7 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
             # `meaning` of the live leaves, the others held as they are: its outputs' leaves.
             return jax.tree.leaves(meaning(*fill(values)))
 
-        pulled = programs.narrowed(lambda arrived, *moving: programs.wide_pullback(typed, moving, arrived))(
+        pulled = widening.narrowed(lambda arrived, *moving: widening.wide_pullback(typed, moving, arrived))(
             arrived, *moving)
         inputs, formed = with_gradients_formed(
             tuple(each for index, each in zip(live, pulled, strict=True) if index < first),
