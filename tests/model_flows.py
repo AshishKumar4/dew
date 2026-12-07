@@ -1,7 +1,7 @@
 """The GPU tier's model flows (row 5461): each model family that takes a
 distinct default route on a GPU, built at widths its native kernels take, its training step's loss and
 gradients and its decode loop's logits on par with the reference path's (check 1), both against float64
-truths its run computes on the GPU's FP64 units (bible §8), every program from its prepare.
+truths its run computes on the GPU's FP64 units (testing.md, GPU landing), every program from its prepare.
 
 A flow's prepare (`DEW_TIER_PREPARE`, on the node's CPU, no GPU drawn) compiles its arms' programs for the
 GPU the node's serialized topology names (`dew.training.ahead.compile_programs`) and its float64 truths'

@@ -1047,7 +1047,7 @@ def test_the_forward_on_tcgen05s_chunks_holds_check_1_interpreted(call, training
     not hold; each product into its scoped tensor memory, the logits read back into registers, the weights
     staged into the issuer's tile for the values' product; the forward's sums carried in registers, the
     training forward's split sums kept in tensor memory across its walk), under the interpreter, which models
-    tensor memory, at width 256 too the 4B call's one training launch over every value column: on par with
+    tensor memory, at width 256 too a training call's one launch over every value column: on par with
     the reference (check 1)."""
     consumers = 3 if training == template.Kept.NONE else 2
     tiles = attention_mosaic.Tiles(64, 64, 2, consumers, family="tcgen05.chunks")

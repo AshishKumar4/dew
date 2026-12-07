@@ -6,7 +6,7 @@ REDRAW = 4
 """A site's draws reach (1 + REDRAW) times its declared seeds at most (`staged_units`), its last look."""
 
 FLOOR = 64
-"""The fewest seeds check 1 stops at before a site's declared ones, where it declares more (BIBLE §7): a site
+"""The fewest seeds check 1 stops at before a site's declared ones, where it declares more: a site
 of more than FLOOR declared seeds is first judged at FLOOR, and one of FLOOR or fewer at its declared seeds
 and then at all its seeds, check 1's two stages as they were. Stopping at 32 missed sparse large faults (Dew
 ten times off on a tenth of the draws) the declared seeds caught, on sites declaring 128 and 512, and a look

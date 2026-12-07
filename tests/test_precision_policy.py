@@ -1714,7 +1714,7 @@ def test_a_kernels_logistic_slope_is_the_declared_tangents_past_its_value_roundi
     backward) is the declared tangent's (`activations.logistic`'s, as JAX differentiates it), bit for bit,
     under either numerics: the fast forms' `s (1 - s)`, JAX's own, and under the accurate forms `s(x) s(-x)`,
     a number past zero at an fp32 gate of 17, where `s(x)` rounds to one and `s (1 - s)` makes the slope zero
-    (the extreme range the accurate option holds, BIBLE §6); silu's is `s + g slope`, the product rule over
+    (the extreme range the accurate option holds); silu's is `s + g slope`, the product rule over
     it. Their values against float64 are the logistic's contract's (`test_silu_holds_every_order`)."""
     from dew.nn.activations import logistic
     from dew.nn.precision import activation_and_slope, logistic_value

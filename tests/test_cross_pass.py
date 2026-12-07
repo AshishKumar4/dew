@@ -497,33 +497,24 @@ def products(closed) -> list:
     return [eqn for eqn in equations(closed) if eqn.primitive.name == "dot_general"]
 
 
-def qwix_owned(provider: str, rules: Sequence[dict], spec: CrossPass = MESSAGES) -> tuple:
-    """The gradients of a two-pass decoder passing messages by `spec`, quantized by a direct Qwix provider of
-    `rules` (`QtProvider`'s or `OdmlQatProvider`'s), its gates off zero (`gated`), each beside the same
-    model's run as a watched merge runs (captured, `capture_intermediates`) and the unquantized model's:
-    `(owned, watched, plain)` leaves, and the rules no op matched (`get_unused_rules`)."""
+def qwix_unused(rules: Sequence[dict], spec: CrossPass = MESSAGES) -> list:
+    """The rules no op matched (`get_unused_rules`) where a two-pass decoder passing messages by `spec`,
+    quantized by Qwix's QAT provider of `rules` (`QtProvider`), its gates off zero (`gated`), takes its
+    gradient."""
     qwix = pytest.importorskip("qwix")
 
     model = decoder("attention", steps=2, messages=spec)
     ids = jnp.asarray(np.random.default_rng(11716).integers(0, VOCAB, (2, 12)), jnp.int32)
-    made = {"qt": qwix.QtProvider, "odml": qwix.OdmlQatProvider}[provider]
-    # A QAT provider's jit off where Qwix finds a weight by its value; ODML's activation check off, Dew's ops
-    # being more than its converter's (the provider's own refusal of an op it does not convert).
-    options = {"disable_jit": True} if provider == "qt" else {"strict": False}
-    made = made([qwix.QtRule(**rule) for rule in rules], **options)
+    # Its jit off, where Qwix finds a weight by its value.
+    made = qwix.QtProvider([qwix.QtRule(**rule) for rule in rules], disable_jit=True)
     quantized = qwix.quantize_model(model, made)
     variables = gated(quantized.init(jax.random.key(0), ids), 11716)
 
-    def gradients(applied, **watched):
-        def loss(params):
-            out = applied({**variables, "params": params}, ids, **watched)
-            logits = out[0] if watched else out
-            return jnp.sum(jnp.square(logits.astype(jnp.float32)))
-        return [np.asarray(leaf) for leaf in jax.tree.leaves(jax.grad(loss)(variables["params"]))]
+    def loss(params):
+        return jnp.sum(jnp.square(quantized.apply({**variables, "params": params}, ids).astype(jnp.float32)))
 
-    leaves = (gradients(quantized.apply), gradients(quantized.apply, capture_intermediates=True,
-                                                    mutable=["intermediates"]), gradients(model.apply))
-    return leaves, made.get_unused_rules()
+    jax.grad(loss)(variables["params"])
+    return made.get_unused_rules()
 
 
 def test_a_bf16_merge_contracts_in_bf16_under_the_runs_precision():
@@ -547,7 +538,7 @@ def test_a_rule_over_a_merges_own_path_owns_its_matmuls_and_not_its_depth_mixtur
     negative control of the merge-matmuls case, row 11805: its path owns no depth mixture)."""
     rules = [{"module_path": r".*cross_pass_[^/]+", "weight_qtype": jnp.int8, "act_qtype": jnp.int8,
               "op_names": (op,)} for op in ("dot_general", "einsum")]
-    _, unused = qwix_owned("qt", rules, dataclasses.replace(MESSAGES, additive=False))
+    unused = qwix_unused(rules, dataclasses.replace(MESSAGES, additive=False))
     assert [tuple(rule.op_names) for rule in unused] == [("einsum",)]
 
 

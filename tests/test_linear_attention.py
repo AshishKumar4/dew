@@ -35,11 +35,12 @@ from dew.nn.precision import l2norm
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "linear_attention"
 
-SHARDED_SEEDS = 128
+SHARDED_SEEDS = 8
 """The per-shard contract's declared draws (check 1, `sharded.assert_runs_per_shard`), sized by
-`seeds_for`: the fewest for which one device compared with itself resolves the factor. Run as map tasks of
-16 (`check1_shards`, whose counts the plan reads as literals): the interpreted step took over 180 s a case
-on CI's CPU, past its group's deadline."""
+`seeds_for`: the fewest for which one device compared with itself resolves the factor, 8 at each of its seven
+sites (DEW_CHECK1_QUALIFY on armada at 8ebff737a, where 128 were declared). Run as one map task of its 8
+(`check1_shards`, whose counts the plan reads as literals); at 128 the interpreted step took over 180 s a
+case on CI's CPU and ran as map tasks of 16."""
 
 
 @pytest.fixture(scope="module")
@@ -128,9 +129,10 @@ FORMS = {"chunked": (normalised_chunked, torch_chunked), "portable": (normalised
 math it runs where no kernel takes it (at the upstream's chunk of 64), and the recurrent rule."""
 
 
-PACKED_RULE_SEEDS = {(1, False): 32, (1, True): 128, (8, False): 16, (8, True): 128}
-"""Declared seeds for check 1, sized by `seeds_for` on armada, 2026-10-20: the separate documents'
-chunked rule against the float64 recurrence, for each decay width and strength."""
+PACKED_RULE_SEEDS = {(1, False): 8, (1, True): 8, (8, False): 8, (8, True): 8}
+"""Declared seeds for check 1, sized by `seeds_for` (DEW_CHECK1_QUALIFY on armada at 77138132fd: 8 at
+each, where 2026-10-20's sizing gave 32, 128, 16 and 128): the separate documents' chunked rule against
+the float64 recurrence, for each decay width and strength."""
 
 
 @pytest.mark.parametrize("strong", [False, True], ids=["drawn decay", "strong decay"])
@@ -342,7 +344,7 @@ def test_the_chunked_rule_holds_with_aligned_keys(form):
                     seeds=ALIGNED_SEEDS[form], truth_fn=truth)
 
 
-@pytest.mark.check1_shards(seeds=128, per_task=16)
+@pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("axis, split", [("data", 0), ("tensor", 2)])
 def test_the_decode_kernel_keeps_the_kernel_contract_on_a_mesh(axis, split):
@@ -390,7 +392,7 @@ RATED = kernel.Hooks(decay='scalar', rated=True, delta=False, skip=True)
 (`linear.KEY_STEP`) and Mamba-2's rated scan with its skip (`mamba2.SSD`)."""
 
 
-@pytest.mark.check1_shards(seeds=128, per_task=16)
+@pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("axis, split", [("data", 0), ("tensor", 2)])
 @pytest.mark.parametrize("form", ["a decay a key dimension", "a rated decay"])
@@ -583,7 +585,7 @@ def test_a_gated_delta_nets_decode_token_runs_the_step_at_fla_value_widths(value
         delta_decode_matrix.on_par(("sm90", "gated delta net", "step", "bfloat16"), layer)
 
 
-@pytest.mark.check1_shards(seeds=128, per_task=16)
+@pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("value_heads", [4, 2])
 def test_a_decode_token_over_a_tensor_mesh_runs_the_step_where_each_shards_heads_fit_it(value_heads):

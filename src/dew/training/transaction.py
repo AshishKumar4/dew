@@ -35,6 +35,7 @@ from dew.batch import EXAMPLE_ROWS, FROZEN, Batch, Variables, dicts, leaves_by_p
 from dew.data.dataset import rows_of
 from dew.gauss_newton import solves_equations
 from dew.held_updates import holds_back, input_taken, refuse_untold, update_applied
+from dew.newton_schulz import spread_on
 from dew.nn import in_backward
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, rolled, rolled_waiting
 from dew.nn.finite import all_finite, checked, zeroed_unless
@@ -1390,8 +1391,10 @@ class Transaction:
             # (`Objective.projected`), and the step stores them projected again.
             stored = self.objective.projected(current.variables["params"], updated=False)
             progress = None if self.bound is None else self.progress(current)
-            update, opt_state = optimizer_update(self.optimizer, native, current.opt_state, stored, qk=qk,
-                                                 statistics=statistics, progress=progress)
+            # Muon's spread over the links of the mesh the update lies on (`spread_on`).
+            with spread_on(self.placed):
+                update, opt_state = optimizer_update(self.optimizer, native, current.opt_state, stored,
+                                                     qk=qk, statistics=statistics, progress=progress)
             update = zeroed_unless(native_finite, update) if gated else update
             # The update moves the weights, and each post-step effect of this update (QK-Clip's
             # rescale, a bounded group's clamp) acts on them (`stepped`): on a gated step's only where it is
@@ -1815,9 +1818,8 @@ class Transaction:
         """Whether the window the step replays, its loss unscaled and its update taken whole, reads no
         gradient of a microbatch's own (`_pulled`): the commit replays the window's every microbatch, this
         one realized afresh, under the pooled loss's cotangent, so its forward's residuals live through no
-        backward and no replay (a decision step whose loss weighs its consistency term, 8 layers of a 4B
-        model at split 2: 28.4 GiB a step and 82 s to compile against 18.5 GiB and 43 s). A host step, one
-        that updates its runs in their backward or summarizes its cotangents takes its own."""
+        backward and no replay. A host step, one that updates its runs in their backward or summarizes its
+        cotangents takes its own."""
         return (not host and state.accumulation is not None and not self.shared and state.scale is None
                 and not holds_back(state.opt_state) and planned is None and probing is None)
 

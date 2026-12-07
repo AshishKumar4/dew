@@ -302,6 +302,25 @@ def overlapping(runs: list[list[str]]) -> int:
     return max(sum(began <= moment < ended for began, ended in spans) for moment, _ in spans)
 
 
+def test_plan_prices_actual_work_across_recuts_and_uses_a_measured_whole_file(ci, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    file = "tests/test_a.py"
+    a, b, c = (file + "::" + suffix for suffix in ("a", "b", "c"))
+    reading = SimpleNamespace(named=lambda _: [a, b, c])
+    groups = {"1/2": [a, b], "2/3": [b, a], "1/3": [a]}
+    monkeypatch.setattr(ci.run_keys, "members", lambda name, group, held: groups[group])
+    prefix = "3.12:0:"
+    exact = prefix + "=" + hashlib.sha256("\0".join((a,b)).encode()).hexdigest()
+    work = {"pytest_work": {exact: 463.85, prefix + a: 200, prefix + b: 190}, "files": {"3.12:" + file: 940}}
+    for cut in ("1/2", "2/3"):
+        assert ci.planning.execution_seconds("3.12", "0", [(file, cut)], work, reading) == 463.85
+    assert ci.planning.execution_seconds("3.12", "0", [(file, "1/3")], work, reading) == 200
+    assert ci.planning.execution_seconds("3.12", "0", [(file, "")], work, reading) == 940
+    assert ci.planning.execution_seconds("3.12", "0", [(file, "")], {}, reading) is None
+
+
 def test_gpu_sizing_enumerates_classes_but_reads_only_the_selected_file(ci, cache_worker, monkeypatch):
     import time
     import urllib.parse

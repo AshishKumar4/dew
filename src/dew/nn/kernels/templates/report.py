@@ -1,5 +1,5 @@
 """What Mosaic GPU's compiles say of each kernel, what the templates' resource models are checked against.
-A run's compile (`compiled`, bible §6) reads each kernel's registers a thread and the bytes it
+A run's compile (`compiled`, kernel-templates.md §7) reads each kernel's registers a thread and the bytes it
 spills from the binary its executable carries (`binaries`): a launch whose kernel spills is refused
 (`refused`) and its program lowered again, where the launch's derivation takes the next config by its own
 rule, until none spills or the launch has none left (`settled`), each such refusal a model miss (`misses`).
@@ -1406,8 +1406,8 @@ def reversed_run(launch: Callable) -> Callable:
     the tuner times (`tuning._measured`) a launch whose call carries its derivative by: its forward and its
     pullback at unit cotangents, differentiated along its inexact operands alone, the others closed over.
     Its outputs too, as a step reads them: dropped, the kernels writing only them were dead code to XLA and
-    went uncertified (the 4B decision step's recurrence_output, LF-PROMO3, whose program then stepped its
-    producer down a whole-step relowering a rung)."""
+    went uncertified (a recurrence's output kernel, LF-PROMO3, whose program then stepped its producer down
+    a whole-step relowering a rung)."""
     def run(*operands):
         inexact = [jnp.issubdtype(jnp.result_type(operand), jnp.inexact) for operand in operands]
 

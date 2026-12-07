@@ -346,7 +346,7 @@ class AttentionTerms:
 def with_attention_terms(sized, carried: dict):
     """`sized`, a gradient's float64 terms (`float64_terms`), each attention projection's bias and kernel
     sized by at least the attention's terms carried to it (`AttentionTerms`), in float64 where JAX places
-    them: on a GPU, its float64 units, not the host's (bible §8)."""
+    them: on a GPU, its float64 units, not the host's (testing.md, GPU landing)."""
     with jax.enable_x64(new_val=True):
         sized = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), sized)
         for place, projections in carried.items():
@@ -368,8 +368,8 @@ def decided(objective, variables, batch, segments: int):
 
 
 # The joint arm's float64 truth over the seeds its gradients need is numeric work at model size, a GPU's
-# (BIBLE §8): on armada it took 705 s of CPU, the suite's whole critical path; the others take 187 s and 36 s.
-# The joint arm runs in the models' GPU flow (tests/test_gpu_models.py).
+# (testing.md, GPU landing): on armada it took 705 s of CPU, the suite's whole critical path; the others take
+# 187 s and 36 s. The joint arm runs in the models' GPU flow (tests/test_gpu_models.py).
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 def test_a_packed_window_of_marked_rows_decides_each_row_as_the_row_alone():
     """A packed window decides each row as the row alone (`packed_rows_decided_alone`) through the
@@ -468,8 +468,8 @@ packed window as `dew_fn`) gives on any platform the site runs on, each with its
 largest declared as docs/design/testing.md's check 1 rules (d28b1c318). The joint arm and the flash head
 run on GPUs alone, in the models' GPU flow (tests/test_gpu_models.py): an H100 took 256 for the joint arm
 (node receipts TL-h100-packing-size-*-3) and an A100 128 (SF-a100-packing-seeds); the flash arm's is an
-A100's. The marker and parallel arms run on armada's CPU alone (bible §7, no GPU unit tests), where
-both took 8 (run-tests sf-pack-sizing at 519299480, as sf-packing-cpu-sizing-898ec4ac6 and
+A100's. The marker and parallel arms run on armada's CPU alone (testing.md, GPU landing: no unit test runs on
+a GPU), where both took 8 (run-tests sf-pack-sizing at 519299480, as sf-packing-cpu-sizing-898ec4ac6 and
 rows-memory-probe12-8ce8072b5 before it; on GPUs, where they no longer run, they took 64 to 256). The
 readout arm's 8 is an A100's (SF-readout-sizing), an H100's and armada's. The GPUs' larger counts are
 the head's gradients whose float64 truth is zero by symmetry, which both arms err at by 0 to 3 fp32

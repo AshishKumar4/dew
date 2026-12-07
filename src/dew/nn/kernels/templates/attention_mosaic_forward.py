@@ -182,8 +182,8 @@ def forward_products(family: mosaic.Family, tiles: Tiles, value_width: int, dtyp
     product that takes its own and is added into them after it: a `scaled` walk's small weights'
     (`algebra.at_scale`) and an fp16 call's (`product.Scaled`, `operands.Issuer.summed`). An inference walk's
     sums, which each step takes by its maximum's factor, a fresh accumulator a step's product, read back onto
-    the sums its registers carry (kept in tensor memory and taken by its factor there, the 4B call's inference
-    forward over all 256 value columns priced 156 of 240 registers and spilled 48 bytes at 4,096 tokens,
+    the sums its registers carry (kept in tensor memory and taken by its factor there, an inference forward
+    over all 256 value columns of 16 heads over 4 spilled where its registers were priced within budget,
     et-kept-regs; a column block of the kept sums a half-lane tile is no Mosaic GPU layout, et-tmem-b)."""
     logits, ahead_logits = ((), (tiles.block_k,)) if ahead else ((tiles.block_k,), ())
     if peaks:
@@ -215,14 +215,13 @@ def logits_ahead(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, *
                  peaks: bool = False, parts: int = 1, coded: bool = False, scaled: bool = False,
                  training: bool = False, tmem_columns: int | None = None) -> bool:
     """Whether a forward program issues each key tile's logits a step before its softmax reads them, the next
-    tile's product running under this one's softmax (FlashAttention 4's S in flight, row 5368: at the 4B
-    decision call a tile's wait for its logits, 1.2k to 1.4k cycles, and its softmax, 2.5k, ran in series
-    against a 1.2k-cycle tensor floor, nvgpu-lean's model of the B200 forward; FlashAttention 3's
-    intra-warpgroup overlap on an H100's wgmma): where its issuer issues it ahead (`Issuer.issues_ahead`), its
-    operands 16-bit and plain (no parts, no codes), its rings two steps deep (`mosaic.ahead_stages`), and
-    every consumer's accumulators, the logits' second one among them, within the multiprocessor's tensor
-    memory where its issuer keeps them there (`Issuer.product_columns`, `GpuTarget.tmem_columns`: two
-    consumers' two 64-column logits and 128 value columns fill 512)."""
+    tile's product running under this one's softmax (FlashAttention 4's S in flight, row 5368: a tile's wait
+    for its logits and its softmax otherwise run in series, each longer than the tile's tensor work on a
+    B200; FlashAttention 3's intra-warpgroup overlap on an H100's wgmma): where its issuer issues it ahead
+    (`Issuer.issues_ahead`), its operands 16-bit and plain (no parts, no codes), its rings two steps deep
+    (`mosaic.ahead_stages`), and every consumer's accumulators, the logits' second one among them, within
+    the multiprocessor's tensor memory where its issuer keeps them there (`Issuer.product_columns`,
+    `GpuTarget.tmem_columns`: two consumers' two 64-column logits and 128 value columns fill 512)."""
     floor = mosaic.ahead_stages(mosaic_launch.declared(ahead=True))
     if not family.issues_ahead or parts > 1 or coded or stages < floor:
         return False
@@ -338,8 +337,8 @@ def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_
     if residuals:
         # Read out of tensor memory a chunk of their columns at a time where the family keeps its sums there
         # (`scopes_products`), through a stage of one chunk (`stores.staged_columns`, CUTLASS's sub-tiled
-        # epilogue): the 4B call's training program at width 256 on two consumers stages 231,564 bytes so,
-        # of the block's 232,448, where the whole split sums' 131,072 refused it.
+        # epilogue): a training program at width 256 on two consumers fits a B200's block so, where the
+        # whole split sums' stage refused it.
         chunk = stores.staged_columns(value_width, (jnp.float32,)) if scopes_products(family) else value_width
         stage = family.staged_memory((consumers, block_q, chunk), jnp.float32)
     elif not peaks and not _stores_through_query(family, width, value_width, dtype, out_dtype):

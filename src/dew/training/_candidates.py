@@ -26,6 +26,7 @@ from dew.data.dataset import Stage
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_bytes
 from dew.distributed.placement import Placement, Validation, allocated_bytes, placed_bytes, placed_shapes
+from dew.nn.backbones.looping import planned_gathering
 from dew.nn.kernels import tuning
 from dew.nn.kernels.generation import assumed, gpu_mesh
 from dew.nn.kernels.options import (
@@ -127,6 +128,10 @@ class StepSettings[LossT, EffectsT]:
     """Whether the step keeps each layer's gathered compute weights from its forward for its backward and
     recompute (`dew.nn.residuals.keeping_gathered`), its plan's choice (`Rung.gathered`): gathered once a
     step, not again in the recompute (row 14441)."""
+    loop_gathered: bool = False
+    """Whether the step's looped decoder reads its block gathered once, its plan's choice
+    (`Rung.loop_gathered`, `dew.nn.backbones.looping.planned_gathering`): its gradient reduced once a layer,
+    not once a pass (row 15418)."""
 
     @property
     def optimizer(self) -> optax.GradientTransformation:
@@ -310,7 +315,7 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
     # its kernels' derivation reads (a relowering after a spill reads its proposal's), and the context.
     key = None if stated is None else (
         stated, _shaped(shaped), _shaped(rows), _shaped(placement), replicated, split, narrow,
-        stepping.settings.ns_group, stepping.settings.gathered, mesh,
+        stepping.settings.ns_group, stepping.settings.gathered, stepping.settings.loop_gathered, mesh,
         platforms, stepping.shape.rows,
         stepping.shape.split, stepping.shape.prefetch, stepping.shape.examples, held_context())
     if key is not None:
@@ -447,7 +452,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     if tuned:
         lowered, kernels = tuning.tune(lower, measure=True), lower.report()
     else:
-        # The tuner is off (bible §6): each launch takes its derived config, nothing settled or read.
+        # The tuner is off: each launch takes its derived config, nothing settled or read.
         made, found = routed(lambda: noted(lambda: jitted.trace(*apart(prepared), given, part)))
         lowered = made.lower(lowering_platforms=platforms)
         kernels = kernel_report(found, lowered)
@@ -511,7 +516,8 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
     moving, frozen = apart(shardings)
 
     def step(current, held, batch, part):
-        with newton_schulz.released(settings.ns_group), keeping_gathered(settings.gathered):
+        with (newton_schulz.released(settings.ns_group), keeping_gathered(settings.gathered),
+              planned_gathering(settings.loop_gathered)):
             return stepped(current, held, batch, part)
 
     def stepped(current, held, batch, part):

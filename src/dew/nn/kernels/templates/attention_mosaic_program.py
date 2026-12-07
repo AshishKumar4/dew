@@ -129,7 +129,7 @@ def layouts(generation_name: str | None, dtype, rows: int | None = None) -> tupl
     found = [family for family in bundles.layouts(generation_name, dtype, rows, scoped=True, tpu=True)
              if qualified(family)]
     # A family that places its products on a role first, the others in the bundles' order (tcgen05's rows:
-    # nvgpu-lean's B200 at the 4B call, 1.23 ms a launch against the chunks' two launches' 2 x 2.49).
+    # one launch where the chunks take two, each slower).
     return tuple(sorted(found, key=lambda family: not family.places_on_role))
 
 
@@ -2078,8 +2078,8 @@ def _coords(family: mosaic.Family, spans: _Spans | None, row, first, k_first, sh
     if query_ids is not None and spans.key_ids is not None:
         # The keys' ids read where the step reads them, their first key tied to the step's queries
         # (`lax.optimization_barrier`): a walk of resident keys (queries first) read them loop-invariant, and
-        # its compile held them, a register a column a thread, over every step (row 12844: the 4B's packed
-        # d256 backward at 255 registers spilled 68 bytes).
+        # its compile held them, a register a column a thread, over every step (row 12844: a packed d256
+        # backward at a thread's every register spilled).
         at, _ = lax.optimization_barrier((k_first, first))
         ids = query_ids, of_keys(spans.key_ids.at[row, pl.ds(at, shape[key_axis])])
     return algebra.Coords(q_pos, k_pos, bounds, ids, draw, keys_first=keys_first, tile_keys=tile_keys,

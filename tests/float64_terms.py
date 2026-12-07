@@ -187,7 +187,7 @@ def _termed(fn, args, *, power: int):
     leaves, consts = on_float64_host((jax.tree.leaves(args), closed.consts))
     if ran is not None:
         # In a part's run, a walk its values steer (its prepare held none) compiles its spans on the GPU as
-        # it walks, its float64 on the GPU's FP64 units (bible §8), named as its prepare declared it.
+        # it walks, float64 on the GPU's FP64 units (testing.md, GPU landing), named as its prepare declared.
         from truths_ahead import AT_RUN
 
         ran[0].unprepared(f"{ran[1]}: its terms walk: {steered}", AT_RUN, site=ran[1])

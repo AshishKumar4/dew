@@ -736,7 +736,7 @@ def rewalks(spec: Forward, maxima: jax.Array, rows: jax.Array | None = None) -> 
     reads nothing, as a slice's of no keys). A query past a full or causal call's own (`padded_queries`, a
     padded tile's) walks nothing again: it sees no key, which `reached` reads, where every row sees one, as a
     row whose products all passed fp32 below zero (a GH200's causal forward at 2048 queries over a 2112-row
-    padding rewalked its last tile in the natural form every call, 369 of its 1086 us, LF-PROF-sm90). A
+    padding rewalked its last tile in the natural form every call, a third of its time, LF-PROF-sm90). A
     launch's programs state them so of their own rows."""
     walked = reached(maxima, unseen=spec.form == "spans") >= FOLD_REACH
     if spec.queries is not None:
@@ -1862,7 +1862,7 @@ def merged(spec: Forward, stacked: Partial, axis: int) -> Partial:
     """States over disjoint keys stacked on `axis` (a split launch's slices, `imported`) as one, at once:
     `merge`'s fold over them, each taken to the largest maximum and summed along `axis`, so a combine of
     many slices traces one sum, not a merge a slice (a decode step's 32 slices traced 44 thousand
-    operations an attention, which at Dory 4B's depth compiled for over eight minutes; row 2491). Each
+    operations an attention, which at a deep model's depth compiled for minutes; row 2491). Each
     state takes one factor to the largest maximum where the fold takes one a merge, so the sums round in
     another order, no less accurately. A slice of no key (a maximum of -inf) adds nothing. Scaled slices
     join at their joined scale, as `merge` joins them. Behind the switch, the derived forms'

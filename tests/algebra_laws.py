@@ -40,6 +40,10 @@ import numpy as np
 import sympy
 from egglog import declarations
 from jax.extend import core as jcore
+from sympy.core.numbers import oo
+from sympy.core.sorting import default_sort_key
+from sympy.core.sympify import sympify
+from sympy.functions.elementary.miscellaneous import Max, Min
 
 from dew.algebra import SATURATION, derive, forms, setting, walks
 from dew.nn import programs
@@ -327,9 +331,34 @@ def _constant(value) -> np.ndarray:
     return np.vectorize(real, otypes=[object])(array) if array.shape else np.asarray(real(array), object)
 
 
+def _extremum(kind: type, *arguments):
+    """`kind`'s (SymPy's `Max` or `Min`) extremum of `arguments` as a canonical term built unevaluated: nested
+    ones of its kind flattened, numbers taken as their one extremum, its identity infinity dropped and its
+    absorbing one taken, repeats once, the rest in SymPy's sorted order. SymPy's own evaluation also asks of
+    each pair of symbolic arguments which is larger (`_find_localzeros`), a sign query apiece (4.7 s of a
+    forward case's 16 s certificate), and `_orderings` decides every extremum by each order of its arguments
+    regardless."""
+    identity, absorbing = (-oo, oo) if kind is Max else (oo, -oo)
+    flat: list = []
+    for argument in map(sympify, arguments):
+        flat.extend(argument.args if isinstance(argument, kind) else (argument,))
+    if absorbing in flat:
+        return absorbing
+    numbers = [argument for argument in flat if argument.is_number and argument != identity]
+    kept = {argument for argument in flat if not argument.is_number}
+    if numbers:
+        kept.add((max if kind is Max else min)(numbers))
+    if not kept:
+        return identity
+    if len(kept) == 1:
+        return next(iter(kept))
+    return kind(*sorted(kept, key=default_sort_key), evaluate=False)
+
+
 _ELEMENTWISE: dict[str, Callable] = {
     "add": lambda x, y: x + y, "sub": lambda x, y: x - y, "mul": lambda x, y: x * y,
-    "div": lambda x, y: x / y, "max": sympy.Max, "min": sympy.Min, "pow": lambda x, y: x ** y,
+    "div": lambda x, y: x / y, "max": functools.partial(_extremum, Max),
+    "min": functools.partial(_extremum, Min), "pow": lambda x, y: x ** y,
     "neg": lambda x: -x, "exp": sympy.exp, "exp2": lambda x: 2 ** x, "log": sympy.log,
     "log2": lambda x: sympy.log(x) / sympy.log(2), "log1p": lambda x: sympy.log(1 + x),
     "expm1": lambda x: sympy.exp(x) - 1, "abs": sympy.Abs,
@@ -409,7 +438,7 @@ def _shaped(name: str, params: Mapping, values) -> np.ndarray:
     if name == "reduce_sum":
         return np.sum(operand, axis=tuple(params["axes"]), dtype=object)
     if name in ("reduce_max", "reduce_min"):
-        pick = sympy.Max if name == "reduce_max" else sympy.Min
+        pick = functools.partial(_extremum, Max if name == "reduce_max" else Min)
         axes = tuple(params["axes"])
         kept = [axis for axis in range(operand.ndim) if axis not in axes]
         rows = np.transpose(operand, (*kept, *axes)).reshape(math.prod(operand.shape[a] for a in kept), -1)
@@ -474,16 +503,35 @@ def _equal(law: str, mine, theirs) -> None:
     if shapes[0] != shapes[1]:
         raise Unlawful(law, f"its sides' shapes differ: {shapes[0]} and {shapes[1]}")
     for one, other in zip(left, right, strict=True):
-        for pair in zip(map(sympy.sympify, one.ravel()), map(sympy.sympify, other.ravel()), strict=True):
+        for pair in zip(map(sympify, one.ravel()), map(sympify, other.ravel()), strict=True):
             if pair in _PROVEN:
                 continue
-            for decided, mine_case, theirs_case in _cases(*pair):
-                for ordered in _orderings(mine_case - theirs_case):
-                    if not _zero(ordered):
-                        residue = sympy.expand(ordered, power_exp=True)
-                        raise Unlawful(law, f"where {decided}, {mine_case} against {theirs_case}, their "
-                                            f"difference {residue} at an order of their maxima")
+            # Proven over each order of the extrema as built (`_extremum`, every argument kept); a pair that
+            # fails there is held to SymPy's evaluated extrema, which drop an argument another provably
+            # dominates (`Max(exp(x), 0)` is `exp(x)`), so an order no real value takes refutes nothing.
+            if _refuted(pair) is not None and (refuted := _refuted(_evaluated(pair))) is not None:
+                raise Unlawful(law, refuted)
             _PROVEN.add(pair)
+
+
+def _refuted(pair) -> str | None:
+    """How `pair`'s sides differ in a case of their comparisons (`_cases`) at an order of their extrema
+    (`_orderings`), None where they are equal in every one."""
+    for decided, mine_case, theirs_case in _cases(*pair):
+        for ordered in _orderings(mine_case - theirs_case):
+            if not _zero(ordered):
+                residue = sympy.expand(ordered, power_exp=True)
+                return (f"where {decided}, {mine_case} against {theirs_case}, their difference {residue} at "
+                        "an order of their maxima")
+    return None
+
+
+def _evaluated(pair) -> tuple:
+    """`pair` with each extremum SymPy's own, evaluated: an argument another provably dominates dropped."""
+    def own(atom):
+        return type(atom)(*atom.args)
+
+    return tuple(side.replace(lambda term: isinstance(term, (Max, Min)), own) for side in pair)
 
 
 def _cases(mine, theirs):
@@ -512,8 +560,8 @@ def _scaled_out(expression):
         factor = functools.reduce(sympy.gcd, [argument.primitive()[0] for argument in scaled])
         if not (factor.is_Rational and factor > 0 and factor != 1):
             return atom
-        return factor * type(atom)(*(argument if argument == LEAST else sympy.expand(argument / factor)
-                                     for argument in atom.args))
+        over = [argument if argument == LEAST else sympy.expand(argument / factor) for argument in atom.args]
+        return factor * _extremum(type(atom), *over)
 
     return expression.replace(lambda term: isinstance(term, (sympy.Max, sympy.Min)), factored)
 

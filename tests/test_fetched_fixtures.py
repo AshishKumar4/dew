@@ -486,7 +486,7 @@ def test_a_githubs_store_file_is_staged_on_its_host_and_dispatched_as_its_asset_
     holds the asset in at the pin's sha256, reading no byte of it. An asset held already at its sha256 is
     pinned with no dispatch, one at other bytes refused; a workflow that leaves no asset pins nothing; a
     private or missing store is refused before anything is asked; `upload` leaves GitHub's pins to these
-    two (bible §8: no data routed through the PC)."""
+    two."""
     root = _checkout(tmp_path)
     stored = _saved(store, root, license="MIT")
     pin = store.pins(root)[LARGE]

@@ -1,4 +1,4 @@
-"""The attention template's stability suite (bible §6): on inputs at fp32's edges, every attention form on
+"""The attention template's stability suite (testing.md): on inputs at fp32's edges, every attention form on
 every mainloop (the Triton one interpreted, the plain-JAX one, the decode kernel) gives a finite output
 and finite gradients wherever the float64 truth rounded to their dtype is, and never ties values the
 reference keeps apart. Each
@@ -2044,8 +2044,8 @@ def test_a_bf16_call_of_wide_logits_scaled_after_keeps_its_bf16_product():
     (`attention.unscaled_scores`' `dtype`), so a query and key of 2^20 give finite logits and a finite
     output, where read off the widened operands it took the ambient fp16 product, whose operands overflow.
     An arm of no site (`ahead_arm`), its operands host arrays: compiled in a GPU part's prepare and run as
-    that executable in its run (bible section 8: no dense math on the node's CPU, whose default device there
-    is a compile-only GPU)."""
+    that executable in its run (testing.md, GPU landing: no dense math on the node's CPU, whose default device
+    there is a compile-only GPU)."""
     from reference_error import ahead_arm
 
     from dew.nn.attention import reference_attention

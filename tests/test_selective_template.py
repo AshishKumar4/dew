@@ -286,6 +286,9 @@ FORKED = {
 """The interpreted shape's forked calls (`Chunk.loads`) as plain int tuples `(firsts, loads, stores, held)`
 so no device-bound JAX array lives in a GPU check-1 arm's closure across CPU prepare and GPU run (row 15041):
 two rows of three documents from one given state each, laid from chunks' edges."""
+FORKED_SEEDS = {"shared and chained": 8, "a slot a given state": 16}
+"""Each forked call's declared check-1 draws, sized by `seeds_for` (DEW_CHECK1_QUALIFY on armada at
+77138132fd: 8 and 16; the slot's given state at 8 was too few to resolve its interval)."""
 
 
 def _forked(layout: str) -> Forked:
@@ -334,12 +337,15 @@ def the_template_is_as_exact_over_a_forked_call(layout: str, dtype=jnp.bfloat16,
     suffix = "".join(f", {n} {what}" for n, full, what in ((channels, shaped, "channels"),
                                                           (states, held_states, "states")) if n != full)
     assert_as_exact(template, reference, draws,
-                    f"the selective template, a forked call, {layout}{suffix}", seeds=FEWEST_SEEDS,
+                    f"the selective template, a forked call, {layout}{suffix}", seeds=FORKED_SEEDS[layout],
                     truth_fn=reference)
 
 
-@pytest.mark.parametrize("layout", list(FORKED))
-@pytest.mark.check1_shards(seeds=8, per_task=4)
+@pytest.mark.parametrize("layout", [
+    pytest.param("shared and chained", id="shared-and-chained",
+                 marks=pytest.mark.check1_shards(seeds=8, per_task=4)),
+    pytest.param("a slot a given state", id="a-slot-a-given-state",
+                 marks=pytest.mark.check1_shards(seeds=16, per_task=4))])
 def test_the_template_is_as_exact_over_a_forked_call_interpreted(layout):
     """`the_template_is_as_exact_over_a_forked_call` off a GPU, over one forward program's block of 128
     channels: its backward interprets a program a row's channel, and at the shape's 256 a draw took 621 s

@@ -91,7 +91,7 @@ def packed(length, cuts):
 
 def test_a_chosen_reference_kernel_runs_a_window_band_on_the_reference_path(monkeypatch):
     """Under `chosen(attention='reference')` a window's band, its sequence past twice the window, runs the
-    reference path the run names (bible §6), its mask's kernel the selector's alone (row 2664: the band's
+    reference path the run names, its mask's kernel the selector's alone (row 2664: the band's
     mask named xla over the context's choice): every attention call it reports ran on the reference."""
     # A library process's CPU arithmetic, where the xla kernel takes the band (the suite's wide arithmetic
     # hands every xla call to the reference path, `_xla_kernel_widens_less`).
@@ -156,7 +156,7 @@ def packed_windowed_bf16_attention_runs_its_band_on_par(without_deterministic_op
     """'auto' runs the band of a packed, windowed bf16 call, forward and gradients, on par with the xla band
     over drawn calls (check 1 with each entry's float64 terms, `attention_terms`, as the attention matrix
     judges), padding rows included, on whatever kernel its route takes: the accuracy gate and the measured
-    speed decide the route, never one kernel's equality to another's (bible §4). A query that reads one key
+    speed decide the route, never one kernel's equality to another's. A query that reads one key
     has a float64 dQ of 0 that a flash kernel's D (rowsum of its rounded output times dout) leaves a
     rounding off; the terms size it, as the default form claims exact zeros only of a row of no keys
     (docs/design/testing.md), which a padding row is and holds here (row 4464; row 1321's zero rule held

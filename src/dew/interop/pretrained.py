@@ -681,18 +681,17 @@ class Pretrained(decoders.ReleaseRecord):
 
     def with_model(self, model: nn.Module, *, key: int | jax.Array) -> Self:
         """This source with `model` in its model's place, every parameter `model` declares that the source
-        holds none of drawn from its initializer under `key` (`extension_drawn`) and named among what it
-        drew fresh (`fresh`), so a run trains it in its fresh group as it trains a module drawn beside the
-        base: a transformation of a loaded model that gives its loaded modules parameters of their own (a
-        loop's) starts them as a fresh model would, but for a mixer input site's own input norm, which
-        starts as its layer's loaded one (`site_norms_started`). A model that declares none is this
-        source's own; one that declares none of a parameter the source holds is refused, naming it, its
-        weights unread."""
+        holds none of drawn under `key` (`extension_drawn`) and named fresh (`fresh`), as a fresh model's
+        would be but a mixer input site's own norm, its layer's (`site_norms_started`). The source is read
+        and given back as training reads it, the model's own tree (`projections.unpacked`: a loaded task's
+        packed serving layout split back). One declaring none of a parameter it holds is refused."""
         from dew.batch import merge, thaw
         from dew.nn.cross_pass import MERGE_PREFIX
+        from dew.nn.projections import unpacked
         from dew.optim import parameter_name
 
-        held = {("params", *path) for path in flatten_dict(dict(thaw(self.variables).get("params", {})))}
+        variables = unpacked(self.model, self.variables)
+        held = {("params", *path) for path in flatten_dict(dict(thaw(variables).get("params", {})))}
         declared = thaw(jax.eval_shape(functools.partial(initialized, model), jax.random.key(0)))
         named = {("params", *path) for path in flatten_dict(dict(declared.get("params", {})))}
         if held - named:
@@ -708,19 +707,19 @@ class Pretrained(decoders.ReleaseRecord):
         def drawn_beside(name: str) -> bool:
             return name in self.fresh or any(part.startswith(MERGE_PREFIX) for part in name.split("/"))
 
-        loaded, drawing = shapes(thaw(self.variables)), shapes(declared)
+        loaded, drawing = shapes(thaw(variables)), shapes(declared)
         reshaped = sorted(name for name, shape in drawing.items()
                           if name in loaded and loaded[name] != shape and drawn_beside(name))
         if reshaped:
             raise ValueError(f"this {type(model).__name__} declares {reshaped[:6]}, drawn fresh beside the "
                              "loaded weights, at shapes other than the source holds: draw it without them")
         if not named - held:
-            return replace(self, model=model)
-        shaped = any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(self.variables))
+            return replace(self, model=model, variables=variables)
+        shaped = any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables))
         drawn_fresh = extension_drawn(model, lambda path: tuple(path) in named - held, key, shaped=shaped)
-        added = site_norms_started(drawn_fresh, self.variables)
+        added = site_norms_started(drawn_fresh, variables)
         drawn = {parameter_name(path) for path, _ in jax.tree_util.tree_leaves_with_path(added["params"])}
-        return replace(self, model=model, variables=merge(self.variables, added),
+        return replace(self, model=model, variables=merge(variables, added),
                        fresh=tuple(sorted({*self.fresh, *drawn})))
 
     def with_cross_attention(self, cross: CrossBlocks, *, key: int | jax.Array,

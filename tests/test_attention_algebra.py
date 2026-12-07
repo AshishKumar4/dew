@@ -2,8 +2,8 @@
 (`attention_algebra`) under each mainloop. The plain-JAX one (`attention_portable`) is held to check 1
 against the template's reference over every call form and hook, as the Triton one is
 (`test_attention_triton.check`, `check_backward`): the gate and time decide, and no test asks two mainloops
-for the same bits (bible §4). Exact claims stay exact within a mainloop: a scaled walk that leaves ordinary
-rows the unscaled walk's bits, a query of one key whose gradient is zero. The algebra's own
+for the same bits (CONTRIBUTING.md, Code). Exact claims stay exact within a mainloop: a scaled walk that
+leaves ordinary rows the unscaled walk's bits, a query of one key whose gradient is zero. The algebra's own
 `merge` is held to one pass over the keys it joins."""
 
 

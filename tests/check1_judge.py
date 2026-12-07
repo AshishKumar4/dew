@@ -173,11 +173,10 @@ def _judged_pooled(label: str, verdict: Verdict) -> None:
     `verdict`, the leaves of narrow rows read off its first draw. Where that verdict leaves a pool its map
     tasks drew on several host classes undecided (Inconclusive), each class is judged alone over its own
     draws (`_by_class`), and the site passes where every class resolves and passes: the check's draws are
-    one arithmetic's, which a pool of classes is not (train 1598's decision step over a scanned context
-    backbone, on par on an EPYC 7713 alone and on a 9684X alone, Inconclusive pooled, its scalar gate's
-    ulp-sized errors shifted between the classes). A class short of its stage's draws, or not passing
-    alone, keeps the pooled verdict; a pooled decided failure (GateFailure) is the site's, never judged by
-    class (Main, 2026-12-03)."""
+    one arithmetic's, which a pool of classes is not (train 1598: a site on par on each of two host classes
+    alone and Inconclusive pooled, its scalar gate's ulp-sized errors shifted between the classes). A class
+    short of its stage's draws, or not passing alone, keeps the pooled verdict; a pooled decided failure
+    (GateFailure) is the site's, never judged by class (Main, 2026-12-03)."""
     records = pool_records(label)
     assert records is not None, "a judge pools its map tasks' records (POOL)"
     pieces, past = pooled(label, records)

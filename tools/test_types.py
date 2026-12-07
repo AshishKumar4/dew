@@ -90,7 +90,7 @@ def main() -> int:
                 files.setdefault(file, file)
     if not files:
         return 0
-    # The base's checkout beside this one, on its disk: never /tmp, memory on a planner's machine (bible §8).
+    # The base's checkout beside this one, on its disk: never /tmp, memory on a planner's machine.
     with tempfile.TemporaryDirectory(prefix="test-types-base-", dir=top.parent) as scratch:
         before = Path(scratch) / "base"
         git("worktree", "add", "-q", "--detach", str(before), merge, cwd=top)

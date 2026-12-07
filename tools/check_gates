@@ -20,7 +20,7 @@ collect-3.14	( l=$(mktemp); trap 'rm -f "$l"' EXIT; .venv-3.14/bin/python tools/
 changelog	"$PYTHON" tools/changelog_released.py check
 # The ratchet reads the inventory's whole history, which a shallow checkout fetches first.
 ratchet	sh tools/base_history.sh && "$PYTHON" -m tools.lint_slop --ratchet --base="$BASE"
-# No forecasts in the prose and messages a change adds (the bible), nor a reviewer's internal handle.
+# No forecasts in the prose and messages a change adds, nor a reviewer's internal handle.
 public-text	sh tools/base_history.sh && "$PYTHON" tools/public_text.py "$BASE"
 # No test a change touches reads an attribute its class never defines that it did not read before.
 test-types	sh tools/base_history.sh && "$PYTHON" -m tools.test_types "$BASE"

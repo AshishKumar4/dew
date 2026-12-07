@@ -146,7 +146,7 @@ def _site(salt: int = 5461):
 def test_a_truth_run_as_given_computes_in_no_prepare_and_is_held_to_float64_in_its_run(tmp_path):
     """A site whose float64 truth the gate runs as given (`as_given`: host work, NumPy, torch) has nothing
     computed of it in its prepare, on no device: a GPU part's prepare computes no dense math on its node's
-    CPU (bible section 8), and on its default device, a compile-only GPU, the truth's eager operations
+    CPU (testing.md, GPU landing), and on its default device, a compile-only GPU, the truth's eager operations
     raised "'Executable' object has no attribute 'local_devices'" (row 4881's class); its run holds it to
     float64 on its first draw (`_of_float64`), a float32 truth refused there."""
     from arm_forms import as_given

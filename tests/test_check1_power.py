@@ -1,6 +1,6 @@
 """Check 1's power over a suite's own draws: sequential stopping (`parity.staged_site`, its looks
-`parity_stages.looks`, BIBLE §7) passes no more faulted sites than check 1's two stages did (TWO_STAGES), on
-each fault at each placement.
+`parity_stages.looks`, testing.md, Numerical accuracy) passes no more faulted sites than check 1's two stages
+did (TWO_STAGES), on each fault at each placement.
 
 The fixture (tools/check1_power_draws.py) holds every third check-1 site of a cold suite, its first
 reference's errors from float64 over the seeds its map tasks drew; a site's further seeds, to (1 + REDRAW)

@@ -6,10 +6,12 @@ are the verdict, runs none of them: the file carries no `kernel` mark."""
 import dataclasses
 import functools
 import json
+import logging
 import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -970,7 +972,7 @@ def test_a_kept_compile_record_serves_the_compile_its_toolchain_makes_and_anothe
     (`compile_records`): a process reading them back compiles nothing and holds the record the compiles made,
     its binaries, thunks, certifications' verdicts and each kernel's registers, spilled bytes and cap; a
     process whose ptxas states another version, or whose XLA flags differ, reads none and compiles each again
-    (BIBLE §7: a gate compiled every unchanged launch again each train). A launch's compile alone that printed
+    (a gate compiled every unchanged launch again each train). A launch's compile alone that printed
     none of its kernels' PTX (Mosaic GPU compiles a module once a process, so after one outside the gate it
     prints none) is kept by no run that prints it, and no such record serves one (row 15492), nor one whose
     PTX the gate's binder cannot bind (row 15662)."""
@@ -1163,7 +1165,7 @@ def test_a_build_compiled_alone_takes_its_pairs_program_while_every_call_before_
     gate's refusals after a call that did not hold are no longer its pair's. Where the first build's first
     call spills a kernel the second build's program does not (its verdicts held), the second build takes
     that call's program but traces every call after it: its gate steps that build by another outcome than
-    its pair's (BIBLE §7: the recurrence template's gates stepped each build apart, tracing every case once
+    its pair's (the recurrence template's gates stepped each build apart, tracing every case once
     a build)."""
     run = subprocess.run([sys.executable, "-c", PAIRED_BUILDS, mode], capture_output=True, text=True,
                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, timeout=1500)
@@ -2048,6 +2050,34 @@ def _grouped_call(launch, *, width: int = 4096):
     weights = jax.ShapeDtypeStruct((8, 2048, width), jnp.bfloat16)
     sizes = jax.ShapeDtypeStruct((8,), jnp.int32)
     return launch.bind(x, weights, sizes, out_dtype="bfloat16", trans_rhs=False, interpret=False)
+
+
+def test_a_compile_that_runs_past_its_interval_is_named_each_interval_and_never_after(caplog):
+    """A compile XLA runs (`compiling.InFlight`, around Dew's one native compile) is named each interval it
+    runs past one, its program and options; one ended is named no more, and one shorter than an interval
+    never: a compile that never returns names itself, whichever thread waits on it (row 15392: two A100
+    processes waited hours in XLA, silent)."""
+    from dew.nn.kernels.templates import compiling
+
+    def stepped(x):
+        return x + 1
+
+    def said() -> list[str]:
+        return [record.getMessage() for record in caplog.records if "XLA has compiled" in record.getMessage()]
+
+    lowered, watched = jax.jit(stepped).lower(1.0), compiling.InFlight(every=0.05)
+    with caplog.at_level(logging.WARNING, logger="dew.kernels"):
+        with watched.compiling(lowered, {"xla_gpu_autotune_level": 0}):
+            time.sleep(0.3)
+        time.sleep(0.1)  # a pass that read it before it ended, written
+        named = said()
+        time.sleep(0.2)
+        assert said() == named
+        with watched.compiling(lowered, None):
+            pass
+        time.sleep(0.2)
+    assert named and all("jit_stepped" in line and "xla_gpu_autotune_level" in line for line in named)
+    assert said() == named
 
 
 def test_a_price_is_keyed_by_the_environment_variables_dew_reads_alone(monkeypatch):

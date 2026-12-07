@@ -780,10 +780,10 @@ class Extent(NamedTuple):
 
 
 TIMED = Extent(1, 4096, packed=False)
-"""The extent every declared cell's receipt timed (`PORT_CELLS`, `SCAN_CELLS`): one unpacked row of 4096
-tokens, tools/benchmark_recurrence.py's `Shape` at its default batch and length, as M-JS-106's B200 rows
-(690a7e87d85) and ssd-train-a100-fdab2424c ran it. A call of another is no declared cell's, and its kernels
-take it in their order (row 8991)."""
+"""The extent every declared cell's receipt timed (`PORT_CELLS`): one unpacked row of 4096 tokens,
+tools/benchmark_recurrence.py's `Shape` at its default batch and length, as M-JS-106's B200 rows
+(690a7e87d85) ran it. A call of another is no declared cell's, and its kernels take it in their order (row
+8991)."""
 
 
 class PortCell(NamedTuple):
@@ -1195,7 +1195,7 @@ def _walk_once(facts: tuple, *, width: int, recomputed: bool, held: int, context
     training step 5.2 s, 1 layer's 0.63 s). Run unrecorded (`dew._cache.unrecorded`): the walk is portable
     math, launching nothing and dispatching no op of its own, its routes its caller's, so it traces once under
     every receipt its caller records into, where each receipt's identity keyed it a trace of its own (row
-    6740: a decision step's walk traced twice, 0.84 s against 0.30)."""
+    6740)."""
     del context
     walked = _walk(_delta_forms(**dict(facts)), width, recomputed, held, documents, added, turned)
 
@@ -1505,7 +1505,7 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
     forward mode however a jit, a scan or a remat staged the call, where a kernel's custom VJP gives none
     (row 2395). The training kernel's forward runs as it is (not `nested`), so the residuals its port names
     (`dew.nn.residuals.DELTA_RESIDUALS`) are a remat policy's to keep. The cells' products differ
-    (`PORT_CELLS`, `SCAN_CELLS`, or a template that trains no such call), and a trace cannot tell them apart
+    (`PORT_CELLS`, or a template that trains no such call), and a trace cannot tell them apart
     before its gradient is asked. A training kernel that refused the call refuses where a gradient is
     traced, not a forward alone. Where both products are the portable math's (a CPU's, or a device no
     kernel takes), the call is the portable math itself, whose own derivatives hold every order: traced
@@ -2081,52 +2081,19 @@ class ScanCase:
     width and chunk (`widths`, padded, `_scan_widths`), the platform the TPU's Pallas scan builds for, None
     where it does not take the scan (`ssd_kernel_platform`), and as the delta rule's case reads them
     (`PortCase`) the recurrence template's implementations bound to the call (`call`), the device's
-    instruction family (`family`), the product (`product`) and whether it is forked (`forked`); its value
-    heads and key groups on a launch's shard (`shard_heads`), its head and state widths as the call gives
-    them (`logical`, unpadded) and its extent on that shard (`extent`); None where a caller reads no cell
-    (`scan_case`'s `shards`); and whether its output is wide, at least fp32 (`wide`), or in the operands'
-    dtype."""
+    instruction family (`family`), the product (`product`) and whether it is forked (`forked`)."""
 
     varying: bool
     dtype: np.dtype
     widths: tuple[int, int, int]
     tpu: str | None
-    logical: tuple[int, int]
-    wide: bool = True
-    shard_heads: tuple[int, int] | None = None
-    extent: Extent | None = None
     call: base.Call | None = None
     family: str | None = None
-    device: str | None = None
     product: str = 'forward'
     forked: bool = False
     readout: bool = True
     apart: int = 0
     turns: int = 0
-
-    @property
-    def cell(self) -> tuple[str | None, "ScanCell"]:
-        """The call's cell (`SCAN_CELLS`): its device's generation (`PortCase.cell`'s) and what a launch's
-        shard computes (`ScanCell`, row 8991)."""
-        (heads, groups), (width, state) = self.shard_heads or (None, None), self.logical
-        return self.device, ScanCell(self.dtype.name, self.product, (heads, width), (groups, state),
-                                     self.widths[2], self.extent, self.wide)
-
-
-class ScanCell(NamedTuple):
-    """A rated scan's cell a receipt declares (`ScanCase.cell`): its values' dtype, its product, its value
-    heads and their width and its key groups and the state's width on a launch's shard, unpadded, its chunk,
-    its extent: None where its case read no shard (`scan_case`'s `shards`), a cell none declares; and
-    whether its output is wide (`ScanCase.wide`): an output in the operands' dtype writes and reads half the
-    bytes, which a receipt timing a wide one did not measure (row 11729)."""
-
-    dtype: str
-    product: str
-    values: tuple[int | None, int]
-    keys: tuple[int | None, int]
-    chunk: int
-    extent: Extent | None
-    wide: bool
 
 
 SSD_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
@@ -2165,29 +2132,24 @@ TPU_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
 
 
 def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | None = None,
-              product: str = 'forward', forked: bool = False, packed: bool = False, shards=None,
-              dtype: jnp.dtype | None = None, wide: bool = True, tables: int = 0) -> ScanCase:
+              product: str = 'forward', forked: bool = False, dtype: jnp.dtype | None = None,
+              tables: int = 0) -> ScanCase:
     """The `ScanCase` of a scan over values `x` `[B, S, H, P]` and keys `B` `[B, S, G, N]` in
     `chunk_size` chunks, their widths as the port and the TPU's scan take them where `padded`
     (`_scan_widths`, `_rated_scan`); on a TPU, the platform its Pallas scan builds for
-    (`ssd_kernel_platform`, including any forked `tables` whole `[P, N]` VMEM slices); the template's `call`,
-    the `product`, and whether its rows pack documents (`packed`); and where `shards` gives `x` and `B` as
-    each shard holds them (`template_bind`'s, as the port lays its launches too, `_ssd_ported`), its shard's
-    heads, groups and extent, a declared cell's key; in `dtype`, the operands' common one the scan launches in
-    (`_rated_scan`'s), `x`'s where None; its output `wide` or in that dtype."""
+    (`ssd_kernel_platform`, including any forked `tables` whole `[P, N]` VMEM slices); the template's `call`
+    and the `product`; in `dtype`, the operands' common one the scan launches in (`_rated_scan`'s), `x`'s
+    where None."""
     dtype = jnp.dtype(x.dtype if dtype is None else dtype)
     widths = (x.shape[-1], B.shape[-1], chunk_size)
     if padded:
         widths = (_scan_widths(widths[0]), _scan_widths(widths[1]), chunk_size)
     device = generation.device_generation() if generation.backend() == 'gpu' else None
     family = None if device is None else targets.family(device)
-    held = {} if shards is None else {'shard_heads': (shards[0].shape[2], shards[1].shape[2]),
-                                      'extent': Extent(shards[0].shape[0], shards[0].shape[1], packed)}
     tpu = (ssd_kernel_platform(chunk_size, widths[0], widths[1], dtype=at_least_fp32(dtype), tables=tables)
            if generation.backend() == 'tpu' else None)
-    return ScanCase(varying=bool(jax.typeof(x).mat.varying), dtype=dtype, widths=widths, tpu=tpu,
-                    logical=(x.shape[-1], B.shape[-1]), call=call, family=family, device=device,
-                    product=product, forked=forked, wide=wide, **held)
+    return ScanCase(varying=bool(jax.typeof(x).mat.varying), dtype=dtype, widths=widths, tpu=tpu, call=call,
+                    family=family, product=product, forked=forked)
 
 
 def fast_rounding(dtype) -> bool:
@@ -2244,65 +2206,41 @@ def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_si
     its output `wide` or in the operands' dtype, its epilogue's norm `normed` over `gate` and `weight` as
     `port_kernel` binds it), on the target (`generation`'s, an assumed one's within `assumed`), at the call's
     numbers `rounded` (`fast_rounding`'s where None; `port_kernel`'s rule), reported unless `not report`."""
-    # The scan launches its operands in their common dtype (`_rated_scan`'s `launched`), which its cell and
-    # its rounding read.
+    # The scan launches its operands in their common dtype (`_rated_scan`'s `launched`), which its rounding
+    # reads.
     dtype = jnp.dtype(jnp.result_type(query, key, value))
-    call, (_, shard_key, shard_value, *_) = template_bind(
+    call, _ = template_bind(
         query, key, value, g, beta, state, starts, firsts, skip, forked, max_segments=max_segments, scale=1.0,
         delta=False, wide=wide, rounded=fast_rounding(dtype) if rounded is None else rounded, gate=gate,
         weight=weight, **({} if normed is None else {"normed": normed}))
     tables = (0 if forked is None or state is None
               else forked_tables(state.shape[1], forked.held, forked.entry, product))
     case = scan_case(value, key, chunk_size, padded=True, call=call, product=product,
-                     forked=forked is not None, packed=starts is not None or firsts is not None,
-                     shards=(shard_value, shard_key), dtype=dtype, wide=wide, tables=tables)
+                     forked=forked is not None, dtype=dtype, tables=tables)
     return select(SCAN, case).kernel if report else selected(SCAN, case).name
 
 
 SSD_PORT = Kernel[ScanCase]('pallas', SSD_SUPPORTS)
 """Dew's port of mamba_ssm's SSD kernels (`mamba_ssd.ssd_scan`)."""
 
-SCAN_CELLS: dict[tuple[str | None, ScanCell], tuple[Kernel[ScanCase], str]] = {
-    ('sm80', ScanCell('bfloat16', 'training', (96, 80), (8, 128), 256, TIMED, wide=True)): (
-        SSD_PORT, "on an A100 SXM4 40GB, the port's forward and gradient 3.954 ms against the template's "
-                  "4.217 on Nemotron-H 4B's SSD, its 80-wide heads padded to the port's 128 "
-                  "(ssd-train-a100-fdab2424c)"),
-}
-"""The cells, each a device generation, a product and a geometry (`ScanCase.cell`), where a receipt timing
-the same product (`chunk(SSD, ...)` with its skip, output width, chunk and geometry, row 1964) shows Dew's
-port of mamba_ssm's kernels (`mamba_ssd.ssd_scan`; "the port" below) faster than the recurrence template, each
-its old route's kernel and that receipt; every time below sets the template against that port, not against
-mamba_ssm's own kernels (tools/benchmark_recurrence.py's `mamba_ssm` arm): the
-scan's selector runs the port on them where it takes the call (`Op.declared`); the list shrinks as the
-template wins its cells. An A100's training of Nemotron-H 30B's SSD is the template's: its forward and
-gradient 1.898 ms against the port's 2.052, check 1 green from float64 over 8 draws (M-JS-271b-a100 at
-b5d605d1f09, ABBA of four turns at 1095 MHz). Warpgroup MMA's training is the template's: on a GH200 480GB,
-by device time, its forward and gradient 1.475 ms against the port's 2.065 on Nemotron-H 4B's SSD (its
-80-wide heads padded to
-the port's 128) and 0.865 against 0.836 on 30B's (LF-REC4-gh200 at 59b96a9b4c2), where an H100's had the
-port 1.592 against 1.877 and 0.660 against 0.820 (window-h100-c70aaa8-b8109ee). An A100's forward is the
-template's: 1.418 ms against the port's 1.506 on Nemotron-H
-4B's and 0.510 against 0.541 on 30B's (ssd-rounded-a100-fdab2424c), and warpgroup MMA's: on an H100 80GB HBM3
-0.211 ms against 0.241 on 30B's and 0.522 against 0.617 on 4B's, on a GH200 480GB 0.207 against 0.225 and
-0.509 against 0.595 (FS-RECROUTES-h100 and -gh200 at 26d3fdf5df: cold, exclusive, two rounds alternating the
-arms' order). The template trains the rated scan's bf16
-calls under either forms, its intermediates in fp32's three parts under the accurate ones, and an fp32 call
-under the fast forms (`mainloop_backward.fast_backward_form`); an fp32 call under the accurate ones it does
-not, by its refusal, not a cell: at the default precision the port then trains it, its products one TF32 as
-mamba_ssm's, and at a precision above it (the accurate numerics', `dew.nn.numerics.ACCURATE`) the port
-declines too (`_port_precision`) and the portable math trains it at that precision. An fp16 call's
-gradient the template refuses alike (no recording holds mamba_ssm's fp16 backward against it), so the port,
-the next kernel that takes it, trains it on a GPU: a refusal's route, not a cell (row 5739)."""
-
 SCAN: Op[ScanCase] = Op(Choice.SSD, (Kernel('mosaic_gpu', (*SSD_SUPPORTS[:3], *TEMPLATE_SUPPORTS)),
                                SSD_PORT, Kernel('tpu', TPU_SCAN_SUPPORTS),
-                               Kernel('xla', (), generic=True)), declared=SCAN_CELLS)
-"""The rated scan's selector: on a declared port cell (`SCAN_CELLS`) the port where it takes the call;
-otherwise the first of its kernels that takes the call, by what each takes (no table of GPUs): the
-recurrence template at its derived tiles (`TEMPLATE_SUPPORTS`, under the port's trace and placement), the
-port of mamba_ssm's kernels on any GPU Dew's Triton kernels run on, the TPU's Pallas scan where its tiling
-covers the geometry, else the portable math (a GPU no row named took it, 103 ms a training step of
-Nemotron-H 30B's where the port took 2.58, template review 2026-10-26 P1-1)."""
+                               Kernel('xla', (), generic=True)))
+"""The rated scan's selector: the first of its kernels that takes the call, by what each takes (no table of
+GPUs or cells): the recurrence template at its derived tiles (`TEMPLATE_SUPPORTS`, under the port's trace and
+placement), Dew's port of mamba_ssm's kernels (`mamba_ssd.ssd_scan`) on any GPU Dew's Triton kernels run on,
+the TPU's Pallas scan where its tiling covers the geometry, else the portable math (a GPU no row named took
+it, 103 ms a training step of Nemotron-H 30B's where the port took 2.58, template review 2026-10-26 P1-1).
+The template is faster than the port on every GPU timed: on an A100 Nemotron-H 4B's bf16 training with a
+wide output, the port's last cell, 3.928 ms against the port's 4.907 and its forward 0.983 against 1.573
+(REC-15657-wide2-a100-47da146b, one session, ABBA three rounds); 30B's training 1.898 against 2.052
+(M-JS-271b-a100); on a GH200 4B's training 1.475 against 2.065 (LF-REC4-gh200). It trains the rated scan's
+bf16 calls under either forms, its intermediates in fp32's three parts under the accurate ones, and an fp32
+call under the fast forms (`mainloop_backward.fast_backward_form`); an fp32 call under the accurate ones it
+does not, by its refusal: at the default precision the port then trains it, its products one TF32 as
+mamba_ssm's, and at a precision above it (`dew.nn.numerics.ACCURATE`) the port declines too
+(`_port_precision`) and the portable math trains it. An fp16 call's gradient the template refuses alike, so
+the port, the next kernel that takes it, trains it on a GPU (row 5739)."""
 
 
 def _ssd_ported(x, dt, A, B, C, D, state, chunk_size: int, starts):

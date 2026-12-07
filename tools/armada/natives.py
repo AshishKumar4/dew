@@ -229,7 +229,7 @@ class Capture:
         stacks' text, which carries each process's own output (audit, 2026-12-02: an abort whose stderr said
         "worker ended by signal 6" read as unread, and output could mimic a read). A mark says how the
         collector read a process, not that its stacks are kept: an exception that rests on them rests on the
-        record itself. The land queue publishes a red that does not repeat only on both (bible §88)."""
+        record itself. The land queue publishes a red that does not repeat only on both."""
         ended = max(self.signalled, self.recorded)
         return {"capture": "armed" if self.variables else self.why or "not armed",
                 **({"natives": "read" if self.read == ended else "unread"} if ended else {})}

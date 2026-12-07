@@ -7,7 +7,7 @@ longest unit's at its rate (`walked`, ties broken by the units in series, `dew.a
 cores' rate is the generation's (`GpuTarget.tensor_rate`), the vector and special-function rates its
 architecture's (`targets.Architecture.vector_per_clock`, `exponentials_per_clock`), shared memory's its
 multiprocessor's (`Multiprocessor.shared_bytes_per_clock`). Nothing ranks a launch's configs by it
-(bible §6: configs are derived); the derivation prices a form a template's algebra takes by it
+(kernel-templates.md §7: configs are derived); the derivation prices a form a template's algebra takes by it
 (`dew.algebra.derive`, `dew.algebra.carry`)."""
 
 
@@ -597,6 +597,15 @@ def chained(work: Work, target: targets.GpuTarget) -> float:
     return max(map(seconds, work.chains), default=0.0)
 
 
+def waited_whole(work: Work, target: targets.GpuTarget) -> float:
+    """The seconds the longest of `work`'s paths waits on copies no slot of a ring hides
+    (`Chain.whole_copies`, their bytes) at the part's latencies (`GpuTarget.copy_latency`); 0 where the part
+    measured none."""
+    copied, per_byte = target.copy_latency or (0.0, 0.0)
+    return max((chain.whole_copies * copied + chain.whole_copy_bytes * per_byte for chain in work.chains),
+               default=0.0)
+
+
 def walked(work: Work, target: targets.GpuTarget) -> float:
     """The seconds a program of a template's tile walk spends on `work` by the work-span model: its units'
     work overlapped, each at its rate on one multiprocessor, the longest unit's time (`units`), or its span
@@ -682,7 +691,9 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     so its tensor cores' seconds and its issue slots' add where another launch's take the longer: a GH200
     ran the attention forward at B2 S8192 32/8 d128 causal at 1.930 ms on 64 x 128 tiles of two consumers,
     2.143 on 64 x 64 of two and 2.311 on 64 x 64 of three (M-NA-41d), the order its longer-of price
-    inverted (NA41)."""
+    inverted (NA41). Programs of it held together on a multiprocessor overlap each other's turns, each wave
+    at the programs it holds (`resident_wave`): one alone adds its two and the copies it waits whole
+    (`waited_whole`), two or more share each unit and compute through each other's waits."""
     count = max(programs, 1)
     shared = {unit: getattr(work, unit) / count for unit in (*ISSUED_UNITS, "device_bytes")}
     per_program = dataclasses.replace(work, **shared, kernels=0)
@@ -690,16 +701,24 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     waves = spread(count, wave(target.multiprocessors, resident))
     at = rates(target, device=False)
     on_units = units(per_program, at)[0]
-    throughput = max(max(on_units), on_units.tensor + on_units.issue if serial else 0.0)
+    exposed = waited_whole(per_program, target)
 
     multiprocessor = target.architecture.multiprocessor
     hiding = multiprocessor is None or multiprocessor.programs_hide_issue
 
     def resident_wave(held: int) -> float:
         # `held` programs at once on a multiprocessor: their units shared, their warps hiding each other's
-        # issue intervals where its programs' warps do.
-        return held * max(throughput, latency_bound(per_program, at, target,
-                                                    held=(held if hiding else 1) * warps))
+        # issue intervals where its programs' warps do. A serial launch's programs each wait out their own
+        # products and their issue in turn, while another's take the units it leaves: held together, each
+        # unit's whole share, never less than one program's tensor and issue seconds one after another; a
+        # program alone waits out the copies no slot ahead hides too, which another beside it computes
+        # through (M-NA-154 on an A100, d256: its dQ launch at two resident programs and one stage 25.5 ms,
+        # at one program and two stages 30.8; its dK/dV at one program, one stage 50.9, two 40.1).
+        bound = latency_bound(per_program, at, target, held=(held if hiding else 1) * warps)
+        overlapped = held * max(max(on_units), bound)
+        if not serial:
+            return overlapped
+        return max(overlapped, on_units.tensor + on_units.issue + (exposed if held == 1 else 0.0))
 
     # Its full waves at the residency it holds, then its last at the programs left (the review of
     # lane/toolkit 61dd3c7d2: three programs at two resident are a wave of two and one of one).

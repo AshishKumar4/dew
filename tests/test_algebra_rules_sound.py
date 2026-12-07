@@ -7,7 +7,7 @@ declarations), so no rule escapes and none drifts from its proof (docs/design/al
   instantiation the rule's conditions admit over a universe of shapes (scalars, vectors, matrices, a batch
   of matrices) and parameters (plain, transposed and batched products, every broadcast of a lower rank),
   each side of one shape. Its conditions on dtypes (`plain`, `narrowed`), on a scale's being a power of two
-  (`exact_scale`) and on magnitudes (`log2_bound`, `log2_floor`, `reach`, `least`: bible §6's dominance
+  (`exact_scale`) and on magnitudes (`log2_bound`, `log2_floor`, `reach`, `least`: algebra.md §6.3's dominance
   rule) are rounding's, which a real identity reads nothing of; a logarithm's operand is positive, its
   domain, as is a term a condition asks be a positive scale (`positive_scale`) or positive (`positive`, a
   root's). A rule no instantiation admits is vacuous, and fails;

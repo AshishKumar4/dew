@@ -787,8 +787,8 @@ def a_bf16_tier_three_qwen3_next_steps_through_dews_native_kernels(tmp_path):
     model = transformers.Qwen3NextForCausalLM(transformers.Qwen3NextConfig(**QWEN3_NEXT_GPU)).eval()
     model.save_pretrained(tmp_path)
     # Held on the host (`on_host`): a GPU tier part's prepare, its device compiling only, places nothing
-    # (bible §8), so it traces and lowers the step below and reaches the check-1 site, whose run places each
-    # call's operands as a host tree's are.
+    # (testing.md, GPU landing), so it traces and lowers the step below and reaches the check-1 site, whose
+    # run places each call's operands as a host tree's are.
     loaded = Pretrained.load(tmp_path, dtype="bfloat16", fallback="torchax", on_host=True)
     params = dict(loaded.variables["params"])
     tokens = np.random.default_rng(0x13280).integers(0, QWEN3_NEXT["vocab_size"], (ROWS, SEQ + 1)).astype(

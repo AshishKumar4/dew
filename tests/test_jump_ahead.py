@@ -13,6 +13,7 @@ from test_compile_ahead import gpus
 
 from dew._records import record
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.decoder_block import DECODER_REMAT, REMAT_POLICIES
 from dew.objectives.lm import LMObjective
 from dew.training import MeshSpec, Trainer
 
@@ -80,3 +81,117 @@ def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch, 
     plan = searched(decoder(room))
     probes = plan["probes"]
     assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
+
+
+HEAVY_TEXT = {"text": (np.arange(4 * (SEQ + 1)).reshape(4, SEQ + 1) * 7 % 256).astype(np.int32)}
+"""A batch of four rows over a vocabulary of 256: its logits and activations light beside a wide block's
+weights, as a 9B's step's are beside its block (the regime where a jump's place clears little)."""
+
+
+def looped_decoder(limit: int, policy=None, *, heavy: bool = False, gathered: bool = False
+                   ) -> tuple[Trainer, dict]:
+    """The decoder (`Sourced`) with its middle layers looped twice, the loss weighing each pass's exit alike,
+    fully sharded over two compile-only H100s whose allocators hold `limit` bytes, its step whole,
+    recomputing as `policy` states (a `DECODER_REMAT` place; its model's own where None), its loop reading
+    its block gathered as the run states where `gathered`; and the batch it steps on. A `heavy` one's block
+    weights outweigh its step's activations (`HEAVY_TEXT`)."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    shape = ({"vocab_size": 256, "emb_features": 1024, "num_heads": 8, "mlp_features": 8192} if heavy
+             else {"vocab_size": VOCAB, "emb_features": 128, "num_heads": 2, "mlp_features": 512})
+    model = Sourced(num_layers=4, max_seq_len=SEQ, loop=Loop(2, layers=(1, 3), gathered=gathered), **shape)
+    model = model if policy is None else model.with_remat(policy)
+    objective = LMObjective(model, seq_len=SEQ, pass_weights="mean")
+    trainer = Trainer(objective, optax.sgd(1e-2), key=jax.random.key(0),
+                      mesh=MeshSpec(fsdp=2).build(gpus("sm90", 2, limit=limit)), split=1)
+    return trainer, HEAVY_TEXT if heavy else TEXT
+
+
+def planned(trainer: Trainer, batch: dict) -> dict:
+    """The plan `trainer`'s step on `batch` compiled ahead settles (`compile_ahead`)."""
+    from dew.training.ahead import compile_ahead
+
+    return record(compile_ahead(trainer, batch).plan, "plan")
+
+
+def reducing(trainer: Trainer, batch: dict) -> tuple[dict, int]:
+    """The plan `trainer`'s step on `batch` compiled ahead settles, and how many reductions (all-reduces and
+    reduce-scatters, fused or not) the executable it admits holds: a looped block read gathered reduces its
+    gradient once a layer, not once a pass."""
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training.ahead import compile_ahead
+
+    plan = record(compile_ahead(trainer, batch).plan, "plan")
+    assert trainer.executable is not None
+    return plan, sum(1 for instruction in hlo_instructions(trainer.executable).values()
+                     if {"all-reduce", "reduce-scatter"} & {instruction.op, *instruction.fused})
+
+
+def read(plan: dict) -> list[tuple[bool, bool]]:
+    """Each compile of `plan`'s search: whether it fit, and whether it read the looped block gathered."""
+    return [(probe["fits"], probe.get("loop_gathered", False)) for probe in plan["probes"]]
+
+
+@pytest.mark.parametrize("policy", DECODER_REMAT, ids=[str(index) for index in range(len(DECODER_REMAT))])
+def test_a_roomy_looped_start_reads_its_block_gathered_within_two_compiles(tmp_path, monkeypatch, policy):
+    """A looped decoder fully sharded over two H100s with room to spare, recomputing as each place of a
+    decoder's ladder states: its start fits at its one compile, and its block read gathered once (one
+    reduce-scatter of its gradient a layer where each pass reduced its own) is its second, taken as it
+    fits, its headroom holding the copy and the gradient's partial sum the planner reads off the placed
+    state; the plan admitted reads it gathered (row 15418)."""
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    plan = planned(*looped_decoder(ROOMY, policy))
+    assert read(plan) == [(True, False), (True, True)] and plan.get("loop_gathered") is True, plan
+
+
+def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_runs(tmp_path, monkeypatch):
+    """The program a roomy looped start's plan admits, its block read gathered by its search, reduces as a
+    run that states its loop gathered reduces, fewer times than the snug start's sharded one, which reduces
+    each pass's gradient (row 15418: the plan's gathering is the program it runs, not its label)."""
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    roomy, chosen = reducing(*looped_decoder(ROOMY))
+    sharded, gathered = roomy["probes"]
+    room = ROOMY - sharded["headroom"] + (gathered["temp"] - sharded["temp"]) // 4
+    snug, kept = reducing(*looped_decoder(room))
+    _, stated = reducing(*looped_decoder(ROOMY, gathered=True))
+    assert read(roomy)[-1] == (True, True) and read(snug) == [(True, False)], (roomy, snug)
+    assert chosen == stated < kept, (chosen, stated, kept)
+
+
+def test_a_snug_looped_start_keeps_its_block_sharded_where_its_headroom_holds_no_gathered_copy(
+        tmp_path, monkeypatch):
+    """The looped decoder on H100s whose allocators hold its sharded step and a quarter of what reading its
+    block gathered adds: its start fits at its one compile and its headroom holds no gathered copy, so it
+    asks no second, its plan sharded (row 15418)."""
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    sharded, gathered = planned(*looped_decoder(ROOMY))["probes"]
+    room = ROOMY - sharded["headroom"] + (gathered["temp"] - sharded["temp"]) // 4
+    plan = planned(*looped_decoder(room))
+    assert read(plan) == [(True, False)] and "loop_gathered" not in plan, plan
+
+
+def test_a_tight_looped_start_compiles_its_jump_sharded_where_the_place_holds_no_gathered_copy(
+        tmp_path, monkeypatch):
+    """A looped decoder whose block's weights outweigh its step's activations, on H100s holding what its
+    step needs recomputing as `minimal` states: its start misses, and its second compile is the place its
+    schedule reads as fitting, read sharded, as before row 15418, what that place clears the start's
+    shortfall by holding no gathered copy of the block; it fits, the jump its plan."""
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    minimal = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"], heavy=True))
+    room = ROOMY - minimal["probes"][0]["headroom"]
+    plan = planned(*looped_decoder(room, heavy=True))
+    assert read(plan) == [(False, False), (True, False)] and plan["jump"]["jumped"], plan
+
+
+def test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_place_holds_it(
+        tmp_path, monkeypatch):
+    """The looped decoder on H100s holding what its step needs recomputing as `minimal` states and half its
+    block's gathered copy beside it: its start misses, and its second compile is the place its schedule
+    reads as fitting, read gathered, as what that place clears the start's shortfall by holds the copy on
+    every process; it fits, the gathered jump its plan (row 15418: within the search's two compiles)."""
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    sharded, gathered = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"]))["probes"]
+    room = ROOMY - gathered["headroom"] + (sharded["headroom"] - gathered["headroom"]) // 2
+    plan = planned(*looped_decoder(room))
+    assert read(plan) == [(False, False), (True, True)] and plan.get("loop_gathered") is True, plan
+    assert plan["jump"]["jumped"] and plan["jump"]["rung"].get("loop_gathered") is True, plan["jump"]

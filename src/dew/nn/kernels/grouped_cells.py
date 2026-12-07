@@ -189,7 +189,7 @@ class Scoreboard(NamedTuple):
         XLA's within `generation.PARITY` and its program's temporaries (its workspace among them) no more
         than XLA's, both measured. Overlapping rounds are no parity of their own: a retime's 25 rounds
         overlapped at a GH200's Qwen3-32B qkv kernel gradient whose median ran 1.072x XLA's (M-NG-85), a loss
-        past 5% (bible §6)."""
+        past 5% (kernel-templates.md §7)."""
         template, reference, (held, theirs) = self.times[made][projection]
         return template[1] <= generation.PARITY * reference[1] and held <= theirs
 
@@ -450,6 +450,30 @@ M_AL_7 = ("M-AL-7c-gh200 and M-AL-7d-gh200 (a GH200, main 3e92ca8fe, CUPTI media
           "on 8 seeds against float64 truth at M-NG-82u-gh200); the template with the epilogue apart "
           "1.2-1.9x XLA's")
 
+AL_EPILOGUED = ("AL-EPILOGUED-CELLS-7ce40a049 (a GH200, main 7ce40a0491, CUPTI medians of 5 turns): the "
+                "product with its epilogue in the template's launch against XLA's dot with that epilogue "
+                "fused into its GEMM fusion, over the faster of XLA's arm and its A/A; check 1 on 8 seeds "
+                "against float64 truth wherever the template ran at or under 0.95x one of them")
+
+EPILOGUED_GH200 = (
+    (12288, CONVERTED, (2560, 64), 0.759), (12288, CONVERTED, (2560, 8192), 0.979),
+    (12288, CONVERTED, (2560, 9216), 0.909), (12288, CONVERTED, (64, 2560), 0.913),
+    (24576, CONVERTED, (2560, 4096), 0.951), (24576, CONVERTED, (2560, 8192), 0.874),
+    (24576, CONVERTED, (2560, 9216), 0.895), (24576, CONVERTED, (4096, 2560), 0.972),
+    (49152, CONVERTED, (2560, 1024), 0.964), (49152, CONVERTED, (2560, 4096), 0.938),
+    (49152, CONVERTED, (2560, 8192), 0.879), (49152, CONVERTED, (2560, 9216), 0.848),
+    (24576, CONVERTED, (2560, 64), 1.033), (49152, CONVERTED, (2560, 64), 1.056),
+    (12288, ADDED, (1024, 2560), 1.158), (24576, ADDED, (1024, 2560), 1.249),
+    (49152, ADDED, (1024, 2560), 1.263),
+)
+"""Qwen3.5-4B's epilogued projection forwards AL-EPILOGUED-CELLS timed on a GH200 (`AL_EPILOGUED`):
+each its tokens, its epilogue (`CONVERTED`, `ADDED`), its matrix `[in, out]` and the template's median over
+the faster of XLA's two arms, its winner the template's at or under 1 (each passed check 1) and XLA's above. A
+product the template ran faster than XLA by less than 5% there took no check 1 and holds no cell of its own:
+its bare product's route, as every product's whose epilogue no receipt timed (the receipt's 12288 x 2560 ->
+1024 and -> 4096, its 64-, 4096-, 8192- and 9216-deep forwards into 2560 at each count but those listed, its
+24576 x 2560 -> 1024)."""
+
 Cell = tuple[str, Made, bool, bool]
 """A receipt's cells' generation, what they make, and whether a prologue forms their rows and an epilogue
 writes their output (`MEASURED`)."""
@@ -457,8 +481,8 @@ writes their output (`MEASURED`)."""
 
 def timings() -> tuple[Timing, ...]:
     """Every product a receipt timed (`Timing`): the 4B's (`FOUR_B_CELLS`), a TPU v5e's (`V5E_TIMED`), the
-    normed projections' (`NORMED`), the epilogued ones' (`EPILOGUED`) and each scoreboard's (`SCOREBOARDS`),
-    the one source `MEASURED` and `grouped_matmul.DECLARED` both read."""
+    normed projections' (`NORMED`), the epilogued ones' (`EPILOGUED`, `EPILOGUED_GH200`) and each scoreboard's
+    (`SCOREBOARDS`), the one source `MEASURED` and `grouped_matmul.DECLARED` both read."""
     return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
               for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
             *(Timing('v5e', made, matrix, Timed(frozenset(ratios), 8192, 8192, stored=STORED[made]),
@@ -470,6 +494,11 @@ def timings() -> tuple[Timing, ...]:
               for made in (Made.FORWARD, Made.KERNEL_GRADIENT) for matrix in sorted(timed.matrices)),
             *(Timing('sm90', Made.FORWARD, matrix, timed, TEMPLATE, M_AL_7, epilogued=True)
               for timed in EPILOGUED for matrix in sorted(timed.matrices)),
+            *(Timing('sm90', Made.FORWARD, matrix,
+                     Timed(frozenset({matrix}), rows, rows, stored='bfloat16', epilogue=epilogue),
+                     TEMPLATE if ratio <= 1 else REFERENCE,
+                     f"{AL_EPILOGUED}: the template {ratio:.3f}x XLA's", epilogued=True)
+              for rows, epilogue, matrix, ratio in EPILOGUED_GH200),
             *(timing for board in SCOREBOARDS for timing in board.timings()))
 
 
