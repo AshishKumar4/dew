@@ -150,20 +150,23 @@ def test_a_rate_past_float32s_range_scans_as_the_recurrence_interpreted(case):
     time (`selective_support.stepwise`, check 1; rows 8491, 8722). At `dt = 2^-126` every term of `dx` lies
     within the backward's headroom of fp32's least normal, the fast form's edge (`selective.backward`, row
     15543), which the accurate forms' portable scan holds (test_mamba's rate past the range): there `dx` is
-    left out of the judged leaves."""
+    left out of the judged leaves, and still finite."""
     template = jax.jit(with_gradients(taken_scan(jnp.float32)))
     exact = jax.jit(with_gradients(stepwise))
 
     def judged(fn):
-        def without_dx(*arguments):
+        def within_the_edge(*arguments):
             out, _, *rest = fn(*arguments)
             return out, *rest
 
-        return without_dx if case == "a decay of e^-3" else fn
+        return within_the_edge if case == "a decay of e^-3" else fn
 
     assert_as_exact(judged(template), judged(exact), functools.partial(rate_past_the_range, case),
                     f"the selective template at a rate past float32's range, {case}", seeds=FEWEST_SEEDS,
                     truth_fn=judged(exact))
+    if case == "a decay of e^-3":
+        _, dx, *_ = template(*rate_past_the_range(case, 0))
+        assert np.all(np.isfinite(dx)), dx
 
 
 LARGE_INPUTS = ("normal step", "zero step", "skip cancelling", "subnormal skip cancelling",
@@ -1155,7 +1158,9 @@ def the_channel_walks_backward_holds_fp32s_range() -> None:
     `2^127` against states of `2^127` and `-2^127`, `dx = 2^127`, which the skip and the first state summed
     at no headroom took to `inf` (row 15860); (6) at fp32 operands a least-normal `B` under a step of
     `2^126` against a skip of `-1`, `dx = 2^-23`, and (7) a term `2^127 * 2` past fp32's largest against a
-    skip of `-2^127`, `dx = 2^127` (row 15543); each `dx` its terms' exact sum rounded once (`aligned_sum`);
+    skip of `-2^127`, `dx = 2^127` (row 15543); (6') four states' terms `g B dt = 2^110` at fp32 operands,
+    `dx = 2^112`, the backward's carried cotangent restored before its headroom meets the step (row 15880);
+    each `dx` its terms' exact sum rounded once (`aligned_sum`);
     and natively (8) a subnormal step's normal term. Runs interpreted on CPU and natively in
     `test_gpu_recurrence.selective_cells`."""
     def trained(*values):
@@ -1224,6 +1229,13 @@ def the_channel_walks_backward_holds_fp32s_range() -> None:
                     jnp.full((channels,), -1.0, f32), h0, (dy.astype(f32), dfinal))
     exact = aligned_sum([[f32(-1.0), f32(1.0)], [f32(1.0), f32(least), f32(2.0 ** 126)]])
     np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], float(exact))
+    # (6') Four states' terms `g B dt = 2^110` at no decay, `dx = 2^112`, which a backward taking its
+    # cotangents at a power of two below one, the headroom and its undoing on the step, overflowed.
+    dt = jnp.zeros((rows, length, channels), f32).at[:, -1, :].set(2.0 ** 110)
+    ones = jnp.ones((rows, length, states), f32)
+    _, dx, *_ = run(jnp.zeros((rows, length, channels), f32), dt, jnp.zeros((channels, states), f32), ones,
+                    ones, jnp.zeros((channels,), f32), h0, (dy.astype(f32), dfinal))
+    np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], 2.0 ** 112)
     # (7) A term past fp32's largest, `g B dt = 2^127 * 2`, against a skip of `-2^127`, `dx = 2^127`, which a
     # term taken unscaled before the headroom overflowed.
     dt = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(2.0)
@@ -1440,6 +1452,38 @@ def test_fast_selective_replays_a_nonfinite_state_sum_inside_its_channel_block()
             jnp.zeros(channels), h)
     np.testing.assert_array_equal(out, np.broadcast_to(np.where(flagged[:, 0], 0., states), out.shape))
     np.testing.assert_array_equal(final, h)
+
+
+def test_fast_selective_backwards_state_terms_cancel_past_fp32s_range():
+    """The fast selective scan's backward, its split forward pinned, where a state's terms pass fp32's range
+    before they cancel: channel 5 holds `+-2^127` in eight states under rates of `-2^-7` and no step, every
+    token's output cotangent one, so each state's `ddt` term `g A h` is `(T - t) 2^-7 (+-2^127)`, four of them
+    past fp32's largest before the other four cancel them, and the rate's `g h dt` a product past fp32's
+    largest times a zero step. The forward's outputs and final state as they were (its repair's), every
+    gradient its exact value (row 15880: the step's and the rate's were NaN, `g h` formed at no headroom and
+    summed so)."""
+    rows, length, channels, states = 1, 128, selective.block_scan.THREADS, 8
+    large = np.float32(2. ** 127)
+    x = jnp.zeros((rows, length, channels), jnp.float32)
+    flagged = np.isin(np.arange(channels), [5])[:, None]
+    held = jnp.where(flagged, jnp.array([large] * 4 + [-large] * 4), 1.)
+    h = jnp.broadcast_to(held, (rows, channels, states))
+    c = jnp.ones((rows, length, states), jnp.float32)
+    rates = jnp.full((channels, states), np.float32(-2. ** -7))
+    dy = jnp.zeros_like(x).at[:, :, 5].set(1.)
+    with generation.run_precision(dataclasses.replace(generation.numerics(), forms='fast')):
+        (out, final), dx, ddt, da, db, dc, dd, dh = jax.jit(
+            lambda *args: with_gradients(functools.partial(_routed_selective, affine=True))(*args[:-1],
+                                                                                           args[-1]))(
+            x, jnp.zeros_like(x), rates, jnp.zeros_like(c), c, jnp.zeros(channels), h,
+            (dy, jnp.zeros_like(h)))
+    np.testing.assert_array_equal(out, np.broadcast_to(np.where(flagged[:, 0], 0., states), out.shape))
+    np.testing.assert_array_equal(final, h)
+    for gradient in (ddt, dx, da, db, dd):
+        np.testing.assert_array_equal(gradient, 0.)
+    np.testing.assert_array_equal(dc, np.broadcast_to(held[5], dc.shape))
+    np.testing.assert_array_equal(dh[0, 5], np.float32(length))
+    np.testing.assert_array_equal(np.delete(np.asarray(dh)[0], 5, axis=0), 0.)
 
 
 def _split_pinned(positions: int):
