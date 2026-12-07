@@ -25,8 +25,9 @@ A cell's `retained` residual names match the decoder rung it represents (empty u
      "arms": [{"name": "fused", "implementation": "fused"}, {"name": "apart", "implementation": "apart"}]}
 
 `experts`: a MoE model's grouped SwiGLU experts (`moe.gated_experts`, `EXPERTS`) with the gated MLP named
-`fused` or `apart`, as `gated`'s arms: the rows sorted by expert, or read where they lie (`gathered`: the
-tokens, each slot's row gathered by the launch and written back at its slot).
+`fused` or `apart`, as `gated`'s arms and within its rung (`retained` likewise): the rows sorted by expert,
+or read where they lie (`gathered`: the tokens, each slot's row gathered by the launch and written back at
+its slot).
 
     {"builder": "tools/timing_cases.py:experts", "cells": [{"model": "qwen3-30b-a3b", "kind": "train"}],
      "arms": [{"name": "fused", "implementation": "fused"}, {"name": "apart", "implementation": "apart"}]}
@@ -186,8 +187,11 @@ def experts(cell: dict, implementation: str) -> tuple:
     slot), the same seeded tokens either way. The gated MLP named `implementation` ("fused": the paired
     product's epilogue the gated product and the down product's prologue it; "apart"), the arm refused where
     it takes another route, as `gated`'s; the routing held fixed, so a "train" cell's gradients are its rows'
-    (or tokens') and its three kernel stacks'."""
+    (or tokens') and its three kernel stacks'. Within a decoder's rung, as `gated`'s MLP is: nothing
+    recomputed, the cell's `retained` names kept (`moe.gated_experts` keeps the formed gated product for the
+    down kernel gradient where the rung keeps it, `gated_mlp.kept_gated_product`)."""
     from dew.nn import moe
+    from dew.nn.residuals import recomputing
 
     width, hidden, count, top_k = EXPERTS[cell["model"]]
     rng = np.random.default_rng(0)
@@ -211,8 +215,9 @@ def experts(cell: dict, implementation: str) -> tuple:
 
     layer, x = (gathered, tokens) if cell.get("gathered") else (sorted_rows, tokens[rows])
     choices = {"grouped_matmul": "mosaic"} if implementation == "fused" else {}
-    return _taken(cell, layer, (x, *stacks), rng, "gated_mlp", implementation,
-                  {"gated_mlp": implementation, **choices})
+    with recomputing((), retained=tuple(cell.get("retained", ()))):
+        return _taken(cell, layer, (x, *stacks), rng, "gated_mlp", implementation,
+                      {"gated_mlp": implementation, **choices})
 
 
 def _mlp(cell: dict, choice: str, implementation: str, choices: dict) -> tuple:
