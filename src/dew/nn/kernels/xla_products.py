@@ -17,7 +17,7 @@ from jax.custom_derivatives import SymbolicZero
 
 from ... import _facts
 from ..derivative_kinds import KernelGlue, Protected
-from ..derivatives import Realization, Statement, bind, contracted, declared_tangent
+from ..derivatives import Realization, Statement, bind, contracted, declared_tangent, held_together
 from ..precision import accumulated, at_least_fp32, ragged, rounded_operand, scaled_partial, stated_algorithm
 from . import generation, targets
 from .templates.product import SCALE_DEPTH
@@ -444,14 +444,8 @@ def _projection_formed(*tangents) -> tuple:
     its dtype before the derivative widens it, an activation's bf16 direction or cotangent fused into no
     wider expression (XLA's excess-precision simplification, `SimplifyFPConversions`, drops a round trip
     through bf16 a fusion forms), and, both live, the transpose returns `x`'s cotangent only with the
-    kernel's gradient formed."""
-    live = [index for index, tangent in enumerate(tangents)
-            if not isinstance(tangent, SymbolicZero) and jnp.issubdtype(tangent.dtype, jnp.inexact)]
-    if not live:
-        return tangents
-    formed = jax.lax.optimization_barrier(tuple(tangents[index] for index in live))
-    held = dict(zip(live, formed, strict=True))
-    return tuple(held.get(index, tangent) for index, tangent in enumerate(tangents))
+    kernel's gradient formed (`held_together`)."""
+    return held_together(tangents)[0]
 
 
 portable_projection = bind(
