@@ -39,8 +39,15 @@ from dew.algebra.scan import Reads
 from dew.batch import document_firsts
 from dew.mesh import mesh_axes
 from dew.nn import norms
-from dew.nn.derivative_kinds import KernelGlue, Protected
-from dew.nn.derivatives import contracted, declared_tangent, with_gradients_formed_at
+from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivatives import (
+    Realization,
+    Statement,
+    bind,
+    contracted,
+    declared_tangent,
+    with_gradients_formed_at,
+)
 from dew.nn.inputs import cu_seqlens
 from dew.nn.kernels import recurrence_coupled
 from dew.nn.nested import nested
@@ -1366,8 +1373,8 @@ def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0
     def replayed(operands, h):
         return each(replayed_one)(*_mapped_alike((operands, h)))
 
-    return contracted("test_the_chunked_delta_rule_holds_every_order")(
-        generation.linear_tangent(walking, adjoint, replayed, kind=Protected(), live_cotangents=True))
+    return bind(Statement("test_the_chunked_delta_rule_holds_every_order", meaning=replayed),
+                Realization(lambda operands, h: walking(operands, h)[0], forward=walking, pulled=adjoint))
 
 
 def port_kernel(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,
@@ -1499,8 +1506,8 @@ def _portable_training(kernel_of: Callable[..., str]) -> bool:
 def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tuple[int, ...],
                  decay: int | None = None):
     """`run(kernel, *operands)` on the kernel a selector gives each product (`kernel_of('forward')`,
-    `kernel_of('training')`), differentiated at every order through the portable math (`run('xla', ...)`,
-    `generation.linear_tangent`): the forward's kernel where no derivative is taken, the training kernel's
+    `kernel_of('training')`), bound as a launch of the portable math (`run('xla', ...)`,
+    `derivatives.bind`): the forward's kernel where no derivative is taken, the training kernel's
     forward and its own pullback in reverse mode, and the portable tangent, in the kernels' dtypes, in
     forward mode however a jit, a scan or a remat staged the call, where a kernel's custom VJP gives none
     (row 2395). The training kernel's forward runs as it is (not `nested`), so the residuals its port names
@@ -1547,9 +1554,10 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
         formed = with_gradients_formed_at(tuple(jax.tree.unflatten(structure, leaves)), parameters)
         return tuple(jax.tree.leaves(formed))
 
-    return contracted("test_the_chunked_op_holds_every_order")(
-        generation.linear_tangent(opened, pulled, portable, primal=primal, nested=False, kind=KernelGlue(),
-                                  live_cotangents=True, live_forward=True))(*operands)
+    chunked = bind(Statement("test_the_chunked_op_holds_every_order", meaning=portable),
+                   Realization(primal, launch=True, forward=opened, pulled=pulled, primal=primal,
+                               nested=False, live_forward=True))
+    return chunked(*operands)
 
 
 def entering_memory(rule, query, key, value, g, beta, starts, *, axis: str, chunk_size: int, state=None):

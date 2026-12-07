@@ -1456,8 +1456,8 @@ def test_a_launchs_call_and_its_gradients_product_are_two_launches_in_either_ord
     order in one process: each its own launch (`report.launch_digest`, its calls' caller), read back in its
     own mode (`report.traced`, which a program's refusal's verdict keys on, `_held`), the two verdict keys
     apart (`_verdict_key`). One digest for both, the registry kept the first mode, and a training program's
-    refusal was stored as the forward's verdict, a later start meeting it again by a whole-program compile
-    (the evening audit's KPM-01)."""
+    refusal was stored as the forward's verdict, a later start meeting it again by a whole-program
+    compile."""
     name, dtype = 'kimi-linear-kda', jnp.bfloat16
     # A length of its own a parametrization: a launch identity neither order traced before.
     length = 256 if first else 512

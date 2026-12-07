@@ -279,9 +279,10 @@ def _backward_rule(shape: Walk, residuals, cotangents):
     return dx, dg, leaving[:, 0], None
 
 
-_scan = derivatives.contracted("test_the_diagonal_scan_holds_its_orders")(
-    derivatives.declared_derivative(derivative_kinds.KernelGlue(), _primal, _forward_rule, _backward_rule,
-                                    nondiff_argnums=(4,)))
+_scan = derivatives.bind(
+    derivatives.Statement("test_the_diagonal_scan_holds_its_orders",
+                          law=derivatives.Reverse(_forward_rule, _backward_rule), nondiff_argnums=(4,)),
+    derivatives.Realization(_primal, kind=derivative_kinds.KernelGlue()))
 
 
 def diagonal_scan(x, g, state, starts, *, family: mosaic.Family, interpret: bool = False):

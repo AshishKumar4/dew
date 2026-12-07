@@ -446,8 +446,10 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
             (grads, dh0, tabled_grads), None if dskip is None else dskip.astype(skip.dtype))
         return (*grads, None if state is None else dh0, None, None, dskip, tabled_grads, dreads, None, None)
 
-    rule = derivatives.contracted("test_the_template_rule_holds_its_orders")(
-        derivatives.declared_derivative(derivative_kinds.KernelGlue(), primal, forward, backward))
+    rule = derivatives.bind(
+        derivatives.Statement("test_the_template_rule_holds_its_orders",
+                              law=derivatives.Reverse(forward, backward)),
+        derivatives.Realization(primal, kind=derivative_kinds.KernelGlue()))
     return rule(query, key, value, g, beta, state, starts, firsts, skip, table, reads, gate, weight)
 
 

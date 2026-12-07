@@ -1385,9 +1385,10 @@ def _scan_backward(scan: Scan, residuals, grads):
     return (dx, ddt, da, db, dc, dd, dstate, None, *(() if not table else (dgiven, *(None,) * 5)))
 
 
-_scan = derivatives.contracted("test_the_selective_scan_holds_its_orders")(
-    derivatives.declared_derivative(derivative_kinds.KernelGlue(), _scan_primal, _scan_forward,
-                                    _scan_backward, nondiff_argnums=(8,)))
+_scan = derivatives.bind(
+    derivatives.Statement("test_the_selective_scan_holds_its_orders",
+                          law=derivatives.Reverse(_scan_forward, _scan_backward), nondiff_argnums=(8,)),
+    derivatives.Realization(_scan_primal, kind=derivative_kinds.KernelGlue()))
 
 
 def splits(dtype, target: targets.GpuTarget, *, forked: bool, training: bool) -> bool:

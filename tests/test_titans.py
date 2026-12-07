@@ -239,6 +239,18 @@ def test_ttts_prefix_keeps_cancelling_large_and_small_steps_finite():
     assert float(bias_sub[0, 0, 0, 0]) == big - 4.0, bias_sub
 
 
+def test_a_prefixs_pullback_keeps_a_small_cotangent_between_cancelling_large_ones():
+    """`recurrence_inner._prefix_added`'s reverse prefix (its stated transpose, `_prefix_added_rev`, row
+    14200) of the cotangents `[2^126, 2^-30, -2^126]`: the first step's `2^-30` exactly, and the entering
+    value's, where a reverse running sum in fp32 cancels the large pair after absorbing the small one, 0: the
+    witness its rule stands on, which its plain formula's derivative fails."""
+    steps = jnp.zeros((3,), jnp.float32)
+    _, pull = jax.vjp(lambda e, s: recurrence_inner._prefix_added(0, e, s), jnp.zeros((), jnp.float32), steps)
+    d_entering, d_steps = pull(jnp.asarray([2.0 ** 126, 2.0 ** -30, -(2.0 ** 126)], jnp.float32))
+    assert float(d_steps[0]) == np.float32(2.0 ** -30), d_steps
+    assert float(d_entering) == np.float32(2.0 ** -30), d_entering
+
+
 def test_layer_normed_large_cotangent_and_folded_corners_stay_in_range():
     """`recurrence_inner.layer_normed` keeps both forward and pullback (and second-order `jvp` of `grad`)
     finite across every scale corner: a cotangent of `2^110` over centered `2^32` and root `2^50` at
