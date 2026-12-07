@@ -1308,18 +1308,18 @@ test's cache directories, which the twin of a shipped type never reads, are not 
 
 
 def _shipped(model_type: str, registered: tuple[type, object] | None) -> bool:
-    """Whether `registered` (`_registered`) is the config class and causal LM transformers' own mapping holds
-    for `model_type`: each named there for the type (`CONFIG_MAPPING_NAMES`,
-    `MODEL_FOR_CAUSAL_LM_MAPPING_NAMES`) and defined in transformers, not a class a module or script
-    registered at runtime under a shipped name."""
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+    """Whether `registered` (`_registered`) is a type transformers ships: its causal LM the class
+    transformers' own mapping names for `model_type` (`MODEL_FOR_CAUSAL_LM_MAPPING_NAMES`), and it and its
+    config class defined in transformers, not a class a module or script registered at runtime (under a
+    shipped name or its own)."""
     from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 
     if registered is None:
         return False
-    names = (CONFIG_MAPPING_NAMES.get(model_type), MODEL_FOR_CAUSAL_LM_MAPPING_NAMES.get(model_type))
-    return all(getattr(kind, "__name__", None) == named and kind.__module__.split(".")[0] == "transformers"
-               for kind, named in zip(registered, names, strict=True))
+    config_class, causal_lm = registered
+    named = MODEL_FOR_CAUSAL_LM_MAPPING_NAMES.get(model_type)
+    return (named is not None and isinstance(causal_lm, type) and causal_lm.__name__ == named
+            and all(kind.__module__.startswith("transformers.") for kind in (config_class, causal_lm)))
 
 
 def _registered(source: ModelSource, config: PretrainedConfig) -> tuple[type, object] | None:

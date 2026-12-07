@@ -468,13 +468,15 @@ def test_a_reused_process_is_held_by_one_use_and_kept_only_for_what_it_was_start
         with reused("tier2-twin-held", os.getpid, _TWIN_READS) as process:
             return process.call(os.getpid)
 
-    with reused("tier2-twin-held", os.getpid, _TWIN_READS) as first:
-        with reused("tier2-twin-held", os.getpid, _TWIN_READS) as second:
-            inner = second.call(os.getpid)
-            assert inner != first.call(os.getpid)
+    with (reused("tier2-twin-held", os.getpid, _TWIN_READS) as first,
+          reused("tier2-twin-held", os.getpid, _TWIN_READS) as second):
+        inner = second.call(os.getpid)
+        assert inner != first.call(os.getpid)
     assert borrowed() == inner
     assert borrowed(DEW_DATA_CACHE="elsewhere") == inner
-    assert borrowed(OMP_NUM_THREADS="1") != inner
+    # A thread count other than the one this process holds.
+    threads = "3" if os.environ.get("OMP_NUM_THREADS") == "2" else "2"
+    assert borrowed(OMP_NUM_THREADS=threads) != inner
 
 
 def test_a_verification_of_remote_code_is_recorded_under_its_commit(tmp_path):
