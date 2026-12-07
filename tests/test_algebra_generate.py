@@ -80,7 +80,8 @@ def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects
     calls = {}
     for name in ("apart", "alike"):
         values = [getattr(statement, "value", None) for statement in found[name].statements]
-        calls[name] = {value.callee for value in values if isinstance(value, printed.Call) and value.callee in found}
+        calls[name] = {value.callee for value in values
+                       if isinstance(value, printed.Call) and value.callee in found}
     assert len(helpers) == 1 and calls == {"apart": helpers, "alike": helpers}, (helpers, calls)
     # Each form, emitted calling the helper, computes its mask on values of both signs.
     emitted = printed.loaded_module("\n\n".join(form.render(name) for name, form in found.items()), "shared")
