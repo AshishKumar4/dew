@@ -905,7 +905,7 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     import jax.numpy as jnp
     from jax.custom_derivatives import SymbolicZero, zero_from_primal
 
-    from dew.nn.derivatives import contracted, declared_tangent
+    from dew.nn.derivatives import contracted, declared_tangent, held_tangent
 
     def produced_jvp(primals, tangents):
         output, saved = produced(*primals)
@@ -950,10 +950,7 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
             return output, zero_from_primal(output)
 
         def tangent(residuals, moving):
-            from dew.nn.derivatives import held_tangent
-
-            operands, _ = residuals
-            return held_tangent(portable, operands, [index in live for index in range(len(directions))],
+            return held_tangent(portable, residuals[0], [index in live for index in range(len(directions))],
                                 moving, None)
 
         def transposed(residuals, cotangent):

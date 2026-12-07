@@ -380,13 +380,15 @@ def test_held_together_holds_every_floating_leaf_a_lone_one_too_in_its_own_dtype
     direction kept bf16 before a derivative widens it), several through one barrier together, a symbolic
     zero and an integer leaf as they are, and trees with no floating leaf untouched, no barrier made (row
     15835: the projection's copy of the rule's barrier)."""
+    from jax.core import ShapedArray
     from jax.custom_derivatives import SymbolicZero
 
     from dew.nn.derivatives import held_together
 
     def barriers(function, *operands):
         closed = jax.make_jaxpr(function)(*operands)
-        return [[str(var.aval.dtype) for var in equation.invars] for equation in closed.jaxpr.eqns
+        return [[str(var.aval.dtype) for var in equation.invars if isinstance(var.aval, ShapedArray)]
+                for equation in closed.jaxpr.eqns
                 if equation.primitive is jax.lax.optimization_barrier_p]
 
     direction = jnp.ones((4,), jnp.bfloat16)
