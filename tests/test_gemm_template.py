@@ -4,6 +4,7 @@ the plain program they stand for (`lax.ragged_dot` between the same hooks and ca
 JAX) from float64 truth, forward and reverse; its forward mode; the fuser's value; its CUDA lowering on
 an H100 and its TPU lowering."""
 
+import collections
 import dataclasses
 import functools
 
@@ -537,6 +538,22 @@ def a_dense_kernel_gradients_balanced_tail_holds_check_1(rows: int, depth: int, 
     """A dense kernel's gradients' check 1 at one shape and output dtype, interpreted on a CPU and compiled on
     a Hopper GPU, at `tile` (else the derived one), its tail balanced."""
     draw = _dense_draw(rows, depth, width, cotangent=True)
+    target, dew = _balanced_gradient(rows, depth, width, out_dtype, generation_name, tile)
+
+    def plain(x, w, dy, wide=jnp.float32, out=out_dtype):
+        del w
+        return jnp.dot(x.T.astype(wide), dy.astype(wide)).astype(out)
+
+    with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"):
+        assert_as_exact(jax.jit(dew), jax.jit(plain), draw,
+                        f"balanced dense gradient {rows}x{depth}x{width} into {jnp.dtype(out_dtype).name}",
+                        seeds=SEEDS, truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
+
+
+def _balanced_gradient(rows: int, depth: int, width: int, out_dtype, generation_name: str, tile) -> tuple:
+    """A part of `generation_name` with 8 multiprocessors, and a dense kernel gradient of `rows` by `depth`
+    and `rows` by `width` into `out_dtype` at `tile` (else the derived one), whose tail its launch balances
+    there: `(x, w, dy)` to the gradient, `w` unread."""
     target = dataclasses.replace(generation.gpu_target(generation_name), multiprocessors=8, measured={})
     spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     gradient = grouped_matmul.MosaicTgmm()
@@ -554,14 +571,43 @@ def a_dense_kernel_gradients_balanced_tail_holds_check_1(rows: int, depth: int, 
             return gemm.gemm_t(x, dy, None, out_dtype=out_dtype, interpret_on_cpu=True,
                                precision="highest" if exact else None)[0]
 
-    def plain(x, w, dy, wide=jnp.float32, out=out_dtype):
-        del w
-        return jnp.dot(x.T.astype(wide), dy.astype(wide)).astype(out)
+    return target, dew
 
+
+@pytest.mark.parametrize(("tiles", "steps", "partitions", "programs"), [
+    (14, 8, 66, 66), (14, 4, 66, 66), (5, 7, 3, 4), (6, 1, 4, 4), (4, 6, 4, 4), (3, 5, 6, 8)])
+def test_a_balanced_tails_segments_write_each_workspace_slot_once(tiles, steps, partitions, programs):
+    """Every slot of a balanced tail's workspace is written once by its launch's segments: a program's own
+    where its range starts inside a tile, past the tile's first step, and a tile's where its first program
+    walks it with others (`mosaic.Family.fixed_up`'s partials, on a GPU), else zeros (`Tail.segment`'s
+    `cleared`): at ranges inside tiles, at fewer steps than ranges (empty ranges), at ranges across tiles'
+    edges, a program past the ranges, a step a tile, and a range a tile (each tile walked alone)."""
+    geometry = tail.Tail(waves=1, iterations=tiles * steps, partitions=partitions, steps=steps)
+    written = collections.Counter()
+    for segment in range(geometry.segments):
+        for program in range(programs):
+            _, _, count, (first, gathered, slot, (own, alone)) = jax.tree.map(
+                int, geometry.segment((segment, program), programs, programs + tiles))
+            shared = count > 0 and segment >= geometry.waves and gathered - first > 1
+            written["program", program] += own + (shared and program != first)
+            written["tile", slot] += alone + (shared and program == first)
+    assert written == collections.Counter([*(("program", p) for p in range(programs)),
+                                           *(("tile", t) for t in range(tiles))])
+
+
+def test_a_balanced_tails_partials_are_an_output_its_launch_writes_whole():
+    """A dense kernel gradient's balanced tail, interpreted, holds its fp32 partials in an output of its own
+    launch beside the gradient, not in an operand its caller allocates (which XLA's scheduler may hold across
+    every launch before it, row 15796), and writes every element of each output it declares."""
+    from kernel_outputs import launched_outputs, unwritten
+
+    rows, depth, width, out_dtype = BALANCED_TAILS[0]
+    target, gradient = _balanced_gradient(rows, depth, width, out_dtype, "sm90", None)
     with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"):
-        assert_as_exact(jax.jit(dew), jax.jit(plain), draw,
-                        f"balanced dense gradient {rows}x{depth}x{width} into {jnp.dtype(out_dtype).name}",
-                        seeds=SEEDS, truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
+        found = launched_outputs(gradient, *_dense_draw(rows, depth, width, cotangent=True)(0))
+    ((_, (partials, _)),) = found
+    assert partials.dtype == np.float32 and partials.ndim == 5, partials.shape
+    assert not unwritten(found), unwritten(found)
 
 
 def a_dense_products_exact_sums_survive_one_row_tile():
