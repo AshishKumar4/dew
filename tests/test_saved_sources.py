@@ -1064,6 +1064,53 @@ def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its
     assert unlooped.model.loop is None and unlooped.export()
 
 
+def test_an_earlier_dews_loop_change_over_an_adapted_run_trains_its_factors_over_the_loop_it_now_runs(
+        tmp_path, monkeypatch):
+    """A run an earlier Dew recorded changing an adapted run's loop one choice at a time (its flat
+    `loop_theta_per_pass` and `loop_steps`, `config.earlier._LoopChange`) and naming no adapter of its own
+    starts as a run stating that loop does: its adapter bound to the decoder the loop now runs, its base
+    frozen, θ a row a later pass, each row the adapter run's one θ, and it trains the factors alone (row
+    15795: the adapted class cloned with the new loop planned off the old base)."""
+    import json
+
+    from flax.traverse_util import flatten_dict
+
+    from dew.checkpoints import RUN_FILE
+    from dew.config import RunConfig
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    looped = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                           dtype="float32", loop=Loop(2, implicit=True, step_norm=False)))
+    first = dataclasses.replace(lm(tmp_path, drawn=False), model=looped)
+    adapter, _ = trained(first, tmp_path, "adapted", trainer={"checkpoint_final": True},
+                         lora=LoRA(rank=2, modules=("q_proj",)))
+    stated = dataclasses.replace(first, pretrained=str(tmp_path / "runs" / "adapted"),
+                                 source=SourceOptions(step="latest"),
+                                 model=ModelConfig(functools.partial(CausalTransformer, dtype="float32")))
+    directory = tmp_path / "earlier"
+    stated.save(str(directory))
+    # Its record as an earlier Dew wrote it: the loop's change in flat fields, its passes a count.
+    record = json.loads((directory / RUN_FILE).read_text())
+    held = record.get("fields", record)
+    held.update(loop_theta_per_pass=True, loop_steps=3)
+    held.pop("loop", None)
+    (directory / RUN_FILE).write_text(json.dumps(record))
+    earlier = RunConfig.load(str(directory))
+    assert earlier.prepare().objective.model.loop.theta_passes == 3
+    stepped, _ = trained(earlier, tmp_path, "earlier_run")
+    # Each collection's leaves by their paths, on the host.
+    before, after, factors, moved = (
+        {path: np.asarray(leaf) for path, leaf in flatten_dict(dict(tree)).items()}
+        for tree in (adapter.variables[FROZEN], stepped.variables[FROZEN], adapter.variables["params"],
+                     stepped.variables["params"]))
+    assert set(after) == set(before), sorted(set(after) ^ set(before))[:8]
+    for path, leaf in before.items():
+        expected = np.broadcast_to(leaf, (2, *leaf.shape)) if "loop_theta" in path else leaf
+        np.testing.assert_array_equal(after[path], expected, err_msg=str(path))
+    assert set(moved) == set(factors) and any(np.any(moved[path] != leaf) for path, leaf in factors.items())
+
+
 def test_a_source_held_packed_takes_a_looped_model_in_its_place(tmp_path, monkeypatch):
     """A saved decision run's backbone held as it serves (`Pretrained.packed`: its projections packed,
     `qkv_proj`, `gate_up_proj`) takes a model looping its layers in its place (`with_model`, as a run that

@@ -5,12 +5,16 @@ gained since keeps for runs that predate it (`_earlier_default`)."""
 import dataclasses
 import sys
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from dew import _records, registry
 from dew._records import JSON, earlier_fields
 from dew.data import records
 from dew.nn.numerics import Numerics, numerics_of
 from dew.registry import from_record, models, objectives
+
+if TYPE_CHECKING:
+    from dew.interop.pretrained import Pretrained
 
 type _Fields = dict[str, _records.JSON]
 
@@ -981,13 +985,16 @@ class _LoopChange:
     message_rank: int | None = None
     message_additive: bool | None = None
 
-    def applied(self, start, passes, key):
+    def applied(self, start: "Pretrained", passes, key):
         """`start` (a loaded `Pretrained`) with its loop changed as the earlier run changed it, run at the
         count it held and handed on (`passes`, a `PassPolicy`): a looped checkpoint's own block, or
         `layers`, which gives a decoder with no loop one; its θ a row a later pass where it asked one
         (`theta_per_pass`), for its largest count, each row the checkpoint's one θ; its messages the
         checkpoint's own with what it stated in their place."""
+        from flax import linen as nn
+
         from dew.config import _theta_rows
+        from dew.lora import rewrapped
         from dew.nn.cross_pass import CrossPass
         from dew.nn.protocols import Looped, Looping
         from dew.training.phase_passes import SampledPasses
@@ -1009,18 +1016,26 @@ class _LoopChange:
             given = {name: value for name, value in stated.items() if value is not None}
             messages = dataclasses.replace(CrossPass() if held is None else held, **given)
         theta_passes = rows if self.theta_per_pass else None
-        looped = (start.model.with_passes(handed, self.layers, backprop_steps=self.backprop_steps,
-                                          remat=self.remat or None, implicit=self.implicit or None,
-                                          exit_gate=self.exit_gate or None,
-                                          exit_threshold=self.exit_threshold,
-                                          theta_passes=theta_passes, messages=messages)
-                  if isinstance(start.model, Looping) else None)
-        if looped is None:
-            raise ValueError(f"this {type(start.model).__name__} has no loop: the saved run's loop names no "
-                             "block of its layers to repeat")
+
+        def changed(base: nn.Module) -> nn.Module:
+            # The decoder under the loop the earlier run stated.
+            looped = (base.with_passes(handed, self.layers, backprop_steps=self.backprop_steps,
+                                       remat=self.remat or None, implicit=self.implicit or None,
+                                       exit_gate=self.exit_gate or None, exit_threshold=self.exit_threshold,
+                                       theta_passes=theta_passes, messages=messages)
+                      if isinstance(base, Looping) else None)
+            if not isinstance(looped, nn.Module):
+                raise ValueError(f"this {type(base).__name__} has no loop: the saved run's loop names no "
+                                 "block of its layers to repeat")
+            return looped
+
         if theta_passes is not None:
             start = dataclasses.replace(start, variables=_theta_rows(start.variables, theta_passes))
-        return start.with_model(looped, key=key)
+        # The changed decoder under its wrappers applied anew, an adapter reading the decoder its loop now
+        # runs, and bound again to it, as the current route does (`DecoderRunConfig.looped`; row 15795).
+        wrapped = rewrapped(start.model, changed)
+        looped = start.with_model(wrapped, key=key)
+        return looped if start.adapter is None else looped.bound(wrapped, looped.variables)
 
 
 def _earlier_loop(fields: Mapping[str, JSON]) -> dict[str, JSON]:
