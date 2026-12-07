@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import TINY_DECODER, attending, model_draw
+from PIL import Image
 from reference_error import as_given, assert_as_exact, dew_path
 from test_decision_packing import LABELS, PACKED, SEVERITY, SPECIALS, TEAM, TOKENIZER, URGENT
 
@@ -457,7 +458,8 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
     through the wrapper, which hands the stop to the language model: at a threshold every answer meets each
     row answers at its first pass and no later pass runs, at one none meets each answers at the last and
     every later pass runs over the smallest of the batch's halvings holding the request's windows, the
-    windows repeating them to fill the pass left out."""
+    windows repeating them to fill the pass left out; a server's pass of rows holding images records the
+    windows its later passes ran as a text pass does."""
     from dew.nn.multimodal import MultimodalTransformer
 
     fixtures = Path(__file__).with_name("fixtures")
@@ -483,6 +485,22 @@ def test_a_multimodal_backbones_rows_stop_through_its_language_model(tmp_path):
         assert [held.exit_passes.tolist() for held in stopped] == [[passes] * len(held.logits)
                                                                    for held in stopped]
         assert list(counted.widths.values()) == [collections.Counter({width: STEPS - 1})]
+    # A server's pass of rows holding images (`Decide._seen_pass`) records its shape and the windows each
+    # later pass ran, as a text pass does (row 15802: an image pass's were dropped). Under a threshold no
+    # answer meets, every later pass runs over every row of the pass.
+    pictures = [Image.fromarray(array) for array in np.load(fixtures / "hf" / "qwen38-dense-tiny" /
+                                                            "images.npy")][:2]
+    server = ScoringServer(*decide.scoring(confidence_exit=ConfidenceExit(1.0)))
+    futures = [server.submit({"state": "the card was charged twice", "questions": {"team": TEAM.wire()},
+                              "images": [picture]}) for picture in pictures]
+    server.run()
+    assert all({answer["exit_pass"] for answer in future.result()["answers"].values()} == {STEPS}
+               for future in futures)
+    metrics = server.metrics()
+    passes = sum(value for name, value in metrics.items() if name.endswith("/passes"))
+    widths = {name.rsplit("/", 1)[1]: value for name, value in metrics.items() if "/loop_width/" in name}
+    assert passes and sum(widths.values()) == (STEPS - 1) * passes
+    assert all(int(width) > 0 for width in widths)
 
 
 @attending("xla")
