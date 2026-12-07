@@ -308,10 +308,18 @@ class LMRunConfig(DecoderRunConfig):
         elif kind == "block_diffusion":
             objective = self.block_objective(model, variables, start)
         else:
-            # A rollout's method fixes the objective settings it names (`PromptRollout.method`).
-            objective = self.objective.build(
+            # A rollout's method fixes the objective settings it names (`PromptRollout.method`). A new run's
+            # fresh model whose own loop gates its exits takes the exit objective too (`fresh_gate`), its
+            # weight recorded among the objective's arguments, so a resume reads it as the run trained it
+            # where one started before reads none.
+            exits = self.exit_settings()
+            gate = ({} if exits or source is not None or own is not None or self.resumed_run() is not None
+                    else self.fresh_gate(model))
+            if gate:
+                run = dataclasses.replace(run, objective=run.objective.with_fields(**gate))
+            objective = run.objective.build(
                 model=model if start is None else start, seq_len=tokens.seq_len, variables=variables,
-                samples=samples, processor=self.processor(), **self.exit_settings(),
+                samples=samples, processor=self.processor(), **exits,
                 **({} if self.rollout is None else self.rollout.objective_settings()))
         # Compiled once: the run's length and its cadences are read off this loader, which `train` trains on.
         loaded, held = self.compiled(objective.data(), self.chain(), self.validation)
@@ -324,6 +332,24 @@ class LMRunConfig(DecoderRunConfig):
         # The stream as the rollout reads it: one drawn ahead registers each batch as the trainer reads it.
         return Prepared(run, objective, rollout.tasks(loaded), metrics=validation, validation=held,
                         rollout=rollout)
+
+    def fresh_gate(self, model) -> dict[str, float]:
+        """The exit objective's weight (`EXIT_ENTROPY`) for the model a new run builds fresh where its own
+        loop gates its exits (`Loop.exit_gate`), which the run's loop states none of (`exit_settings`): its
+        gate, drawn at zero, is trained by that objective alone (row 15793). Only for a language model's
+        objective, which weighs it, stating neither `exit_entropy` nor `pass_weights` (each a weighing of the
+        passes, which it keeps as given); none else."""
+        from dew.nn.backbones.looping import EXIT_ENTROPY
+        from dew.nn.protocols import Looped
+
+        loop = model.loop if isinstance(model, Looped) else None
+        objective = self.objective.bound.func
+        stated = self.objective.fields
+        if (loop is None or not loop.exit_gate or not (isinstance(objective, type)
+                                                       and issubclass(objective, LMObjective))
+                or "exit_entropy" in stated or "pass_weights" in stated):
+            return {}
+        return {"exit_entropy": EXIT_ENTROPY}
 
     def default_metrics(self, *, validates: bool) -> tuple[MetricConfig, ...]:
         """Perplexity, where the run evaluates a validation split it holds."""

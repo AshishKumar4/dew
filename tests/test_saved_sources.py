@@ -784,6 +784,62 @@ def test_a_diffusion_run_starts_from_an_adapted_run_with_its_base_frozen(tmp_pat
     assert 0 < sum(leaf.size for leaf in jax.tree.leaves(from_adapted.variables["params"])) == factors
 
 
+def test_a_fresh_run_of_a_gated_loop_trains_its_gate_by_the_exit_objective(tmp_path):
+    """A fresh language model's run whose model states a looped decoder with an exit gate, its objective
+    stating nothing of the exit, trains the gate at its first step by the exit objective's default weight
+    (`exit_settings`, `LMRunConfig.fresh_gate`): the gate, drawn at zero, moves (row 15793: the run read only
+    its own loop, so nothing trained the gate). An objective weighing the passes itself (`pass_weights`)
+    trains as it states, the exit objective not added beside it, which it would refuse."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.objectives.lm.objective import LMObjective
+
+    gated = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                          dtype="float32", loop=Loop(2, exit_gate=True, step_norm=False)))
+    run = dataclasses.replace(lm(tmp_path, drawn=False), model=gated)
+    state, _ = trained(run, tmp_path, "gated")
+    assert np.any(np.asarray(state.variables["params"]["early_exit_gate"]["kernel"]) != 0)
+    weighed = ObjectiveConfig(functools.partial(LMObjective, pass_weights="mean"))
+    assert int(trained(dataclasses.replace(run, objective=weighed), tmp_path, "weighed")[0].step) == 1
+    # A preference objective, a token scorer that weighs no gate, takes no exit weight.
+    from dew.config.lm import LMRunConfig
+    from dew.nn.backbones.looping import EXIT_ENTROPY
+    from dew.objectives.rl.preference import DPOObjective
+
+    assert isinstance(run, LMRunConfig)
+    model = CausalTransformer(vocab_size=64, **dict(gated.fields))
+    assert run.fresh_gate(model) == {"exit_entropy": EXIT_ENTROPY}
+    preferring = dataclasses.replace(run, objective=ObjectiveConfig(functools.partial(DPOObjective)))
+    assert preferring.fresh_gate(model) == {}
+
+
+def test_a_gated_runs_resume_keeps_the_exit_weight_its_record_states(tmp_path):
+    """A fresh gated run (`exit_settings`, `LMRunConfig.fresh_gate`) resumed from its record trains with the
+    exit objective's weight that record states, none where it states none: a run started before row 15793,
+    which trained its gate by nothing and recorded no weight, resumes on a later Dew, where a new run's
+    derived weight would compute otherwise than its checkpoint, refused (row 15793's review); a run started
+    on it records the weight it derived and resumes with it."""
+    from run_kinds import scalars, trained_record
+
+    from dew.config import RunConfig
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.objectives.lm.objective import LMObjective
+
+    gated = ModelConfig(functools.partial(CausalTransformer, emb_features=16, num_layers=1, num_heads=2,
+                                          dtype="float32", loop=Loop(2, exit_gate=True, step_norm=False)))
+    run = dataclasses.replace(lm(tmp_path, drawn=False), model=gated)
+    # One trained as an earlier Dew trained it, its gate trained by nothing, its record stating no weight.
+    unweighed = ObjectiveConfig(functools.partial(LMObjective, exit_entropy=None))
+    trained(dataclasses.replace(run, objective=unweighed), tmp_path, "earlier",
+            trainer={"checkpoint_final": True})
+    trained(run, tmp_path, "later", trainer={"checkpoint_final": True})
+    earlier, later = tmp_path / "runs" / "earlier", tmp_path / "runs" / "later"
+    record = RunConfig.load(str(earlier))
+    dataclasses.replace(record, objective=record.objective.without_fields("exit_entropy")).save(str(earlier))
+    assert "exit_entropy" in RunConfig.load(str(later)).objective.fields
+    for directory in (earlier, later):
+        assert max(scalars(trained_record(directory, {"trainer.steps": 2}))) == 2
+
+
 def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, monkeypatch):
     """A language model's run that trained an adapter over a looped decoder starts another that removes the
     loop (REMOVED) and names no adapter of its own: its base stays frozen, the loop's θ dropped from it and
