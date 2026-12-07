@@ -166,8 +166,8 @@ def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bo
     """Every piece's gradients in one launch (`templates.recurrence.conv.backward`) of one piece, the
     pieces' cotangents joined along the channels: a normalised piece's taken through its norm in fp32 by a
     launch joining them (`templates.recurrence.conv.through`), else by XLA's concatenation. A launch of
-    several pieces emitted its walk once a piece, Qwen3.5-4B's three pieces' backward 0.354 ms on a GH200
-    against one piece's 0.266 (M-JS-253b)."""
+    several pieces emitted its walk once a piece, Qwen3.5-4B's three pieces' backward slower on a GH200 than
+    one piece's."""
     from .templates.recurrence import conv
 
     if any(head is not None for _, head in parts):
