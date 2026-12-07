@@ -89,6 +89,9 @@ class _Backward:
     consumers share dQ (`attention_mosaic_fused.DqShare`), whose S, dP and weights live at once beside the
     shared tile's exchange spilled 80 bytes at 240 registers, and unsplit none (compile-only H100, width
     128, 64 x 64, three stages, two consumers)."""
+    inverted: bool = False
+    """Whether query-walked launches receive precomputed row statistics (`peak` already safe in the fast form
+    and `total` already inverted as `1 / where(total == 0, 1, total)`), hoisted out of the inner tile loop."""
 
     def registers(self, *, dq: bool) -> int | None:
         """A consumer's registers in its launch at its program's tiles, the dQ launch's (`dq`) or a dK/dV
@@ -303,8 +306,8 @@ def _score_weights(walk: _Backward, coords: algebra.Coords, params: tuple, s, pe
     normalized weights from `s`, `peak`, and `total` (runnable while `dP` is in flight)."""
     logits, slopes, seen = _score_logits(walk, coords, params, s, masked=masked)
     exponentials, weights = derived_weights(
-        keys_first=bool(coords.keys_first), how=walk.how, accurate=walk.accurate).mapped(
-            {"logits": logits, "peak": _read(peak), "total": _read(total)})
+        keys_first=bool(coords.keys_first), how=walk.how, accurate=walk.accurate,
+        inverted=walk.inverted).mapped({"logits": logits, "peak": _read(peak), "total": _read(total)})
     return exponentials, weights, slopes, seen
 
 
@@ -349,7 +352,7 @@ def _scores(walk: _Backward, coords: algebra.Coords, params: tuple, s, dp, peak,
     if seen is not None:
         tiles["seen"] = seen
     forms = derived_cotangents(bool(coords.keys_first), multiplier is not None, seen is not None, walk.how,
-                               walk.accurate, anchored=True)
+                               walk.accurate, anchored=True, inverted=walk.inverted)
     exponentials, weights, cotangents = forms.mapped(tiles)
     return exponentials, weights, cotangents, slopes, seen
 def _rescaled_parts(walk: _Backward, acc, shift, rhs, refs: tuple, staged: tuple = ()):
@@ -528,7 +531,7 @@ def _trace_step_tile_count(*, block_q: int, block_k: int, backward: bool, natura
         prog = _Program(family, tiles, 1, 1, spec.keys, spec.form == "causal")
         walk = _Backward(prog, spec, accurate=accurate, consumers=1, interpret=False, fused=fused,
                          kinds=kinds, approx_math=not accurate, hooked=(False, False), dropped=dropped,
-                         reduces=False)
+                         reduces=False, inverted=keys_first or fused)
 
         def backward_step(s, dp, peak, total, anchor, delta, q, k, chosen, carry_row, *rest):
             extra, params = rest[:n_extra], rest[n_extra:]

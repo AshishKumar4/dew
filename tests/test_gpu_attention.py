@@ -359,3 +359,51 @@ def test_a_finished_split_merge_preserves_subnormal_initial_mass_on_this_gpu():
     test_merged.test_a_finished_split_merge_preserves_subnormal_initial_mass()
 
 
+def test_accurate_mosaic_backward_preserves_subnormal_reciprocal_on_this_gpu():
+    """An accurate resumed-state two-launch Mosaic backward whose total is `2^127` preserves its subnormal
+    reciprocal `2^-127` across the XLA-to-Mosaic hoist boundary (`_prepared_rows`), retaining the normal
+    +-2^-24 key gradients on opposite +-2^100 values instead of flushing them to zero."""
+    import numpy as np
+    from reference_error import FEWEST_SEEDS, as_given
+
+    from dew.nn.kernels.templates import attention as template, attention_mosaic
+
+    if not bf16_dot_runs():
+        pytest.skip("Mosaic bf16 backward requires sm80 or later")
+    rows, length, heads, width = 1, 64, 1, 64
+    scale = 1.0 / 8.0
+    spans = template.spans(length, length, rows, causal=False)
+
+    def draw(_seed: int):
+        q = jnp.zeros((rows, length, heads, width), jnp.bfloat16).at[:, :, :, 0].set(1.0)
+        k = jnp.zeros((rows, length, heads, width), jnp.bfloat16)
+        v = (jnp.zeros((rows, length, heads, width), jnp.bfloat16)
+             .at[:, 1, :, 0].set(jnp.bfloat16(2.0 ** 100))
+             .at[:, 2, :, 0].set(jnp.bfloat16(-(2.0 ** 100))))
+        do = jnp.zeros((rows, length, heads, width), jnp.bfloat16).at[:, :, :, 0].set(1.0)
+        m = jnp.zeros((rows, heads, length), jnp.float32)
+        total = jnp.full((rows, heads, length), 2.0 ** 127, jnp.float32)
+        acc = jnp.zeros((rows, heads, length, width), jnp.float32)
+        return q, k, v, do, m, total, acc
+
+    def ours(q, k, v, do, m, total, acc):
+        hooks = template.Hooks(initial=template.Initial(m, total, acc))
+        residuals = attention_mosaic.forward(q, k, v, spans, hooks, scale=scale,
+                                             residuals=template.Kept.SPLIT, interpret=False)[1:]
+        grads = attention_mosaic.backward(q, k, v, spans, hooks, do, scale=scale, residuals=residuals,
+                                          accurate=True, interpret=False)
+        return grads.key
+
+    def reference(q, k, v, do, m, total, acc):
+        del q, k, v, do, m, total, acc
+        expected = np.zeros((rows, length, heads, width), np.float64)
+        expected[:, 1, :, 0] = 2.0 ** -24
+        expected[:, 2, :, 0] = -(2.0 ** -24)
+        return expected
+
+    assert_as_exact(jax.jit(ours), as_given(reference), draw,
+                    "accurate Mosaic backward preserves subnormal reciprocal across hoist boundary",
+                    seeds=FEWEST_SEEDS)
+
+
+
