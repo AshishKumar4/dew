@@ -214,7 +214,7 @@ def test_a_pinned_ring_of_one_slot_on_an_asynchronous_launch_is_refused(arch):
         families = {config: bundle_of(config.dkv, jnp.bfloat16, target=target) for config in candidates}
         two = [config for config, family in families.items() if not config.fused and config.stages > 1 and (
             not family.operands_in_registers or family.in_flight or family.places_on_role)]
-        pins = [dataclasses.replace(config, dkv_stages=stages) for config in two for stages in (1, 0)]
+        pins = [dataclasses.replace(config, dkv_stages=stages) for config in two for stages in (1, 0, -1)]
         pins += [dataclasses.replace(fused, dkv_stages=fused.stages) for fused in candidates if fused.fused]
         assert two and all(op.takes(ba, config, target) for config in two), (arch, families)
         assert not [pin for pin in pins if op.takes(ba, pin, target)], (arch, pins)

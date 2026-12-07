@@ -1787,6 +1787,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return family.product_columns(products) <= (target.tmem_columns or 0)
 
     def legal(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget) -> bool:
+        if config.stages < 1 or (config.dkv_stages is not None and (config.fused or config.dkv_stages < 1)):
+            return False  # A ring of at least one slot, the dK/dV launch's own apart from the one launch's.
         # The one launch adds each tile's dQ under the first pass's D: the fast form's, a call's of equal
         # head widths, its dK/dV program queries first on the dQ launch's layout or keys first on
         # one whose consumers share a key block (`split_queries`), each consumer's share of a slot's queries
@@ -1820,9 +1822,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # each load waiting on the release before it (`Ring.load`): a slot an asynchronous product still
         # reads past its step (`Family.in_flight`) or a placed issuer scoring a step ahead
         # (`places_on_role`, tcgen05's) is no slot to load the next step into, its release after the load
-        # it waits on (train 1515's F1). Each launch's ring its own depth (`dkv_stages`), at least one.
-        if config.stages < 1 or (config.dkv_stages is not None and (config.fused or config.dkv_stages < 1)):
-            return False
+        # it waits on (train 1515's F1). Each launch's ring its own depth (`dkv_stages`).
         if any(stages < 2 and not (layout is None or (layout.operands_in_registers and not layout.in_flight
                                                       and not layout.places_on_role))
                for stages, layout in ((config.stages, dq_named), (config.dkv.stages, dkv_family))):
