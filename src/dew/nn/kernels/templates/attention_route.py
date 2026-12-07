@@ -265,18 +265,24 @@ class _OutputResiduals(NamedTuple):
     total: jax.Array
 
 
+@tuning.one_call
 def _attend_forward(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                     hooks: Hooks) -> tuple[jax.Array, Residuals | _OutputResiduals]:
     """The forward of a differentiated call, which keeps the residuals its backward reads, named
     (`Residual.ATTENTION_KEPT`) so a remat policy saving them skips this forward's replay in the backward:
-    `(out, peak, total)` when the mainloop keeps output residuals (`Kept.OUTPUT`, rebuilding `output_split`
-    in the backward without storing a wide copy or constant broadcasts), else `(out, (peak, total, anchors,
+    `(out, peak, total)` when a non-portable mainloop runs `Kept.OUTPUT` (rebuilding `output_split` in the
+    backward without storing a wide copy or constant broadcasts), else `(out, (peak, total, anchors,
     split))`."""
-    out, saved = _forward_residuals(*config.narrowed(query, key, value), spans, hooks, config)
-    if isinstance(saved, _OutputResiduals):
-        out, peak, total = checkpoint_name((out, saved.peak, saved.total), Residual.ATTENTION_KEPT)
+    narrow_query, narrow_key, narrow_value = config.narrowed(query, key, value)
+    kept, binding, decodes, mainloop = _planned(narrow_query, narrow_key, narrow_value, spans, hooks, config,
+                                                residuals=True)
+    out, peak, total, anchors, split = _run_forward(
+        narrow_query, narrow_key, narrow_value, spans, hooks, config, kept, binding, decodes, mainloop,
+        residuals=True)
+    if kept is Kept.OUTPUT and mainloop != 'portable':
+        out, peak, total = checkpoint_name((out, peak, total), Residual.ATTENTION_KEPT)
         return out, _OutputResiduals(out, peak, total)
-    return checkpoint_name((out, saved), Residual.ATTENTION_KEPT)
+    return checkpoint_name((out, (peak, total, anchors, split)), Residual.ATTENTION_KEPT)
 
 
 @overload
@@ -460,19 +466,6 @@ def _forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     kept, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=residuals)
     return _run_forward(query, key, value, spans, hooks, config, kept, binding, decodes, mainloop,
                         residuals=residuals)
-
-
-@tuning.one_call
-def _forward_residuals(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks,
-                       config: _Config) -> tuple[jax.Array, Residuals | _OutputResiduals]:
-    """Differentiated forward returning `_OutputResiduals(out, peak, total)` when the chosen non-portable
-    mainloop runs `Kept.OUTPUT`, else the full `(peak, total, anchors, split)` residuals."""
-    kept, binding, decodes, mainloop = _planned(query, key, value, spans, hooks, config, residuals=True)
-    out, peak, total, anchors, split = _run_forward(
-        query, key, value, spans, hooks, config, kept, binding, decodes, mainloop, residuals=True)
-    if kept is Kept.OUTPUT and mainloop != 'portable':
-        return out, _OutputResiduals(out, peak, total)
-    return out, (peak, total, anchors, split)
 
 
 def rounded(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks) -> jax.Array:

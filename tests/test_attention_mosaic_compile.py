@@ -1482,11 +1482,10 @@ def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on
 
 @COMPILES_ON_CPU
 def test_a_wide_fp32_output_forward_derives_whole_width_spill_free_on_an_h100():
-    """A 256-wide bf16 forward writing float32 output with Kept.OUTPUT residuals (the widened output an
-    external output hook reads on a training step) derives a single whole-width two-consumer launch on an
-    H100 and compiles spill-free across every judged build: chunking its fp32 output stage to one TMA
-    swizzle width (`Family.stores_chunks`) keeps shared memory within budget instead of dropping to one
-    consumer or splitting across column launches."""
+    """A direct 256-wide bf16 `attention_mosaic.forward` writing float32 output with `Kept.OUTPUT` residuals
+    derives a single whole-width two-consumer launch on an H100 and compiles spill-free across every judged
+    build: chunking its fp32 output stage to one TMA swizzle width (`Family.stores_chunks`) keeps shared
+    memory within budget instead of dropping to one consumer or splitting across column launches."""
     tokens, width = 4096, 256
     spans = template.spans(tokens, tokens, 1, causal=True)
     query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
@@ -1507,3 +1506,87 @@ def test_a_wide_fp32_output_forward_derives_whole_width_spill_free_on_an_h100():
     for run in runs(found):
         carried = [binary["kernel"] for binary in run.get("binaries", ())]
         assert "attention_forward" in carried, (run["build"], carried)
+
+
+@COMPILES_ON_CPU
+def test_a_wide_output_hooked_training_forward_derives_whole_width_spill_free_on_an_h100():
+    """A differentiated public `attention_route.attend` call with a 256-wide bf16 output hook sets a float32
+    `out_dtype`, selects anchored `Kept.SPLIT` residuals (`attention_training`), and derives a single
+    whole-width two-consumer launch on an H100 that compiles spill-free across every judged build: chunking
+    the fp32 split-sum output stage via `Family.stores_chunks` prevents dropping to one consumer or column
+    splitting."""
+    from dew.nn.kernels.templates import attention_route
+    from dew.nn.mixers.attention import _gate_of
+
+    tokens, width = 4096, 256
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+    gate_fn = _gate_of("sigmoid")
+
+    def forward(query, key, value, gate):
+        def attended(q, k, v, g):
+            hooks = template.Hooks(output=Hook(gate_fn, (Side(g, template.Kind.OUTPUT),)))
+            return attention_route.attend(q, k, v, spans, hooks)
+
+        out, pullback = jax.vjp(attended, query, key, value, gate)
+        return out, jax.tree.leaves(pullback)
+
+    with generation.assumed("sm90"), tuning.seen() as seen:
+        found = compile_mosaic_kernels(
+            [KernelCase("split-forward", lambda: (forward, (query, key, key, query)))], "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+    chosen = [entry.config for entry in seen
+              if isinstance(entry.op, attention_mosaic.MosaicForward)
+              and isinstance(entry.config, attention_mosaic.Tiles) and not entry.op.scaled]
+    assert chosen and all(cfg.columns is None and cfg.consumers == 2 for cfg in chosen), chosen
+    for run in runs(found):
+        carried = [binary["kernel"] for binary in run.get("binaries", ())]
+        assert "attention_training" in carried, (run["build"], carried)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.usefixtures("without_deterministic_ops")
+def test_a_wide_or_hooked_forward_uses_the_rare_epilogue_spill_free_on_an_h100():
+    """Chunked (`write_chunks`, 256-wide) and output-hooked register epilogues take `rarely_settled`'s
+    row-reciprocal multiply on the common path instead of element-wise divisions (so 64 x 256 emits one
+    reciprocal per row rather than 16,384 divisions), and both plain and sigmoid-gated 256-wide H100 forwards
+    compile spill-free across every judged build."""
+    from dew.nn import programs
+    from dew.nn.kernels.templates import emission
+    from dew.nn.mixers.attention import _gate_of
+
+    q_small = jax.ShapeDtypeStruct((1, 64, 1, 256), jnp.bfloat16)
+    spans_small = template.spans(64, 64, 1)
+
+    def scale_hook(out, scale):
+        return out * scale
+
+    with generation.assumed("sm90"):
+        for label, hooked in (("plain", False), ("hooked", True)):
+            def call(q, k, v, side=None, *, hooked=hooked):
+                hooks = (template.Hooks(output=Hook(scale_hook, (Side(side, template.Kind.OUTPUT),)))
+                         if hooked else None)
+                return attention_mosaic.forward(q, k, v, spans_small, hooks)
+
+            args = (q_small, q_small, q_small, q_small) if hooked else (q_small, q_small, q_small)
+            traced = jax.make_jaxpr(call)(*args).jaxpr
+            work = next(w for eq in programs.equations(traced)
+                        if eq.primitive in programs.NATIVE_KERNELS
+                        and (w := emission.work_of(eq)) is not None)
+            # 64x64 softmax exp2 (~4,096) + 64 row reciprocals << 64*256 (16,384) per-element divisions.
+            assert work.exponentials < 64 * 256, (label, work.exponentials)
+
+    spans = template.spans(4096, 4096, 1, causal=True)
+    q = jax.ShapeDtypeStruct((1, 4096, 16, 256), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 4096, 4, 256), jnp.bfloat16)
+
+    def gated_fwd(query, key, value, gate):
+        hook = Hook(_gate_of("sigmoid"), (Side(gate, template.Kind.OUTPUT),))
+        return attention_mosaic.forward(query, key, value, spans, template.Hooks(output=hook))
+
+    found = compile_mosaic_kernels([
+        KernelCase("sm90-d256-gated-rare", lambda: (gated_fwd, (q, k, k, q))),
+    ], "sm90")
+    assert not mosaic_failures(found), "\n".join(mosaic_failures(found))
