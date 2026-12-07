@@ -429,7 +429,8 @@ def test_a_memory_decoder_marks_and_climbs_by_the_paths_it_can_take(capsys):
     nothing, is among them, wrapped or not, and the decoder's remat ladder skips by them. A linear
     memory on the delta rule marks the rule's port's decay, inverse and memory on the recurrence, and
     its chunk scan's carry under an input quantization of its first head, which takes it off the
-    recurrence; its ladder takes the rung recomputing the rule's memory alone. Titans' memory marks its
+    recurrence; its ladder takes the recurrence rung, which recomputes the rule's memory (its one recurrence
+    memory: no log-linear levels). Titans' memory marks its
     carry and its chunks' own values (row 6577), and its ladder has no such rung: it climbs through
     `save_dot_except_mlpwi`, which keeps the chunks, to `full`, the one rung that recomputes them."""
     from jax.ad_checkpoint import print_saved_residuals
@@ -473,9 +474,9 @@ def test_a_memory_decoder_marks_and_climbs_by_the_paths_it_can_take(capsys):
         delta, delta_rungs = kept(layer("delta_rule"))
         quantized, _ = kept(layer("delta_rule"), quantized=True)
     titans, titans_rungs = kept(layer("titans"))
-    assert set(DELTA_RESIDUALS) <= delta and "all_but_delta_memory" in delta_rungs
+    assert set(DELTA_RESIDUALS) <= delta and "all_but_recurrence_memory" in delta_rungs
     assert CARRY in quantized
-    assert {CARRY, CHUNK} <= titans and "all_but_delta_memory" not in titans_rungs
+    assert {CARRY, CHUNK} <= titans and "all_but_recurrence_memory" not in titans_rungs
     # Every rung that changes what its layers keep, in order: `save_dot_except_mlpwi` keeps the chunks (and
     # the MLP's names no more but its down projection's), `full` alone recomputes them (train 933 F2: kept
     # alike, the climb skipped one).

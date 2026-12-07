@@ -131,7 +131,7 @@ def test_a_rung_recomputing_the_levels_holds_fewer_temporaries_in_a_calls_backwa
         jax.ShapeDtypeStruct((rows, length, heads, width), jnp.bfloat16))
 
     def step(q, k, v, g, scales, do):
-        out, pull = jax.vjp(functools.partial(log_linear_attention, scale=1.0), q, k, v, g, scales)
+        _, pull = jax.vjp(functools.partial(log_linear_attention, scale=1.0), q, k, v, g, scales)
         return pull(do)
 
     def temporaries(names) -> int:

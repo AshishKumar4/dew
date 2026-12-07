@@ -205,7 +205,8 @@ def _levels_above(query, key, value, g, weights, *, within):
         # call's backward holds every level's at its peak, 3.01 GB compiled for an A100 at log-linear-mamba2's
         # 64 heads over 4,096 tokens, 1.99 GB so (2,734 MB against 1,723 run, 6.3% slower,
         # REC-15770-loglinear-levels-a100-e1676ffa).
-        read = (jax.checkpoint(level_read, prevent_cse=False) if recomputed_levels() else level_read)(
+        # CSE kept from merging the region's recompute with the forward's level read, which would keep it.
+        read = (jax.checkpoint(level_read) if recomputed_levels() else level_read)(
             memory, poisoned, before, emptied, prefix_spent, halves(weights[..., level])[:, :, :, 1], facts,
             halves(queries)[:, :, :, 1][:, :, :, :, None], local, local_spent, reset, nan_keyed, inf_keyed)
         out = out + jnp.stack([jnp.zeros_like(read), read], axis=3).reshape(out.shape)
