@@ -186,9 +186,9 @@ def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Regio
     """`region` with one stage fewer, as its `decision` allows each: without its prologue (its product and
     its epilogue, reading the product's rows as given) where its launch is XLA's for no reason a prologue
     enters (`RegionDecision.launchable`); without its epilogue (its prologue and its product, before the
-    first of its consumers, which read the product's value as the program wrote them) where its launch is
-    the template's or undecided (`RegionDecision.launched`: an epilogue keys no launch's cell). Each where the
-    region has the stage it drops."""
+    first of its consumers, which read the product's value as the program wrote them) where its launch may
+    be the template's without it (`RegionDecision.launched`: an epilogue keys a cell of its own, so a launch
+    XLA's with it may not be without it). Each where the region has the stage it drops."""
     jaxpr = index.jaxpr
     product = region.product
     fewer = []
@@ -697,9 +697,10 @@ class RegionDecision(NamedTuple):
     template's without its prologue, so the region without it could be (`fused_program`): unless its launch
     is XLA's for a reason no prologue enters (`_xla_whatever_its_prologue`). A launch XLA's because the
     prologue's resources refused the template, or one no analysis reached (a stage refused first,
-    `fused_gemm.Analysis.refused`), may be. And whether its launch is the template's or undecided
-    (`launched`), so the region without its epilogue could be: an epilogue keys no launch's cell, so a launch
-    the selector gave XLA is XLA's without it too."""
+    `fused_gemm.Analysis.refused`), may be. And whether its launch may be the template's without its
+    epilogue (`launched`), so the region without it could be: the template's or undecided, or XLA's by its
+    selector with an epilogue stated, which keys a cell of its own where a receipt timed it
+    (`grouped_cells.EPILOGUED`: the product's cell without it another); not XLA's by the call's naming it."""
 
     taken: bool
     launchable: bool
@@ -757,7 +758,10 @@ def _takes(index: Index, region: Region) -> RegionDecision:
         return route is not None and route.refusal is None and route.kernel != "xla"
 
     launchable = not _xla_whatever_its_prologue(found.launch)
-    launched = found.launch is None or kernel(found.launch)
+    # A launch XLA's with an epilogue stated may be the template's without it: an epilogue keys a cell of
+    # its own where a receipt timed it (`grouped_cells.EPILOGUED`), the bare product's cell another.
+    launched = found.launch is None or kernel(found.launch) or (
+        found.epilogue is not None and found.launch.forced is None)
     routes = [found.launch, *([found.prologue] if region.prologue else [])]
     if found.epilogue is None and not region.prologue:
         # No stage to weigh (a bare product, a kernel gradient's): its launch's selector decides alone.

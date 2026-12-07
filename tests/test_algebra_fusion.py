@@ -796,6 +796,33 @@ def one_float32_term(x, w, a):
     return ((x @ w).astype(jnp.float32) + a).astype(jnp.bfloat16)
 
 
+def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too():
+    """A product with its convert after it on an H100, the selector giving its launch to XLA with the
+    epilogue stated: an epilogue keys a cell of its own where a receipt timed it (`grouped_cells.EPILOGUED`),
+    so the product without it may be another cell's, the template's, and the search weighs the region
+    without its epilogue too (`fusion._fewer`, `RegionDecision.launched`; row 15741); a launch the call
+    names XLA's is XLA's without it, and no such region is weighed."""
+    from dew.algebra import fusion
+
+    def converted(x, w):
+        return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())),
+                                   preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+    x, w = jax.ShapeDtypeStruct((512, 768), jnp.bfloat16), jax.ShapeDtypeStruct((768, 1024), jnp.bfloat16)
+    index = fusion.Index(jax.make_jaxpr(converted)(x, w).jaxpr)
+
+    def fewer(**named):
+        with generation.assumed("sm90"), generation.chosen(**named):
+            (region,) = fusion.regions(index)
+            decision = fusion._takes(index, region)
+            return region, decision, fusion._fewer(index, region, decision)
+
+    region, decision, variants = fewer()
+    assert decision.analysis is not None and decision.analysis.launch.kernel == "xla", decision
+    assert [variant.places for variant in variants] == [(region.product,)], variants
+    assert fewer(grouped_matmul="xla")[2] == []
+
+
 def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
     """A neighbour joins the kernel where the kernel with it keeps its residency (KERNEL-TEMPLATES-13, row
     9032). On an A100 whose template a call names: a projection whose consumers read four float32 arrays of
