@@ -1111,6 +1111,24 @@ def test_an_earlier_dews_loop_change_over_an_adapted_run_trains_its_factors_over
     assert set(moved) == set(factors) and any(np.any(moved[path] != leaf) for path, leaf in factors.items())
 
 
+def test_a_source_takes_a_model_holding_a_field_no_record_writes_in_its_place():
+    """A source's model replaced by one alike that holds a field no record writes (a callable initializer)
+    and no wrapper is taken in its place (`Pretrained.with_model`), its adapter, none, read off the
+    wrappers its class was made in alone (row 15840: the boundary recorded every field of the model and
+    refused it)."""
+    import jax.numpy as jnp
+    from flax import linen as nn
+
+    from dew.interop.pretrained import Pretrained
+
+    model = nn.Dense(1)
+    variables = model.init(jax.random.key(0), jnp.zeros((1, 1), jnp.int32))
+    source = Pretrained(model, variables, None, {}, None, {})
+    replaced = nn.Dense(1, kernel_init=lambda key, shape, dtype: jnp.zeros(shape, dtype))
+    taken = source.with_model(replaced, key=0)
+    assert taken.model is replaced and taken.adapter is None
+
+
 def test_a_source_held_packed_takes_a_looped_model_in_its_place(tmp_path, monkeypatch):
     """A saved decision run's backbone held as it serves (`Pretrained.packed`: its projections packed,
     `qkv_proj`, `gate_up_proj`) takes a model looping its layers in its place (`with_model`, as a run that

@@ -476,14 +476,12 @@ class Pretrained(decoders.ReleaseRecord):
         return bundle.bound(model, variables)
 
     def bound(self, model: nn.Module, variables: Variables) -> Self:
-        """This bundle carrying the LoRA `model`'s record binds over `variables`, as
-        `Adapter.from_run` rebuilds it, so `export` and `save` merge its factors into
-        their kernels and `adapter.save` writes them alone; the bundle itself where
-        `model` carries none."""
-        from dew.lora import Adapter, recorded_adapter
-        from dew.registry import ModelConfig
+        """This bundle carrying the LoRA `model`'s class was made in binds over `variables`, as
+        `Adapter.from_run` rebuilds it, so `export` and `save` merge its factors into their kernels and
+        `adapter.save` writes them alone; the bundle itself where it carries none (`installed_adapter`)."""
+        from dew.lora import Adapter, installed_adapter
 
-        record = recorded_adapter(ModelConfig.from_model(model).wrappers)
+        record = installed_adapter(model)
         return self if record is None else replace(self, adapter=Adapter.recorded(model, variables, record))
 
     @classmethod
@@ -680,11 +678,11 @@ class Pretrained(decoders.ReleaseRecord):
         return replace(self, model=adapter.model, variables=adapter.variables, adapter=adapter)
 
     def with_model(self, model: nn.Module, *, key: int | jax.Array) -> Self:
-        """This source with `model` in its model's place, every parameter `model` declares that the source
-        holds none of drawn under `key` (`extension_drawn`) and named fresh (`fresh`), as a fresh model's
-        would be but a mixer input site's own norm, its layer's (`site_norms_started`). The source is read
-        and given back as training reads it, the model's own tree (`projections.unpacked`: a loaded task's
-        packed serving layout split back). One declaring none of a parameter it holds is refused."""
+        """This source with `model` in its model's place and its adapter, where `model` carries one, bound to
+        it (`bound`): the one boundary a model changed under its wrappers crosses (`dew.lora.rewrapped`). A
+        parameter it declares that the source holds none of is drawn under `key`, named fresh (`fresh`), but
+        a mixer input site's norm, its layer's (`site_norms_started`); the source is read as training reads
+        it (`projections.unpacked`). One reading none of a parameter the source holds is refused."""
         from dew.batch import merge, thaw
         from dew.nn.cross_pass import MERGE_PREFIX
         from dew.nn.projections import unpacked
@@ -714,13 +712,14 @@ class Pretrained(decoders.ReleaseRecord):
             raise ValueError(f"this {type(model).__name__} declares {reshaped[:6]}, drawn fresh beside the "
                              "loaded weights, at shapes other than the source holds: draw it without them")
         if not named - held:
-            return replace(self, model=model, variables=variables)
+            return replace(self, model=model, variables=variables).bound(model, variables)
         shaped = any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables))
         drawn_fresh = extension_drawn(model, lambda path: tuple(path) in named - held, key, shaped=shaped)
         added = site_norms_started(drawn_fresh, variables)
         drawn = {parameter_name(path) for path, _ in jax.tree_util.tree_leaves_with_path(added["params"])}
-        return replace(self, model=model, variables=merge(variables, added),
-                       fresh=tuple(sorted({*self.fresh, *drawn})))
+        kept = merge(variables, added)
+        return replace(self, model=model, variables=kept, fresh=tuple(sorted({*self.fresh, *drawn}))).bound(
+            model, kept)
 
     def with_cross_attention(self, cross: CrossBlocks, *, key: int | jax.Array,
                              frozen: bool = True) -> Self:
