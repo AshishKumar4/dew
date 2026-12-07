@@ -75,11 +75,13 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
     """A dense kind runs the template whole only where every product any receipt timed of it is at parity in
     time and temporaries and its step holds no more (kernel-templates.md §1); a kind
     with a product lagging keeps XLA's dot, its products at parity the template's over their timed rows,
-    its lagging ones and every product it did not time XLA's (`grouped_cells.Scoreboard`)."""
+    its lagging ones and every product it did not time XLA's (`grouped_cells.Scoreboard`); a held kind
+    (`grouped_cells.HELD_KINDS`) its scoreboard's route whatever lags."""
     untimed = (3 * 1024 + 64, 8 * 1024 + 64)
     for made, projections in board.times.items():
-        lags = any(timing.winner == "xla" for timing in grouped_cells.timings()
-                   if (timing.generation, timing.made) == (board.generation, made))
+        held = (board.generation, made) in grouped_cells.HELD_KINDS
+        lags = not held and any(timing.winner == "xla" for timing in grouped_cells.timings()
+                                if (timing.generation, timing.made) == (board.generation, made))
         kind = "xla" if lags else board.winner(made)
         assert _route(_dense_case(board.generation, made, untimed, board.rows)) == kind, made
         for name in projections:
