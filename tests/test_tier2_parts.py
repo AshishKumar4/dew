@@ -457,8 +457,11 @@ def test_a_reused_process_is_held_by_one_use_and_kept_only_for_what_it_was_start
     cache directories, which no twin reads, takes the kept one; one under another thread count
     (`OMP_NUM_THREADS`, one of the variables a twin reads) starts a process of its own and ends the kept one,
     as a use under the first count again ends that one (row 15805: every launch's process was kept idle
-    until the interpreter exited)."""
+    until the interpreter exited). A kept process that died while idle (killed, or crashed) is reaped and
+    replaced by the next use, under what it was started under or another, which its closed pipe fails
+    none of."""
     import os
+    import signal
 
     from dew._isolated import reused
     from dew.interop.verify import _TWIN_READS
@@ -478,6 +481,11 @@ def test_a_reused_process_is_held_by_one_use_and_kept_only_for_what_it_was_start
             return True
         return False
 
+    def died(pid: int) -> None:
+        # The kept process of id `pid` killed, and waited for until it has exited, left unreaped.
+        os.kill(pid, signal.SIGKILL)
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
     with (reused("tier2-twin-held", os.getpid, _TWIN_READS) as first,
           reused("tier2-twin-held", os.getpid, _TWIN_READS) as second):
         inner, outer = second.call(os.getpid), first.call(os.getpid)
@@ -494,7 +502,14 @@ def test_a_reused_process_is_held_by_one_use_and_kept_only_for_what_it_was_start
         monkeypatch.delenv("OMP_NUM_THREADS")
     else:
         monkeypatch.setenv("OMP_NUM_THREADS", held)
-    assert borrowed() not in (inner, changed) and ended(changed)
+    again = borrowed()
+    assert again not in (inner, changed) and ended(changed)
+    # The kept process dead, then a use under what it was started under, then one under another count.
+    died(again)
+    fresh = borrowed()
+    assert fresh != again and ended(again)
+    died(fresh)
+    assert borrowed(OMP_NUM_THREADS=threads) != fresh and ended(fresh)
 
 
 def test_a_verification_of_remote_code_is_recorded_under_its_commit(tmp_path):
