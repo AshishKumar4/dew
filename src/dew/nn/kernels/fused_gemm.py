@@ -57,7 +57,7 @@ from dew import _cache, algebra
 from dew.algebra import cost as algebra_cost, program as algebra_program
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, declared_tangent
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
@@ -568,19 +568,17 @@ def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_
 def _declared(tiled, written, treedef, out_treedef, whole: jax.ShapeDtypeStruct):
     """The epilogue a launch applies: `tiled` (`_tiled`, the consumer's arithmetic with each call read
     through to its body, which the fuser tiles) on a kernel's tiles and on XLA's whole arrays alike, its
-    derivative the consumer's as written (`written`, each call kept): a marked span's declared tangent, Dew's
-    one logistic's in a gated product, where the arithmetic's own derivative is no number past exp's overflow
-    (a gated product's gate and rows gradients not finite at 1.6% of a draw's entries). The launch's glue
-    (`gemm`'s `KernelGlue`) as the prologue's derivative is (`gemm._prologued`)."""
+    derivative the consumer's as written (`written`, each call kept), bound as its meaning
+    (`derivatives.bind`): a marked span's declared tangent, Dew's one logistic's in a gated product, where the
+    arithmetic's own derivative is no number past exp's overflow (a gated product's gate and rows gradients
+    not finite at 1.6% of a draw's entries). The launch's glue (`gemm`'s `KernelGlue`) as the prologue's
+    derivative is (`gemm._prologued`)."""
     def as_written(acc, *tiles):
         outs = jax.tree.leaves(written(jax.tree.unflatten(treedef, list(tiles)), acc.astype(whole.dtype)))
         return tuple(outs) if out_treedef.num_leaves > 1 else outs[0]
 
-    def tangent(primals, tangents):
-        return jax.jvp(as_written, primals, tangents)
-
-    return contracted("test_a_fused_gemm_epilogue_holds_every_order")(
-        declared_tangent(KernelGlue(), tiled, tangent))
+    return bind(Statement("test_a_fused_gemm_epilogue_holds_every_order", meaning=as_written),
+                Realization(tiled, kind=KernelGlue()))
 
 
 def _named(consumer, values, acc):

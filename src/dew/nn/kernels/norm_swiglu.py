@@ -82,7 +82,7 @@ from jax.extend import core
 
 from dew.mesh import logical_spec
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, declared_tangent, with_gradients_formed
+from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import launches
 
 from .. import programs
@@ -314,7 +314,7 @@ def elementwise(function, shape: tuple[int, ...]) -> bool:
             return False
         for equation in jaxpr.eqns:
             avals = [variable.aval for variable in (*equation.invars, *equation.outvars)]
-            # A custom reverse derivative has no forward one to state the tile's (`_tangents`).
+            # A custom reverse derivative has no forward one to state the tile's (`_Logical`'s meaning).
             if (equation.primitive is core.primitives.custom_vjp_call_p
                     or any(not isinstance(aval, ShapedArray) or aval.shape not in (tuple(shape), ())
                            for aval in avals)):
@@ -348,23 +348,15 @@ def _traced(function, shape: tuple[int, ...]) -> core.Jaxpr:
     return jax.make_jaxpr(function)(jax.ShapeDtypeStruct(shape, jnp.float32))
 
 
-@functools.lru_cache(maxsize=256)
-def _tangents(function, shape: tuple[int, ...]) -> core.Jaxpr:
-    """`function`'s forward derivative at an fp32 input of the call's logical `shape`, `(y, t) -> (out,
-    t_out)`, as JAX derives it (a custom derivative's rule applied, a relu's 0 at 0), once a function and
-    shape."""
-    aval = jax.ShapeDtypeStruct(shape, jnp.float32)
-    return jax.make_jaxpr(lambda y, t: jax.jvp(function, (y,), (t,)))(aval, aval)
-
-
 @dataclasses.dataclass(frozen=True)
 class _Logical:
     """An `elementwise` activation as the kernels apply it: its graph traced once at the call's logical
     `shape` (`_traced`), evaluated on a tile of any shape (`_on_tile`). Each shape a parameter states that is
     the logical one (a scalar broadcast to it) is the tile's, and every value the activation derived from the
     shape a literal of the logical one, so `y / y.shape[-1]` divides a padded tile's row by the row's width.
-    Its derivative is its own, derived at the logical shape (`_tangents`, a custom rule kept) and evaluated
-    on the tile alike. Keyed by the activation and the shape, as a launch's static arguments are."""
+    Its derivative is its own: bound by its meaning, the activation on the tile (`derivatives.bind`), JAX's
+    of it, a custom rule within kept. Keyed by the activation and the shape, as a launch's static arguments
+    are."""
     function: Callable[[jax.Array], jax.Array]
     shape: tuple[int, ...]
 
@@ -375,14 +367,8 @@ class _Logical:
             (out,) = programs.on_tile(traced, traced.consts, self.shape, y.shape, y)
             return out
 
-        def tangent(primals, tangents):
-            derived = _tangents(self.function, self.shape)
-            out, tangent = programs.on_tile(derived, derived.consts, self.shape, primals[0].shape, *primals,
-                                            *tangents)
-            return out, tangent
-
-        return contracted("test_the_fused_norms_and_products_hold_every_order")(
-            declared_tangent(KernelGlue(), applied, tangent))(y)
+        return bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=applied),
+                    Realization(applied, kind=KernelGlue()))(y)
 
 
 def _placed(operands, spec: jax.sharding.PartitionSpec | None, *, whole_last: bool) -> bool:
@@ -1021,6 +1007,20 @@ def _typed(backward, parameters: int = 0):
     return typed
 
 
+def _realized(forward, backward) -> Realization:
+    """A fused kernel's launch as the binder takes it (`derivatives.Realization`): its value and what its
+    reverse reads saved (`forward(*operands)`), its first-order reverse mode the kernel's own
+    (`backward(saved, operands, cotangents)`, `_typed`'s: one cotangent an operand, None for a None operand)
+    at the operands' leaves a reverse pass differentiates (`live`), every higher order XLA's of the call's
+    meaning."""
+    def pulled(saved, operands, cotangents, live):
+        leaves = [gradient for gradient, operand in zip(backward(saved, operands, cotangents), operands,
+                                                        strict=True) if operand is not None]
+        return tuple(leaves[index] for index in live)
+
+    return Realization(lambda *operands: forward(*operands)[0], launch=True, forward=forward, pulled=pulled)
+
+
 class _Norm(NamedTuple):
     """One fused norm's static arithmetic: `_weight` widens its load in registers and adds any offset
     in the original `stored` dtype, including when the map supplied it widened for its transpose. The
@@ -1225,7 +1225,7 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
     interprets where no Triton GPU runs it (`generation.triton_runs`), as the CPU suite calls it, and
     lowers for the assumed GPU within `generation.assumed`, as the GDN kernels decide. Every order of
     derivative goes through `portable` and each level's value through the kernels
-    (`generation.linear_tangent`). `weight_first` folds the weight into the inverse before the rows
+    (`derivatives.bind`, `_realized`). `weight_first` folds the weight into the inverse before the rows
     (`_Norm.weight_first`); `epilogue`, an `elementwise` activation after the norm (`_Norm.epilogue`)."""
     if branch is None:
         return x, rms_norm(x, scale, epsilon, dtype, offset, after_cast,
@@ -1246,9 +1246,9 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
         # The sum's two addends share its cotangent: one buffer, read by both.
         return dstream, dstream, dscale
 
-    local = contracted("test_the_fused_norms_and_products_hold_every_order")(
-        generation.linear_tangent(forward, _typed(backward, parameters=1), _stored(portable, norm, 2),
-                                  kind=KernelGlue()))
+    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
+                           meaning=_stored(portable, norm, 2)),
+                 _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, (x, branch, scale), (False, False, True))
 
 
@@ -1270,9 +1270,9 @@ def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, po
         dx, _, dscale = _rms_backward_call(x, scale, None, mean_square, dy, None, norm)
         return dx, dscale
 
-    local = contracted("test_the_fused_norms_and_products_hold_every_order")(
-        generation.linear_tangent(forward, _typed(backward, parameters=1), _stored(portable, norm, 1),
-                                  kind=KernelGlue()))
+    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
+                           meaning=_stored(portable, norm, 1)),
+                 _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, (x, scale), (False, True))
 
 
@@ -1291,9 +1291,9 @@ def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, porta
         x, gate, scale = operands
         return _rms_backward_call(x, scale, gate, mean_square, dy, None, norm)
 
-    local = contracted("test_the_fused_norms_and_products_hold_every_order")(
-        generation.linear_tangent(forward, _typed(backward, parameters=1), _stored(portable, norm, 2),
-                                  kind=KernelGlue()))
+    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
+                           meaning=_stored(portable, norm, 2)),
+                 _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, (x, gate, scale), (False, False, True))
 
 
@@ -1528,10 +1528,9 @@ def swiglu(gate, up, portable, *, axes=None):
     """The fused SiLU product, `portable(gate, up)` its arithmetic in XLA, interpreted or lowered,
     placed on a mesh and differentiated as `stream_rms_norm` is."""
     interpret = not generation.triton_runs()
-    local = contracted("test_the_fused_norms_and_products_hold_every_order")(
-        generation.linear_tangent(lambda gate, up: (_swiglu(gate, up, interpret), ()),
-                                  _typed(lambda saved, operands, dy: _swiglu_bwd(interpret, operands, dy)),
-                                  portable, kind=KernelGlue()))
+    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
+                 _realized(lambda gate, up: (_swiglu(gate, up, interpret), ()),
+                           _typed(lambda saved, operands, dy: _swiglu_bwd(interpret, operands, dy))))
     return _per_shard(local, axes, (gate, up), (False, False))
 
 
@@ -1541,10 +1540,9 @@ def packed_swiglu(gate_up, portable, *, axes=None):
     the pair axis is never split; `portable(gate_up)` is its arithmetic in XLA, which differentiates it
     as `stream_rms_norm`'s does."""
     interpret = not generation.triton_runs()
-    local = contracted("test_the_fused_norms_and_products_hold_every_order")(
-        generation.linear_tangent(lambda gate_up: (_packed(gate_up, interpret), ()),
-                                  _typed(lambda saved, operands, dy: _packed_bwd(interpret, operands[0], dy)),
-                                  portable, kind=KernelGlue()))
+    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
+                 _realized(lambda gate_up: (_packed(gate_up, interpret), ()),
+                           _typed(lambda saved, operands, dy: _packed_bwd(interpret, operands[0], dy))))
 
     if not automatic_axes():
         return local(gate_up)
