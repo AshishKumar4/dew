@@ -1061,9 +1061,11 @@ def the_channel_walks_backward_holds_fp32s_range() -> None:
     (row 15810); (2) a write `(dt x) B` of `x = 2^-64`, `dt = B = 2^64`, finite (`2^64`) in the forward's
     order of its product, where `x (B dt)`'s `B dt = 2^128` is not, so `dC` there is `2^64` (row 15809);
     (3) a skip of `-2^127` against two states' terms of `2^127`, `dx = 2^127`, where the states summed apart
-    from the skip reached `2^128 = inf` before it cancelled; (4) a skip of `-1` against terms `1` and
-    `2^-24`, `dx = 2^-24`, which the states summed before the skip rounded away (row 15850). Runs
-    interpreted on CPU and natively in `test_gpu_recurrence.selective_cells`."""
+    from the skip reached `2^128 = inf` before it cancelled, and (5) a skip of `-1` against terms `1` and
+    `2^-24`, `dx = 2^-24`, which the states summed before the skip rounded away (row 15850); (4) a skip of
+    `2^127` against states of `2^127` and `-2^127`, `dx = 2^127`, which the skip and the first state summed
+    at no headroom took to `inf` (row 15860); each `dx` its terms' exact sum rounded once (`aligned_sum`).
+    Runs interpreted on CPU and natively in `test_gpu_recurrence.selective_cells`."""
     def trained(*values):
         def scanned(*operands):
             with generation.chosen(selective_scan="mosaic_gpu"):
@@ -1102,16 +1104,23 @@ def the_channel_walks_backward_holds_fp32s_range() -> None:
     assert np.all(np.isfinite(dc)), dc
     np.testing.assert_array_equal(dc[:, 0, :], 2.0 ** 64)
 
-    # (3) and (4): the last token's terms `g B dt`, `g = C dy = 1`, `dt = 1`, against the skip's `skip dy`.
+    # (3) to (5): the last token's `dx`, the skip's term `skip dy` and each state's `g B dt` (`g = C dy = 1`,
+    # `dt = 1`), as their exact sum rounds once (`aligned_sum`): its skip against states that cancel it, its
+    # states against each other past a skip of their sign, a term past a cancelling pair.
+    from dew.nn.aligned import aligned_sum
+
     x = jnp.zeros((rows, length, channels), bf16)
     dt = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(1.0)
     a = jnp.full((channels, states), -1.0, jnp.float32)
     dy = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(1.0)
-    for skip, written, expected in ((-(2.0 ** 127), (2.0 ** 127, 2.0 ** 127, 0.0, 0.0), 2.0 ** 127),
-                                    (-1.0, (1.0, 2.0 ** -24, 0.0, 0.0), 2.0 ** -24)):
+    for skip, written in ((-(2.0 ** 127), (2.0 ** 127, 2.0 ** 127, 0.0, 0.0)),
+                          (2.0 ** 127, (2.0 ** 127, -(2.0 ** 127), 0.0, 0.0)),
+                          (-1.0, (1.0, 2.0 ** -24, 0.0, 0.0))):
         b = jnp.zeros((rows, length, states), bf16).at[:, -1, :].set(jnp.asarray(written, bf16))
         _, dx, *_ = run(x, dt, a, b, c, jnp.full((channels,), skip, jnp.float32), h0, (dy, dfinal))
-        np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], expected)
+        one = jnp.float32(1.0)
+        exact = aligned_sum([[jnp.float32(skip), one], *([one, jnp.float32(w), one] for w in written)])
+        np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], float(exact))
 
 
 def test_the_channel_walks_backward_holds_fp32s_range_interpreted():
