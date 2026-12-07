@@ -571,6 +571,7 @@ def scanned_remat() -> Iterator[None]:
 REMAT_POLICIES: Mapping[str, RematPolicy] = {
     'full': RematPolicy(),
     'all_but_delta_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY,)),
+    'all_but_recurrence_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY, Residual.LOG_LINEAR_LEVELS)),
     'minimal_with_delta_proj_scan_and_conv': RematPolicy(save=(
         *ATTENTION_RESIDUALS, Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, *MLP_RESIDUALS)),
     'minimal_with_scan_and_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.SCAN, Residual.CONV,
@@ -588,7 +589,9 @@ REMAT_POLICIES: Mapping[str, RematPolicy] = {
 }
 """MaxText's remat recipes (nnx_decoders.py, get_remat_policy), fastest and
 largest first, and Dew's `all_but_delta_memory`, which recomputes only a
-delta rule's memory, `minimal_with_delta_proj_scan_and_conv`, which keeps a
+delta rule's memory, `all_but_recurrence_memory`, which recomputes it and
+log-linear attention's level reads a level at a time,
+`minimal_with_delta_proj_scan_and_conv`, which keeps a
 gated delta net's projections' outputs beside `minimal_with_scan_and_conv`'s,
 and `minimal_with_scan_and_conv` and `minimal_with_conv`, which keep a
 recurrence's scan output and its conv, or the conv alone, beside `minimal`'s.
@@ -643,7 +646,8 @@ def remat_policy(
 
 
 DECODER_REMAT: tuple[RematPolicy | None, ...] = (
-    None, REMAT_POLICIES['all_but_delta_memory'], REMAT_POLICIES['minimal_with_delta_proj_scan_and_conv'],
+    None, REMAT_POLICIES['all_but_delta_memory'], REMAT_POLICIES['all_but_recurrence_memory'],
+    REMAT_POLICIES['minimal_with_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_scan_and_conv'], REMAT_POLICIES['minimal_with_conv'],
     REMAT_POLICIES['minimal'], REMAT_POLICIES['save_dot_except_mlpwi'], REMAT_POLICIES['full'])
 """What a decoder recomputes in its backward pass when its step does not fit,
