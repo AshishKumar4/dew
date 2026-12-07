@@ -272,6 +272,56 @@ def test_an_accumulating_runs_logs_rate_only_whole_windows_and_hold_no_step_coun
     assert len(alive) == 4 and alive[3] - alive[1] < 10, alive
 
 
+def test_a_fits_last_log_rates_the_window_whose_commit_its_read_saw_finish(monkeypatch):
+    """A fit of four-step updates paused after step six, its loop never having seen step four finish,
+    each step a different length (1, 2, 3, 4, 5, 6 seconds) and step four's fill a quarter: its last log's
+    read waits on step four, still running, before its own step, sees it finish at ten seconds, and rates
+    steps one to four alone, their ten seconds, tokens and fill (13 of 16 parts), holding steps five and
+    six unrated, the unfinished update's (train 1668's review of row 15749: the window was lost)."""
+    import types
+
+    from dew.state import TokenCount
+    from dew.training import interval as interval_module
+    from dew.training.interval import Reading, Taken, Tally, windowed
+
+    clock = [0.0]
+    monkeypatch.setattr(interval_module, "time", types.SimpleNamespace(time=lambda: clock[0]))
+    ends = {1: 1.0, 2: 3.0, 3: 6.0, 4: 10.0, 5: 15.0, 6: 21.0}
+    scored = {step: 1024 if step == 4 else 4096 for step in ends}
+
+    class Running:
+        """A step's loss its loop never saw done: still running until waited on."""
+
+        def __init__(self, step):
+            self.step = step
+
+        def is_ready(self):
+            return clock[0] >= ends[self.step]
+
+        def block_until_ready(self):
+            clock[0] = max(clock[0], ends[self.step])
+            return self
+
+    log = Interval(0.0, None, window=4)
+    reading = Reading(np.float32(1.0), {}, np.float32(1.0), None, None, None, {},
+                      (np.float32(1.0), np.float32(1.0)), None, None, {},
+                      scored=TokenCount.words(sum(scored.values())),
+                      closed=(np.int32(4), np.int32(1), np.float32(0.0),
+                              TokenCount.words(sum(scored[step] for step in range(1, 5)))))
+    counts = Interval(0.0, None, since_log=6, samples=48, computed=6 * 4096)
+    tallies = tuple(Tally(k, 8 * k, 4096 * k, None, 0.0, 0.0) for k in range(1, 7))
+    clock[0] = 7.0  # the read begins as step four runs
+    unseen = tuple((step, Running(step)) for step in range(4, 6))
+    taken = Taken(6, log, counts, reading, 21.0, tallies, unseen)
+    read, elapsed, done, closed = taken.read(None, 0.0)
+    rated, held = windowed(done - elapsed, counts, read, closed, None)
+    assert rated is not None and (rated[0].steps, rated[1]) == (4, 10.0), rated
+    scalars = logged_scalars(read, counts, elapsed, 1, rollout=False, pooled=True, rated=rated)
+    assert scalars["train/step_time_ms"] == 2500.0, scalars
+    assert scalars["train/real_token_share"] == 0.8125, scalars
+    assert held is not None and (held.begun, held.steps) == (10.0, 2), held
+
+
 def test_a_log_rates_the_steps_through_the_last_commit_the_loop_saw_done_and_holds_the_rest():
     """Read as a run's writer reads them (`Taken.read`, `windowed`), the logs of an update of four steps,
     every three steps, each step a second on the devices and computing 4,096 tokens, each window's last
