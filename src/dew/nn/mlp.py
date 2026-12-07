@@ -255,7 +255,7 @@ class GatedMLP(nn.Module):
         # A packed MLP holds no gate_proj apart (`_fusable`): its projections are read past that.
         if isinstance(activation, str) and self._fusable():
             projections = self.gate_proj, self.up_proj, self.down_proj
-            if self.swiglu_limit is None and Residual.GATED_PRODUCT not in RETAINED.get():
+            if self.swiglu_limit is None and Residual.GATED_PRODUCT not in RETAINED.value:
                 chained = self._chained(x, projections, gated_product(activation), train)
                 if chained is not None:
                     return scaled(chained, self.down_multiplier)

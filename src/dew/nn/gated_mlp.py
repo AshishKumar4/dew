@@ -106,7 +106,7 @@ class GatedCase:
         tables = tuple(None if table is None else table.shape for table in (self.gather, self.scatter))
         grouped = ('grouped', *tables, self.scaled_rows) if self.grouped else ()
         return target, (gpu_target().device_kind, self.dtype, *grouped, self.rows.shape, gate.shape,
-                        down.shape, RECOMPUTED.get(), RETAINED.get())
+                        down.shape, RECOMPUTED.value, RETAINED.value)
 
     def launched(self) -> bool:
         """Check the paired gate/up and down launches themselves, not the two plain products.
@@ -165,12 +165,12 @@ def _template_backend():
 
 
 def _packed_pull(unclamped_swiglu: bool) -> bool:
-    return unclamped_swiglu and RECOMPUTED.get() == () and gpu_target().architecture.family == "mma.sync"
+    return unclamped_swiglu and RECOMPUTED.value == () and gpu_target().architecture.family == "mma.sync"
 
 
 def _recomputes_gate_up() -> bool:
     """Whether an enclosing remat rung recomputes the gate or up projection (`RECOMPUTED`)."""
-    recomputed = RECOMPUTED.get() or ()
+    recomputed = RECOMPUTED.value or ()
     return Residual.GATE_PROJ in recomputed or Residual.UP_PROJ in recomputed
 
 
@@ -181,10 +181,10 @@ def _wide_labels(names: tuple[str, str, str] | None) -> tuple[str, ...]:
 
 def _exposes_wide_residual(labels: tuple[str, ...]) -> bool:
     """Whether an enclosing remat rung retains a gate/up label while recomputing `Residual.GATED_PRODUCT`."""
-    recomputed = RECOMPUTED.get() or ()
+    recomputed = RECOMPUTED.value or ()
     return (not _recomputes_gate_up()
             and Residual.GATED_PRODUCT in recomputed
-            and any(label in RETAINED.get() for label in labels))
+            and any(label in RETAINED.value for label in labels))
 
 
 def _wide_epilogue(hook: Callable, dtype: jnp.dtype, labels: tuple[str, ...]) -> wide.Gated:
@@ -219,7 +219,7 @@ class _RetainedPair:
 
 def _paired_epilogue(hook: Callable, dtype: jnp.dtype, *, dense: bool,
                      unclamped_swiglu: bool) -> tuple[Callable | None, tuple]:
-    if dense and unclamped_swiglu and RECOMPUTED.get() == () and not RETAINED.get():
+    if dense and unclamped_swiglu and RECOMPUTED.value == () and not RETAINED.value:
         # Ordinary SwiGLU owns its gate/up pull; keep its projection labels available to outer remat.
         return None, (dtype, dtype)
     rounded = activations.rounded_gated(hook, dtype)
@@ -703,15 +703,15 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
 
 def kept_gated_product(*, explicit: bool = False) -> Residual | None:
     """The formed residual in a retaining rung, optionally requiring a policy's explicit request."""
-    recomputed = RECOMPUTED.get(None)
+    recomputed = RECOMPUTED.value
     name = Residual.GATED_PRODUCT
-    if recomputed is None or name in recomputed or (explicit and name not in RETAINED.get()):
+    if recomputed is None or name in recomputed or (explicit and name not in RETAINED.value):
         return None
     return name
 
 
 def named_gated_product(hidden: jax.Array) -> jax.Array:
     """The rounded hidden rows at the down-input seam, named only for a retaining rung."""
-    if Residual.GATED_PRODUCT in RETAINED.get():
+    if Residual.GATED_PRODUCT in RETAINED.value:
         return checkpoint_name(hidden, Residual.GATED_PRODUCT)
     return hidden

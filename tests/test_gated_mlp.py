@@ -645,5 +645,5 @@ def test_a_grouped_mlps_cell_is_its_own_geometry_alone():
             assert cell(**calls["sorted"]) == cells["sorted"]
             assert cell(unclamped_swiglu=False) is None
             with recomputing(()):
-                assert cell() not in cells.values()
+                assert cell() is not None and cell() not in cells.values()
             assert dense.cell[1] is not None and dense.cell[1] not in cells.values()

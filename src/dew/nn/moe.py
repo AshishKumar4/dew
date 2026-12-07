@@ -1220,7 +1220,7 @@ def expert_dispatch[Parameters](
         # pipeline trains, so its forward has nothing to save by reading
         # the kernels as stored.
         return run(x, routing, _widened(parameters), input_weights)
-    at_rung = functools.partial(_at_rung, run, RECOMPUTED.get(), RETAINED.get())
+    at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value)
     return _stored_primal(at_rung, x, routing, parameters, input_weights)
 
 
