@@ -534,13 +534,31 @@ GELU_TANH = Epilogue(lambda values, acc: jax.nn.gelu(acc, approximate=True).asty
 sum, tanh, one and the half, its product with the sums, the convert, its one output; the cube's exponent its
 parameter, so a fifth power is another program."""
 
+RELU_SQUARED = Epilogue(lambda values, acc: jnp.square(jnp.maximum(acc, 0.0)).astype(jnp.bfloat16))
+"""ReLU squared then the convert to bf16: the sums' maximum with zero, its square, the convert, its one
+output."""
+
+
+def _logistic(values, acc: jax.Array) -> jax.Array:
+    """Dew's logistic of the sums then the convert to bf16 (`precision.logistic_value`: `1 / (1 + e^-x)` in
+    at least fp32, its exp accurate and its division true), its one output: the arithmetic of Dew's sigmoid
+    gates (`activations.logistic`)."""
+    from dew.nn.precision import logistic_value
+
+    return logistic_value(acc).astype(jnp.bfloat16)
+
+
+LOGISTIC = Epilogue(_logistic)
+"""Dew's logistic before the convert (`_logistic`)."""
+
 FORMS_EVIDENCE = ("GH200 receipts timing the template with its epilogue fused faster than XLA's default dot "
                   "and its epilogue's fusion at the cell's rows, check 1 passing on 8 seeds")
-EPILOGUED_FORMS_GH200 = ((12288, GELU_TANH, (2560, 9216)), (24576, GELU_TANH, (2560, 9216)),
-                         (49152, GELU_TANH, (2560, 9216)))
-"""Qwen3.5-4B's MLP up with GELU's tanh form before its convert, the template with the epilogue fused faster
-than XLA's default at each count timed (`FORMS_EVIDENCE`, row 15741): each its tokens, its epilogue and its
-matrix `[in, out]`, the template's cell."""
+EPILOGUED_FORMS_GH200 = tuple((rows, form, (2560, 9216)) for form in (GELU_TANH, RELU_SQUARED, LOGISTIC)
+                              for rows in (12288, 24576, 49152))
+"""Qwen3.5-4B's MLP up with GELU's tanh form, ReLU squared or Dew's logistic before its convert, the template
+with the epilogue fused faster than XLA's default at each count timed (`FORMS_EVIDENCE`, row 15741): each its
+tokens, its epilogue and its matrix `[in, out]`, the template's cell. SiLU alone so timed ran behind XLA's and
+holds none: its product's route."""
 
 Cell = tuple[str, Made, bool, bool]
 """A receipt's cells' generation, what they make, and whether a prologue forms their rows and an epilogue

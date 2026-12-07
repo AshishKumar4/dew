@@ -310,20 +310,43 @@ def test_an_epilogued_product_runs_its_receipts_winner_or_else_its_bare_products
         assert (_route(bare), _route(untimed), untimed.kind.epilogued) == (route, route, False), matrix
 
 
-@pytest.mark.parametrize(("power", "fused"), [(3, True), (5, False)])
-def test_a_fused_up_with_gelus_tanh_form_runs_the_template_where_its_receipt_timed_it(power, fused):
-    """Qwen3.5-4B's MLP up on a GH200 at 12,288 rows, GELU's tanh form then a bf16 convert written after its
-    product (`fused_gemm.fused`): the epilogue the fused call states is the one its receipt declared
-    (`grouped_cells.GELU_TANH`, row 15741), so the launch its dispatcher weighs is the template's; the same
-    arithmetic at a fifth power, its exponent alone apart, is no receipt's and runs its bare product's route,
-    XLA's (`grouped_cells.EPILOGUED_FORMS_GH200`)."""
+def _gelu_tanh(power: int):
+    """GELU's tanh form of the sums with its cube's exponent `power` (a receipt timed the cube)."""
+    def activation(acc):
+        cdf = 0.5 * (1.0 + jnp.tanh(np.sqrt(2 / np.pi).astype(acc.dtype) * (acc + 0.044715 * acc ** power)))
+        return acc * cdf
+    return activation
+
+
+def _activations():
+    """Each entrywise function of an up projection's fp32 sums before its bf16 convert, and whether a GH200
+    receipt timed it fused faster (`grouped_cells.EPILOGUED_FORMS_GH200`): GELU's tanh form, ReLU squared and
+    Dew's logistic's arithmetic (`precision.logistic_value`) as the receipts wrote them, ReLU squared as Dew's
+    activations compute it too (`activations.relu2`); no receipt's GELU at a fifth power, its exponent alone
+    apart, or SiLU, which ran behind."""
+    from dew.nn import activations, precision
+
+    return {"gelu tanh": (_gelu_tanh(3), True), "gelu at a fifth power": (_gelu_tanh(5), False),
+            "relu squared": (lambda acc: jnp.square(jnp.maximum(acc, 0.0)), True),
+            "dew's relu2": (activations.relu2, True), "logistic": (precision.logistic_value, True),
+            "silu": (activations.silu, False)}
+
+
+@pytest.mark.parametrize("name", ["gelu tanh", "gelu at a fifth power", "relu squared", "dew's relu2",
+                                  "logistic", "silu"])
+def test_a_fused_ups_entrywise_epilogue_runs_the_template_where_its_receipt_timed_it(name):
+    """Qwen3.5-4B's MLP up on a GH200 at 12,288 rows, an entrywise function then a bf16 convert written after
+    its product (`fused_gemm.fused`): where the epilogue the fused call states is one a receipt declared
+    (`grouped_cells.GELU_TANH`, `RELU_SQUARED`, `LOGISTIC`, row 15741), whether the caller wrote it or Dew's
+    activations compute it, the launch its dispatcher weighs is the template's; any other, another exponent
+    or a function that ran behind, runs its bare product's route, XLA's."""
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, given_hook
 
+    activation, fused = _activations()[name]
+
     def region(x, matrix):
-        acc = fused_gemm.product(x, matrix, out_dtype=jnp.float32)
-        cdf = 0.5 * (1.0 + jnp.tanh(np.sqrt(2 / np.pi).astype(acc.dtype) * (acc + 0.044715 * acc ** power)))
-        return (acc * cdf).astype(jnp.bfloat16)
+        return activation(fused_gemm.product(x, matrix, out_dtype=jnp.float32)).astype(jnp.bfloat16)
 
     rows, _, (width_in, width_out) = grouped_cells.EPILOGUED_FORMS_GH200[0]
     shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -331,10 +354,12 @@ def test_a_fused_up_with_gelus_tanh_form_runs_the_template_where_its_receipt_tim
           grouped_matmul.weighed() as weighed):
         jax.eval_shape(lambda *a: fused_gemm.fused(region, *a), shaped((rows, width_in)),
                        shaped((width_in, width_out)))
+    stated = [given_hook(bound.arguments["hooks"].epilogue) for call, _ in weighed
+              for _, bound in call.bound.values()]
     routes = {launch for call, launch in weighed
               if any(isinstance(given_hook(bound.arguments["hooks"].epilogue), StatedEpilogue)
                      for _, bound in call.bound.values())}
-    assert routes == ({grouped_matmul.MosaicGmm.name} if fused else {"xla"}), routes
+    assert routes == ({grouped_matmul.MosaicGmm.name} if fused else {"xla"}), (routes, stated)
 
 
 def test_a_receipts_hook_states_its_own_form_whatever_scope_first_asks():
@@ -347,9 +372,10 @@ def test_a_receipts_hook_states_its_own_form_whatever_scope_first_asks():
     with program.passes(on=False), generation.chosen(rms_norm="pallas"), generation.routes() as routes:
         prologues = {grouped_cells.Prologue(each.producer, each.values).form
                      for each in grouped_cells.NORM_APPLIES}
-        epilogue = grouped_cells.Epilogue(grouped_cells.GELU_TANH.consumer).form
+        epilogues = {grouped_cells.Epilogue(each.consumer).form
+                     for _, each, _ in grouped_cells.EPILOGUED_FORMS_GH200}
     assert prologues == {each.form for each in grouped_cells.NORM_APPLIES}
-    assert epilogue == grouped_cells.GELU_TANH.form
+    assert epilogues == {each.form for _, each, _ in grouped_cells.EPILOGUED_FORMS_GH200}
     assert not list(routes), list(routes)
 
 
