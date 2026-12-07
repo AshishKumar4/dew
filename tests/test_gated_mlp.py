@@ -557,10 +557,10 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
 
 @pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
 def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_handoff_gates(generation_name):
-    """Grouped expert MLPs (`gated_mlp.fuses_grouped`, row 12847) key their own `(dtype, 'grouped')` cell on
-    `GATED_MLP`, default to `'apart'` without a receipt, run `'fused'` when named on supported 3D expert
-    kernels (both under the default grouped selector and under `grouped_matmul='mosaic'`), and hand off
-    cleanly to `'apart'` when `paired`, `down_prologue`, `hook`, `whole`, or `launched` fails."""
+    """Grouped expert MLPs (`gated_mlp.fuses_grouped`, row 12847) default to `'apart'` without a receipt,
+    run `'fused'` when named on supported 3D expert kernels (both under the default grouped selector and
+    under `grouped_matmul='mosaic'`), and hand off cleanly to `'apart'` when `paired`, `down_prologue`,
+    `hook`, `whole`, or `launched` fails."""
     from dew.nn import gated_mlp
 
     rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
@@ -602,3 +602,41 @@ def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_hand
             with jax.enable_x64():
                 wide_rows = jax.ShapeDtypeStruct((256, 128), jnp.float64)
                 assert not gated_mlp.fuses_grouped(wide_rows, (gate, down), None, hook)
+
+
+def test_a_grouped_mlps_declared_cell_is_its_own_geometry_alone(monkeypatch):
+    """A grouped gated expert MLP keys its own cell (`GatedCase.cell`): its device, dtype, whether its
+    launches gather the rows and scatter their output, its rows, its expert banks and its rung, its gated
+    product an unclamped SwiGLU. A receipt declaring one runs that call fused by default and no other: not
+    the call gathering where the receipt's read sorted rows, not other rows (each fused by its own cell, so
+    each is admitted and refused by its key alone), not a clamped or other gated product, not inside a rung
+    the receipt was not measured in."""
+    from dew.nn import gated_mlp
+    from dew.nn.residuals import recomputing
+
+    sorted_rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+    gate = jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16)
+    down = jax.ShapeDtypeStruct((4, 256, 128), jnp.bfloat16)
+    table = jax.ShapeDtypeStruct((256,), jnp.int32)
+    hook = activations.gated_hook("swiglu")
+    calls = {"sorted": {}, "gathered": {"gather": table, "scatter": table},
+             "more rows": {"rows": jax.ShapeDtypeStruct((512, 128), jnp.bfloat16)}}
+
+    def fused(rows=sorted_rows, **given):
+        return gated_mlp.fuses_grouped(rows, (gate, down), None, hook, **{"unclamped_swiglu": True, **given})
+
+    def declared(rows=sorted_rows, **given):
+        case = gated_mlp.grouped_case(rows, (gate, down), None, hook, unclamped_swiglu=True, **given)
+        monkeypatch.setitem(gated_mlp.FUSED_CELLS, case.cell, (gated_mlp.FUSED, "a grouped receipt"))
+
+    with generation.assumed("sm90"):
+        names = list(calls)
+        assert not any(fused(**calls[name]) for name in names)
+        # Each call's own cell declared in turn: it runs fused, every call not yet declared still apart.
+        for at, name in enumerate(names):
+            declared(**calls[name])
+            assert fused(**calls[name]), name
+            assert not any(fused(**calls[later]) for later in names[at + 1:]), name
+        assert not fused(unclamped_swiglu=False)
+        with recomputing(()):
+            assert not fused()
