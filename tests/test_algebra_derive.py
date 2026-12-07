@@ -253,6 +253,26 @@ def test_an_accurate_declarations_own_forms_walk_as_its_function(stated):
                     seeds=16)
 
 
+def test_a_declarations_own_quotient_divides_its_finish_by_each_rows_total():
+    """A declaration stating its own division (`Reduction.quotient`: attention's finish, a kernel's reciprocal
+    of a row and a corrected product): its walk's finish divides by it, each denominator a row's total before
+    its broadcast (one along the values' width, so the function divides a row once), and with a quotient
+    that divides as IEEE division does it finishes bit for bit as the plain declaration does."""
+    seen = []
+
+    def quotient(a, b):
+        seen.append(b.shape)
+        return a / b
+
+    plain = walks.derive(declared(attention), accurate=False, saturation=SATURATION)
+    own = walks.derive(derive.Reduction(attention, AXES, walked="keys", exponent="e", quotient=quotient),
+                       accurate=False, saturation=SATURATION)
+    q, k, v = draw(0)
+    expected, found = (np.asarray(walked_whole(forms)(q, k, v)) for forms in (plain, own))
+    assert seen and set(seen) == {(QUERIES, 1)}, seen
+    np.testing.assert_array_equal(found, expected)
+
+
 def unshifted(q, k, v, rows, keys):
     """Softmax with no maximum: no walked reduction scales the sums, each an independent sum."""
     del rows, keys

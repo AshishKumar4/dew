@@ -67,7 +67,8 @@ def evaluator(region: terms.Region[terms.Term], leaves: Sequence, known: Mapping
               chosen: Mapping[Hashable, terms.Term] | None = None,
               exponential: tuple[str, Callable[..., jax.Array]] | None = None,
               named: Callable[[terms.Term, terms.Term], str] | None = None,
-              rescale: Callable[[jax.Array, jax.Array], jax.Array] | None = None
+              rescale: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
+              quotient: Callable[[jax.Array, jax.Array], jax.Array] | None = None
               ) -> Callable[[terms.Term], jax.Array]:
     """The values of a region's forms, each term once however many forms read it: its leaves the given values
     (`leaves`, by index; None for one no form reads) and the outputs of the region's equations outside the
@@ -77,9 +78,10 @@ def evaluator(region: terms.Region[terms.Term], leaves: Sequence, known: Mapping
     role from its operands' terms, an issuer staging each role apart) and every other product Dew's
     (`float32_dot_general`), each exponential a declaration implements by its own (`exponential`: the
     language's name of its base and its function, `exponential(x, scale=1.0)`,
-    `derive.Reduction.exponential`; a product with a literal its `scale`, `_scaled`) and each rescale of
-    two anchors by the declaration's (`rescale`, `terms.RESCALE`), every other term the engine's
-    (`value_of`)."""
+    `derive.Reduction.exponential`; a product with a literal its `scale`, `_scaled`), each rescale of
+    two anchors by the declaration's (`rescale`, `terms.RESCALE`) and each division by the declaration's
+    (`quotient(a, b)`, `derive.Reduction.quotient`: a broadcast denominator given before its broadcast, its
+    broadcast axes one, so the function divides a row once), every other term the engine's (`value_of`)."""
     values = dict(known)
     outside = {leaf: opaque for opaque in region.opaque for leaf in opaque.outputs}
     given = dict(enumerate(leaves))
@@ -94,6 +96,20 @@ def evaluator(region: terms.Region[terms.Term], leaves: Sequence, known: Mapping
         if isinstance(given[index], Operand):
             given[index] = given[index].load()
         return given[index]
+
+    def unbroadcast(term: terms.Term) -> jax.Array:
+        # A broadcast operand's value before its broadcast, its broadcast axes one (`quotient`'s).
+        args = terms.args_of(term, terms.Term.shaped)
+        if args is None:
+            return value(term)
+        primitive, params = region.params[terms.integer(args[2])]
+        if primitive is not jax.lax.broadcast_in_dim_p:
+            return value(term)
+        source, dimensions = value(args[0]), tuple(params["broadcast_dimensions"])
+        kept = [1] * len(params["shape"])
+        for axis, extent in zip(dimensions, source.shape, strict=True):
+            kept[axis] = extent
+        return jax.lax.broadcast_in_dim(source, tuple(kept), dimensions)
 
     def value(term: terms.Term) -> jax.Array:
         key = terms.key(term)
@@ -122,6 +138,9 @@ def evaluator(region: terms.Region[terms.Term], leaves: Sequence, known: Mapping
         elif (rescale is not None and (args := terms.args_of(term, terms.Term.binary)) is not None
               and terms.text(args[1]) == terms.RESCALE):
             made = rescale(value(args[0]), value(args[2]))
+        elif (quotient is not None and (args := terms.args_of(term, terms.Term.binary)) is not None
+              and terms.text(args[1]) == jax.lax.div_p.name):
+            made = quotient(value(args[0]), unbroadcast(args[2]))
         else:
             # Every leaf is read above.
             made = value_of(term, value, region, ())
@@ -316,7 +335,8 @@ def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: eng
     def finish(state, operands=None, *, shapes: Mapping):
         made = forms(shapes)
         leaves = [*made.consts, *(None if operands is None else operands[name] for name in names)]
-        value = evaluator(made.region, leaves, carried(made, state), **declared)
+        value = evaluator(made.region, leaves, carried(made, state), **declared,
+                          quotient=declaration.quotient)
         # A literal output is its literal; one along the walked axis, `mapped`'s.
         outputs = [jnp.asarray(literal) if term is None else None if form is None else value(form)
                    for term, literal, form in zip(made.region.outputs, made.region.literal_outputs,
