@@ -41,7 +41,7 @@ from flax import linen as nn
 
 from dew import _lineage, _records
 from dew._files import write_atomically
-from dew._model_types import WRAPPERS, config_wrapper, wrapper
+from dew._model_types import config_wrapper, wrapper
 from dew.batch import Variables
 from dew.interop.config_records import NativeFields, native_fields
 from dew.interop.decoder_families import ENTRIES
@@ -331,7 +331,7 @@ def _gemma3_wrapper(hf_config: Mapping[str, object], used: set) -> WrapperFields
     """Read a Gemma 3 wrapper: SigLIP tower, avg-pool projector, decoder."""
     text = _wrapper_text(hf_config, used)
     tower = translate_siglip_vision_config(hf_config)
-    keys = WRAPPER_LAYOUTS["gemma3"].keys.read(hf_config, used, _wrapper_keys())
+    keys = _GEMMA3_LAYOUT.keys.read(hf_config, used, _wrapper_keys())
     projector = translate_gemma_projector_config(
         tower["fields"], _records.integer(text.get("emb_features"), "emb_features"),
         keys["mm_tokens_per_image"])
@@ -346,7 +346,7 @@ def _llama4_wrapper(hf_config: Mapping[str, object], used: set) -> WrapperFields
     tower = translate_llama4_vision_config(hf_config)
     projector = translate_llama4_projector_config(
         _records.integer(text.get("emb_features"), "emb_features"))
-    keys = WRAPPER_LAYOUTS["llama4"].keys.read(hf_config, used, _wrapper_keys())
+    keys = _LLAMA4_LAYOUT.keys.read(hf_config, used, _wrapper_keys())
     image = _records.integer(keys["image_token_id"], "image_token_id")
     vision = tower["fields"]
     grid = record_int(vision, "image_size") // record_int(vision, "patch_size")
@@ -633,52 +633,70 @@ _QWEN35_KEYS = ConfigLayout(
     ConfigField("language_model_only", "language_model_only", default=False,
                 value=lambda model: False))
 
-WRAPPER_LAYOUTS: Mapping[str, WrapperLayout] = {
-    "gemma3": WrapperLayout(
-        "Gemma3ForConditionalGeneration", ConfigLayout(
-            _token("image_token_index", "image_token_id", "image_token_id"),
-            ConfigField("mm_tokens_per_image", "mm_tokens_per_image", None,
-                        value=lambda model: _projected("tokens_per_side")(model) ** 2)),
-        vision_type="siglip_vision_model",
-        corrections=(TextCorrection(None, ("bidirectional_images",),
-                                    lambda text: {"bidirectional_images": True}, lambda held, text: text),)),
-    "llama4": WrapperLayout(
-        "Llama4ForConditionalGeneration",
-        ConfigLayout(_token("image_token_index", "image_token_id", "image_token_id")),
-        root="", nests_head=True, vision_type="llama4_vision_model"),
-    "gemma4": WrapperLayout(
+_GEMMA3_LAYOUT = WrapperLayout(
+    "Gemma3ForConditionalGeneration", ConfigLayout(
+        _token("image_token_index", "image_token_id", "image_token_id"),
+        ConfigField("mm_tokens_per_image", "mm_tokens_per_image", None,
+                    value=lambda model: _projected("tokens_per_side")(model) ** 2)),
+    vision_type="siglip_vision_model",
+    corrections=(TextCorrection(None, ("bidirectional_images",),
+                                lambda text: {"bidirectional_images": True}, lambda held, text: text),))
+"""Gemma 3's wrapper layout (`WRAPPER_FAMILIES`), its reader's keys too."""
+
+_LLAMA4_LAYOUT = WrapperLayout(
+    "Llama4ForConditionalGeneration",
+    ConfigLayout(_token("image_token_index", "image_token_id", "image_token_id")),
+    root="", nests_head=True, vision_type="llama4_vision_model")
+"""Llama 4's wrapper layout (`WRAPPER_FAMILIES`), its reader's keys too."""
+
+
+@dataclasses.dataclass(frozen=True)
+class WrapperFamily:
+    """A multimodal wrapper family's translation, by its model_type (`WRAPPER_FAMILIES`): its reader
+    (`read`, the config's decoder, tower, projector and placeholder records) and, where Dew writes it, its
+    release layout (`dew.interop.wrappers.WrapperLayout`): its writer (`wrappers.wrapper_layout`) and its
+    reader's text corrections and placeholder keys (`_wrapper_text_fields`, the readers above) read the one
+    declaration. A family with no layout is read and not written: Muse Glimmer's, whose language model holds
+    its placeholders; Gemma 3n's MobileNet; LFM3-VL's, whose release is its own code; an audio tower; a text
+    VLM."""
+
+    read: Callable[[Mapping[str, object], set[str]], WrapperFields]
+    layout: WrapperLayout | None = None
+
+
+WRAPPER_FAMILIES: Mapping[str, WrapperFamily] = {
+    "gemma3": WrapperFamily(_gemma3_wrapper, _GEMMA3_LAYOUT),
+    "llama4": WrapperFamily(_llama4_wrapper, _LLAMA4_LAYOUT),
+    "gemma4": WrapperFamily(_gemma4_wrapper, WrapperLayout(
         "Gemma4ForConditionalGeneration", ConfigLayout(*_GEMMA4_TOKENS),
         corrections=(TextCorrection(("sliding_attention",), ("bidirectional_images",),
-                                    _bidirectional({"bidirectional_images": True}), _states_vision),)),
-    "gemma4_unified": WrapperLayout(
+                                    _bidirectional({"bidirectional_images": True}), _states_vision),))),
+    "gemma4_unified": WrapperFamily(_gemma4_unified_wrapper, WrapperLayout(
         "Gemma4UnifiedForConditionalGeneration", ConfigLayout(*_GEMMA4_TOKENS),
         corrections=(TextCorrection(None, ("bidirectional_blocks",),
                                     _bidirectional({"bidirectional_blocks": True}, default="vision"),
-                                    _states_vision),)),
-    **{family: WrapperLayout(
+                                    _states_vision),))),
+    **{family: WrapperFamily(_qwen35_wrapper, WrapperLayout(
         architecture, _QWEN35_KEYS, tied_default=False,
         # The merger's output width, which Qwen 3.5's vision_config states (`merger_projector`).
         vision_keys=ConfigLayout(ConfigField("out_hidden_size", "out_hidden_size",
                                              value=_projected("out_width"))),
-        corrections=(TextCorrection(("full_attention",), ("mrope_section",), _qwen35_mrope, _qwen35_rope),))
+        corrections=(TextCorrection(("full_attention",), ("mrope_section",), _qwen35_mrope, _qwen35_rope),)))
        for family, architecture in (("qwen3_5", "Qwen3_5ForConditionalGeneration"),
                                     ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
                                     ("qwen4_exp", "Qwen4ExpForConditionalGeneration"))},
+    "gemma3n": WrapperFamily(_gemma3n_wrapper), "sensenova_loop": WrapperFamily(_sensenova_loop_wrapper),
+    "muse_glimmer": WrapperFamily(_muse_glimmer_wrapper), "lfm3_vl": WrapperFamily(_lfm3_vl_wrapper),
+    **dict.fromkeys(_TEXT_VLMS, WrapperFamily(_text_vlm_wrapper)),
 }
-"""Each wrapper's release layout (`dew.interop.wrappers.WrapperLayout`), by its model_type: the writer of
-a wrapper built in Dew (`wrappers.wrapper_layout`) and its reader's text corrections and placeholder keys
-(`_wrapper_text_fields`, the readers above) read the same declaration. A wrapper absent here is read and
-not written: Muse Glimmer's, whose language model holds its placeholders; Gemma 3n's MobileNet; LFM3-VL's,
-whose release is its own code; and an audio tower."""
+"""Every multimodal wrapper family Dew reads, by its model_type (`WrapperFamily`): one declaration its
+reader (`translate_wrapper_config`) and, where it has a layout, its writer read."""
 
 
-_WRAPPERS: Mapping[str, Callable[[Mapping[str, object], set[str]], WrapperFields]] = {
-    "gemma3": _gemma3_wrapper, "llama4": _llama4_wrapper, "gemma4": _gemma4_wrapper,
-    "gemma4_unified": _gemma4_unified_wrapper,
-    **{name: _qwen35_wrapper for name, kind in WRAPPERS.items() if kind.qwen35}, "gemma3n": _gemma3n_wrapper,
-    "sensenova_loop": _sensenova_loop_wrapper,
-    "muse_glimmer": _muse_glimmer_wrapper, "lfm3_vl": _lfm3_vl_wrapper,
-    **dict.fromkeys(_TEXT_VLMS, _text_vlm_wrapper)}
+def written_layout(family: str) -> WrapperLayout | None:
+    """The release layout Dew writes a `family` wrapper in (`WRAPPER_FAMILIES`), None where it writes none."""
+    found = WRAPPER_FAMILIES.get(family)
+    return None if found is None else found.layout
 
 
 
@@ -700,7 +718,8 @@ def translate_wrapper_config(hf_config: Mapping[str, object]) -> WrapperFields:
     read = None
     if isinstance(model_type, str):
         bundled = _bundled(model_type)
-        read = _WRAPPERS.get(model_type, None if bundled is None else bundled.wrapper)
+        found = WRAPPER_FAMILIES.get(model_type)
+        read = found.read if found is not None else None if bundled is None else bundled.wrapper
     if read is None:
         found = structural_candidates(hf_config)
         refuse(f"model_type {model_type!r}", "no supported multimodal wrapper is registered for this model"
@@ -723,11 +742,12 @@ def structural_candidates(hf_config: Mapping[str, object]) -> list[tuple[str, st
     and which a refusal names. Never a load: a match of fields and names says nothing of the code."""
     from dew.interop.decoder_parts import translate_family_config
 
-    readers = {**_WRAPPERS, **{name: family.wrapper for name, family in families().items()
+    readers = {**{name: held.read for name, held in WRAPPER_FAMILIES.items()},
+               **{name: family.wrapper for name, family in families().items()
                                if family.wrapper is not None}}
     found = []
     for kind, read in readers.items():
-        layout = WRAPPER_LAYOUTS.get(kind)
+        layout = written_layout(kind)
         text_kind = layout.text_type if layout is not None and layout.text_type else f"{kind}_text"
         text = hf_config.get("text_config")
         unread: set[str] = set()

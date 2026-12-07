@@ -2,7 +2,7 @@
 
 The families come from the code, not from a list kept by hand: the decoder
 table `ENTRIES` in `dew/interop/decoder_families.py`, the wrapper table
-`_WRAPPERS` in `dew/interop/hf_decoders.py`, the diffusers pipelines in
+`WRAPPER_FAMILIES` beside the decoder translation it reads, the diffusers pipelines in
 `dew/interop/pipeline_assembly.py`, and the model registry.
 DECODERS, WRAPPERS and PIPELINES below only give each one a readable name and
 a group. The build fails when the code registers a family those tables do not
@@ -160,10 +160,10 @@ def decoder_families() -> list[tuple[str, str, bool]]:
 
 def wrappers() -> list[str]:
     """The multimodal model_types that load, in source order: the keys of
-    `_WRAPPERS`, then the decoder families that register a `wrapper`."""
-    from dew.interop.hf_decoders import _WRAPPERS
+    `WRAPPER_FAMILIES`, then the decoder families that register a `wrapper`."""
+    from dew.interop.hf_decoders import WRAPPER_FAMILIES
 
-    explicit = list(_WRAPPERS)
+    explicit = list(WRAPPER_FAMILIES)
     bundled = [model_type for model_type, _, wrapped in decoder_families() if wrapped and model_type not in explicit]
     return explicit + bundled
 

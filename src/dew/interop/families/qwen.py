@@ -63,7 +63,7 @@ modeling_qwen3_next.py:77-110), the 'default' convention of `dew.nn.rope.rotary_
 mrope_section and mrope_interleaved describe how the three grids of an image share the rotated pairs. With
 one position per token every grid has the same angles and the interleave reads the same value from each
 (modeling_qwen3_5.py:129-164), so text-only input is this partial rope exactly. A wrapper keeps the
-three-axis layout on its attention mixer for visual inputs (`hf_decoders.WRAPPER_LAYOUTS`)."""
+three-axis layout on its attention mixer for visual inputs (`WRAPPER_FAMILIES`)."""
 
 
 _QWEN_READS = frozenset({'layer_types', 'sliding_window', 'attention_bias'})
