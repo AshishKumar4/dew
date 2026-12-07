@@ -136,6 +136,45 @@ def factor_draw(initialize, model, lora):
     return draw
 
 
+class _DroppedMemory(nn.Module):
+    """A linear memory network whose input drops half its features (Flax's `Dropout`), drawing the call's
+    `dropout` stream, as a user's network may."""
+
+    dtype: jnp.dtype | None = None
+
+    @nn.compact
+    def __call__(self, x):
+        dropped = nn.Dropout(0.5, deterministic=False)(x)
+        return nn.Dense(x.shape[-1], use_bias=False, dtype=self.dtype)(dropped)
+
+
+def test_a_looped_memory_decoders_training_step_draws_its_networks_dropout_in_every_pass():
+    """A training step of a decoder looping its memory layers, the model drawing no dropout of its own and
+    its memories' networks drawing theirs (Flax's `Dropout`), runs every pass with the call's streams: its
+    gradients are the same at one key and other at another (row 15800: a step drawing no dropout of the
+    model's ran its later passes as calls of one program, which carries no stream, and the networks'
+    dropout found none)."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.objectives.base import training_rngs
+
+    memory = InContextMemory(network=_DroppedMemory(), heads=2, head_features=8, chunk=4, normalize=True,
+                             learning_rate=Gate(scale=STEP))
+    model = decoder(memory, loop=Loop(3, layers=(0, 2)))
+    ids = jax.random.randint(jax.random.key(3), (ROWS, LENGTH), 0, 37)
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+
+    @jax.jit
+    def gradients(key):
+        def loss(held):
+            return jnp.sum(jnp.square(model.apply(held, ids, train=True, rngs=training_rngs(key))))
+        return jax.grad(loss)(variables)
+
+    first, again, other = (jax.tree.leaves(gradients(jax.random.key(seed))) for seed in (1, 1, 2))
+    for one, two in zip(first, again, strict=True):
+        np.testing.assert_array_equal(one, two)
+    assert any(not np.array_equal(one, two) for one, two in zip(first, other, strict=True))
+
+
 @pytest.mark.parametrize("name", sorted(ADAPTED))
 def test_an_adapter_on_a_memorys_inner_kernels_trains_drops_and_merges(name):
     """LoRA on inner kernels of two memory layers (`dew.lora`), every head's or one head's alone: fresh,
