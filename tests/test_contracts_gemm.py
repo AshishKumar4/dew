@@ -1144,10 +1144,13 @@ def test_a_portable_grouped_projections_lone_direction_keeps_its_bf16_rounding()
 
     bank = jnp.zeros((1, 8, 2), jnp.bfloat16).at[0, 0, 0].set(1.0)
 
+    def projected(rows):
+        return xla_products.portable_projection(rows.astype(jnp.bfloat16), bank, jnp.asarray([4]), None, None,
+                                                jnp.float32)
+
     @jax.jit
     def tangent(rows, direction):
-        return jax.jvp(lambda rows: xla_products.portable_projection(
-            rows.astype(jnp.bfloat16), bank, jnp.asarray([4]), None, None, jnp.float32), (rows,), (direction,))[1]
+        return jax.jvp(projected, (rows,), (direction,))[1]
 
     found = tangent(jnp.ones((4, 8), jnp.float32), jnp.full((4, 8), 1.0 + 2.0 ** -9, jnp.float32))
     assert found.dtype == jnp.float32
