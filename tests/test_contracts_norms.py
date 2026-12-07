@@ -332,7 +332,8 @@ def test_a_bound_meaning_of_a_pair_differentiates_its_moving_leaf_alone(jitted):
 def test_the_binder_binds_the_span_kind_its_arm_binds_or_refuses_another():
     """`dew.nn.derivatives.bind` binds each arm's value in the span kind it reports (`bound_kind`): a
     launch's `KernelGlue` and a straight-through law's `Surrogate`, refusing a protected one asked of
-    either, never dropping it; a meaning's the kind its realization asks."""
+    either, never dropping it; a meaning's the kind its realization asks, a protected one declared with its
+    statement."""
     from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
     from dew.nn.derivatives import Realization, Statement, StraightThrough, bind, bound_kind
 
@@ -344,7 +345,86 @@ def test_the_binder_binds_the_span_kind_its_arm_binds_or_refuses_another():
             bind(statement, realization)
     assert bound_kind(rounded, Realization(jnp.round)) == Surrogate()
     assert bound_kind(launch, Realization(jnp.sin, launch=True)) == KernelGlue()
-    assert bound_kind(launch, Realization(jnp.sin, kind=Protected())) == Protected()
+    protected = bound_kind(launch, Realization(jnp.sin, kind=Protected()))
+    assert isinstance(protected, Protected) and protected.declared is launch
+
+
+def test_a_protected_meanings_static_list_traces_and_holds_as_before():
+    """A meaning bound in a protected span (`dew.nn.derivatives.bind`) whose static argument is a list (an
+    axes argument, no hash of its own) traces, differentiates and holds its span as before its declaration
+    (`Protected.declared`, `statics`): its statement and statics key the span by their identity's statement,
+    not their hash."""
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    def summed(x, axes):
+        return jnp.sum(jnp.sin(x), axis=tuple(axes))
+
+    bound = bind(Statement("test_a_protected_meanings_static_list_traces_and_holds_as_before", meaning=summed,
+                           nondiff_argnums=(1,)), Realization(summed, kind=Protected()))
+    x = jnp.arange(6.0, dtype=jnp.float32).reshape(2, 3)
+    unbound = jax.jit(jax.value_and_grad(lambda x: jnp.sum(summed(x, [1]))))(x)
+    for _ in range(2):
+        traced = jax.jit(jax.value_and_grad(lambda x: jnp.sum(bound(x, [1]))))(x)
+        for leaf, expected in zip(traced, unbound, strict=True):
+            np.testing.assert_array_equal(np.asarray(leaf), np.asarray(expected))
+
+
+def _protected_kinds(function, *args) -> list:
+    """The protected span kinds `function`'s program on `args` marks, as a reader of its spans takes them."""
+    from dew.nn.derivative_kinds import Protected, marked_call_p
+
+    found = []
+
+    def walk(jaxpr):
+        for equation in jaxpr.eqns:
+            if equation.primitive is marked_call_p and isinstance(equation.params["kind"], Protected):
+                found.append(equation.params["kind"])
+            for param in equation.params.values():
+                if hasattr(inner := getattr(param, "jaxpr", param), "eqns"):
+                    walk(inner)
+
+    walk(jax.make_jaxpr(function)(*args).jaxpr)
+    return found
+
+
+def test_a_protected_spans_statics_are_its_calls_whatever_the_caller_does_after():
+    """A protected span's statics (`Protected.statics`) are its call's as traced: a list the caller mutates
+    past the trace changes neither them nor their key; and a call whose statics no statement holds, or whose
+    arrays sit in a tree (a pair), traces as before, its span declaring no statement a reader could not
+    rebuild the call from."""
+    import threading
+
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    class Unstated:
+        """A value no statement holds: an instance of a class made inside this test."""
+
+    def summed(x, axes, held):
+        del held
+        return jnp.sum(jnp.sin(x), axis=tuple(axes))
+
+    bound = bind(Statement("test_a_protected_spans_statics_are_its_calls_whatever_the_caller_does_after",
+                           meaning=summed, nondiff_argnums=(1, 2)), Realization(summed, kind=Protected()))
+    x = jnp.arange(6.0, dtype=jnp.float32).reshape(2, 3)
+    axes = [1]
+    (kind,) = _protected_kinds(lambda x: bound(x, axes, None), x)
+    axes[0] = 0
+    assert kind.statics == ((1, [1]), (2, None)) and kind.declared is not None
+    for unheld in (Unstated(), threading.Lock()):
+        (unstated,) = _protected_kinds(lambda x, unheld=unheld: bound(x, [1], unheld), x)
+        assert unstated.declared is None and unstated.statics == ()
+        np.testing.assert_array_equal(np.asarray(jax.jit(lambda x, unheld=unheld: bound(x, [1], unheld))(x)),
+                                      np.asarray(jax.jit(lambda x: summed(x, [1], None))(x)))
+
+    def paired(pair):
+        return pair[0] * pair[1]
+
+    pairing = bind(Statement("test_a_protected_spans_statics_are_its_calls_whatever_the_caller_does_after",
+                             meaning=paired), Realization(paired, kind=Protected()))
+    (treed,) = _protected_kinds(lambda x: pairing((x, x)), x)
+    assert treed.declared is None
 
 
 @pytest.mark.parametrize("edge", EDGES)
