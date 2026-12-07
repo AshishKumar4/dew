@@ -106,7 +106,8 @@ def _share_scores(walk: _Backward, share: int, resident: tuple, rows_of, coords_
 
 
 def _coop_step(walk: _Backward, share: int, resident: tuple, exchanged, rows_of, coords_of, whole, add_dq,
-               exchange: mosaic.Exchange, index, slots, carry, accumulators, *, masked: bool | None = None):
+               exchange: mosaic.Exchange, release_names: tuple[str, ...], index, slots, carry, accumulators,
+               *, masked: bool | None = None):
     """Consumer `share`'s query tile `index` over the program's resident keys and values (`resident`):
     its share of the keys' logits and score cotangents (`_scores`, `[bq, bk / consumers]`) from the query
     and output-cotangent slots, under the tile's queries' statistics (`rows_of`) and coordinates
@@ -115,7 +116,8 @@ def _coop_step(walk: _Backward, share: int, resident: tuple, exchanged, rows_of,
     (`exchanged`) at its share of the keys once it claims the block (`mosaic.Exchange`: every consumer's
     reads of the last tile's done, awaited only past this tile's products and softmax), then, once every
     consumer's are published, its share of the head's columns of dV, dK and dQ over every key of the block
-    (`aᵀ @ b`, `a @ b`), dQ added into dQ (`add_dq`)."""
+    (`aᵀ @ b`, `a @ b`), dQ added into dQ (`add_dq`). Where `release_names` is non-empty (one-slot CpAsync
+    walk), dV and dK finish first and release all streamed slots so the next step's copies overlap dQ."""
     k_smem = resident[0]
     family = walk.program.family
     dk_acc, dv_acc = accumulators
@@ -129,14 +131,21 @@ def _coop_step(walk: _Backward, share: int, resident: tuple, exchanged, rows_of,
         family.staged(part, cotangents_ref.at[:, own])
     exchange.publish()
     dq_chunk = dq_strip_width(family, mine.size, q_slot.dtype)
-    if dq_chunk < mine.size:
+    if dq_chunk < mine.size or release_names:
         dv_acc = family.looped_products(dv_acc, weights_ref.transpose((1, 0)), do_slot.at[:, mine])
         dk_acc = family.looped_products(dk_acc, cotangents_ref.transpose((1, 0)), q_slot.at[:, mine])
-        for col in range(0, mine.size, dq_chunk):
-            span = pl.ds(mine.start + col, dq_chunk)
-            dq = family.looped_product(cotangents_ref, k_smem.at[:, span],
-                                       (walk.program.tiles.block_q, dq_chunk))
-            add_dq(q_first, dq, span)
+        for name in release_names:
+            slots.release(name)
+        if dq_chunk < mine.size:
+            for col in range(0, mine.size, dq_chunk):
+                span = pl.ds(mine.start + col, dq_chunk)
+                dq = family.looped_product(cotangents_ref, k_smem.at[:, span],
+                                           (walk.program.tiles.block_q, dq_chunk))
+                add_dq(q_first, dq, span)
+        else:
+            dq = family.looped_product(cotangents_ref, k_smem.at[:, mine],
+                                       (walk.program.tiles.block_q, mine.size))
+            add_dq(q_first, dq)
         accumulators = (dk_acc, dv_acc)
     else:
         dq, accumulators = dq_and_dkv(walk, (dk_acc, dv_acc), weights_ref, cotangents_ref,
@@ -147,8 +156,8 @@ def _coop_step(walk: _Backward, share: int, resident: tuple, exchanged, rows_of,
 
 
 def _sixteen_step(walk: _Backward, share: int, resident: tuple, exchanged, exponents, rows_of, coords_of,
-                  whole, add_dq, exchange: mosaic.Exchange, index, slots, carry, accumulators, *,
-                  masked: bool | None = None):
+                  whole, add_dq, exchange: mosaic.Exchange, release_names: tuple[str, ...], index, slots,
+                  carry, accumulators, *, masked: bool | None = None):
     """`_coop_step`'s for fp16 operands, whose fp32 weights and score cotangents (`_tile_scores`'
     `whole_operands`) pass fp16's range. Every consumer stages its share's exponent of each
     (`algebra.tile_exponent`, a row of it in `exponents`) and publishes it; the walk's running scale of each,
@@ -181,6 +190,8 @@ def _sixteen_step(walk: _Backward, share: int, resident: tuple, exchanged, expon
                               (exchanged.at[2 * operand], exchanged.at[2 * operand + 1]))
               for operand, (acc, rhs) in enumerate(((dv_acc, do_slot.at[:, mine]),
                                                     (dk_acc, q_slot.at[:, mine])))]
+    for name in release_names:
+        slots.release(name)
     dq_chunk = dq_strip_width(family, mine.size, q_slot.dtype)
     if dq_chunk < mine.size:
         for col in range(0, mine.size, dq_chunk):
@@ -266,12 +277,16 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
                 family.added(dq, dq_ref.at[row, pl.ds(q_first, block_q), head, span], walk.interpret,
                              smem=dq_smem)
 
+            release_names = (
+                ("queries", "douts", *streamed_statistics_order(stats_streamed, anchored=False))
+                if isinstance(family, mosaic_sm80.CpAsync) and stages == 1 else ())
             if exponents:
                 step = functools.partial(_sixteen_step, walk, share, (k_smem, v_smem), exchanged,
-                                         exponents[0], rows_of, coords_of, whole, add_dq, exchange)
+                                         exponents[0], rows_of, coords_of, whole, add_dq, exchange,
+                                         release_names)
             else:
                 step = functools.partial(_coop_step, walk, share, (k_smem, v_smem), exchanged, rows_of,
-                                         coords_of, whole, add_dq, exchange)
+                                         coords_of, whole, add_dq, exchange, release_names)
 
             segments = functools.partial(program.segmented, step, run)
 

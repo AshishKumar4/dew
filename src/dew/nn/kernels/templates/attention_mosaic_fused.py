@@ -433,7 +433,8 @@ def dq_and_dkv(walk: _Backward, accumulators: tuple, weights_ref, cotangents_ref
 
 
 def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShare, coords_of, whole, add_dq,
-                dq_chunk: int, index, slots, carry, accumulators, *, masked: bool | None = None):
+                dq_chunk: int, release_names: tuple[str, ...], index, slots, carry, accumulators, *,
+                masked: bool | None = None):
     """A fused dK/dV consumer's query tile `index`, queries first (`[bq, bk]`, the fast form's one
     launch): its scores and score cotangents from the query and output cotangent slots (`slots`) and its
     resident keys and values (`resident`), under the tile's queries' statistics (`rows_of(slots, first
@@ -444,7 +445,8 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
     transposes are dV's and dK's left operands (`algebra.value_weights`, `cotangent_product`'s `aᵀ @ b`)
     issued into `accumulators` in place, and the cotangents' tile times the share's keys the tile's dQ (every
     consumer's cotangents over its columns where its program shares dQ, `dq_shared`; in `dq_chunk`-column
-    strips where narrower than `share.columns`), added into dQ (`add_dq(first query, dQ)`)."""
+    strips where narrower than `share.columns`), added into dQ (`add_dq(first query, dQ)`). Where
+    `release_names` is non-empty (one-slot CpAsync walk), dV and dK release all streamed slots before dQ."""
     family, tiles = walk.program.family, walk.program.tiles
     shape = (tiles.block_q, tiles.block_k)
     dk_acc, dv_acc = accumulators
@@ -452,7 +454,8 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
     q_first = index * tiles.block_q
     coords = functools.partial(coords_of, q_first, read=walk.places_read(masked=masked))
     if q_slot.dtype == jnp.float16:
-        return _sixteen_step(walk, resident[0], staged, add_dq, dq_chunk, slots, carry, accumulators, q_first,
+        return _sixteen_step(walk, resident[0], staged, add_dq, dq_chunk, release_names, slots, carry,
+                             accumulators, q_first,
                              _tile_scores(walk, (q_slot, do_slot), resident, rows_of(slots, q_first), coords,
                                           whole(index), shape, masked=masked, whole_operands=True))
     cotangents, dq_shape = share.cotangents, (tiles.block_q, share.columns)
@@ -478,21 +481,27 @@ def _fused_step(walk: _Backward, resident: tuple, rows_of, staged, share: DqShar
         family.staged(narrowed, staged.at[0])
         family.staged(part, cotangents)
     share.publish()
-    if dq_chunk < share.columns:
+    if dq_chunk < share.columns or release_names:
         dv_acc = family.looped_products(dv_acc, staged.at[0].transpose((1, 0)), do_slot)
         dk_acc = family.looped_products(dk_acc, cotangents.transpose((1, 0)), q_slot)
-        for col in range(0, share.columns, dq_chunk):
-            span = pl.ds(col, dq_chunk)
-            dq_part = family.looped_product(share.tile, share.keys.at[:, span], (tiles.block_q, dq_chunk))
-            add_dq(q_first, dq_part, (span, share.columns))
+        for name in release_names:
+            slots.release(name)
+        if dq_chunk < share.columns:
+            for col in range(0, share.columns, dq_chunk):
+                span = pl.ds(col, dq_chunk)
+                dq_part = family.looped_product(share.tile, share.keys.at[:, span], (tiles.block_q, dq_chunk))
+                add_dq(q_first, dq_part, (span, share.columns))
+        else:
+            dq_part = family.looped_product(share.tile, share.keys, dq_shape)
+            add_dq(q_first, dq_part)
         return carry, (dk_acc, dv_acc)
     dq, accumulators = dq_and_dkv(walk, (dk_acc, dv_acc), staged.at[0], cotangents,
                                   q_slot, share.keys, do_slot, looped=True, dq_lhs=share.tile)
     add_dq(q_first, dq)
     return carry, accumulators
 
-def _sixteen_step(walk: _Backward, k_smem, staged, add_dq, dq_chunk: int, slots, carry, accumulators,
-                  q_first, operands: tuple[jax.Array, jax.Array]):
+def _sixteen_step(walk: _Backward, k_smem, staged, add_dq, dq_chunk: int, release_names: tuple[str, ...],
+                  slots, carry, accumulators, q_first, operands: tuple[jax.Array, jax.Array]):
     """`_fused_step`'s for fp16 operands, whose fp32 weights and score cotangents (`operands`) pass fp16's
     range: each as two fp16 parts at its walk's running scale (`algebra.running_parts`, the carry's
     exponents, dV's then dK's), dV's and dK's accumulators taken to the new scale before their parts'
@@ -507,6 +516,8 @@ def _sixteen_step(walk: _Backward, k_smem, staged, add_dq, dq_chunk: int, slots,
         issued.append(_rescaled_parts(walk, acc, shift, rhs, (staged.at[first], staged.at[first + 1]),
                                       parts))
         exponents.append(exponent)
+    for name in release_names:
+        slots.release(name)
     width = k_smem.shape[-1]
     if dq_chunk < width:
         for col in range(0, width, dq_chunk):
@@ -643,8 +654,11 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
                                           draw=None if drop_of is None else drop_of.draw(row, head))
             adds = _adds_of(walk, dq_ref, held.out, (row, head), index, held.summing,
                             (pl.ds(role * columns, columns), width) if plan.shared else None)
+            release_names = (
+                ("queries", "douts", *streamed_statistics_order(plan.streamed, anchored=anchored))
+                if isinstance(family, mosaic_sm80.CpAsync) and stages == 1 else ())
             step = functools.partial(_fused_step, walk, resident, rows_of, held.staged.at[index], share,
-                                     coords_of, whole, adds, plan.dq_chunk)
+                                     coords_of, whole, adds, plan.dq_chunk, release_names)
             shapes = ((block_k, width), (block_k, width))
             run = _walked_run(program, consumers, (pair_first, k_first), q_steps, spans_of)
             segments = functools.partial(program.segmented, step, run)

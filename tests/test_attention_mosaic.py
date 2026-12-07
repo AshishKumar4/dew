@@ -742,6 +742,51 @@ def test_shared_keys_ring_family_with_register_operands_uses_single_tma_issuer()
                     value_width=128, target=sm120)
 
 
+@INTERPRETS
+def test_one_slot_sm80_fused_backward_refills_streams_before_dq_adds():
+    """Row 15721: one-slot CpAsync fused backwards (`attention_dkv_shared` and `attention_dkv_fused`) release
+    their streamed query/cotangent/statistics slots right after dV and dK so the next step's cp.async refill
+    issues before dQ's global atomic adds, and match the float64 reference interpreted (bf16 and fp16)."""
+    from jax._src.pallas.mosaic_gpu import primitives as mgpu_prims
+    from reference_error import equations
+
+    spans = template.spans(256, 256, 1, causal=False)
+    q = jax.ShapeDtypeStruct((1, 256, 4, 256), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 256, 2, 256), jnp.bfloat16)
+    row = jax.ShapeDtypeStruct((1, 4, 256), jnp.float32)
+    idx = jax.ShapeDtypeStruct((1, 4, 256), jnp.int32)
+    split = template.Split(jax.ShapeDtypeStruct((1, 4, 256, 256), jnp.float32), row, row, row)
+    configs = (
+        attention_mosaic.BackwardTiles(64, 64, 1, 2, fused=True, shared_keys=True, family="mma.sync"),
+        attention_mosaic.BackwardTiles(32, 32, 1, 2, fused=True, family="mma.sync"),
+    )
+    with generation.assumed("sm80"):
+        sm80 = generation.gpu_target()
+        for tiles in configs:
+            with _pinned(backward=tiles):
+                jaxpr = jax.make_jaxpr(
+                    lambda query, key, dout, res: attention_mosaic.backward(
+                        query, key, key, spans, None, dout, residuals=res, accurate=False,
+                        interpret=False))(q, k, q, (row, row, idx, split)).jaxpr
+            loops = [eqn for eqn in equations(jaxpr)
+                     if eqn.primitive in (jax.lax.scan_p, jax.lax.while_p)]
+            checked = 0
+            for loop in loops:
+                sub = [inner.primitive for inner in equations(loop.params)
+                       if inner.primitive in (mgpu_prims.copy_gmem_to_smem_p, mgpu_prims.atomic_store_p)]
+                if mgpu_prims.copy_gmem_to_smem_p in sub and mgpu_prims.atomic_store_p in sub:
+                    last_copy = len(sub) - 1 - sub[::-1].index(mgpu_prims.copy_gmem_to_smem_p)
+                    first_add = sub.index(mgpu_prims.atomic_store_p)
+                    assert last_copy < first_add, (tiles, sub)
+                    checked += 1
+            assert checked > 0, tiles
+    for tiles in configs:
+        _check_backward("causal", (1, 128, 2, 2), form=None, config=tiles, interpret=True, width=256,
+                        value_width=256, target=sm80)
+    _check_backward("causal", (1, 128, 2, 2), form=None, config=configs[0], interpret=True, width=128,
+                    value_width=128, dtype=jnp.float16, target=sm80)
+
+
 DROPPING_FORWARDS = [(call, training, jnp.bfloat16) for call in CALLS
                      for training in (template.Kept.NONE, template.Kept.SPLIT)]
 DROPPING_FORWARDS += [("causal", training, jnp.float16)
