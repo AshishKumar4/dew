@@ -2195,7 +2195,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # and 1.86 against 2.18 at 128 (Llama 3.2 1B's, Qwen3-8B's), spill-free; ET-FFED3's choice of the
         # fed layout predates the raises.
         producer = [family] if fed and producer_raised(family, target) else []
-        for layout in (*producer, *(layout for layout in fed if layout.name != family.name)):
+        layouts = (*producer, *(layout for layout in fed if layout.name != family.name))
+        for layout in layouts:
             def fed_fused(rows: int, walked: int, consumers: int, layout=layout) -> BackwardTiles:
                 return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name)
 
@@ -2232,7 +2233,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # one key block, each its share of the columns (FlashAttention 3's width 256: ET-COOP1-h100,
         # 0.68 ms against the two launches' 1.30 at Qwen3-8B's heads 256 wide, causal; where the sums
         # fit, sharing cost 9% at width 128 and 46% at 64, ET-COOP2-h100).
-        for layout in fed:
+        for layout in layouts:
             def sharing(rows: int, walked: int, consumers: int, layout=layout) -> BackwardTiles:
                 return BackwardTiles(walked, rows, stages, consumers, fused=True, family=layout.name,
                                      shared_keys=True)
