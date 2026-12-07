@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.core import ShapedArray
 
 from dew.nn.division import correctly_rounded_divide, row_quotient
 
@@ -173,10 +174,10 @@ def test_a_row_quotient_takes_its_callers_reciprocal_once_a_row():
     with jax.enable_x64(new_val=True):
         traced = jax.make_jaxpr(_jitted())(numerators, totals)
         found = np.asarray(_jitted()(jnp.asarray(numerators), jnp.asarray(totals)))
-    divisions = [equation for equation in equations(traced.jaxpr)
+    divisions = [[(aval.shape, aval.dtype) if isinstance(aval := operand.aval, ShapedArray) else aval
+                  for operand in equation.invars] for equation in equations(traced.jaxpr)
                  if equation.primitive is correctly_rounded_divide_p]
-    assert [[tuple(operand.aval.shape) for operand in equation.invars] for equation in divisions] == [
-        [(4, 1), (4, 1)]]
+    assert divisions == [[((4, 1), np.dtype(F32))] * 2], divisions
     assert np.array_equal(found.view(np.uint32), (numerators / totals).view(np.uint32))
 
 
