@@ -15,7 +15,7 @@ from reference_error import ahead_arm
 from dew.nn import division, programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import emission, emitted, mosaic, operation_work
+from dew.nn.kernels.templates import emission, emitted, mosaic, mosaic_sm80, operation_work
 from dew.nn.kernels.templates.cost import Chain, Stated, Work
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -495,6 +495,37 @@ def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
     reductions = ("global_reductions", "pair_reductions", "quad_reductions")
     assert [getattr(barriered, name) for name in reductions] == [getattr(plain, name) for name in reductions]
     assert any(getattr(plain, name) for name in reductions)
+
+
+@pytest.mark.parametrize("staging", [64, 128], ids=["chunked", "whole"])
+def test_an_sm80_accumulators_adds_through_shared_memory_request_half_the_sectors(staging):
+    """An sm80 accumulator's atomic adds into global memory (`mosaic_sm80.CpAsync.added`) through a shared
+    staging of its rows, a chunk of its columns at a time or all of them: a warp's add reads a row's
+    consecutive floats, half the 32-byte sectors the accumulator's own fragments request (8 rows of 4 lanes'
+    adjacent pairs a warp's add), and the staged kernel compiles for an A100."""
+    family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16), m_warps=4)
+    shape = (64, 128)
+
+    def launch(staged: bool):
+        def body(o_ref, smem):
+            value = plgpu.layout_cast(jnp.zeros(shape, jnp.float32), family.layout)
+            family.added(value, o_ref, interpret=False, smem=smem if staged else None)
+
+        return plgpu.kernel(body, out_type=jax.ShapeDtypeStruct(shape, jnp.float32),
+                            scratch_types=[plgpu.SMEM((shape[0], staging), jnp.float32)],
+                            compiler_params=plgpu.CompilerParams())
+
+    def requests(staged: bool) -> float:
+        # Counted as an A100 lowers them: scalar adds a lane (global f32 adds take vectors from sm90).
+        with generation.assumed("sm80"):
+            traced = jax.make_jaxpr(emission.costed(launch(staged), Stated(steps=0, bytes_accessed=0)))()
+            (kernel,) = [equation for equation in programs.equations(traced.jaxpr)
+                         if "cost_estimate" in equation.params]
+            return emission.work_of(kernel).global_reductions
+
+    fragments, staged = requests(staged=False), requests(staged=True)
+    assert fragments == 2 * staged > 0, (fragments, staged)
+    lowered_for(launch(staged=True), (), "sm80").compile()
 
 
 def _counted_division(target, operands, forms) -> Work:
