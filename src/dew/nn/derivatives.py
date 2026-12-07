@@ -251,8 +251,9 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     derivative XLA's of `meaning` through `generation.linear_tangent`, under the launch's policy
     (`Realization.unread`, `nested`, `primal`), its value's and primal's spans `kind` (the launch declared
     with its statement and its call's layout, `bound_kind`), the rule's own spans undeclared glue. Its
-    reverse mode is the rule's: it reads its operands only once its cotangent has arrived
-    (`with_cotangent_arrived`) and returns the inputs' cotangents only with the parameters' gradients formed
+    reverse mode is the rule's: it reads its parameters only once its cotangent has arrived
+    (`with_cotangent_arrived`; its rows through no barrier, which held them live from the forward to the
+    backward's start) and returns the inputs' cotangents only with the parameters' gradients formed
     (`with_gradients_formed`), each formed only where a reverse pass differentiates it (`live_cotangents`: a
     frozen operand's never is). Its forward saves nothing; its backward recomputes the meaning as typed and
     pulls back with its routes' sums wide (`widening.wide_pullback`): every coefficient the forward's, each
@@ -271,9 +272,12 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
         del saved
         count = len(jax.tree.leaves(operands))
         first = count - len(jax.tree.leaves(operands[-1]))
-        # Every operand the VJP reads (a frozen kernel the input's cotangent reads transposed among them)
-        # read once its cotangent has arrived; `live` chooses the cotangents formed.
-        arrived, operands = with_cotangent_arrived(jax.tree.leaves(cotangent), operands)
+        # The parameters (a frozen kernel the input's cotangent reads transposed among them) read once the
+        # cotangent has arrived; the rows through no barrier, which held a layer's rows live from its forward
+        # to the backward's start, past the step's saved residuals (row 15799). `live` chooses the cotangents
+        # formed.
+        arrived, parameters = with_cotangent_arrived(jax.tree.leaves(cotangent), operands[-1])
+        operands = (*operands[:-1], parameters)
         moving, fill = programs.holes(operands, [index in live for index in range(count)])
 
         def typed(*values):
