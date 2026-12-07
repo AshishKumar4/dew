@@ -97,11 +97,17 @@ def filled(*given):
                  else jnp.broadcast_to(jnp.asarray(value, jnp.float32), shape) for shape, value in given)
 
 
-EXTRACTED_IN_A_PROCESS = """import dataclasses, hashlib, json, sys
+EXTRACTED_IN_A_PROCESS = """import dataclasses, hashlib, json, os, sys
 import scipy.optimize
 from egglog import DagCostModel, EGraph, Expr, StringLike, union
 from dew._cache import ALGEBRA
 from dew.algebra import extract
+
+# A function of the extraction's, its code changed (`CHANGED_CODE`'s): the class or module it is of given it.
+if (changed := os.environ.get("CHANGED_FUNCTION")):
+    import changed_code
+    owner, _, function = changed.rpartition(".")
+    setattr(getattr(extract, owner) if owner else extract, function, getattr(changed_code, function))
 
 @dataclasses.dataclass(frozen=True, order=True)
 class Price:
@@ -142,14 +148,39 @@ print(json.dumps([programs, str(form), price.value]))
 """
 
 
-def _extracted_in_a_process(store, *arguments, seed: str = "1") -> list:
+def _extracted_in_a_process(store, *arguments, seed: str = "1", changed: tuple[str, Path] | None = None
+                            ) -> list:
     """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`: the digests
-    of the programs it solved, the form it took and its price."""
+    of the programs it solved, the form it took and its price. With `changed` (a function's name and the
+    directory `CHANGED_CODE` is written to), that function's code is `CHANGED_CODE`'s."""
+    env = {**os.environ, "PYTHONHASHSEED": seed, "JAX_PLATFORMS": "cpu", "DEW_DERIVED_DIR": str(store)}
+    if changed is not None:
+        function, directory = changed
+        (directory / "changed_code.py").write_text(CHANGED_CODE)
+        env.update(CHANGED_FUNCTION=function,
+                   PYTHONPATH=os.pathsep.join(filter(None, (str(directory), env.get("PYTHONPATH")))))
     done = subprocess.run([sys.executable, "-c", EXTRACTED_IN_A_PROCESS, *arguments], capture_output=True,
-                          text=True, check=False, env={**os.environ, "PYTHONHASHSEED": seed,
-                                                       "JAX_PLATFORMS": "cpu", "DEW_DERIVED_DIR": str(store)})
+                          text=True, check=False, env=env)
     assert done.returncode == 0, done.stderr[-3000:]
     return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+CHANGED_CODE = '''from dew.algebra import extract
+
+_solved_before, _least_before = extract._solved, extract._Program._least
+
+
+def _solved(*arguments):
+    """The verdict's writer (`extract._solved`), its code changed and its behaviour not."""
+    return _solved_before(*arguments)
+
+
+def _least(self, objective):
+    """The program's statement (`extract._Program._least`), its code changed and its behaviour not."""
+    return _least_before(self, objective)
+'''
+"""Functions of the extraction's with their code changed (`_extracted_in_a_process`'s `changed`): a lane's
+tree beside main's, each computing what the function it stands for computes."""
 
 
 def test_an_exact_extraction_is_one_program_and_one_choice_in_every_process(tmp_path):
@@ -174,3 +205,16 @@ def test_an_exact_extractions_verdict_is_read_by_another_process_never_across_it
     assert _extracted_in_a_process(tmp_path / "shared") == [[], form, price]
     assert _extracted_in_a_process(tmp_path / "shared", "1e6")[0] == programs
     assert _extracted_in_a_process(tmp_path / "elsewhere")[0] == programs
+
+
+def test_an_exact_extractions_verdict_is_read_only_by_the_code_that_writes_it(tmp_path):
+    """The oracle's verdict is named by the code that solves and keeps it (`extract._solved`, the store's
+    verdict codec: `stored.verdict_code`) beside its program: a process whose verdict writer's code differs
+    (a lane's tree sharing the store with main's) solves every program again rather than read the verdicts
+    another writer kept, while one whose code only states the program differently (`_Program._least`), the
+    same arrays, reads them and solves none (row 15797)."""
+    programs, form, price = _extracted_in_a_process(tmp_path / "shared")
+    assert programs, "the extraction solved no program"
+    assert _extracted_in_a_process(tmp_path / "shared", changed=("_solved", tmp_path))[0] == programs
+    assert _extracted_in_a_process(tmp_path / "shared", changed=("_Program._least", tmp_path)) == [
+        [], form, price]

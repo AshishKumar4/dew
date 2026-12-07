@@ -43,17 +43,20 @@ reads."""
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import enum
 import functools
 import hashlib
 import importlib.metadata
+import inspect
 import json
 import logging
 import math
 import os
 import re
 import sys
+import textwrap
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -343,7 +346,8 @@ def written(name: str, record: Mapping) -> None:
 
 VERDICTS = "verdicts"
 """The oracle's verdicts' directory within the store's (`directory`): each an integer program's solution
-(`dew.algebra.extract._Program._least`), named by the program and its solver's identity."""
+(`dew.algebra.extract._Program._least`), named by the program, its solver's identity and the code that
+writes and reads it (`verdict_code`)."""
 
 VERDICT_FORMAT = 1
 """The layout of a verdict's record (`keep_verdict`): its optimum and each variable's value."""
@@ -387,6 +391,31 @@ def keep_verdict(name: str, optimum: float, chosen: np.ndarray) -> None:
 
 def _verdict_path(name: str) -> str:
     return os.path.join(directory(), VERDICTS, f"{name}.json")
+
+
+@functools.cache
+def verdict_code(*writers: Callable) -> str:
+    """The digest of the code that produces and encodes a verdict: `writers` (the solve and its result's
+    handling, `dew.algebra.extract._solved`) and this module's verdict codec (`verdict`, `keep_verdict`,
+    their path and frame, `_record`, `_framed`, `_summed`, and `VERDICT_FORMAT`), each function by its syntax
+    without its docstring (`_syntax`), which every verdict's name holds (`dew.algebra.extract._verdict_name`):
+    a verdict kept by another writer's code (a lane's tree sharing the store with main's) is none of a
+    reader's, while any other code's change (a derivation's, the extractor's, the program's statement, which
+    the program's own arrays name) reads the verdicts kept before it (row 15797)."""
+    digest = hashlib.blake2b(f"{VERDICT_FORMAT}".encode(), digest_size=20)
+    for function in (*writers, verdict, keep_verdict, _verdict_path, _record, _framed, _summed):
+        digest.update(_syntax(function).encode())
+    return digest.hexdigest()
+
+
+def _syntax(function: Callable) -> str:
+    """`function`'s definition as its syntax tree states it (`ast.dump`), its docstring dropped: what its code
+    computes, a comment's or a docstring's edit none of it (`verdict_code`)."""
+    (made,) = ast.parse(textwrap.dedent(inspect.getsource(function))).body
+    if (isinstance(made, ast.FunctionDef | ast.AsyncFunctionDef) and isinstance(made.body[0], ast.Expr)
+            and isinstance(made.body[0].value, ast.Constant) and isinstance(made.body[0].value.value, str)):
+        made.body = made.body[1:]
+    return ast.dump(made)
 
 
 def _appended(region: terms.Region, literals_from: int, shapes_from: int) -> None:

@@ -358,7 +358,6 @@ class _Program:
 
     def _least(self, objective: Mapping[int, float]) -> float:
         """The least value of `objective` under the program's rows, its choice kept (`chosen`)."""
-        from scipy.optimize import milp
         from scipy.sparse import coo_array
 
         cost = np.zeros(self.width)
@@ -375,31 +374,45 @@ class _Program:
         upper = np.asarray([high for _, _, high in self.rows])
         bounds = (np.zeros(self.width), self.upper)
 
-        # The program's optimum is a function of its arrays and its solver's identity alone (`oracle`), so
-        # one solved in any process sharing the store is read, not solved again (row 15743).
-        name = _verdict_name((cost, matrix.data, matrix.indices, matrix.indptr, lower, upper, integrality,
-                              *bounds))
-        if (held := stored.verdict(name, self.width)) is not None:
-            optimum_value, chosen = held
-            self.chosen = chosen[:len(self.nodes)]
-            return optimum_value
-        optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality, bounds=bounds,
-                       options=dict(ALGEBRA.value.oracle))
-        if optimum.status == 2:
-            raise ValueError(f"no DAG of the e-graph's nodes holds its root: {optimum.message}")
-        if not optimum.success or optimum.x is None:
-            raise RuntimeError(f"HiGHS proved no optimum of the extraction (status {optimum.status}): "
-                               f"{optimum.message}")
-        stored.keep_verdict(name, float(optimum.fun), optimum.x)
-        self.chosen = optimum.x[:len(self.nodes)]
-        return float(optimum.fun)
+        # The program's optimum is a function of its arrays, its solver's identity (`oracle`) and the code
+        # that solves and keeps it alone (`_verdict_name`), so one solved in any process sharing the store is
+        # read, not solved again (row 15743), whatever derivation's re-keyed trace states it.
+        arrays = (cost, matrix.data, matrix.indices, matrix.indptr, lower, upper, integrality, *bounds)
+        optimum, chosen = _solved(_verdict_name(arrays), self.width, cost, matrix, lower, upper, integrality,
+                                  bounds)
+        self.chosen = chosen[:len(self.nodes)]
+        return optimum
+
+
+def _solved(name: str, width: int, cost: np.ndarray, matrix, lower: np.ndarray, upper: np.ndarray,
+            integrality: np.ndarray, bounds: tuple[np.ndarray, np.ndarray]) -> tuple[float, np.ndarray]:
+    """An integer program's optimum and its `width` variables' values (`_Program._least`'s): the verdict
+    `name` where the store holds it (`stored.verdict`), else HiGHS's under the oracle's options
+    (`scipy.optimize.milp`), kept (`stored.keep_verdict`). A verdict's writer: its code names every verdict
+    (`_verdict_name`)."""
+    from scipy.optimize import milp
+
+    if (held := stored.verdict(name, width)) is not None:
+        return held
+    optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality, bounds=bounds,
+                   options=dict(ALGEBRA.value.oracle))
+    if optimum.status == 2:
+        raise ValueError(f"no DAG of the e-graph's nodes holds its root: {optimum.message}")
+    if not optimum.success or optimum.x is None:
+        raise RuntimeError(f"HiGHS proved no optimum of the extraction (status {optimum.status}): "
+                           f"{optimum.message}")
+    stored.keep_verdict(name, float(optimum.fun), optimum.x)
+    return float(optimum.fun), optimum.x
 
 
 def _verdict_name(arrays: Sequence[np.ndarray]) -> str:
     """The name of the oracle's verdict on the integer program `arrays` state (its costs, its rows' matrix and
-    bounds, its integrality and its variables' bounds): their bytes, each with its type and shape, and the
-    solver's identity (`oracle`), under which HiGHS's MIP is deterministic."""
-    digest = hashlib.blake2b(repr(oracle()).encode(), digest_size=20)
+    bounds, its integrality and its variables' bounds): their bytes, each with its type and shape, the
+    solver's identity (`oracle`), under which HiGHS's MIP is deterministic, and the code that writes and reads
+    a verdict (`stored.verdict_code` of `_solved`), so a verdict another writer's code kept (a lane's tree
+    sharing the store with main's) is none of its own, while code that only states the program, which its
+    arrays name, or any other code changes no verdict's name (row 15797)."""
+    digest = hashlib.blake2b(repr((oracle(), stored.verdict_code(_solved))).encode(), digest_size=20)
     for array in arrays:
         held = np.ascontiguousarray(array)  # Each array the caller made is contiguous: no copy.
         digest.update(f"{held.dtype.str}{held.shape}".encode())
