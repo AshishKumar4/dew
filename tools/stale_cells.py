@@ -8,9 +8,10 @@ keeps routing as it does until its re-timed receipt replaces it.
 
 It reports the GPU it ran on (its generation and compute capability), the jaxlib and the cuBLAS it loaded,
 and each flagged cell by its generation, product, matrices, rows and the build it was timed against, a
-generation's kind-wide receipt (`grouped_cells.BEHIND`, which records no build) among them; exit 0 where
-none of the generation's cells is stale, 1 where some are, and 2 where it cannot judge: no GPU, no cuBLAS,
-or a generation no receipt timed (untested, not clear).
+generation's kind-wide receipt (`grouped_cells.BEHIND`, which records no build) and the other GEMM products'
+declared cells (`grouped_cells.unstamped`: NVFP4, blockwise FP8, the A100's grouped forward) among them;
+exit 0 where none of the generation's cells is stale, 1 where some are, and 2 where it cannot judge: no
+GPU, no cuBLAS, or a generation no receipt timed (untested, not clear).
 """
 
 import sys
@@ -43,7 +44,8 @@ def main() -> int:
     timed = [receipt for receipt in (*grouped_cells.timings(), *grouped_cells.TOGETHER)
              if receipt.generation == gpu]
     kind_wide = gpu in grouped_cells.BEHIND
-    if not timed and not kind_wide:
+    others = [(product, cell) for generation, product, cell in grouped_cells.unstamped() if generation == gpu]
+    if not timed and not kind_wide and not others:
         print(f"no receipt times {gpu}'s cells: untested")
         return 2
     flagged = [receipt for receipt in grouped_cells.stale(build) if receipt.generation == gpu]
@@ -54,8 +56,11 @@ def main() -> int:
     if kind_wide:
         print(f"stale: {gpu} every dense kind (forward, input and kernel gradient), timed kind-wide against "
               "an unrecorded build")
-    stale = len(flagged) + kind_wide
-    print(f"{stale} of {gpu}'s {len(timed) + kind_wide} cells timed against another build than {build}")
+    for product, cell in others:
+        print(f"stale: {gpu} {product} {cell}, timed against an unrecorded build")
+    stale = len(flagged) + kind_wide + len(others)
+    print(f"{stale} of {gpu}'s {len(timed) + kind_wide + len(others)} cells timed against another build than "
+          f"{build}")
     return 1 if stale else 0
 
 

@@ -38,8 +38,8 @@ from . import generation, selection, targets, tuning
 from .generation import INHERENT
 from .grouped_cells import (
     BEHIND,
+    CUTLASS_FORWARD,
     GH200_KINDS,
-    M_EM_2,
     MEASURED,
     REFERENCE,
     SCOREBOARDS,
@@ -220,9 +220,10 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
     """`DECLARED`, from the receipts that hold its cells (`grouped_cells`): each scoreboard's kinds
     (`SCOREBOARDS`), the template's only where every product a receipt timed of that kind is at parity
     (none lagging, `Timing.winner`, whichever receipt timed it), the GH200's those its board names
-    (`GH200_KINDS`), the A10's and L4's (`BEHIND`), the A100's grouped forward (`M_EM_2`), products in one
-    launch timed apart (`TOGETHER`), and every product a receipt timed (`grouped_cells.timings`, the one
-    record its recognition reads too: a TPU v5e's among them) where its winner is not its kind's route."""
+    (`GH200_KINDS`), the A10's and L4's (`BEHIND`), the A100's grouped forward (`CUTLASS_FORWARD`),
+    products in one launch timed apart (`TOGETHER`), and every product a receipt timed
+    (`grouped_cells.timings`, the one record its recognition reads too: a TPU v5e's among them) where its
+    winner is not its kind's route."""
     cells: dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]] = {}
     lagging, timed = {}, timings()
     for timing in timed:
@@ -242,7 +243,8 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
     for name, receipt in BEHIND.items():
         for made in (Made.FORWARD, Made.INPUT_GRADIENT, Made.KERNEL_GRADIENT):
             cells[name, Kind(dense=True, made=made)] = (XLA, receipt)
-    cells['sm80', Kind(dense=False, made=Made.FORWARD)] = (CUTLASS, M_EM_2)
+    for name, receipt in CUTLASS_FORWARD.items():
+        cells[name, Kind(dense=False, made=Made.FORWARD)] = (CUTLASS, receipt)
     for receipt in TOGETHER:
         for matrix in receipt.timed.matrices:
             cells[receipt.generation, Kind(dense=True, made=receipt.made, together=True, matrix=matrix,
