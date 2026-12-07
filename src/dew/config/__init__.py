@@ -2108,17 +2108,24 @@ class DecoderRunConfig(RunConfig):
                              "decoder that loops its layers")
         if self.loop == REMOVED:
             return _unlooped(start)
+        # The decoder its wrappers (an adapter) wrap, which the run's loop changes.
+        base = rewrapped(model, kept=lambda _: None)
         if self.loop is not None:
-            model = model.with_loop(self.loop)
+            base = base.with_loop(self.loop)
             if self.loop.theta_passes is not None:
                 start = dataclasses.replace(start, variables=_theta_rows(start.variables,
                                                                          self.loop.theta_passes))
-        counted = model if self.handed_passes is None else model.with_passes(self.handed_passes)
-        unlooped = isinstance(model, Looped) and model.loop is None
+        counted = base if self.handed_passes is None else base.with_passes(self.handed_passes)
+        unlooped = isinstance(base, Looped) and base.loop is None
         if counted is None or unlooped:
             raise ValueError(f"this {type(model).__name__} has no loop: state the run's loop (`Loop`, its "
                              "block of layers and passes) beside its passes")
-        return start.with_model(counted, key=self.trainer.key)
+        # The changed decoder under its wrappers applied anew, an adapter among them reading the decoder its
+        # loop now runs (`dew.lora._View`, `rewrapped`), and bound again to it (`Pretrained.bound`): as the
+        # loop's removal does (`_unlooped`; row 15727: a clone of the adapted class planned off the old base).
+        wrapped = rewrapped(model, lambda _: counted)
+        changed = start.with_model(wrapped, key=self.trainer.key)
+        return changed if start.adapter is None else changed.bound(wrapped, changed.variables)
 
 
 REMOVED = "removed"
