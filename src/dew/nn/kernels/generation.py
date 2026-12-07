@@ -981,8 +981,10 @@ def _portable_pullback(portable: Callable, operands, cotangent, live: tuple[int,
     `linear_tangent`'s pulled rule takes (a higher order's): the cotangents of the operands' leaves at `live`
     (as the reverse pass's `backward` takes them), every operand's where None; an output no reverse pass
     reached (None, with `zero_cotangents`) pulled back as zeros of its type, from the outputs the pullback's
-    own vjp traced. `wide` (a bound launch's `wide_orders`, its cotangents live) sums its routes as the
-    launch's first order does (`widening.wide_pullback`), JAX's own VJP else."""
+    own vjp traced. The cotangent is read by the outputs' structure (`_arrived`): a structural None output
+    (a meaning's `(x * x, None)`) holds no cotangent, an array output one, None where no pass reached it.
+    `wide` (a bound launch's `wide_orders`, its cotangents live) sums its routes as the launch's first order
+    does (`widening.wide_pullback`), JAX's own VJP else."""
     import jax
 
     from dew.nn import programs, widening
@@ -997,18 +999,28 @@ def _portable_pullback(portable: Callable, operands, cotangent, live: tuple[int,
     def typed(*values):
         return jax.tree.leaves(portable(*fill(values)))
 
-    arrived = jax.tree.leaves(cotangent, is_leaf=lambda each: each is None)
+    arrived = _arrived(cotangent, jax.tree.structure(jax.eval_shape(portable, *operands)))
     return tuple(widening.wide_pullback(typed, moving, arrived))
+
+
+def _arrived(cotangent, structure) -> list:
+    """`cotangent`'s entry at each array output of `structure` (the outputs' tree, as JAX flattens it), in
+    their order: a cotangent, or None where no reverse pass reached that output; a structural None output
+    (an empty subtree) holds none, so the entries align with the outputs' leaves (row 15871: read as
+    leaves where None is one, a meaning's `(x * x, None)` gave its one output two cotangents)."""
+    return structure.flatten_up_to(cotangent)
 
 
 def _unreached_zeros(cotangent, outputs):
     """`cotangent` with zeros where no reverse pass reached an output (None), each of its output's full type
-    (its sharding and manual axes, `zeros_like` of the output as the portable program traced it)."""
+    (its sharding and manual axes, `zeros_like` of the output as the portable program traced it), in the
+    outputs' structure (`_arrived`)."""
     import jax
     import jax.numpy as jnp
 
-    return jax.tree.map(lambda each, output: jnp.zeros_like(output) if each is None else each,
-                        cotangent, outputs, is_leaf=lambda each: each is None)
+    flat, structure = jax.tree.flatten(outputs)
+    return structure.unflatten([jnp.zeros_like(output) if each is None else each
+                                for each, output in zip(_arrived(cotangent, structure), flat, strict=True)])
 
 
 def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_aval=None,
