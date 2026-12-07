@@ -858,8 +858,8 @@ def test_a_routed_forked_training_step_compiles_spill_free(target):
 @lowers('sm90')
 @pytest.mark.parametrize('split', [False, True], ids=['channel walk', 'split float2'])
 def test_a_launchs_backward_kernel_carries_its_launch(split):
-    """The selective scan's training step lowered for an H100 (`kernel_compile.lowered_for`), on its channel
-    walk and pinned to its split float2 forward: its backward kernel, which JAX traces on the pullback after
+    """The selective scan's training step lowered for an H100 (`kernel_compile.lowered_for`), pinned to its
+    channel walk and to its split float2 forward: its backward kernel, which JAX traces on the pullback after
     the launch's scope ended, carries the launch that traced its forward (`report.relaunched`), as every
     kernel of the launch does, the split forward's repair of flagged channels (`selective_repair`) beside its
     scan there, so a compile that finds it spilling refuses that launch and steps the backward's tokens down
@@ -876,7 +876,8 @@ def test_a_launchs_backward_kernel_carries_its_launch(split):
         *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
         jax.ShapeDtypeStruct((channels,), jnp.float32))
 
-    pins = {selective.Selective: selective.Tiles(32, 8, 1, blocked=True, affine=True)} if split else {}
+    pins = {selective.Selective: (selective.Tiles(32, 8, 1, blocked=True, affine=True) if split
+                                  else selective.Tiles(64, 16, 2))}
 
     def trained(*given):
         out, pull = jax.vjp(lambda *a: selective.SELECTIVE(*a)[0], *given)
