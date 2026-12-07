@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 def standing(policy: RematPolicy | None) -> RematPolicy | None:
     """The rung of `DECODER_REMAT` `policy` stands at: itself; a rung an earlier ladder climbed to
-    (`RETIRED_RUNGS`), at the rung that took its place; a save list a fit's jump kept more names beside
+    (`RETIRED_RUNGS`), at the rung that took its place; a save list a fit's walk kept more names beside
     (`dew.training.keeping`), at its base, the rung with no recompute list whose saves and offloads it holds
     with the most saves; None off the ladder, or where two rungs could be its base."""
     if policy is None or policy in DECODER_REMAT:
@@ -120,7 +120,7 @@ def restored[D: CausalTransformer](decoder: D, record: JSON) -> D:
     ladder, as a checkpoint's recorded climb resumes; else the decoder as it is. A rung an earlier ladder
     climbed to (`RETIRED_RUNGS`) is restored as itself, so the resumed run computes what the run it continues
     did, and placed where the rung that took its place stands, on either side: a record naming it, or the
-    decoder at it as a shape's earlier record left it. A save list a fit's jump kept more names beside is
+    decoder at it as a shape's earlier record left it. A save list a fit's walk kept more names beside is
     restored as itself, at its base's place (`standing`)."""
     def rank(policy: RematPolicy | None) -> int | None:
         stands = standing(policy)

@@ -1386,6 +1386,13 @@ def recorded_adapter(wrappers: Sequence[Wrapper]) -> AdapterRecord | None:
     return next((wrapper for wrapper in wrappers if isinstance(wrapper, AdapterRecord)), None)
 
 
+def installed_adapter(model: nn.Module) -> AdapterRecord | None:
+    """The LoRA bound among the wrappers `model`'s class was made in (`registry.wrapper_layers`), or None:
+    read off the classes alone, never the model's fields, so a model holding one no record writes (a
+    callable initializer) is read as any other."""
+    return recorded_adapter([layer._dew_wrapper() for layer in wrapper_layers(type(model))[1]])
+
+
 def _record(bound: _Bound) -> AdapterRecord:
     """The bound adapter as a model record holds it."""
     targets = bound.targets

@@ -6,6 +6,7 @@ walks them in (`ordered`)."""
 
 import dataclasses
 import functools
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -22,14 +23,12 @@ class Tail:
     (`balanced`): the whole waves each program walks first, a tile a wave, as the snake orders them; then
     the remaining tiles' steps, `iterations` of them, shared out as `partitions` contiguous ranges, each
     program whose range crosses into a tile leaving its partial, the last of them to arrive adding them
-    (CUTLASS's data-parallel and stream-K hybrid); `saved`, the seconds its pricing found balancing them saves
-    against walking them (`balanced`; none where a receipt, not its price, chose it), which the launch's walk
-    deducts (`pricing.SplitWalk.saved`)."""
+    (CUTLASS's data-parallel and stream-K hybrid). Geometry alone, which a launch's lowering is keyed by; its
+    price is its `Quote`'s."""
     waves: int
     iterations: int
     partitions: int
     steps: int
-    saved: float = 0.0
 
     def bounds(self) -> np.ndarray:
         """Each program's first step of the tail's iterations and the end, `partitions + 1` of them: its
@@ -107,10 +106,19 @@ class Traffic:
         return self.step_seconds * cost.spread(programs, self.multiprocessors)
 
 
+class Quote(NamedTuple):
+    """A balanced tail (`Tail`, its geometry, the launch's) beside the seconds its pricing found balancing its
+    tiles saves against walking them (`balanced`; none where a receipt, not its price, chose it), which the
+    launch's priced walk deducts (`pricing.SplitWalk.saved`) and no lowering reads."""
+
+    tail: Tail
+    saved: float = 0.0
+
+
 @functools.lru_cache(maxsize=4096)
 def balanced(tiles: int, steps: int, programs: int, traffic: Traffic, *, handoff_steps: float,
-             scoped: bool, partial_bytes: int) -> Tail | None:
-    """A dense product's tail (`Tail`) where balancing its last wave is faster than walking it, each priced
+             scoped: bool, partial_bytes: int) -> Quote | None:
+    """A dense product's tail (`Quote`) where balancing its last wave is faster than walking it, each priced
     from the tiles' traffic (`Traffic`); None elsewhere, and where the whole product is one wave. Walked,
     the last wave's `tiles` mod `programs` tiles take their `steps` together, each step reading its rows'
     and columns' blocks once (`_walked`). Balanced, the programs share those steps in contiguous ranges, a
@@ -146,7 +154,7 @@ def balanced(tiles: int, steps: int, programs: int, traffic: Traffic, *, handoff
     price, _, partitions = min((shared(Tail(waves, iterations, partitions, steps)), at, partitions)
                                for at, partitions in enumerate(_partitions(tail, steps, programs)))
     walked = _walked(steps, tail, distinct, traffic)
-    return Tail(waves, iterations, partitions, steps, saved=walked - price) if price < walked else None
+    return Quote(Tail(waves, iterations, partitions, steps), walked - price) if price < walked else None
 
 
 def _partitions(tail: int, steps: int, programs: int) -> tuple[int, ...]:

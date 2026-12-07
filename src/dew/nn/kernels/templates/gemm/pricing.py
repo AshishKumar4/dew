@@ -128,7 +128,7 @@ class Walk:
                bandwidth: float | None, launch_seconds: float | None,
                target: targets.GpuTarget | None = None,
                partial_bytes: float | None = None, serial: float = 0.0,
-               tail: tail_of.Tail | None = None) -> "SplitWalk | None":
+               tail: tail_of.Quote | None = None) -> "SplitWalk | None":
         """Its routed walk as the planner prices it (`SplitWalk`), None where the device states no rate or it
         walks no tile: its CTAs' routed tiles over a wave of every program its multiprocessors run at once,
         each `routed_steps` at a multiprocessor's whole rate (`step_seconds`), its operands' `operand_bytes`
@@ -349,7 +349,7 @@ def fixes_up(tiles: "Tiles", dtype, target: targets.GpuTarget | None = None) -> 
 
 
 def balanced_tail(tiles: "Tiles", grid: tuple[int, int], steps: int, itemsizes: tuple[int, int], target,
-                  programs: int, *, dtype=jnp.bfloat16) -> tail_of.Tail | None:
+                  programs: int, *, dtype=jnp.bfloat16) -> tail_of.Quote | None:
     """A dense product's last wave balanced over `programs // tiles.cluster` cluster pairs (`tail.balanced`)
     at `tiles` over its output tiles' `grid` and `steps` a tile, priced from the target's facts: its MMA step
     (`step_seconds`), its memory's rate and L2 (`GpuTarget.memory_rate`, `l2_bytes`), its operands' blocks a
@@ -428,9 +428,10 @@ def _timed_tail(tiles: "Tiles", dtype, called: tuple[int, int, int], target, pai
 
 def dense_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], itemsizes: tuple[int, int],
                target, programs: int, *, stored: float, dense: bool = True, gradient: bool = False,
-               plain: bool = False, called: tuple[int, int, int] | None = None) -> tail_of.Tail | None:
+               plain: bool = False, called: tuple[int, int, int] | None = None) -> tail_of.Quote | None:
     """The one balanced-tail decision for a dense GEMM over `(m, n, k)` `extents` (as called, its depth
-    unpadded) at `tiles` on `target`: shared by planner (`grouped_matmul._Mosaic`) and kernel
+    unpadded) at `tiles` on `target`, its tail quoted beside its saving (`tail.Quote`: the kernel takes its
+    geometry alone): shared by planner (`grouped_matmul._Mosaic`) and kernel
     (`mosaic_gpu._dense_tail`, row 11945); `stored`, the bytes its outputs store an element of its `(m, n)`
     output, as its launch declares them (padded); `gradient` and `plain`, whether it is a kernel gradient
     and one whose rows are read as loaded and summed by the tensor cores, and `called`, its extents as its
@@ -460,12 +461,12 @@ def dense_tail(tiles: "Tiles", dtype, extents: tuple[int, int, int], itemsizes: 
     # Its partials' workspace is the launch's beside its operands and output, within its budget
     # (`within_budget`): the output it writes, as stored, the bound past the reference's 32 MiB that a
     # GH200's 128 x 256 tiles' 33 MiB tail reaches (M-NG-29: 14.4% and 11.7% slower held to cuBLAS's).
-    tail = (tail_of.Tail(waves, rem * steps, timed.partitions, steps) if timed is not None
-            else balanced_tail(tiles, grid, steps, itemsizes, target, programs, dtype=dtype))
-    held = None if tail is None else math.prod(tail_workspace(tiles, family, programs, tail)) * 4
+    quote = (tail_of.Quote(tail_of.Tail(waves, rem * steps, timed.partitions, steps)) if timed is not None
+             else balanced_tail(tiles, grid, steps, itemsizes, target, programs, dtype=dtype))
+    held = None if quote is None else math.prod(tail_workspace(tiles, family, programs, quote.tail)) * 4
     if held is None or not within_budget(target, held, m * n * stored):
         return None
-    return tail
+    return quote
 
 
 def tail_workspace(tiles: "Tiles", family: mosaic.Family, programs: int,
@@ -743,7 +744,7 @@ class SplitWalk:
     """What each step of the busiest program waits past its products, in steps (`summed_seconds`): on its
     chain after the stream it walks beside, which hides none of it."""
     saved: float = 0.0
-    """The seconds its last wave's balanced tail saves against walking it (`tail.Tail.saved`, the tail's own
+    """The seconds its last wave's balanced tail saves against walking it (`tail.Quote.saved`, the tail's own
     pricing), which its unsplit walk takes less: none where it takes no tail."""
 
     def holds(self, splits: int) -> bool:

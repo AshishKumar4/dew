@@ -146,16 +146,29 @@ model = DagCostModel(marginal_cost=lambda _, node: Price(1.0), identity=Price(0.
 limited = (("time_limit", float(sys.argv[1])),) if len(sys.argv) > 1 else ()
 with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=(*ALGEBRA.value.oracle, *limited))):
     form, price = extract.extracted(graph, root, model)
-print(json.dumps([programs, str(form), price.value]))
+from dew.algebra import records
+print(json.dumps([programs, str(form), price.value, records.verdicts()]))
 """
 
 
-def _extracted_in_a_process(store, *arguments, seed: str = "1", changed: tuple[str, Path] | None = None,
-                            changed_as: str | None = None) -> list:
+def _extracted_in_a_process(store, *arguments, **options) -> list:
+    """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`
+    (`_ran_in_a_process`): the digests of the programs it solved, the form it took and its price."""
+    return _ran_in_a_process(store, *arguments, **options)[:3]
+
+
+def _verdicts_in_a_process(store, *arguments, **options) -> dict:
+    """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`
+    (`_ran_in_a_process`): its solves by their verdicts' outcome (`dew.algebra.records.verdicts`)."""
+    return _ran_in_a_process(store, *arguments, **options)[3]
+
+
+def _ran_in_a_process(store, *arguments, seed: str = "1", changed: tuple[str, Path] | None = None,
+                      changed_as: str | None = None) -> list:
     """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`: the digests
-    of the programs it solved, the form it took and its price. With `changed` (a function's name and the
-    directory `CHANGED_CODE` is written to), that function's code is `CHANGED_CODE`'s (its function
-    `changed_as` where named)."""
+    of the programs it solved, the form it took, its price and its solves by their verdicts' outcome. With
+    `changed` (a function's name and the directory `CHANGED_CODE` is written to), that function's code is
+    `CHANGED_CODE`'s (its function `changed_as` where named)."""
     env = {**os.environ, "PYTHONHASHSEED": seed, "JAX_PLATFORMS": "cpu", "DEW_DERIVED_DIR": str(store)}
     if changed is not None:
         function, directory = changed
@@ -244,3 +257,75 @@ def test_an_exact_extraction_whose_verdict_code_has_no_source_solves_and_keeps_n
                                     changed_as="_solved_unsourced")
     assert found == [programs, form, price]
     assert sorted((tmp_path / "shared" / "verdicts").iterdir()) == kept
+
+
+def test_an_exact_extractions_solves_are_counted_by_their_verdicts_outcome(tmp_path):
+    """One extraction's integer programs, each solve recorded by its verdict's outcome
+    (`records.verdicts`, a session's receipt's): solved cold over an empty store, held warm over the store
+    it kept, solved again past verdicts the store holds but refuses (their text not their own), and
+    unkeyable where the writer's source is unread; never a solve uncounted (row 15830: a fallback to the
+    solver no receipt told from reuse)."""
+    store = tmp_path / "shared"
+    cold = _verdicts_in_a_process(store)
+    assert set(cold) == {"solved"} and cold["solved"] >= 1, cold
+    assert _verdicts_in_a_process(store) == {"held": cold["solved"]}
+    for kept in (store / "verdicts").iterdir():
+        kept.write_text("not a verdict's own text")
+    assert _verdicts_in_a_process(store) == {"refused": cold["solved"]}
+    unsourced = _verdicts_in_a_process(store, changed=("_solved", tmp_path), changed_as="_solved_unsourced")
+    assert unsourced == {"unkeyable": cold["solved"]}
+
+
+def test_a_verdict_kept_by_another_process_after_a_miss_counts_the_solve_as_cold(tmp_path, monkeypatch):
+    """An integer program whose verdict another process keeps just after this one's read found none
+    (`stored.verdict` missing, then `keep_verdict` from elsewhere): its solve counts as cold (`solved`), the
+    outcome of the one read it made, never `refused`, which a second look at the store, finding the
+    newcomer's file, called it (row 15830's review)."""
+    from scipy.sparse import csr_array
+
+    from dew.algebra import extract, records, stored
+
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
+
+    def raced(name, width):
+        found = stored.verdict(name, width)
+        stored.keep_verdict(name, 1.0, np.ones(width))
+        return found
+
+    one = np.ones(1)
+    with records.scope():
+        optimum, _ = extract._solved("0" * 40, 1, one, csr_array(np.ones((1, 1))), one, np.asarray([np.inf]),
+                                     one, (np.zeros(1), np.full(1, 2.0)), read=raced)
+        assert records.verdicts() == {"solved": 1}, records.verdicts()
+    assert optimum == 1.0
+
+
+def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past_it():
+    """A reciprocal squared 16 times (`x^-65536`) read by the factored view (`factored.normalized`, an error
+    search's `normalized` candidate): its quotient's divisors pass the view's degree (`factored.DEGREE`), so
+    it is read as an atom and its form divides at most that often, where it wrote 65,536 nested divisions
+    before any candidate was judged (row 15818)."""
+    from dew.algebra import factored, terms
+
+    def chain(x):
+        made = 1.0 / x
+        for _ in range(16):
+            made = made * made
+        return made
+
+    def divisions(found):
+        seen, count, frontier = set(), 0, list(found)
+        while frontier:
+            term = frontier.pop()
+            if (key := terms.key(term)) in seen:
+                continue
+            seen.add(key)
+            args = terms.args_of(term, terms.Term.binary)
+            count += args is not None and terms.text(args[1]) == "div"
+            frontier.extend(terms.arguments(term))
+        return count
+
+    region = terms.region(jax.make_jaxpr(chain)(jax.ShapeDtypeStruct((4,), jnp.float32)))
+    roots = [root for root in region.outputs if root is not None]
+    found = factored.normalized(region, roots) or roots
+    assert divisions(found) <= factored.DEGREE, divisions(found)

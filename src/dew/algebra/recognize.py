@@ -1314,7 +1314,8 @@ _KernelLayout = tuple[jnp.dtype, int, int, int]
 
 _RECURRENCE_ROUTES: collections.OrderedDict[
     Hashable, Held[tuple[bool, frozenset[str], _KernelLayout | None]]] = collections.OrderedDict()
-"""Selected forward/training recurrence kernels and captured Mosaic layout by `(kind, shapes, opts, ctx)`."""
+"""Selected forward/training recurrence kernels and captured Mosaic layout by `(kind, typed operands, opts,
+ctx)` (`_recurrence_kernels`)."""
 
 
 def _operand_precision(operand) -> tuple[jnp.dtype, int, int]:
@@ -1514,9 +1515,10 @@ def _recurrence_kernels(call: Callable, operands: Sequence[jcore.Var], options: 
     non-portable kernel takes it) or training (`vjp=True`, admitted whenever VJP succeeds without
     `KernelRefused`), capturing the dispatched Mosaic `Call.held` and `Call.chunk` directly from the same
     forward or `launch_report.pulled()` training probe via `chunk_forward.observed()`."""
+    # Asked once by the types its probes trace at, each operand's placement and manual variance among them
+    # (`forms.typed`), as `_attention_taken` asks: a scan's replicated and varying operands probe apart.
     shapes = tuple(typed(var) for var in operands)
-    key = ("recurrence_vjp" if vjp else "recurrence_fwd",
-           tuple((aval(var).shape, aval(var).dtype) for var in operands), options, fusion.choice_context())
+    key = ("recurrence_vjp" if vjp else "recurrence_fwd", shapes, options, fusion.choice_context())
 
     def probe() -> tuple[bool, frozenset[str], _KernelLayout | None]:
         from dew.nn.kernels.selection import KernelRefused

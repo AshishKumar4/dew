@@ -118,15 +118,15 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
             keeping: jax.Array | None = None, flags: bool = False, parts: int = 1,
             registered: ForwardRegisters | None = None, in_key: bool = False, decides: bool = False,
             tmem_columns: int | None = None, products: tuple | None = None):
-    """The forward's launch in `spec`'s form: its rows' status `[1, B, H, Qp]` fp32, their maxima in the
+    """The forward's launch in `spec`'s form: its rows' status `[B, 1, H, Qp]` fp32, their maxima in the
     walk's units (`algebra.walked_launches`' fold guard), and its output `[B, Qp, H, Dv]` in `out_dtype` (the
     query's by default). In `training`, at the `anchors` a peak walk found, its status and residuals
-    (`_Residuals`) and no output: the rows `[5, B, H, Qp]` fp32 (maxima, denominators, the anchor's own
+    (`_Residuals`) and no output: the rows `[B, 5, H, Qp]` fp32 (maxima, denominators, the anchor's own
     weight, the other keys' weights' sum and their shift, `algebra.split_residuals`), the anchor keys `[B, H,
     Qp]` int32 and the split sums `[B, H, Qp, Dv]` fp32, in `Split`'s layout, each block's rows one contiguous
     slab. A peak walk (`peaks`) reads the keys alone and gives each row's keys' largest logit `[B, H, Qp]`
     fp32 in the walk's units and its anchor key `[B, H, Qp]` int32 (`_peak_consumer`). With `finishes`, the
-    output's launch also gives its rows' finished maxima and denominators `[2, B, H, Qp]` fp32 (`Output`,
+    output's launch also gives its rows' finished maxima and denominators `[B, 2, H, Qp]` fp32 (`Output`,
     `algebra.finish`). Its kernel is built once for every call of its static facts (`_launched`,
     `tuning.lowered_once`): a model's layers alike lower one. With `splits` (an inference launch's, no initial
     state), each query tile's keys are cut into that many slices (`_Program.splits`), each a program of its

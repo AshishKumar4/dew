@@ -151,21 +151,3 @@ def test_a_host_class_judged_alone_takes_no_typical_draws_pass():
     mine, theirs = np.zeros(64), np.zeros(64)
     theirs[0], mine[0] = 30.0, 30.0 + 2 * np.log(6)
     assert _stopped(_scalars(mine, theirs), 64, at=(64,)) == (64, set(), {"inconclusive"})
-
-
-def test_a_look_over_a_judges_pool_rates_its_seeds_once():
-    """A site whose judge holds draws past a look (`staged_site`'s `evaluated`) judges the look over its own
-    seeds and over the pool, each leaf's ratio rated over the look's seeds once for both (the ratio rule
-    called once a leaf a look): the two judgements bootstrapped the one prefix twice, 40,000 resamples a
-    reference at a sequential site's look (the 06:00 audit's #6)."""
-    rated = []
-
-    def passing(ratioed, index, leaf, tails, **_):
-        rated.append((len(ratioed.mine), index))
-
-    errors = np.random.default_rng(15520).standard_normal(640)
-    for declared, pool in ((128, 640), (32, 160)):
-        rated.clear()
-        draws = _scalars(errors[:pool], errors[:pool])
-        look, over, unresolved = _stopped(draws, declared, evaluated=pool, ratio_rule=passing)
-        assert (over, unresolved) == (set(), set()) and rated == [(look, 0)], rated

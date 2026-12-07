@@ -18,6 +18,7 @@ from typing import Any, Concatenate, Protocol
 
 import jax
 import numpy as np
+from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P, Sharding
 
 from dew import _facts
@@ -290,11 +291,18 @@ def microbatch(batch: Batch, part: jax.typing.ArrayLike, split: int) -> Batch:
     a share of each device's rows where `split` divides them, so no row
     crosses devices. A field with no rows is the whole step's, and every
     microbatch reads it whole; one microbatch is the batch as it came,
-    whatever its fields' rows (a rollout's groups)."""
-    if split == 1:
-        return batch
-    return jax.tree.map(lambda leaf: jax.lax.dynamic_index_in_dim(
-        microbatched(leaf, 0, split), part, 0, keepdims=False) if np.ndim(leaf) else leaf, batch)
+    whatever its fields' rows (a rollout's groups). Each array the step reads of it is named as its
+    microbatch's (`keeping.MICROBATCH_ROWS`), where a keep's pricing reads the rows' provenance from."""
+    from dew.training.keeping import MICROBATCH_ROWS
+
+    def part_of(leaf):
+        if not np.ndim(leaf):
+            return leaf
+        sliced = leaf if split == 1 else jax.lax.dynamic_index_in_dim(
+            microbatched(leaf, 0, split), part, 0, keepdims=False)
+        return checkpoint_name(sliced, MICROBATCH_ROWS)
+
+    return jax.tree.map(part_of, batch)
 
 
 def microbatch_shapes(batch: Batch, split: int) -> Batch:

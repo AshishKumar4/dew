@@ -17,7 +17,7 @@ from jax.custom_derivatives import SymbolicZero
 
 from ... import _facts
 from ..derivative_kinds import KernelGlue, Protected
-from ..derivatives import Realization, Statement, bind, contracted, declared_tangent
+from ..derivatives import Realization, Statement, bind, contracted, declared_tangent, held_together
 from ..precision import accumulated, at_least_fp32, ragged, rounded_operand, scaled_partial, stated_algorithm
 from . import generation, targets
 from .templates.product import SCALE_DEPTH
@@ -438,28 +438,16 @@ def _portable_projection_meaning(x: jax.Array, kernel: jax.Array, group_sizes: j
     return jax.lax.optimization_barrier(summed.astype(output))
 
 
-def _projection_formed(*tangents) -> tuple:
-    """The projection's tangents (`x`'s, the kernel's, the group sizes') as its derivative takes them: every
-    live floating one (a lone one too; a symbolic zero stays symbolic) through one barrier, so each keeps
-    its dtype before the derivative widens it, an activation's bf16 direction or cotangent fused into no
-    wider expression (XLA's excess-precision simplification, `SimplifyFPConversions`, drops a round trip
-    through bf16 a fusion forms), and, both live, the transpose returns `x`'s cotangent only with the
-    kernel's gradient formed."""
-    live = [index for index, tangent in enumerate(tangents)
-            if not isinstance(tangent, SymbolicZero) and jnp.issubdtype(tangent.dtype, jnp.inexact)]
-    if not live:
-        return tangents
-    formed = jax.lax.optimization_barrier(tuple(tangents[index] for index in live))
-    held = dict(zip(live, formed, strict=True))
-    return tuple(held.get(index, tangent) for index, tangent in enumerate(tangents))
-
-
 portable_projection = bind(
     Statement("test_a_portable_grouped_projection_holds_every_order", meaning=_portable_projection_meaning,
               nondiff_argnums=(3, 4, 5)),
     # A protected span: each rounded operand and barrier of its value holds a rounding the algebra pass must
-    # not move.
-    Realization(_portable_projection, kind=Protected(), schedule=_projection_formed))
+    # not move. Its tangents (`x`'s, the kernel's, the group sizes') scheduled through one barrier, every
+    # live floating one a lone one too (`held_together`): each keeps its dtype before the derivative widens
+    # it, an activation's bf16 direction or cotangent fused into no wider expression (XLA's excess-precision
+    # simplification, `SimplifyFPConversions`, drops a round trip through bf16 a fusion forms), and, both
+    # live, the transpose returns `x`'s cotangent only with the kernel's gradient formed.
+    Realization(_portable_projection, kind=Protected(), schedule=held_together))
 
 
 def decoded_dot(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | None) -> jax.Array:

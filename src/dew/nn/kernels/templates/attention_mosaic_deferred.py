@@ -25,10 +25,12 @@ def step(program: _Program, spec: algebra.Forward, scored: Callable, q, index, s
 
     def issued():
         keys = slots["keys"].transpose((1, 0))
+        prev_values = slots.previous("values")
+
         def deferred():
             # The sums a value only where interpreted: a scoped walk's accumulator is a ref issued into in
             # place, which the logits' scope returns none of.
-            sums = family.deferred_products(acc, weights, slots.previous("values"))
+            sums = family.deferred_products(acc, weights, prev_values)
             if pingpong is not None:
                 pingpong.give()
             return sums if isinstance(sums, jax.Array) else None

@@ -152,11 +152,32 @@ TEMPLATE, REFERENCE = 'mosaic', 'xla'
 """The routes a scoreboard's cell goes to (`Scoreboard.winner`), by the grouped selector's kernels' names."""
 
 
+class Reference(NamedTuple):
+    """The build a receipt timed its reference route against: Dew's jaxlib and the cuBLAS JAX's CUDA plugin
+    loaded (`dew._devices.cublas_version`, 12.9.2 as 120902). A receipt outlives its reference: a faster
+    cuBLAS turns a template's win into a loss (GH200 cells an older build gave the template lost at
+    0.12.2.post9's, `GH200_DENSE`), so each cell states the build it holds for (`stale`)."""
+
+    jaxlib: str
+    cublas: int | None
+
+
+def installed() -> Reference:
+    """The build this process runs (`Reference`): its jaxlib, and the cuBLAS its CUDA plugin loads (None
+    where it has none)."""
+    from importlib.metadata import version
+
+    from dew._devices import cublas_version
+
+    return Reference(version("jaxlib"), cublas_version())
+
+
 class Timing(NamedTuple):
     """One product a receipt timed, the one record its cell is recognized by (`MEASURED`, `Kind.span`) and
     declared from (`grouped_matmul.DECLARED`): its `generation`, what it `made`, its `matrix` `[in, out]`,
     whether a prologue formed its rows (`formed`) and an epilogue wrote its output (`epilogued`), the rows and
-    arithmetic it was timed at (`timed`), the route that won it (`winner`) and the receipt (`evidence`)."""
+    arithmetic it was timed at (`timed`), the route that won it (`winner`), the receipt (`evidence`) and the
+    build its reference ran (`reference`; None where the receipt recorded none)."""
 
     generation: str
     made: Made
@@ -166,6 +187,7 @@ class Timing(NamedTuple):
     evidence: str
     formed: bool = False
     epilogued: bool = False
+    reference: Reference | None = None
 
 
 class Scoreboard(NamedTuple):
@@ -183,6 +205,8 @@ class Scoreboard(NamedTuple):
     rows: int
     evidence: str
     times: Mapping[Made, Mapping[str, tuple[Ranged, Ranged, tuple[int, int]]]]
+    reference: Reference | None = None
+    """The build its reference ran (`Reference`), each of its timings'; None where it recorded none."""
 
     def geomean(self, made: Made) -> float:
         """The geometric mean of the template's median over XLA's at each product making `made`."""
@@ -220,7 +244,8 @@ class Scoreboard(NamedTuple):
         """Each product it timed (`Timing`), the template's where at parity, XLA's otherwise."""
         return tuple(Timing(self.generation, made, PROJECTIONS[name],
                             Timed(frozenset({PROJECTIONS[name]}), self.rows, self.rows, stored=STORED[made]),
-                            TEMPLATE if self.at_parity(made, name) else REFERENCE, self.why(made, name))
+                            TEMPLATE if self.at_parity(made, name) else REFERENCE, self.why(made, name),
+                            reference=self.reference)
                      for made, projections in self.times.items() for name in projections)
 
 
@@ -273,55 +298,6 @@ M_NG_45_A100 = Scoreboard('sm80', 8192, (
         'qwen3-32b gate_up': ((20.9652, 20.9672, 20.9758), (18.6990, 18.7110, 18.7178), (0, 88080640)),
     },
 })
-M_NG_27_GH200 = Scoreboard('sm90', 8192, (
-    "M-NG-27-gh200 (GH200, lane/gemm 50232e845c7: no balanced tail on a multi-wave cluster launch, "
-    "rounds_window 5 rounds, CUPTI, XLA compiled and autotuned on the GPU)"), {
-    Made.FORWARD: {
-        'qwen3.5-4b key': ((0.0541, 0.0717, 0.0733), (0.0584, 0.0731, 0.0752), (0, 0)),
-        'llama-3-8b o': ((0.3374, 0.3790, 0.3993), (0.3599, 0.4082, 0.4525), (0, 0)),
-        'llama-3-8b qkv': ((0.4984, 0.5311, 0.5410), (0.5468, 0.5656, 0.5682), (0, 0)),
-        'qwen3.5-4b up': ((0.4744, 0.5000, 0.5092), (0.5404, 0.5531, 0.5587), (0, 0)),
-        'qwen3.5-4b down': ((0.4779, 0.4819, 0.4850), (0.4978, 0.5071, 0.5183), (0, 0)),
-        'qwen3-32b qkv': ((1.0420, 1.0602, 1.0645), (1.1764, 1.1807, 1.1931), (0, 0)),
-        'qwen3-8b down': ((1.0919, 1.0960, 1.1263), (1.1808, 1.1898, 1.1963), (0, 0)),
-        'llama-3-8b down': ((1.2908, 1.3012, 1.3082), (1.3574, 1.3766, 1.3858), (0, 0)),
-        'qwen3-8b gate_up': ((2.1658, 2.2094, 2.2440), (2.5900, 2.6274, 2.6574), (0, 805306624)),
-        'qwen3-32b down': ((2.9416, 2.9991, 3.0476), (3.0560, 3.0601, 3.0890), (0, 167772416)),
-        'llama-3-8b gate_up': ((2.7024, 2.7193, 2.7298), (3.0461, 3.0594, 3.0954), (0, 939524352)),
-        'llama-3-70b down': ((5.3525, 5.5330, 5.5804), (5.4171, 5.4566, 5.5361), (0, 268435712)),
-        'qwen3-32b gate_up': ((6.0584, 6.1369, 6.3000), (6.7763, 6.7872, 6.8585), (0, 1677721856)),
-    },
-    Made.INPUT_GRADIENT: {
-        'qwen3.5-4b key': ((0.0576, 0.0719, 0.0780), (0.0677, 0.0814, 0.0830), (0, 0)),
-        'llama-3-8b o': ((0.3380, 0.3679, 0.4010), (0.3613, 0.3870, 0.4036), (0, 0)),
-        'llama-3-8b qkv': ((0.4964, 0.5194, 0.5325), (0.5309, 0.5521, 0.5637), (0, 0)),
-        'qwen3.5-4b up': ((0.4838, 0.4844, 0.4933), (0.4928, 0.5087, 0.5129), (0, 0)),
-        'qwen3.5-4b down': ((0.4914, 0.4945, 0.5044), (0.5512, 0.5650, 0.5671), (0, 0)),
-        'qwen3-32b qkv': ((1.0518, 1.0687, 1.1387), (1.2029, 1.2165, 1.2276), (0, 0)),
-        'qwen3-8b down': ((1.1284, 1.1335, 1.1447), (1.3042, 1.3069, 1.3103), (0, 402653440)),
-        'llama-3-8b down': ((1.3164, 1.3187, 1.3279), (1.4844, 1.5258, 1.5382), (0, 469762304)),
-        'qwen3-8b gate_up': ((2.2155, 2.2996, 2.3307), (2.2958, 2.3161, 2.3538), (0, 134217984)),
-        'qwen3-32b down': ((2.9899, 3.0100, 3.0221), (3.3060, 3.3156, 3.3850), (0, 838861056)),
-        'llama-3-8b gate_up': ((2.6437, 2.6847, 2.7155), (2.6584, 2.7252, 2.7411), (0, 134217984)),
-        'llama-3-70b down': ((5.3087, 5.5183, 5.5419), (5.8066, 5.8347, 5.8973), (0, 939524352)),
-        'qwen3-32b gate_up': ((6.2287, 6.2837, 6.3607), (5.9797, 6.1011, 6.3124), (0, 167772416)),
-    },
-    Made.KERNEL_GRADIENT: {
-        'qwen3.5-4b key': ((0.0766, 0.0909, 0.1019), (0.0559, 0.0713, 0.0722), (31459120, 33554688)),
-        'llama-3-8b o': ((0.3402, 0.3653, 0.3707), (0.3409, 0.3554, 0.3637), (0, 33554688)),
-        'llama-3-8b qkv': ((0.5200, 0.5374, 0.5446), (0.5269, 0.5442, 0.5506), (0, 33554688)),
-        'qwen3.5-4b up': ((0.5163, 0.5303, 0.5366), (0.4918, 0.4999, 0.5053), (0, 33554688)),
-        'qwen3.5-4b down': ((0.5172, 0.5214, 0.5327), (0.4931, 0.4966, 0.5061), (0, 33554688)),
-        'qwen3-32b qkv': ((1.2356, 1.2370, 1.2406), (1.1757, 1.1932, 1.2084), (0, 33554688)),
-        'qwen3-8b down': ((1.1298, 1.1368, 1.1494), (1.1296, 1.1522, 1.1623), (0, 33554688)),
-        'llama-3-8b down': ((1.3143, 1.3155, 1.3334), (1.3089, 1.3318, 1.3349), (0, 33554688)),
-        'qwen3-8b gate_up': ((2.3666, 2.4125, 2.4711), (2.3413, 2.3552, 2.3777), (0, 33554688)),
-        'llama-3-8b gate_up': ((2.7368, 2.7468, 2.7925), (2.7369, 2.7533, 2.7629), (0, 33554688)),
-        'qwen3-32b down': ((3.0168, 3.0678, 3.0818), (2.9841, 3.0204, 3.0299), (0, 33554688)),
-        'llama-3-70b down': ((5.6084, 5.6540, 5.6886), (5.3422, 5.4215, 5.4514), (0, 33554688)),
-        'qwen3-32b gate_up': ((6.2557, 6.3101, 6.3473), (6.0850, 6.3026, 6.3305), (0, 33554688)),
-    },
-})
 M_NG_33_G4 = Scoreboard('sm120', 8192, (
     "M-NG-33b-g4 (RTX PRO 6000, aec6662b1 = GEMM 4157, rounds_window 5 rounds, CUPTI, XLA's cuBLASLt "
     "compiled and tuned at run, Mosaic temporaries zero in all 39)"), {
@@ -371,10 +347,11 @@ M_NG_33_G4 = Scoreboard('sm120', 8192, (
         'qwen3-32b gate_up': ((10.6364, 10.7223, 10.7636), (10.2803, 10.3363, 10.3568), (0, 33554688)),
     },
 })
-SCOREBOARDS = (M_NG_45_A100, M_NG_27_GH200, M_NG_33_G4)
+SCOREBOARDS = (M_NG_45_A100, M_NG_33_G4)
 """The receipts timing a generation's dense projections against XLA's dot, each kind XLA's until every
-product it timed is at parity, its products at parity the template's (`Scoreboard`): an A100's, a GH200's
-and an RTX PRO 6000's at 8,192 tokens (records/scoreboard.md's GEMM rows)."""
+product it timed is at parity, its products at parity the template's (`Scoreboard`): an A100's and an RTX
+PRO 6000's at 8,192 tokens (records/scoreboard.md's GEMM rows). The GH200's, re-timed at today's cuBLAS, is
+`GH200_DENSE`'s."""
 
 BEHIND = {
     'sm86': ("M-FS-34 / LF-P0-sm86-a10 (an A10, main 45131ca01, XLA tuned on the GPU): the template "
@@ -490,10 +467,11 @@ def timings() -> tuple[Timing, ...]:
     (`SCOREBOARDS`), the one source `MEASURED` and `grouped_matmul.DECLARED` both read."""
     return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
               for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
-            *(Timing('sm90', made, matrix,
-                     Timed(frozenset({matrix}), GH200_CELLS_ROWS, GH200_CELLS_ROWS, stored=STORED[made]),
-                     REFERENCE, GH200_CELLS_EVIDENCE)
-              for made, matrix in GH200_CELLS),
+            *(Timing('sm90', made, matrix, Timed(frozenset({matrix}), rows, rows, stored=STORED[made]),
+                     TEMPLATE if (made, matrix, rows) in GH200_TEMPLATE_WON else REFERENCE, GH200_EVIDENCE,
+                     reference=GH200_BUILD)
+              for made, matrices in GH200_DENSE.items() for matrix, timed in matrices.items()
+              for rows in timed),
             *(Timing('v5e', made, matrix, Timed(frozenset(ratios), 8192, 8192, stored=STORED[made]),
                      TEMPLATE if ratio <= 1 else REFERENCE,
                      f"{M_10152_V5E}: the template {ratio:.3f}x XLA's dot")
@@ -537,13 +515,14 @@ class Together(NamedTuple):
     generation and what they make (`made`), the geometries, rows and arithmetic it timed (`timed`), the kernel
     (`winner`, a grouped selector's kernel by name) and the receipt (`evidence`): the one record a call's cell
     (`grouped_matmul.grouped_case`) and its declared route (`grouped_matmul.DECLARED`) both read (base review
-    760be77fe F6)."""
+    760be77fe F6), and the build its reference ran (`reference`; None where it recorded none)."""
 
     generation: str
     made: Made
     timed: Timed
     winner: str
     evidence: str
+    reference: Reference | None = None
 
 
 QKV_4B_SHORT = (('chained', 2560, (1024, 1024, 8192)),)
@@ -570,18 +549,11 @@ B200_GRID = ("the B200 grid (base/kernels 5ac163abbec, medians of 5 rounds' same
              "0.833x)")
 
 FOUR_B_CELLS: dict[tuple[str, Made, tuple[int, int]], tuple[str, str]] = {
-    ('sm90', Made.FORWARD, (2560, 9216)): (TEMPLATE, f"{M_EM_36}: the template 0.866x XLA's dot"),
     ('sm90', Made.FORWARD, (9216, 2560)): (REFERENCE, f"{M_EM_36}: the template 1.01x XLA's dot"),
     ('sm90', Made.FORWARD, (2560, 1024)): (TEMPLATE, f"{M_EM_36}: the template 0.96x XLA's dot"),
     ('sm90', Made.FORWARD, (2560, 64)): (REFERENCE, f"{M_EM_36}: the template 1.294x XLA's dot"),
-    ('sm90', Made.INPUT_GRADIENT, (2560, 9216)): (TEMPLATE, f"{M_EM_36}: the template 0.943x XLA's dot"),
-    ('sm90', Made.INPUT_GRADIENT, (9216, 2560)): (TEMPLATE, f"{M_EM_36}: the template 0.912x XLA's dot"),
     ('sm90', Made.INPUT_GRADIENT, (2560, 1024)): (TEMPLATE, f"{M_EM_36}: the template 0.949x XLA's dot"),
     ('sm90', Made.INPUT_GRADIENT, (2560, 64)): (TEMPLATE, f"{M_EM_36}: the template 0.93x XLA's dot"),
-    ('sm90', Made.KERNEL_GRADIENT, (2560, 9216)): (
-        REFERENCE, f"{M_EM_52}: the template 1.042x XLA's dot (1.559 against 1.496 ms)"),
-    ('sm90', Made.KERNEL_GRADIENT, (9216, 2560)): (
-        TEMPLATE, f"{M_EM_52}: the template 0.755x XLA's dot (1.493 against 1.977 ms)"),
     ('sm90', Made.KERNEL_GRADIENT, (2560, 1024)): (
         TEMPLATE, f"{M_EM_52}: the template 0.784x XLA's dot (0.189 against 0.241 ms)"),
     ('sm90', Made.KERNEL_GRADIENT, (2560, 64)): (
@@ -596,37 +568,59 @@ FOUR_B_CELLS: dict[tuple[str, Made, tuple[int, int]], tuple[str, str]] = {
 }
 """The 4B's projections (`FOUR_B`) at 24,576 tokens: (generation, what the product makes, its
 matrix) to its winner's route and the receipt, each a cell where its winner is not its kind's route
-(`grouped_matmul.DECLARED`)."""
+(`grouped_matmul.DECLARED`). The GH200's up and down at 24,576, re-timed at today's cuBLAS, are
+`GH200_DENSE`'s; its others here were timed at an older build (`stale`)."""
 
-GH200_CELLS_EVIDENCE = ("a GH200 receipt timing the template against XLA's dot, its cuBLAS autotuned in the "
-                        "same session, at the cell's rows: XLA's dot faster")
-GH200_CELLS_ROWS = 12288
-"""The rows the GH200 receipt timed its products at (`GH200_CELLS`), no other count: each product a cell
-over these rows alone."""
-GH200_CELLS: tuple[tuple[Made, tuple[int, int]], ...] = (
-    (Made.INPUT_GRADIENT, (2560, 9216)),
-    (Made.INPUT_GRADIENT, (9216, 2560)),
-    (Made.INPUT_GRADIENT, (2560, 8192)),
-    (Made.INPUT_GRADIENT, (2560, 4096)),
-    (Made.INPUT_GRADIENT, (4096, 2560)),
-    (Made.INPUT_GRADIENT, (2560, 10240)),
-    (Made.FORWARD, (2560, 10240)),
-)
-"""Dense products a GH200 receipt timed slower on the template than on XLA's dot (`GH200_CELLS_EVIDENCE`), by
-what each makes and its matrix: each XLA's cell, the template's walk behind cuBLAS's at these shapes, a
-defect of the template's, these cells XLA's until it wins them back (kernel-templates.md §7). Their lagging
-input gradients declare their own cells alone (`HELD_KINDS`)."""
-
-HELD_KINDS: dict[tuple[str, Made], str] = {
-    ('sm90', Made.INPUT_GRADIENT): (
-        "row 15799: a projection none of whose products launches the template takes the binder's launch "
-        "arm (`derivatives.portable_formed`), which holds 6-31 MB a layer more than gemm's own reverse at a "
-        "rematerialized step's peak; with the GH200's input gradients XLA's whole, every sm90 dense kind "
-        "would be, and tests/step_memory.py's mamba and kpool_sparse_attention steps outgrew their bound"),
+GH200_BUILD = Reference("0.12.2.post9", 120902)
+"""The build `GH200_DENSE`'s receipts ran: jaxlib 0.12.2.post9, its CUDA plugin's cuBLAS 12.9.2."""
+GH200_EVIDENCE = ("GH200 receipts timing the template against XLA's dot at `GH200_BUILD`, its cuBLAS "
+                  "autotuned in the same session, at the cell's rows")
+GH200_DENSE: dict[Made, dict[tuple[int, int], tuple[int, ...]]] = {
+    Made.FORWARD: {
+        (2560, 9216): (4096, 8192, 12288, 24576), (9216, 2560): (8192, 12288), (2560, 8192): (12288,),
+        (2560, 4096): (12288,), (4096, 2560): (12288,), (2560, 10240): (12288,), (2560, 1024): (8192,),
+        (4096, 6144): (8192,), (4096, 4096): (8192,), (4096, 28672): (8192,), (14336, 4096): (8192,),
+        (4096, 24576): (8192,), (12288, 4096): (8192,), (5120, 10240): (8192,), (5120, 51200): (8192,),
+        (25600, 5120): (8192,), (28672, 8192): (8192,),
+    },
+    Made.INPUT_GRADIENT: {
+        (2560, 9216): (4096, 8192, 12288, 24576), (9216, 2560): (4096, 8192, 12288, 24576),
+        (2560, 8192): (4096, 12288, 24576), (2560, 4096): (4096, 12288, 24576),
+        (4096, 2560): (4096, 12288, 24576), (2560, 10240): (12288,), (2560, 1024): (8192, 12288),
+        (4096, 6144): (8192,), (4096, 4096): (8192,), (4096, 28672): (8192,), (14336, 4096): (8192,),
+        (4096, 24576): (8192,), (12288, 4096): (8192,), (5120, 10240): (8192,), (5120, 51200): (8192,),
+        (25600, 5120): (8192,), (28672, 8192): (8192,),
+    },
+    Made.KERNEL_GRADIENT: {
+        (2560, 9216): (4096, 8192, 12288, 24576), (9216, 2560): (4096, 8192, 12288, 24576),
+        (2560, 8192): (12288,), (2560, 4096): (12288,), (4096, 2560): (12288,), (2560, 10240): (12288,),
+        (2560, 1024): (8192, 12288), (4096, 6144): (8192,), (4096, 4096): (8192,), (4096, 28672): (8192,),
+        (14336, 4096): (8192,), (4096, 24576): (8192,), (12288, 4096): (8192,), (5120, 10240): (8192,),
+        (5120, 51200): (8192,), (25600, 5120): (8192,), (28672, 8192): (8192,),
+    },
 }
-"""The kinds whose lagging receipts declare their own cells alone, the kind's route held where it was (a
-scoreboard's, else the template's) against the lagging rule (`grouped_matmul._declared`), each with why:
-an interim, each entry removed once its reason is fixed, the kind then following the rule."""
+"""The GH200's dense products re-timed at `GH200_BUILD` (`GH200_EVIDENCE`): by what the product makes and its
+matrix `[in, out]`, the rows timed, each a cell of those rows, the faster route's (the template's where it is
+no slower, as `FOUR_B_CELLS`' are): XLA's dot at every one but `GH200_TEMPLATE_WON`. Where two receipts timed
+one product, the template takes it only if it won in both. The template's walk ran behind cuBLAS's (row
+15790), these cells XLA's until it wins them back (kernel-templates.md §7). Its kinds' routes are
+`GH200_KINDS`'."""
+GH200_TEMPLATE_WON = frozenset({
+    (Made.FORWARD, (2560, 1024), 8192), (Made.FORWARD, (14336, 4096), 8192),
+    (Made.FORWARD, (25600, 5120), 8192), (Made.KERNEL_GRADIENT, (4096, 6144), 8192),
+    (Made.KERNEL_GRADIENT, (5120, 51200), 8192)})
+"""The `GH200_DENSE` products the template was no slower at than XLA's dot, each at its rows."""
+
+GH200_KINDS: dict[Made, str] = dict.fromkeys(
+    (Made.FORWARD, Made.KERNEL_GRADIENT),
+    f"{GH200_EVIDENCE}: the template behind XLA's dot at every re-timed product but its few wins")
+"""The GH200's dense kinds XLA's dot takes whole, each with why (`grouped_matmul._declared`): those the
+template runs behind at the products `GH200_DENSE` re-timed, their products it won its own cells. Its input
+gradients keep the template though it lags there too (row 15799): a projection none of whose products
+launches the template takes the binder's launch arm (`derivatives.portable_formed`), which holds more a
+layer than gemm's own reverse at a rematerialized step's peak, and with every sm90 dense kind XLA's,
+tests/step_memory.py's mamba and kpool_sparse_attention steps outgrew their bound; they join once it holds
+no more."""
 
 
 MEASURED = _measured()
@@ -634,6 +628,15 @@ MEASURED = _measured()
 prologue forms its rows: one of them is a cell of its own (`Kind.matrix` over `Kind.span`) where its winner
 is not its kind's route (`grouped_matmul.DECLARED`), its kind's otherwise (`grouped_matmul.GroupedCase.cell`);
 every other product its kind's."""
+
+
+def stale(build: Reference) -> tuple[Timing | Together, ...]:
+    """Each GPU receipt whose reference ran another build than `build` (`installed`), or recorded none: the
+    cells to re-time before a release on `build` publishes. Flagged, not dropped: each keeps routing as it
+    does until a re-timed receipt replaces it, as `grouped_matmul._declared` derives its kinds' routes from
+    these receipts and a kind left unmeasured would take the template whole."""
+    return tuple(receipt for receipt in (*timings(), *TOGETHER)
+                 if receipt.generation.startswith("sm") and receipt.reference != build)
 
 
 class PackedRows(enum.Enum):

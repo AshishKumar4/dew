@@ -211,13 +211,20 @@ class Capture:
 def read_capture(trace: Path) -> Capture:
     """`trace`'s capture (`capture_of`), its reports and timeline each read once. Where XProf's table holds
     no row of the step program its timeline names (a decision trainer's step under command buffers, row
-    15713), the step's rows are its kernel events' (`timeline_rows`)."""
+    15713), the step's rows are its kernel events' (`timeline_rows`); where it holds rows of some of the
+    ops the step's kernels ran and none of others, those others' rows are their kernel events' beside the
+    table's, kernels naming no op among them, so the split is the step's whole and what reads the table
+    whole unknown (row 15831: the table's one GEMM row read as the step's GEMMs and FP8 share whole)."""
     capture = capture_of(trace)
     rows = report_table(capture / "reports" / "hlo_stats.json")[1]
     planes = device_events(capture)[0] if any(capture.rglob("*.xplane.pb")) else None
     step = step_program(planes, rows)
-    if planes is not None and step is not None and all(str(row.get("program_id")) != step for row in rows):
-        rows = [*rows, *timeline_rows(planes, step)]
+    if planes is not None and step is not None:
+        reported = {str(row.get("hlo_op_name") or "") for row in rows if str(row.get("program_id")) == step}
+        unreported = [row for row in timeline_rows(planes, step) if row["hlo_op_name"] not in reported]
+        # A table holding the step's every named op keeps its own reading of the kernels naming none.
+        if not reported or any(row["hlo_op_name"] for row in unreported):
+            rows = [*rows, *unreported]
     return Capture(capture, rows, planes, step)
 
 

@@ -28,14 +28,14 @@ import functools
 import hashlib
 import importlib
 import math
-from collections.abc import Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import Protocol, Self
 
 import numpy as np
 from egglog import BaseExpr, DagCostModel, EGraph, get_callable_fn
 
 from dew._cache import ALGEBRA
-from dew.algebra import stored, terms
+from dew.algebra import records, stored, terms
 
 
 @dataclasses.dataclass(frozen=True)
@@ -385,15 +385,24 @@ class _Program:
 
 
 def _solved(name: str | None, width: int, cost: np.ndarray, matrix, lower: np.ndarray, upper: np.ndarray,
-            integrality: np.ndarray, bounds: tuple[np.ndarray, np.ndarray]) -> tuple[float, np.ndarray]:
+            integrality: np.ndarray, bounds: tuple[np.ndarray, np.ndarray], *,
+            read: Callable[[str, int], stored.Verdict] = stored.verdict) -> tuple[float, np.ndarray]:
     """An integer program's optimum and its `width` variables' values (`_Program._least`'s): the verdict
-    `name` where the store holds it (`stored.verdict`), else HiGHS's under the oracle's options
-    (`scipy.optimize.milp`), kept (`stored.keep_verdict`); solved and kept by no name where the verdict has
-    none (`_verdict_name`). A verdict's writer: its code names every verdict."""
+    `name` where the store holds it (`read`, the store's `stored.verdict`), else HiGHS's under the oracle's
+    options (`scipy.optimize.milp`), kept (`stored.keep_verdict`); solved and kept by no name where the
+    verdict has none (`_verdict_name`). Each solve recorded by the outcome of its one read
+    (`records.record_verdict`: held, solved, solved past a refused verdict, or unkeyable), so a session's
+    receipt tells a cold solve from a warm reuse. A verdict's writer: its code names every verdict."""
     from scipy.optimize import milp
 
-    if name is not None and (held := stored.verdict(name, width)) is not None:
-        return held
+    if name is None:
+        records.record_verdict("unkeyable")
+    else:
+        found = read(name, width)
+        if found.held is not None:
+            records.record_verdict("held")
+            return found.held
+        records.record_verdict("refused" if found.refused else "solved")
     optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality, bounds=bounds,
                    options=dict(ALGEBRA.value.oracle))
     if optimum.status == 2:

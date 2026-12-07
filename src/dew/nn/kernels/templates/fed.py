@@ -10,7 +10,7 @@ from jax.experimental import pallas as pl
 from dew.nn.kernels.templates import handoffs, mosaic, resources
 from dew.nn.kernels.templates.handoffs import Role, Schedule
 from dew.nn.kernels.templates.ring_family import RingFamily
-from dew.nn.kernels.templates.rings import Ring, drain, loaded_once, stepped_in
+from dew.nn.kernels.templates.rings import Ring, drain, loaded_once, stepped_in, unread
 
 
 @dataclasses.dataclass(frozen=True)
@@ -53,9 +53,11 @@ class Feed:
 
     def refilled(self, counter) -> None:
         """The step at ring counter `counter`, its slots given back, has them take the walk's step a ring
-        ahead where it has one: its load waits until every consumer has given them back (`Ring.load`)."""
+        ahead where it has one: its load waits until every consumer has given them back (`Ring.load`), past
+        every read of them, so its copies take no warpgroup barrier (`unread`)."""
         ahead = counter + self.first + self.stages
-        pl.when(self.loads & (ahead < self.hi))(lambda: self.load(ahead))
+        with unread():
+            pl.when(self.loads & (ahead < self.hi))(lambda: self.load(ahead))
 
     def drained(self) -> None:
         """The loading consumer's wait for the release of each slot the walk filled last (`drain`), so no
