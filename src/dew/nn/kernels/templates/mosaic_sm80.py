@@ -103,7 +103,7 @@ def _added_share(parts: list, place, start: int, interpret: bool) -> None:
         return
     total = functools.reduce(operator.add, (plgpu.load(part, layout=_added_layout(part, part.shape),
                                                        optimized=False) for part in parts))
-    plgpu.atomic_add(place.at[pl.ds(start, rows)], total, optimized=False)
+    _added_into(place.at[pl.ds(start, rows)], total)
 
 
 def _staging(block: tuple, swizzle: int | None) -> tuple:
@@ -1225,13 +1225,31 @@ def _tf32_product(ctx, acc, left, right):
     return mgpu.mma(acc, left, right)
 
 
+def _added_into(place, value: jax.Array) -> None:
+    """`value` added into `place` in global memory element-wise (`red.global`), atomically against every
+    other add into it, with none of the warpgroup barriers Mosaic GPU's auto barriers put before and after a
+    store (`unsafe_no_auto_barrier`): an add into global memory orders against no access of shared memory, so
+    they only stalled the warpgroup, two an add."""
+    plgpu.atomic_add(place, value, optimized=False, unsafe_no_auto_barrier=True)
+
+
+def _staged_for_adds(value: jax.Array, smem, interpret: bool) -> None:
+    """`value` staged into `smem` for its adds' reread (`CpAsync.added`, `added_across`) with none of the
+    warpgroup barriers Mosaic GPU's auto barriers put around a store: the adds' own meetings order the
+    staging against its reads (`mosaic.synced`, `_met`), and the access before it ended on its own barrier."""
+    if interpret:
+        smem[...] = value.astype(smem.dtype)
+    else:
+        plgpu.store(smem, value.astype(smem.dtype), optimized=False, unsafe_no_auto_barrier=True)
+
+
 def _reread_added(chunk, place, block, carry):
     """`CpAsync.added`'s `block`-th `ADDED_ROWS` rows of a staged `chunk` reread a warp's 4 whole sectors
     (`_added_layout`) and added into `place`'s, a `lax.fori_loop` body."""
     rows = pl.ds(pl.multiple_of(block * ADDED_ROWS, ADDED_ROWS), ADDED_ROWS)
     reread = plgpu.load(chunk.at[rows], layout=_added_layout(chunk, (ADDED_ROWS, chunk.shape[1])),
                         optimized=False)
-    plgpu.atomic_add(place.at[rows], reread, optimized=False)
+    _added_into(place.at[rows], reread)
     return carry
 
 
@@ -1621,11 +1639,11 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             return
         staging = smem.at[0] if smem is not None and smem.ndim == 3 else smem
         if not _stages_adds(staging, value):
-            plgpu.atomic_add(view, value, optimized=False)
+            _added_into(view, value)
             return
         for piece, place in stores.chunked(value, view, staging):
             chunk = staging.at[:, pl.ds(0, piece.shape[1])]
-            self.stage_output(piece, chunk)
+            _staged_for_adds(piece, chunk, interpret=False)
             # Every thread's fragment staged before any reads another's, and every read done before the
             # next chunk overwrites the staging.
             mosaic.synced(interpret=False)
@@ -1678,7 +1696,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             columns = pl.ds(0, piece.shape[1])
             for consumer in range(consumers):
                 own = staging.at[consumer, :, columns]
-                pl.when(wg == consumer)(functools.partial(self.stage_output, piece, own))
+                pl.when(wg == consumer)(functools.partial(_staged_for_adds, piece, own, interpret))
             meet()
             for consumer in range(consumers):
                 parts = [staging.at[other, pl.ds(consumer * share, share), columns]

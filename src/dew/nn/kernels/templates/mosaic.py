@@ -172,9 +172,10 @@ class Exchange:
     """A shared-memory block each of a program's consumers stages its share of and every consumer then
     reads whole, a step at a time (FlashAttention 3's P and dS between its two MMA warpgroups at width 256),
     at its named barriers (`Family.exchange`'s), each a rendezvous of every consumer in one instruction
-    (BAR.SYNC). A step `claim`s the block before it stages its share, past its own products: the consumers
-    meet at `read`, each arriving past its last step's reads, so every consumer's reads of the last step's
-    block are done. It then `publish`es its share, the consumers meeting at `staged`, and reads the whole."""
+    (`barrier.sync`). A step `claim`s the block before it stages its share, past its own products: the
+    consumers meet at `read`, each arriving past its last step's reads, so every consumer's reads of the
+    last step's block are done. It then `publish`es its share, the consumers meeting at `staged`, and reads
+    the whole."""
 
     staged: Any
     read: Any
