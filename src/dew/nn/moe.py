@@ -931,7 +931,8 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
             down_prologue=not isinstance(down_stack, formats.NvFp4) and not _recipe_takes_experts(down_stack),
             whole=launched_whole(paired, down_stack, group_sizes, scatter), group_sizes=group_sizes,
             gather=x.rows if isinstance(x, Gathered) else None, scatter=scatter, layer=down_layer,
-            unclamped_swiglu=activation == 'swiglu' and limit is None)
+            unclamped_swiglu=activation == 'swiglu' and limit is None,
+            scaled_rows=isinstance(x, Gathered) and x.scales is not None)
     # The selector fuses a pair alone, of a gated product with a hook (its `paired` and `hook` requirements).
     if paired is None or hook is None or not fused:
         gate_scale, up_scale, down_scale = scales or (None, None, None)

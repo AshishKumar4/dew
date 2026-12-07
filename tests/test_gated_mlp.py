@@ -605,22 +605,27 @@ def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_hand
 
 
 def test_a_grouped_mlps_declared_cell_is_its_own_geometry_alone(monkeypatch):
-    """A grouped gated expert MLP keys its own cell (`GatedCase.cell`): its device, dtype, whether its
-    launches gather the rows and scatter their output, its rows, its expert banks and its rung, its gated
-    product an unclamped SwiGLU. A receipt declaring one runs that call fused by default and no other: not
-    the call gathering where the receipt's read sorted rows, not other rows (each fused by its own cell, so
-    each is admitted and refused by its key alone), not a clamped or other gated product, not inside a rung
-    the receipt was not measured in."""
+    """A grouped gated expert MLP keys its own cell (`GatedCase.cell`): its device, dtype, the extents of the
+    tables its launches gather the rows and scatter their output by, whether its gathered rows are scaled,
+    its rows, its expert banks and its rung, its gated product an unclamped SwiGLU. A receipt declaring one
+    runs that call fused by default and no other: not the call gathering where the receipt's read sorted
+    rows, not other rows, not the same tokens routed to more experts each, not its rows scaled (each fused by
+    its own cell, so each is admitted and refused by its key alone), not a clamped or other gated product,
+    not inside a rung the receipt was not measured in."""
     from dew.nn import gated_mlp
     from dew.nn.residuals import recomputing
 
     sorted_rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+    tokens = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
     gate = jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16)
     down = jax.ShapeDtypeStruct((4, 256, 128), jnp.bfloat16)
-    table = jax.ShapeDtypeStruct((256,), jnp.int32)
+    slots = {top_k: jax.ShapeDtypeStruct((128 * top_k,), jnp.int32) for top_k in (2, 4)}
     hook = activations.gated_hook("swiglu")
-    calls = {"sorted": {}, "gathered": {"gather": table, "scatter": table},
-             "more rows": {"rows": jax.ShapeDtypeStruct((512, 128), jnp.bfloat16)}}
+    calls = {"sorted": {}, "more rows": {"rows": jax.ShapeDtypeStruct((512, 128), jnp.bfloat16)},
+             **{f"gathered, top {top_k}": {"rows": tokens, "gather": table, "scatter": table}
+                for top_k, table in slots.items()},
+             "gathered, top 2, scaled": {"rows": tokens, "gather": slots[2], "scatter": slots[2],
+                                         "scaled_rows": True}}
 
     def fused(rows=sorted_rows, **given):
         return gated_mlp.fuses_grouped(rows, (gate, down), None, hook, **{"unclamped_swiglu": True, **given})
