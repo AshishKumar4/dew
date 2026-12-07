@@ -202,9 +202,8 @@ def _levels_above(query, key, value, g, weights, *, within):
         level_read = functools.partial(_level_read, dtype=value.dtype, query_dtype=query.dtype, work=g.dtype)
         # Each level's read a region its backward forms again from the pyramid's memory and the readers'
         # operands (`jax.checkpoint`) where the rung recomputes the levels (`recomputed_levels`): kept, one
-        # call's backward holds every level's at its peak, 3.01 GB compiled for an A100 at log-linear-mamba2's
-        # 64 heads over 4,096 tokens, 1.99 GB so (2,734 MB against 1,723 run, 6.3% slower,
-        # REC-15770-loglinear-levels-a100-e1676ffa).
+        # call's backward holds every level's reads at its peak; so, a level's at a time, for the time of
+        # forming each level's reads twice.
         # CSE kept from merging the region's recompute with the forward's level read, which would keep it.
         read = (jax.checkpoint(level_read) if recomputed_levels() else level_read)(
             memory, poisoned, before, emptied, prefix_spent, halves(weights[..., level])[:, :, :, 1], facts,
