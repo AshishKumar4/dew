@@ -885,12 +885,13 @@ def test_a_launchs_backward_kernel_carries_its_launch(split):
 
     with tuning.pinned(pins):
         lowered = lowered_for(trained, operands, 'sm90')
-    launches = {call.name: call.launched for call in kernel_calls(lowered, unrun=True)
-                if call.kind == 'mosaic_gpu'}
+    calls = [(call.name, call.launched) for call in kernel_calls(lowered, unrun=True)
+             if call.kind == 'mosaic_gpu']
     kernels = {'selective_scan', 'selective_scan_backward', *(('selective_repair',) if split else ())}
-    assert set(launches) == kernels, launches
-    assert launches['selective_scan'] is not None
-    assert set(launches.values()) == {launches['selective_scan']}, launches
+    assert {name for name, _ in calls} == kernels, calls
+    (forward,) = {launched for name, launched in calls if name == 'selective_scan'}
+    assert forward is not None
+    assert all(launched == forward for _, launched in calls), calls
 
 
 def _bound(length: int):
