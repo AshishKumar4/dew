@@ -180,6 +180,11 @@ def test_a_new_commit_executes_its_dry_prepare_once_before_reusing_it(
     green = "/" + ci.green_key("3.12", name, cpu, hit["cached"])
     valid = objects[green]
     changed = json.loads(valid)
+    for field, value in (("epoch", "not-the-current-epoch"), ("exitCode", 1)):
+        stale_record = json.loads(valid)
+        (stale_record["row"] if field == "exitCode" else stale_record)[field] = value
+        objects[green] = json.dumps(stale_record).encode()
+        assert not plan()
     changed["row"]["unprepared"] = ["different from the summary"]
     objects[green] = json.dumps(changed).encode()
     assert not plan()

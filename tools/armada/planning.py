@@ -117,9 +117,8 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
                      if found is not None else None)
             if found is not None and exact is not None:
                 if ci.prepared_row(place) and not (
-                        usable_record(exact, placed=False, inline=False, epoch=found[0].get("epoch"))
-                        and exact.get("key") == found[0]["key"] and exact["row"].get("name") == place
-                        and ci.fresh(exact, name, common, reading)
+                        exact_hit(exact, name, place, common, found[0]["key"], found[0].get("epoch"), reading,
+                                  inline=False)
                         and ci.run_keys.has_prepare_baseline(python, place, each, exact["row"], token)):
                     misses[each_row].insert(0, "this commit needs its own prepare baseline")
                     continue
@@ -289,6 +288,15 @@ def reused_classes(network: bool = False) -> list[str]:
     return held if own in held else [own, *held]
 
 
+def exact_hit(record, name: str, place: str, common: str, key: str, epoch: str | None,
+              reading: "Reading | None", *, inline: bool) -> TypeGuard[dict]:
+    """The keyed green both the planner and the task are entitled to reuse, on the observed epoch."""
+    return (isinstance(record, dict) and isinstance(record.get("row"), dict)
+            and usable_record(record, placed=False, inline=inline) and record.get("key") == key
+            and record["row"].get("name") == place and record["row"].get("exitCode") == 0
+            and ci.standing(record, epoch) and ci.fresh(record, name, common, reading))
+
+
 def hit_row(python: str, place: str, record: dict, held: str, token: str,
             named: dict[str, tuple[str, str]] | None) -> dict | None:
     if ci.prepared_row(place) and not ci.run_keys.has_prepare_baseline(
@@ -322,9 +330,7 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
             current = ci.epoch(python, place, kept[0], common, token)[0]
         except ci.Unread:
             found = None
-        if (usable_record(found, placed=False, inline=inline) and found["key"] == kept[1]
-                and ci.fresh(found, name, common, reading)
-                and ci.standing(found, current)):
+        if exact_hit(found, name, place, common, kept[1], current, reading, inline=inline):
             return hit_row(python, place, found, kept[0], token, named)
         # The read-only fleet planner resolves the exact, placement-independent token it emitted.
         # A kept task may replace it only with another placement-independent hit. Untagged execution
