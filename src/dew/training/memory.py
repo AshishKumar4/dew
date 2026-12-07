@@ -43,7 +43,7 @@ from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, Remat
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
 from dew.telemetry.instrumentation import CompiledMemory, compiled_memory
-from dew.training.live_buffers import UNPLACED, LiveInterval, assignment_of
+from dew.training.live_buffers import UNPLACED, Fused, LiveInterval, assignment_of
 
 if TYPE_CHECKING:
     from dew.nn.backbones.decoder_block import RematPolicy
@@ -987,6 +987,11 @@ class Held:
     filling: bool = False
     """Whether it is one of the values its loop fills its stack through (`LiveInterval.filling`), which
     neither asks for the stack nor drops it."""
+    fused: tuple[tuple[Fused, bool], ...] = ()
+    """The checkpoint-named values the fusions reading it make from it, held by no buffer of their own
+    (`LiveInterval.fused`), each with whether a microbatch's rows scale it, by its own provenance (unknown,
+    not): what a rung saving one of those names and recomputing this buffer holds in its place
+    (`dew.training.planning.priced`, row 15547)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1070,7 +1075,10 @@ class LiveProfile:
                  any(dimension is not None and dimension & rows for dimension in interval.dims),
                  residual(interval), interval.trace, interval.start, interval.end, interval.buffer,
                  interval.storage, interval.shape, until(interval),
-                 interval.stack if interval.stack in unbuilt else None, interval.filling)
+                 interval.stack if interval.stack in unbuilt else None, interval.filling,
+                 tuple((value, value.dims is not None and any(dimension is not None and dimension & rows
+                                                              for dimension in value.dims))
+                       for value in interval.fused))
             for interval in whole))
 
     @functools.cached_property

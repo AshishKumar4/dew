@@ -61,6 +61,75 @@ def test_an_assignment_of_no_buffer_states_no_live_set():
 
 
 
+def test_a_residual_states_the_named_values_its_readers_make_inside_their_fusions():
+    """A projection's output, unnamed, whose readers make a named value from it inside their fusions
+    (`checkpoint_name`, as a short convolution XLA fuses into its projection's readers): its interval states
+    that value's name, bytes and provenance (`LiveInterval.fused`), which no buffer of its own holds, so a
+    rung saving the name and recomputing the projection is priced holding it (row 15547), whatever the
+    reading fusion's own name (a named outer fusion the walk reads as a phase's op and enters no further).
+    Compiled for a compile-only GPU, whose heap simulation states each buffer's interval: the value's rows
+    are the call's first argument's leading axis."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    placed = NamedSharding(Mesh(compile_only_gpus("sm90", 1), ("x",)), PartitionSpec())
+    rows = jax.ShapeDtypeStruct((512, 256), jnp.float32, sharding=placed)
+    weight = jax.ShapeDtypeStruct((256, 256), jnp.float32, sharding=placed)
+
+    def read(rows, weight):
+        # The named value read by one elementwise reader alone, which XLA fuses into the fusion making the
+        # output: no buffer of its own.
+        projected = rows @ weight
+        return projected + ad_checkpoint.checkpoint_name(jnp.tanh(projected) * 3.0, "conv")
+
+    with uncached():
+        compiled = jax.jit(read).lower(rows, weight).compile()
+    intervals = live_intervals(compiled)
+    assert intervals is not None
+    made = [value for interval in intervals for value in interval.fused]
+    assert any(value.name == "conv" and value.bytes == 512 * 256 * 4 and value.dims is not None
+               and (0, 0) in (value.dims[0] or ()) for value in made), [
+        (interval.instruction, interval.op_name, interval.names, interval.fused) for interval in intervals]
+
+
+def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
+    """An outer fusion, named, whose body reads its operand through a nested fusion (a view of it) and names
+    what it makes of that nested fusion's result, single or a tuple's element, before its own root: the value
+    is one the outer body keeps inside, made from the operand (`Assignment.made_within`: the walk returns out
+    of the nested body to its caller's readers of that result), and one the outer body returns is its
+    output's buffer, no such value."""
+    from live_buffers_support import instruction_ids, read
+
+    def made(outer: str) -> set[str]:
+        module = module_bytes(
+            "HloModule m, entry_computation_layout={(f32[2]{0})->f32[2]{0}}\n\n"
+            "inner {\n  p = f32[2]{0} parameter(0)\n  ROOT c = f32[2]{0} bitcast(p)\n}\n\n"
+            "paired {\n  r = f32[2]{0} parameter(0)\n  s = f32[2]{0} parameter(1)\n"
+            "  ROOT both = (f32[2]{0}, f32[2]{0}) tuple(r, s)\n}\n\n"
+            f"outer {{\n  q = f32[2]{{0}} parameter(0)\n{outer}}}\n\n"
+            "ENTRY e {\n  a = f32[2]{0} parameter(0)\n"
+            '  ROOT f = f32[2]{0} fusion(a), kind=kCustom, calls=outer, metadata={op_name="jit(f)/g"}\n}\n')
+        assignment, by_name = read(empty_assignment(), module), instruction_ids(module, "outer")
+        return {value.name for value in assignment.made_within(by_name["q"].id)}
+
+    named = 'frontend_attributes={{checkpoint_name="{}"}}'
+    # Past a nested fusion's single result.
+    assert made("  i = f32[2]{0} fusion(q), kind=kLoop, calls=inner\n"
+                f"  m = f32[2]{{0}} exponential(i), {named.format('conv')}\n"
+                "  ROOT x = f32[2]{0} negate(m)\n") == {"conv"}
+    # Past its tuple result's element the operand reaches, not another's (a constant's).
+    assert made("  z = f32[2]{0} constant({0, 0})\n"
+                "  i = (f32[2]{0}, f32[2]{0}) fusion(q, z), kind=kLoop, calls=paired\n"
+                "  first = f32[2]{0} get-tuple-element(i), index=0\n"
+                "  second = f32[2]{0} get-tuple-element(i), index=1\n"
+                f"  m = f32[2]{{0}} exponential(first), {named.format('conv')}\n"
+                f"  k = f32[2]{{0}} exponential(second), {named.format('other')}\n"
+                "  ROOT x = f32[2]{0} add(m, k)\n") == {"conv"}
+    # The outer body's own result is its output's buffer.
+    assert made("  i = f32[2]{0} fusion(q), kind=kLoop, calls=inner\n"
+                f"  ROOT m = f32[2]{{0}} exponential(i), {named.format('conv')}\n") == set()
+
 
 def layered(rows, weights):
     """A stack of layers `weights` [layers, width, width] scanned over the batch `rows` [rows, width], each

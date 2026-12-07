@@ -60,6 +60,7 @@ from dew.telemetry.profile import Profiler, active_profile
 from dew.training import keeping
 from dew.training.ahead import handed, stepping_whole
 from dew.training.distributed import batch_divisor
+from dew.training.live_buffers import Fused
 from dew.training.memory import (
     LIMIT_EXIT,
     CodeBounded,
@@ -583,14 +584,30 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, bank: int, tiled: Tile
     with the logits each head call `rung` tiles holds at once in their place (`tiled`, from the shape of
     that call's whole logits, `WHOLE_LOGITS`, over the positions they held: a step's main head and its
     next-token heads apart), plus the narrow copies' `bank` (their bytes among the step's arguments on a
-    device, in the units the shortfall reads) where `rung` drops them. None where `kept_at` reads none, or
+    device, in the units the shortfall reads) where `rung` drops them. A buffer `rung` recomputes whose
+    readers made a value its remat saves by name inside their fusions (`Held.fused`: a short convolution
+    fused into its projection's readers at the start, which a rung saving 'conv' makes a buffer of its own)
+    holds that value in its place, made at the buffer's forward's last read and held to the buffer's end, at
+    its share of a finer split where the rows scale it by its own provenance, whole otherwise (row 15547:
+    the conv such a rung keeps was read as no buffer). None where `kept_at` reads none, or
     where `rung` tiles a head whose whole logits the schedule names no buffer of under the head's scope
     (`HEAD_SCOPE`), or whose tile `tiled` does not price."""
     kept = kept_at(rung, start)
     if kept is None:
         return None
     keeps, recomputed = kept
-    added: list[Held] = []
+    said = _stated(rung)
+    # Each value once, however many recomputed buffers its maker reads: made where its forward last reads
+    # the first of them, held as long as that buffer was.
+    made: dict[tuple[int, str], tuple[Held, Fused, bool]] = {}
+    for buffer in profile.held:
+        for value, scaled in buffer.fused if recomputed(buffer) else ():
+            if said is not None and not said.drops(buffer.op_name, (value.name,)):
+                made.setdefault((buffer.trace, value.maker), (buffer, value, scaled))
+    added: list[Held] = [
+        Held(value.bytes, buffer.op_name, (value.name,), scaled=scaled, residual=False, trace=buffer.trace,
+             start=(buffer.until or buffer.start + 1) - 1, end=buffer.end, buffer=-1, storage=-1 - index)
+        for index, (buffer, value, scaled) in enumerate(made.values())]
     if start.tile is None and rung.tile is not None:
         calls = [buffer for buffer in profile.held if WHOLE_LOGITS in buffer.names]
         if tiled is None or not calls or any(HEAD_SCOPE not in call.op_name or len(call.shape) != 2

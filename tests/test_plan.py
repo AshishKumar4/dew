@@ -193,6 +193,45 @@ def test_a_search_admits_the_plan_its_walk_fitted_past_a_coarser_probe_that_miss
     assert search.compiled[-3:] == [(1, False), (4, True), (2, False)], search.compiled
 
 
+def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
+    """A start's projection, unnamed, a residual its readers made a named value from inside their fusions
+    (`Held.fused`: a short convolution XLA fused into them, no buffer of its own), priced at a rung that
+    recomputes the projection: where the rung saves that name, it holds the value from the projection's
+    last forward read to its end in its place, so its price frees the projection less the value; where it
+    saves none, the value is recomputed too (row 15547). At a finer split the value is held at its share
+    where the rows scale it by its own provenance, and whole where they do not (a batch reduction's), however
+    the projection it is made from shrinks."""
+    from dew.nn.protocols import RUNG_SCOPE
+    from dew.training.live_buffers import Fused
+    from dew.training.memory import Held, LiveProfile
+    from dew.training.planning import Rung, priced
+
+    model = lm().objective.model
+
+    def at(remat):
+        return Rung((model.clone(remat=remat),), None, fused=False, xla_defaults=False, narrow=False)
+
+    scope = f"jit(step)/jvp(step)/layers_0/{RUNG_SCOPE}"
+    def profile(scaled: bool) -> LiveProfile:
+        conv = Fused("conv", 400, "fusion.7", None)
+        projection = Held(1000, f"{scope}/in_proj", (), scaled=True, residual=True, trace=0, start=0, end=10,
+                          buffer=0, storage=0, until=2, fused=((conv, scaled),))
+        backward = Held(1500, f"jit(step)/transpose(jvp(step))/layers_0/{RUNG_SCOPE}/in_proj", (),
+                        scaled=False, residual=False, trace=0, start=5, end=8, buffer=1, storage=1)
+        return LiveProfile((projection, backward))
+
+    start, keeping = at(None), at(REMAT_POLICIES["minimal_with_conv"])
+    # The start's peak, both at once: 2500; the conv-saving rung's, the backward beside the conv kept, made at
+    # the projection's last forward read (position 1) and held to its end: 1900.
+    assert priced(keeping, start, profile(scaled=True), 0, None) == 600
+    # A rung saving no conv holds the backward alone: 1500.
+    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), 0, None) == 1000
+    # At twice the microbatches, against the start's 2500: the conv kept at its share, 200, where the rows
+    # scale it, whole where they do not.
+    assert priced(keeping, start, profile(scaled=True), 0, None, ratio=2) == 2500 - 1700
+    assert priced(keeping, start, profile(scaled=False), 0, None, ratio=2) == 2500 - 1900
+
+
 def one_device(trainer):
     """`trainer` on one device, whose row shards every split divides."""
     trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
