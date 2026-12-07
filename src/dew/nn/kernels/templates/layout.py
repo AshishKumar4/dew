@@ -12,7 +12,7 @@ import jax.extend.core as jax_core
 
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, declared_derivative, declared_tangent
+from dew.nn.derivatives import Realization, Reverse, Statement, bind, contracted, declared_tangent
 from dew.nn.kernels.templates.placements import PLACEMENTS
 from dew.nn.programs import (
     called,
@@ -208,8 +208,11 @@ def _custom(eqn, *operands, **params):
     def held_pullback(values, given):
         return tuple(scattered(_run(pullback.jaxpr, pullback.consts, [*values, *given])))
 
-    held = contracted("test_a_transposed_hooks_custom_vjp_holds_every_reverse_order")(
-        declared_derivative(KernelGlue(), holding, lambda *values: (held(*values), values), held_pullback))
+    held = bind(
+        Statement("test_a_transposed_hooks_custom_vjp_holds_every_reverse_order",
+                  law=Reverse(lambda *values: (held(*values), values), held_pullback)),
+        Realization(holding, kind=KernelGlue()),
+    )
     return held(*operands)
 
 

@@ -25,8 +25,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
 
 from dew import _facts
-from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, straight_through, with_gradients_formed
+from dew.nn.derivatives import Realization, Statement, bind, straight_through, with_gradients_formed
 from dew.nn.float_bits import binade_of
 from dew.nn.kernels import generation, selection, tuning
 from dew.nn.kernels.templates.attention import (
@@ -621,9 +620,9 @@ def _route(config: _Config) -> Callable:
             return reference(nq, nk, nv, spans, widened_hooks, scale=scale, rounded_to=rounded_to,
                              out_dtype=config.out_dtype)
 
-    return contracted("test_a_fused_attention_kernel_holds_every_order")(
-        generation.linear_tangent(forward, backward_rule, portable, kind=KernelGlue(), primal=primal,
-                                  live_cotangents=True, nested=False))
+    return bind(Statement("test_a_fused_attention_kernel_holds_every_order", meaning=portable),
+                Realization(primal, launch=True, forward=forward, pulled=backward_rule, primal=primal,
+                            nested=False))
 
 
 def _attend(config: _Config, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,

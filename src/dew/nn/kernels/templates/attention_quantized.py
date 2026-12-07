@@ -20,7 +20,7 @@ import jax.numpy as jnp
 from dew._cache import unintercepted
 from dew._facts import traced_fact
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, declared_derivative, with_gradients_formed
+from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_gradients_formed
 from dew.nn.kernels.templates import attention_route
 from dew.nn.kernels.templates.attention import Hooks, KeySpans, Kind, dense, score_modded
 from dew.nn.kernels.templates.hooks import FieldHook, Hook, Side
@@ -191,8 +191,11 @@ def _attend_backward(saved: tuple, dout: jax.Array) -> tuple:
     return unintercepted(pulled)(saved, dout)
 
 
-_attend = contracted("test_a_quantized_attention_holds_its_reverse_orders")(
-    declared_derivative(KernelGlue(), _attending, _attend_forward, _attend_backward))
+_attend = bind(
+    Statement("test_a_quantized_attention_holds_its_reverse_orders",
+              law=Reverse(_attend_forward, _attend_backward)),
+    Realization(_attending, kind=KernelGlue()),
+)
 """The template's forward over the codes (`_attending`), Qwix's straight-through backward
 (`_straight_through`)."""
 
