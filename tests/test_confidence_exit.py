@@ -74,9 +74,9 @@ ARMS = {
     "joint": (SegmentLayout.joint_row(max_len=1536), CausalTransformer,
               lambda: JointSchemaHead(32, width=32, routing_layers=1, layers=1, heads=2, feedforward=64)),
     "driven": (PACKED, _Damped, lambda: LabelReadout(32, LABELS.ids(TOKENIZER, 3))),
-    "context": (SegmentLayout.joint_row(max_len=512, segments=(Text("STATE:\n"), State(),
-                                                              Schema(stream="context"), Text("\n"))),
-                functools.partial(CausalTransformer, cross_attention=CrossAttention((0, 1), 512)),
+    "context": (SegmentLayout.joint_row(max_len=1536, segments=(Text("STATE:\n"), State(),
+                                                               Schema(stream="context"), Text("\n"))),
+                functools.partial(CausalTransformer, cross_attention=CrossAttention((0, 1), 1536)),
                 lambda: JointSchemaHead(32, width=32, routing_layers=1, layers=1, heads=2, feedforward=64)),
 }
 """A request's every question in one row, each read under its labels at its own cue; a joint schema head,
