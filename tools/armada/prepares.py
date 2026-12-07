@@ -522,7 +522,7 @@ def entries(ci, python: str, timings: dict, target: float, cache: str, stamped: 
                for index, held in enumerate(ci.kept_tasks(python, found, target), start=1)]
     return broken + entries + [
         {"name": f"{python}-prepare-{index}", "python": python, "tests": TOKEN + name, "split": group,
-         "rows": [ci.row(python, name, group)], **stamped,
+         "rows": [ci.row(python, name, group)], **stamped, "cache": "off",
          "weight": costs[name, group]}
         for index, (name, group) in enumerate(rows_, start=1) if (name, group) not in found]
 

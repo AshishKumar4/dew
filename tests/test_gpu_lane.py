@@ -129,6 +129,59 @@ FLOWS_FILE = (
 """A GPU tier file of `flows` parametrized GPU flows and one CPU test, each saying it ran."""
 
 
+def test_a_new_commit_executes_its_dry_prepare_once_before_reusing_it(
+        ci, tmp_path, monkeypatch, cache_worker):
+    from armada_support import commit
+
+    url, objects, _ = cache_worker
+    cached(monkeypatch, url)
+    monkeypatch.setenv("DEW_REQUIRED_OUTBOX_STORE", url)
+    monkeypatch.setenv(ci.READ_TOKEN, "token")
+    interpreter(tmp_path, "3.12")
+    dry_checkout(tmp_path)
+    file = "tests/test_gpu_flows_x.py"
+    (tmp_path / file).write_text(FLOWS_FILE.format(flows=1))
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({file + "::test_flow[0]": [0.1, None, 0]}))
+    (tmp_path / "notes.txt").write_text("one\n")
+    old = commit(tmp_path, "first checkout")
+    monkeypatch.setenv("DEW_MAINLINE", old)
+    cpu, group = ci.run_keys.device_class(), "@prepare-sm90"
+    monkeypatch.setattr(ci, "pinned_classes", lambda: [cpu])
+    name = ci.row("3.12", file, group)
+    log, out = tmp_path / "prepared.log", tmp_path / "verdict.json"
+
+    def run():
+        log.unlink(missing_ok=True)
+        assert ci.dry_prepared("3.12", ["prepare:" + file], group, out, 600, "on") == 0
+        [row] = json.loads(out.read_bytes())["rows"]
+        return row
+
+    def plan():
+        return ci.reusable("3.12", [(file, group)], ci.prepare_shared("3.12"), {})
+
+    first = run()
+    assert log.exists() and "cached" not in first
+    baseline = {k: first[k] for k in ("unprepared", "unprepared_cells") if k in first}
+    objects["/" + ci.baseline_key(old, "3.12", name, cpu)] = json.dumps(baseline).encode()
+    assert plan() and run().get("cached") and not log.exists()
+    (tmp_path / "notes.txt").write_text("two\n")
+    new = commit(tmp_path, "changed checkout")
+    ci.run_keys.head_commit.cache_clear()
+    assert not plan()
+    second = run()
+    assert log.exists() and "cached" not in second
+    assert second["prepare_publication"]["key"] == ci.baseline_key(new, "3.12", name, cpu)
+    objects["/" + second["prepare_publication"]["key"]] = json.dumps(baseline).encode()
+    hit = run()
+    assert plan() and hit.get("cached") and "prepare_publication" not in hit and not log.exists()
+    # A baseline removed after planning does not turn the retained row into a new baseline.
+    key = "/" + second["prepare_publication"]["key"]
+    del objects[key]
+    assert "cached" not in run() and log.exists()
+    objects[key] = b"malformed baseline"
+    assert not plan() and "cached" not in run() and log.exists()
+
+
 def test_a_dry_prepares_groups_are_its_tests_by_count_in_its_task_and_its_key(
         ci, tmp_path, monkeypatch, cache_worker):
     """A dry prepare's groups (`1/3@prepare-sm90`) are its file's tests cut by their count (prepares.py's

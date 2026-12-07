@@ -395,9 +395,24 @@ def baseline_target(python: str, place: str, held: str = "__worker__") -> str:
     return baseline_key(commit, python, place, held)
 
 
+def has_prepare_baseline(python: str, place: str, held: str, row: dict, token: str) -> bool:
+    """A reused prepare can consume this commit's own baseline; it cannot establish one."""
+    commit = head_commit()
+    if commit is None:  # no commit baseline is required outside a checkout
+        return True
+    if not isinstance(row.get("unprepared"), list):
+        return False
+    try:
+        baseline = recorded(baseline_key(commit, python, place, held), token)
+    except ValueError:  # a malformed baseline establishes no cells
+        return False
+    return (isinstance(baseline, dict) and baseline.get("unprepared") == row["unprepared"]
+            and baseline.get("unprepared_cells") == row.get("unprepared_cells"))
+
+
 def baselined(python: str, place: str, held: str, ran: dict, *, green: str | None = None) -> bool:
     """Attach the publication request to the actual result row; its cells already travel in the durable outbox."""
-    if not due(ran) or head_commit() is None:
+    if not due(ran) or head_commit() is None or "cached" in ran:
         return True
     owned = os.environ.get("DEW_REQUIRED_OUTBOX_STORE")
     if not owned or owned != os.environ.get("DEW_XLA_CACHE_URL"):
