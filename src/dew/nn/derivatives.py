@@ -331,7 +331,7 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     return contracted("test_a_portable_formed_rule_holds_every_order")(linear_tangent(
         forward, reverse, meaning, kind=kind, live_cotangents=True,
         zero_cotangents=realization.zero_cotangents, primal=realization.primal, nested=realization.nested,
-        unread=realization.unread))
+        unread=realization.unread, live_forward=realization.live_forward, traced=realization.traced))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -392,11 +392,13 @@ class Realization:
     values from (`forward(*operands)` its value and them; its value saving nothing otherwise) and
     `zero_cotangents` (its own pullback's alone: the wide pullback's outputs no cotangent reaches are zeros
     at every order, `linear_tangent`'s nested derivative taking no structural selection of them), and its
-    `unread` operands (positions no derivative reads), `nested` levels and `primal` value, all as
-    `generation.linear_tangent` takes them; without `launch`, a meaning's own first-order reverse beside
-    its value, `pulled` and `forward` as a launch's (a stated reverse: an inverse's transpose, a spread's
-    compensated sum), its forward mode and every order above the first the meaning's, its span its
-    realization's kind (`Protected` where None), no launch's barriers;
+    `unread` operands (positions no derivative reads), `nested` levels, `primal` value, `live_forward`
+    (its forward told the live leaves, `forward(*operands, live=live)`: a leaf no derivative reaches runs its
+    kernel statically) and `traced` orders (past the first, its forward and pullback differentiated as
+    written), all as `generation.linear_tangent` takes them; without `launch`, a meaning's own first-order
+    reverse beside its value, `pulled` and `forward` as a launch's (a stated reverse: an inverse's
+    transpose, a spread's compensated sum), its forward mode and every order above the first the meaning's,
+    its span its realization's kind (`Protected` where None), no launch's barriers;
     `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
     (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
     values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`);
@@ -416,14 +418,17 @@ class Realization:
     spread, `precision.biased`)."""
     unread: tuple[int, ...] = ()
     nested: bool = True
+    live_forward: bool = False
+    traced: bool = False
     primal: Callable | None = None
     pulled: Callable | None = None
     forward: Callable | None = None
     zero_cotangents: bool = False
 
     def __post_init__(self):
-        if not self.launch and (self.unread or not self.nested or self.primal):
-            raise ValueError("a launch's policy (unread, nested, primal) is a launch's")
+        policy = (self.unread, not self.nested, self.primal, self.live_forward, self.traced)
+        if not self.launch and any(policy):
+            raise ValueError("a launch's policy (unread, nested, primal, live_forward, traced) is a launch's")
         if self.pulled is None and (self.forward is not None or self.zero_cotangents):
             raise ValueError("a reverse's saved values and dropped outputs are its own pullback's (pulled)")
 

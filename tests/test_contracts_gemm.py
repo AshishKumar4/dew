@@ -1446,6 +1446,37 @@ def test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place(
         Realization(lambda x, w: x * w, launch=True, forward=forward)
 
 
+def test_a_launchs_forward_is_told_the_leaves_a_derivative_reaches():
+    """A launch bound with `Realization.live_forward` (its levels not nested, as `linear_tangent` takes
+    it): its forward is told the leaves a derivative reaches (`live`), a weight the gradient holds still
+    absent, its gradient its pullback's; a launch's policy on a realization that is no launch is refused."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    told = []
+
+    def forward(x, w, *, live):
+        told.append(tuple(live))
+        return x * w, ()
+
+    def pulled(saved, operands, cotangent, live):
+        del saved
+        x, w = operands
+        (arrived,) = jax.tree.leaves(cotangent)
+        found = {0: arrived * w, 1: (arrived * x).sum()}
+        return tuple(found[index] for index in live)
+
+    statement = Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=lambda x, w: x * w)
+    launched = bind(statement, Realization(lambda x, w: x * w, launch=True, pulled=pulled, forward=forward,
+                                           nested=False, live_forward=True))
+    x, w = jnp.arange(1.0, 4.0), jnp.asarray(2.0)
+    np.testing.assert_array_equal(np.asarray(jax.grad(lambda x: launched(x, w).sum())(x)),
+                                  np.full(3, 2.0, np.float32))
+    assert told and told[-1] == (0,), told
+    for policy in ({"live_forward": True}, {"traced": True}):
+        with pytest.raises(ValueError):
+            Realization(lambda x, w: x * w, **policy)
+
+
 @pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])
 def test_a_launchs_gathered_routes_sum_their_cotangents_wide(jitted):
     """A launch bound by its meaning (`derivatives.portable_formed`) whose meaning reads one bf16 token's row
