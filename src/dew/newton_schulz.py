@@ -83,9 +83,9 @@ def spread_on(placement) -> Iterator[None]:
     `dew.training.transaction.Transaction.placed`): where the replicas of a replica axis (`REPLICA_AXES`)
     sit on hosts apart (`crosses_granules`) and no update lies over that axis, so every replica holds each
     alike, each replica iterates every update alike, spread over its other axes, and no matrix crosses the
-    slow network; else every set spreads as without it. A two-host 9B's update would send each device about
-    half its replicas' matrices over the hosts' network, against the products a device's spread computes
-    twice (row 15427); within a host the exchange is the cheaper. None places nothing, as no block does."""
+    slow network; else every set spreads as without it. A spread across hosts sends each device a share of
+    its replicas' matrices over the hosts' network, against the products a device's spread computes twice
+    (row 15427); within a host the exchange is the cheaper. None places nothing, as no block does."""
     from dew.distributed.placement import crosses_granules
 
     shardings = [sharding for sharding in jax.tree.leaves(placement)
@@ -244,10 +244,9 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
     and where they sit on hosts apart (`spread_on`) is iterated whole by each replica, spread over its other
     axes: no matrix moves across the hosts, whose replicas compute it alike, where the spread exchanged each
     device's share across them (an all-gather within each fsdp group and an all-to-all and permutes between
-    the replicas, 4.8 MB a device of a 1.8 MB update over data 2 x fsdp 4, against 1.2 MB over fsdp 8;
-    row 15427). Over a two-host pool's data 2 x fsdp 8, stacks joined and padded
-    across the replicas were replicated on every device of both hosts (XLA's involuntary full
-    rematerialization of a 9B's [28, 512, 4096], 235 MB a device, 2026-12-02), and a narrow iteration's
+    the replicas, more bytes a device than a spread within one fsdp group of all the devices; row 15427).
+    Across hosts, stacks joined and padded across the replicas were replicated on every device of both
+    hosts (XLA's involuntary full rematerialization of a joined stack), and a narrow iteration's
     polynomial, mapped over the batch (`symmetric_polynomial`), gathered each step's Gram products across them
     (tests/test_muon_spread.py). The stacks of one shape are joined `group` at a time (`spread_stacks`), a
     join of two or more where the run `stated` no group noted for a plan's release (`joining`)."""

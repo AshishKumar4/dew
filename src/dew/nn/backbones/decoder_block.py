@@ -606,8 +606,8 @@ def recomputed_inside(remat: RematPolicy | None) -> tuple[str, ...]:
     rung that names its recompute (`RematPolicy.recompute`) those, no remat none; a rung recomputing the
     block, besides it, on the heaviest rung, which keeps nothing (`full`), an in-context memory's chunks
     (`memory_chunk`), whose scan's backward would otherwise stack them all inside the block's recompute, a
-    layer's at a time (row 6577: 320 GiB of a Titans step at 4 x 2048); a lighter rung keeps them, each step
-    that fits as fast as it ran, so the ladder recomputes them last."""
+    layer's at a time (row 6577); a lighter rung keeps them, each step that fits as fast as it ran, so the
+    ladder recomputes them last."""
     if remat is None:
         return ()
     if remat.recompute:
@@ -652,32 +652,27 @@ DECODER_REMAT: tuple[RematPolicy | None, ...] = (
     REMAT_POLICIES['minimal_with_scan_and_conv'], REMAT_POLICIES['minimal_with_conv'],
     REMAT_POLICIES['minimal'], REMAT_POLICIES['save_dot_except_mlpwi'], REMAT_POLICIES['full'])
 """What a decoder recomputes in its backward pass when its step does not fit,
-weakest first; each rung is slower and holds less (docs/performance.md). On
-Qwen 3.5-0.8B at 8 x 3072 on an A100, 'minimal' cost 14.7% a token over none
-and kept 13.5 GiB of temporaries, 'save_dot_except_mlp' 18.4% and 6.4 GiB,
-none 59 GiB; 'all_but_recurrence_memory' recomputes a delta rule's memory,
-as fla's backward always does, and log-linear attention's level reads a level
-at a time (on an A100 one call's peak 2,734 MB against 1,723, 6.3% slower,
-REC-15770-loglinear-levels-a100-e1676ffa), the one recurrence rung, so a
-model with either takes it where its step does not fit unrecomputed;
+weakest first; each rung is slower and holds less (docs/performance.md).
+'all_but_recurrence_memory' recomputes a delta rule's memory, as fla's
+backward always does, and log-linear attention's level reads a level at a
+time (a call's peak a level's reads, for each level's formed twice), the one
+recurrence rung, so a model with either takes it where its step does not fit
+unrecomputed;
 'minimal_with_delta_proj_scan_and_conv' keeps
 a gated delta net's projections' outputs beside the next rung's saves, so a
 step that fits with them recomputes no GEMM of those layers, where the next
 rung recomputes every delta-net layer's projections in the backward;
 'minimal_with_scan_and_conv' keeps a
 recurrence's scan output and its short conv output beside 'minimal''s, so a
-step that does not fit recomputes the rest of a layer before its scan (on an
-A100 an 8-layer Mamba-2 decoder's bf16 step over 16,384 tokens took 145.6 ms
-there and 149.4 ms at 'minimal_with_conv', for 1.1 GB more at its peak,
-docs/performance.md); 'minimal_with_conv' keeps the conv alone.
+step that does not fit recomputes the rest of a layer before its scan, faster
+than 'minimal_with_conv' for a little more held (docs/performance.md);
+'minimal_with_conv' keeps the conv alone.
 'save_dot_except_mlpwi' keeps attention's residuals and the MLP's down
 projection's output, a [tokens, width] value, and recomputes its gate and up
 projections, two [tokens, width] x [width, hidden] dots, whose [tokens,
 hidden] outputs are the MLP's largest: it holds what 'save_dot_except_mlp'
-holds (Qwen3.5-4B's step on two compile-only H100s, 14,251,110,400 B of
-temporaries at either, 6,523,069,184 B under 'minimal'), whose down
-projection's dot it does not recompute, so the ladder climbs to it in that
-one's place. A decoder
+holds, whose down projection's dot it does not recompute, so the ladder
+climbs to it in that one's place. A decoder
 without a recurrence skips both, as it would compile 'minimal''s step. A
 decoder's own remat is where it starts, and it moves up one rung at a time
 (`CausalTransformer.recompute_more`),
@@ -1519,8 +1514,8 @@ class DecoderBlock(nn.Module):
         if isinstance(state, _Plain) and self.wiring.ngpt is not None:
             alpha = self.attn_alpha if site == "attention" else self.mlp_alpha
             # The stepped residual is a fusion boundary. Every later sublayer reads it, and without one
-            # XLA's GPU priority fusion clones each earlier sublayer's normalization into every later one:
-            # 556 of a 72-layer Dory prefill's 664 s compile on an A100 (ledger 635).
+            # XLA's GPU priority fusion clones each earlier sublayer's normalization into every later one, so
+            # a deep stack's compile grows with its layers squared (ledger 635).
             stepped_x = jax.lax.optimization_barrier(stepped(state.x, output, alpha, self.wiring.ngpt.step))
             return state._replace(x=constrain(stepped_x, RESIDUAL))
         if isinstance(state, _Plain) and self.wiring.residual_norms:

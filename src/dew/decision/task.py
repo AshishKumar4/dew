@@ -199,7 +199,7 @@ class ConfidenceExit:
     its tokens running no later pass; every other row answers at the loop's last pass
     (`DecisionModel.row_stop`, `sure_rows`). A row is a laid-out row, one document of its window: rows packed
     into one window stop apart, and the window leaves the batch a later pass computes over once all of them
-    have (`dew.nn.backbones.looping.compacted`). One pass, then the unsure rows again at every pass, answers
+    have (`loop_stopping.compacted`). One pass, then the unsure rows again at every pass, answers
     alike, each pass run once, but for a row at the threshold's boundary: a row stops only where a stated
     rounding bound proves its served probabilities clear the threshold (`sure_rows`), so a row whose served
     top lies within float32's rounding of the threshold runs its full passes, never answering early where
@@ -1203,17 +1203,26 @@ class Decide(SavedRunTask, InItsForm):
             raise ValueError("a request's images go in a layout of one row")
         return rows[0], media
 
-    def _seen_pass(self, rows: Sequence[tuple[Encoded, Images]], variables: Variables | None = None, *,
+    def _seen_pass(self, rows: Sequence[tuple[Encoded, Images]], variables: Variables | None = None,
+                   counted: "PassTokens | None" = None, *,
                    confidence_exit: ConfidenceExit | None = None) -> list[RowScores]:
         """Each row's scores (`RowScores`) from one pass over rows that hold images, alike as
-        `Images.joined` takes them (`seen_together`), under `confidence_exit` where given."""
+        `Images.joined` takes them (`seen_together`), under `confidence_exit` where given. A server's pass
+        counts its tokens in `counted` (`PassTokens`), at the shape it collates (a row a window, as long as
+        its longest row), and the windows each later pass of a stopping loop ran, as a text pass does."""
         assert self.processor is not None, "a row of images was laid out with the processor"
         encoded = [row for row, _ in rows]
         inputs = DecisionInputs.collate(encoded, self.specials.pad, context_length=self.context_length,
                                         attention=self.layout.attention)
         held = self.variables if variables is None else variables
-        scores, exits, _ = self._forward(held, inputs, media=Images.joined(self.processor, rows),
-                                         confidence_exit=confidence_exit)
+        scores, exits, widths = self._forward(held, inputs, media=Images.joined(self.processor, rows),
+                                              confidence_exit=confidence_exit)
+        if counted is not None:
+            shape = PassShape(length=inputs.tokens.shape[1], rows=len(encoded),
+                              questions=inputs.questions.shape[-1], options=inputs.options.shape[-1])
+            counted.add(shape, len(encoded), encoded)
+            if widths is not None:
+                counted.looped(shape, np.asarray(widths))
         scores, exits = np.asarray(scores), None if exits is None else np.asarray(exits)
         return [RowScores(scores[index, :len(row.questions)],
                           None if exits is None else exits[index, :len(row.questions)])
@@ -1844,8 +1853,7 @@ def _confident_logits(model: DecisionModel, variables: Variables, inputs: Decisi
     def sure(logits: jax.Array) -> jax.Array:
         rows = confidence_exit.sure_rows(logits, inputs, temperatures)
         return rows if repeats is None else rows | repeats[:, None]
-    stop = model.row_stop(variables, inputs, sure, after=confidence_exit.after)
-    return model.stopped_logits(variables, inputs, stop, media=media)
+    return model.stopped_logits(variables, inputs, sure, after=confidence_exit.after, media=media)
 
 
 class _Passes(NamedTuple):
@@ -1864,23 +1872,27 @@ class PassTokens:
     `metrics` reads the share of each shape's tokens, and of every pass's, its rows held, as a run reads
     its own (`train/real_token_share`, row 2772)."""
 
-    shapes: dict[PassShape, _Passes] = field(default_factory=dict)
-    widths: dict[PassShape, collections.Counter[int]] = field(default_factory=dict)
+    shapes: dict[tuple[int, int], _Passes] = field(default_factory=dict)
+    """Each shape's passes by what names it, its windows and their length (`rows`, `length`): an image pass's
+    question and option slots are its own collation's (`Decide._seen_pass`), which no metric names."""
+    widths: dict[tuple[int, int], collections.Counter[int]] = field(default_factory=dict)
     """Each shape's later passes of a stopping loop by the windows each ran (`looped`): 0 where every row had
     stopped, the shape's padded windows where it compacted none."""
 
     def add(self, shape: PassShape, windows: int, rows: Sequence[Encoded]) -> None:
         """Count a pass at `shape` over `rows`, computed in `windows` windows."""
-        held = self.shapes.get(shape, _Passes())
-        self.shapes[shape] = _Passes(held.passes + 1, held.windows + windows,
+        named = shape.rows, shape.length
+        held = self.shapes.get(named, _Passes())
+        self.shapes[named] = _Passes(held.passes + 1, held.windows + windows,
                                      held.real + sum(len(row.tokens) for row in rows))
 
     def looped(self, shape: PassShape, widths: np.ndarray) -> None:
         """Count a pass at `shape` whose loop stopped its rows (`ConfidenceExit`), each later pass by the
         windows it ran (`DecisionModel.stopped_logits`)."""
-        counted = collections.Counter(self.widths.get(shape, {}))
+        named = shape.rows, shape.length
+        counted = collections.Counter(self.widths.get(named, {}))
         counted.update(int(width) for width in widths)
-        self.widths[shape] = counted
+        self.widths[named] = counted
 
     def metrics(self) -> dict[str, float]:
         """`served/real_token_share`, of every pass's tokens the share its rows held, and each shape's
@@ -1888,16 +1900,16 @@ class PassTokens:
         later passes by the windows each ran (`loop_width/<windows>`); none before a pass. Read from another
         thread than the engine's that adds passes, it reads one moment's shapes (a copy taken at once)."""
         shapes, widths = dict(self.shapes), dict(self.widths)
-        computed = {shape: held.windows * shape.length for shape, held in shapes.items()}
+        computed = {(rows, length): held.windows * length for (rows, length), held in shapes.items()}
         if not sum(computed.values()):
             return {}
         shares = {}
-        for shape, held in shapes.items():
-            named = f"served/passes/{shape.rows}x{shape.length}"
-            shares.update({f"{named}/real_token_share": held.real / computed[shape],
+        for (rows, length), held in shapes.items():
+            named = f"served/passes/{rows}x{length}"
+            shares.update({f"{named}/real_token_share": held.real / computed[rows, length],
                            f"{named}/passes": float(held.passes)})
             shares.update({f"{named}/loop_width/{width}": float(count)
-                           for width, count in sorted(widths.get(shape, {}).items())})
+                           for width, count in sorted(widths.get((rows, length), {}).items())})
         return {"served/real_token_share": sum(held.real for held in shapes.values())
                 / sum(computed.values()), **shares}
 
@@ -1988,7 +2000,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
             return self.decide._pass([row.encoded for row in rows], variables, counted=self.passes,
                                      confidence_exit=self.confidence_exit)
         return self.decide._seen_pass([(row.encoded, row.media) for row in rows if row.media is not None],
-                                      variables, confidence_exit=self.confidence_exit)
+                                      variables, counted=self.passes, confidence_exit=self.confidence_exit)
 
     def compile(self, variables: Variables) -> tuple[PassShape, ...]:
         # The text passes' programs (`Decide.pass_shapes`); a pass of images compiles on its first.

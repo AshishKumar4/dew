@@ -451,12 +451,17 @@ def test_a_reused_twin_computes_bit_for_bit_what_a_fresh_one_does_whatever_ran_i
 
 
 def test_a_reused_process_is_held_by_one_use_and_kept_only_for_what_it_was_started_under(monkeypatch):
-    """A process `dew._isolated.reused` keeps is held by one use at a time: a use while another holds it
-    takes a process of its own, the one given back first kept, the other ended; a later use takes the kept
-    one again. It is kept for what a process starts under: a use under another thread count
-    (`OMP_NUM_THREADS`, one of the variables a twin reads) starts a process of its own, one under another of
-    a test's cache directories, which no twin reads, takes the kept one."""
+    """A process `dew._isolated.reused` keeps is held by one use at a time, one kept idle: a use while
+    another holds it takes a process of its own, the one given back first kept, the other ended; a later use
+    takes the kept one again. It is kept for what a process starts under: a use under another of a test's
+    cache directories, which no twin reads, takes the kept one; one under another thread count
+    (`OMP_NUM_THREADS`, one of the variables a twin reads) starts a process of its own and ends the kept one,
+    as a use under the first count again ends that one (row 15805: every launch's process was kept idle
+    until the interpreter exited). A kept process that died while idle (killed, or crashed) is reaped and
+    replaced by the next use, under what it was started under or another, which its closed pipe fails
+    none of."""
     import os
+    import signal
 
     from dew._isolated import reused
     from dew.interop.verify import _TWIN_READS
@@ -468,15 +473,43 @@ def test_a_reused_process_is_held_by_one_use_and_kept_only_for_what_it_was_start
         with reused("tier2-twin-held", os.getpid, _TWIN_READS) as process:
             return process.call(os.getpid)
 
+    def ended(pid: int) -> bool:
+        # Whether the process of id `pid` has exited and been reaped (`Isolated.__exit__` waits on it).
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    def died(pid: int) -> None:
+        # The kept process of id `pid` killed, and waited for until it has exited, left unreaped.
+        os.kill(pid, signal.SIGKILL)
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
     with (reused("tier2-twin-held", os.getpid, _TWIN_READS) as first,
           reused("tier2-twin-held", os.getpid, _TWIN_READS) as second):
-        inner = second.call(os.getpid)
-        assert inner != first.call(os.getpid)
+        inner, outer = second.call(os.getpid), first.call(os.getpid)
+        assert inner != outer
+    assert ended(outer) and not ended(inner)
     assert borrowed() == inner
     assert borrowed(DEW_DATA_CACHE="elsewhere") == inner
-    # A thread count other than the one this process holds.
-    threads = "3" if os.environ.get("OMP_NUM_THREADS") == "2" else "2"
-    assert borrowed(OMP_NUM_THREADS=threads) != inner
+    # A thread count other than the one this process holds, then that one again.
+    held = os.environ.get("OMP_NUM_THREADS")
+    threads = "3" if held == "2" else "2"
+    changed = borrowed(OMP_NUM_THREADS=threads)
+    assert changed != inner and ended(inner)
+    if held is None:
+        monkeypatch.delenv("OMP_NUM_THREADS")
+    else:
+        monkeypatch.setenv("OMP_NUM_THREADS", held)
+    again = borrowed()
+    assert again not in (inner, changed) and ended(changed)
+    # The kept process dead, then a use under what it was started under, then one under another count.
+    died(again)
+    fresh = borrowed()
+    assert fresh != again and ended(again)
+    died(fresh)
+    assert borrowed(OMP_NUM_THREADS=threads) != fresh and ended(fresh)
 
 
 def test_a_verification_of_remote_code_is_recorded_under_its_commit(tmp_path):

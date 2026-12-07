@@ -20,6 +20,7 @@ from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.mosaic import (
     Family,
     Product,
+    Turns,
     ahead_streams,
     commits,
     kernel,
@@ -292,8 +293,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         if union is not None:
             staging = [union, *staging[1:]]
         barriers = [exchange_barriers(consumers)] if moving else []
-        # Ping-pong's turns on the tensor cores (`persistent.consumed`'s `turns`).
-        turns = [self.meeting(consumers)] if pingpong else []
+        # Ping-pong's turns on the tensor cores (`persistent.consumed`'s `turns`), named on a GPU.
+        turns = [self.turn_barriers(consumers, named=not interpret)] if pingpong else []
 
         def loading(masked):
             visit = (functools.partial(loads_rewritten, rings, masked, prepared)
@@ -341,8 +342,9 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                                        in_flight=in_flight, unrolled=unrolled,
                                        once=self._tile_once(held, scheduled.once, done, index))
 
+            paired = None if turns is None else Turns(self, turns, index, named=not interpret)
             ended, turned = persistent.consumed(self, tiles, schedule, issue, finish, store, index, walking,
-                                                axis=axis, turns=turns)
+                                                axis=axis, turns=paired)
             self._ended(rings, ended, index, held=held, turned=turned)
             plgpu.wait_smem_to_gmem(0, wait_read_only=True)
 

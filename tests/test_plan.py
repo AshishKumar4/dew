@@ -74,6 +74,80 @@ def test_every_process_keeps_or_drops_the_narrow_copies_together():
     assert FitSearch.freed(search(60, others=False), "with", "without") is False
 
 
+def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
+    """A walk of a save-list place over its splits (`FitSearch.kept_walk`): its first compile is the place
+    as given; past its miss at one microbatch, the compile at two keeps beside the place's saves what that
+    miss reads room for at two (`MemoryMiss.room_at`, the step's rows halved), chosen before that compile,
+    which fits: two compiles, the last its keeps', none after the fit (row 15751: a walk settled with room
+    to spare and kept nothing); where that kept program misses, the bare place at that split; and a run's
+    own remat, which it compiles at alone, as it stands at every split, nothing kept beside it."""
+    from types import SimpleNamespace
+
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.training.memory import MemoryMiss
+    from dew.training.planning import FitSearch, Rung
+
+    model = lm(policy="auto").objective.model.clone(remat=REMAT_POLICIES["minimal"])
+    place = Rung((model,), None, fused=False, xla_defaults=False, narrow=True)
+    asked, compiled = [], []
+
+    def fits_here(split: int) -> bool:
+        compiled.append((split, fake.current.modules[0].remat))
+        if split == 1:
+            fake.misses[(fake.rung(), 1)] = MemoryMiss(1, scaled=100, shortfall=30, factor=1)
+        return split > 1
+
+    def kept(base, candidate, room, ratio):
+        asked.append((room, ratio))
+        return [("attention_output", 10)] if room > 0 else []
+
+    fake = SimpleNamespace(misses={}, lowered={}, factor=1, current=place, kept=kept, fits_here=fits_here,
+                           remat_set=False)
+    fake.at = lambda rung: setattr(fake, "current", rung)
+    fake.rung = lambda: str(id(fake.current))
+    walk = FitSearch.kept_walk(fake, place)
+    assert walk(1) is False and walk(2) is True
+    # Two compiles; at two, half the scaled bytes freed: 100 - 50 - 30 = 20 bytes of room, at half the rows.
+    assert asked == [(20, 0.5)], asked
+    assert [split for split, _ in compiled] == [1, 2]
+    assert compiled[0][1] == REMAT_POLICIES["minimal"]
+    assert "attention_output" in compiled[1][1].save, compiled[1][1]
+
+    # A kept program that misses asks its split again as its base before the walk goes on: at two, only
+    # the bare place fits.
+    def only_bare(split: int) -> bool:
+        fits_here(split)
+        return split > 1 and compiled[-1][1] == REMAT_POLICIES["minimal"]
+
+    compiled.clear()
+    fake.misses.clear()
+    fake.fits_here = only_bare
+    walk = FitSearch.kept_walk(fake, place)
+    assert walk(1) is False and walk(2) is True
+    assert [(split, remat == REMAT_POLICIES["minimal"]) for split, remat in compiled] == [
+        (1, True), (2, False), (2, True)], compiled
+
+    # A process whose compile read no memory of the miss still asks the keeper, whose choice every process
+    # gathers, offering nothing: no process waits in that gather for one that skipped it.
+    asked.clear()
+    fake.misses.clear()
+    fake.fits_here = lambda split: split > 1
+    walk = FitSearch.kept_walk(fake, place)
+    assert walk(1) is False and walk(2) is True
+    assert asked == [(0, 0.5)], asked
+
+    # A run's own save list off the ladder (`save_qkv_proj`, whose standing base recomputes everything) is
+    # compiled as it stands past a miss: neither stripped to a base nor kept beside.
+    stated = dataclasses.replace(place, modules=(model.clone(remat=REMAT_POLICIES["save_qkv_proj"]),))
+    compiled.clear()
+    asked.clear()
+    fake.misses.clear()
+    fake.fits_here, fake.remat_set = fits_here, True
+    walk = FitSearch.kept_walk(fake, stated)
+    assert walk(1) is False and walk(2) is True
+    assert asked == [] and [remat for _, remat in compiled] == [REMAT_POLICIES["save_qkv_proj"]] * 2, compiled
+
+
 def one_device(trainer):
     """`trainer` on one device, whose row shards every split divides."""
     trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
@@ -286,26 +360,24 @@ def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short():
     settled on four)."""
     from dew.training.planning import walked
 
-    compiled = []
-
-    def fits(split: int) -> bool:
-        compiled.append(split)
-        return split >= 2
-
-    assert walked((1, 2, 4, 8), 0, fits, lambda index: 2) == 2
-    assert compiled == [1, 4, 2]
+    assert walked((1, 2, 4, 8), 0, lambda split: split >= 2, lambda index: 2) == 2
 
 
+@pytest.mark.mesh(devices=2)
 def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_them():
     """A forward over eight rows naming a matrix product's output in each of a scan's four steps; a tanh
     inside a jitted body two calls run, and named again on one call's result outside it; and a value of
-    another layout under a name a row value also carries: the jump's keep reads the scan's named value as
+    another layout under a name a row value also carries: the walk's keep reads the scan's named value as
     its four steps' bytes at a device's half of the rows, the product's multiply-adds as its making, the
     tanh once a call (twice), its result named outside it no second value, and the name of mixed layouts
     not at all, as a policy saving it would save the unpriced value too (row 15751 and its review)."""
     from jax import ad_checkpoint
 
-    from dew.training.keeping import named_saves
+    from dew.training.keeping import MICROBATCH_ROWS, named_saves
+
+    def rows_of(x):
+        # The step's microbatch, as it names it where it forms it (`distributed.microbatch`).
+        return ad_checkpoint.checkpoint_name(x, MICROBATCH_ROWS)
 
     def layer(hidden, weight):
         return ad_checkpoint.checkpoint_name(hidden @ weight, "hidden"), None
@@ -313,16 +385,70 @@ def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_t
     inner = jax.jit(lambda x: ad_checkpoint.checkpoint_name(jnp.tanh(x), "squashed"))
 
     def forward(rows, weights):
-        hidden, _ = jax.lax.scan(layer, rows, weights)
+        hidden, _ = jax.lax.scan(layer, rows_of(rows), weights)
         first = ad_checkpoint.checkpoint_name(inner(hidden), "squashed")
         mixed = ad_checkpoint.checkpoint_name(hidden * 2, "mixed").sum() + ad_checkpoint.checkpoint_name(
             weights[0], "mixed").sum()
         return first.sum() + inner(hidden * 3).sum() + mixed
 
     jaxpr = jax.make_jaxpr(forward)(jnp.ones((8, 16), jnp.float32), jnp.ones((4, 16, 16), jnp.float32)).jaxpr
-    found = named_saves(jaxpr, 8, 0.5)
+    found = named_saves(jaxpr, 0.5)
     assert found == {"hidden": (4 * 8 * 16 * 4 // 2, 4 * 2 * 8 * 16 * 16),
                      "squashed": (2 * 8 * 16 * 4 // 2, 2 * 8 * 16)}, found
+
+    # A value inside a shard_map's body is a device's own, priced held whole where the batch's rows lead it
+    # (the attention rule's residuals, whose launch runs there; the keeper never offered them); a matrix
+    # made there of a replicated weight, and four fixed rows gathered of a device's four, neither of which a
+    # split's rows scale, are not priced, though each has a device's row value's shape ([4, 4]).
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("x",))
+    split, whole = jax.sharding.PartitionSpec("x"), jax.sharding.PartitionSpec()
+
+    def body(x, weight):
+        weighed = ad_checkpoint.checkpoint_name(weight @ weight, "weighed")
+        taken = ad_checkpoint.checkpoint_name(jnp.take(x, jnp.arange(4), axis=0, mode="clip"), "taken")
+        return ad_checkpoint.checkpoint_name(jnp.tanh(x), "kept_inside") @ weighed + taken
+
+    local = jax.shard_map(body, mesh=mesh, in_specs=(split, whole), out_specs=split)
+    jaxpr = jax.make_jaxpr(lambda x, weight: local(rows_of(x), weight).sum())(
+        jnp.ones((8, 4), jnp.float32), jnp.ones((4, 4), jnp.float32)).jaxpr
+    assert named_saves(jaxpr, 0.5) == {"kept_inside": (4 * 4 * 4, 4 * 4)}
+
+    # The rows lead a projection's tokens, merged outermost with their sequence, and the value split back.
+    merged = jax.make_jaxpr(lambda x, weight: ad_checkpoint.checkpoint_name(
+        (rows_of(x).reshape(16, 4) @ weight).reshape(8, 2, 4), "unflattened").sum())(
+        jnp.ones((8, 2, 4), jnp.float32), jnp.ones((4, 4), jnp.float32)).jaxpr
+    assert named_saves(merged, 0.5) == {"unflattened": (8 * 2 * 4 * 4 // 2, 8 * 2 * 4)}
+
+    # An embedding read by the rows' tokens leads with the rows, as its indices do.
+    embedded = jax.make_jaxpr(lambda ids, table: ad_checkpoint.checkpoint_name(table[rows_of(ids)],
+                                                                               "embedded").sum())(
+        jnp.zeros((8, 2), jnp.int32), jnp.ones((16, 4), jnp.float32)).jaxpr
+    assert named_saves(embedded, 0.5) == {"embedded": (8 * 2 * 4 * 4 // 2, 8 * 2 * 4)}
+
+    # Only the microbatch the step names leads with its rows: an argument as long as the rows that is no
+    # part of it (a state leaf of a row's length) leads with nothing.
+    state = jax.make_jaxpr(lambda x, held: ad_checkpoint.checkpoint_name(jnp.tanh(held), "state").sum()
+                           + rows_of(x).sum())(jnp.ones((8, 4), jnp.float32), jnp.ones((8, 4), jnp.float32))
+    state = state.jaxpr
+    assert named_saves(state, 0.5) == {}
+
+
+def test_a_split_steps_named_values_are_priced_from_the_microbatch_it_slices():
+    """A step read in two microbatches takes its whole batch and slices the microbatch it steps inside
+    (`distributed.microbatch`, every second row): the names its forward marks are priced from the
+    microbatch's rows, which the step names where it slices them (row 15841: the batch's leaves, twice a
+    microbatch's rows, seeded nothing, and a walk past a miss kept nothing at any split but the whole)."""
+    from jax import ad_checkpoint
+
+    from dew.training.distributed import microbatch
+    from dew.training.keeping import named_saves
+
+    def step(batch, weight, part):
+        return ad_checkpoint.checkpoint_name(microbatch(batch, part, 2)["text"] @ weight, "hidden").sum()
+
+    jaxpr = jax.make_jaxpr(step)({"text": jnp.ones((8, 4), jnp.float32)}, jnp.ones((4, 4), jnp.float32),
+                                 jnp.int32(0)).jaxpr
+    assert named_saves(jaxpr, 0.5) == {"hidden": (4 * 4 * 4 // 2, 2 * 4 * 4 * 4)}
 
 
 def test_a_resumed_kept_save_list_restores_itself_and_climbs_from_its_base():

@@ -1032,10 +1032,8 @@ class _LoopChange:
         if theta_passes is not None:
             start = dataclasses.replace(start, variables=_theta_rows(start.variables, theta_passes))
         # The changed decoder under its wrappers applied anew, an adapter reading the decoder its loop now
-        # runs, and bound again to it, as the current route does (`DecoderRunConfig.looped`; row 15795).
-        wrapped = rewrapped(start.model, changed)
-        looped = start.with_model(wrapped, key=key)
-        return looped if start.adapter is None else looped.bound(wrapped, looped.variables)
+        # runs and bound again to it (`Pretrained.with_model`), as the current route does (row 15795).
+        return start.with_model(rewrapped(start.model, changed), key=key)
 
 
 def _earlier_loop(fields: Mapping[str, JSON]) -> dict[str, JSON]:

@@ -304,13 +304,15 @@ class CompiledTruths:
             # A host callback is lowered by the backend its program runs on, a GPU's absent from a prepare
             # (row 11497: "Unknown backend: 'gpu' requested"): its run compiles the site on its GPU.
             at_run = CALLS_THE_HOST
+        served_whole = not host and (self.target is not None or jax.default_backend() != "cpu")
+        cache_scope = contextlib.nullcontext if served_whole else uncached
         if at_run is not None:
             # Its memory read offline, but a host-calling site's, which no lowering here can read
             # (`compiled_memory`).
             memory = {}
             if not calls_the_host:
                 try:
-                    with uncached():
+                    with cache_scope():
                         read = self._compiled(programs, compiled, host, memory_only=True)
                 except Unlowerable:
                     # A program refused as it lowers (`attention.unlowered_launch`): the site undone, so
@@ -323,10 +325,11 @@ class CompiledTruths:
             (site / SITE).write_text(json.dumps({"stamp": self.stamp, "label": label, "memory": memory,
                                                  "arms": arms, "host": host, "at_run": at_run}))
             return
-        # Compiled here, never loaded from JAX's persistent cache, whose executables serialize without their
-        # kernels (`dew.training.ahead.keeping`).
+        # On a CPU, compile with JAX's persistent cache off: an XLA:CPU executable loaded from that cache
+        # serializes without its kernels (`dew.training.ahead.keeping`). GPU and compile-only GPU executables
+        # served from the persistent cache serialize whole.
         try:
-            with uncached():
+            with cache_scope():
                 built = self._compiled(programs, compiled, host)
         except (compiling.CompiledOnDevice, Unlowerable):
             # The site undone, its label free for the compile its caller retries (the site's arms at run,

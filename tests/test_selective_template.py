@@ -61,11 +61,12 @@ INTERPRETED = interprets()
 a GPU tier part's prepare states it as the node's GPU runs it (`generation_support.interprets`)."""
 
 
-SHAPES = {"interpreted": (1, 70, 256, 16), "planned": (1, 512, 128, 16),
+SHAPES = {"interpreted": (1, 70, 256, 16), "planned": (1, 512, 128, 4),
           "falcon-mamba-7b": (2, 2048, 8192, 16)}
 """Each case's rows, tokens, channels and states: a ragged chunk over two channel blocks, a channel block of
-512 tokens whose backward blocks the tuner's token counts set apart (`PLANNED_VARIANTS`), and Falcon Mamba
-7B's widths."""
+512 tokens whose backward blocks the tuner's token counts set apart (`PLANNED_VARIANTS`) at four states, the
+fewest whose rows the forward's bulk copies take whole (a variant's tiles set which thread and block take a
+token, never a state), and Falcon Mamba 7B's widths."""
 
 
 ATOMIC = "the selective scan's B and C gradients sum by atomic adds (4448)"
@@ -1145,6 +1146,11 @@ def _routed_selective(*operands, affine: bool = False):
         return recurrence_chunk.selective_scan(*operands, None, portable=portable)
 
 
+_routed_gradients = jax.jit(lambda *args: with_gradients(_routed_selective)(*args[:-1], args[-1]))
+"""`_routed_selective` and every operand's gradient under the cotangent passed last: one compiled program
+for the calls of one shape and dtype a process makes, which differ in their operands' values alone."""
+
+
 def the_channel_walks_backward_holds_fp32s_range() -> None:
     """The channel walk's backward through the public route (`recurrence_chunk.selective_scan`, the template
     chosen, its derived training plan) finite and exact where the reference's gradients are, at bf16
@@ -1576,9 +1582,7 @@ def test_a_deep_single_token_decay_keeps_held_state_finite():
     length = x.shape[1]
     # The deep decay at the first token alone.
     dt_one = jnp.zeros_like(x).at[:, 0, :].set(1.0)
-    (y_one, final_one), *grads_one = jax.jit(
-        lambda *args: with_gradients(_routed_selective)(*args[:-1], args[-1])
-    )(x, dt_one, a_one, b, c, d, h0, cotangents)
+    (y_one, final_one), *grads_one = _routed_gradients(x, dt_one, a_one, b, c, d, h0, cotangents)
     expected_deep = np.float64(np.float32(2.0 ** 120)) * np.exp(np.float64(-128.0))
     rows, channels = x.shape[0], x.shape[-1]
     assert np.all(np.isfinite(np.asarray(y_one))) and np.all(np.asarray(y_one) != 0)
@@ -1599,9 +1603,7 @@ def test_a_deep_decay_over_many_tokens_keeps_held_state_finite():
     `2^120` (`blocked_forward`, row 7878): its last output, final state and last-token `dC` finite and
     non-zero."""
     operands, cotangents = _deep_held_state()
-    (y, final), *grads = jax.jit(
-        lambda *args: with_gradients(_routed_selective)(*args[:-1], args[-1])
-    )(*operands, cotangents)
+    (y, final), *grads = _routed_gradients(*operands, cotangents)
     assert np.all(np.isfinite(np.asarray(y))) and np.all(np.asarray(y[:, -1, :]) != 0)
     assert np.all(np.isfinite(np.asarray(final))) and np.all(np.asarray(final[:, :, 0]) != 0)
     assert np.isfinite(float(np.asarray(grads[4])[0, -1, 0])) and float(np.asarray(grads[4])[0, -1, 0]) > 0.0

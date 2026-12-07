@@ -45,10 +45,15 @@ check 2."""
 logger = logging.getLogger(__name__)
 
 
-def _logged(label: str, stage: int, verdict: str, narrow_leaves: list[str], ynn: str | None = None,
-            exact: bool | None = None, look: int | None = None,
+def stages_log() -> str | None:
+    """The stages log's path (STAGES_LOG), read once a judgement, None where no log takes its lines."""
+    return os.environ.get(STAGES_LOG)
+
+
+def _logged(path: str | None, label: str, stage: int, verdict: str, narrow_leaves: list[str],
+            ynn: str | None = None, exact: bool | None = None, look: int | None = None,
             looks: list[tuple[int, list[Finding]]] = ()) -> None:
-    path = os.environ.get(STAGES_LOG)
+    """A judgement's line in the stages log at `path` (`stages_log`), none where None."""
     if path:
         # Each look judged and what it left undecided (`staged_site`'s `looked`): a site's ratio and bound
         # look by look, which says why it stopped where it did.
@@ -107,16 +112,20 @@ def _verdicts(drawn_for, verdict: Verdict, narrow_leaves: list[str], mode: Calla
     draws a judge's pool holds, every rule but the ratio's read over them all; `at`, the looks in place of
     the site's (`_passes_alone`)."""
     overs, unresolveds = [], []
-    looked: list[tuple[int, list[list[Finding]]]] = []
+    # Each look's findings and each reference's exactness are the stages log's alone, read once: kept and
+    # computed only where it takes them (`staged_site`'s `looked`).
+    path = stages_log()
+    looked: list[tuple[int, list[list[Finding]]]] | None = [] if path else None
     found, look, draws = staged_site([drawn_for(index) for index in range(len(verdict.labels))],
                                      verdict.seeds, verdict.labels, verdict.powers,
                                      deferring=verdict.defers_to is not None, evaluated=evaluated, at=at,
                                      looked=looked)
     stage = 2 if look > verdict.seeds else 1
     for index, (named, (over, unresolved)) in enumerate(zip(verdict.labels, found, strict=True)):
-        exact = None if verdict.library and not index else _exact(draws[index].theirs)
-        _logged(named, stage, _verdict(over, unresolved), narrow_leaves, mode(), exact, look,
-                [(at, findings[index]) for at, findings in looked])
+        if looked is not None:
+            exact = None if verdict.library and not index else _exact(draws[index].theirs)
+            _logged(path, named, stage, _verdict(over, unresolved), narrow_leaves, mode(), exact, look,
+                    [(at, findings[index]) for at, findings in looked])
         overs += over
         unresolveds += unresolved
     if overs:

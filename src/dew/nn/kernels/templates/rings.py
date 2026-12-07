@@ -868,19 +868,26 @@ class Slots:
     def previous(self, name: str):
         """Stream `name`'s slot of the step before this one, where the walk defers that step's product of it
         to this one's start (`Family.walk`'s `deferred`, FlashAttention 3's PV under the next step's
-        softmax): still held, its load awaited by that step; given back by this step's `done`. At the walk's
-        first step (not `preceded`), the step's own slot, its load awaited here: a product of it from the
-        caller's initial weights (zeros) adds nothing, and issues under no guard, which ptxas would serialize
-        every wgmma of the kernel for (C7514)."""
+        softmax): still held, its load awaited by that step; given back by this step's `done`, which awaits
+        the step's own load, so a step's product of the step before waits for no load. At the walk's first
+        step (not `preceded`), the step's own slot, its load awaited here: a product of it from the caller's
+        initial weights (zeros) adds nothing, and issues under no guard, which ptxas would serialize every
+        wgmma of the kernel for (C7514)."""
         if name not in self._deferred:
             raise ValueError(f"{name} is not a stream the walk defers its products of")
         stages = min(ring.stages for ring in self._rings.values())
         if self.preceded is True:
             # A drain's: its own turn past the walk's last step, which no load fills.
             return self._rings[name].slot(self._turn.back(1, stages))
-        own = self[name]
         if self.preceded is False:
-            return own
+            return self[name]
+
+        # The walk's first step alone awaits its own load here, which it reads; a later step awaits its own
+        # in `done`, past its products, so no step waits for a load between them.
+        def first() -> None:
+            self[name]
+
+        pl.when(jnp.logical_not(self.preceded))(first)
         before = self._turn.back(1, stages).slot
         return self._rings[name].smem.at[opaque(jnp.where(self.preceded, before, self._turn.slot))]
 

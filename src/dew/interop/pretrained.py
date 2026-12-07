@@ -10,7 +10,6 @@ that write every tensor back, so `Pretrained.save` restores what it read.
 
 from __future__ import annotations
 
-import copy
 import functools
 import json
 import os
@@ -70,13 +69,16 @@ from dew.interop.release import load_settings, with_rounding
 from dew.interop.routes import (
     DecoderRoute,
     DiffusionGemmaRoute,
+    RoutedSource,
     SourceRoute,
     TorchRoute,
     VerifiedRoute,
     WrapperRoute,
     lazy_route,
     media_wrapper,
-    source_route,
+    native_config,
+    routed_source,
+    unread_overrides,
 )
 from dew.interop.safetensors_io import MAX_SHARD_SIZE, LazyTensors, tensor_specs
 from dew.interop.saved_sources import (
@@ -276,6 +278,9 @@ class Pretrained(decoders.ReleaseRecord):
     read from its files builds them from its generation config, which an export writes as the
     representation its format's readers read (ledger 3007). An export writes it beside its config and a
     load reads it back (`dew.interop.release`, ledger 4314)."""
+    released: Mapping[str, object] | None = None
+    """The release's own config where `config` is a view of it (a wrapper's language model loaded alone:
+    `RoutedSource`), whose lineage the source records (`lineage`); None where `config` is the release's."""
     names_tokenizer: ClassVar[bool] = True
     """Whether generation_config.json may record the tokenizer's name.
 
@@ -476,14 +481,12 @@ class Pretrained(decoders.ReleaseRecord):
         return bundle.bound(model, variables)
 
     def bound(self, model: nn.Module, variables: Variables) -> Self:
-        """This bundle carrying the LoRA `model`'s record binds over `variables`, as
-        `Adapter.from_run` rebuilds it, so `export` and `save` merge its factors into
-        their kernels and `adapter.save` writes them alone; the bundle itself where
-        `model` carries none."""
-        from dew.lora import Adapter, recorded_adapter
-        from dew.registry import ModelConfig
+        """This bundle carrying the LoRA `model`'s class was made in binds over `variables`, as
+        `Adapter.from_run` rebuilds it, so `export` and `save` merge its factors into their kernels and
+        `adapter.save` writes them alone; the bundle itself where it carries none (`installed_adapter`)."""
+        from dew.lora import Adapter, installed_adapter
 
-        record = recorded_adapter(ModelConfig.from_model(model).wrappers)
+        record = installed_adapter(model)
         return self if record is None else replace(self, adapter=Adapter.recorded(model, variables, record))
 
     @classmethod
@@ -564,7 +567,7 @@ class Pretrained(decoders.ReleaseRecord):
         (DeepSeek V3's, GLM's and Qwen3.5's `mtp` blocks): None the ones the checkpoint holds, 0
         none, `n` the first `n`; a DSpark drafter, whose stages draft as one, is kept whole or at 0
         not at all. The load reads the source as a checkpoint of those
-        alone (`_kept_depths`): the others are neither built nor their tensors read, and it saves as
+        alone (`routes._kept_depths`): the others are neither built nor their tensors read, and it saves as
         that checkpoint. A source that holds fewer keeps what it holds; one with none holds none.
 
         Without `weights`, the variables are their shapes and dtypes alone
@@ -680,11 +683,11 @@ class Pretrained(decoders.ReleaseRecord):
         return replace(self, model=adapter.model, variables=adapter.variables, adapter=adapter)
 
     def with_model(self, model: nn.Module, *, key: int | jax.Array) -> Self:
-        """This source with `model` in its model's place, every parameter `model` declares that the source
-        holds none of drawn under `key` (`extension_drawn`) and named fresh (`fresh`), as a fresh model's
-        would be but a mixer input site's own norm, its layer's (`site_norms_started`). The source is read
-        and given back as training reads it, the model's own tree (`projections.unpacked`: a loaded task's
-        packed serving layout split back). One declaring none of a parameter it holds is refused."""
+        """This source with `model` in its model's place and its adapter, where `model` carries one, bound to
+        it (`bound`): the one boundary a model changed under its wrappers crosses (`dew.lora.rewrapped`). A
+        parameter it declares that the source holds none of is drawn under `key`, named fresh (`fresh`), but
+        a mixer input site's norm, its layer's (`site_norms_started`); the source is read as training reads
+        it (`projections.unpacked`). One reading none of a parameter the source holds is refused."""
         from dew.batch import merge, thaw
         from dew.nn.cross_pass import MERGE_PREFIX
         from dew.nn.projections import unpacked
@@ -714,13 +717,14 @@ class Pretrained(decoders.ReleaseRecord):
             raise ValueError(f"this {type(model).__name__} declares {reshaped[:6]}, drawn fresh beside the "
                              "loaded weights, at shapes other than the source holds: draw it without them")
         if not named - held:
-            return replace(self, model=model, variables=variables)
+            return replace(self, model=model, variables=variables).bound(model, variables)
         shaped = any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables))
         drawn_fresh = extension_drawn(model, lambda path: tuple(path) in named - held, key, shaped=shaped)
         added = site_norms_started(drawn_fresh, variables)
         drawn = {parameter_name(path) for path, _ in jax.tree_util.tree_leaves_with_path(added["params"])}
-        return replace(self, model=model, variables=merge(variables, added),
-                       fresh=tuple(sorted({*self.fresh, *drawn})))
+        kept = merge(variables, added)
+        return replace(self, model=model, variables=kept, fresh=tuple(sorted({*self.fresh, *drawn}))).bound(
+            model, kept)
 
     def with_cross_attention(self, cross: CrossBlocks, *, key: int | jax.Array,
                              frozen: bool = True) -> Self:
@@ -1340,7 +1344,7 @@ def load_diffusion_source(checkpoint: str, *, dtype: str = "bfloat16", param_dty
     and policy of the task its run built (`pipeline_of_run`), which a `DiffusionObjective` trains as it
     trains a pipeline. A step or EMA choice beside a pipeline is refused, as it selects nothing.
     """
-    _unread_overrides(modeling_overrides, "a diffusion pipeline")
+    unread_overrides(modeling_overrides, "a diffusion pipeline")
     _unpacked(packed_weights, "a diffusion pipeline")
     if dex is not None:
         raise TypeError("a diffusion pipeline takes no differential extension")
@@ -1654,7 +1658,7 @@ def _loaded_kind(reference: sources.SourceReference, directory: Path, composite:
     elif fallback is not None:
         from dew.interop import torchax_fallback
 
-        _unread_overrides(overrides, "the transformers forward")
+        unread_overrides(overrides, "the transformers forward")
         _unpacked(packed_weights, "the transformers forward")
         loaded = torchax_fallback.load(reference, directory, dtype=dtype, param_dtype=param_dtype,
                                        max_seq_len=max_seq_len,
@@ -1665,7 +1669,7 @@ def _loaded_kind(reference: sources.SourceReference, directory: Path, composite:
                                   dtype=dtype, param_dtype=param_dtype,
                                   streaming=streaming, weights=weights)
         if loaded is not None:
-            _unread_overrides(overrides, "a diffusion pipeline")
+            unread_overrides(overrides, "a diffusion pipeline")
             _unpacked(packed_weights, "a diffusion pipeline")
     else:
         loaded = None
@@ -1681,29 +1685,6 @@ def _loaded_kind(reference: sources.SourceReference, directory: Path, composite:
                                    pinned=reference, text_only=text_only, prediction_depths=prediction_depths,
                                    packed_weights=packed_weights)
     return loaded, False
-
-
-def with_overrides(config: Mapping[str, object],
-                   overrides: Mapping[str, object] | None) -> Mapping[str, object]:
-    """`config` with `overrides`, a `modeling_overrides` record, over the source's own: each attention
-    kind it names takes its mode, the others keep the source's. The decoder translation reads and
-    checks the result (`decoder_parts.modeling_overrides`), and a composite's description what it
-    derives from it (`SourceKind.describe`)."""
-    if overrides is None:
-        return config
-    own = _records.record(config.get("modeling_overrides", {}), "modeling_overrides")
-    given = _records.record(overrides, "modeling_overrides")
-    merged = {**own, **given}
-    if "attention" in own and "attention" in given:
-        merged["attention"] = {**_records.record(own["attention"], "modeling_overrides.attention"),
-                               **_records.record(given["attention"], "modeling_overrides.attention")}
-    return {**config, "modeling_overrides": merged}
-
-
-def _unread_overrides(overrides: Mapping[str, object] | None, route: str) -> None:
-    """Refuse `overrides` on a route whose model no override reaches, rather than load without them."""
-    if overrides is not None:
-        raise ValueError(f"modeling_overrides reach a model Dew translates; {route} reads none")
 
 
 def _unpacked(packed_weights: bool, route: str) -> None:
@@ -2082,8 +2063,8 @@ def _load_composite_source(source: sources.SourceReference, root: Path,
     if component is not None:
         pinned = source.component(component.config_folder)
         remote = None if code is None else pinned.directory(code)
-        routed = _routed(_native_config(component.config, overrides), remote=remote, pinned=pinned,
-                         text_only=False, overrides=overrides, prediction_depths=prediction_depths)
+        routed = routed_source(native_config(component.config, overrides), remote=remote, pinned=pinned,
+                               text_only=False, overrides=overrides, prediction_depths=prediction_depths)
         forwarded = isinstance(routed.route, TorchRoute)
         reads_shared = not forwarded or bool(head_source.weight_file is None and component.tensor_prefix)
         config_root = root
@@ -2109,7 +2090,7 @@ def _load_composite_source(source: sources.SourceReference, root: Path,
             remote=remote, routed=routed, prediction_depths=prediction_depths, config_root=config_root,
             packed_weights=packed_weights)
     else:
-        _unread_overrides(overrides, "a release without a native backbone")
+        unread_overrides(overrides, "a release without a native backbone")
         _unpacked(packed_weights, "a release without a native backbone")
     missing = False
     if head_source.weight_file is None:
@@ -2160,64 +2141,6 @@ def _load_composite_source(source: sources.SourceReference, root: Path,
                           record_fields(head, type(head)), revision=source.revision)
     return description.bundle(backbone, head, placed(variables, axes=head_source.axes(head, backbone)),
                               directory, description.tokenizer_folder, **description.fields)
-
-
-def _native_config(config: Mapping[str, object],
-                   overrides: Mapping[str, object] | None) -> Mapping[str, object]:
-    """The config a native load builds from a source's own: a mamba_ssm one's normalized to transformers'
-    Mamba-2 fields, with the load's `overrides` over it (`with_overrides`)."""
-    if mamba2.is_mamba_ssm(config):
-        config = mamba2.config_from_mamba_ssm(config)
-    return with_overrides(config, overrides)
-
-
-class _Routed(NamedTuple):
-    """A native source's config, its route and its wrapper fields where a wrapper's language model is
-    taken alone (`_routed`)."""
-
-    config: Mapping[str, object]
-    route: SourceRoute
-    language: decoder_parts.WrapperFields | None
-
-
-def _routed(config: Mapping[str, object], *, remote: Path | None, pinned: sources.SourceReference | None,
-            text_only: bool, overrides: Mapping[str, object] | None,
-            prediction_depths: int | None = None,
-            inventory: Callable[[], Collection[str] | None] = lambda: None) -> _Routed:
-    """A native source's config, its route and, where `text_only` takes a wrapper's language model
-    alone, that model's wrapper fields, decided before any weight downloads, on the config alone: a
-    format the codec cannot read, a family's refusal, an unregistered decoder checked against
-    transformers (tiers 2 and 3). The language model reads as its text family's checkpoint
-    (`decoders.decoder_config`); a route that reads no `overrides` refuses them. `remote` and
-    `pinned` are `source_route`'s. Where `prediction_depths` is given, the config is the checkpoint's
-    of that many depths (`_kept_depths`), which the load reads and saves. `inventory` gives the
-    checkpoint's tensor names from their headers, which a quantized wrapper's selection patterns are
-    resolved over (`decoders.language_model_quantization`), None where none can be read so early."""
-    if prediction_depths is not None:
-        config = _kept_depths(config, prediction_depths)
-    route = source_route(config, remote=remote, pinned=pinned)
-    language = route.wrapper if text_only and isinstance(route, WrapperRoute) else None
-    if language is not None and decoders.bundles(config):
-        # A bundle its own family reads whole: its family's decoder, as its text checkpoint states it
-        # (`bundle_text_config`), over the source's own tensors, the towers' retained by name and written
-        # back with the config that names them (Kimi K2.5's under `language_model.`, MiMo-V2.6's at the
-        # root).
-        route = DecoderRoute(decoders.translate_config(decoders.bundle_text_config(config)))
-        language = None
-    elif language is not None:
-        # The language model's config as its decoder reads it (`decoders.decoder_config`), a quantized
-        # wrapper's module selection renamed with its tensors.
-        config = decoders.decoder_config(config, inventory)
-        route = source_route(config, remote=remote, pinned=pinned)
-    elif isinstance(route, WrapperRoute):
-        # Before any weight downloads, as the routing of the wrapper's names would (`_wrapper_sources`).
-        decoders.refuse_unported(route.wrapper)
-    elif text_only and isinstance(route, DiffusionGemmaRoute):
-        raise ValueError(decoders.WHOLE_DECODER)
-    if isinstance(route, TorchRoute | DiffusionGemmaRoute):
-        _unread_overrides(overrides, "the transformers forward" if isinstance(route, TorchRoute)
-                          else "a diffusion Gemma's text tower")
-    return _Routed(config, route, language)
 
 
 class _Translated(NamedTuple):
@@ -2331,36 +2254,6 @@ def native_backbone(directory: str | Path, *, param_dtype: str) -> tuple[Mapping
     return component.config, translated.built.variables
 
 
-def _scopes(config: dict) -> list[dict]:
-    """The scopes a decoder's fields are stated in: `config`'s top, then its `text_config` if any."""
-    text = config.get("text_config")
-    return [config, *([text] if isinstance(text, dict) else [])]
-
-
-def _kept_depths(config: Mapping[str, object], kept: int) -> dict:
-    """`config` as the config of a checkpoint holding its first `kept` prediction depths alone: each of
-    its scopes (its top, its `text_config`) as its family keeps them (`DecoderFamily.kept_depths`: its
-    own count fields at most `kept`, a DSpark drafter whole or not at all), a wrapper's text by the type
-    the wrapper declares for it (`typed_part`), else by the wrapper's family; a scope no
-    decoder family reads holds no depths a load builds. A load reads, builds and saves the source this
-    config states (`Pretrained.load(prediction_depths=)`)."""
-    written = copy.deepcopy(dict(config))
-    families = decoders.families()
-
-    def family_of(scope: Mapping[str, object]):
-        model_type = scope.get("model_type")
-        return families.get(model_type) if isinstance(model_type, str) else None
-
-    top = family_of(written)
-    for scope in _scopes(written):
-        # A wrapper's text config typed as the wrapper declares it where it names no type (`typed_part`).
-        typed = scope if scope is written else decoders.typed_part(written, scope, "text")
-        family = family_of(typed) or top
-        if family is not None:
-            scope.update(family.kept_depths(scope, kept))
-    return written
-
-
 def _kept_tensors(tensors: Mapping[str, unread.Stored], config: Mapping[str, object], route: SourceRoute,
                   kept: int) -> Mapping[str, unread.Stored]:
     """`tensors` without those of the prediction depths past the first `kept`, none read: the depth of
@@ -2390,14 +2283,14 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
                         tensors: Mapping[str, unread.Stored] | None = None,
                         overrides: Mapping[str, object] | None = None,
                         remote: Path | None = None, pinned: sources.SourceReference | None = None,
-                        routed: _Routed | None = None,
+                        routed: RoutedSource | None = None,
                         text_only: bool = False, prediction_depths: int | None = None,
                         config_root: Path | None = None, packed_weights: bool = False
                         ) -> tuple[Pretrained, bool]:
     """Decode native source weights and bind their processors and export layout, and whether the
     bundle is a wrapper's language model taken alone (`text_only`). `remote` is the source's own code
     where the load runs it, and `pinned` where it was fetched (`source_route`). `routed` is the route a
-    caller decided for this config already (`_routed`), a composite's for its backbone before reading
+    caller decided for this config already (`routed_source`), a composite's for its backbone before reading
     its weights, which the load takes rather than route the config, and verify its code, again.
     `config_root` is the snapshot the source's config was read from, which pins its own code
     (`_kept_code`): a composite's, before its weights resolve; `root` where None.
@@ -2420,7 +2313,7 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
         config = component.config
         directory = configured.directory(root)
     mamba_ssm = mamba2.is_mamba_ssm(config)
-    config = _native_config(config, overrides)
+    config = native_config(config, overrides)
     # A bundle's folders' configs beside its own, which its media read (`DecoderFamily.wrapper_folders`).
     config = _with_folders(config, configured, root)
     family = config.get("model_type")
@@ -2431,9 +2324,9 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
             held = listed if listed is not None else sources.stored_tensors(source, root)
             return None if held is None else held.keys()
 
-        routed = _routed(config, remote=remote, pinned=pinned, text_only=text_only, overrides=overrides,
-                         prediction_depths=prediction_depths, inventory=inventory)
-    config, route, language = routed
+        routed = routed_source(config, remote=remote, pinned=pinned, text_only=text_only,
+                               overrides=overrides, prediction_depths=prediction_depths, inventory=inventory)
+    config, route, language, released = routed
     if isinstance(route, TorchRoute):
         from dew.interop import torchax_fallback
 
@@ -2489,7 +2382,7 @@ def _load_native_source(source: sources.SourceReference, root: Path, *,
                     # The weights' commit: a pickle repo's may be its conversion's.
                     revision=resolved_commit,
                     tokenizer="byte" if named == "byte" else None,
-                    code=_kept_code(route, remote, config, configured, config_root))
+                    code=_kept_code(route, remote, config, configured, config_root), released=released)
 
     if family == "diffusion_gemma":
         return bundle(PretrainedBlockDecoder), False

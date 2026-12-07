@@ -76,6 +76,8 @@ __all__ = [
     "declared_derivative",
     "declared_tangent",
     "formed_together",
+    "held_together",
+    "live_tangent",
     "marked",
     "portable_formed",
     "straight_through",
@@ -111,7 +113,7 @@ def with_gradients_formed[Input, Gradients](d_input: Input, gradients: Gradients
     readers. A projection's rule holds its entry too (`with_cotangent_arrived`, `portable_formed`)."""
     if not any(_floating(leaf) for leaf in jax.tree.leaves(gradients)):
         return d_input, gradients
-    return _held(d_input, gradients)
+    return held_together(d_input, gradients)
 
 
 def with_cotangent_arrived[Cotangent, Operands](cotangent: Cotangent, operands: Operands
@@ -123,13 +125,22 @@ def with_cotangent_arrived[Cotangent, Operands](cotangent: Cotangent, operands: 
     layer: its temporaries' growth from two blocks to four 1.87 MB past what its forward saves, 0.23 MB under
     it with the entry; a four-layer Muon LM's measured need 6.34 MB joined and 4.27 MB parted with it, 7.76 MB
     either way without, so its planner could no longer part its stacks: row 6740's review in train 1113)."""
-    return _held(cotangent, operands)
+    return held_together(cotangent, operands)
 
 
-def _held(first, second):
-    """`first` and `second` through one `jax.lax.optimization_barrier`, their floating arrays alone."""
-    leaves, tree = jax.tree.flatten((first, second))
+def held_together(*trees) -> tuple:
+    """`trees` with their floating arrays (`_floating`: no symbolic zero, an inexact dtype) through one
+    `jax.lax.optimization_barrier`, a lone one too, every other leaf as it is; `trees` untouched where they
+    hold none. Each keeps its dtype where it enters (XLA's excess-precision simplification,
+    `SimplifyFPConversions`, drops a round trip through bf16 a fusion forms: a projection's bf16 direction
+    or cotangent fused into a wider expression), and, holding several, a transpose returns each's cotangent
+    only with the others' formed: the rule's entry and exit (`with_cotangent_arrived`,
+    `with_gradients_formed`), its tangents' (`with_tangents_formed`) and a projection's
+    (`dew.nn.kernels.xla_products.portable_projection`'s schedule, row 15835)."""
+    leaves, tree = jax.tree.flatten(trees)
     floating = [index for index, leaf in enumerate(leaves) if _floating(leaf)]
+    if not floating:
+        return trees
     held = jax.lax.optimization_barrier(tuple(leaves[index] for index in floating))
     for index, leaf in zip(floating, held, strict=True):
         leaves[index] = leaf
@@ -149,7 +160,7 @@ def with_tangents_formed[Input, Parameters](t_input: Input, t_parameters: Parame
     if not (any(_floating(leaf) for leaf in _leaves(t_input))
             and any(_floating(leaf) for leaf in _leaves(t_parameters))):
         return t_input, t_parameters
-    return _held(t_input, t_parameters)
+    return held_together(t_input, t_parameters)
 
 
 def with_gradients_formed_at(cotangents: tuple, parameters: Collection[int]) -> tuple:
@@ -197,6 +208,34 @@ def _floating(leaf) -> bool:
     return not isinstance(leaf, SymbolicZero) and dtype is not None and jnp.issubdtype(dtype, jnp.inexact)
 
 
+def live_tangent(fn: Callable, operands, tangents, output, *, jvp: Callable = jax.jvp):
+    """`fn(*operands)`'s tangent along `tangents`, for a tangent rule declared with symbolic zeros: `operands`
+    a tree (a call's arguments) and `tangents` its leaves' directions (a tree like it, or its leaves), whose
+    `SymbolicZero` leaves hold their operands still (`held_tangent`); with none moving, `output`'s symbolic
+    zeros. A bound meaning's tangent (`bind`'s) and a kernel's portable one
+    (`dew.nn.kernels.generation.symbolic_tangent`) alike (row 15819)."""
+    directions = _leaves(tangents)
+    live = [not isinstance(direction, SymbolicZero) for direction in directions]
+    moving = [direction for direction, moves in zip(directions, live, strict=True) if moves]
+    return held_tangent(fn, operands, live, moving, output, jvp=jvp)
+
+
+def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *, jvp: Callable = jax.jvp):
+    """`fn`'s tangent at `operands` along `moving`, the directions of the leaves `live` masks alone, the
+    others held as constants (`programs.holes`): a zero direction would meet an infinite factor (inf * 0, NaN,
+    where a bias's own tangent was 1: rows 8757, 6740). With none live, `output`'s symbolic zeros in its
+    dtypes (`zero_from_primal`): an instantiated zero met the next infinite factor past the rule (a held
+    group of `dew.algebra.scan._portable_pairs`, its pairs zero, through a `sqrt`: 0 * (0.5 / 0), NaN; train
+    1484's K-F2). `jvp` is the derivative it takes (an unintercepted one, `_cache.unintercepted`, where its
+    caller's interceptions must not reach the meaning)."""
+    from jax.custom_derivatives import zero_from_primal
+
+    if not any(live):
+        return zero_from_primal(output, symbolic_zeros=True)
+    perturbed, fill = programs.holes(operands, live)
+    return jvp(lambda *values: fn(*fill(values)), tuple(perturbed), tuple(moving))[1]
+
+
 def portable_formed[Value](portable: Callable[..., Value], /) -> Callable[..., Value]:
     """`portable` bound as a launch of its own meaning (`bind`, `Realization.launch`): its value and every
     derivative XLA's of it, through the launch's rule (`_launched`)."""
@@ -204,34 +243,59 @@ def portable_formed[Value](portable: Callable[..., Value], /) -> Callable[..., V
                 Realization(portable, launch=True))
 
 
-def _launched[Value](portable: Callable[..., Value], value: Callable[..., Value]) -> Callable[..., Value]:
-    """`value`, a launch of `portable`, an XLA program whose last operand is a parameter, or a tree of them
-    (a projection's kernel and its bias, a norm's weight, an attention's sinks), its every derivative XLA's
-    of `portable` (`generation.linear_tangent`), its reverse mode the rule's: it reads its operands only
-    once its cotangent has arrived (`with_cotangent_arrived`) and returns the inputs' cotangents only with
-    the parameters' gradients formed (`with_gradients_formed`), each formed only where a reverse pass
-    differentiates it (`live_cotangents`: a frozen operand's never is). Its forward saves nothing; its
-    backward recomputes `portable` as its VJP reads it. `bind`'s alone (`Realization.launch`)."""
+def _launched[Value](meaning: Callable[..., Value], realization: Realization, kind: KernelGlue
+                     ) -> Callable[..., Value]:
+    """`realization`'s value, a launch of `meaning`, an XLA program whose last operand is a parameter, or a
+    tree of them (a projection's kernel and its bias, a norm's weight, an attention's sinks), its every
+    derivative XLA's of `meaning` through `generation.linear_tangent`, under the launch's policy
+    (`Realization.unread`, `nested`, `primal`), its span `kind` (the launch declared with its statement,
+    `bound_kind`). Its reverse mode is the rule's: it reads its operands only once its cotangent has arrived
+    (`with_cotangent_arrived`) and returns the inputs' cotangents only with the parameters' gradients formed
+    (`with_gradients_formed`), each formed only where a reverse pass differentiates it (`live_cotangents`: a
+    frozen operand's never is). Its forward saves nothing; its backward recomputes the meaning as typed and
+    pulls back with its routes' sums wide (`programs.wide_pullback`): every coefficient the forward's, each
+    sum of routes (a row gathered twice, a value two products read) taken in float32 over routes no rounding
+    reached and rounded once, as a kernel's pullback sums them (row 12396: the routes' 256 and -255.5 each
+    rounded first summed 0, not 0.5), the work no sum reads typed, each product reading the narrow values
+    its wide operands upcast (`programs.narrowed`: bf16 inputs summed in float32), under any jit: Dew's
+    launches' reverse precision policy (row 15786). Forward mode and the orders above the first are
+    `meaning`'s as typed. A launch stating its own pullback (`Realization.pulled`, a kernel's: gemm's
+    templates) takes it in that backward's place, with its forward's saved values: its arrival, its
+    gradients' formation, its precision and its operands' order its own (no parameter tree last).
+    `bind`'s alone (`Realization.launch`)."""
     from dew.nn.kernels.generation import linear_tangent
 
     def backward(saved, operands, cotangent, live):
         del saved
         count = len(jax.tree.leaves(operands))
         first = count - len(jax.tree.leaves(operands[-1]))
-        # `portable` of the live leaves, the others held as they are.
         # Every operand the VJP reads (a frozen kernel the input's cotangent reads transposed among them)
         # read once its cotangent has arrived; `live` chooses the cotangents formed.
-        cotangent, operands = with_cotangent_arrived(cotangent, operands)
+        arrived, operands = with_cotangent_arrived(jax.tree.leaves(cotangent), operands)
         moving, fill = programs.holes(operands, [index in live for index in range(count)])
-        pulled = jax.vjp(lambda *values: portable(*fill(values)), *moving)[1](cotangent)
+
+        def typed(*values):
+            # `meaning` of the live leaves, the others held as they are: its outputs' leaves.
+            return jax.tree.leaves(meaning(*fill(values)))
+
+        pulled = programs.narrowed(lambda arrived, *moving: programs.wide_pullback(typed, moving, arrived))(
+            arrived, *moving)
         inputs, formed = with_gradients_formed(
             tuple(each for index, each in zip(live, pulled, strict=True) if index < first),
             tuple(each for index, each in zip(live, pulled, strict=True) if index >= first))
         return (*inputs, *formed)
 
+    value = realization.value
+
+    def saving_nothing(*operands):
+        return value(*operands), ()
+
+    forward = saving_nothing if realization.forward is None else realization.forward
+    reverse = backward if realization.pulled is None else realization.pulled
     return contracted("test_a_portable_formed_rule_holds_every_order")(linear_tangent(
-        lambda *operands: (value(*operands), ()), backward, portable, kind=KernelGlue(),
-        live_cotangents=True))
+        forward, reverse, meaning, kind=kind, live_cotangents=True,
+        zero_cotangents=realization.zero_cotangents, primal=realization.primal, nested=realization.nested,
+        unread=realization.unread))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -286,7 +350,14 @@ class Realization:
     """How a site's value and derivatives compute, not what they are: `value` its program over the
     operands (the static ones in their positions);
     `launch` a launch's (its reverse mode reads its operands once its cotangent has arrived and returns the
-    inputs' cotangents with the parameters' gradients formed, each only where live: `_launched`);
+    inputs' cotangents with the parameters' gradients formed, each only where live: `_launched`), a launch's
+    own first-order reverse (`pulled(saved, operands, cotangent, live)`, its kernels' pullback: its routes'
+    sums and roundings its own, the binder's wide pullback in its place) with the `forward` it reads saved
+    values from (`forward(*operands)` its value and them; its value saving nothing otherwise) and
+    `zero_cotangents` (its own pullback's alone: the wide pullback's outputs no cotangent reaches are zeros
+    at every order, `linear_tangent`'s nested derivative taking no structural selection of them), and its
+    `unread` operands (positions no derivative reads), `nested` levels and `primal` value, all as
+    `generation.linear_tangent` takes them;
     `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
     (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
     values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`);
@@ -304,6 +375,18 @@ class Realization:
     """Whether a model's interception (a quantization provider's custom rules, `dew._cache.unintercepted`)
     may take its meaning's derivative: False for Dew's own arithmetic, which no model's product is (a bias's
     spread, `precision.biased`)."""
+    unread: tuple[int, ...] = ()
+    nested: bool = True
+    primal: Callable | None = None
+    pulled: Callable | None = None
+    forward: Callable | None = None
+    zero_cotangents: bool = False
+
+    def __post_init__(self):
+        if not self.launch and (self.unread or not self.nested or self.primal or self.pulled):
+            raise ValueError("a launch's policy (unread, nested, primal, pulled) is a launch's")
+        if self.pulled is None and (self.forward is not None or self.zero_cotangents):
+            raise ValueError("a launch's saved values and dropped outputs are its own pullback's (pulled)")
 
 
 def bound_kind(statement: Statement, realization: Realization) -> Kind:
@@ -316,15 +399,26 @@ def bound_kind(statement: Statement, realization: Realization) -> Kind:
     takes its derivative only where it is this statement's (`dew.algebra.recognize`,
     `dew.nn.activations.LOGISTIC`)."""
     law, given = statement.law, realization.kind
-    if realization.launch or isinstance(law, StraightThrough):
-        own = KernelGlue() if realization.launch else Surrogate()
-        if given is not None and given != own:
-            raise ValueError(f"{statement.contract}: its arm binds its value in a {type(own).__name__} span, "
-                             f"not {given}")
-        return own
+    if realization.launch:
+        return _launch_kind(statement, realization)
+    if isinstance(law, StraightThrough):
+        if given is not None and given != Surrogate():
+            raise ValueError(f"{statement.contract}: its arm binds its value in a Surrogate span, not "
+                             f"{given}")
+        return Surrogate()
     if isinstance(law, Reverse):
         return given or Surrogate()
     return _tangent_kind(statement, realization)
+
+
+def _launch_kind(statement: Statement, realization: Realization) -> KernelGlue:
+    """`bound_kind` of a launch: its `KernelGlue`, declared with `statement`, so a reader reaches the meaning
+    its derivatives are XLA's of (a typed replay's widening), as a protected span's is; refused
+    (`ValueError`) where its arm binds it in another kind."""
+    if realization.kind is not None and realization.kind != KernelGlue():
+        raise ValueError(f"{statement.contract}: its arm binds its value in a KernelGlue span, not "
+                         f"{realization.kind}")
+    return KernelGlue(declared=statement)
 
 
 def _tangent_kind(statement: Statement, realization: Realization) -> TangentKind:
@@ -341,13 +435,14 @@ def _tangent_kind(statement: Statement, realization: Realization) -> TangentKind
     return kind
 
 
-def _called(kind: Protected, statics: tuple[tuple[int, object], ...], plain: bool) -> Protected:
-    """A declared protected `kind` as one call of it binds it: its call's `statics` beside its statement,
-    held as a copy of their own (a list the caller mutates past the trace changes neither them nor the
-    kind's key, `Protected.key`), where a reader rebuilds the call from the span's arrays and those statics
-    alone (`plain`: each other positional argument one array, no keyword); undeclared where it does not, or
-    where no statement holds the statics (a value of the enclosing trace among them), no statement standing
-    without what its call passed. The span traced as before either way."""
+def _called[Declared: Protected | KernelGlue](kind: Declared, statics: tuple[tuple[int, object], ...],
+                                              plain: bool) -> Declared:
+    """A declared `kind` (a protected span's, a launch's) as one call of it binds it: its call's `statics`
+    beside its statement, held as a copy of their own (a list the caller mutates past the trace changes
+    neither them nor the kind's key, `Protected.key`), where a reader rebuilds the call from the span's
+    arrays and those statics alone (`plain`: each other positional argument one array, no keyword);
+    undeclared where it does not, or where no statement holds the statics (a value of the enclosing trace
+    among them), no statement standing without what its call passed. The span traced as before either way."""
     from dew._stated import Unestablished, stated
 
     undeclared = dataclasses.replace(kind, declared=None, statics=())
@@ -381,7 +476,7 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     if realization.launch:
         if fixed or statement.meaning is None:
             raise ValueError(f"{statement.contract}: a launch binds a meaning of its operands alone")
-        return _launched(statement.meaning, realization.value)
+        return _launched(statement.meaning, realization, _launch_kind(statement, realization))
     scheduled = realization.schedule or (lambda *tangents: tangents)
     if isinstance(law, StraightThrough):
         return contracted("test_a_surrogate_holds_every_order")(surrogate(
@@ -425,17 +520,13 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         # tangents formed together, a frozen leaf's symbolic zero among them, which the schedule ties to
         # nothing (`with_tangents_formed`: a zero formed beside a moving direction shares a barrier its
         # transpose refuses, a frozen bias's gradient of `precision.biased`); the meaning differentiated over
-        # the leaves a tangent reaches alone, each frozen leaf its primal (`jax.jvp` takes no symbolic zero).
+        # the leaves a tangent reaches alone, each frozen leaf its primal, none moving its value's symbolic
+        # zeros (`live_tangent`).
         *static, primals, tangents = arguments
         value = bound(*_placed(static, primals, fixed))
-        formed = _leaves(scheduled(*tangents))
-        live = [not isinstance(along, SymbolicZero) for along in formed]
-        if not any(live):
-            return value, jax.tree.map(jnp.zeros_like, value)
-        moving, fill = programs.holes(tuple(primals), live)
         jvp = jax.jvp if realization.intercepted else _cache.unintercepted(jax.jvp)
-        return value, jvp(lambda *leaves: meaning(*_placed(static, fill(leaves), fixed)), tuple(moving),
-                          tuple(along for along, keep in zip(formed, live, strict=True) if keep))[1]
+        return value, live_tangent(lambda *leaves: meaning(*_placed(static, leaves, fixed)), tuple(primals),
+                                   scheduled(*tangents), value, jvp=jvp)
 
     bound = contracted("test_a_bound_meaning_holds_every_order")(
         declared_tangent(_tangent_kind(statement, realization), realization.value, differentiated,
@@ -579,9 +670,9 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
             tuple(None if index in places else leaf for index, leaf in enumerate(leaves)),
             tuple(leaf.perturbed if isinstance(leaf, CustomVJPPrimal) else None for leaf in held),
             statics, len(bound.args))
-        # A declared protected span states its call's statics beside its statement, so a reader tracing the
-        # statement's meaning places them as the binder does (`Protected.statics`).
-        if isinstance(kind, Protected) and kind.declared is not None:
+        # A declared span (a protected one's, a launch's) states its call's statics beside its statement, so
+        # a reader tracing the statement's meaning places them as the binder does (`Protected.statics`).
+        if isinstance(kind, Protected | KernelGlue) and kind.declared is not None:
             plain = not bound.kwargs and len(leaves) == len(places) == len(operands) and all(
                 leaf is operand for leaf, operand in zip(leaves, operands, strict=True))
             return marked(_called(kind, statics, plain), span, saving=saving)(*map(_array, held))

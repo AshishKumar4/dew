@@ -1946,9 +1946,10 @@ def finish(spec: Forward, state: Partial, *, initial: bool, output_mod: Callable
     else:
         acc, total = dropped_total(spec, state.acc, state.total)
         state = state._replace(acc=acc, total=total)
+        bound = jnp.float32 if held else spec.largest
         out = quotient(lambda acc: _derived_output(spec, state._replace(acc=acc)), state.acc, state.total,
-                       held=jnp.float32 if held else spec.largest)
-        out = settled_store(spec, out, state.acc, state.total, hooked=output_mod is not None)
+                       held=bound)
+        out = settled_store(spec, out, state.acc, state.total, hooked=output_mod is not None, held=bound)
     if output_mod is not None:
         out = output_mod(out, *map(kept_value, output_params))
     return out, m, denominator
@@ -1997,11 +1998,17 @@ def midpoint_settled(out: jax.Array, acc: jax.Array, divisor: jax.Array, dtype: 
 
 
 def settled_store(spec: Forward, out: jax.Array, acc: jax.Array, divisor: jax.Array, *,
-                  hooked: bool) -> jax.Array:
+                  hooked: bool, held: DTypeLike | None = None) -> jax.Array:
     """A finished quotient `out` of `acc` over `divisor` as its call stores it, the one policy `finish` and
     the Mosaic split join take: narrowed to 16 bits unhooked (`Forward.narrowed`), settled for it, at the
-    overflow midpoint alone in a register epilogue (`midpoint_settled`), else rounded to odd."""
+    overflow midpoint alone in a register epilogue (`midpoint_settled`), else rounded to odd. Where `out` was
+    already saturated to a dtype whose largest is within `spec.narrowed`'s (`held`), no finite sum's quotient
+    can reach the overflow midpoint (which lies half an ulp above `spec.narrowed`'s largest), and an infinite
+    sum's quotient is infinite or NaN, so `midpoint_settled` is an identity."""
     if spec.narrowed is None or hooked:
+        return out
+    if (spec.registered and held is not None
+            and float(jnp.finfo(held).max) <= float(jnp.finfo(spec.narrowed).max)):
         return out
     settle = midpoint_settled if spec.registered else narrowing_settled
     return settle(out, acc, divisor, spec.narrowed)
