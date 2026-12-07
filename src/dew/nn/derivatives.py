@@ -47,7 +47,7 @@ from jax.extend import core as jax_core
 
 from dew import _cache
 from dew._facts import Held
-from dew.nn import programs
+from dew.nn import programs, widening
 from dew.nn.derivative_kinds import (
     Algebra,
     KernelGlue,
@@ -56,6 +56,7 @@ from dew.nn.derivative_kinds import (
     Surrogate,
     TangentKind,
     marked_call_p,
+    undeclared,
 )
 
 if TYPE_CHECKING:
@@ -284,16 +285,18 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     """`realization`'s value, a launch of `meaning`, an XLA program whose last operand is a parameter, or a
     tree of them (a projection's kernel and its bias, a norm's weight, an attention's sinks), its every
     derivative XLA's of `meaning` through `generation.linear_tangent`, under the launch's policy
-    (`Realization.unread`, `nested`, `primal`), its span `kind` (the launch declared with its statement,
-    `bound_kind`). Its reverse mode is the rule's: it reads its operands only once its cotangent has arrived
-    (`with_cotangent_arrived`) and returns the inputs' cotangents only with the parameters' gradients formed
+    (`Realization.unread`, `nested`, `primal`), its value's and primal's spans `kind` (the launch declared
+    with its statement and its call's layout, `bound_kind`), the rule's own spans undeclared glue. Its
+    reverse mode is the rule's: it reads its parameters only once its cotangent has arrived
+    (`with_cotangent_arrived`; its rows through no barrier, which held them live from the forward to the
+    backward's start) and returns the inputs' cotangents only with the parameters' gradients formed
     (`with_gradients_formed`), each formed only where a reverse pass differentiates it (`live_cotangents`: a
     frozen operand's never is). Its forward saves nothing; its backward recomputes the meaning as typed and
-    pulls back with its routes' sums wide (`programs.wide_pullback`): every coefficient the forward's, each
+    pulls back with its routes' sums wide (`widening.wide_pullback`): every coefficient the forward's, each
     sum of routes (a row gathered twice, a value two products read) taken in float32 over routes no rounding
     reached and rounded once, as a kernel's pullback sums them (row 12396: the routes' 256 and -255.5 each
     rounded first summed 0, not 0.5), the work no sum reads typed, each product reading the narrow values
-    its wide operands upcast (`programs.narrowed`: bf16 inputs summed in float32), under any jit: Dew's
+    its wide operands upcast (`widening.narrowed`: bf16 inputs summed in float32), under any jit: Dew's
     launches' reverse precision policy (row 15786). Forward mode and the orders above the first are
     `meaning`'s as typed. A launch stating its own pullback (`Realization.pulled`, a kernel's: gemm's
     templates) takes it in that backward's place, with its forward's saved values: its arrival, its
@@ -305,23 +308,30 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
         del saved
         count = len(jax.tree.leaves(operands))
         first = count - len(jax.tree.leaves(operands[-1]))
-        # Every operand the VJP reads (a frozen kernel the input's cotangent reads transposed among them)
-        # read once its cotangent has arrived; `live` chooses the cotangents formed.
-        arrived, operands = with_cotangent_arrived(jax.tree.leaves(cotangent), operands)
+        # The parameters (a frozen kernel the input's cotangent reads transposed among them) read once the
+        # cotangent has arrived; the rows through no barrier, which held a layer's rows live from its forward
+        # to the backward's start, past the step's saved residuals (row 15799). `live` chooses the cotangents
+        # formed.
+        arrived, parameters = with_cotangent_arrived(jax.tree.leaves(cotangent), operands[-1])
+        operands = (*operands[:-1], parameters)
         moving, fill = programs.holes(operands, [index in live for index in range(count)])
 
         def typed(*values):
             # `meaning` of the live leaves, the others held as they are: its outputs' leaves.
             return jax.tree.leaves(meaning(*fill(values)))
 
-        pulled = programs.narrowed(lambda arrived, *moving: programs.wide_pullback(typed, moving, arrived))(
+        pulled = widening.narrowed(lambda arrived, *moving: widening.wide_pullback(typed, moving, arrived))(
             arrived, *moving)
         inputs, formed = with_gradients_formed(
             tuple(each for index, each in zip(live, pulled, strict=True) if index < first),
             tuple(each for index, each in zip(live, pulled, strict=True) if index >= first))
         return (*inputs, *formed)
 
-    value = realization.value
+    # The launch's value, and its primal where it states one, each a span declared with its statement: the
+    # spans a reader replays as the meaning, called as the meaning is. The rule's own spans (its forward's
+    # residuals, its pullback, its tangents) are undeclared glue, their calls none of the meaning's.
+    value = bound_span(kind, realization.value)
+    primal = None if (stated := _primal(realization)) is None else bound_span(kind, stated)
 
     def saving_nothing(*operands):
         return value(*operands), ()
@@ -329,9 +339,10 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     forward = saving_nothing if realization.forward is None else realization.forward
     reverse = backward if realization.pulled is None else realization.pulled
     return contracted("test_a_portable_formed_rule_holds_every_order")(linear_tangent(
-        forward, reverse, meaning, kind=kind, live_cotangents=True,
-        zero_cotangents=realization.zero_cotangents, primal=_primal(realization), nested=realization.nested,
-        unread=realization.unread, live_forward=realization.live_forward, traced=realization.traced))
+        forward, reverse, meaning, kind=KernelGlue(), live_cotangents=True,
+        zero_cotangents=realization.zero_cotangents, primal=primal, nested=realization.nested,
+        unread=realization.unread, live_forward=realization.live_forward, traced=realization.traced,
+        wide_orders=True))
 
 
 def _primal(realization: Realization) -> Callable | None:
@@ -473,8 +484,7 @@ def _stated_kind(statement: Statement, realization: Realization) -> TangentKind:
     classification alone, as a launch's rule's own spans are, so no reader takes its forward (its saved
     values beside its value) or its reverse for the meaning or an operation the kind names
     (`Protected.computes`)."""
-    stated = _tangent_kind(statement, realization)
-    return type(stated)() if isinstance(stated, (Protected, KernelGlue)) else stated
+    return undeclared(_tangent_kind(statement, realization))
 
 
 def _launch_kind(statement: Statement, realization: Realization) -> KernelGlue:
@@ -501,14 +511,13 @@ def _tangent_kind(statement: Statement, realization: Realization) -> TangentKind
     return kind
 
 
-def _called[Declared: Protected | KernelGlue](kind: Declared, statics: tuple[tuple[int, object], ...],
-                                              plain: bool) -> Declared:
-    """A declared `kind` (a protected span's, a launch's) as one call of it binds it: its call's `statics`
-    beside its statement, held as a copy of their own (a list the caller mutates past the trace changes
-    neither them nor the kind's key, `Protected.key`), where a reader rebuilds the call from the span's
-    arrays and those statics alone (`plain`: each other positional argument one array, no keyword);
-    undeclared where it does not, or where no statement holds the statics (a value of the enclosing trace
-    among them), no statement standing without what its call passed. The span traced as before either way."""
+def _called(kind: Protected, statics: tuple[tuple[int, object], ...], plain: bool) -> Protected:
+    """A declared protected `kind` as one call of it binds it: its call's `statics` beside its statement,
+    held as a copy of their own (a list the caller mutates past the trace changes neither them nor the
+    kind's key, `Protected.key`), where a reader rebuilds the call from the span's arrays and those statics
+    alone (`plain`: each other positional argument one array, no keyword); undeclared where it does not, or
+    where no statement holds the statics (a value of the enclosing trace among them), no statement standing
+    without what its call passed. The span traced as before either way."""
     from dew._stated import Unestablished, stated
 
     undeclared = dataclasses.replace(kind, declared=None, statics=())
@@ -754,15 +763,21 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
         statics = tuple((position, arg) for position, arg in enumerate(bound.args) if position in fixed)
         # The span closes over its constants and their places alone, each a value an identity states
         # (`_span_key`), never the call's arrays (row 11003: a closure over the bound arguments, no
-        # statement holding it, traced every error-free transform afresh).
-        span = functools.partial(
-            _bound_span, function, structure, places,
+        # statement holding it, traced every error-free transform afresh): its layout, of any function.
+        layout = functools.partial(
+            _bound_span, structure, places,
             tuple(None if index in places else leaf for index, leaf in enumerate(leaves)),
             tuple(leaf.perturbed if isinstance(leaf, CustomVJPPrimal) else None for leaf in held),
             statics, len(bound.args))
-        # A declared span (a protected one's, a launch's) states its call's statics beside its statement, so
-        # a reader tracing the statement's meaning places them as the binder does (`Protected.statics`).
-        if isinstance(kind, Protected | KernelGlue) and kind.declared is not None:
+        span = functools.partial(layout, function)
+        if isinstance(kind, KernelGlue) and kind.declared is not None:
+            # A launch's span states its call's layout beside its statement, so a reader calls the meaning
+            # as the span calls its own, a call of tuples and keywords too (`KernelGlue.layout`).
+            declared = dataclasses.replace(kind, statics=statics, layout=layout)
+            return marked(declared, span, saving=saving)(*map(_array, held))
+        # A protected span states its call's statics beside its statement, so a reader tracing the
+        # statement's meaning places them as the binder does (`Protected.statics`).
+        if isinstance(kind, Protected) and kind.declared is not None:
             plain = not bound.kwargs and len(leaves) == len(places) == len(operands) and all(
                 leaf is operand for leaf, operand in zip(leaves, operands, strict=True))
             return marked(_called(kind, statics, plain), span, saving=saving)(*map(_array, held))
@@ -770,9 +785,10 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
     return call
 
 
-def _bound_span(function: Callable, structure, places: tuple[int, ...], constants: tuple,
-                perturbed: tuple, statics: tuple[tuple[int, object], ...], count: int, *arrays):
-    """`bound_span`'s span: `function` over its arguments, those at `places` of the flattened `(operands,
+def _bound_span(structure, places: tuple[int, ...], constants: tuple, perturbed: tuple,
+                statics: tuple[tuple[int, object], ...], count: int, function: Callable, *arrays):
+    """`bound_span`'s span, and with its leading arguments bound, a declared launch's layout
+    (`KernelGlue.layout`): `function` over its arguments, those at `places` of the flattened `(operands,
     keywords)` (`structure`) the span's `arrays` (a forward's primal again `CustomVJPPrimal`, its flag
     `perturbed`), every other leaf its constant, and its first `count` positions those operands with the
     `statics` (each position and value) among them."""
@@ -973,7 +989,12 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
         # A value of the enclosing trace the function closes over (a kernel's mask, a reference's operand) is
         # one of the call's operands, leading its arguments, as a closed-over value is no constant there.
         held = [isinstance(const, Tracer) for const in closed.consts]
+        span_kind = kind
         if any(held):
+            # A launch's layout calls its meaning over the span's own arrays: a span with lifted operands
+            # leading them is no call of its meaning, so it is declared as none.
+            if isinstance(kind, KernelGlue) and kind.layout is not None:
+                span_kind = undeclared(kind)
             lifted = [const for const, is_held in zip(closed.consts, held, strict=True) if is_held]
             closed = closed.replace(
                 constvars=[var for var, is_held in zip(closed.constvars, held, strict=True) if not is_held],
@@ -983,10 +1004,10 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
             flat = [*lifted, *flat]
         plan = _forwarded(closed) if saving else None
         if plan is None:
-            bound = list(marked_call_p.bind(*flat, call_jaxpr=closed, kind=kind))
+            bound = list(marked_call_p.bind(*flat, call_jaxpr=closed, kind=span_kind))
         else:
             pruned, forwarded = plan
-            made = iter(marked_call_p.bind(*flat, call_jaxpr=pruned, kind=kind))
+            made = iter(marked_call_p.bind(*flat, call_jaxpr=pruned, kind=span_kind))
             bound = [flat[forwarded[index]] if index in forwarded else next(made)
                      for index in range(len(closed.outvars))]
         # A value the span names at its top level (`checkpoint_name`) is named again as the call's output,
