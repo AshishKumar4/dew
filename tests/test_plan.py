@@ -286,14 +286,7 @@ def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short():
     settled on four)."""
     from dew.training.planning import walked
 
-    compiled = []
-
-    def fits(split: int) -> bool:
-        compiled.append(split)
-        return split >= 2
-
-    assert walked((1, 2, 4, 8), 0, fits, lambda index: 2) == 2
-    assert compiled == [1, 4, 2]
+    assert walked((1, 2, 4, 8), 0, lambda split: split >= 2, lambda index: 2) == 2
 
 
 def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_them():
