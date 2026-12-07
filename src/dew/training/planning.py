@@ -1045,12 +1045,12 @@ class Parting:
     (`deferred`, `FitSearch.searched`), as a count orders the asks and rules none out (XLA's buffers can
     hold more than it counts: a spectral preconditioning's SVD). Each rung's own: one parted leaves the next
     rung asked joined first, which may fit as it is, and one whose parting freed nothing leaves the next
-    rung's to its own miss (row 12463: a 4B cold start parted its stacks before the remat
+    rung's to its own miss (row 12463: a cold start parted its stacks before the remat
     rung its miss needed, three compiles where two were its contract). A parted rung's miss measures what
     parting freed (`measured`), which then stands in for the count: parting that freed nothing is asked at
     no later rung at once, every joined rung asked first, so a climb that fits joined higher up asks no
-    parted step past its start (a 4B cold start on two H100s parted every rung of its
-    climb as it went, freeing 0 bytes of its 10.98 GiB miss)."""
+    parted step past its start (a cold start had parted every rung of its
+    climb as it went, freeing nothing of its miss)."""
     estimate: int
     """What the step's joined stacks free where parted: their count (`joined_bytes`), every process's the
     same, until a parted rung measures it (`measured`); 0 where it joins none."""
@@ -1757,9 +1757,9 @@ class FitSearch[LossT, EffectsT]:
         run's own head and options, the narrow copies as the start held them, least recomputation first
         (`recomputing`), the rung every process's miss reads as dropping what it was short of first
         (`by_shortfall`): a tight start's next compile is the rung that recomputes the activations its miss
-        was short of (a GH200's 4B step asked six head and options rungs and the copies'
-        drop, none freeing its 0.47 GiB, before 'minimal' fitted, 8 compiles where two were the start's
-        contract). Past them, where none
+        was short of (a start had asked six head and options rungs and the copies'
+        drop, none freeing what it was short of, before 'minimal' fitted, 8 compiles where two were the
+        start's contract). Past them, where none
         fits, the rest of the ladder in its order: where its step read narrow copies, the start's rung
         without them, whose miss and the one before it decide whether the rungs after read them (`freed`),
         then every rung of the ladder from the batch whole, its head's tiles and XLA's default options
@@ -2204,8 +2204,8 @@ class FitSearch[LossT, EffectsT]:
         """Whether a rung the search measured has a lighter form a search on more room may reach that it
         did not measure, at any split it asked (`PlanRefused.variants`): the rung without its narrow copies
         where the step reads them, or with its joined Newton-Schulz stacks parted, each rung's own whatever
-        another rung measured (a 4B start on two H100s measured every form of its rungs
-        and missed each by 10.98 GiB, and its placed search asked them all again)."""
+        another rung measured (a start had measured every form of its rungs
+        and missed each, and its placed search asked them all again)."""
         measured = {json.dumps(probe.rung, sort_keys=True) for probe in self.probes}
         copies = any(candidate.copies for candidate in self.lowered.values())
         parts = self.parting is not None and (self.parting.estimate > 0 or self.parting.futile)
