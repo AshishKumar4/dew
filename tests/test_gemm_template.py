@@ -1052,3 +1052,27 @@ def test_a_product_declares_its_promotion_and_the_kernels_refusal(compute, preci
     declared = product.declared(compute, precision, outputs=outputs)
     assert declared.promoted is promoted
     assert (declared.refusal is None) is (refused is None)
+
+
+def test_a_multiwave_cluster_products_last_wave_splits_alike_by_its_own_wave_count():
+    """On an H100's derivation (66 cluster pairs), a dense bf16 product's 128 x 256 cluster launch whose
+    last wave is at most half full splits that wave alike, each tail tile's depth in `pairs // rem` parts
+    (`pricing._split_alike`): Qwen3.5-4B's 2560-wide input gradients, 480 tiles in 7 waves and 18, over 54
+    partitions, its 9216-wide one, 1728 in 26 and 12, over 60, a 128-deep one's two steps over 36 (a part a
+    step at least); a kernel gradient of as many waves takes none no receipt timed, nor does a product a
+    prologue forms, a last wave more than half full or a tile of one step (row 15736)."""
+    tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
+    launch, bf16 = grouped_matmul.MosaicGmm(), functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        for depth, width, partitions in ((9216, 2560, 54), (2560, 9216, 60), (128, 2560, 36),
+                                         (4096, 4096, None)):
+            ba = launch.bind(bf16((12288, depth)), bf16((1, width, depth)), sizes, out_dtype="bfloat16",
+                             trans_rhs=True, interpret=False, dense=True)
+            plan = launch._tail(ba, tile, target)[1]
+            assert (None if plan is None else plan.partitions) == partitions, (depth, width, plan)
+        assert pricing._split_alike(18, 66, 144, gradient=True, plain=True) is None
+        assert pricing._split_alike(18, 66, 144, gradient=False, plain=False) is None
+        assert pricing._split_alike(34, 66, 144, gradient=False, plain=True) is None
+        assert pricing._split_alike(1, 66, 1, gradient=False, plain=True) is None
