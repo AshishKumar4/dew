@@ -59,7 +59,7 @@ STATE_PRECISION = exact_float32(None)
 """The precision the portable math's products take: a chunk's products carry the recurrent state, whose
 rounding every later chunk reads compounded, so IEEE float32 (`dew.nn.precision.exact_float32`) whatever JAX's
 configured precision, whose default runs an fp32 product as TF32 on a GPU (the derived scan's at post81 on an
-A100: 1823 times the fp32 recurrence's distance from float64, M-JS-96). It is the reference the template's
+A100: far past the fp32 recurrence's distance from float64). It is the reference the template's
 forms are held to; TF32 stays where the run's default numerics put it, in the ports and the fast forms. A
 `Precision`, not a dot algorithm derived for it (`dew.algebra.error.product_precision`): XLA routes a dot to
 an emitter by its shape, and its CPU's elemental emitter takes no named algorithm (row 5473)."""
@@ -135,9 +135,9 @@ def prefix(g):
     (`precision.renormalized_add` over the terms fenced once), so a difference of two positions is as precise
     as its own range. One variadic reduce-window over each position's chunk so far, which XLA fuses into the
     launches' layout of the pair: as an associative scan its log-depth levels were XLA launches of their own,
-    fourteen of the gated delta net's 364 us forward on a GH200, 45 us of it (LF-GDN-NCU-gh200; four fusions
-    in all compiled for an sm90 with the window, jsf-prefix-rw), the pair as precise either way (1.2e-14 to
-    1.5e-14 relative from float64 over decays of 1e-3 to 30 a token). One program JAX traces once for `g`'s
+    fourteen of the gated delta net's forward on a GH200 (four fusions in all compiled for an sm90 with the
+    window), the pair as precise either way (about 1e-14 relative from float64 over decays of 1e-3 to 30 a
+    token). One program JAX traces once for `g`'s
     type: its exact sums traced afresh, each layer's forward, its kept forward in the backward and its
     gradient's preparation each paid them, 226 s of Qwen3.5-4B's 1208 s ahead-of-time compile (row 3142,
     FS2440-4B-STACKS)."""
@@ -209,11 +209,11 @@ def _floor(x):
     """`floor(x)` of fp32 `x` from its truncation toward zero, the same value (a zero's sign aside): every
     fp32 of magnitude 2^23 or more is an integer, and infinities and NaNs are their own floor, so their
     truncation, whatever its conversion gives past an int32 or of a NaN, is never taken: the conversion's
-    own clamps (FS-CONV-SASS1) bound it, where a clip to 2^23 before it issued two more an element. Mosaic
+    own clamps bound it, where a clip to 2^23 before it issued two more an element. Mosaic
     GPU lowers `jnp.floor` too (one cvt.rmi since post81), but there an H100's write-gated forked training
-    certified a consumer past its first rung and its fp32 turned training step held in no config's compile
-    (theme/jsf-intradiet e04820c37), as the sm100 Kimi delta attention two-role training launch spilled 8
-    bytes at its residency's 248-register share (audit K2-1, jsf-calib-floor): ptxas is not monotone
+    certified a consumer past its first rung and its fp32 turned training step held in no config's compile,
+    as the sm100 Kimi delta attention two-role training launch spilled at its residency's 248-register share:
+    ptxas is not monotone
     between them."""
     truncated = x.astype(jnp.int32).astype(x.dtype)
     floor = jnp.where(truncated > x, truncated - 1.0, truncated)
@@ -300,8 +300,8 @@ def first_decays(dg, entered, d_entered, first, memory, takes, live, passed=None
     (`d_entered`), summed over the values, where the sequence takes a memory (`takes`), exactly zero where it
     enters none; a sequence's first token at row `first`, one with no tokens (not `live`) dropped. Summed
     back, that token's gradient is every term of its chunk, which cancel to fp32's residue where the memory
-    is zero: rows of float64 zero 1.5e-7 from it against fla's 3.3e-9 (row 5194, M-JS-26-a100), 2.7e-11 on a
-    zero initial memory, as a float64 recurrence holds it exactly. fla_kda's port and the template read
+    is zero: rows of float64 zero further from it than fla's (row 5194), and nearer on a zero initial
+    memory, as a float64 recurrence holds it exactly. fla_kda's port and the template read
     it alike. Where `passed` (`dg`'s shape) is given, a token's value only where it holds: a clamped log
     decay's derivative zero (`templates.recurrence.mainloop.clamped_gradient`)."""
     shared = jnp.sum(entered.astype(jnp.float32) * d_entered, axis=-1).reshape(-1, *dg.shape[1:])
@@ -572,7 +572,7 @@ def _later_groups(shape, group: int, *, columns_later: bool = False) -> jax.Arra
 def derived_tile(name: str, apart: int = 0, behind: int = 0):
     """The derived forms of the tile declaration `name` (`TILES`, the fast class), the template's: a mainloop
     forms the products and its compensated prefix's decays (representations it keeps) and takes the tile's
-    algebra over them from these forms, the hand forms' own arithmetic in their order (FS-DERIVED-ID1/2). A
+    algebra over them from these forms, the hand forms' own arithmetic in their order. A
     readout `apart` from its group's writes is the declaration's own form at that group (`scores_of`'s
     `apart`); a tile declaring none refuses it."""
     from dew.algebra import SATURATION, derive, walks
@@ -833,10 +833,10 @@ def key_block_pairs(rows: Sequence[Callable[[], jax.Array]], keys: jax.Array, pr
     each row set's gated rows are scaled by its of `scales` (the scores' the attention scale), so the sums
     a mainloop holds are its pairs scaled. A row set's products sum into one accumulator a sub-chunk, which
     a mainloop may hold across its key blocks, read once. The products take a sub-chunk's rows (mma.sync's,
-    `intra.sub_chunked`): a whole chunk's rows masked to a sub-chunk's took 4.2 times fla's inter-sub-chunk
-    launch on an A100 (1508 us against 356, M-JS-144-a100). A sub-chunk's own pairs factored too, taken on
+    `intra.sub_chunked`): a whole chunk's rows masked to a sub-chunk's took several times fla's
+    inter-sub-chunk launch on an A100. A sub-chunk's own pairs factored too, taken on
     the tensor cores, put a packed document's first token's output, a row of 2.5e-5 where `q . k` cancels,
-    at 0.83 of its size from float64 on an A100 against 7e-3 taken each its own decay (row 5194, M-JS-48w)."""
+    near its own size from float64 on an A100, against far less taken each its own decay (row 5194)."""
     index, _ = tile_indices(prefix[0].shape)
     # Every row gated down to its own sub-chunk's first token.
     down = decay(prefix, _laid_references(lambda s: at(s * sub), index, chunk, sub))
@@ -861,18 +861,18 @@ def key_diagonal_bands(rows: list, shifted: Callable[[jax.Array], tuple], *, sub
     once for every product; each offset's sums selected into its band's column, written once, and a row before
     its offset selected out of every column once, at the end, not term by term nor offset by offset (its sum
     any value, a select's, never a product's: selected on every term, the mask was a quarter of a B200's own
-    pairs' issues, an emulated B200 at b6a888850b2; an offset's two-part mask and the band's add on every
-    offset were 12% of an emulated GH200's intra_own issues, M-JS-145h). Each term's decay
+    pairs' issues on an emulated B200; an offset's two-part mask and the band's add on every offset a
+    share of an emulated GH200's intra_own issues). Each term's decay
     from the separated prefix instead (`decay`: two differences, a
-    clip, a power of two and an exp2), a B200's Kimi Linear training spent 0.96 ms of an emulated 2.86 in this
-    form and its transpose, each issue-bound (an emulated B200 at 8aab1729e65). Summed over a chunk's key
+    clip, a power of two and an exp2), an emulated B200's Kimi Linear training spent a third of its time in
+    this form and its transpose, each issue-bound. Summed over a chunk's key
     blocks, a launch writes its blocks in place (`own_pairs.intra_own`): placed a key block and an offset at
-    a time, the `[C, C]` selects took an H100's Kimi Linear intra launch from 492 to 1982 us (M-JS-50d).
+    a time, the `[C, C]` selects took an H100's Kimi Linear intra launch to several times its time.
     Where the keys and rows are at most one in size (`unit_pairs`, `mainloop.Call.unit_pairs`), each key
     takes its pair's decay first instead, once for every product (`decayed_key`), and each row's term is a
     fused multiply-add of it (fla's token-parallel diagonal folds it so, into the key): all the decayed key
     loses is below normal in the exact term too. Each product's row decayed apart, a thread's own pairs
-    issued twice the multiplies, an emulated GH200's intra_own issue-bound (M-JS-170). Other operands keep
+    issued twice the multiplies, an emulated GH200's intra_own issue-bound. Other operands keep
     the row times the key first, which loses no term in range to the decay (row 7299; a decayed row lost
     2^-100 against a key of 2^60, base review 6ce025bc7 F1; a decayed key 2^-160 against a row of 2^100,
     #3703 review)."""
@@ -1397,8 +1397,8 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
     pairs' gradient) and `d_keys`: for each offset `e` the band `dP[i, i - e]` of each pairs' gradient
     `strips[p](e)` within `i`'s sub-chunk, a row's vector `[C]` (a row of the pairs' gradients' own bands
     laid an offset a row, `own_bands`, read once a launch: read from each chunk's `[C, C]` square at every
-    offset and key block, an sm100's own pairs' backward took 0.844 ms of Kimi Linear's training,
-    M-JS-119), and each pair's own decay, the product of its tokens' own formed across the offsets as the
+    offset and key block, an sm100's own pairs' backward took a large share of Kimi Linear's training), and
+    each pair's own decay, the product of its tokens' own formed across the offsets as the
     forward forms it (`behind(e)`: the keys and each token's own decay, each row holding the token `e`
     before its own's, as `key_diagonal_bands` reads them); the rows' `dP[i, i - e] k_{i - e}` decayed, and
     the keys' `sum_p dP[i, i - e] r_i` decayed (`own[p]()` the rows, read where weighed), formed on the
