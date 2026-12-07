@@ -1820,10 +1820,12 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # each load waiting on the release before it (`Ring.load`): a slot an asynchronous product still
         # reads past its step (`Family.in_flight`) or a placed issuer scoring a step ahead
         # (`places_on_role`, tcgen05's) is no slot to load the next step into, its release after the load
-        # it waits on (train 1515's F1).
-        if config.stages < 2 and not all(
-                layout is None or (layout.operands_in_registers and not layout.in_flight
-                                   and not layout.places_on_role) for layout in (dkv_family, dq_named)):
+        # it waits on (train 1515's F1). Each launch's ring its own depth (`dkv_stages`), at least one.
+        if config.stages < 1 or (config.dkv_stages is not None and (config.fused or config.dkv_stages < 1)):
+            return False
+        if any(stages < 2 and not (layout is None or (layout.operands_in_registers and not layout.in_flight
+                                                      and not layout.places_on_role))
+               for stages, layout in ((config.stages, dq_named), (config.dkv.stages, dkv_family))):
             return False
         walked_dkv = placed.walked_launch(dkv_family) == "dkv" if dkv_family.places_on_role else None
         if walked_dkv is False or (walked_dkv and not self._walked_legal(ba, config, dkv_family, config.dkv,
@@ -1994,17 +1996,15 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 self._one_launch(ba, target, family, fed, dkv, stages=stages),
                 self._two_launches(ba, target, family, dkv, stages=stages)) if config is not None]
             if found:
-                shallower = (self._shallower(ba, config, target) for config in found)
-                return found + [config for config in shallower if config is not None]
+                return found + [held for held in (self._shallower(ba, c, target) for c in found) if held]
         return []
 
     def _shallower(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                    target: targets.GpuTarget) -> BackwardTiles | None:
-        """The two launches at `config`, the dQ ring shallower where that holds more of its programs, the
-        dK/dV launch's kept (`BackwardTiles.dkv_stages`), priced beside it (`_cheaper`); else None."""
-        budgeted = bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers
-        if not budgeted or config.fused or config.dkv_stages or not (
-                models := self._launch_models(ba, config, target)):
+        """The two launches at `config`, the dQ ring shallower where it holds more programs (`dkv_stages`)."""
+        if (config.fused or config.dkv_stages or not bundle_of(config, ba.arguments["query"].dtype,
+                                                                target=target).budgets_registers
+                or not (models := self._launch_models(ba, config, target))):
             return None
         for stages in range(config.stages - 1, 0, -1):
             candidate = dataclasses.replace(config, stages=stages, dkv_stages=config.stages)

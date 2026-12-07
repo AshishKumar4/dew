@@ -3,6 +3,8 @@ its derivation takes the cheaper of (`MosaicBackward.derived`, row 12752), and t
 its device memory's (row 14206)."""
 
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -183,3 +185,32 @@ def test_each_backward_launch_takes_the_stages_its_residency_wants():
         chosen = op.derived(ba, target)
         dq, dkv = (model.most for _, _, model in op._launch_models(ba, chosen, target))
     assert chosen.dkv_stages is not None and chosen.stages < chosen.dkv.stages and dq > dkv, chosen
+
+
+@pytest.mark.parametrize("arch", ["sm90", "sm100"])
+def test_a_pinned_ring_of_one_slot_on_an_asynchronous_launch_is_refused(arch):
+    """A pin of the dK/dV launch's ring (`BackwardTiles.dkv_stages`) to one slot, where its family's products
+    read a slot past their step (an H100's warpgroup MMAs) or its placed issuer scores a step ahead of the one
+    it weighs (a B200's keys first), is refused as one shared stage is: the next load would wait on a release
+    behind it, and the launch hang. So are a ring below one slot and a fused config's dK/dV stages, which its
+    one ring ignores."""
+    from dew.nn.kernels.templates.attention_mosaic_program import bundle_of
+
+    tokens = 4096
+    q = jax.ShapeDtypeStruct((1, tokens, 16, 128), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, tokens, 4, 128), jnp.bfloat16)
+    residuals = jax.eval_shape(lambda: _residuals(q.shape))
+    with generation.assumed(arch):
+        target = generation.gpu_target()
+        spans = template.spans(tokens, tokens, 1, causal=True)
+        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
+                                                   natural=attention_mosaic.NATURAL, accurate=False)
+        ba = op.bind(*args, interpret=False)
+        candidates = op.candidates(ba, target)
+        families = {config: bundle_of(config.dkv, jnp.bfloat16, target=target) for config in candidates}
+        two = [config for config, family in families.items() if not config.fused and config.stages > 1 and (
+            not family.operands_in_registers or family.in_flight or family.places_on_role)]
+        pins = [dataclasses.replace(config, dkv_stages=stages) for config in two for stages in (1, 0)]
+        pins += [dataclasses.replace(fused, dkv_stages=fused.stages) for fused in candidates if fused.fused]
+        assert two and all(op.takes(ba, config, target) for config in two), (arch, families)
+        assert not [pin for pin in pins if op.takes(ba, pin, target)], (arch, pins)
