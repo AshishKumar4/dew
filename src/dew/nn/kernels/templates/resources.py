@@ -576,8 +576,8 @@ def _barrier(leaf) -> bool:
 
 
 def _named_barrier(leaf) -> bool:
-    """Whether a scope's `leaf` is a named CTA barrier (`plgpu.CtaBarrier`, `bar.arrive` and `bar.sync`): the
-    block's hardware barrier, no byte of its shared memory."""
+    """Whether a scope's `leaf` is a named CTA barrier (`plgpu.CtaBarrier`, PTX's `barrier.arrive` and
+    `barrier.sync`): the block's hardware barrier, no byte of its shared memory."""
     return isinstance(leaf, plgpu.CtaBarrier)
 
 
