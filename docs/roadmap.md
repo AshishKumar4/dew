@@ -13,7 +13,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [2987, 6010, 14179, 14189, 14190, 14210, 14311, 14370, 14462, 14493]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5403, 5486, 10742]
-- P0 findings. [14606, 15407]
+- P0 findings. [14606, 15407, 15787]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518, 4519, 5387]
 - Performance measurements. [569, 1378]
