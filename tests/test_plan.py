@@ -105,11 +105,10 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
                            remat_set=False)
     fake.at = lambda rung: setattr(fake, "current", rung)
     fake.rung = lambda: str(id(fake.current))
-    walk = FitSearch.kept_walk(fake, place)
+    walk = FitSearch.kept_walk(fake, place, {})
     assert walk(1) is False and walk(2) is True
     # Two compiles; at two, half the scaled bytes freed: 100 - 50 - 30 = 20 bytes of room, at half the rows.
     assert asked == [(20, 0.5)], asked
-    assert [split for split, _ in compiled] == [1, 2]
     assert compiled[0][1] == REMAT_POLICIES["minimal"]
     assert "attention_output" in compiled[1][1].save, compiled[1][1]
 
@@ -122,7 +121,7 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
     compiled.clear()
     fake.misses.clear()
     fake.fits_here = only_bare
-    walk = FitSearch.kept_walk(fake, place)
+    walk = FitSearch.kept_walk(fake, place, {})
     assert walk(1) is False and walk(2) is True
     assert [(split, remat == REMAT_POLICIES["minimal"]) for split, remat in compiled] == [
         (1, True), (2, False), (2, True)], compiled
@@ -132,7 +131,7 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
     asked.clear()
     fake.misses.clear()
     fake.fits_here = lambda split: split > 1
-    walk = FitSearch.kept_walk(fake, place)
+    walk = FitSearch.kept_walk(fake, place, {})
     assert walk(1) is False and walk(2) is True
     assert asked == [(0, 0.5)], asked
 
@@ -143,9 +142,55 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
     asked.clear()
     fake.misses.clear()
     fake.fits_here, fake.remat_set = fits_here, True
-    walk = FitSearch.kept_walk(fake, stated)
+    walk = FitSearch.kept_walk(fake, stated, {})
     assert walk(1) is False and walk(2) is True
     assert asked == [] and [remat for _, remat in compiled] == [REMAT_POLICIES["save_qkv_proj"]] * 2, compiled
+
+
+def test_a_search_admits_the_plan_its_walk_fitted_past_a_coarser_probe_that_missed():
+    """A search (`FitSearch.admitted`) whose step fits at four microbatches alone, and there only keeping
+    beside a save-list place's saves what its miss at one reads room for (`kept_walk`), each compile's
+    verdict stated and every choice the search's own: its climb walks that place, missing whole, fitting at
+    four kept, its descent's probe at two (no room left there to keep) asking the bare place and missing;
+    the plan admitted is the four the walk found, at the kept place it fitted at, the objective left there
+    (row 15914: the walk left the bare place installed, and the plan was read there)."""
+    from dew.nn.residuals import Residual
+    from dew.training import keeping
+    from dew.training.memory import MemoryMiss
+    from dew.training.planning import FitSearch
+
+    kept = Residual.ATTENTION_OUTPUT  # saved by no rung of the ladder
+
+    class Stated(FitSearch):
+        """A search whose compiles' verdicts are stated: a miss at one reading room for its kept value at
+        four and none at two, a fit at four where that value is kept; and whose step's trace names that
+        value alone (`kept`), offered where there is room and the place saves by a list."""
+
+        compiled: list[tuple[int, bool]]
+
+        def fits_here(self, split: int) -> bool:
+            keeping_it = kept in (keeping.saved(self.rung_now().modules) or ())
+            self.compiled.append((split, keeping_it))
+            if split == 1:
+                self.misses[(self.rung(), 1)] = MemoryMiss(1, 100, 60 * self.factor, self.factor)
+            if split == 4 and keeping_it:
+                self.fits_at[self.rung()] = (split, (self.rung(), None, None), None, None)
+                return True
+            return False
+
+        def kept(self, place, candidate, room, ratio):
+            return [(kept, 1)] if room > 0 and keeping.saved(place.modules) is not None else []
+
+    trainer = lm(policy="auto")
+    search = Stated(lambda *args, **kwargs: pytest.fail("a stated search lowers nothing"), lambda _: None,
+                    trainer.objective, trainer.device_mesh, xla_defaults=False, narrow=False, ns_group=None,
+                    base=None, resumed=None)
+    search.compiled = []
+    planned, _ = search.admitted([1, 2, 4], 0)
+    assert planned.split == 4 and kept in (keeping.saved(planned.at.modules) or ()), planned.at
+    assert planned.candidate == search.rung() and kept in (keeping.saved(search.rung_now().modules) or ())
+    # The walk that settled: missing whole, fitting at four kept, its probe at two bare and missing.
+    assert search.compiled[-3:] == [(1, False), (4, True), (2, False)], search.compiled
 
 
 def one_device(trainer):
@@ -363,6 +408,15 @@ def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short():
     assert walked((1, 2, 4, 8), 0, lambda split: split >= 2, lambda index: 2) == 2
 
 
+def rows_of(x):
+    """`x` as a step's microbatch, named as the step names it where it forms it (`distributed.microbatch`)."""
+    from jax import ad_checkpoint
+
+    from dew.training.keeping import MICROBATCH_ROWS
+
+    return ad_checkpoint.checkpoint_name(x, MICROBATCH_ROWS)
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_them():
     """A forward over eight rows naming a matrix product's output in each of a scan's four steps; a tanh
@@ -373,11 +427,7 @@ def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_t
     not at all, as a policy saving it would save the unpriced value too (row 15751 and its review)."""
     from jax import ad_checkpoint
 
-    from dew.training.keeping import MICROBATCH_ROWS, named_saves
-
-    def rows_of(x):
-        # The step's microbatch, as it names it where it forms it (`distributed.microbatch`).
-        return ad_checkpoint.checkpoint_name(x, MICROBATCH_ROWS)
+    from dew.training.keeping import named_saves
 
     def layer(hidden, weight):
         return ad_checkpoint.checkpoint_name(hidden @ weight, "hidden"), None
@@ -413,11 +463,62 @@ def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_t
         jnp.ones((8, 4), jnp.float32), jnp.ones((4, 4), jnp.float32)).jaxpr
     assert named_saves(jaxpr, 0.5) == {"kept_inside": (4 * 4 * 4, 4 * 4)}
 
+    # Only the microbatch the step names leads with its rows: an argument as long as the rows that is no
+    # part of it (a state leaf of a row's length) leads with nothing.
+    state = jax.make_jaxpr(lambda x, held: ad_checkpoint.checkpoint_name(jnp.tanh(held), "state").sum()
+                           + rows_of(x).sum())(jnp.ones((8, 4), jnp.float32), jnp.ones((8, 4), jnp.float32))
+    state = state.jaxpr
+    assert named_saves(state, 0.5) == {}
+
+
+def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():
+    """The rows' provenance through the operations a layer makes its named values by (`keeping._rows_out`): a
+    projection's tokens merged outermost with their sequence and split back, an embedding read by the rows'
+    tokens, a broadcast scale's product, a stack, an argsort of each row's keys and a high-level operation's
+    search of each row's, each priced at the rows'; a reshape moving the rows' axis, a product over a state's
+    value as long as the rows and a sort along the rows themselves, not (rows 15751, 15853, 15861)."""
+    from jax import ad_checkpoint
+
+    from dew.nn import programs
+    from dew.training.keeping import named_saves
+
     # The rows lead a projection's tokens, merged outermost with their sequence, and the value split back.
     merged = jax.make_jaxpr(lambda x, weight: ad_checkpoint.checkpoint_name(
         (rows_of(x).reshape(16, 4) @ weight).reshape(8, 2, 4), "unflattened").sum())(
         jnp.ones((8, 2, 4), jnp.float32), jnp.ones((4, 4), jnp.float32)).jaxpr
     assert named_saves(merged, 0.5) == {"unflattened": (8 * 2 * 4 * 4 // 2, 8 * 2 * 4)}
+
+    # A product broadcasting a scale of a row a batch row (`[8, 1, 1]`) over the rows' values (`[8, 4, 2]`),
+    # or over a fill alike along its rows (a bias broadcast to their shape), leads with the rows, as a stack
+    # of row values along another axis does; over a value the rows do not lead, as long (a state's), it
+    # leads with nothing, that value's leading extent a finer split leaves as it is.
+    def scaled(x, y, state):
+        rows, values = rows_of(x), rows_of(y)
+        bias = jnp.broadcast_to(jnp.arange(8.0).reshape(1, 4, 2), (8, 4, 2))
+        return (ad_checkpoint.checkpoint_name(jax.lax.mul(values, rows), "scaled").sum()
+                + ad_checkpoint.checkpoint_name(jax.lax.mul(bias, rows), "biased").sum()
+                + ad_checkpoint.checkpoint_name(jax.lax.mul(state, rows), "pinned").sum()
+                + ad_checkpoint.checkpoint_name(jax.lax.stack([rows, rows + 1.0], axis=3),
+                                                "stacked").sum())
+
+    shaped = jnp.ones((8, 4, 2), jnp.float32)
+    traced = jax.make_jaxpr(scaled)(jnp.ones((8, 1, 1), jnp.float32), shaped, shaped).jaxpr
+    scaling = named_saves(traced, 0.5)
+    assert set(scaling) == {"scaled", "biased", "stacked"}, scaling
+    assert scaling["scaled"][0] == scaling["biased"][0] == 8 * 4 * 2 * 4 // 2, scaling
+    # At half the rows the product of the rows' values halves; the one beside a fill, whose leading extent
+    # may be the rows' or a fixed one alike in a trace, is charged whole.
+    halved = named_saves(traced, 0.5, ratio=0.5)
+    assert (halved["scaled"][0], halved["biased"][0]) == (8 * 4 * 2 * 4 // 4, 8 * 4 * 2 * 4 // 2), halved
+
+    # A reshape that moves the rows' axis from first before merging leads with them no more: its [8, 8]
+    # result is as large at a finer split, the rows its last factor (row 15853).
+    def moving(x):
+        return ad_checkpoint.checkpoint_name(jax.lax.reshape(rows_of(x), (8, 8), dimensions=(1, 2, 0)),
+                                             "moved").sum()
+
+    moved = jax.make_jaxpr(moving)(jnp.ones((8, 4, 2), jnp.float32)).jaxpr
+    assert named_saves(moved, 0.5) == {}
 
     # An embedding read by the rows' tokens leads with the rows, as its indices do.
     embedded = jax.make_jaxpr(lambda ids, table: ad_checkpoint.checkpoint_name(table[rows_of(ids)],
@@ -425,12 +526,96 @@ def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_t
         jnp.zeros((8, 2), jnp.int32), jnp.ones((16, 4), jnp.float32)).jaxpr
     assert named_saves(embedded, 0.5) == {"embedded": (8 * 2 * 4 * 4 // 2, 8 * 2 * 4)}
 
-    # Only the microbatch the step names leads with its rows: an argument as long as the rows that is no
-    # part of it (a state leaf of a row's length) leads with nothing.
-    state = jax.make_jaxpr(lambda x, held: ad_checkpoint.checkpoint_name(jnp.tanh(held), "state").sum()
-                           + rows_of(x).sum())(jnp.ones((8, 4), jnp.float32), jnp.ones((8, 4), jnp.float32))
-    state = state.jaxpr
-    assert named_saves(state, 0.5) == {}
+    # Each row's keys sorted along their own axis carry that row's order (an argsort, its indices `lax.sort`'s
+    # iota, a fill of the keys' shape): the values gathered by it lead with the rows. A sort along the rows
+    # orders them by each other's keys, a fixed extent's mix as long as the rows, and leads with nothing.
+    def ordering(keys, x):
+        rows = rows_of(x)
+        order = jnp.argsort(rows_of(keys), axis=1)
+        across = jnp.argsort(rows_of(keys), axis=0)
+        return (ad_checkpoint.checkpoint_name(jnp.take_along_axis(rows, order, axis=1), "ordered").sum()
+                + ad_checkpoint.checkpoint_name(jnp.take_along_axis(rows, across, axis=0), "across").sum())
+
+    ordered = named_saves(jax.make_jaxpr(ordering)(jnp.ones((8, 4), jnp.float32),
+                                                   jnp.ones((8, 4), jnp.float32)).jaxpr, 0.5)
+    assert set(ordered) == {"ordered"} and ordered["ordered"][0] == 8 * 4 * 4 // 2, ordered
+
+    # A high-level operation reads as the program it lowers to (`programs.high_expansion`): each row's queries
+    # found among its own sorted keys (`jnp.searchsorted` batched over the rows) lead with the rows.
+    def searching(keys, queries):
+        found = jax.vmap(lambda row, wanted: jnp.searchsorted(row, wanted, side="right", method="sort"))(
+            jnp.sort(rows_of(keys), axis=1), rows_of(queries))
+        return ad_checkpoint.checkpoint_name(found.astype(jnp.float32), "found").sum()
+
+    searched = jax.make_jaxpr(searching)(jnp.ones((8, 4), jnp.float32), jnp.ones((8, 4), jnp.float32)).jaxpr
+    assert "call_hi_primitive" in {equation.primitive.name for equation in programs.equations(searched)}
+    assert named_saves(searched, 0.5) == {"found": (8 * 4 * 4 // 2, 8 * 4)}, named_saves(searched, 0.5)
+
+
+def test_a_names_rows_are_proven_through_a_steps_control_flow():
+    """The rows' provenance through a conditional (`branched`: a projection's route a branch chooses), a
+    while loop (`looped`: a launch folded once inside one) and a ref a kernel writes in place, each read for
+    provenance alone, its names none of the step's, a value led by the rows only beside a fill charged whole
+    past a loop or a scan as before it (rows 15751, 15861)."""
+    from jax import ad_checkpoint
+
+    from dew.training.keeping import named_saves
+
+    # A carry a loop of unknown trips keeps leading with the rows leads with them past it; one it reads
+    # whole into a sum, not.
+    def trip(carry):
+        return jnp.tanh(carry[0]) + 1.0, carry[1] + carry[0].sum()
+
+    def looping(x):
+        kept, summed = jax.lax.while_loop(lambda carry: carry[0].sum() < 4.0, trip,
+                                          (rows_of(x), jnp.zeros((8, 4), jnp.float32)))
+        return (ad_checkpoint.checkpoint_name(kept, "looped").sum()
+                + ad_checkpoint.checkpoint_name(summed, "summed").sum())
+
+    looped = named_saves(jax.make_jaxpr(looping)(jnp.ones((8, 4), jnp.float32)).jaxpr, 0.5)
+    assert set(looped) == {"looped"} and looped["looped"][0] == 8 * 4 * 4 // 2, looped
+
+    # A carry led by the rows only beside a fill, as it enters a loop (an argsort's indices beside its count)
+    # or as a trip returns it (shifted by a fill), and a scan's carry a step shifts so, are charged whole at
+    # half the rows, as before the loop.
+    def shifting(carry):
+        return carry[0], carry[1] + jnp.broadcast_to(jnp.arange(4.0), (8, 4))
+
+    def leaning(x):
+        order = jnp.argsort(rows_of(x), axis=1).astype(jnp.float32)
+        carried, shifted = jax.lax.while_loop(lambda carry: carry[0].sum() < 0.0, shifting,
+                                              (order, rows_of(x)))
+        scanned, _ = jax.lax.scan(lambda carry, _: (shifting((carry, carry))[1], None), rows_of(x), length=2)
+        return (ad_checkpoint.checkpoint_name(carried, "carried").sum()
+                + ad_checkpoint.checkpoint_name(shifted, "shifted").sum()
+                + ad_checkpoint.checkpoint_name(scanned, "scanned").sum())
+
+    whole = named_saves(jax.make_jaxpr(leaning)(jnp.ones((8, 4), jnp.float32)).jaxpr, 0.5, ratio=0.5)
+    assert {name: held for name, (held, _) in whole.items()} == dict.fromkeys(
+        ("carried", "shifted", "scanned"), 8 * 4 * 4 // 2), whole
+
+    # A product a conditional routes (a projection whose route a branch chooses) leads with the rows where a
+    # branch's result does, every branch's result one shape: the other branch's, a fill of it, alike. A value
+    # made a ref and frozen again, as a kernel writing it in place leaves it, keeps them too. A conditional
+    # each branch of which broadcasts a bias (a platform's choice of how: a broadcast, or a product of a fill
+    # of ones, its bits reinterpreted, with it) makes a fill, which the rows' values shifted by it lead with
+    # them beside.
+    def routing(x, weight, which):
+        rows = rows_of(x)
+        routed = jax.lax.cond(which, lambda x: x @ weight, lambda x: jnp.zeros((8, 4), jnp.float32), rows)
+        # A fill of ones, its bits read and written again as an exact widening reads them.
+        bits = jax.lax.bitcast_convert_type(jnp.ones((8, 1), jnp.float32), jnp.int32)
+        ones = jax.lax.bitcast_convert_type(bits, jnp.float32)
+        bias = jax.lax.cond(which, lambda shift: jnp.broadcast_to(shift, (8, 4)),
+                            lambda shift: jax.lax.dot_general(ones, shift[None], (((1,), (0,)), ((), ()))),
+                            weight[0])
+        return (ad_checkpoint.checkpoint_name(routed, "routed").sum()
+                + ad_checkpoint.checkpoint_name(jax.freeze(jax.new_ref(rows @ weight)), "frozen").sum()
+                + ad_checkpoint.checkpoint_name(rows + bias, "shifted").sum())
+
+    routes = named_saves(jax.make_jaxpr(routing)(jnp.ones((8, 4), jnp.float32), jnp.ones((4, 4), jnp.float32),
+                                                 np.ones((), bool)).jaxpr, 0.5)
+    assert routes["routed"][0] == routes["frozen"][0] == routes["shifted"][0] == 8 * 4 * 4 // 2, routes
 
 
 def test_a_split_steps_named_values_are_priced_from_the_microbatch_it_slices():

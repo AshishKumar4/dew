@@ -1768,7 +1768,7 @@ class FitSearch[LossT, EffectsT]:
             self.at(rung)
             named.append(self.rung())
             _log.warning(said, json.dumps(self.current(), sort_keys=True))
-            return walked(candidates, first, self.kept_walk(rung), after, coarsest=0)
+            return self.kept_walked(candidates, first, rung, after)
 
         narrow, group = self.narrow, self.ns_group
         # What its joined Newton-Schulz stacks hold by count, every process's the same (0: it joins none, or
@@ -1918,21 +1918,34 @@ class FitSearch[LossT, EffectsT]:
         measured miss of it reads as left, a device's bytes, `kept_walk`): each name the traced step of
         `candidate` marks values by (`keeping.named_saves`, `ratio` of its rows at the place's) that the
         place recomputes, chosen within `room` (`keeping.chosen`), those every process keeps (`gather`, which
-        every process calls), sorted, each process's bytes its own. Empty where the place saves by no list."""
+        every process calls), sorted, each process's bytes its own. Empty where the place saves by no list;
+        with no room, its step's names unread, an empty offer still gathered (row 15919)."""
         kept = keeping.saved(place.modules)
-        named = {} if kept is None or candidate is None or candidate.traced is None else keeping.named_saves(
-            candidate.traced, candidate.share)
-        taken = keeping.chosen([(name, int(held * ratio), made) for name, (held, made) in named.items()
+        named = ({} if kept is None or candidate is None or candidate.traced is None or room <= 0
+                 else keeping.named_saves(candidate.traced, candidate.share, ratio))
+        taken = keeping.chosen([(name, held, made) for name, (held, made) in named.items()
                                 if name not in (kept or ())], room)
         common = set.intersection(*(set(each) for each in self.gather([name for name, _ in taken])))
         return sorted((name, held) for name, held in taken if name in common)
 
-    def kept_walk(self, place: Rung) -> Callable[[int], bool]:
-        """`fits_here` for a walk of `place` (`climbed`'s `ask`), each compile's place its evidence alone:
+    def kept_walked(self, candidates: Sequence[int], first: int, place: Rung,
+                    after: Callable[[int], int | None]) -> int | None:
+        """`walked` over `place` (`kept_walk`), the search then put back at the rung its split fitted at: a
+        coarser split's probe past that fit, which missed, leaves another installed (the bare base past a
+        kept fit), where the plan the walk found was not (`found`'s `fits_at`; row 15914)."""
+        won: dict[int, Rung] = {}
+        split = walked(candidates, first, self.kept_walk(place, won), after, coarsest=0)
+        if split is not None:
+            self.at(won[split])
+        return split
+
+    def kept_walk(self, place: Rung, won: dict[int, Rung]) -> Callable[[int], bool]:
+        """`fits_here` for a walk of `place` (`kept_walked`), each compile's place its evidence alone:
         `place` first; past a miss, its base keeping what that miss reads room for (`MemoryMiss.room_at`,
         `kept`: its step's names at the split's rows), chosen before the compile the walk makes, none after a
         fit (row 15751); a kept program that misses asks its split again as its base. A run's own remat
-        (`remat_set`), which it compiles at alone, is its own base, nothing kept beside it."""
+        (`remat_set`), which it compiles at alone, is its own base, nothing kept beside it. Each split that
+        fits is noted in `won` with the rung it fitted at."""
         keeps, missed = not self.remat_set, []
         base = dataclasses.replace(place, modules=keeping.unkept(place.modules)) if keeps else place
 
@@ -1942,13 +1955,17 @@ class FitSearch[LossT, EffectsT]:
                 miss = self.misses.get(last[::-1])
                 room = 0 if miss is None else miss.room_at(split) // self.factor
                 kept = [name for name, _ in self.kept(base, self.lowered.get(last), room, last[0] / split)]
-            self.at(place if last is None else base if not kept else
-                    dataclasses.replace(base, modules=keeping.saving(base.modules, kept)))
+            asked = (place if last is None else base if not kept else
+                     dataclasses.replace(base, modules=keeping.saving(base.modules, kept)))
+            self.at(asked)
             fit = self.fits_here(split)
             if not fit and kept:
-                self.at(base)
+                asked = base
+                self.at(asked)
                 fit = self.fits_here(split)
-            if not fit:
+            if fit:
+                won[split] = asked
+            else:
                 missed.append((split, self.rung()))
             return fit
         return fits

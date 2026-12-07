@@ -313,7 +313,7 @@ class Interval:
                                                                           compare=False)
     """Where each watched step is handed as the loop watches it (`LogWriter.watch`): a thread that waits on
     each in order and notes when it finished (`noted`), so no commit finishes unseen between the loop's last
-    look and its log's read (train 1681's review of row 15784); None where nothing watches."""
+    look and its log's read (row 15784); None where nothing watches."""
     watch: _Watch = dataclasses.field(default_factory=_Watch, repr=False, compare=False)
     """How far that thread has noted the steps handed to it, shared by every copy of the interval."""
     window: int = 1
@@ -505,9 +505,7 @@ class Interval:
                 done = time.time()
             elif not self.watched or self.watched[-1][0] != step:
                 self.watched_step(step, loss)
-        # Its earlier steps the loop has not seen done, which its read waits on before its own (`Taken.read`).
-        unseen = tuple((at, value) for at, value in self.watched if at < step) if self.tallies else ()
-        taken = Taken(step, self, dataclasses.replace(self), reading, done, tuple(self.tallies), unseen,
+        taken = Taken(step, self, dataclasses.replace(self), reading, done, tuple(self.tallies),
                       self.watch.handed if self.watching is not None else -1)
         self.tallies = []
         if self.tokens_counted and book is not None:
@@ -682,27 +680,10 @@ class Taken(NamedTuple):
     done: float | None
     tallies: tuple[Tally, ...] = ()
     """The host's counts through each of its steps, where an update pools several (`Interval.tallies`)."""
-    unseen: tuple[tuple[int, _Settled], ...] = ()
-    """Its earlier steps the loop had not seen done as it took the log, each by its loss, where an update
-    pools several: its read waits on each still running first, in order, which notes when it finished
-    (`observed`)."""
     watched: int = -1
     """The latest of its steps handed to the watching thread as it took the log (`Interval.watched_step`): its
     read waits for the thread to note it before it ends its interval, whatever the loop saw done since, so
     no finish the thread saw is noted after the interval ended (row 15857)."""
-
-    def observed(self) -> dict[int, float]:
-        """When each of its steps the loop had not seen done finished (`unseen`), read where it was still
-        running: waited on in order, each done as its wait returns; one already done when its turn comes
-        is unknown, as no wait saw it finish (a fit that paused before its loop saw a commit finish, train
-        1668's review of row 15749). On the reader, which waits on the log's own later step after them, so
-        no step waits the longer."""
-        noted = {}
-        for at, loss in self.unseen:
-            if not loss.is_ready():
-                jax.block_until_ready(loss)
-                noted[at] = time.time()
-        return noted
 
     def ready(self) -> bool:
         """Whether the read would not wait on the devices."""
@@ -717,13 +698,11 @@ class Taken(NamedTuple):
         # Every step handed to the watching thread through its take noted first, so none finished unseen and
         # the earliest finish of each is noted before its interval ends.
         self.interval.awaited(self.watched)
-        noted = self.observed()
         read = on_host(self.reading, self.step)
         # Its step was done when the read returned at the latest, or where the loop first saw it done as it
         # stepped (`Interval.retired`): a reader that runs late, after the loop took the next log, would
         # otherwise end this interval past the next one's `done`, leaving that one no seconds and no rates.
         retired, earlier = self.interval.retired(self.step)
-        earlier = {**noted, **earlier}
         # Taken done, its step was done when the loop took it, or earlier where the watcher saw it finish.
         done = retired if self.done is None else min(retired, self.done)
         # A log read late is done no earlier than the one read before it.
@@ -737,7 +716,8 @@ class Taken(NamedTuple):
     def closed(self, read: Reading, done: float, earlier: Mapping[int, float]) -> Closed | None:
         """The last of its steps that committed an update (`Reading.closed`), its counts through it and where
         the devices finished it: its own `done` where it is the log's step, else where the loop first saw it
-        done as it stepped (`Interval.seen`) or its read saw it finish (`observed`), `earlier`. None where
+        done as it stepped (`Interval.seen`) or the writer's watcher saw it finish (`LogWriter.watch`),
+        `earlier`. None where
         none committed, or where no one saw the step that committed finish: those steps' seconds are rated
         with the next commit seen to finish, never another step's (review of row 15749); a fit's last log
         rates none of them, no report rather than a wrong one."""
