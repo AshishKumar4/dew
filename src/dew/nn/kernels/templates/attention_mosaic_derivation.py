@@ -2,15 +2,19 @@
 launch's config from its family's facts and the call's extents (`_derived`), the value columns and stages it
 walks, and the facts its priced choices read (`_priced`)."""
 
+import collections
 import dataclasses
 import functools
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Hashable, Iterable, Sequence
 
+import jax
 import jax.numpy as jnp
 import tokamax
 
+from dew import _cache
+from dew._facts import Held
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import band, mosaic, resources, swizzling
+from dew.nn.kernels.templates import assembled, band, cost, emission, mosaic, report, resources, swizzling
 from dew.nn.kernels.templates.attention import Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
@@ -23,6 +27,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     stagings,
     walked_extents,
 )
+from dew.nn.kernels.templates.base import DERIVATIONS_HELD, derivation_contexts
 
 WARPGROUP_WARPS = 4
 """The warps of a consumer role, a warpgroup's."""
@@ -101,15 +106,49 @@ def _planned_stages(family: mosaic.Family, scope_of: Callable[[int], resources.S
     return floor if planned is None else planned[0].stages
 
 
-def cheapest[T](candidates: list[T], price: Callable[[T], tuple | float | None]) -> T:
+def ranks(candidates: Sequence, target: targets.GpuTarget) -> bool:
+    """Whether `candidates` are priced on `target` rather than taking the first."""
+    return (len(candidates) > 1 and bool(target.multiprocessors)
+            and bool(cost.rates(target, device=False).tensor))
+
+
+def _price_key[T](price: Callable[[T], tuple | float | None], candidate: T) -> tuple:
+    """Ordering key for a candidate's `price`: priced before unpriced (`None`)."""
+    each = price(candidate)
+    return (each is None, () if each is None else each)
+
+
+def cheapest[T](candidates: Sequence[T], price: Callable[[T], tuple | float | None]) -> T:
     """The candidate `price` prices least, every one it prices before any it cannot (`None`), order breaking
     ties alone: an unpriced candidate wins only where none is priced, never by its place in the list, which
     states no measured speed."""
-    def key(candidate: T) -> tuple:
-        each = price(candidate)
-        return (each is None, () if each is None else each)
+    return min(candidates, key=functools.partial(_price_key, price))
 
-    return min(candidates, key=key)
+
+def cheapest_category[T, K: Hashable](candidates: Sequence[T], price: Callable[[T], tuple | float | None],
+                                      category: Callable[[T], K]) -> K:
+    """`category(cheapest(candidates, price))`, short-circuiting when all candidates share one category or
+    an earlier rival beats every candidate of the competing category."""
+    groups: dict[K, list[tuple[int, T]]] = {}
+    for index, candidate in enumerate(candidates):
+        groups.setdefault(category(candidate), []).append((index, candidate))
+    if len(groups) == 1:
+        return next(iter(groups))
+    ordered = sorted(groups.items(), key=lambda group: len(group[1]))
+    winner, first_group = ordered[0]
+    best = min((*_price_key(price, candidate), index) for index, candidate in first_group)
+    if len(ordered) == 2:
+        other_category, other_group = ordered[1]
+        for index, candidate in other_group:
+            if (*_price_key(price, candidate), index) < best:
+                return other_category
+        return winner
+    for each_category, group in ordered[1:]:
+        for index, candidate in group:
+            key = (*_price_key(price, candidate), index)
+            if key < best:
+                best, winner = key, each_category
+    return winner
 
 
 def _priced(target: targets.GpuTarget) -> targets.GpuTarget:
@@ -297,3 +336,47 @@ def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mo
     units = [unit(width) for width in widths]
     return config.columns == 1 or (not config.fused and all(
         (width / config.columns) % unit == 0 for width, unit in zip(widths, units, strict=True)))
+
+
+_BACKWARD_PRICE_WORK: collections.OrderedDict[
+    Hashable, Held[tuple[tuple[bool, emission.Work, int, int | None], ...] | None]
+] = collections.OrderedDict()
+"""Hookless backward pricing work keyed by `(hookless_op, operand_specs, config, target, contexts)` so
+paramless score-hook variants reuse the plain backward's traced kernel work."""
+
+
+def backward_price_work(
+    hookless,
+    ba: tokamax.BoundArguments,
+    operands: tuple,
+    config: BackwardTiles,
+    target: targets.GpuTarget,
+    dq_prefix: str,
+) -> tuple[tuple[bool, emission.Work, int, int | None], ...] | None:
+    """Trace `hookless`'s backward launch at `config` and return `(is_dq, work, programs, held)` per
+    emitted kernel, cached across calls sharing the same hookless launch, operand shapes, config, target
+    and derivation contexts (`_cache.holding`)."""
+    leaves, structure = jax.tree.flatten(operands)
+    operand_specs = (structure, tuple((tuple(leaf.shape), str(leaf.dtype))
+                                      if hasattr(leaf, "dtype") and hasattr(leaf, "shape") else leaf
+                                      for leaf in leaves))
+    work_key = (hookless, operand_specs, config, target, derivation_contexts())
+
+    def trace_work() -> tuple[tuple[bool, emission.Work, int, int | None], ...] | None:
+        identity = report._identity(hookless, ba, target)
+
+        def priced(*args):
+            return hookless._fwd(*args, interpret=False, config=config)[0]
+
+        priced.__name__ = priced.__qualname__ = (
+            f"priced_{type(hookless).__name__}_l{report._digest(identity)}_c{report._digest(repr(config))}")
+        with report.launching(hookless, ba, config):
+            traced = jax.make_jaxpr(priced)(*operands)
+        if not (found := emission.launched_kernels(traced.jaxpr)):
+            return None
+        return tuple(
+            (assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
+             launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target))
+            for kernel, launched in found)
+
+    return _cache.holding(_BACKWARD_PRICE_WORK, work_key, trace_work, DERIVATIONS_HELD)

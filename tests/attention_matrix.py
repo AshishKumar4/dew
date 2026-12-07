@@ -127,13 +127,13 @@ def _form(case: dict[str, str]) -> tuple[bool | None, bool]:
 
 def _backward_op(case: dict[str, str]):
     """`case`'s Mosaic backward op, its bound arguments and the device it is read for, under the case's
-    generation (`attention_mosaic._backward_call`)."""
+    generation (`attention_mosaic._backward_call`): abstract operand specs, no materialized buffers."""
     heads, kv_heads, width, dtype, spans, _ = _case(case)
-    query = jnp.zeros((1, LENGTH, heads, width), dtype)
-    key = jnp.zeros((1, LENGTH, kv_heads, width), dtype)
-    params = tuple(jnp.zeros(_param_shape(BIAS[case["hook"]], heads), jnp.float32) for _ in range(2)
-                   ) if case["hook"] in BIAS else ()
-    residuals = _residuals(query.shape)
+    query = jax.ShapeDtypeStruct((1, LENGTH, heads, width), dtype)
+    key = jax.ShapeDtypeStruct((1, LENGTH, kv_heads, width), dtype)
+    params = (tuple(jax.ShapeDtypeStruct(_param_shape(BIAS[case["hook"]], heads), jnp.float32)
+                    for _ in range(2)) if case["hook"] in BIAS else ())
+    residuals = jax.eval_shape(lambda: _residuals(query.shape))
     natural, accurate = _form(case)
     natural = attention_mosaic.NATURAL if natural is None else natural
     op, args = attention_mosaic._backward_call(query, key, key, spans, _hooks(case, params), query, residuals,
@@ -214,16 +214,35 @@ def pin_of(case: dict[str, str], *, certified: bool = False) -> attention_mosaic
     return config
 
 
+def _launch_form(config: attention_mosaic.BackwardTiles) -> str:
+    """The matrix `launch` axis value for a Mosaic backward config."""
+    return "shared-keys" if config.shared_keys else "one" if config.fused else "two"
+
+
+@functools.cache
+def _supported_launches(call: tuple[tuple[str, str], ...]) -> frozenset[str]:
+    """The matrix `launch` axis values the Mosaic backward derivation offers for `call`: derived once per
+    call through `MosaicBackward.derived_category` without retaining bound operand arrays across calls."""
+    case = dict(call)
+    with generation.assumed(case["generation"]):
+        op, ba, target = _backward_op(case)
+        winner = op.derived_category(ba, target, _launch_form)
+        if winner is None or winner == "two":
+            return frozenset({"two"})
+        two_pin = attention_mosaic.BackwardTiles(
+            64, 64, 2, 1, columns=2 if case["width"] == "256" else 1, family=WGMMA, **FED)
+        if op.legal(ba, two_pin, target):
+            return frozenset({winner, "two"})
+        return frozenset({winner})
+
+
 def supported(case: dict[str, str]) -> bool:
     """Whether the route's derivation offers `case` (tests/kernel_matrix.py's census): its backward on the
     Mosaic mainloop in the case's launch form (the one launch only where the derivation takes one,
     `pin_of`), or on another mainloop in two. The derivation's offer, not what a run takes: certification
     steps a proposal that spills to the next, which may be another form (`served`)."""
-    try:
-        pin_of(case)
-    except ValueError:
-        return False
-    return True
+    call = tuple((axis, value) for axis, value in case.items() if axis != "launch")
+    return case["launch"] in _supported_launches(call)
 
 
 def served(case: dict[str, str]) -> bool:
