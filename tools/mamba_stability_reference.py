@@ -56,24 +56,17 @@ def recorded(name: str) -> dict:
     import functools
 
     import jax
-    import numpy as np
     import test_recurrence_stability as stability
     from mamba_sites import ruled, sites
+    from matrix_reference import with_truth
     from recorded_references import record_case
-    from reference_error import widened
     from test_recurrence_chunk import token_by_token
 
     site = sites()[name]
     answer = answers(site)
     exact = jax.jit(lambda arrays: ruled(functools.partial(token_by_token, stability.SITES["rated"]), arrays,
                                          site.leaves))
-
-    def evaluate(inputs):
-        with jax.enable_x64(new_val=True):
-            truth = exact(widened(inputs))
-        return answer(inputs), {leaf: np.asarray(value, np.float64) for leaf, value in truth.items()}
-
-    return record_case(name, answer.draw, evaluate, store_inputs=False, summary=True)
+    return record_case(name, answer.draw, with_truth(answer, exact), store_inputs=False, summary=True)
 
 
 def main() -> None:
