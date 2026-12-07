@@ -513,14 +513,15 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         if fixed or statement.meaning is None:
             raise ValueError(f"{statement.contract}: a launch binds a meaning of its operands alone")
         return _launched(statement.meaning, realization, _launch_kind(statement, realization))
-    if realization.pulled is not None:
+    if (pulled := realization.pulled) is not None:
         if fixed or statement.meaning is None:
             raise ValueError(f"{statement.contract}: a stated reverse binds a meaning of its operands alone")
         # Its spans its kind's classification alone, as a launch's rule's own are: no reader takes its
         # forward, which returns its saved values beside its value, or its reverse for the meaning or an
         # operation the kind names (`Protected.computes`).
-        return _stated(statement.meaning, realization,
-                       type(kind)() if isinstance(kind, (Protected, KernelGlue)) else kind)
+        stated = _tangent_kind(statement, realization)
+        return _stated(statement.meaning, realization, pulled,
+                       type(stated)() if isinstance(stated, (Protected, KernelGlue)) else stated)
     scheduled = realization.schedule or (lambda *tangents: tangents)
     if isinstance(law, StraightThrough):
         return contracted("test_a_surrogate_holds_every_order")(surrogate(
@@ -578,10 +579,10 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     return bound
 
 
-def _stated[Value](meaning: Callable[..., Value], realization: Realization, kind: TangentKind
-                   ) -> Callable[..., Value]:
-    """`realization`'s value with its own first-order reverse (`Realization.pulled`, reading what its
-    `forward` saves, `pulled(saved, operands, cotangent, live)` the cotangents of the `live` leaves), its
+def _stated[Value](meaning: Callable[..., Value], realization: Realization, pulled: Callable,
+                   kind: TangentKind) -> Callable[..., Value]:
+    """`realization`'s value with its own first-order reverse (`pulled`, `Realization.pulled`, reading what
+    its `forward` saves, `pulled(saved, operands, cotangent, live)` the cotangents of the `live` leaves), its
     forward mode and every order above the first `meaning`'s, its spans `kind`, through
     `generation.linear_tangent` without a launch's barriers (`bind`'s, a stated reverse). Where no
     derivative is taken its value is the realization's own (`primal`), its forward's saving only a
@@ -593,7 +594,7 @@ def _stated[Value](meaning: Callable[..., Value], realization: Realization, kind
 
     forward = saving_nothing if realization.forward is None else realization.forward
     return contracted("test_a_stated_reverse_holds_every_order")(linear_tangent(
-        forward, realization.pulled, meaning, kind=kind, live_cotangents=True,
+        forward, pulled, meaning, kind=kind, live_cotangents=True,
         zero_cotangents=realization.zero_cotangents,
         primal=None if realization.forward is None else realization.value))
 
