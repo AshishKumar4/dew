@@ -141,7 +141,7 @@ def _pooled_draws(label: str, references: int, pieces: list | None = None):
     site, `drawn(start, stop)` the pooled draws of those seeds, refused past the seeds the records hold
     from seed 0 on. Draws from map tasks on several host classes pool (`map_judge.host_class`): each draw
     holds both arms' errors from the float64 truth its own host computed, so a pool of classes judges Dew's
-    arithmetic as one class's pool does (owner, 2026-12-02: CI pins no CPU); the classes are logged."""
+    arithmetic as one class's pool does when CI does not pin a CPU; the classes are logged."""
     pieces = pooled_units(label) if pieces is None else pieces
     held = pieces[-1][1]
     modes = {payload["refused"] for _, _, payload in pieces}
@@ -182,10 +182,10 @@ def _judged_pooled(label: str, verdict: Verdict) -> None:
     `verdict`, the leaves of narrow rows read off its first draw. Where that verdict leaves a pool its map
     tasks drew on several host classes undecided (Inconclusive), each class is judged alone over its own
     draws (`_by_class`), and the site passes where every class resolves and passes: the check's draws are
-    one arithmetic's, which a pool of classes is not (train 1598: a site on par on each of two host classes
-    alone and Inconclusive pooled, its scalar gate's ulp-sized errors shifted between the classes). A class
-    short of its stage's draws, or not passing alone, keeps the pooled verdict; a pooled decided failure
-    (GateFailure) is the site's, never judged by class (Main, 2026-12-03)."""
+    one arithmetic's, which a pool of classes is not (a site on par on each of two host classes alone can
+    be Inconclusive pooled when scalar ulp-sized errors shift between classes). A class short of its stage's
+    draws, or not passing alone, keeps the pooled verdict; a pooled decided failure (GateFailure) is the
+    site's, never judged by class."""
     records = pool_records(label)
     assert records is not None, "a judge pools its map tasks' records (POOL)"
     pieces, past = pooled(label, records)
@@ -217,7 +217,7 @@ def _hard_past(label: str, verdict: Verdict, drawn_for, held: int, past: list) -
     pool's own draws: every value finite, the worst row within its factor of the reference's, and each row of
     float64 zero within its factor of the reference's residue (`_judgement` over every draw supplied, the
     pool's to `held` and the records past, at the site's tails, `site_tails`), a GateFailure naming each
-    leaf a rule fails (rows 15551, train 1634's review: a NaN, a wrong row or a residue on a range read past
+    leaf a rule fails (row 15551: a NaN, a wrong row or a residue on a range read past
     went unread). The ratio, each seed once, is the pool's own judgement's (`_verdicts`); a worst row one
     degree of freedom rules at a site that defers to its weighed check (`_judgement`'s `deferring`) is
     returned, left for that check as the pool's own judgement leaves it (row 15670)."""
