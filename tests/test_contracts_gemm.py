@@ -1482,6 +1482,8 @@ def test_a_launchs_forward_is_told_the_leaves_a_derivative_reaches():
             Realization(lambda x, w: x * w, **policy)
     with pytest.raises(ValueError):
         Realization(lambda x, w: x * w, launch=True, pulled=pulled, forward=forward, live_forward=True)
+    with pytest.raises(ValueError):
+        Realization(lambda x, w: x * w, launch=True, nested=False, live_forward=True)
 
 
 @pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])

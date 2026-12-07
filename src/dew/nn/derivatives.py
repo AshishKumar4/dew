@@ -437,9 +437,9 @@ class Realization:
         policy = (self.unread, not self.nested, self.primal, self.live_forward, self.traced)
         if not self.launch and any(policy):
             raise ValueError("a launch's policy (unread, nested, primal, live_forward, traced) is a launch's")
-        if self.live_forward and self.nested:
-            raise ValueError("a forward told its live leaves is not nested (nested=False): a nested level's "
-                             "forward is called without them")
+        if self.live_forward and (self.nested or self.forward is None):
+            raise ValueError("a forward told its live leaves is its own (forward), never nested: a nested "
+                             "level's forward, or the value saving nothing, is called without them")
         if self.pulled is None and (self.forward is not None or self.zero_cotangents):
             raise ValueError("a reverse's saved values and dropped outputs are its own pullback's (pulled)")
 
