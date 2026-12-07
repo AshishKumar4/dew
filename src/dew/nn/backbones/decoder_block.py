@@ -575,15 +575,19 @@ def scanned_remat() -> Iterator[None]:
         _SCANNED_REMAT.reset(token)
 
 
+_DELTA_PROJ_SAVES = (Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, *MLP_RESIDUALS)
+"""What 'minimal_with_delta_proj_scan_and_conv' keeps after the attention's names, which the rungs above it
+keep after the norms' outputs, each recipe's names in the order its name records (`remat_record`)."""
+
 REMAT_POLICIES: Mapping[str, RematPolicy] = {
     'full': RematPolicy(),
     'all_but_delta_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY,)),
     'all_but_recurrence_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY, Residual.LOG_LINEAR_LEVELS)),
+    'minimal_with_mixer_normed_delta_proj_scan_and_conv': RematPolicy(save=(
+        *ATTENTION_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED, *_DELTA_PROJ_SAVES)),
     'minimal_with_normed_delta_proj_scan_and_conv': RematPolicy(save=(
-        *ATTENTION_RESIDUALS, Residual.NORMED, Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV,
-        *MLP_RESIDUALS)),
-    'minimal_with_delta_proj_scan_and_conv': RematPolicy(save=(
-        *ATTENTION_RESIDUALS, Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, *MLP_RESIDUALS)),
+        *ATTENTION_RESIDUALS, Residual.NORMED, *_DELTA_PROJ_SAVES)),
+    'minimal_with_delta_proj_scan_and_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, *_DELTA_PROJ_SAVES)),
     'minimal_with_scan_and_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.SCAN, Residual.CONV,
                                                      *MLP_RESIDUALS)),
     'minimal_with_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.CONV, *MLP_RESIDUALS)),
@@ -602,6 +606,8 @@ largest first, and Dew's `all_but_delta_memory`, which recomputes only a
 delta rule's memory (a config's name; the ladder's rung is the next, which
 `RETIRED_RUNGS` restores it as), `all_but_recurrence_memory`, which recomputes
 it and log-linear attention's level reads a level at a time,
+`minimal_with_mixer_normed_delta_proj_scan_and_conv`, which keeps a mixer's own norm's output
+(`Residual.MIXER_NORMED`) beside the next one's saves,
 `minimal_with_normed_delta_proj_scan_and_conv`, which keeps each pre-norm's output (`Residual.NORMED`)
 beside the next one's saves, `minimal_with_delta_proj_scan_and_conv`, which keeps a
 gated delta net's projections' outputs beside `minimal_with_scan_and_conv`'s,
@@ -659,6 +665,7 @@ def remat_policy(
 
 DECODER_REMAT: tuple[RematPolicy | None, ...] = (
     None, REMAT_POLICIES['all_but_recurrence_memory'],
+    REMAT_POLICIES['minimal_with_mixer_normed_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_normed_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_scan_and_conv'], REMAT_POLICIES['minimal_with_conv'],
@@ -670,6 +677,9 @@ backward always does, and log-linear attention's level reads a level at a
 time (a call's peak a level's reads, for each level's formed twice), the one
 recurrence rung, so a model with either takes it where its step does not fit
 unrecomputed;
+'minimal_with_mixer_normed_delta_proj_scan_and_conv' keeps a mixer's own
+norm's output (a gated delta net's gated norm) beside the next rung's saves,
+so its backward forms that norm again for no out projection's weight gradient;
 'minimal_with_normed_delta_proj_scan_and_conv' keeps each pre-norm's output
 beside the next rung's saves, so its backward replays no norm for the rows its
 projections' weight gradients read, where the next rung replays each layer's

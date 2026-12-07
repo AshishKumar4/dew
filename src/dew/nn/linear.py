@@ -1564,7 +1564,8 @@ class GatedDeltaNet(nn.Module):
             # The scan read back in its projections' dtype, as Qwen3-Next's `.to(initial_dtype)` (the
             # query's); the norm scales, then the activation gates.
             out = self.norm(out.astype(mixed.dtype), gate)
-        out = out.reshape(B, S, self.value_features)
+        # The gated norm's output, its epilogue's or XLA's, as the out projection's weight gradient reads it.
+        out = checkpoint_name(out.reshape(B, S, self.value_features), Residual.MIXER_NORMED)
         return checkpoint_name(self.out_proj(out), Residual.DELTA_PROJ)
 
 

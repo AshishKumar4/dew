@@ -3,7 +3,6 @@ policy saves, offloads or recomputes by (`dew.nn.backbones.decoder_block.RematPo
 once, here, and named by its member where it is marked."""
 
 import contextlib
-import contextvars
 import enum
 
 from jax.ad_checkpoint import checkpoint_name
@@ -15,8 +14,10 @@ class Residual(enum.StrEnum):
     """A value a block names as it runs (`checkpoint_name`), each after the op that produced it:
     `normed` a pre-norm's output as its sublayer's projections read it, the rows each of their weights'
     gradients reads, which a rung keeping it spares the norm's replay in the backward (a seam norm's too,
-    `dew.nn.norms.RMSNorm.seam`), `kv_proj` latent attention's fused `kv_b_proj`, `output_gate` a gated
-    attention's gate (`gate_proj`) before it scales the context, `attention_output` the
+    `dew.nn.norms.RMSNorm.seam`), `mixer_normed` a mixer's own norm's output as its out projection reads it
+    (a gated delta net's gated norm, whether its chunked op's epilogue forms it or XLA does), which a rung
+    keeping it spares that norm's replay, `kv_proj` latent attention's fused `kv_b_proj`, `output_gate` a
+    gated attention's gate (`gate_proj`) before it scales the context, `attention_output` the
     attention call's result (`scaled_dot_product_attention`'s, local
     attention's), which a remat policy saves rather than replay the kernel
     (`dew.nn.dit`), `attention_kept` what the attention rule's backward reads of its forward (its
@@ -44,6 +45,7 @@ class Residual(enum.StrEnum):
     recompute silently."""
 
     NORMED = 'normed'
+    MIXER_NORMED = 'mixer_normed'
     Q_PROJ = 'q_proj'
     K_PROJ = 'k_proj'
     V_PROJ = 'v_proj'
@@ -117,17 +119,16 @@ DELTA_RULE_RESIDUALS = (Residual.CONTEXT, Residual.SCAN, Residual.CONV, *DELTA_R
 the delta rule's three."""
 
 
-RECOMPUTED: contextvars.ContextVar[tuple[str, ...] | None] = contextvars.ContextVar(
-    "recomputed", default=None)
+RECOMPUTED = _cache.RECOMPUTED
 """The residuals a decoder block's remat rung has the layers that compute them recompute, the block
-keeping every other (`dew.nn.backbones.decoder_block.RematPolicy.recompute`): a delta rule traced
-inside recomputes its memory in its backward where this names 'delta_memory'
+keeping every other (`dew.nn.backbones.decoder_block.RematPolicy.recompute`), its `value` None outside a
+rung: a delta rule traced inside recomputes its memory in its backward where this names 'delta_memory'
 (`dew.nn.kernels.recurrence_chunk._blocked_rule`), and keeps it otherwise, and log-linear attention its
 level reads a level at a time where it names 'log_linear_levels' (`recomputed_levels`). A block sets it as
-it traces its layers (`recomputing`); held here, beside the names, so a block reads it without importing a
-recurrence's kernels."""
+it traces its layers (`recomputing`); a context JAX keys its traces on (`dew._cache`), held here beside the
+names, so a block reads it without importing a recurrence's kernels."""
 
-RETAINED: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("explicitly_retained", default=())
+RETAINED = _cache.RETAINED
 """Names a checkpoint rung explicitly saves or offloads, including values a fused route may not write."""
 
 
@@ -136,7 +137,8 @@ def recurrence_output(x):
     recurrence's own, and `Residual.CONTEXT`, a mixer's output before its out projection, as MaxText's recipes
     keep it. A mixer whose gated norm follows its recurrence names the output the norm reads so, never the
     normed output (`dew.nn.kernels.recurrence_chunk`): a rung keeping it keeps one array a layer and forms the
-    norm again in XLA for the out projection's pullback (row 14433)."""
+    norm again in XLA for the out projection's pullback (row 14433), which the rung keeping the normed output
+    beside it (`Residual.MIXER_NORMED`) does not."""
     return checkpoint_name(checkpoint_name(x, Residual.SCAN), Residual.CONTEXT)
 
 
@@ -145,7 +147,7 @@ def recomputed_memory() -> bool:
     template's call takes it as an argument (`template.mosaic_rule`'s `recomputed`), so the selectors' binds
     (`port_kernel`, `scan_kernel`) and the run's (`template_rule`) read it alike, and a launch a compile
     refused under the rung is the one the route judges (row 4133)."""
-    return Residual.DELTA_MEMORY in (RECOMPUTED.get() or ())
+    return Residual.DELTA_MEMORY in (RECOMPUTED.value or ())
 
 
 def recomputed_levels() -> bool:
@@ -153,19 +155,14 @@ def recomputed_levels() -> bool:
     (`RECOMPUTED` naming 'log_linear_levels'): each level's read a region of its own
     (`dew.nn.kernels.log_linear._levels_above`), which bounds one call's backward at a level's reads where
     kept it held every level's."""
-    return Residual.LOG_LINEAR_LEVELS in (RECOMPUTED.get() or ())
+    return Residual.LOG_LINEAR_LEVELS in (RECOMPUTED.value or ())
 
 
 @contextlib.contextmanager
 def recomputing(names: tuple[str, ...] | None, *, retained: tuple[str, ...] = ()):
     """Install a rung's recomputed and retained names; None restores a trace with no rung."""
-    token = RECOMPUTED.set(names)
-    saved = RETAINED.set(retained)
-    try:
+    with RECOMPUTED(new_value=None if names is None else tuple(names)), RETAINED(new_value=tuple(retained)):
         yield
-    finally:
-        RETAINED.reset(saved)
-        RECOMPUTED.reset(token)
 
 
 def memory_chunks(laid, *operands):
@@ -183,7 +180,7 @@ def memory_chunks(laid, *operands):
     import jax
     from jax.ad_checkpoint import checkpoint_name
 
-    recomputed = Residual.MEMORY_CHUNK in (RECOMPUTED.get() or ())
+    recomputed = Residual.MEMORY_CHUNK in (RECOMPUTED.value or ())
 
     def walked(*operands):
         body, carry, xs = laid(*operands)
@@ -202,5 +199,5 @@ def memory_chunks(laid, *operands):
 
     if not recomputed:
         return walked(*operands)
-    policy = jax.checkpoint_policies.save_only_these_names(Residual.MEMORY_CARRY, *RETAINED.get())
+    policy = jax.checkpoint_policies.save_only_these_names(Residual.MEMORY_CARRY, *RETAINED.value)
     return jax.checkpoint(walked, policy=policy)(*operands)

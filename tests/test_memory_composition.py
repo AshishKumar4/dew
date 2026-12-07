@@ -629,6 +629,8 @@ def test_a_served_memory_rounds_its_moving_gradients_from_its_requests_stream(me
 
 NORMED_RUNG = "minimal_with_normed_delta_proj_scan_and_conv"
 """The rung keeping each pre-norm's output (`Residual.NORMED`)."""
+MIXER_NORMED_RUNG = "minimal_with_mixer_normed_delta_proj_scan_and_conv"
+"""The rung keeping a mixer's own norm's output beside them (`Residual.MIXER_NORMED`)."""
 
 
 def _two_layers(remat: str | None = None, *, delta: bool = True):
@@ -670,8 +672,8 @@ def test_a_rung_keeping_a_delta_nets_projections_recomputes_none_of_their_produc
     output, never stands on it (row 15472: a step that fit with them recomputed every delta-net layer's
     projections)."""
     rung = "minimal_with_delta_proj_scan_and_conv"
-    assert _climbed(_two_layers("all_but_delta_memory"))[:4] == [
-        "all_but_delta_memory", NORMED_RUNG, rung, "minimal_with_scan_and_conv"]
+    assert _climbed(_two_layers("all_but_delta_memory"))[:5] == [
+        "all_but_delta_memory", MIXER_NORMED_RUNG, NORMED_RUNG, rung, "minimal_with_scan_and_conv"]
     assert rung not in _climbed(_two_layers(delta=False))
     # Each of the two layers' five projections (queries, keys and values as one; its output gate; its two
     # gates, apart on a CPU; its output) formed once, where the next rung's backward forms each again.
@@ -686,11 +688,20 @@ def test_a_rung_keeping_its_pre_norms_outputs_replays_none_of_them(delta):
     for the rows its projections' weight gradients read: each layer's two, a seam norm's among them (row
     15425)."""
     climbed = _climbed(_two_layers("all_but_recurrence_memory", delta=delta))
-    assert climbed[1] == NORMED_RUNG, climbed
+    assert climbed[1:3] == ([MIXER_NORMED_RUNG, NORMED_RUNG] if delta else [NORMED_RUNG, "minimal"]), climbed
     # The norms inside a layer's mixer (its queries' and keys' heads, a delta net's own) are replayed on both
     # rungs alike: two layers' two pre-norms, each one root, are the difference.
     assert _formed("minimal_with_delta_proj_scan_and_conv", "rsqrt", delta=delta) - _formed(
         NORMED_RUNG, "rsqrt", delta=delta) == 2 * 2
+
+
+def test_a_rung_keeping_a_delta_nets_gated_norm_output_forms_that_norm_once():
+    """A gated delta net's decoder climbs to the rung that keeps its gated norm's output
+    (`Residual.MIXER_NORMED`) above the one keeping the pre-norms', whose backward forms each layer's gated
+    norm again for its out projection's weight gradient where this one's does not; an attention decoder,
+    which runs no such norm, never stands on it (row 15425)."""
+    assert MIXER_NORMED_RUNG not in _climbed(_two_layers(delta=False))
+    assert _formed(NORMED_RUNG, "rsqrt") - _formed(MIXER_NORMED_RUNG, "rsqrt") == 2
 
 
 def test_a_decoder_norming_no_sublayers_input_never_stands_on_the_normed_rung():

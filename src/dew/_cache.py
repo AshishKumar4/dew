@@ -528,6 +528,16 @@ REPLICAS_APART = _context(default_value=())
 set every replica holds alike within each such replica, so a program traced for one mesh's links is never
 run for another's."""
 
+RECOMPUTED = _context(None)
+"""The residuals a decoder block's remat rung has the layers that compute them recompute
+(`dew.nn.residuals.recomputing`), None outside a rung, keyed on as `GATHERED` is: a delta rule, log-linear
+attention, a memory and a gated MLP read it as they trace, so a checkpointed callable traced under one rung
+is never replayed from JAX's trace cache under another."""
+
+RETAINED = _context(())
+"""The names a block's remat rung saves or offloads (`dew.nn.residuals.recomputing`), keyed on as
+`RECOMPUTED` is."""
+
 KERNEL_SEEN = _context(None)
 """The collection a lowering records its kernel launches into as it traces them
 (`dew.nn.kernels.tuning.seen`): JAX keys its trace caches on its identity, so a
