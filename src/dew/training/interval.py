@@ -10,6 +10,7 @@ the counters each cadence owns.
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import functools
 import math
@@ -211,6 +212,15 @@ def bookkeep(book: Book, loss: jax.Array, finite: jax.Array, committed: Committe
                 jnp.where(commit, read, book.closed_scored))
 
 
+class _Watch:
+    """How far an interval's watching thread has noted the steps handed to it (`Interval.noted`), and the
+    condition a log's read waits on for it (`Interval.awaited`)."""
+
+    def __init__(self) -> None:
+        self.through = -1
+        self.turned = threading.Condition()
+
+
 @dataclasses.dataclass
 class Interval:
     """What `fit` sums between logs and between checkpoints.
@@ -297,6 +307,13 @@ class Interval:
     noting: threading.Lock = dataclasses.field(default_factory=threading.Lock, repr=False, compare=False)
     """Held by the loop as it notes a step done (`seen`) and by the writer's reader as it ends a log's
     interval (`retired`), so a step is noted before its log's read ends the interval or not at all."""
+    watching: Callable[[int, _Settled], None] | None = dataclasses.field(default=None, repr=False,
+                                                                          compare=False)
+    """Where each watched step is handed as the loop watches it (`LogWriter.watch`): a thread that waits on
+    each in order and notes when it finished (`noted`), so no commit finishes unseen between the loop's last
+    look and its log's read (train 1681's review of row 15784); None where nothing watches."""
+    watch: _Watch = dataclasses.field(default_factory=_Watch, repr=False, compare=False)
+    """How far that thread has noted the steps handed to it, shared by every copy of the interval."""
     window: int = 1
     """The steps an update pools (its accumulation times its split). Past one, the loop watches every step
     (`seen`) and keeps each step's counts since the last log (`tallies`), so a log rates whole update
@@ -310,9 +327,36 @@ class Interval:
         step `through` a step seen done is done with it."""
         while self.watched and (self.watched[0][0] <= through or self.watched[0][1].is_ready()):
             step, _ = self.watched.popleft()
-            with self.noting:
-                if step > self.read_through:
-                    self.finished[step] = time.time()
+            self._finished_at(step, time.time())
+
+    def _finished_at(self, step: int, when: float) -> None:
+        """Note `step` finished by `when`, the earliest time any look saw it (the loop's, `seen`, or the
+        watching thread's, `noted`), unless its log's read ended its interval first (`retired`)."""
+        with self.noting:
+            if step > self.read_through:
+                self.finished[step] = min(when, self.finished.get(step, when))
+
+    def noted(self, step: int, when: float) -> None:
+        """Note that watched `step` finished at `when` (`watching`'s thread), the earlier of it and the
+        loop's own look (`seen`)."""
+        self._finished_at(step, when)
+        with self.watch.turned:
+            self.watch.through = max(self.watch.through, step)
+            self.watch.turned.notify_all()
+
+    def awaited(self, step: int) -> None:
+        """Wait until the watching thread has noted watched `step` (`noted`); at once where nothing
+        watches."""
+        if self.watching is not None:
+            with self.watch.turned:
+                self.watch.turned.wait_for(lambda: self.watch.through >= step)
+
+    def watched_step(self, step: int, loss: _Settled) -> None:
+        """Watch `step`, its loss not computed at its take: the loop looks at it as it steps (`seen`) and
+        the watching thread waits on it (`watching`)."""
+        self.watched.append((step, loss))
+        if self.watching is not None:
+            self.watching(step, loss)
 
     def retired(self, step: int) -> tuple[float, dict[int, float]]:
         """When the log of `step`, read on the writer's reader, ends its interval: now, or where the loop
@@ -357,7 +401,7 @@ class Interval:
             self.tallies.append(Tally(self.since_log, self.samples, self.computed, self.flops, self.waited,
                                       self.compiling))
             if isinstance(loss, _Settled):
-                self.watched.append((step, loss))
+                self.watched_step(step, loss)
             self.seen()
 
     def streak(self) -> Streak | None:
@@ -457,7 +501,7 @@ class Interval:
                 self.seen(through=step)
                 done = time.time()
             elif not self.watched or self.watched[-1][0] != step:
-                self.watched.append((step, loss))
+                self.watched_step(step, loss)
         # Its earlier steps the loop has not seen done, which its read waits on before its own (`Taken.read`).
         unseen = tuple((at, value) for at, value in self.watched if at < step) if self.tallies else ()
         taken = Taken(step, self, dataclasses.replace(self), reading, done, tuple(self.tallies), unseen)
@@ -662,6 +706,9 @@ class Taken(NamedTuple):
         interval's seconds since `since`, the previous log's `done` (the interval's own start for the first),
         its `done`, and where an update pools several steps the last of its steps that committed one, where
         the loop saw that step done (`closed`)."""
+        # Every earlier step it holds noted by the watching thread first, so none finished unseen.
+        for at, _ in self.unseen:
+            self.interval.awaited(at)
         noted = self.observed()
         read = on_host(self.reading, self.step)
         # Its step was done when the read returned at the latest, or where the loop first saw it done as it
@@ -669,7 +716,8 @@ class Taken(NamedTuple):
         # otherwise end this interval past the next one's `done`, leaving that one no seconds and no rates.
         retired, earlier = self.interval.retired(self.step)
         earlier = {**noted, **earlier}
-        done = retired if self.done is None else self.done
+        # Taken done, its step was done when the loop took it, or earlier where the watcher saw it finish.
+        done = retired if self.done is None else min(retired, self.done)
         # A log read late is done no earlier than the one read before it.
         begun = self.counts.last_log_time if since is None else since
         done = max(done, since or 0.0)
@@ -875,6 +923,12 @@ class LogWriter:
         self.held: Span | None = None
         """The logged steps past the last that committed an update the loop saw done, on a run whose update
         pools several, held for the log that rates them (`windowed`), which the reporter alone moves."""
+        self._watching: queue.SimpleQueue[tuple[int, Any, Callable[[int, float], None]] | None]
+        self._watching = queue.SimpleQueue()
+        self._watcher: threading.Thread | None = None
+        # The last step handed to the watcher (`watch`): the devices finish steps in order, so where it is
+        # done every step handed is, and the watcher ends at once (`close`).
+        self._last_watched = None
 
     def submit[ValueT](self, read: Callable[[], ValueT], report: Callable[[ValueT], None],
                        ready: Callable[[], bool]) -> None:
@@ -935,10 +989,34 @@ class LogWriter:
                                                     and (not ready_only or pending[0][1]()))):
             pending.popleft()[0].result()
 
+    def watch(self, step: int, loss, noted: Callable[[int, float], None]) -> None:
+        """Hand watched `step` (its loss not computed at its take, `Interval.watched_step`) to a thread of
+        its own, which waits on each it is handed in order and notes when it finished (`noted`): a step the
+        loop's looks and its log's read both found done when they came is seen finish all the same."""
+        if self._watcher is None:
+            self._watcher = threading.Thread(target=self._watch, name="dew-step-watcher", daemon=True)
+            self._watcher.start()
+        self._last_watched = loss
+        self._watching.put((step, loss, noted))
+
+    def _watch(self) -> None:
+        while (handed := self._watching.get()) is not None:
+            step, loss, noted = handed
+            # A step that failed on the devices: its log's read raises it on the loop's thread (`on_host`),
+            # and it and the steps after it are noted still, so no read waits on this thread for ever.
+            with contextlib.suppress(jax.errors.JaxRuntimeError):
+                jax.block_until_ready(loss)
+            noted(step, time.time())
+
     def close(self) -> None:
         """Stop the threads once they have written what they hold, and wait for them: a thread still in
         JAX's runtime as the interpreter exits aborts the process. A failed run whose writes wait on a
-        step that never ends (its peers gone) leaves the threads, daemons, rather than wait on them."""
+        step that never ends (its peers gone) leaves the threads, daemons, rather than wait on them; the
+        step watcher (`watch`) alike, waited on where the last step handed to it is done."""
+        if self._watcher is not None:
+            self._watching.put(None)
+            if self._last_watched is None or self._last_watched.is_ready():
+                self._watcher.join()
         if not self._threads:
             return
         self._reads.put(None)
