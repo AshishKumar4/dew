@@ -54,6 +54,7 @@ from dew._builds import dew_cache_dir
 from dew._cache import keep, kept_beside, read_kept
 from dew._code import code_digest
 from dew._devices import (
+    RuntimeProbe,
     backend_open,
     cuda_driver_version,
     cuda_plugin,
@@ -64,6 +65,9 @@ from dew._devices import (
     gpu_place,
     nccl_version,
     pool_bound,
+    program_calls,
+    runtime_probe,
+    runtime_started,
     write_share,
 )
 from dew._isolated import Isolated, IsolatedFailure
@@ -193,6 +197,20 @@ class Needs:
                     if gpu not in (source, target):
                         charge(gpu, beside)
         return needed
+
+
+class RuntimeUnmade(RuntimeError):
+    """A program calling a library whose handle the runtime could not make ahead on its GPUs
+    (`dew._devices.runtime_started`: the probe for it lowered to another call): its first run would make it
+    outside XLA's pool past its admission (row 15870). `unmade`: each GPU's calls, by JAX id."""
+
+    def __init__(self, unmade: Mapping[int, frozenset[str]]):
+        self.unmade = dict(unmade)
+        calls = sorted({call for each in self.unmade.values() for call in each})
+        super().__init__(f"the program calls {calls}, whose runtime handles could not be made ahead on "
+                         f"GPUs {sorted(self.unmade)}: a probe of each compiled to another call under this "
+                         "process's XLA flags, so its first run would make them outside XLA's pool after its "
+                         "admission read what is free there")
 
 
 class CommunicatorRoom(ValueError):
@@ -639,7 +657,8 @@ def loaded_program(executable: jax.stages.Compiled) -> LoadedProgram | None:
                          fingerprint if isinstance(fingerprint, bytes) else None)
 
 
-def admit(executable: jax.stages.Compiled, free: Callable[[int], int | None] = gpu_free_bytes) -> None:
+def admit(executable: jax.stages.Compiled, free: Callable[[int], int | None] = gpu_free_bytes,
+          probe: RuntimeProbe = runtime_probe) -> None:
     """Admit a compiled or loaded program's communicators and load against the room the process's sizing left
     them and its GPUs have free outside XLA's pool now (`Resident`), refusing one that would not fit before it
     runs on any of its GPUs. A process that holds no sizing admits every program, and so does every process
@@ -651,16 +670,27 @@ def admit(executable: jax.stages.Compiled, free: Callable[[int], int | None] = g
     (`dew.nn.kernels.templates.report`), the RL rollouts' among them (`dew.nn.kernels.options.OuterProgram`),
     and every executable it loads compiled ahead (`dew.training.ahead`); each of a fingerprint is charged as
     not run until a call of it returns (`dispatched`) or it is released (`Resident.watch`), one of none by
-    its communicators alone."""
+    its communicators alone. On every host, a single GPU's included, the runtime's handles its library
+    calls take are made first (`dew._devices.runtime_started`, by `probe`, in the types its own calls read,
+    `program_calls`), so no first run makes them past this; where it holds a sizing, alone, a program
+    calling one the runtime could not make ahead is refused (`RuntimeUnmade`), as it is admitted on room it
+    reads before them."""
     program = loaded_program(executable)
-    # A pool of processes admits every program on every rank alike: no rank holds a sizing there, and a
-    # verdict agreed across ranks needs a round keyed by the program, not by its order (row 12351).
-    if _HELD is None or program is None or jax.process_count() > 1:
+    if program is None:
         return
     devices = program.devices
     if not devices or any(device.platform != "gpu" for device in devices):
         # A program on the host's CPU makes no NCCL communicator and holds no GPU code.
         return
+    # The runtime's handles its library calls take made before what its GPUs have free is read, on any host
+    # (`runtime_started`): its own calls, in the types they read, read off it only where one is not made yet.
+    unmade = runtime_started(devices, lambda: program_calls(executable), probe)
+    # A pool of processes admits every program on every rank alike: no rank holds a sizing there, and a
+    # verdict agreed across ranks needs a round keyed by the program, not by its order (row 12351).
+    if _HELD is None or jax.process_count() > 1:
+        return
+    if unmade:
+        raise RuntimeUnmade(unmade)
     gpus = assigned(devices)
     if program.fingerprint is None:
         _RESIDENT.admit(collectives_of(executable, gpus), _HELD.needs, _HELD.room, free)
@@ -757,8 +787,9 @@ def measure(selected: str) -> dict:
     that divides this host's GPUs (the first GPUs of that many), the bytes each GPU gave, less its pool's
     growth, as a collective's communicator is made over them (an all-gather's), as an all-to-all connects
     every peer beside it, each the most a member gave, and as a permute's communicator connects each
-    directed pair of them in turn (`peer_costs`); and the rest, after a matrix product and a convolution on
-    each GPU (cuBLAS's and cuDNN's handles and workspaces), the runtime's beside its pool."""
+    directed pair of them in turn (`peer_costs`); and the rest, after the runtime's handles are made on each
+    GPU (`dew._devices.runtime_started`: cuBLAS's, cuBLASLt's and cuDNN's, with their workspaces), the
+    runtime's beside its pool."""
     import jax.numpy as jnp
     import numpy as np
 
@@ -816,11 +847,7 @@ def measure(selected: str) -> dict:
     alone = [pair for pair in pairs if (*pair, sizes[0]) != (0, 1, 2)]
     cliques += [connecting([devices[one], devices[other]]) for one, other in alone]
     permuted, connections = measured_connections(cliques)
-    for device in devices:
-        square = jax.device_put(jnp.ones((512, 512), jnp.float32), device)
-        image = jax.device_put(jnp.ones((1, 8, 32, 32), jnp.float32), device)
-        jax.block_until_ready((square @ square,
-                               jax.lax.conv(image, jnp.ones((8, 8, 3, 3), jnp.float32), (1, 1), "SAME")))
+    runtime_started(devices)
     after = held_now()
     # The runtime's share on each GPU: what went that neither the pool's growth nor a communicator took.
     runtime = {gpu: before[gpu] - after[gpu][0] - after[gpu][1] - spent[gpu] for gpu in before}

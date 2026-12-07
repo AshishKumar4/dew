@@ -45,6 +45,7 @@ from dew._devices import (
     preallocate_gpu_pool,
     refuse_cpu_only_jax,
     refuse_unsafe_cublas,
+    runtime_started,
     write_share,
     xla_flag,
 )
@@ -203,7 +204,8 @@ def ready_process() -> None:
     leaves alone, and the refusal of a machine with
     an NVIDIA GPU whose JAX opened with none (`dew._devices.refuse_cpu_only_jax`) and of a GPU holding
     tensor memory under a cuBLAS that frees it twice (`dew._devices.refuse_unsafe_cublas`), which open the
-    backend, so the cache's flags come first; first of all, its fatal signals Python's fault handler's
+    backend, so the cache's flags come first, and then the runtime's handles on each local GPU
+    (`dew._devices.runtime_started`); first of all, its fatal signals Python's fault handler's
     (`dew.training.faults.owned`), which a fit's record writes through. `prepare_process` readies the
     process once its flags are set and its pool joined, and `Trainer.fit` readies one no `prepare_process`
     did; each step is idempotent."""
@@ -215,6 +217,10 @@ def ready_process() -> None:
     persist_compilations()
     refuse_cpu_only_jax()
     refuse_unsafe_cublas()
+    # The runtime's handles made on each local GPU before any program is admitted on what its GPUs have
+    # free outside XLA's pool (`dew._devices.runtime_started`), which then counts them; none under a trace,
+    # each program's admission making those it calls then.
+    runtime_started(jax.local_devices())
 
 
 def _set_environment(wandb: Wandb | None, xla_flags: str | None,
