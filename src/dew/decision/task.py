@@ -1800,8 +1800,8 @@ class PassPlan:
         self.questions = 0
         self.alive = sorted({shape.length for shape in decide.pass_shapes})
         self.placing: dict[int, _Placing] = {}
-        # The plan of the rows `taken` runs now where it cuts them short (`final`), by how many it runs.
-        self.cut: tuple[int, PassPlan] | None = None
+        # Where the pass cuts its rows short (`cutting`), read at the row count it was read at.
+        self.cut: tuple[int, tuple[int, PassPlan] | None] | None = None
 
     def _placed(self, length: int) -> _Placing | None:
         """A fresh placement of the pass's rows at `length`, over its most windows and the pass's
@@ -1853,11 +1853,24 @@ class PassPlan:
         its windows fewer, so a pass splits once and a server's passes stay few: a rest that takes the whole
         pass's count again would only shorten its length, a pass more for each row it left, so it runs
         whole."""
+        cut = self.cutting()
+        return len(self.rows) if cut is None else cut[0]
+
+    def cutting(self) -> "tuple[int, PassPlan] | None":
+        """Where the pass cuts its rows short (`taken`): how many of the first it runs and their own plan,
+        None where it runs them all; read once for the rows it holds, which only an add that takes a row
+        changes."""
+        if self.cut is not None and self.cut[0] == len(self.rows):
+            return self.cut[1]
+        found = self._cutting()
+        self.cut = len(self.rows), found
+        return found
+
+    def _cutting(self) -> "tuple[int, PassPlan] | None":
+        """`cutting` read afresh."""
         rows, decide = self.rows, self.decide
-        # The cut this call takes, none until it does (`final`).
-        self.cut = None
         if not rows or not self.alive:
-            return len(rows)
+            return None
         whole = self.shape()
         windows = self.placing[self.alive[0]].windows
         below = max((shape.rows for shape in decide.pass_shapes
@@ -1865,25 +1878,24 @@ class PassPlan:
         cut = next((index for index, window in enumerate(windows) if below is not None and window >= below),
                    len(rows))
         if cut in (0, len(rows)):
-            return len(rows)
+            return None
         prefix = PassPlan.holding(decide, rows[:cut])
         held, rest = prefix.shape(), PassPlan.holding(decide, rows[cut:]).shape()
         split = held.rows * held.length + rest.rows * rest.length
-        if rest.rows < whole.rows and split < whole.rows * whole.length:
-            self.cut = cut, prefix
-            return cut
-        return len(rows)
+        return (cut, prefix) if rest.rows < whole.rows and split < whole.rows * whole.length else None
 
     def final[RowT](self, rows: Sequence[RowT]) -> PlannedPass[RowT]:
         """The pass a server runs of the rows it took (`taken`, `rows` the first that many it added, as the
         server holds them), placed once (`PlannedPass`): at the plan's shape where it runs them all, else at
-        the shape and in the windows the plan of those rows alone took (`cut`), their prefix's narrower
-        shape among them."""
-        cut = self.cut[0] if self.cut is not None else None
-        if not self.alive or len(rows) not in (len(self.rows), cut):
-            raise ValueError(f"{len(rows)} rows are no pass this plan took ({len(self.rows)} it holds, {cut} "
-                             "it cut them to); a plan says which rows a pass holds (`planned`, `taken`)")
-        plan = self.cut[1] if self.cut is not None and len(rows) == self.cut[0] else self
+        the shape and in the windows the plan of those rows alone took (`cutting`), their prefix's narrower
+        shape among them; asked with or without `taken` before it."""
+        cut = self.cutting()
+        short = None if cut is None else cut[0]
+        if not self.alive or len(rows) not in (len(self.rows), short):
+            raise ValueError(f"{len(rows)} rows are no pass this plan took ({len(self.rows)} it holds, "
+                             f"{short} it cuts them to); a plan says which rows a pass holds "
+                             "(`planned`, `taken`)")
+        plan = cut[1] if cut is not None and len(rows) == cut[0] else self
         return plan.at(rows, plan.shape())
 
     def at[RowT](self, rows: Sequence[RowT], shape: PassShape) -> PlannedPass[RowT]:
