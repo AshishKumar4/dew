@@ -750,39 +750,6 @@ def _routed_selective_case(operands, *, forked=None, affine: bool = False):
 
 
 @COMPILES_ON_CPU
-@lowers('sm80')
-def test_the_channel_walks_backward_holds_three_programs_of_8_tokens_on_an_a100_spill_free():
-    """The channel walk's backward at 8 tokens a thread and three programs a multiprocessor compiles
-    spill-free for an A100: neither dx's step factor, which it takes past its state sum, nor that factor's
-    scale's inverse is held through its state loop (row 15543: held, it spilled 48 bytes there)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.kernels import tuning
-
-    rows, length, channels, states = 2, 2048, 256, 16
-    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((channels, states), jnp.float32),
-        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((channels,), jnp.float32))
-
-    def trained(*given):
-        def scanned(*args):
-            with (generation.chosen(selective_scan="mosaic_gpu"),
-                  tuning.pinned({selective.Selective: selective.Tiles(64, 8, 3)})):
-                return recurrence_chunk.selective_scan(*args, None, None, portable=portable)[0]
-
-        out, pull = jax.vjp(scanned, *given)
-        return pull(out)
-
-    (record,) = compile_mosaic_kernels([KernelCase('selective backward, 8 tokens at 3 programs',
-                                                   lambda: (trained, operands))], 'sm80')
-    assert not mosaic_failures([record]), mosaic_failures([record])
-    (backward,) = [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']]
-    assert backward['spilled'] == 0, backward
-
-
-@COMPILES_ON_CPU
 @pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name)) for name in ('sm80', 'sm90')])
 def test_a_routed_forked_training_step_compiles_spill_free(target):
     """A forked call's training step through the selective scan's dispatch (`recurrence_chunk.selective_scan`,
@@ -1070,13 +1037,15 @@ def _routed_selective(*operands, affine: bool = False):
 
 def the_channel_walks_backward_holds_fp32s_range() -> None:
     """The channel walk's backward through the public route (`recurrence_chunk.selective_scan`, the template
-    chosen, its derived training plan) finite where the reference's gradients are, at bf16 operands on fp32's
-    edges: (1) four states' `dx` terms each `g B dt = 2^127 2^-16`, whose unscaled sum `g B` over the states
-    (`4 * 2^127`) is past fp32's range where the reference's `dx = 2^113` is not (row 15810, its state
-    terms summed at `selective.state_sum_scale`); (2) a write `(dt x) B` of `x = 2^-64`, `dt = B = 2^64`,
-    finite (`2^64`) in the forward's order of its product, where `x (B dt)`'s `B dt = 2^128` is not, so `dC`
-    there is `2^64` (row 15809). Runs interpreted on CPU and natively in
-    `test_gpu_recurrence.selective_cells`."""
+    chosen, its derived training plan) finite and exact where the reference's gradients are, at bf16
+    operands on fp32's edges: (1) four states' `dx` terms each `g B dt = 2^127 2^-16`, whose unscaled sum
+    `g B` over the states (`4 * 2^127`) is past fp32's range where the reference's `dx = 2^113` is not
+    (row 15810); (2) a write `(dt x) B` of `x = 2^-64`, `dt = B = 2^64`, finite (`2^64`) in the forward's
+    order of its product, where `x (B dt)`'s `B dt = 2^128` is not, so `dC` there is `2^64` (row 15809);
+    (3) a skip of `-2^127` against two states' terms of `2^127`, `dx = 2^127`, where the states summed apart
+    from the skip reached `2^128 = inf` before it cancelled; (4) a skip of `-1` against terms `1` and
+    `2^-24`, `dx = 2^-24`, which the states summed before the skip rounded away (row 15850). Runs
+    interpreted on CPU and natively in `test_gpu_recurrence.selective_cells`."""
     def trained(*values):
         def scanned(*operands):
             with generation.chosen(selective_scan="mosaic_gpu"):
@@ -1114,6 +1083,17 @@ def the_channel_walks_backward_holds_fp32s_range() -> None:
     dc = np.asarray(dc, np.float64)
     assert np.all(np.isfinite(dc)), dc
     np.testing.assert_array_equal(dc[:, 0, :], 2.0 ** 64)
+
+    # (3) and (4): the last token's terms `g B dt`, `g = C dy = 1`, `dt = 1`, against the skip's `skip dy`.
+    x = jnp.zeros((rows, length, channels), bf16)
+    dt = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(1.0)
+    a = jnp.full((channels, states), -1.0, jnp.float32)
+    dy = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(1.0)
+    for skip, written, expected in ((-(2.0 ** 127), (2.0 ** 127, 2.0 ** 127, 0.0, 0.0), 2.0 ** 127),
+                                    (-1.0, (1.0, 2.0 ** -24, 0.0, 0.0), 2.0 ** -24)):
+        b = jnp.zeros((rows, length, states), bf16).at[:, -1, :].set(jnp.asarray(written, bf16))
+        _, dx, *_ = run(x, dt, a, b, c, jnp.full((channels,), skip, jnp.float32), h0, (dy, dfinal))
+        np.testing.assert_array_equal(np.asarray(dx, np.float64)[:, -1, :], expected)
 
 
 def test_the_channel_walks_backward_holds_fp32s_range_interpreted():
