@@ -987,6 +987,8 @@ class _LoopChange:
         `layers`, which gives a decoder with no loop one; its θ a row a later pass where it asked one
         (`theta_per_pass`), for its largest count, each row the checkpoint's one θ; its messages the
         checkpoint's own with what it stated in their place."""
+        from flax import linen as nn
+
         from dew.config import _theta_rows
         from dew.lora import rewrapped
         from dew.nn.cross_pass import CrossPass
@@ -997,7 +999,8 @@ class _LoopChange:
                   (passes.cap,) if isinstance(passes, SampledPasses) else (passes,))
         handed = counts[-1]
         rows = max((count for count in counts if count is not None), default=None)
-        own = start.model.loop if isinstance(start.model, Looped) else None
+        model: nn.Module = start.model
+        own = model.loop if isinstance(model, Looped) else None
         if own is not None and own.theta_passes is not None:
             rows = own.theta_passes
         elif rows is None and own is not None:
@@ -1011,14 +1014,14 @@ class _LoopChange:
             messages = dataclasses.replace(CrossPass() if held is None else held, **given)
         theta_passes = rows if self.theta_per_pass else None
 
-        def changed(base):
+        def changed(base: nn.Module) -> nn.Module:
             # The decoder under the loop the earlier run stated.
             looped = (base.with_passes(handed, self.layers, backprop_steps=self.backprop_steps,
                                        remat=self.remat or None, implicit=self.implicit or None,
                                        exit_gate=self.exit_gate or None, exit_threshold=self.exit_threshold,
                                        theta_passes=theta_passes, messages=messages)
                       if isinstance(base, Looping) else None)
-            if looped is None:
+            if not isinstance(looped, nn.Module):
                 raise ValueError(f"this {type(base).__name__} has no loop: the saved run's loop names no "
                                  "block of its layers to repeat")
             return looped
@@ -1027,7 +1030,7 @@ class _LoopChange:
             start = dataclasses.replace(start, variables=_theta_rows(start.variables, theta_passes))
         # The changed decoder under its wrappers applied anew, an adapter reading the decoder its loop now
         # runs, and bound again to it, as the current route does (`DecoderRunConfig.looped`; row 15795).
-        wrapped = rewrapped(start.model, changed)
+        wrapped = rewrapped(model, changed)
         looped = start.with_model(wrapped, key=key)
         return looped if start.adapter is None else looped.bound(wrapped, looped.variables)
 
