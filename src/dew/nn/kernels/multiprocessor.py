@@ -74,9 +74,10 @@ class Multiprocessor:
     §16.6.1 to §16.8.1 for compute capabilities 7.x to 9.0; 10.x and 12.x, which no edition of it describes,
     taken alike), the clocks between one warp's issues in a walk (`issue_interval`: its instructions'
     dependent latency over a walk's mix, so `issue_interval` warps a scheduler keep it issuing; measured, None
-    where not), whether pricing lets the warps of programs resident beside each other hide each other's
-    issue intervals as one program's own warps do (`programs_hide_issue`: a pricing policy, the measured
-    walks' conservative reading where they disagree with it, not a stated fact of the hardware), and the
+    where not), how far the warps of programs resident beside each other hide each other's issue intervals
+    (`resident_issue_share`: the share of another resident program's warps that count as a program's own in
+    hiding its intervals, 1 where they hide them as its own do, the default where unmeasured; calibrated at
+    two resident programs, each further program counted at the same share, a linear approximation), and the
     range its warpgroups' `setmaxnreg` moves a thread's registers in
     (`register_raises`, None before Hopper). The defaults are the facts every CUDA compute capability from 7.5
     to 12.x shares (CUDA C++ Programming Guide §5.1, Tables 33 and 34; 128 bytes a clock measured 126 to 128
@@ -97,7 +98,7 @@ class Multiprocessor:
     shared_bytes_per_clock: int = 128
     issue_per_clock: int = 4 * 32
     issue_interval: float | None = None
-    programs_hide_issue: bool = True
+    resident_issue_share: float = 1.0
     register_raises: RegisterRaises | None = SETMAXNREG
 
     def raises(self) -> RegisterRaises:

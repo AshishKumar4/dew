@@ -335,6 +335,27 @@ def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measur
     assert (two < one, two == one) == (overlapped, not overlapped)
 
 
+def test_an_a100s_resident_programs_hide_a_sixth_of_each_others_issue_intervals():
+    """A launch whose issue slots wait out its warps' intervals (one warp a scheduler, `cost.latency_bound`)
+    prices two programs held on an A100 multiprocessor at their calibrated hiding: another program's warps
+    hide part of a program's intervals (`Multiprocessor.resident_issue_share`), so two held together take
+    less than two one at a time, where the parent priced them at no hiding, and more than an H100's, whose
+    programs, unmeasured, hide them whole."""
+    from dew.nn.kernels.templates import cost
+
+    def held_over_alone(part: str) -> float:
+        target = generation.gpu_target(part)
+        programs = 2 * target.multiprocessors
+        work = Work(operations=programs * 4e8)
+        alone, two = (cost.launch_seconds(work, programs, target, resident=resident, warps=4)
+                      for resident in (1, 2))
+        return two / alone
+
+    a100, h100 = held_over_alone("NVIDIA A100-SXM4-40GB"), held_over_alone("NVIDIA H100 80GB HBM3")
+    # Two held programs hide part of each other's intervals on an A100, all of them on an H100.
+    assert h100 < a100 < 1, (a100, h100)
+
+
 def _read_twice(product, z):
     """`product + z` times `product`: one multiply's output read by an add and by a multiply."""
     return (product + z) * product
