@@ -1837,6 +1837,7 @@ def test_narrowing_reaches_the_bodies_the_widening_keeps_and_leaves_a_kernels_an
     once narrowed (`widening.narrowed_products`, by each body's own binders: row 15862), its sum float32;
     within a Pallas kernel, whose body XLA never sees, and a custom rule's primal, whose rule is its own, it
     reads the float32 upcasts as written."""
+    from jax.core import ShapedArray
     from jax.experimental import pallas as pl
     from jax.extend import core as jcore
 
@@ -1870,7 +1871,8 @@ def test_narrowing_reaches_the_bodies_the_widening_keeps_and_leaves_a_kernels_an
         call = "kernel" if programs.opaque(equation) else calls.get(equation.primitive)
         for body in jcore.jaxprs_in_params(equation.params) if call else ():
             read.setdefault(call, set()).update(
-                (*(str(atom.aval.dtype) for atom in inner.invars[:2]), str(inner.outvars[0].aval.dtype))
+                tuple(str(atom.aval.dtype) for atom in (*inner.invars[:2], inner.outvars[0])
+                      if isinstance(atom.aval, ShapedArray))
                 for inner in programs.equations(body) if inner.primitive is jax.lax.dot_general_p)
     narrow, wide = ("bfloat16", "bfloat16", "float32"), ("float32", "float32", "float32")
     assert read == {"jit": {narrow}, "checkpoint": {narrow}, "span": {narrow}, "kernel": {wide},
@@ -1884,6 +1886,8 @@ def test_a_widened_spans_kind_states_nothing_its_widened_body_does_not_hold():
     -255.5 to -256, and binds it with its classification alone (`derivative_kinds.undeclared`): its body's
     cotangent is float32 where the operation it named returned bf16 rows, so it names none. The forward's
     span, recomputed typed, keeps its name (row 13588's review)."""
+    from jax.core import ShapedArray
+
     from dew.nn import programs
     from dew.nn.derivative_kinds import Protected, marked_call_p
     from dew.nn.derivatives import marked, portable_formed
@@ -1901,12 +1905,14 @@ def test_a_widened_spans_kind_states_nothing_its_widened_body_does_not_hold():
         return jax.vjp(lambda tokens: portable_formed(meaning)(tokens, matrix), tokens)[1](cotangent)[0]
 
     assert float(jax.jit(pulled)(tokens)[0, 0]) == 0.5
-    spans = {(tuple(equation.outvars[0].aval.shape), str(equation.outvars[0].aval.dtype),
-              equation.params["kind"].computes is product)
-             for equation in programs.equations(jax.make_jaxpr(pulled)(tokens).jaxpr)
-             if equation.primitive is marked_call_p and isinstance(equation.params["kind"], Protected)}
-    # The forward's product, its rows' shape by the matrix's columns, named; the transpose's rows' cotangent,
-    # widened to float32, unnamed.
+    spans = set()
+    for equation in programs.equations(jax.make_jaxpr(pulled)(tokens).jaxpr):
+        kind, aval = equation.params.get("kind"), equation.outvars[0].aval if equation.outvars else None
+        if (equation.primitive is marked_call_p and isinstance(kind, Protected)
+                and isinstance(aval, ShapedArray)):
+            spans.add((tuple(aval.shape), str(aval.dtype), kind.computes is product))
+    # The forward's product, its rows' shape by the matrix's columns, named; the transpose's rows'
+    # cotangent, widened to float32, unnamed.
     assert spans == {((2, 3), "float32", True), ((2, 4), "float32", False)}, spans
 
 

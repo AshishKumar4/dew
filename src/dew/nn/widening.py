@@ -6,7 +6,7 @@ rewrites a traced program and evaluates it equation by equation, as JAX does (`d
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
 
 import jax
@@ -325,7 +325,7 @@ def _widened_branch(branch: jcore.Jaxpr, tangent: list[bool], needed: list[bool]
     return [_wide_value(value) for value in _widened(branch, branch.consts, operands, tangent, needed, memo)]
 
 
-def narrowed_products(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
+def narrowed_products(jaxpr: jcore.Jaxpr, upcast: Mapping[jcore.Var, _Upcast] | None = None) -> jcore.Jaxpr:
     """`jaxpr` with each product (`dot_general`) whose float32 operands are exact upcasts of one narrow
     dtype's values (`NARROW`), and whose others are that dtype's, reading those operands in that dtype, its
     result dtype its own (`preferred_element_type`): the same products, each exact, summed in float32, at the
@@ -335,14 +335,24 @@ def narrowed_products(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
     reading any float32 value no upcast made, or stating its algorithm (a `DotAlgorithmPreset` names its
     inputs' dtypes), is left as it is; `jaxpr` itself where none changes. Each program a call the widening
     keeps or a branch runs within it is narrowed too (`NARROWED_BODIES`: a jit a widened call keeps, a
-    checkpoint's, a span's, a branch's; row 15862), by its own binders: a value its caller upcast is a
-    float32 binder there, read as it is. A loop's body, a custom rule's primal (whose rule's own programs
-    stay as they are) and a native kernel's body, which XLA never sees, stay as written."""
-    exact: dict[jcore.Var, _Upcast] = {}
+    checkpoint's, a span's, a branch's; row 15862), each binder its caller passes an exact upcast (`upcast`,
+    by binder) one there too, rounded back where a product reads it, as a moved one is: the call's operands
+    and their types stay as they are. A loop's body, a custom rule's primal (whose rule's own programs stay
+    as they are) and a native kernel's body, which XLA never sees, stay as written."""
+    exact: dict[jcore.Var, _Upcast] = {binder: found._replace(source=None)
+                                       for binder, found in (upcast or {}).items()}
     equations, changed = [], False
     for equation in jaxpr.eqns:
         if equation.primitive in NARROWED_BODIES:
-            params = with_bodies(equation.params, narrowed_products)
+            # A branch's binders are its operands past the index; a call's, its operands one for one.
+            operands = equation.invars[1:] if equation.primitive is jax.lax.cond_p else equation.invars
+
+            def inner(body: jcore.Jaxpr, operands=operands) -> jcore.Jaxpr:
+                passed = {binder: exact[atom] for binder, atom in zip(body.invars, operands, strict=True)
+                          if computed(atom) and atom in exact}
+                return narrowed_products(body, passed)
+
+            params = with_bodies(equation.params, inner)
             if any(params[key] is not value for key, value in equation.params.items()):
                 equation = with_bodies_of(equation, params)
                 changed = True
