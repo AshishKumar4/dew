@@ -760,6 +760,9 @@ class _Passes:
     """The call's own stop (`run_loop`'s), None where it gives none."""
     stopped: _Stopped | None = None
     """What the stop its passes ran under left (`stopping`), None where they ran every pass."""
+    draws: bool = False
+    """Whether the block's first pass drew from a stream of the call's (`ran`, `_draws`), which every later
+    pass then draws from too."""
     span: tuple[int, int] = dataclasses.field(init=False)
     """The block the passes repeat (`repeated`)."""
     shared: SharedPassView | None = dataclasses.field(init=False)
@@ -887,8 +890,12 @@ class _Passes:
         first_pass = self.run_block if self.shared is None else nn.map_variables(
             self.run_block, mapped_collections=WRITTEN, trans_in_fn=self.shared.first,
             trans_out_fn=self.shared.outside, mutable=True)
+        before = _draws(module)
         x, bank, self.left = first_pass(module, module.norm(x + self.injected) if loop.reinject else x,
                                         store=self.prelude, **self.inputs)
+        # Whether the block draws from a stream of the call's (`make_rng`): its dropout, a memory mixer's
+        # network's, a router's noise, whatever module of it draws (row 15800), each later pass alike.
+        self.draws = _draws(module) > before
         if loop.euler and loop.steps > 1:
             # An Euler loop's first pass moves its state as every later one does (`Loop.euler`).
             x = damped(self.injected, x, loop.steps)
@@ -945,11 +952,13 @@ class _Passes:
             # A pass at or before the cut exits without passing its own gradient back.
             exit_stop, enter_stop = cut is not None and steps.stop - 1 <= cut, steps.start == cut
             # A training step whose block draws dropout masks, its own or the running adapter's branches'
-            # (`adapter_dropout`: an adapter on this decoder or on a model holding it, any target), keeps the
-            # scan, whose split of the step's key (`split_rngs`, below Linen's own fold, which no public form
-            # reads) a saved run's exact resume draws its masks by (row 15682).
+            # (`adapter_dropout`: an adapter on this decoder or on a model holding it, any target), or draws
+            # from any stream of the call's (`draws`, its first pass's: a memory mixer's network's dropout,
+            # row 15800), keeps the scan, whose split of the step's key (`split_rngs`, below Linen's own
+            # fold, which no public form reads) a saved run's exact resume draws its masks by (row 15682):
+            # one program's call draws from no stream (`once`).
             model = self.model
-            drawn = model.dropout_rate or model.attention_dropout_rate or adapter_dropout()
+            drawn = model.dropout_rate or model.attention_dropout_rate or adapter_dropout() or self.draws
             unstacked = self.train and not drawn
             # A step whose quantized products round their gradients stochastically draws Qwix's stream in
             # every pass (`QuantizedTrace.rounds_stochastically`), which one program's call draws none of: its
@@ -1284,6 +1293,15 @@ def counted_branch(step, passes, backprop_steps: int | None) -> jax.Array:
     return jnp.where(step >= passes, 0, jnp.where(step < passes - backprop_steps, 1, 2)).astype(jnp.int32)
 
 
+def _draws(module: nn.Module) -> int:
+    """How many keys `module` and every module below it have drawn from the call's streams so far
+    (`make_rng`): Flax counts each scope's draws in a tree beside its children's, which a lifted transform
+    shares with the scopes it lifts (`flax.core.lift.pack`), so a pass that draws adds to it."""
+    def counted(counters) -> int:
+        return sum(counted(held) if isinstance(held, dict) else held for held in counters.values())
+    return 0 if module.scope is None else counted(module.scope.rng_counters)
+
+
 def _writes_exit_passes_alone(mutable) -> bool:
     """Whether a call's mutable collections (Flax's filter, as its scope holds it) are none or the exit
     passes alone (`EXIT_PASSES`), which `_handed_on` sows once over every row after the passes: what no
@@ -1383,8 +1401,9 @@ def _traced_once(passes: _Passes, *, exit_stop: bool, enter_stop: bool) -> Calla
     module's function: the module's collections, the carry, θ and the operands every pass reads (the
     block's per-layer inputs, the prelude's publications, its injected input) its arguments, so the
     program holds no value of the trace around it and each pass's call reuses the first's trace. A pass
-    draws no randomness here (`_Passes.fixed`: a step drawing dropout keeps the scan, one rounding its
-    quantized gradients stochastically traces its passes apart), so the program takes no PRNG."""
+    draws no randomness here (`_Passes.fixed`: a step whose block draws from any stream keeps the scan, one
+    rounding its quantized gradients stochastically traces its passes apart), so the program takes no
+    PRNG."""
     held: dict[str, Callable] = {}
 
     def program(variable_groups, carry, theta, operands):
