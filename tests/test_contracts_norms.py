@@ -389,7 +389,8 @@ def test_held_together_holds_every_floating_leaf_a_lone_one_too_in_its_own_dtype
     direction = jnp.ones((4,), jnp.bfloat16)
     sizes = jnp.ones((2,), jnp.int32)
     held = SymbolicZero(jax.typeof(jnp.ones((4, 3), jnp.float32)).to_tangent_aval())
-    assert barriers(lambda d, s: _projection_formed(d, held, s), direction, sizes) == [["bfloat16"]]
+    # The symbolic zero passes as it is: the program returns the arrays beside it.
+    assert barriers(lambda d, s: _projection_formed(d, held, s)[::2], direction, sizes) == [["bfloat16"]]
     assert barriers(lambda d, k: held_together(d, k), direction, jnp.ones((4, 3), jnp.float32)) == [
         ["bfloat16", "float32"]]
     assert barriers(lambda s: held_together(s), sizes) == []
