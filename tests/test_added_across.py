@@ -64,6 +64,7 @@ def test_two_consumers_add_their_summed_parts_each_its_own_rows(shape, staged):
     adding its own 16 rows of the sum, through their staging a chunk of its columns at a time where it is
     narrower (the last chunk's columns clipped, as its place is): every element its value plus both parts,
     once."""
+    assert mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16), m_warps=2).adds_across((shape[0], staged or shape[1]), 2)
     pre = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
     got = _added_across(jnp.asarray(pre), interpret=INTERPRETED, staged=staged)
     np.testing.assert_array_equal(np.asarray(got), pre + 3)
@@ -83,8 +84,10 @@ def test_consumers_add_across_no_staging_their_rows_or_accumulators_slices_split
     """Two consumers add across a tile only where each one's rows are whole 16s (a warpgroup's step of the
     reread's layout) and their staging's columns whole slices of the accumulator (`sliced_columns`:
     mma.sync's 16-column atoms at two row warps), refused as the staging is allocated: 48 rows, 24 each, and
-    24 columns, which would cut a chunk of the value inside an atom."""
+    24 columns, which would cut a chunk of the value inside an atom; the attention launches' choice of these
+    adds (`CpAsync.adds_across`) declines them too."""
     family = mosaic_sm80.Mma(jnp.dtype(jnp.bfloat16), m_warps=2)
+    assert not family.adds_across(staged, 2)
     with pytest.raises(ValueError):
         family.added_across_allocations(staged, 2, interpret=False)
 

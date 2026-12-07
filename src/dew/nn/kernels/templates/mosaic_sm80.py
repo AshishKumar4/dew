@@ -1632,17 +1632,21 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             lax.fori_loop(0, piece.shape[0] // ADDED_ROWS, functools.partial(_reread_added, chunk, place), 0)
             mosaic.synced(interpret=False)
 
+    def adds_across(self, shape: tuple[int, int], consumers: int) -> bool:
+        """Whether `consumers` add their parts of a tile of `shape` across them (`added_across`), its staging
+        `shape[1]` columns wide: each consumer's share of the rows a whole number of its warpgroup's reread
+        step (`ADDED_ROWS`, `_added_layout`), and the staging's columns whole slices of the accumulator
+        (`sliced_columns`), which a staging narrower than the value chunks it in."""
+        return (shape[0] % consumers == 0 and shape[0] // consumers % ADDED_ROWS == 0
+                and shape[1] % self.sliced_columns == 0)
+
     def added_across_allocations(self, shape: tuple[int, int], consumers: int, interpret: bool) -> dict:
         """`added_across`' allocations for `pl.run_scoped` (collective across the consumers): every
-        consumer's fp32 part of a tile of `shape` in a staging of its own, in `ADDED_TILE`s, and where they
-        meet (`_meeting`). Each consumer's share of the rows a whole number of its warpgroup's reread step
-        (`ADDED_ROWS`, `_added_layout`), and its columns whole slices of the accumulator (`sliced_columns`),
-        which a staging narrower than the value chunks it in."""
-        if shape[0] % consumers or shape[0] // consumers % ADDED_ROWS:
-            raise ValueError(f"{consumers} consumers share a tile's {shape[0]} rows in no whole 16s each")
-        if shape[1] % self.sliced_columns:
-            raise ValueError(f"a staging of {shape[1]} columns holds no whole {self.sliced_columns}-column "
-                             "slices of an accumulator")
+        consumer's fp32 part of a tile of `shape` in a staging of its own (`added_staging`'s `ADDED_TILE`s),
+        and where they meet (`_meeting`); refused where they add no such tile across them (`adds_across`)."""
+        if not self.adds_across(shape, consumers):
+            raise ValueError(f"{consumers} consumers add a {shape} tile across them in no whole reread steps"
+                             f" of {ADDED_ROWS} rows and accumulator slices of {self.sliced_columns} columns")
         return {"staging": self.added_staging((consumers, *shape)), "meeting": _meeting(consumers, interpret)}
 
     def added_staging(self, shape: tuple[int, ...]):
