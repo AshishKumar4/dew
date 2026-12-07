@@ -100,7 +100,7 @@ def _exit_passes(gates: np.ndarray, threshold: float) -> np.ndarray:
 def test_a_decision_models_exit_logits_run_each_later_pass_over_its_rows_still_looping():
     """Scoring a readout of labels over a backbone whose rows exit whole at its threshold (`exit_by='row'`)
     through the decision model's `exit_logits`, which opens the exit passes alone, runs each later pass
-    over the batch's halvings that hold its rows still looping (`looping.compacted`, row 12927): eight
+    over the batch's halvings that hold its rows still looping (`loop_stopping.compacted`, row 12927): eight
     rows' pass a program for eight, four, two and one. Its threshold set where half the rows exit at the
     first pass, the later passes run on the bucket of four; its logits and each answer's exit pass are
     those of a forward whose passes run over every row (one opening a collection beside the exit passes)."""

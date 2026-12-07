@@ -1,9 +1,9 @@
 """A looped decision model's scoring that stops each row's passes on its own answers (`ConfidenceExit`,
-`DecisionModel.row_stop`, `looping.RowStop`): it answers every row as its first pass does where that pass is
-sure and as its last does where not, which is asking every request at one pass and then the unsure ones at
-every pass (check 1, against those two passes in float64); rows packed into one window stop apart, a window
-of sure rows and the windows repeating others to fill the pass leave the later passes' batch, and a loop that
-drives its own passes (`Loop.drive`) runs and stops alike."""
+`DecisionModel.row_stop`, `loop_stopping.RowStop`): it answers every row as its first pass does where that
+pass is sure and as its last does where not, which is asking every request at one pass and then the unsure
+ones at every pass (check 1, against those two passes in float64); rows packed into one window stop apart, a
+window of sure rows and the windows repeating others to fill the pass leave the later passes' batch, and a
+loop that drives its own passes (`Loop.drive`) runs and stops alike."""
 
 import collections
 import dataclasses
@@ -40,7 +40,7 @@ from dew.inference.scoring import ScoringServer
 from dew.interop.hf_decoders import translate_config
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.backbones.looping import RowStop
+from dew.nn.backbones.loop_stopping import RowStop
 from dew.nn.cross_attention import CrossAttention
 from dew.nn.protocols import EXIT_PASSES, EXITS
 
@@ -340,8 +340,8 @@ def test_a_stopped_row_keeps_the_exit_its_stop_read_in_its_passs_own_publication
     block reads what a layer in it publishes. The loop gates its block's output with no threshold, whose
     exits hand on block states a threshold chooses but not a call's own stop; or it drives its own passes
     (`Loop.drive`), carrying each pass's publications. Its later passes run over the rows still looping
-    alone, or over every row where the call writes beside its exit passes (`looping.compacted`), the rows
-    stopped writing on with the rest."""
+    alone, or over every row where the call writes beside its exit passes (`loop_stopping.compacted`), the
+    rows stopped writing on with the rest."""
     model = (_Damped(**_sharing(dict)) if driven
              else _sharing(CausalTransformer, exit_gate=True, exit_at="block"))
     opened = [EXIT_PASSES] if compacted else [EXIT_PASSES, "intermediates"]

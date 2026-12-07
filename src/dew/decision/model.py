@@ -14,7 +14,8 @@ from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import HOWS, ContextReader
 from dew.inputs.condition import BackboneCall, BackboneEncoder, ConditionEncoder
 from dew.inputs.spec import Condition, encode_conditions, token_widths
-from dew.nn.backbones.looping import PassExit, RowStop, never_exiting
+from dew.nn.backbones.loop_stopping import PassExit, RowStop
+from dew.nn.backbones.looping import never_exiting
 from dew.nn.cross_attention import ContextEncoder, encode_context
 from dew.nn.dense import NVFP4_AMAX
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, CONTEXT_SEGMENTS, ModelInputs
@@ -355,7 +356,7 @@ class DecisionModel(HeadedModel):
                        media: ModelInputs | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
         """The option logits with each row's passes stopped on its own answers (`row_stop`: `sure`, after pass
         `after`), each question's 1-based pass `[B, Q]` int32, its row's, and the batch rows each later pass
-        ran `[steps - 1]` (0 where it ran none: `looping.compacted`), as the backbone's loop writes them
+        ran `[steps - 1]` (0 where it ran none: `loop_stopping.compacted`), as the backbone's loop writes them
         (`EXIT_PASSES`). The stop is bound once the context is read (`_read`): its head reads each exit with
         the context's states the last pass's head reads, a joint schema's spans in the context among them."""
         def bound(spanned: jax.Array | None) -> RowStop:
