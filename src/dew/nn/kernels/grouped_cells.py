@@ -490,6 +490,12 @@ def timings() -> tuple[Timing, ...]:
     (`SCOREBOARDS`), the one source `MEASURED` and `grouped_matmul.DECLARED` both read."""
     return (*(Timing(generation, made, matrix, FOUR_B_TIMED._replace(stored=STORED[made]), winner, evidence)
               for (generation, made, matrix), (winner, evidence) in FOUR_B_CELLS.items()),
+            *(Timing('sm90', made, matrix,
+                     Timed(frozenset({matrix}), FOUR_B_GH200_ROWS, FOUR_B_GH200_ROWS, stored=STORED[made]),
+                     TEMPLATE if template <= reference else REFERENCE,
+                     f"{M_15736_GH200}: the template {template / reference:.3f}x XLA's dot ({template:.4f} "
+                     f"against {reference:.4f} ms)")
+              for (made, matrix), (template, reference) in FOUR_B_GH200.items()),
             *(Timing('v5e', made, matrix, Timed(frozenset(ratios), 8192, 8192, stored=STORED[made]),
                      TEMPLATE if ratio <= 1 else REFERENCE,
                      f"{M_10152_V5E}: the template {ratio:.3f}x XLA's dot")
@@ -593,6 +599,28 @@ FOUR_B_CELLS: dict[tuple[str, Made, tuple[int, int]], tuple[str, str]] = {
 """The 4B's projections (`FOUR_B`) at 24,576 tokens: (generation, what the product makes, its
 matrix) to its winner's route and the receipt, each a cell where its winner is not its kind's route
 (`grouped_matmul.DECLARED`)."""
+
+M_15736_GH200 = ("GEMM-15736-gh200-walked (a GH200, main 81366cc06f, tools/timing.py: CUPTI medians of 6 "
+                 "rounds of 5 calls, interleaved with XLA's dot, whose nvjet cuBLAS kernels autotuned in the "
+                 "same session, 12,288 tokens)")
+FOUR_B_GH200_ROWS = 12288
+"""The tokens GEMM-15736-gh200-walked timed the 4B's projections at (`FOUR_B_GH200`), no other count: each
+product a cell over these rows alone."""
+FOUR_B_GH200: dict[tuple[Made, tuple[int, int]], tuple[float, float]] = {
+    (Made.INPUT_GRADIENT, (2560, 9216)): (0.7737, 0.7335),
+    (Made.INPUT_GRADIENT, (9216, 2560)): (0.7898, 0.7432),
+    (Made.INPUT_GRADIENT, (2560, 8192)): (0.7404, 0.6929),
+    (Made.INPUT_GRADIENT, (2560, 4096)): (0.3813, 0.3468),
+    (Made.INPUT_GRADIENT, (4096, 2560)): (0.3479, 0.3326),
+    (Made.INPUT_GRADIENT, (2560, 10240)): (0.9276, 0.8665),
+    (Made.FORWARD, (2560, 10240)): (0.8273, 0.8022),
+}
+"""Qwen3.5-4B's MLP, gated delta net and attention projections on a GH200 (`M_15736_GH200`):
+(what the product makes, its matrix) to the template's and XLA's median milliseconds, the faster's cell, as
+each receipt's product is (`FOUR_B_CELLS`). The template ran behind at every one (1.031-1.100x), its walk
+behind nvjet cuBLAS's at these shapes: a defect of the template's, its cells XLA's until it wins them back
+(kernel-templates.md §7). A kind with a lagging product takes XLA's dot (`grouped_matmul._declared`), so the
+GH200's dense input gradients do, those at parity elsewhere their cells' template."""
 
 
 MEASURED = _measured()

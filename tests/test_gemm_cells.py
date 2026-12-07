@@ -88,6 +88,18 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
             assert route == expected, (made, name)
 
 
+def test_a_gh200s_4b_input_gradients_run_cublas_where_the_template_ran_behind_it():
+    """Qwen3.5-4B's input gradients on a GH200 at 12,288 tokens, which GEMM-15736-gh200-walked timed the
+    template 1.046-1.100x behind nvjet cuBLAS at (`grouped_cells.FOUR_B_GH200`): each runs XLA's
+    dot, there and at rows no receipt timed; the up's at 24,576 tokens, where M-EM-36 timed the template
+    ahead (0.943x, `FOUR_B_CELLS`), still the template's."""
+    gradient = grouped_cells.Made.INPUT_GRADIENT
+    for matrix in ((2560, 9216), (9216, 2560), (2560, 8192), (2560, 4096), (4096, 2560), (2560, 10240)):
+        for rows in (12288, 6144):
+            assert _route(_dense_case("sm90", gradient, matrix, rows)) == "xla", (matrix, rows)
+    assert _route(_dense_case("sm90", gradient, (2560, 9216), 24576)) == "mosaic"
+
+
 RECEIPTS = {f"{matrix[0]}x{matrix[1]} at {timed.fewest}": (timed, matrix)
             for timed in grouped_cells.EPILOGUED for matrix in sorted(timed.matrices)}
 """Each product M-AL-7 timed with its epilogue fused (`grouped_cells.EPILOGUED`), its receipt and matrix."""
