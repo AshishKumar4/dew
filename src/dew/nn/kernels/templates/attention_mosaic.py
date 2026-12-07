@@ -2079,7 +2079,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
-            issued = getattr(target.architecture.multiprocessor, "issue_interval", None) is not None
+            # Serial where its products wait out its math, without its warps' issue intervals, which priced an
+            # A100's dQ launch at two programs above one, where it ran 17% faster (M-NA-154: 25.5, 30.8 ms).
             serial = {dq: not bundle_of(config if dq else config.dkv, ba.arguments["query"].dtype,
                                         target=target).products_overlap for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
@@ -2089,7 +2090,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 dq = assembled.kernel_of(kernel.params.get("name") or "")[0].startswith(DQ_KERNEL)
                 total += cost.launch_seconds(work, emission.launch_programs(kernel), target,
                                              resident=emission.resident_at(kernel, residency[dq], target),
-                                             warps=launched.warps if issued else 0.0, serial=serial[dq])
+                                             serial=serial[dq])
                 unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total
