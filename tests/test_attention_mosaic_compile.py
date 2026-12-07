@@ -1478,3 +1478,32 @@ def test_a_packed_d256_backward_derives_its_one_shared_keys_launch_spill_free_on
     for run in runs(found):
         carried = [binary["kernel"] for binary in run.get("binaries", ())]
         assert "attention_dkv_shared" in carried, (run["build"], carried)
+
+
+@COMPILES_ON_CPU
+def test_a_wide_fp32_output_forward_derives_whole_width_spill_free_on_an_h100():
+    """A 256-wide bf16 forward writing float32 output with Kept.OUTPUT residuals (the widened output an
+    external output hook reads on a training step) derives a single whole-width two-consumer launch on an
+    H100 and compiles spill-free across every judged build: chunking its fp32 output stage to one TMA
+    swizzle width (`Family.stores_chunks`) keeps shared memory within budget instead of dropping to one
+    consumer or splitting across column launches."""
+    tokens, width = 4096, 256
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query = jax.ShapeDtypeStruct((1, tokens, 16, width), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, 4, width), jnp.bfloat16)
+
+    def forward(query, key, value):
+        return attention_mosaic.forward(query, key, value, spans, None, out_dtype=jnp.float32,
+                                        residuals=template.Kept.OUTPUT)
+
+    with generation.assumed("sm90"), tuning.seen() as seen:
+        found = compile_mosaic_kernels([KernelCase("forward", lambda: (forward, (query, key, key)))], "sm90")
+    failed = mosaic_failures(found)
+    assert not failed, "\n".join(failed)
+    chosen = [entry.config for entry in seen
+              if isinstance(entry.op, attention_mosaic.MosaicForward)
+              and isinstance(entry.config, attention_mosaic.Tiles) and not entry.op.scaled]
+    assert chosen and all(cfg.columns is None and cfg.consumers == 2 for cfg in chosen), chosen
+    for run in runs(found):
+        carried = [binary["kernel"] for binary in run.get("binaries", ())]
+        assert "attention_forward" in carried, (run["build"], carried)

@@ -199,7 +199,7 @@ class ConfidenceExit:
     its tokens running no later pass; every other row answers at the loop's last pass
     (`DecisionModel.row_stop`, `sure_rows`). A row is a laid-out row, one document of its window: rows packed
     into one window stop apart, and the window leaves the batch a later pass computes over once all of them
-    have (`dew.nn.backbones.looping.compacted`). One pass, then the unsure rows again at every pass, answers
+    have (`loop_stopping.compacted`). One pass, then the unsure rows again at every pass, answers
     alike, each pass run once, but for a row at the threshold's boundary: a row stops only where a stated
     rounding bound proves its served probabilities clear the threshold (`sure_rows`), so a row whose served
     top lies within float32's rounding of the threshold runs its full passes, never answering early where

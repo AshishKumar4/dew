@@ -95,7 +95,14 @@ class Surrogate:
 
 @dataclasses.dataclass(frozen=True)
 class KernelGlue:
-    """A kernel derivative's XLA around its launches: rewritten as any other math, its launches opaque."""
+    """A kernel derivative's XLA around its launches: rewritten as any other math, its launches opaque. A
+    launch the binder binds with a meaning (`dew.nn.derivatives.bind`, `Realization.launch`) carries that
+    statement (`declared`) and its call's statics, so a reader of its span reaches the meaning its
+    derivatives are XLA's of; neither is compared or hashed, so every such span keys as its function alone
+    (a call's meaning made at each use keys no span apart)."""
+
+    declared: Statement | None = dataclasses.field(default=None, compare=False)
+    statics: tuple[tuple[int, object], ...] = dataclasses.field(default=(), compare=False)
 
 
 @dataclasses.dataclass(frozen=True)

@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 from jax._src import core
+from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray
 from jax.extend import core as jcore
 
@@ -363,9 +364,14 @@ def formed(closed: core.Jaxpr, *, compensated: bool = False, borrow_shapes: bool
     for var, value in zip(closed.jaxpr.constvars, closed.consts, strict=True):
         printer.names[var] = printer.fresh("c")
         printer.lines.append(Binding((printer.names[var],), _literal(value), constant=True))
-    uses = _sum_uses(closed.jaxpr) if compensated else None
-    _body(printer, closed.jaxpr, uses)
-    outputs = tuple(printer.operand(atom) for atom in closed.jaxpr.outvars)
+    # The program's work its outputs read, through every call it inlines (`partial_eval.dce_jaxpr`, whose
+    # rules prune a nested program's unread outputs and the work only they read): a helper traced as a call
+    # of its own prints what an inline trace of it kept, never a statement nothing reads.
+    live = closed.jaxpr.replace(
+        eqns=partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=True, instantiate=True)[0].eqns)
+    uses = _sum_uses(live) if compensated else None
+    _body(printer, live, uses)
+    outputs = tuple(printer.operand(atom) for atom in live.outvars)
     return Body(tuple(inputs), tuple(printer.lines), outputs), printer.used
 
 

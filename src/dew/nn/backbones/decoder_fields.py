@@ -159,7 +159,7 @@ def early_exits_refused(model: CausalTransformer) -> str | None:
     None where each may: under attention residuals a loop passing messages carries the depth state, which
     only the last pass collapses through the output site. The one statement of it: the decoder refuses an
     exiting loop by it (`_messaged_blocks`), and a call's own stop, which hands on a pass's exit
-    (`looping.RowStop`), as well."""
+    (`loop_stopping.RowStop`), as well."""
     loop = model.loop
     if loop is None or loop.messages is None or model.attention_residuals is None:
         return None

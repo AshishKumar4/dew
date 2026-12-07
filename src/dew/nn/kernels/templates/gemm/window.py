@@ -12,9 +12,8 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 
-from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted
-from dew.nn.kernels import gemm, generation, grouped_quantized, selection, xla_products
+from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.kernels import gemm, grouped_quantized, selection, xla_products
 from dew.nn.kernels.formats import Bf16Window
 from dew.nn.kernels.templates.gemm import grouped_spec, launched_whole
 
@@ -87,9 +86,10 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
                                    launched_whole(lhs, window, group_sizes))
         mosaic = selection.select(WINDOW, case).kernel == "mosaic"
     if mosaic:
-        rules = gemm._packed_weight_rules(launch, bank, interpret_on_cpu, dense=dense, finite=False)
-        product = contracted("test_a_window_product_holds_every_order")(
-            generation.linear_tangent(*rules, live_cotangents=True, kind=KernelGlue()))
+        value, pulled, portable = gemm._packed_weight_rules(launch, bank, interpret_on_cpu, dense=dense,
+                                                            finite=False)
+        product = bind(Statement("test_a_window_product_holds_every_order", meaning=portable),
+                       Realization(value, launch=True, pulled=pulled))
         operands = (words, sizes, meta)
     else:
         product = _decoded_dot
