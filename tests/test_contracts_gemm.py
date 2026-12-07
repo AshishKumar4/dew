@@ -1504,6 +1504,25 @@ def test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place(
         Realization(lambda x, w: x * w, launch=True, forward=forward)
 
 
+def _gathered_twice(tokens, matrix):
+    """A meaning reading `tokens`' first row by two routes (a gather) into an fp32 product by `matrix`."""
+    rows = tokens[jnp.asarray([0, 0])]
+    return jnp.dot(rows.astype(jnp.float32), matrix.astype(jnp.float32))
+
+
+def _tokens_cotangent(meaning, tokens, matrix):
+    """The cotangent of `tokens` under `meaning(tokens, matrix)`, two routes' rows of 4 at output cotangents
+    256 and -255.5: their sum 0.5 bf16 holds, where -255.5 rounded to bf16 first (-256) sums 0."""
+    cotangent = jnp.zeros((2, 4), jnp.float32).at[:, 0].set(jnp.asarray([256.0, -255.5]))
+    return jax.vjp(lambda tokens: meaning(tokens, matrix), tokens)[1](cotangent)[0]
+
+
+def _second_order(meaning, tokens, matrix):
+    """Forward over reverse: `_tokens_cotangent`'s tangent along `matrix`'s own values, under `jax.jit`."""
+    return jax.jit(lambda: jax.jvp(functools.partial(_tokens_cotangent, meaning, tokens), (matrix,),
+                                   (matrix,))[1])()
+
+
 @pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])
 def test_a_launchs_gathered_routes_sum_their_cotangents_wide(jitted):
     """A launch bound by its meaning (`derivatives.portable_formed`) whose meaning reads one bf16 token's row
@@ -1513,16 +1532,10 @@ def test_a_launchs_gathered_routes_sum_their_cotangents_wide(jitted):
     pullback, `programs.wide_pullback`)."""
     from dew.nn.derivatives import portable_formed
 
-    def routed(tokens, matrix):
-        rows = tokens[jnp.asarray([0, 0])]
-        return jnp.dot(rows.astype(jnp.float32), matrix.astype(jnp.float32))
-
-    tokens = jnp.ones((1, 4), jnp.bfloat16)
     matrix = jnp.eye(4, dtype=jnp.bfloat16)
-    cotangent = jnp.zeros((2, 4), jnp.float32).at[:, 0].set(jnp.asarray([256.0, -255.5]))
     staged = jax.jit if jitted else (lambda function: function)
-    pulled = staged(lambda tokens: jax.vjp(lambda tokens: portable_formed(routed)(tokens, matrix), tokens)[1](
-        cotangent)[0])(tokens)
+    pulled = staged(lambda tokens: _tokens_cotangent(portable_formed(_gathered_twice), tokens, matrix))(
+        jnp.ones((1, 4), jnp.bfloat16))
     assert pulled.dtype == jnp.bfloat16
     assert float(pulled[0, 0]) == 0.5
 
@@ -1536,28 +1549,38 @@ def test_a_launchs_second_order_sums_its_gathered_routes_wide_and_leaves_the_res
     meet nowhere (one row each, no gather) has the second order JAX's own, bit for bit."""
     from dew.nn.derivatives import portable_formed
 
-    def routed(tokens, matrix):
-        rows = tokens[jnp.asarray([0, 0])]
-        return jnp.dot(rows.astype(jnp.float32), matrix.astype(jnp.float32))
-
     def apart(tokens, matrix):
         return jnp.dot(tokens.astype(jnp.float32), matrix.astype(jnp.float32))
 
-    matrix, direction = jnp.eye(4, dtype=jnp.bfloat16), jnp.eye(4, dtype=jnp.bfloat16)
-    cotangent = jnp.zeros((2, 4), jnp.float32).at[:, 0].set(jnp.asarray([256.0, -255.5]))
-
-    def second(meaning, tokens):
-        def tokens_cotangent(matrix):
-            return jax.vjp(lambda tokens: meaning(tokens, matrix), tokens)[1](cotangent)[0]
-
-        return jax.jit(lambda: jax.jvp(tokens_cotangent, (matrix,), (direction,))[1])()
-
-    found = second(portable_formed(routed), jnp.ones((1, 4), jnp.bfloat16))
+    matrix = jnp.eye(4, dtype=jnp.bfloat16)
+    found = _second_order(portable_formed(_gathered_twice), jnp.ones((1, 4), jnp.bfloat16), matrix)
     assert found.dtype == jnp.bfloat16
     assert float(found[0, 0]) == 0.5, found
     rows = jnp.asarray([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], jnp.bfloat16)
-    np.testing.assert_array_equal(np.asarray(second(portable_formed(apart), rows)),
-                                  np.asarray(second(apart, rows)))
+    np.testing.assert_array_equal(np.asarray(_second_order(portable_formed(apart), rows, matrix)),
+                                  np.asarray(_second_order(apart, rows, matrix)))
+
+
+def test_a_launchs_routes_sum_wide_through_a_declared_tangents_rule():
+    """A launch whose meaning reads one bf16 token's row by two routes into the portable grouped projection
+    (`xla_products.portable_projection`, a declared tangent whose rule, a marked span, rounds each route's
+    cotangent to the row's bf16): its first order and its second along the matrix sum the routes' 256 and
+    -255.5 in float32 and round once, 0.5, the wide pullback entering the rule's span (`programs._entered`),
+    where the span bound typed rounded -255.5 to -256 first and summed 0 (rows 15786, 13588)."""
+    from dew.nn.derivatives import portable_formed
+    from dew.nn.kernels import xla_products
+
+    def projected(tokens, matrix):
+        rows = tokens[jnp.asarray([0, 0])]
+        return xla_products.portable_projection(rows, matrix, jnp.asarray([2], jnp.int32), jnp.bfloat16,
+                                                None, jnp.float32)
+
+    tokens, matrix = jnp.ones((1, 4), jnp.bfloat16), jnp.eye(4, dtype=jnp.bfloat16)[None]
+    launched = portable_formed(projected)
+    first = jax.jit(functools.partial(_tokens_cotangent, launched))(tokens, matrix)
+    second = _second_order(launched, tokens, matrix)
+    assert (first.dtype, second.dtype) == (jnp.bfloat16, jnp.bfloat16)
+    assert (float(first[0, 0]), float(second[0, 0])) == (0.5, 0.5), (first, second)
 
 
 def test_a_launchs_overlapping_maximum_windows_sum_their_cotangents_wide():

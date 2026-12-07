@@ -422,8 +422,10 @@ def wide_pullback(fn: Callable[..., list], primals: Sequence, cotangents: Sequen
     routes (row 12396; row 15786: Dew's launches' reverse precision policy, `dew.nn.derivatives._launched`);
     the work no sum reads (a dense product's routes, a checkpoint's forward recomputed within it, a Gemma
     norm's rounded normalized rows among it) as typed. Its residuals are the typed reverse program's alone.
-    Outside the policy, their routes rounded as the program states them: an equation the widening does not
-    enter (a loop's, a custom rule's linear part or primal, a marked span, a custom batching rule:
+    A marked span is entered as a checkpoint is (`_entered`): a declared tangent's rule rounds a route's
+    cotangent to its operand's type within its span (a protected projection's, row 13588). Outside the
+    policy, their routes rounded as the program states them: an equation the widening does not enter (a
+    loop's, a custom VJP's backward (`custom_lin`) or a custom rule's primal, a custom batching rule:
     `_typed_bound`) and a collective (`COLLECTIVES`: a psum across devices among them), a typed boundary whose
     operands, communication and rounding stay its program's, a local sum its value reaches upcasting it."""
     _, pull = jax.vjp(fn, *primals)
@@ -460,8 +462,9 @@ the program's own types, what it communicates and how it rounds unchanged; a loc
 upcasts it at that use."""
 
 WIDENED_CALLS = (jcore.primitives.remat_p, jcore.primitives.jit_p)
-"""The calls whose bodies the widening enters (`_widened_call`), each bound again as the call it was with its
-own parameters (a checkpoint's barrier, a jit's shardings and layouts); any other call is bound typed."""
+"""JAX's calls whose bodies the widening enters (`_widened_call`), each bound again as the call it was with
+its own parameters (a checkpoint's barrier, a jit's shardings and layouts), as Dew's own calls are
+(`_entered`); any other call is bound typed."""
 
 
 def _sums(equation: jcore.JaxprEqn, tangents: Sequence[bool]) -> bool:
@@ -486,7 +489,7 @@ def _tangency(jaxpr: jcore.Jaxpr, tangent: Sequence[bool]) -> set:
 def _summed(jaxpr: jcore.Jaxpr, tangent: Sequence[bool], needed: Sequence[bool], memo: dict) -> set:
     """The cotangents of a linear program `jaxpr` (its variables a tangent reaches, `tangent` by input) whose
     routes reach a sum (`_sums`) or an output `needed` wide before any rounding the program keeps: each a
-    sum's operand, or an operand of an equation whose result is one; an entered call's (`WIDENED_CALLS`) and
+    sum's operand, or an operand of an equation whose result is one; an entered call's (`_entered`) and
     a branch's by their bodies', any other call's by none (it runs typed). Each body planned once per
     tangency and need (`memo`, one pullback's)."""
     key = (id(jaxpr), tuple(tangent), tuple(needed))
@@ -502,7 +505,7 @@ def _summed(jaxpr: jcore.Jaxpr, tangent: Sequence[bool], needed: Sequence[bool],
         wanted = [var in summed for var in equation.outvars]
         reached = [False] * len(tangents)
         if (body := called(equation)) is not None:
-            if equation.primitive in WIDENED_CALLS:
+            if _entered(equation.primitive):
                 inner = _summed(body, tangents, wanted, memo)
                 reached = [var in inner for var in body.invars]
         elif equation.primitive is jax.lax.cond_p:
@@ -558,8 +561,7 @@ def _widened(jaxpr: jcore.Jaxpr, consts: Sequence, operands: Sequence, tangent: 
         elif equation.primitive in COLLECTIVES:
             made = _typed_bound(equation, given)
         elif (body := called(equation)) is not None:
-            entered = equation.primitive in WIDENED_CALLS and (
-                widening or _summed(body, tangents, wanted, memo))
+            entered = _entered(equation.primitive) and (widening or _summed(body, tangents, wanted, memo))
             made = (_widened_call(equation, body, given, tangents, wanted, memo) if entered
                     else _typed_bound(equation, given))
         elif equation.primitive is jax.lax.cond_p:
@@ -595,13 +597,21 @@ def _typed_bound(equation: jcore.JaxprEqn, operands: Sequence) -> list:
     return _bound(equation, typed)
 
 
+def _entered(primitive: jcore.Primitive) -> bool:
+    """Whether the widening enters a call of `primitive` (`_widened_call`): JAX's checkpoint and jit
+    (`WIDENED_CALLS`), and each of Dew's own calls (`register_call`: a marked span, a declared tangent's rule
+    among them), which a pass reads by its kind, never by its arithmetic."""
+    return primitive in WIDENED_CALLS or primitive in _OWN["call"]
+
+
 def _widened_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, given: list, tangents: list[bool],
                   wanted: list[bool], memo: dict) -> list:
-    """An entered call of a linear program (`WIDENED_CALLS`) whose body sums its cotangents' routes or reads a
+    """An entered call of a linear program (`_entered`) whose body sums its cotangents' routes or reads a
     wide value: bound again as the call it was, with its own parameters, over its body widened (`_widened`),
     so a checkpoint keeps its rematerialization and the barrier its lowering holds where it is
-    `differentiated` (`jax.checkpoint` would bind a fresh one without it), and a jit its operands' and
-    results' shardings and layouts. A checkpoint's new constants lead its operands, each held too."""
+    `differentiated` (`jax.checkpoint` would bind a fresh one without it), a jit its operands' and results'
+    shardings and layouts, and a marked span its kind (its program its `call_jaxpr`, as
+    `dew.nn.derivatives.marked` binds one). A checkpoint's new constants lead its operands, each held too."""
     def widened(*operands):
         return _widened(body, body.consts, operands, tangents, wanted, memo)
 
@@ -609,6 +619,8 @@ def _widened_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, given: list, tang
     params = equation.params
     if equation.primitive is jcore.primitives.jit_p:
         return _bound(equation, given, {**params, "jaxpr": closed})
+    if equation.primitive in _OWN["call"]:
+        return _bound(equation, given, {**params, "call_jaxpr": closed})
     held = params["prevent_cse"]
     held = (True,) * len(closed.consts) + held if isinstance(held, tuple) else held
     return _bound(equation, [*closed.consts, *given], {
