@@ -681,6 +681,14 @@ across the warp, three warpgroup barriers, a shared store and load of the warps'
 them, and the apply to the thread's tokens. The backward runs two a state, forward and reverse."""
 
 
+def state_sum_scale(states: int) -> float:
+    """The power of two the backward's dx sums its `states` state terms at (`g_n b_n`, each finite): one
+    over the least power of two at or past `states`, so their scaled sum stays within fp32's range. The step
+    factor, which bounds each term in the reference's `g b dt`, is applied once past the sum and the scale
+    undone after it."""
+    return 2.0 ** -max(0, (states - 1).bit_length())
+
+
 def backward_registers(positions: int, *, forked: bool = False) -> int:
     """The registers a backward thread holds at `positions` tokens: its token vectors (`BACKWARD_CARRIED`,
     `BACKWARD_STATE`, and a `forked` call's `BACKWARD_FORKED`), each `positions` fp32 words, its scalars
@@ -992,7 +1000,6 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                                  (walked(channel), load(resets_ref.at[row, span])))
 
             skip = parameters_ref[states, channel]
-            dx_init, dx_step, dx_inv = algebra.selective_dx_scale(skip, dys, dts)
             ranged = (None if flags_ref is None else
                       flags_ref[row, channel, k // (min(scan.length, 16 * block_scan.THREADS) // positions)])
 
@@ -1012,8 +1019,13 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                                  ranged)
                     if documents is None else
                     documents.scans(k, n, firsts, a, written, read, entering, carried[0, n]))
+                # dx's state terms summed at a power of two that no `states` finite terms sum past fp32's
+                # range at (`state_sum_scale`), its step factor and that scale's inverse taken once past the
+                # sum (`selective_dx_scale` there): so neither the step vector nor its scale's inverse is held
+                # through the state loop, where held an A100's 8 tokens at three programs spilled.
                 d_value, d_step, d_b, d_c, d_rate = algebra.selective_adjoint(
-                    read + after, before, a, written, dts, xs, bs, dys, rate, dx_step=dx_step)
+                    read + after, before, a, written, dts, xs, bs, dys, rate,
+                    dx_step=jnp.float32(state_sum_scale(states)))
                 # The rate's gradient so far read before the sum's barriers, so no thread reads another's
                 # write of it: read after, an A100's threads added the block's sum twice over (1.6e-2 of
                 # dA from float64 against the rest's 4e-7, mamba1-scan-a100-7d3152837).
@@ -1024,8 +1036,12 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
                 added(dbc_ref.at[0, partial, row, n, span], d_b)
                 added(dbc_ref.at[1, partial, row, n, span], d_c)
                 return dx + d_value, ddt + d_step
-            dx, ddt = lax.fori_loop(0, states, state, (dx_init, jnp.zeros((positions,), jnp.float32)))
-            dx = dx * dx_inv
+            zero = jnp.zeros((positions,), jnp.float32)
+            summed, ddt = lax.fori_loop(0, states, state, (zero, zero))
+            dx_init, dx_step, dx_inv = algebra.selective_dx_scale(skip, dys, dts)
+            # The step's product first, then the power of two undone: the sum's terms each `g b dt` the
+            # scale's part of, finite where the unscaled sum of `g b dt` is.
+            dx = (dx_init + summed * dx_step * jnp.float32(1.0 / state_sum_scale(states))) * dx_inv
             plgpu.store(dx_ref.at[row, channel, span], dx.astype(dx_ref.dtype), optimized=False)
             plgpu.store(ddt_ref.at[row, channel, span], ddt.astype(ddt_ref.dtype), optimized=False)
             return d_skip + block_scan.summed(dys * xs, exchanged, interpret=interpret)

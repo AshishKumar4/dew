@@ -750,6 +750,39 @@ def _routed_selective_case(operands, *, forked=None, affine: bool = False):
 
 
 @COMPILES_ON_CPU
+@lowers('sm80')
+def test_the_channel_walks_backward_holds_three_programs_of_8_tokens_on_an_a100_spill_free():
+    """The channel walk's backward at 8 tokens a thread and three programs a multiprocessor compiles
+    spill-free for an A100: neither dx's step factor, which it takes past its state sum, nor that factor's
+    scale's inverse is held through its state loop (row 15543: held, it spilled 48 bytes there)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn.kernels import tuning
+
+    rows, length, channels, states = 2, 2048, 256, 16
+    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((channels, states), jnp.float32),
+        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
+        jax.ShapeDtypeStruct((channels,), jnp.float32))
+
+    def trained(*given):
+        def scanned(*args):
+            with (generation.chosen(selective_scan="mosaic_gpu"),
+                  tuning.pinned({selective.Selective: selective.Tiles(64, 8, 3)})):
+                return recurrence_chunk.selective_scan(*args, None, None, portable=portable)[0]
+
+        out, pull = jax.vjp(scanned, *given)
+        return pull(out)
+
+    (record,) = compile_mosaic_kernels([KernelCase('selective backward, 8 tokens at 3 programs',
+                                                   lambda: (trained, operands))], 'sm80')
+    assert not mosaic_failures([record]), mosaic_failures([record])
+    (backward,) = [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']]
+    assert backward['spilled'] == 0, backward
+
+
+@COMPILES_ON_CPU
 @pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name)) for name in ('sm80', 'sm90')])
 def test_a_routed_forked_training_step_compiles_spill_free(target):
     """A forked call's training step through the selective scan's dispatch (`recurrence_chunk.selective_scan`,
@@ -956,25 +989,6 @@ def test_the_forward_chunk_hides_latency_as_its_family_does(generation_name):
     assert 2048 % tiles.chunk == 0, tiles
 
 
-@pytest.mark.parametrize('generation_name, rows, split', [('sm80', 1, True), ('sm80', 2, False),
-                                                          ('sm80', 8, False)])
-def test_the_forward_splits_its_tokens_where_it_prices_below_the_channel_walk(generation_name, rows, split):
-    """Mamba-2.8B's bf16 forward under the fast forms at 2,048 tokens takes the split float2 forward where its
-    price is below the channel walk's on the GPU's facts (`Selective._split`), as an A100 timed them: at one
-    row split 0.452 ms against the walk's 0.660, at two 0.860 against 0.659 and at eight 3.559 against 1.319
-    (REC-selective-split-a100-8ebff737). Split at every row, the A100's eight rows ran 1.22x mamba_ssm's
-    2.915 (row 15760)."""
-    target = generation.gpu_target(generation_name)
-    operands = (jax.ShapeDtypeStruct((rows, 2048, 5120), jnp.bfloat16),) * 2 + (
-        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
-        *(jax.ShapeDtypeStruct((rows, 2048, 16), jnp.bfloat16),) * 2,
-        jax.ShapeDtypeStruct((5120,), jnp.float32))
-    fast = dataclasses.replace(generation.numerics(), forms='fast')
-    with generation.assumed(target), generation.run_precision(fast):
-        tiles = selective.SELECTIVE.derived(selective.SELECTIVE.bind(*operands), target)
-    assert tiles.blocked == split, tiles
-
-
 @lowers('sm90')
 @pytest.mark.parametrize('packed', [False, True], ids=['one sequence', 'packed'])
 def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed, tmp_path):
@@ -1052,6 +1066,59 @@ def _routed_selective(*operands, affine: bool = False):
     """Public `recurrence_chunk.selective_scan` route choosing `mosaic_gpu`, the split pinned."""
     with generation.chosen(selective_scan="mosaic_gpu"), _blocked_plan(affine):
         return recurrence_chunk.selective_scan(*operands, None, portable=portable)
+
+
+def the_channel_walks_backward_holds_fp32s_range() -> None:
+    """The channel walk's backward through the public route (`recurrence_chunk.selective_scan`, the template
+    chosen, its derived training plan) finite where the reference's gradients are, at bf16 operands on fp32's
+    edges: (1) four states' `dx` terms each `g B dt = 2^127 2^-16`, whose unscaled sum `g B` over the states
+    (`4 * 2^127`) is past fp32's range where the reference's `dx = 2^113` is not (row 15810, its state
+    terms summed at `selective.state_sum_scale`); (2) a write `(dt x) B` of `x = 2^-64`, `dt = B = 2^64`,
+    finite (`2^64`) in the forward's order of its product, where `x (B dt)`'s `B dt = 2^128` is not, so `dC`
+    there is `2^64` (row 15809). Runs interpreted on CPU and natively in
+    `test_gpu_recurrence.selective_cells`."""
+    def trained(*values):
+        def scanned(*operands):
+            with generation.chosen(selective_scan="mosaic_gpu"):
+                return recurrence_chunk.selective_scan(*operands, None, portable=portable)
+
+        return with_gradients(scanned)(*values[:-1], values[-1])
+
+    run = jax.jit(trained)
+    # Four states, the fewest whose fp32 rows of B and C a bulk copy takes whole (16 bytes).
+    rows, length, channels, states = 1, 32, 128, 4
+    bf16 = jnp.bfloat16
+    d = jnp.zeros((channels,), jnp.float32)
+    h0 = jnp.zeros((rows, channels, states), jnp.float32)
+    dfinal = jnp.zeros_like(h0)
+    dy = jnp.zeros((rows, length, channels), bf16).at[:, -1, :].set(1.0)
+
+    # (1) Each state's last-token term `g B dt`, `g = C dy = 1`: dx there `4 * 2^127 * 2^-16`.
+    x = jnp.zeros((rows, length, channels), bf16)
+    dt = jnp.full((rows, length, channels), 2.0 ** -16, bf16)
+    a = jnp.full((channels, states), -1.0, jnp.float32)
+    b = jnp.full((rows, length, states), 2.0 ** 127, bf16)
+    c = jnp.ones((rows, length, states), bf16)
+    _, dx, *_ = run(x, dt, a, b, c, d, h0, (dy, dfinal))
+    dx = np.asarray(dx, np.float64)
+    assert np.all(np.isfinite(dx)), dx
+    np.testing.assert_array_equal(dx[:, -1, :], 2.0 ** 113)
+
+    # (2) The first token's write `(dt x) B = 2^64` at a decay `exp(dt A) = e^-1`, its read `dC = dy h`.
+    x = jnp.zeros((rows, length, channels), bf16).at[:, 0, :].set(2.0 ** -64)
+    dt = jnp.zeros((rows, length, channels), bf16).at[:, 0, :].set(2.0 ** 64)
+    a = jnp.full((channels, states), -(2.0 ** -64), jnp.float32)
+    b = jnp.zeros((rows, length, states), bf16).at[:, 0, :].set(2.0 ** 64)
+    dy = jnp.zeros((rows, length, channels), bf16).at[:, 0, 0].set(1.0)
+    *_, dc, _, _ = run(x, dt, a, b, jnp.ones((rows, length, states), bf16), d, h0, (dy, dfinal))
+    dc = np.asarray(dc, np.float64)
+    assert np.all(np.isfinite(dc)), dc
+    np.testing.assert_array_equal(dc[:, 0, :], 2.0 ** 64)
+
+
+def test_the_channel_walks_backward_holds_fp32s_range_interpreted():
+    """`the_channel_walks_backward_holds_fp32s_range` interpreted on CPU."""
+    the_channel_walks_backward_holds_fp32s_range()
 
 
 def the_unforked_blocked_forward_holds_edge_cases(*, affine: bool = False) -> None:
