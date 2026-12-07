@@ -10,6 +10,7 @@ from collections.abc import Callable
 
 import jax.numpy as jnp
 
+from dew.nn.float_bits import stored_zero
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
@@ -51,6 +52,29 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters
 from dew.nn.kernels.templates.attention_mosaic_scores import _Backward
 from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.precision import correctly_rounded_divide
+
+MIN_FUSED_PRESCALE = 2.0 ** -8
+"""Smallest power-of-two `prescale` a fast-form fused launch applies ahead of the kernel
+(`prescaled_queries`): covers standard head-width scales (1/8 at d64/d128, 1/16 at d256, down to 1/256)
+while leaving tiny custom scales on the unscaled-dK path."""
+
+
+def _prepared_rows(peak, total, *, accurate: bool):
+    """Loop-invariant per-query row statistics for query-walked backward launches (`_Backward.inverted`):
+    `safe_peak` (fast form only) and the IEEE reciprocal `1 / where(stored_zero(total), 1, total)` through
+    `correctly_rounded_divide`, keeping subnormal reciprocals and subnormal totals even under XLA FTZ."""
+    safe_total = jnp.where(stored_zero(total), jnp.float32(1.0), total)
+    return (peak if accurate else gradient.safe_peak(peak),
+            correctly_rounded_divide(jnp.float32(1.0), safe_total))
+
+
+def _row_stats(walk: _Backward, peak, total):
+    """Per-query row statistics and updated walk for a query-walked launch (`_prepared_rows`), skipping
+    the hoist on `places_on_role` families where hoisting alters ptxas unrolling across `PART=16`."""
+    if walk.program.family.places_on_role:
+        return peak, total, walk
+    return *_prepared_rows(peak, total, accurate=walk.accurate), dataclasses.replace(walk, inverted=True)
 
 
 def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maximum, key_index, anchor_value,
@@ -124,18 +148,22 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
         same = (dkv.block_q, dkv.block_k) == (tiles.block_q, tiles.block_k)
         return (spans if same else _spans_of(spec, padded, dkv.block_q, dkv.block_k, readers=True)), key_walk
     if walk.fused:
-        if tiles.shared_keys:
-            dq, dk, dv = _coop_launch(query, key, value, dout, maximum, forward_total, anchor, delta, chosen,
-                                      spans, walk=walk)
-        elif tiles.dkv_apart:
+        if tiles.dkv_apart:
             dkv_spans, dkv_walk = key_gradient_walk()
+            row_peak, inv_total, dkv_walk = _row_stats(dkv_walk, maximum, forward_total)
             # The fused launch keys first on its own layout (`BackwardTiles.dkv`): its consumers' shares of a
             # slot's queries each a warpgroup MMA's rows, dQ added a tile at a time.
-            dq, dk, dv = _dkv_launch(query, key, value, dout, maximum, forward_total, anchor, delta, chosen,
+            dq, dk, dv = _dkv_launch(query, key, value, dout, row_peak, inv_total, anchor, delta, chosen,
                                      dkv_spans, score_params, drop, scaled, walk=dkv_walk)
         else:
-            dq, dk, dv = _fused_launch(query, key, value, dout, maximum, forward_total, anchor, delta, chosen,
-                                       spans, drop, walk=walk)
+            row_peak, inv_total, fused_walk = _row_stats(walk, maximum, forward_total)
+            prescaled_q = not accurate and MIN_FUSED_PRESCALE <= prescale < 1.0
+            fused_query = scaled if prescaled_q else query
+            fused_walk = dataclasses.replace(fused_walk, prescaled_queries=prescaled_q)
+            dq, dk, dv = (_coop_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
+                                       chosen, spans, walk=fused_walk) if tiles.shared_keys else
+                          _fused_launch(fused_query, key, value, dout, row_peak, inv_total, anchor, delta,
+                                        chosen, spans, drop, walk=fused_walk))
         mass = gradient.split_mass(own, others_total, forward_total, shift)
         # The forward's D, no refinement of it, so nothing a rounding lost (`gradient.dq_finish`).
         return (dq[..., :width], delta, anchor, maximum, forward_total, mass, jnp.zeros_like(mass), chosen,
@@ -156,7 +184,8 @@ def _launch_backward(query, key, value, dout, peak0, total0, initial_term, maxim
     if query_only:
         return (jnp.swapaxes(dq, 1, 2)[..., :width],)
     dkv_spans, dkv_walk = key_gradient_walk()
-    dk, dv, *key_tile = _dkv_launch(query, key, value, dout, maximum, denominator, anchor, refined, chosen,
+    row_peak, inv_denom, dkv_walk = _row_stats(dkv_walk, maximum, denominator)
+    dk, dv, *key_tile = _dkv_launch(query, key, value, dout, row_peak, inv_denom, anchor, refined, chosen,
                                     dkv_spans, score_params, drop, scaled, walk=dkv_walk)
     summed_kinds = [kind for kind in score_kinds if kind in DQ_GRADS]
     head_query = tuple(grad.sum(axis=-1)[None, :, :, None] if kind == Kind.HEAD else grad

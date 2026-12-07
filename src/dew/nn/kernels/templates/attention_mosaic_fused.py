@@ -255,6 +255,8 @@ def walked_sums(walk: _Backward, streams, views, reach: tuple, streamed: tuple, 
                                                      first=counted), common=common)
     if scales:
         dv, dk = (algebra.running_restored(sums, scale) for sums, scale in zip((dv, dk), scales, strict=True))
+    if walk.prescaled_queries:
+        dk = dk * jnp.float32(1.0 / walk.spec.prescale)
     return dk, dv
 
 
