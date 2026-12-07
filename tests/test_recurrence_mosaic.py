@@ -911,14 +911,22 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
     with report.refusals(), generation.assumed('sm90'):
         target = template.Mosaic.launched()
         bound = template.MOSAIC.bind(*operands, None, None, delta=False, rounded=True)
-        tiles = template.MOSAIC.derived(bound, target)
-        shallower = dataclasses.replace(tiles, stages=tiles.stages - 1)
+        # A legal pair differing only in ring depth, each a config the derivation offers (its tiles or their
+        # neighbours, `Mosaic.neighbours`), never a depth it does not.
+        tiles = mainloop.Tiles(64, 2, 16, chunk=128, rate_boundary='entered', grouped_read=True)
+        shallower = dataclasses.replace(tiles, stages=1)
+        derived = template.MOSAIC.derived(bound, target)
+        assert tiles in (derived, *template.MOSAIC.neighbours(bound, derived)), derived
+        assert shallower in template.MOSAIC.neighbours(bound, tiles), tiles
         assert not template.MOSAIC._refused(bound, shallower, target, training=True)
         spilled, identity = {'recurrence_reverse'}, report._identity(template.MOSAIC, bound, target)
         # The ladder a compile spilling the reverse walk at every rung walks, in a scope of its own whose
         # refusals go with it: each history below is recorded whole in its own.
         with report.refusals():
             held, *upper, foot = refused_ladder(identity, bound, tiles, spilled)
+        # Its reverse walk's ladder steps its producer on the way: a rung capping a producer its base does
+        # not.
+        assert any(rung.producers != tiles.producers for rung in (held, *upper, foot)), (held, upper, foot)
         report.refuse([(identity, tiles, spilled)])
         # Its foot refused alone (a config pinned there) leaves the rungs above it unasked: nothing spent.
         report.refuse([(identity, foot, spilled)])
@@ -1669,7 +1677,8 @@ def test_a_launch_past_its_ladders_foot_is_certified_at_a_program_fewer():
     walked = [each for each in report.certifications() if id(each) not in before and any(
         binary.kernel == name for _, binary in each.kernels.values())]
     assert planned.resident == 3 and walked, walked
-    assert any(binary.kernel == name for binary in walked[0].refused), walked
+    # Refused at three programs for its spill (row 6718's), not a refusal of another kind.
+    assert any(binary.kernel == name and binary.spills > 0 for binary in walked[0].refused), walked
     # Rungs are certified one after another: the walk stops at the first that holds.
     held = [each.config.residents.of(name) for each in walked if not each.refused]
     assert held == [2] and settled == walked[-1].config, walked
