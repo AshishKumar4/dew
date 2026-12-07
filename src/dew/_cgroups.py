@@ -81,12 +81,12 @@ def allowed_cpus() -> int:
     return max(1, counted or 1)
 
 
-def usable_cpus(group: Path | None = None, root: Path = ROOT) -> int:
-    """The CPUs this process may use: those it is allowed (`allowed_cpus`), bound by every CPU quota of its
-    cgroup (`group`, its own by default, `own`) and each ancestor up to `root` (a container's limit on a
-    parent binds an unlimited child). The one reading of it a data host's sizing (`dew.data.dataset.Host`)
-    and a compile pool take; a host with no cgroup v2 states no quota."""
-    usable = allowed_cpus()
+def usable_cpus(group: Path | None = None, root: Path = ROOT, *, allowed: int | None = None) -> int:
+    """The CPUs this process may use: those it is `allowed` (`allowed_cpus` where None), bound by every CPU
+    quota of its cgroup (`group`, its own by default, `own`) and each ancestor up to `root` (a container's
+    limit on a parent binds an unlimited child). The one reading of it a data host's sizing
+    (`dew.data.dataset.Host`) and a compile pool take; a host with no cgroup v2 states no quota."""
+    usable = allowed_cpus() if allowed is None else allowed
     for level in levels(own(root) if group is None else group, root):
         if (quota := cpus(level)) is not None:
             usable = min(usable, quota)
