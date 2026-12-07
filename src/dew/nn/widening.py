@@ -101,7 +101,9 @@ COLLECTIVES = frozenset(value for value in vars(jax_parallel).values() if isinst
 """The collectives (every primitive JAX's parallel module defines: a psum, a gather, a permutation, a scatter
 of sums): a typed boundary of the wide pullback (`_summed`, `_widened`), its operands and its arithmetic in
 the program's own types, what it communicates and how it rounds unchanged; a local sum its value reaches
-upcasts it at that use."""
+upcasts it at that use. The module's own, not `jax.lax`'s exported few: those leave out what a checked
+`shard_map`'s `psum` binds (`psum_invariant_p`), `reduce_scatter_p`, `all_gather_invariant_p` and the async
+pairs."""
 
 WIDENED_CALLS = (jcore.primitives.remat_p, jcore.primitives.jit_p, marked_call_p)
 """The calls whose bodies the widening enters (`_widened_call`), each bound again as the call it was with its
