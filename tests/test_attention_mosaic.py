@@ -683,6 +683,12 @@ def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
                     value_width=128, target=sm90)
     _check_backward("full", (1, 64, 2, 2), form=None, config=shared_config, interpret=True, width=128,
                     value_width=128, spans=doc_spans, target=sm90)
+    with generation.assumed("sm80"):
+        sm80 = generation.gpu_target()
+    sm80_shared = attention_mosaic.BackwardTiles(
+        64, 64, 1, 2, fused=True, shared_keys=True, family="mma.sync")
+    _check_backward("causal", (1, 64, 2, 2), form=None, config=sm80_shared, interpret=True, width=256,
+                    value_width=256, target=sm80)
     # Extreme subnormal-borderline query under scale=2^-8: accurate retains exact normal ±2^-124 dK.
     edge_spans = template.spans(64, 64, 1, causal=False)
     edge_q = jnp.zeros((1, 64, 1, 64), jnp.bfloat16).at[0, 0, 0, 0].set(jnp.bfloat16(2.0 ** -126))

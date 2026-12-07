@@ -103,6 +103,7 @@ from dew.nn.kernels.templates.attention_mosaic_forward import (
     ring_stages,
 )
 from dew.nn.kernels.templates.attention_mosaic_fused import (
+    dq_summed,
     fused_reduces,
     fused_staging,
     staged_parts,
