@@ -944,6 +944,27 @@ def test_a_step_is_priced_at_the_longer_of_its_products_and_its_shared_traffic()
     assert walk.output * pair.block_m * 2 * pair.block_n == 9216 * 2560
 
 
+@pytest.mark.parametrize(("rows", "depth", "width", "alternating", "balanced"), [
+    (8192, 512, 4096, True, False), (8192, 8192, 4096, False, False), (2048, 8192, 2560, False, True)])
+def test_a_hoppers_dense_product_derives_the_schedule_its_walk_prices_least(rows, depth, width, alternating,
+                                                                             balanced):
+    """A GH200's dense product derives its tile by its own walk (`derivation.derived`'s `walk`): two
+    consumers alternating whole tiles (ping-pong) where a shallow product's epilogues, each under the other
+    consumer's products, outweigh their smaller tiles' extra shared traffic, and the cooperative tile, its
+    epilogue after its products, where a deep product's steps dwarf it; a one-wave product the launch
+    balances keeps that tile, its tail's saving priced (`tail.Tail.saved`), not a ping-pong tile filling the
+    multiprocessors its walked last wave leaves idle."""
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    launch, groups = grouped_matmul.MosaicGmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
+    with generation.assumed(target):
+        call = launch.bind(spec((rows, depth)), spec((1, depth, width)), groups, interpret=False,
+                           out_dtype="bfloat16", trans_rhs=False, dense=True)
+        tile = launch.derived(call, target)
+        assert tile is not None and tile.pingpong == alternating, tile
+        assert launch.balanced(call, tile, target) == balanced, tile
+
+
 @pytest.mark.parametrize(("compute", "precision", "outputs", "promoted", "refused"), [
     (jnp.bfloat16, HIGHEST, (jnp.float32,), True, None),
     (jnp.bfloat16, HIGHEST, (jnp.bfloat16,), False, None),
