@@ -772,19 +772,28 @@ class SplitBlocks(NamedTuple):
         """The openings a forward block holds, each one's entering state kept."""
         return self.forward // self.opening
 
+    @property
+    def lowers(self) -> bool:
+        """Whether a thread's tokens in both blocks are a power of two, as Mosaic GPU's vectors of them
+        must be (a thread's nine fp32 tokens, 288 bits, did not lower)."""
+        return all(not (n & (n - 1)) for n in (self.opening // block_scan.THREADS,
+                                                self.forward // block_scan.THREADS))
+
 
 def split_blocks(length: int, positions: int, *, affine: bool) -> SplitBlocks:
     """A split scan's blocks over `length` tokens at the backward's `positions` a thread: its openings
     (`block_positions`), the length padded to whole ones, and its forward block, the affine forward's the
-    most openings that divide the padded length within a thread's 16 tokens (else one opening). The same at
-    the padded length, so a launch reads it again from its scan. Derived apart, the padding rounded a
-    forward block past 16 tokens a thread the forward then capped: at 2,049 tokens and three tokens a thread
-    it padded to 2,304 and walked 2,048, the last token lost and the backward's sixth block reading a fifth
-    forward checkpoint that was never written (row 15817)."""
+    most openings, a power of two of them, that divide the padded length within a thread's 16 tokens (else
+    one opening). The same at the padded length, so a launch reads it again from its scan. Derived apart, the
+    padding rounded a forward block past 16 tokens a thread the forward then capped: at 2,049 tokens and
+    three tokens a thread it padded to 2,304 and walked 2,048, the last token lost and the backward's sixth
+    block reading a fifth forward checkpoint that was never written (row 15817)."""
     opening = block_positions(length, positions)
     padded = whole(length, opening)
     units, most = padded // opening, max(1, 16 * block_scan.THREADS // opening)
-    joined = max(d for d in range(1, min(units, most) + 1) if units % d == 0) if affine else 1
+    joined = 1
+    while affine and 2 * joined <= min(units, most) and units % (2 * joined) == 0:
+        joined *= 2
     return SplitBlocks(opening, opening * joined, padded)
 
 
@@ -1567,6 +1576,12 @@ class Selective(base.Template[Tiles]):
     def legal(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
         forked = ba.arguments.get('forked') is not None
         if (config.affine and not config.blocked) or (config.blocked and forked):
+            return False
+        # A split scan whose blocks hold no power of two of tokens a thread lowers nowhere
+        # (`SplitBlocks.lowers`): refused before any launch, where it was taken and its blocks derived
+        # apart (row 15817).
+        split = split_blocks(self._length(ba), config.positions, affine=config.affine)
+        if config.blocked and not split.lowers:
             return False
         return super().legal(ba, config, self._facts(ba, target))
 
