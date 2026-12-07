@@ -26,10 +26,14 @@ from jax.sharding import Mesh
 
 import dew.nn.backbones
 import dew.nn.backbones.jepa  # noqa: F401  (registers the kind)
-from dew.batch import Coordinates, Variables, coordinates
-from dew.data import preferences
+from dew.batch import Coordinates, SegmentBound, Variables, coordinates
+from dew.data import Memory, preferences
 from dew.data.chat import ROLES_KEY, Role
-from dew.data.dataset import DataPartition
+from dew.data.compile import compile as compile_data
+from dew.data.dataset import Closeable, DataPartition
+from dew.data.text import ByteTokenizer
+from dew.decision import Choice, DecisionObjective, Example, Specials, decisions
+from dew.decision.layout import SegmentLayout
 from dew.diffusion import presets
 from dew.diffusion.discrete import MDLM
 from dew.distributed.batches import DevicePrefetchIterator
@@ -62,7 +66,11 @@ from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.ahead import AheadOfTime, compile_ahead, step_batch
 from dew.training.planning import Trials
 
-Batch = dict[str, np.ndarray | Mapping[str, np.ndarray] | ModelInputs | Coordinates]
+Batch = dict[str, np.ndarray | Mapping[str, np.ndarray] | ModelInputs | Coordinates | SegmentBound]
+
+_DECISION_SPECIALS = Specials(begin=None, separator=10, marker=0, marker_text="\x00", pad=255)
+_DECISION_QUESTION = Choice("Team?", {"a": "alpha", "b": "bravo", "c": "delta"})
+_DECISION_LABELS = ("a", "b", "c")
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -176,9 +184,30 @@ def objective_keywords(case: Case, constructor: type) -> Mapping[str, Any]:
     return read_arguments(constructor, {**chunks, **case.objective})
 
 
+def _decision_objective(case: Case, model) -> DecisionObjective:
+    """`DecisionObjective` over `model` using `ByteTokenizer` and `SegmentLayout.state_first_row` unless
+    `case.objective` supplies its own layout, head, pass weighting, or packing segments."""
+    vocab = _count(case.trunk_fields(), "vocab_size", case.architecture)
+    if vocab < 256:
+        raise ValueError(f"{case.label} trains a decision objective with ByteTokenizer, which requires "
+                         f"vocab_size >= 256, got {vocab}")
+    if case.head_chunks is not None:
+        raise ValueError(f"{case.label} trains a decision objective, which takes no head_chunks")
+    keywords: dict[str, Any] = dict(read_arguments(DecisionObjective, case.objective))
+    if case.packed_documents and "segments" in keywords and keywords["segments"] not in (None, case.packed_documents):
+        raise ValueError(
+            f"{case.label} states conflicting packing: packed_documents={case.packed_documents} "
+            f"and objective['segments']={keywords['segments']!r}")
+    keywords.setdefault("tokenizer", ByteTokenizer())
+    keywords.setdefault("specials", _DECISION_SPECIALS)
+    keywords.setdefault("segments", max(1, case.packed_documents))
+    keywords.setdefault("layout", SegmentLayout.state_first_row(max_len=case.seq_len))
+    return DecisionObjective(model, **keywords)
+
+
 def decoder_objective(
     case: Case, model,
-) -> LMObjective | DPOObjective | GRPOObjective | MaskedDiffusionObjective:
+) -> LMObjective | DPOObjective | GRPOObjective | MaskedDiffusionObjective | DecisionObjective:
     """What the case's decoder trains over its rows (`Case.decoder_objective`),
     with its own head chunking where it names one and its further objective
     keywords. Masked diffusion corrupts to the vocabulary's last id, which
@@ -197,6 +226,8 @@ def decoder_objective(
             vocab = _count(case.trunk_fields(), "vocab_size", case.architecture)
             return MaskedDiffusionObjective(model, MDLM(mask_id=vocab - 1)(), case.seq_len,
                                             **objective_keywords(case, MaskedDiffusionObjective))
+        case "decision":
+            return _decision_objective(case, model)
 
 
 def decoder_trunk(case: Case, trunk: nn.Module) -> CausalTransformer:
@@ -249,6 +280,9 @@ def build_objective(case: Case, *, widened: bool = False) -> Objective[Any, Any]
             model, prompt_length=prompt, canvas_size=width, num_canvases=count,
             **objective_keywords(case, BlockDiffusionObjective))
     elif case.media is not None:
+        if case.decoder_objective == "decision":
+            raise ValueError(f"{case.label} combines media with decoder_objective='decision', which does not "
+                             "build synthetic media batches")
         family, tower, projector, token = media_values(case)
         # The decoder carries the attention kernel; the wrapper reads none.
         model = MultimodalTransformer(decoder_trunk(case, trunk), tower, projector, family, token,
@@ -315,8 +349,9 @@ def build_trainer(case: Case, optimizer: optax.GradientTransformation | None = N
     is that program, so the GPU compiles nothing for it."""
     fields = trainer_mesh(case.mesh)
     trainer = Trainer(build_objective(case),
-                      optimizer or OptimConfig(optimizer=optimizers.build(case.optimizer),
-                                               lr=1e-4).build(None),
+                      optimizer or OptimConfig(
+                          optimizer=optimizers.build(case.optimizer, case.optimizer_options),
+                          lr=1e-4).build(None),
                       key=0, accumulation=case.accumulation, **fields,
                       advanced=TrainerAdvanced(layout=Layout(min_shard=case.fsdp_min_param_size),
                                                ahead=ahead), checkpoints=None, tracker=None)
@@ -368,6 +403,42 @@ def media_row(case: Case, tokens: np.ndarray, rng: np.random.Generator) -> Model
                        {"pixel_values": jnp.asarray(pixels, jnp.float32)})
 
 
+def _decision_batch(case: Case, rng: np.random.Generator, seed: int) -> Batch:
+    """One deterministic decision batch built through `DecisionObjective.data()`, packing the objective's
+    `segments` (or `max(1, case.packed_documents)` when unbounded) labelled examples into each window."""
+    built = build_objective(case if case.dtype is not None else dataclasses.replace(case, dtype="float32"))
+    if not isinstance(built, DecisionObjective):
+        raise TypeError(f"{case.label} expected DecisionObjective, got {type(built).__name__}")
+    docs = built.segments if built.segments is not None else max(1, case.packed_documents)
+    asked = {"team": _DECISION_QUESTION}
+    probe_state = built.layout.state(built.tokenizer, built.specials, "a")
+    laid = built.layout.rows(built.tokenizer, built.specials, "a", asked, tokens=probe_state, request=asked)
+    overhead = max(len(row.tokens) for row in laid) - len(probe_state)
+    per_doc = built.layout.max_len // docs
+    if overhead >= per_doc:
+        raise ValueError(f"{case.label}: seq_len={built.layout.max_len} cannot pack {docs} decision rows "
+                         f"(row overhead is {overhead} tokens, room per row is {per_doc})")
+    slack = 24 if built.none_of_the_above > 0 else 1
+    state_bytes = max(1, per_doc - overhead - slack)
+    alphabet = np.frombuffer(b"abcdefghijklmnopqrstuvwxyz ", dtype=np.uint8)
+    count = case.batch_size * docs * 2
+    examples = [
+        Example(
+            rng.choice(alphabet, size=state_bytes).tobytes().decode("ascii"),
+            asked,
+            {"team": _DECISION_LABELS[index % len(_DECISION_LABELS)]},
+        )
+        for index in range(count)
+    ]
+    chain = Memory([{"example": ex} for ex in examples]).pipe(decisions).batch(case.batch_size)
+    opened = compile_data(chain, read="memory", objective=built.data(), seed=seed).train(DataPartition())
+    try:
+        return dict(next(opened))
+    finally:
+        if isinstance(opened, Closeable):
+            opened.close()
+
+
 def global_batch(case: Case, seed: int = 0) -> Batch:
     """The case's whole batch, drawn the same on every process: draw `seed` of it, seed 0 the one a
     benchmark runs."""
@@ -380,6 +451,8 @@ def global_batch(case: Case, seed: int = 0) -> Batch:
         width = case.seq_len + 1
         prompt = width // 2
         match case.decoder_objective:
+            case "decision":
+                return _decision_batch(case, rng, seed)
             case "mdlm":
                 # Rows of seq_len tokens, none of them the mask id, the
                 # vocabulary's last.

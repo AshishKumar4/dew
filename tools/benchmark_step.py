@@ -85,6 +85,7 @@ import tyro
 from dew._files import write_atomically
 from dew._pool import joins_pool
 from dew.clusters import detected_environment
+from dew.decision import DecisionObjective
 from dew.nn.attention import AttentionImpl
 from dew.nn.flops import MissingFlopsCount
 from dew.nn.kernels.selection import Unlowerable
@@ -118,7 +119,15 @@ from benchmark_cases import (
     mesh_label,
     small_cases,
 )
-from benchmark_models import ahead_of, build_trainer, compiled_step, global_batch, timed_steps, trainer_mesh
+from benchmark_models import (
+    Batch,
+    ahead_of,
+    build_trainer,
+    compiled_step,
+    global_batch,
+    timed_steps,
+    trainer_mesh,
+)
 from trace_window import kernel_category, kernel_totals
 
 Row = dict[str, object]
@@ -378,11 +387,21 @@ def communication(directory: str, steps: int, *, planes=None) -> dict[str, Any]:
     }
 
 
-def training_work(trainer: Trainer, case: Case) -> tuple[float | None, str | None]:
+def _batch_metrics(objective, case: Case, batch: Batch) -> tuple[list[int], int, int | None]:
+    """Actual `(sample_shape, packed_documents, step_tokens)` measured for `case`'s `batch`."""
+    if isinstance(objective, DecisionObjective):
+        segments = np.asarray(batch["segments"])
+        return [int(segments.shape[-1])], int(segments.max()), int(np.sum(objective.scored_tokens(batch)))
+    return ([case.seq_len] if case.is_lm else list(case.sample_shape),
+            case.packed_documents,
+            case.batch_size * case.seq_len if case.is_lm else None)
+
+
+def training_work(trainer: Trainer, case: Case, *, batch: Batch | None = None) -> tuple[float | None, str | None]:
     """The objective's training FLOPs on the case's batch, train/mfu's numerator; None and the model's
     reason where it has no count (`MissingFlopsCount`)."""
     try:
-        return trainer.objective.training_flops(None, global_batch(case)), None
+        return trainer.objective.training_flops(None, global_batch(case) if batch is None else batch), None
     except MissingFlopsCount as missing:
         return None, str(missing)
 
@@ -654,9 +673,11 @@ def measure(case: Case, config: BenchmarkConfig) -> Row:
                         **communication(directory, config.profile_steps, planes=planes)}
         flops = trainer.step_flops
         step_time = elapsed / config.steps
-        training_flops, uncounted = training_work(trainer, case)
+        batch = global_batch(case)
+        training_flops, uncounted = training_work(trainer, case, batch=batch)
         utilization, mfu = rates(trainer, case.batch_size, config.steps, elapsed, training_flops)
         planned = step_bytes(trainer.executable)
+        sample_shape, packed_documents, step_tokens = _batch_metrics(trainer.objective, case, batch)
         row: Row = {
             "architecture": case.architecture,
             "batch_size": case.batch_size,
@@ -665,8 +686,8 @@ def measure(case: Case, config: BenchmarkConfig) -> Row:
             "device_order": case.device_order,
             "mesh_shape": {axis: int(size) for axis, size in trainer.device_mesh.shape.items()},
             "processes": jax.process_count(),
-            "sample_shape": [case.seq_len] if case.is_lm else list(case.sample_shape),
-            "packed_documents": case.packed_documents,
+            "sample_shape": sample_shape,
+            "packed_documents": packed_documents,
             # A row's own extra work, so a number is readable without its
             # case: the images each row carries and their processed shape,
             # and the canvases the block loss splits the response into.
@@ -674,6 +695,8 @@ def measure(case: Case, config: BenchmarkConfig) -> Row:
             "image_pixels": None if case.media is None else list(media_pixels(case)),
             "canvases_per_row": 0 if case.canvas is None else canvas_split(case)[2],
             "dtype": case.dtype,
+            "optimizer": case.optimizer,
+            "decoder_objective": case.decoder_objective if case.is_lm else None,
             "attention": config.attention,
             "fixed_batch": config.fixed_batch,
             "xla_flags": config.xla_flags,
@@ -693,7 +716,7 @@ def measure(case: Case, config: BenchmarkConfig) -> Row:
             "p50_ms": round(float(p50), 3),
             "p90_ms": round(float(p90), 3),
             "samples_per_sec": round(case.batch_size / step_time, 2),
-            "tokens_per_sec": round(case.batch_size * case.seq_len / step_time, 1) if case.is_lm else None,
+            "tokens_per_sec": None if step_tokens is None else round(step_tokens / step_time, 1),
             "flops_per_step": None if flops is None else flops.hardware,
             "utilization": utilization,
             # What `utilization` and `flops_per_step` are (`StepFlops.bound`), as the trainer names its
