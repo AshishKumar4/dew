@@ -932,6 +932,33 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike():
         assert template.MOSAIC._refused(bound, shallower, target, training=True)
 
 
+@lowers('sm90')
+def test_an_output_launch_loads_the_blocks_each_value_block_reads_alike_once():
+    """Nemotron-H 4B's SSD forward alone on an H100's template (8 groups of a state 128 wide, 96 heads of 80
+    values): its output launch walks value blocks narrower than its values, and each step streams its value
+    block's entered memory and values alone, the chunk's queries and keys loaded once a tile
+    (`output._output_once`); streamed, each step loaded them again, its launch bound by its L2 traffic."""
+    shape = jax.ShapeDtypeStruct
+    groups, heads, state, width = 8, 96, 128, 80
+    keyed = shape((1, 4096, groups, state), jnp.bfloat16)
+    valued = shape((1, 4096, heads, width), jnp.bfloat16)
+    vectors = shape((1, 4096, heads), jnp.float32)
+    with report.refusals(), generation.assumed('sm90'):
+        target = template.Mosaic.launched()
+        bound = template.MOSAIC.bind(keyed, keyed, valued, vectors, vectors,
+                                     skip=shape((heads,), jnp.float32), delta=False, rounded=True, wide=True,
+                                     scale=1.0)
+        derived = template.MOSAIC.derived(bound, target)
+        tiles = derived.forward or derived
+        (output,) = [launch for launch in template.MOSAIC.launches(bound, tiles, target, backward=False,
+                                                                    training_forward=False)
+                     if launch.name.split("__")[0].endswith("output")]
+    block = tiles.output_block
+    assert block < width, tiles
+    # A step's entered memory `[state, block]` and values `[chunk, block]`, bf16: no queries or keys.
+    assert output.step_bytes == 2 * (state + tiles.chunk) * block, (output.step_bytes, tiles)
+
+
 def test_a_refusal_under_the_remat_rung_reaches_the_route():
     """Under the remat rung recomputing the delta rule's memory (`residuals.recomputing`), a refusal of every
     tile of the run's training call's launch (its identity as an H100's lowering names it, `report.traced`)
