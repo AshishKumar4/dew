@@ -53,6 +53,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import jax
 import jax.numpy as jnp
 from jax._src import core as jax_core
+from jax._src.named_sharding import UNSPECIFIED
 from jax.core import ShapedArray
 from jax.extend import core as jcore
 
@@ -426,6 +427,32 @@ def _elementwise(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
             and all(_follows(_shape(var), shape) for var in equation.invars))
 
 
+def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
+    """Whether `equation` calls an entrywise function as JAX jits one it defines (`jax.nn.silu`) over values
+    of `shape` and operands following its tiles (`_follows`): a `jit` of JAX's default inlining
+    (`Inline.AUTO`, which XLA inlines where it lowers), placed as its caller is (no compute type, placement,
+    layout, donation or compiler option of its own), of no effect or constant, every equation of its body
+    entrywise (`programs.entrywise`) over arrays alone (row 15741: the SiLU's call ended its product's
+    region where GELU's tanh form, traced inline, was its epilogue). A call kept apart past lowering
+    (`Inline.XLA_LATE`) or placed apart is its region's boundary."""
+    if (equation.primitive is not jcore.primitives.jit_p or equation.effects
+            or equation.ctx.compute_type is not None):
+        return False
+    params = equation.params
+    shardings = (*params["in_shardings"], *params["out_shardings"])
+    layouts = (*params.get("in_layouts", ()), *params.get("out_layouts", ()))
+    if (params.get("inline", jax.Inline.AUTO) is not jax.Inline.AUTO or params["jaxpr"].consts
+            or any(params["donated_invars"]) or params.get("compiler_options_kvs")
+            or any(sharding is not UNSPECIFIED for sharding in shardings)
+            or any(layout is not None for layout in layouts)):
+        return False
+    body = params["jaxpr"].jaxpr
+    return (all(entrywise(inner.primitive) and not inner.effects for inner in body.eqns)
+            and all(isinstance(var.aval, ShapedArray) for var in (*body.invars, *body.outvars))
+            and all(_shape(var) == shape for var in equation.outvars)
+            and all(_follows(_shape(var), shape) for var in equation.invars))
+
+
 def _named_value(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     """Whether `equation` is a remat name (`checkpoint_name`) on a value of `shape`: an epilogue's member
     (`_regions`), its name lifted off the launch's consumer as a residual (`fused_gemm._named`)."""
@@ -584,9 +611,11 @@ def _regions(index: Index) -> list[Region]:
             # before its SwiGLU), which the launch's consumer hands out under its name (`fused_gemm._named`,
             # its residual, row 7131), where it ended the region (row 6102). A name on a prologue's value
             # stays its boundary: a producer's stage runs no name. A gated product's region (`_activation`) is
-            # one too, its other projection a captured operand.
+            # one too, its other projection a captured operand. So is a call of entrywise equations alone
+            # (`_entrywise_called`: `jax.nn.silu`, jitted as JAX defines it), which the launch's consumer
+            # opens as its own equations (`fused_gemm._rewritten_consumer`).
             if place in claimed or not (_elementwise(later, shape) or _named_value(later, shape)
-                                        or activation_name(later, shape)):
+                                        or activation_name(later, shape) or _entrywise_called(later, shape)):
                 at = place
                 break
             places.append(place)

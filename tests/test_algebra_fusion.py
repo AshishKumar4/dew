@@ -823,6 +823,28 @@ def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too():
     assert fewer(grouped_matmul="xla")[2] == []
 
 
+@pytest.mark.parametrize("activation", ["silu", "gelu", "kept apart"])
+def test_a_jitted_activation_after_a_product_is_its_epilogue(activation):
+    """A product's activation before its convert on an H100 whose template the call names: `jax.nn.silu`
+    (a call JAX jits as it defines it, of entrywise equations alone) and GELU's tanh form (traced inline) are
+    each the launch's epilogue (`fusion._entrywise_called`, row 15741: the SiLU's call ended its product's
+    region); the same SiLU in a call kept apart past lowering (`jax.Inline.XLA_LATE`) is the region's
+    boundary, the product a launch of its own and the call after it."""
+    sigmoid_times = jax.jit(lambda value: value * jax.nn.sigmoid(value), inline=jax.Inline.XLA_LATE)
+    applied = {"silu": jax.nn.silu, "gelu": lambda value: jax.nn.gelu(value, approximate=True),
+               "kept apart": sigmoid_times}[activation]
+
+    def activated(x, w):
+        product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        return applied(product).astype(jnp.bfloat16)
+
+    x, w = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
+        jax.jit(algebra.rewritten(activated, kernels=True)).trace(x, w)
+    fused = any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found)
+    assert fused == (activation != "kept apart"), [(route.choice, route.kernel) for route in found]
+
+
 def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
     """A neighbour joins the kernel where the kernel with it keeps its residency (KERNEL-TEMPLATES-13, row
     9032). On an A100 whose template a call names: a projection whose consumers read four float32 arrays of
