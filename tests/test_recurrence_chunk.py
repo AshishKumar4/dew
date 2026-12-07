@@ -473,11 +473,68 @@ its write (`recurrence_chunk._erases_laid`, `linear_scan.Affine.erased_before`).
 UNTIED = recurrence.Hooks(decay='vector', erase='untied', scale=KEY_WIDTH ** -0.5)
 """GDN-2's and Comba's erase vectors of their own under a decay a key dimension's, which laid tokens take."""
 
-"""The delta rule's transitions beside its tied erase and a decay along the keys (`Hooks.erase`,
-`Hooks.value_decay`, row 9029): GDN-2's and Comba's erase vectors of their own, a head's and a key
-dimension's decay; RWKV7's additive diagonal plus low rank, its tokens erasing the state they enter (row
-9670); two-sided GLA's decay along the values (Oja's rule's erase along the values, row 9028:
-test_gated_oja)."""
+STRIDED = {
+    "two updates a token": (recurrence.Hooks(decay='scalar', substeps=2, scale=KEY_WIDTH ** -0.5), 2),
+    "three updates a token": (recurrence.Hooks(decay='vector', substeps=3, scale=KEY_WIDTH ** -0.5), 3),
+    "untied erase": (UNTIED, 2)}
+"""The calls whose token is laid updates (`recurrence_chunk._laid`), each with its updates a token:
+DeltaProduct's (`Hooks.substeps`, Gated DeltaProduct's decay a head over two, a decay a key dimension over
+three) and an untied erase's two."""
+
+
+@pytest.mark.parametrize('stride', [2, 4])
+@pytest.mark.parametrize('delta', [True, False], ids=['delta rule', 'plain write'])
+def test_a_strided_walk_reads_every_strided_update_alone(stride, delta):
+    """The portable walk reading every `stride`-th update alone (`xla_mainloop`'s `readout_stride`, row
+    15159): given only those updates' queries, `[B, S / stride, H, Dk]`, its outputs are the full walk's at
+    those updates bit for bit and its final memory the full walk's, a strided call's tokens read without the
+    others' work formed and dropped."""
+    hooks = recurrence.Hooks(decay='scalar', delta=delta, write_gate=not delta, scale=KEY_WIDTH ** -0.5)
+    (given,) = draw(hooks, packed=False, seed=15159, length=4 * CHUNK)
+
+    def walked(query, readout_stride):
+        return recurrence_chunk.xla_mainloop(
+            recurrence_chunk.Tiles(CHUNK), query, given.key, given.value, given.log_decay, given.beta,
+            scale=hooks.scale, delta=delta, readout_stride=readout_stride)
+
+    out, final = walked(given.query, 1)
+    read, read_final = walked(given.query[:, stride - 1::stride], stride)
+    assert read.shape[1] == given.query.shape[1] // stride
+    np.testing.assert_array_equal(np.asarray(read), np.asarray(out[:, stride - 1::stride]))
+    np.testing.assert_array_equal(np.asarray(read_final), np.asarray(final))
+
+
+@pytest.mark.parametrize('case', list(STRIDED))
+@pytest.mark.parametrize('packed', PACKED, ids=['one sequence', 'packed'])
+def test_a_strided_call_on_the_portable_walk_is_as_exact_as_its_tokens(case, packed):
+    """A call whose token is laid updates (`STRIDED`) on the portable math, its walk reading each token's
+    last update alone (`xla_mainloop`'s `readout_stride`, row 15159): its output, final memory and every
+    operand's gradient on par from float64 with the recurrence a token at a time (check 1), over one
+    sequence and packed documents."""
+    hooks, stride = STRIDED[case]
+    del stride
+
+    def drawn(seed):
+        (operands,) = draw(hooks, packed=packed, seed=seed)
+        # The output's cotangent a token's each, the token's updates laid apart.
+        seeded = cotangents(operands, seed)
+        if hooks.substeps > 1:
+            # A token's updates' keys, values and write gates in turn, `substeps` a token (`Hooks.substeps`).
+            (updates,) = draw(dataclasses.replace(hooks, substeps=1), packed=False, seed=seed,
+                              length=operands.query.shape[1] * hooks.substeps)
+            operands = dataclasses.replace(operands, key=updates.key, value=updates.value, beta=updates.beta)
+        # Every draw's documents alike (`draw`'s), taken by the arms, no gradient's leaf.
+        return dataclasses.replace(transitioned(hooks, operands, seed), starts=None), seeded
+
+    starts = draw(hooks, packed=packed, seed=0)[0].starts
+
+    def documented(run):
+        return lambda given: run(dataclasses.replace(given, starts=starts))
+
+    ours = jax.jit(with_gradients(documented(lambda given: chunk_on('xla', hooks, given, chunk_size=CHUNK))))
+    truth = jax.jit(with_gradients(documented(functools.partial(token_by_token, hooks))))
+    assert_as_exact(ours, truth, drawn, f"the portable walk of a strided call, {case}", seeds=8,
+                    truth_fn=truth)
 
 
 
