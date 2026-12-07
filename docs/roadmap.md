@@ -54,7 +54,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Time to first step: the compile path's re-derivations. [5556]
 - P0 findings. [12714]
-- Training & Data's tests on check 1. [15401, 15402]
+- Training & Data's tests on check 1. [15401]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [12465]
 - CI time: every test within 120 seconds. [15125, 15163, 15241, 15252, 15255, 15256, 15268, 15272]
@@ -107,7 +107,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - P0 findings. [15335]
-- dew-ops: the land queue, the GPU fleet and its tier. [15400, 15403, 15404, 15406, 15719]
+- dew-ops: the land queue, the GPU fleet and its tier. [15400, 15403, 15404, 15406]
 - P1 findings. [15343, 15346, 15436]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15628, 15633]
 - P2 findings. [15773]
