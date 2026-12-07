@@ -87,6 +87,29 @@ class StatedEpilogue:
         return self.fn(*args)
 
 
+@dataclasses.dataclass(frozen=True)
+class StatedPrologue:
+    """A prologue `fn` stating the program it applies to a loaded tile of rows (`form`, `prologue_form`: read
+    off the stage its owner staged, `fused_gemm`'s producer), which a receipt keys a formed product's cell
+    by (`grouped_cells.Timed.prologues`); a launch calls it as `fn`. A prologue stating none is no formed
+    cell."""
+    fn: Callable
+    form: tuple
+
+    def __call__(self, *args):
+        return self.fn(*args)
+
+
+def given_hook(hook: Callable | None) -> Callable | None:
+    """The hook a launch was given, as it takes it (a prepared hook's source, `tuning.Prepared`): what states
+    its program (`StatedPrologue`) or its consumers (`StatedEpilogue`), `fused_gemm`'s; a hook stating none (a
+    shift, an activation, a hand-written hook) is no formed cell (row 15864), and no hook is traced to read
+    it."""
+    from dew.nn.kernels.tuning import Prepared
+
+    return hook.source if isinstance(hook, Prepared) else hook
+
+
 def consumer_form(jaxpr, sides: int) -> tuple:
     """What a consumer program of `sides` side arrays then the product's accumulator computes (`jaxpr`, as
     `fused_gemm` traces `consumer(values, acc)`): each equation's primitive, its operands (the accumulator,
@@ -96,10 +119,6 @@ def consumer_form(jaxpr, sides: int) -> tuple:
     its rounding, is an output a launch writes, train 1526's review F1); equations that only lay one
     operand's entries out again (`programs.rearranges`) passed through to it. `fused_gemm` states the program
     its calls run in (`programs.flattened`), as the kernel's body runs it."""
-    import jax.extend.core as jcore
-
-    from dew.nn import programs
-
     *held, acc = jaxpr.invars
     accumulated = tuple(acc.aval.shape)
     named: dict[object, tuple] = {acc: ('acc',)}
@@ -107,6 +126,27 @@ def consumer_form(jaxpr, sides: int) -> tuple:
         shape = tuple(var.aval.shape)
         named[var] = ('side', place, str(var.aval.dtype),
                       tuple(extent in shape for extent in accumulated), len(shape))
+    return _program_form(jaxpr, named)
+
+
+def prologue_form(jaxpr, axes: tuple) -> tuple:
+    """What a prologue's stage computes from a loaded tile of rows (`jaxpr`: the rows, then a side array a
+    launch axis each of `axes` names, as `fused_gemm._split` stages a producer): `consumer_form`'s record,
+    the rows as `('rows',)` and each side by its place, dtype and the launch axes it follows. Shapes are no
+    part of it, so a call's form is its arithmetic's at any extents."""
+    base, *sides = jaxpr.invars
+    named: dict[object, tuple] = {base: ('rows',)}
+    for place, (var, side_axes) in enumerate(zip(sides, axes, strict=True)):
+        named[var] = ('side', place, str(var.aval.dtype), tuple(side_axes))
+    return _program_form(jaxpr, named)
+
+
+def _program_form(jaxpr, named: dict) -> tuple:
+    """`jaxpr`'s equations and outputs as `consumer_form` records them, its inputs named (`named`)."""
+    import jax.extend.core as jcore
+
+    from dew.nn import programs
+
     form = []
 
     def operand(var) -> tuple:

@@ -26,15 +26,14 @@ def consumed(tile, *sides):
 
 def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[int, int], rows: int,
                 dtype=jnp.bfloat16, stored=None, precision=jax.lax.Precision.DEFAULT,
-                epilogue=None, normed: bool = False, shifted: bool = False) -> grouped_matmul.GroupedCase:
+                epilogue=None, prologue: str | None = None) -> grouped_matmul.GroupedCase:
     """The `GroupedCase` of a dense product of `dtype` operands on `generation_name` making `made` of `matrix`
     `[in, out]` over `rows` tokens into `stored` (the receipts' own output dtype, `grouped_cells.STORED`,
     where None), its product declared at `precision` (the default, whatever the suite configures, where not
     given), its call asking each step's sums apart where that product is promoted (as `gemm._gemm_call`
     passes it), a forward's or an input gradient's output written through an `epilogue` stating those
     consumers (`grouped_cells.CONVERTED`, `ADDED`), each fp32 side it adds the product's own extents, where
-    given; its rows formed in its prologue by an RMS norm's apply where `normed`
-    (`normed_product.depth_scaled`), by a shift where `shifted`."""
+    given; its rows formed in its prologue by `prologue` where given (`_formed`)."""
     from dew.nn.kernels.templates.product import declared
 
     width_in, width_out = matrix
@@ -44,7 +43,7 @@ def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[in
     product = declared(dtype, precision, outputs=(stored,))
     with generation.assumed(generation_name):
         if made == grouped_cells.Made.KERNEL_GRADIENT:
-            formed = _formed(rows, width_in, normed, shifted)
+            formed = _formed(rows, width_in, prologue)
             call = grouped_matmul.tgmm_call(shaped((rows, width_in)), shaped((rows, width_out)), sizes,
                                             out_dtype=stored, interpret=False, dense=True,
                                             promoted=product.promoted, **formed)
@@ -60,26 +59,42 @@ def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[in
                 stated = {"epilogue_operands": sides,
                           "hooks": Hooks(epilogue=StatedEpilogue(consumed, epilogue),
                                          epilogue_axes=(("rows", "columns"),) * len(sides))}
-            if normed or shifted:
-                stated = _formed(rows, width_in, normed, shifted)
+            if prologue is not None:
+                stated = _formed(rows, width_in, prologue)
             call = grouped_matmul.gmm_call(tokens, shaped((1, width_in, width_out)), sizes, out_dtype=stored,
                                            trans_rhs=transposed, interpret=False, dense=True,
                                            promoted=product.promoted, **stated)
         return grouped_matmul.grouped_case(*call, product=product, whole=True)
 
 
-def _formed(rows: int, depth: int, normed: bool, shifted: bool) -> dict:
-    """A call's prologue options: an RMS norm's apply over `rows` x `depth` bf16 rows (`normed`), each row's
-    power of two and the norm's weight its sides (`grouped_cells.NORM_SIDES`), or a shift reading no side
-    (`shifted`), or none."""
-    from dew.nn.kernels.normed_product import depth_scaled
-    from dew.nn.kernels.templates.gemm.hooks import Hooks
+def _norm_applied(x, inverse, weight):
+    """An RMS norm's apply to a tile of bf16 rows: widened, times each row's inverse root, times its
+    weight."""
+    return (x.astype(jnp.float32) * inverse[:, None] * weight.astype(jnp.float32)[None, :]).astype(x.dtype)
 
-    if normed:
-        sides = (jax.ShapeDtypeStruct((rows,), jnp.bfloat16), jax.ShapeDtypeStruct((depth,), jnp.bfloat16))
-        return {"prologue_operands": sides,
-                "hooks": Hooks(prologue=depth_scaled, prologue_axes=(("rows",), ("depth",)))}
-    return {"hooks": Hooks(prologue=_shifted)} if shifted else {}
+
+def _biased(x, scale, bias):
+    """A prologue reading a norm's sides that is no norm's apply: each row's scale, then a depth's bias."""
+    return (x.astype(jnp.float32) * scale[:, None] + bias.astype(jnp.float32)[None, :]).astype(x.dtype)
+
+
+def _formed(rows: int, depth: int, prologue: str | None) -> dict:
+    """A call's prologue options: an RMS norm's apply (`"normed"`) or a row's scale and a depth's bias
+    (`"biased"`) over `rows` x `depth` bf16 rows, each stating its program (`hooks.prologue_form`, as
+    `fused_gemm` states its stage) with an fp32 value of each row's and a bf16 one of each depth's its sides,
+    or a shift stating none and reading none (`"shifted"`), or none (`None`)."""
+    from dew.nn.kernels.templates.gemm.hooks import Hooks, StatedPrologue, prologue_form
+
+    if prologue is None:
+        return {}
+    if prologue == "shifted":
+        return {"hooks": Hooks(prologue=_shifted)}
+    fn = {"normed": _norm_applied, "biased": _biased}[prologue]
+    sides = (jax.ShapeDtypeStruct((rows,), jnp.float32), jax.ShapeDtypeStruct((depth,), jnp.bfloat16))
+    axes = (("rows",), ("depth",))
+    tile = jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16)
+    form = prologue_form(jax.make_jaxpr(fn)(tile, *sides).jaxpr, axes)
+    return {"prologue_operands": sides, "hooks": Hooks(prologue=StatedPrologue(fn, form), prologue_axes=axes)}
 
 
 def _shifted(x):
@@ -136,21 +151,60 @@ def test_a_gh200s_normed_projections_run_the_norm_apart_at_todays_cublas():
     """The GH200's normed projections re-timed at today's cuBLAS (`grouped_cells.GH200_NORMED`), whose norm in
     the template's prologue ran behind the norm then XLA's dot, run XLA's dot at the rows timed (row 15859);
     rows between them none timed formed, so no formed cell recognizes them and a 4096 -> 6144 kernel gradient
-    at 8,192 takes its bare receipt's route (the template's); an A100's (`NORMED`) keep the template."""
+    at 8,192 takes its bare receipt's route (the template's); an A100's (`NORMED`) keep the template. A
+    prologue whose stated program is no norm's apply, though it reads a norm's sides (a row's scale and a
+    depth's bias), or one stating none (a shift), is no formed cell (rows 15864, 15869)."""
     for timed in grouped_cells.GH200_NORMED:
         for matrix in sorted(timed.matrices):
-            case = _dense_case("sm90", grouped_cells.Made.FORWARD, matrix, timed.most, normed=True)
+            case = _dense_case("sm90", grouped_cells.Made.FORWARD, matrix, timed.most, prologue="normed")
             assert case.kind.formed and _route(case) == "xla", (matrix, timed.most)
-    interior = _dense_case("sm90", grouped_cells.Made.KERNEL_GRADIENT, (4096, 6144), 8192, normed=True)
+    interior = _dense_case("sm90", grouped_cells.Made.KERNEL_GRADIENT, (4096, 6144), 8192, prologue="normed")
     assert not interior.kind.formed and _route(interior) == "mosaic"
-    # A prologue that is no norm at a normed receipt's rows is no formed cell: its bare product's route.
     for made in (grouped_cells.Made.FORWARD, grouped_cells.Made.KERNEL_GRADIENT):
-        shifted = _dense_case("sm90", made, (2560, 2 * 9216), 12288, shifted=True)
         bare = _dense_case("sm90", made, (2560, 2 * 9216), 12288)
-        assert not shifted.kind.formed and _route(shifted) == _route(bare), made
+        for other in ("biased", "shifted"):
+            case = _dense_case("sm90", made, (2560, 2 * 9216), 12288, prologue=other)
+            assert not case.kind.formed and _route(case) == _route(bare), (made, other)
     (a100, _, _), = grouped_cells.NORMED
     matrix = sorted(a100.matrices)[0]
-    assert _route(_dense_case("sm80", grouped_cells.Made.FORWARD, matrix, a100.most, normed=True)) == "mosaic"
+    normed = _dense_case("sm80", grouped_cells.Made.FORWARD, matrix, a100.most, prologue="normed")
+    assert normed.kind.formed and _route(normed) == "mosaic"
+
+
+@pytest.mark.parametrize(("producer", "normed"), [("normed", True), ("biased", False)])
+def test_a_fused_products_prologue_states_a_norms_apply_only_where_its_producer_is_one(producer, normed):
+    """A product whose left operand a producer forms, fused into its prologue (`fused_gemm.fused`), on an
+    A100 whose dense forwards the template runs: the prologue its dispatcher weighs (`grouped_matmul.weighed`,
+    the call as `grouped_case` reads it) states a norm's apply (one of `grouped_cells.NORM_APPLIES`, the
+    programs the formed receipts hold for) where the producer is an RMS norm, and another program where it
+    reads the same row and depth values but adds the depth's (row 15869)."""
+    from dew.nn import norms
+    from dew.nn.kernels import fused_gemm
+    from dew.nn.kernels.templates.gemm.hooks import StatedPrologue, given_hook
+
+    def produced(x, weight):
+        if producer == "normed":
+            return norms.rms_normalized(x, weight, 1e-6, jnp.bfloat16, scale_offset=False,
+                                        scale_after_cast=False, fp32_statistics=True, implementation="xla")
+        wide = x.astype(jnp.float32)
+        inverse = jax.lax.rsqrt(jnp.mean(wide * wide, axis=-1, keepdims=True) + 1e-6)
+        return (wide * inverse + weight.astype(jnp.float32)).astype(jnp.bfloat16)
+
+    def region(x, weight, matrix):
+        return fused_gemm.product(produced(x, weight), matrix, out_dtype=jnp.bfloat16)
+
+    rows, (width_in, width_out) = 4096, (2560, 10240)
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    with (generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic", gemm_prologue="fused"),
+          grouped_matmul.weighed() as weighed):
+        jax.eval_shape(lambda *a: fused_gemm.fused(region, *a), shaped((rows, width_in)), shaped((width_in,)),
+                       shaped((width_in, width_out)))
+    # Each implementation's binding of a weighed call; a template's own may wrap the prologue for its
+    # launch (`locality.bind`), the call's statement the one its options carry.
+    given = [given_hook(bound.arguments["hooks"].prologue)
+             for call, _ in weighed for _, bound in call.bound.values()]
+    forms = {each.form for each in given if isinstance(each, StatedPrologue)}
+    assert forms and all((form in grouped_cells.NORM_APPLIES) == normed for form in forms), forms
 
 
 def test_a_gh200s_template_cells_an_older_cublas_won_follow_their_retimed_receipts():

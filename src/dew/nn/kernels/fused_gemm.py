@@ -63,7 +63,13 @@ from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
 from dew.nn.kernels.templates import base, cost, emission
 from dew.nn.kernels.templates.gemm import pricing, rows_permuted
-from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, consumer_form, hook_forms
+from dew.nn.kernels.templates.gemm.hooks import (
+    StatedEpilogue,
+    StatedPrologue,
+    consumer_form,
+    hook_forms,
+    prologue_form,
+)
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.sharding import computed_from
 
@@ -532,8 +538,10 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
         return fusion(), {}, None
     base, function, sides, axes, jvp, formed = stage
     # Its stage, from the producer's program the algebra pass rewrote (`_split`), the launch takes as it is
-    # (`tuning.prepared_as`).
-    return base, {'prologue': Hook(tuning.prepared_as(function), tuple(map(Side, sides, axes))),
+    # (`tuning.prepared_as`), stating what it computes (`hooks.prologue_form`), which a receipt keys the
+    # product's formed cell by.
+    stated = StatedPrologue(function, prologue_form(formed.stage, axes))
+    return base, {'prologue': Hook(tuning.prepared_as(stated), tuple(map(Side, sides, axes))),
                   'prologue_jvp': jvp}, formed
 
 

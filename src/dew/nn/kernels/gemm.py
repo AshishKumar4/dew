@@ -93,7 +93,9 @@ from dew.nn.kernels.templates.gemm.hooks import (
     Formed,
     Hooks,
     Residualized,
+    StatedPrologue,
     column_local,
+    given_hook,
     held_outputs,
     kept_outputs,
 )
@@ -2076,11 +2078,14 @@ class _ProloguedTangent:
 
 def _prologued(prologue, prologue_jvp):
     """`prologue`, its derivative `prologue_jvp`'s where given (`gemm`): one derivative contract for
-    forward mode, which takes it, reverse mode, which transposes it, and every higher order."""
+    forward mode, which takes it, reverse mode, which transposes it, and every higher order; the form a
+    prologue states (`StatedPrologue`, `fused_gemm`'s) kept stated, as a receipt keys its cell by it."""
     if prologue is None or prologue_jvp is None:
         return prologue
-    return contracted("test_a_gemm_prologue_holds_every_order")(
+    derived = contracted("test_a_gemm_prologue_holds_every_order")(
         declared_tangent(KernelGlue(), prologue, _ProloguedTangent(prologue, prologue_jvp)))
+    given = given_hook(prologue)
+    return StatedPrologue(derived, given.form) if isinstance(given, StatedPrologue) else derived
 
 
 def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand, compute=None):

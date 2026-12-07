@@ -100,13 +100,18 @@ class Timed(NamedTuple):
     epilogue: tuple | None = None
     """What the epilogue its products' launch ran computed, as the epilogue states it (`hooks.consumer_form`:
     each consumer's primitive, operands and output dtype); None where it timed none."""
+    prologues: frozenset | None = None
+    """What a prologue forming its products' rows computed, each as a prologue states it
+    (`hooks.prologue_form`), the ones it holds for; None where it timed the rows as given."""
 
     def holds(self, matrix: tuple, rows: int, dtype: str = 'bfloat16', stored: str | None = None,
-              epilogue: tuple | None = None) -> bool:
-        """Whether a product of `matrix` over `rows` tokens of `dtype` operands, stored in `stored` through an
-        epilogue computing `epilogue` (where these receipts timed one), is one these receipts timed."""
+              epilogue: tuple | None = None, prologue: tuple | None = None) -> bool:
+        """Whether a product of `matrix` over `rows` tokens of `dtype` operands, its rows formed by a prologue
+        computing `prologue`, stored in `stored` through an epilogue computing `epilogue` (where these
+        receipts timed one), is one these receipts timed."""
         return (matrix in self.matrices and self.fewest <= rows <= self.most and dtype == self.dtype
-                and self.stored in (None, stored) and self.epilogue in (None, epilogue))
+                and self.stored in (None, stored) and self.epilogue in (None, epilogue)
+                and (self.prologues is None or prologue in self.prologues))
 
     @property
     def span(self) -> tuple[int, int]:
@@ -389,12 +394,20 @@ tokens each, no other count, so the cells hold there alone and a product over ot
 route (kernel-templates.md §1: a cell over its timed rows; row 13167's audit: 24,576 to 49,152 claimed,
 32,768 never timed; M-EM-54's 49,152 a whole step's, not each product's)."""
 
-NORM_SIDES = (('rows',), ('depth',))
-"""The sides a norm's apply in a product's prologue reads, as the formed receipts timed it (`NORMED`,
-`GH200_NORMED`): a value of each row's (its statistics) then one of each depth's (its weight); a call whose
-prologue reads other sides is no formed cell (`grouped_matmul.normed_prologue`)."""
+_ROWS_SCALED = (('convert_element_type', (('rows',),), 'float32'),
+                ('mul', (('eqn', 0), ('side', 0, 'float32', ('rows',))), 'float32'))
+NORM_APPLIES = frozenset({
+    (*_ROWS_SCALED, ('convert_element_type', (('side', 1, 'bfloat16', ('depth',)),), 'float32'),
+     ('mul', (('eqn', 1), ('eqn', 2)), 'float32'), ('convert_element_type', (('eqn', 3),), 'bfloat16'),
+     ('outputs', (('eqn', 4),))),
+    (*_ROWS_SCALED, ('mul', (('eqn', 1), ('side', 1, 'float32', ('depth',))), 'float32'),
+     ('convert_element_type', (('eqn', 2),), 'bfloat16'), ('outputs', (('eqn', 3),)))})
+"""An RMS norm's apply in a bf16 product's prologue as the formed receipts timed it (`NORMED`,
+`GH200_NORMED`), each as `fused_gemm` states it (`hooks.prologue_form`): the rows widened, times each row's
+fp32 inverse root, times the norm's weight (bf16 widened, or fp32), rounded to bf16 once. A prologue stating
+another program (a shift, a row's scale beside a depth's bias) is no formed cell (row 15869)."""
 
-NORMED = ((Timed(frozenset(NORMED_08B), 12288, 12288), M_EM_65, ('sm80',)),)
+NORMED = ((Timed(frozenset(NORMED_08B), 12288, 12288, prologues=NORM_APPLIES), M_EM_65, ('sm80',)),)
 """The normed projections' receipts the template won: what they timed, the receipt, the generations they ran
 on, each a formed product's forward and kernel gradient the template's. The GH200's, re-timed at today's
 cuBLAS, are `GH200_NORMED`'s."""
@@ -584,8 +597,9 @@ GH200_BUILD = Reference("0.12.2.post9", 120902)
 """The build `GH200_DENSE`'s receipts ran: jaxlib 0.12.2.post9, its CUDA plugin's cuBLAS 12.9.2."""
 GH200_EVIDENCE = ("GH200 receipts timing the template against XLA's dot at `GH200_BUILD`, its cuBLAS "
                   "autotuned in the same session, at the cell's rows")
-GH200_NORMED = (Timed(frozenset(NORMED_08B), 12288, 12288), Timed(frozenset(NORMED_4B_8B), 4096, 4096),
-                Timed(frozenset(NORMED_4B_8B), 12288, 12288))
+GH200_NORMED = (Timed(frozenset(NORMED_08B), 12288, 12288, prologues=NORM_APPLIES),
+                Timed(frozenset(NORMED_4B_8B), 4096, 4096, prologues=NORM_APPLIES),
+                Timed(frozenset(NORMED_4B_8B), 12288, 12288, prologues=NORM_APPLIES))
 """The GH200's normed projections re-timed at `GH200_BUILD` (`GH200_EVIDENCE`), each at the rows timed alone
 (an older build gave the template these cells): the norm in the template's prologue ran behind the norm then
 XLA's dot at every one, each a formed product's forward and kernel gradient XLA's, the norm apart, until the
