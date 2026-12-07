@@ -380,6 +380,11 @@ def selective_cells() -> list[Cell]:
                selective_template.the_unforked_blocked_forward_holds_edge_cases,
                target, mosaic=True, at_run=BITWISE)
           for target in ("sm90", "sm80")),
+        *(Cell(f"the selective template's split scan walks a ragged length's last token natively on an "
+               f"{target}",
+               selective_template.the_split_scan_walks_a_ragged_lengths_last_token,
+               target, mosaic=True, at_run=BITWISE)
+          for target in ("sm90", "sm80")),
         *(Cell(f"the selective template's channel walk backward holds fp32's range natively on an {target}",
                selective_template.the_channel_walks_backward_holds_fp32s_range,
                target, mosaic=True, at_run=BITWISE)
