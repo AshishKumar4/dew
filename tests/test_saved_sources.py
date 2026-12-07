@@ -722,6 +722,12 @@ def leaves_alike(tree, alike) -> None:
         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(other), strict=True)
 
 
+def named_leaves(tree) -> dict[str, np.ndarray]:
+    """Each leaf of `tree` on the host, by its path in the tree."""
+    return {jax.tree_util.keystr(path): np.asarray(leaf)
+            for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
+
+
 @pytest.mark.mesh(devices=8)
 def test_a_diffusion_run_starts_from_a_saved_diffusion_run_as_from_its_task(tmp_path):
     """A diffusion run that starts from a saved diffusion run (`--pretrained <run>`, `--source.step latest`)
@@ -806,15 +812,11 @@ def test_a_run_removing_an_adapted_runs_loop_trains_its_factors_alone(tmp_path, 
     assert FROZEN in adapter.variables and FROZEN in unlooped.variables, (adapter.variables.keys(),
                                                                           unlooped.variables.keys())
 
-    def leaves(tree) -> dict[str, np.ndarray]:
-        return {jax.tree_util.keystr(path): np.asarray(leaf)
-                for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
-
-    factors = leaves(adapter.variables["params"])
-    assert set(leaves(unlooped.variables["params"])) == set(factors)
-    base = {name: leaf for name, leaf in leaves(adapter.variables[FROZEN]).items()
+    factors = named_leaves(adapter.variables["params"])
+    assert set(named_leaves(unlooped.variables["params"])) == set(factors)
+    base = {name: leaf for name, leaf in named_leaves(adapter.variables[FROZEN]).items()
             if "loop_theta" not in name}
-    held = leaves(unlooped.variables[FROZEN])
+    held = named_leaves(unlooped.variables[FROZEN])
     assert set(held) == set(base), sorted(set(held) ^ set(base))[:8]
     for name, leaf in base.items():
         np.testing.assert_array_equal(held[name], leaf, err_msg=name)
@@ -861,12 +863,9 @@ def test_a_looped_decision_adapter_run_and_the_runs_it_starts_train_its_factors_
     from dew.nn.backbones.decoder_stack import Loop
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    adapted_loop = Loop(2, implicit=True, step_norm=False)
     first = dataclasses.replace(decision(tmp_path, drawn=False), lora=LoRA(rank=2, modules=("q_proj",)),
-                                loop=Loop(2, implicit=True, step_norm=False), calibrate=False)
-
-    def leaves(tree) -> dict[str, np.ndarray]:
-        return {jax.tree_util.keystr(path): np.asarray(leaf)
-                for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
+                                loop=adapted_loop, calibrate=False)
 
     def stepped(run, name: str, **fields):
         # The run's first variables and its state after a training step: the base unmoved, the factors
@@ -874,22 +873,22 @@ def test_a_looped_decision_adapter_run_and_the_runs_it_starts_train_its_factors_
         started = run.prepare().objective.init(jax.random.key(0))
         state, _ = trained(run, tmp_path, name, **fields)
         assert FROZEN in started and FROZEN in state.variables, (started.keys(), state.variables.keys())
-        base, held = leaves(started[FROZEN]), leaves(state.variables[FROZEN])
+        base, held = named_leaves(started[FROZEN]), named_leaves(state.variables[FROZEN])
         assert base and set(held) == set(base), sorted(set(held) ^ set(base))[:8]
-        assert not [each for each in leaves(state.variables["params"])
+        trains = named_leaves(state.variables["params"])
+        assert not [each for each in trains
                     if "backbone" in each and "lora_" not in each and "loop_theta" not in each]
         for each, leaf in base.items():
             np.testing.assert_array_equal(held[each], leaf, err_msg=each)
-        factors = {each: leaf for each, leaf in leaves(state.variables["params"]).items() if "lora_B" in each}
-        drawn = leaves(started["params"])
+        factors = {each: leaf for each, leaf in trains.items() if "lora_B" in each}
+        drawn = named_leaves(started["params"])
         assert factors and all(np.any(leaf != drawn[each]) for each, leaf in factors.items()), sorted(factors)
-        return state
     stepped(first, "adapted", trainer={"checkpoint_final": True})
     for loop in (None, REMOVED):
         later = DecisionRunConfig.cli(["--pretrained", str(tmp_path / "runs" / "adapted"), "--source.step",
                                        "latest"], default=dataclasses.replace(first, loop=loop, lora=None))
         backbone = later.prepare().objective.model.backbone
-        assert backbone.loop == (first.loop if loop is None else None)
+        assert backbone.loop == (adapted_loop if loop is None else None)
         stepped(later, f"from_adapted_{loop}")
 
 
