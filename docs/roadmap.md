@@ -28,7 +28,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Further attention variants. [1461, 1462, 1465, 1317, 1466]
 - Native TPU GEMM dispatch. [1560]
 - The JAX fork, releases and installs. [3569, 4092]
-- P2 findings. [4860, 6267, 6301, 7087, 7190, 13508, 14191, 14297, 15127, 15380, 15431, 15488, 15664, 15665, 15666, 15728, 15775, 15779, 15788, 15796]
+- P2 findings. [4860, 6267, 6301, 7087, 7190, 13508, 14191, 14297, 15127, 15380, 15431, 15488, 15664, 15665, 15666, 15775, 15779, 15788, 15796]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093, 14095]
 - Every hand-declared derivative derived by the algebra's one binder. [15663]
