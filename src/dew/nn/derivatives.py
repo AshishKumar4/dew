@@ -322,9 +322,17 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
 
         pulled = widening.narrowed(lambda arrived, *moving: widening.wide_pullback(typed, moving, arrived))(
             arrived, *moving)
-        inputs, formed = with_gradients_formed(
-            tuple(each for index, each in zip(live, pulled, strict=True) if index < first),
-            tuple(each for index, each in zip(live, pulled, strict=True) if index >= first))
+        placed = realization.placed
+        if placed and len(placed) != count - first:
+            raise ValueError(f"a launch's placements state {len(placed)} parameter leaves, its last operand "
+                             f"has {count - first}")
+        inputs, gradients = [], []
+        for index, each in zip(live, pulled, strict=True):
+            if index < first:
+                inputs.append(each)
+            else:
+                gradients.append(_placed_gradient(placed[index - first] if placed else None, each))
+        inputs, formed = with_gradients_formed(tuple(inputs), tuple(gradients))
         return (*inputs, *formed)
 
     # The launch's value, and its primal where it states one, each a span declared with its statement: the
@@ -351,6 +359,18 @@ def _primal(realization: Realization) -> Callable | None:
     if realization.primal is not None or not realization.live_forward:
         return realization.primal
     return realization.value
+
+
+def _placed_gradient(spec: jax.sharding.PartitionSpec | None, gradient: jax.Array) -> jax.Array:
+    """A launch's formed gradient of a parameter leaf, constrained to that leaf's placement `spec`
+    (`Realization.placed`'s; None leaves it as formed), before the gradients' formation ties it: a gradient
+    formed unconstrained is summed whole, its slice to the parameter's placement past the tie, which no
+    partitioner joins into one reduce-scatter (row 15877)."""
+    if spec is None:
+        return gradient
+    from dew.nn import sharding  # it imports this module
+
+    return sharding.constrained(gradient, spec)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -414,10 +434,14 @@ class Realization:
     `unread` operands (positions no derivative reads), `nested` levels, `primal` value, `live_forward`
     (its forward told the live leaves, `forward(*operands, live=live)`: a leaf no derivative reaches runs its
     kernel statically) and `traced` orders (past the first, its forward and pullback differentiated as
-    written), all as `generation.linear_tangent` takes them; without `launch`, a meaning's own first-order
-    reverse beside its value, `pulled` and `forward` as a launch's (a stated reverse: an inverse's
-    transpose, a spread's compensated sum), its forward mode and every order above the first the meaning's,
-    its span its realization's kind (`Protected` where None), no launch's barriers;
+    written), all as `generation.linear_tangent` takes them; `placed` its parameters' placements, a
+    PartitionSpec (or None) for each leaf of its last operand in its leaves' order, each gradient its
+    backward forms constrained to its own (`dew.nn.sharding.constrained`), so the partitioner reduce-scatters
+    it to the parameter's placement rather than summing it whole (row 15877), a launch stating its own
+    pullback placing its own; without `launch`, a meaning's own first-order reverse beside its value,
+    `pulled` and `forward` as a launch's (a stated reverse: an inverse's transpose, a spread's compensated
+    sum), its forward mode and every order above the first the meaning's, its span its realization's kind
+    (`Protected` where None), no launch's barriers;
     `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
     (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
     values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`);
@@ -439,18 +463,22 @@ class Realization:
     nested: bool = True
     live_forward: bool = False
     traced: bool = False
+    placed: tuple[jax.sharding.PartitionSpec | None, ...] = ()
     primal: Callable | None = None
     pulled: Callable | None = None
     forward: Callable | None = None
     zero_cotangents: bool = False
 
     def __post_init__(self):
-        policy = (self.unread, not self.nested, self.primal, self.live_forward, self.traced)
+        policy = (self.unread, not self.nested, self.primal, self.live_forward, self.traced, self.placed)
         if not self.launch and any(policy):
-            raise ValueError("a launch's policy (unread, nested, primal, live_forward, traced) is a launch's")
+            raise ValueError("a launch's policy (unread, nested, primal, live_forward, traced, placed) is a "
+                             "launch's")
         if self.live_forward and (self.nested or self.forward is None):
             raise ValueError("a forward told its live leaves is its own (forward), never nested: a nested "
                              "level's forward, or the value saving nothing, is called without them")
+        if self.placed and self.pulled is not None:
+            raise ValueError("a launch stating its own pullback (pulled) places its own gradients")
         if self.pulled is None and (self.forward is not None or self.zero_cotangents):
             raise ValueError("a reverse's saved values and dropped outputs are its own pullback's (pulled)")
 
