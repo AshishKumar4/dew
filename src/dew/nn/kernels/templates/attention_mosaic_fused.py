@@ -56,6 +56,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     _rescaled_parts,
     _splits_scores,
     _tile_scores,
+    launch_grid,
     uses_anchor_key,
 )
 
@@ -640,9 +641,11 @@ def _fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: in
     keys_padded = key.shape[1]
     out_type = () if grouped else _fused_gradients(family, key, value, width, typed=typed)
     dq_shape = (*head_slice(family, batch, heads, queries, jnp.float32), width)
+    grid, grid_names = launch_grid(family, heads, batch, keys_padded // (consumers * block_k), "k_tiles",
+                                   causal=walk.spec.form == "causal")
     launch = family.kernel(
-        entry, out_type=out_type, grid=(heads, batch, keys_padded // (consumers * block_k)),
-        grid_names=("heads", "batch", "k_tiles"), consumers=consumers, interpret=walk.interpret,
+        entry, out_type=out_type, grid=grid,
+        grid_names=grid_names, consumers=consumers, interpret=walk.interpret,
         approx_math=walk.approx_math, name="attention_dkv_fused", reducing_warpgroups=reduced,
         reduces=fused_reduces(family, reduced), registers=walk.registers(dq=False),
         # (`modelled`): dQ's, dK's, dV's and dP's.

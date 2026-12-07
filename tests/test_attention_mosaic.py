@@ -1331,3 +1331,70 @@ def test_an_fp32_forwards_parts_are_refused_above_the_default_precision():
     assert refused is not None and refused.code == "dtype"
 
 
+def test_causal_gpu_launches_order_tiles_slowest_and_heads_fastest():
+    """Causal non-persistent GPU launches put their tile axis on `grid[0]` (CUDA `gridDim.z`, slowest)
+    and `heads` on `grid[2]` (`gridDim.x`, fastest) across forward, shared-keys, fused, and two-launch
+    backward so longest tiles run in wave 0 and GQA heads share L2; full and spans launches keep
+    `(heads, batch, tiles)` so one head's Q/dO stays warm in L2."""
+    from reference_error import equations
+
+    batch, tokens, heads, kv_heads = 2, 1024, 8, 2
+
+    def grids_of(jaxpr) -> list[tuple[tuple[int, ...], tuple[str, ...]]]:
+        found = []
+        for eqn in equations(jaxpr):
+            if eqn.primitive.name != "mpmd_map":
+                continue
+            for mesh in eqn.params.get("meshes", ()):
+                grid = getattr(mesh, "grid", None)
+                if grid is not None and len(grid) == 3:
+                    found.append((tuple(grid), tuple(mesh.grid_names)))
+        return found
+
+    blocks = jax.ShapeDtypeStruct((batch, tokens), jnp.int32)
+    forms = (
+        ("causal", lambda _b: template.spans(tokens, tokens, batch, causal=True), True),
+        ("full", lambda _b: template.spans(tokens, tokens, batch, causal=False), False),
+        ("spans", lambda b: template.spans(tokens, tokens, batch, causal=True, block_groups=b), False),
+    )
+    with generation.assumed("sm90"):
+        for label, spans_of, expect_tiles_first in forms:
+            for width, accurate in ((128, False), (256, False), (128, True)):
+                q = jax.ShapeDtypeStruct((batch, tokens, heads, width), jnp.bfloat16)
+                k = jax.ShapeDtypeStruct((batch, tokens, kv_heads, width), jnp.bfloat16)
+                row = jax.ShapeDtypeStruct((batch, heads, tokens), jnp.float32)
+                idx = jax.ShapeDtypeStruct((batch, heads, tokens), jnp.int32)
+                split = template.Split(jax.ShapeDtypeStruct((batch, heads, tokens, width), jnp.float32),
+                                       row, row, row)
+                if not accurate and width == 128:
+                    fwd_jaxpr = jax.make_jaxpr(
+                        lambda q, k, v, b, sp=spans_of: attention_mosaic.forward(
+                            q, k, v, sp(b), None, residuals=template.Kept.SPLIT))(q, k, k, blocks).jaxpr
+                    fwd_grids = grids_of(fwd_jaxpr)
+                    assert fwd_grids, f"expected 3D Mosaic GPU forward launch for {label}"
+                    for grid, names in fwd_grids:
+                        if expect_tiles_first:
+                            assert names == ("q_tiles", "batch", "heads") and grid[1:] == (batch, heads), (
+                                label, grid, names)
+                        else:
+                            assert names == ("heads", "batch", "q_tiles") and grid[:2] == (heads, batch), (
+                                label, grid, names)
+                bwd_jaxpr = jax.make_jaxpr(
+                    lambda q, k, v, do, r, b, sp=spans_of, acc=accurate: attention_mosaic.backward(
+                        q, k, v, sp(b), None, do, residuals=r, accurate=acc))(
+                    q, k, k, q, (row, row, idx, split), blocks).jaxpr
+                bwd_grids = grids_of(bwd_jaxpr)
+                assert bwd_grids, (
+                    f"expected 3D Mosaic GPU backward launch for {label} width={width} acc={accurate}")
+                for grid, names in bwd_grids:
+                    tile_name = names[0] if expect_tiles_first else names[2]
+                    assert tile_name in ("q_tiles", "k_tiles"), (label, width, accurate, grid, names)
+                    if expect_tiles_first:
+                        assert names == (tile_name, "batch", "heads") and grid[1:] == (batch, heads), (
+                            label, width, accurate, grid, names)
+                    else:
+                        assert names == ("heads", "batch", tile_name) and grid[:2] == (heads, batch), (
+                            label, width, accurate, grid, names)
+
+
+

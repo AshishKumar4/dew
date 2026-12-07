@@ -62,6 +62,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     stated,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters
+from dew.nn.kernels.templates.attention_mosaic_scores import launch_grid
 from dew.nn.kernels.templates.cost import estimate
 from dew.nn.kernels.templates.ring_family import RingFamily
 
@@ -479,7 +480,8 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                         joined=joined, segmented=segmented, persistent=programs is not None)
     entry = functools.partial(_entry, program, layout, body, (scoped, rings, after, products),
                               queries=queries, walk_rows=walk_rows)
-    grid, grid_names = (heads, batch, queries // pair * splits), ("heads", "batch", "q_tiles")
+    grid, grid_names = launch_grid(family, heads, batch, queries // pair * splits, "q_tiles",
+                                   causal=spec.form == "causal" and splits == 1)
     if programs is not None:
         grid, grid_names = (min(math.prod(grid), programs),), ("tiles",)
     # Its walk's whole tiles a loop apart from its masked ones where its plain inference walk segments them
