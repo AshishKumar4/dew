@@ -603,24 +603,24 @@ GH200_DENSE: dict[Made, dict[tuple[int, int], tuple[int, ...]]] = {
 matrix `[in, out]`, the rows timed, each a cell of those rows, the faster route's (the template's where it is
 no slower, as `FOUR_B_CELLS`' are): XLA's dot at every one but `GH200_TEMPLATE_WON`. Where two receipts timed
 one product, the template takes it only if it won in both. The template's walk ran behind cuBLAS's (row
-15790), these cells XLA's until it wins them back (kernel-templates.md §7). With products lagging, each kind
-takes XLA's dot (`grouped_matmul._declared`), but a held kind (`HELD_KINDS`)."""
+15790), these cells XLA's until it wins them back (kernel-templates.md §7). Its kinds' routes are
+`GH200_KINDS`'."""
 GH200_TEMPLATE_WON = frozenset({
     (Made.FORWARD, (2560, 1024), 8192), (Made.FORWARD, (14336, 4096), 8192),
     (Made.FORWARD, (25600, 5120), 8192), (Made.KERNEL_GRADIENT, (4096, 6144), 8192),
     (Made.KERNEL_GRADIENT, (5120, 51200), 8192)})
 """The `GH200_DENSE` products the template was no slower at than XLA's dot, each at its rows."""
 
-HELD_KINDS: dict[tuple[str, Made], str] = {
-    ('sm90', Made.INPUT_GRADIENT): (
-        "row 15799: a projection none of whose products launches the template takes the binder's launch "
-        "arm (`derivatives.portable_formed`), which holds 6-31 MB a layer more than gemm's own reverse at a "
-        "rematerialized step's peak; with the GH200's input gradients XLA's whole, every sm90 dense kind "
-        "would be, and tests/step_memory.py's mamba and kpool_sparse_attention steps outgrew their bound"),
-}
-"""The kinds whose lagging receipts declare their own cells alone, the kind's route held where it was (a
-scoreboard's, else the template's) against the lagging rule (`grouped_matmul._declared`), each with why:
-an interim, each entry removed once its reason is fixed, the kind then following the rule."""
+GH200_KINDS: dict[Made, str] = dict.fromkeys(
+    (Made.FORWARD, Made.KERNEL_GRADIENT),
+    f"{GH200_EVIDENCE}: the template behind XLA's dot at every re-timed product but its few wins")
+"""The GH200's dense kinds XLA's dot takes whole, each with why (`grouped_matmul._declared`): those the
+template runs behind at the products `GH200_DENSE` re-timed, their products it won its own cells. Its input
+gradients keep the template though it lags there too (row 15799): a projection none of whose products
+launches the template takes the binder's launch arm (`derivatives.portable_formed`), which holds more a
+layer than gemm's own reverse at a rematerialized step's peak, and with every sm90 dense kind XLA's,
+tests/step_memory.py's mamba and kpool_sparse_attention steps outgrew their bound; they join once it holds
+no more."""
 
 
 MEASURED = _measured()

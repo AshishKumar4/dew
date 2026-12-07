@@ -75,13 +75,11 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
     """A dense kind runs the template whole only where every product any receipt timed of it is at parity in
     time and temporaries and its step holds no more (kernel-templates.md §1); a kind
     with a product lagging keeps XLA's dot, its products at parity the template's over their timed rows,
-    its lagging ones and every product it did not time XLA's (`grouped_cells.Scoreboard`); a held kind
-    (`grouped_cells.HELD_KINDS`) its scoreboard's route whatever lags."""
+    its lagging ones and every product it did not time XLA's (`grouped_cells.Scoreboard`)."""
     untimed = (3 * 1024 + 64, 8 * 1024 + 64)
     for made, projections in board.times.items():
-        held = (board.generation, made) in grouped_cells.HELD_KINDS
-        lags = not held and any(timing.winner == "xla" for timing in grouped_cells.timings()
-                                if (timing.generation, timing.made) == (board.generation, made))
+        lags = any(timing.winner == "xla" for timing in grouped_cells.timings()
+                   if (timing.generation, timing.made) == (board.generation, made))
         kind = "xla" if lags else board.winner(made)
         assert _route(_dense_case(board.generation, made, untimed, board.rows)) == kind, made
         for name in projections:
@@ -93,9 +91,9 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
 def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
     """Each GH200 dense product re-timed at today's cuBLAS (`grouped_cells.GH200_DENSE`) is its receipt's
     own cell, its matrix over its rows, and runs the faster route: XLA's dot where the template ran behind,
-    the template where it was no slower (`GH200_TEMPLATE_WON`). With products lagging, each dense kind is
-    XLA's at rows no receipt timed, but a held kind (`HELD_KINDS`: the input gradients', row 15799), the
-    template's; a cell no re-timing replaced keeps its route (a 2560 -> 1024 input gradient timed apart at
+    the template where it was no slower (`GH200_TEMPLATE_WON`). At rows no receipt timed, a kind its board
+    names (`GH200_KINDS`) is XLA's, its input gradients the template's (row 15799); a cell no re-timing
+    replaced keeps its route (a 2560 -> 1024 input gradient timed apart at
     other rows, the template's), flagged by `stale` rather than dropped."""
     for made, matrices in grouped_cells.GH200_DENSE.items():
         for matrix, timed in matrices.items():
@@ -105,7 +103,7 @@ def test_a_gh200s_dense_products_run_the_route_that_won_them_at_todays_cublas():
                 assert (case.kind.matrix, case.kind.span) == (matrix, (rows, rows)), (made, matrix, rows)
                 assert _route(case) == ("mosaic" if won else "xla"), (made, matrix, rows)
             untimed = _dense_case("sm90", made, matrix, 6144)
-            kind = "mosaic" if ("sm90", made) in grouped_cells.HELD_KINDS else "xla"
+            kind = "xla" if made in grouped_cells.GH200_KINDS else "mosaic"
             assert untimed.kind.matrix is None and _route(untimed) == kind, (made, matrix)
     kept = _dense_case("sm90", grouped_cells.Made.INPUT_GRADIENT, (2560, 1024), 24576)
     assert kept.kind.span == (24576, 24576) and _route(kept) == "mosaic"

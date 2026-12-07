@@ -38,7 +38,7 @@ from . import generation, selection, targets, tuning
 from .generation import INHERENT
 from .grouped_cells import (
     BEHIND,
-    HELD_KINDS,
+    GH200_KINDS,
     M_EM_2,
     MEASURED,
     REFERENCE,
@@ -219,17 +219,14 @@ each its own."""
 def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]]:
     """`DECLARED`, from the receipts that hold its cells (`grouped_cells`): each scoreboard's kinds
     (`SCOREBOARDS`), the template's only where every product a receipt timed of that kind is at parity
-    (none lagging, `Timing.winner`, whichever receipt timed it; a held kind's lagging products their own
-    cells alone, `HELD_KINDS`), and alike each kind receipts stamped with their build time
-    (`Timing.reference`), the A10's and L4's (`BEHIND`), the A100's
-    grouped forward (`M_EM_2`), products in one launch timed apart (`TOGETHER`), and every product a receipt
-    timed (`grouped_cells.timings`, the one record its recognition reads too: a TPU v5e's among them) where
-    its winner is not its kind's route."""
+    (none lagging, `Timing.winner`, whichever receipt timed it), the GH200's those its board names
+    (`GH200_KINDS`), the A10's and L4's (`BEHIND`), the A100's grouped forward (`M_EM_2`), products in one
+    launch timed apart (`TOGETHER`), and every product a receipt timed (`grouped_cells.timings`, the one
+    record its recognition reads too: a TPU v5e's among them) where its winner is not its kind's route."""
     cells: dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]] = {}
     lagging, timed = {}, timings()
     for timing in timed:
-        # A held kind's lagging products declare their own cells, its route left as it was (`HELD_KINDS`).
-        if timing.winner == REFERENCE and (timing.generation, timing.made) not in HELD_KINDS:
+        if timing.winner == REFERENCE:
             lagging.setdefault((timing.generation, timing.made), timing)
     for board in SCOREBOARDS:
         for made in board.times:
@@ -240,15 +237,8 @@ def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedC
                 cells[board.generation, Kind(dense=True, made=made)] = (XLA, (
                     f"{board.why(made)}; but its {witness.matrix[0]} x {witness.matrix[1]} product at "
                     f"{fewest}-{most} rows lags: {witness.evidence}"))
-    # A kind its build's own receipts time (`Timing.reference`, the GH200's re-timed products) is XLA's
-    # where any of them lags, as a scoreboard's is, but a held one (`HELD_KINDS`).
-    for timing in timed:
-        kind = (timing.generation, Kind(dense=True, made=timing.made))
-        bare = not (timing.formed or timing.epilogued) and (timing.generation, timing.made) not in HELD_KINDS
-        if bare and timing.reference is not None and timing.winner == REFERENCE and kind not in cells:
-            fewest, most = timing.timed.span
-            cells[kind] = (XLA, f"its {timing.matrix[0]} x {timing.matrix[1]} product at {fewest}-{most} "
-                                f"rows lags: {timing.evidence}")
+    for made, why in GH200_KINDS.items():
+        cells['sm90', Kind(dense=True, made=made)] = (XLA, why)
     for name, receipt in BEHIND.items():
         for made in (Made.FORWARD, Made.INPUT_GRADIENT, Made.KERNEL_GRADIENT):
             cells[name, Kind(dense=True, made=made)] = (XLA, receipt)
