@@ -76,8 +76,12 @@ traces each surrogate's written bodies, not its pilot's generated functions.
     `compensated_difference`; `compensated_sum` with its site's declaration, row 4026; `widened_reduction`'s
     widened path, a span of its own whatever its caller's)
     and the numerics bodies of custom derivatives (§1.3). A protected span is a boundary no region crosses: it is
-    opaque to both the compile-time pass and the dev-time search. The generator searches separately declared
-    stable forms (§1.5), whose results land only as reviewed generated code.
+    opaque to both the compile-time pass and the dev-time search. One scoped exception: Dew's one logistic
+    (`activations.logistic`, its span of the binder's logistic kind or its one-span declaration,
+    `forms.dews_logistic`) joins a product's epilogue, its tiles computing the span's body and its declared
+    derivative kept as the epilogue's (`fused_gemm._declared`); any other protected span, one stating the
+    same operation under another rule among them, stays a boundary (row 15741). The generator searches
+    separately declared stable forms (§1.5), whose results land only as reviewed generated code.
   - `Surrogate`: a declared surrogate gradient's forward or backward body (§1.3). Rules rewrite inside it, and no
     rule relates it to anything outside it.
   - `KernelGlue`: the XLA glue of a kernel's custom derivative around its Pallas launches, which rules rewrite as
