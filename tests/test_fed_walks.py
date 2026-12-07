@@ -12,6 +12,7 @@ import pytest
 from generation_support import INTERPRETS
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
+from kernel_compile import lowered_for
 from reference_error import ahead_arm
 
 from dew.nn.kernels.templates import across, bundles, swizzling
@@ -114,6 +115,37 @@ def _fed_operands():
 def _fed_expected(p, x):
     product = np.asarray(p, np.float32) @ np.asarray(x, np.float32)
     return product, 2 * product
+
+
+def _fragment_store_passes(row_floats: int, columns: int) -> int:
+    """The passes through shared memory's banks a warp's store of an mma.sync accumulator's fp32 fragments
+    takes into a plain block whose rows are `row_floats` long: an 8-row slab by 8 columns at a time, lane `l`
+    two adjacent floats of row `l // 4` at column `2 (l % 4)`, 64 bits a lane, over a 32-row tile of
+    `columns`."""
+    return sum(swizzling.wavefronts(
+        [swizzling.staged_address(slab + lane // 4, (block + 2 * (lane % 4)) * 4, row_floats * 4,
+                                  swizzling.UNSWIZZLED) for lane in range(32)], 8)
+        for slab in range(0, 32, 8) for block in range(0, columns, 8))
+
+
+@pytest.mark.parametrize("columns", [64, 32, 48, 24, 40])
+def test_a_consumers_part_takes_its_fragment_stores_a_pass_a_phase(columns):
+    """A consumer's fp32 part of a tile (`across.summing`) takes its accumulator's fragment stores at one pass
+    through shared memory's banks a phase whatever its columns: rows of 64 or 32 floats (four of a phase's
+    rows on the same banks) or 48 (two) padded past them, rows of 24 or 40 (already one) kept as they are."""
+    pitch = across.summing((32, columns), 2)["parts"].shape[-1]
+    assert _fragment_store_passes(pitch, columns) == 32 // 8 * columns // 8 * 2
+    assert (pitch == columns) == (_fragment_store_passes(columns, columns) == 32 // 8 * columns // 8 * 2)
+
+
+@pytest.mark.parametrize(("shared", "generation"), [(False, "sm90"), (True, "sm80")],
+                         ids=["wgmma-h100", "mma.sync-a100"])
+def test_consumers_sums_through_padded_parts_compile_for_their_gpu(shared, generation):
+    """Two consumers' fed products, their sums meeting through padded parts (`across.summing`), compile
+    natively for their GPU: warpgroup MMA's on an H100, mma.sync's on an A100."""
+    p, x = (jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in _fed_operands())
+    launch = functools.partial(_fed_products, interpret=False, consumers=2, shared=shared)
+    lowered_for(launch, (p, x), generation).compile()
 
 
 @INTERPRETS
