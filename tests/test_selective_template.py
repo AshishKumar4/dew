@@ -1222,6 +1222,38 @@ def test_the_split_scan_walks_a_ragged_lengths_last_token_interpreted():
     the_split_scan_walks_a_ragged_lengths_last_token()
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name)) for name in ('sm80', 'sm90')])
+def test_the_split_scan_over_a_ragged_length_lowers(target):
+    """The split scan's training step pinned at three tokens a thread over 2,049 tokens lowers for each GPU:
+    its forward blocks of three openings (`selective.split_blocks`, nine tokens a thread) and its backward
+    blocks of one, each launch spill-free."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn.kernels import tuning
+
+    rows, length, channels, states = 1, 2049, 128, 16
+    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((channels, states), jnp.float32),
+        *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
+        jax.ShapeDtypeStruct((channels,), jnp.float32))
+
+    def trained(*given):
+        def scanned(*args):
+            tiles = selective.Tiles(32, 3, 1, blocked=True, affine=True)
+            with generation.chosen(selective_scan="mosaic_gpu"), tuning.pinned({selective.Selective: tiles}):
+                return recurrence_chunk.selective_scan(*args, None, None, portable=portable)[0]
+
+        out, pull = jax.vjp(scanned, *given)
+        return pull(out)
+
+    (record,) = compile_mosaic_kernels([KernelCase('split scan, 2,049 tokens', lambda: (trained, operands))],
+                                       target)
+    assert not mosaic_failures([record]), mosaic_failures([record])
+    assert all(kernel['spilled'] == 0 for kernel in record['kernels']), record['kernels']
+
+
 def test_unforked_blocked_forward_preserves_held_state_and_skip_edge_cases():
     """Public `recurrence_chunk.selective_scan` regressions for `blocked_forward` (row 7878):
     1. Multi-token (`32 x -4`) and single-token (`log_d = -128`) deep decays with entering state `2^120` keep
