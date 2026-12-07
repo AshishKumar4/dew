@@ -6,14 +6,16 @@ Each of the `D` inner channels carries its own `[N]` state:
 
 `A = -exp(A_log)` is `[D, N]`, a decay per channel and state dimension, so
 unlike Mamba-2's scalar per head (`dew.nn.mixers.mamba2`) the recurrence is
-no masked matmul; it runs as a linear scan. `dt_t = softplus(dt_proj(dt_raw))`
-is the selective step, from a rank-`time_step_rank` projection, and `B_t`,
+no masked matmul; it runs as a linear scan. `dt_t = softplus(dt_proj(dt_raw) +
+dt_bias)`, formed as the scan reads it, is the selective step, from a
+rank-`time_step_rank` projection, and `B_t`,
 `C_t` are `[N]` per token, shared by every channel.
 
 dew computes transformers 5.16.1's `MambaMixer` (modeling_mamba.py:285-482):
 `in_proj` yields `[x, z]`, the depthwise causal conv with its bias runs over
-`x` with silu after, `x_proj` yields `[dt, B, C]`, `dt_proj` widens the step
-and adds its fp32 bias before the softplus, the scan
+`x` with silu after, `x_proj` yields `[dt, B, C]`, `dt_proj` widens the step,
+its fp32 bias and the softplus added as the scan reads it
+(`recurrence_algebra.selective_step`), the scan
 (`mamba_selective_scan`, 175-282) runs in fp32, the `D` skip is added and
 the output gated by `silu(z)` before `out_proj`. The decode step is
 `mamba_selective_state_update` (129-172). Parameter names are the
@@ -61,15 +63,7 @@ from dew.nn.linear import (
 )
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.norms import RMSNorm
-from dew.nn.precision import (
-    accumulated,
-    accurate_exp,
-    at_least_fp32,
-    biased,
-    broadcast_summed,
-    float32_dot_general,
-    softplus,
-)
+from dew.nn.precision import accumulated, accurate_exp, at_least_fp32, broadcast_summed, float32_dot_general
 from dew.nn.residuals import Residual, recurrence_output
 from dew.nn.sharding import explicit_spec, rows_like
 from dew.nn.ssm import UNROLLED, affine_states
@@ -385,9 +379,9 @@ class Mamba(nn.Module):
             convolved = over_sequence(functools.partial(_sequence_conv, dtype=wide), shards,
                                       (mixed.astype(wide), tokens.segments, valid), (taps, bias),
                                       heads=Heads(channels, channels, {0: 2, 3: 0, 4: 0}))
-            xs, step, B, C = self._projected(convolved, valid)
+            xs, pre, B, C = self._projected(convolved, valid)
             out = over_sequence(functools.partial(_sequence_scan, chunk_size=self.chunk_size), shards,
-                                (xs, step, B, C, tokens.starts),
+                                (xs, self._step(pre, valid), B, C, tokens.starts),
                                 (-accurate_exp(jnp.asarray(self.A_log, wide)), jnp.asarray(self.D, wide)),
                                 heads=Heads(channels, channels, {0: 2, 1: 2, 5: 0, 6: 0}))
             # The scan's output as `held_scan` names it, a mixer's 'context' and a recurrence's 'scan'.
@@ -409,21 +403,32 @@ class Mamba(nn.Module):
         """The selective scan of the convolved `[B, S, D]` inner channels, `projected` the channels, the step,
         B and C (`_projected`). Returns `[B, S, D]` before the gate and the state leaving it; a forked call's
         documents from its table (`forked` its `(loads, stores, held)`, `held` its given states,
-        `recurrence_chunk.selective_scan`). It reads no operand of a token's beside them (`sides`)."""
-        del valid, sides
-        xs, step, B, C = projected
+        `recurrence_chunk.selective_scan`). It reads no operand of a token's beside them (`sides`). Its step's
+        pre-activation and bias go to the scan, which forms the step (`recurrence_chunk.selective_scan`'s
+        `dt_bias`); where tokens are padded (`valid`), the step formed and zeroed there before it
+        (`_step`)."""
+        del sides
+        xs, pre, B, C = projected
         wide = at_least_fp32(xs.dtype)
         # The scan on the kernel its selector gives each product (`recurrence_chunk.SELECTIVE`).
         rate = -accurate_exp(jnp.asarray(self.A_log, wide))
+        step, bias = (pre, self.dt_proj.bias) if valid is None else (self._step(pre, valid), None)
         return recurrence_chunk.selective_scan(
             xs, step, rate, B, C, jnp.asarray(self.D, wide), held, starts,
-            portable=functools.partial(selective_scan, chunk_size=self.chunk_size),
+            portable=functools.partial(selective_scan, chunk_size=self.chunk_size), dt_bias=bias,
             **({} if forked is None else dict(zip(("loads", "stores", "held"), forked, strict=True))))
+
+    def _step(self, pre, valid):
+        """The step from its pre-activation `pre` (`_projected`'s) and `dt_proj`'s bias, the scan's one form
+        of it (`recurrence_algebra.selective_step`), zero on padding (`valid` False), which neither decays
+        nor writes the state."""
+        step = recurrence_algebra.selective_step(pre, self.dt_proj.bias)
+        return step if valid is None else jnp.where(valid[:, :, None], step, 0.0)
 
     def _projected(self, convolved, valid):
         """The scan's operands from the convolved `[B, S, D]` inner channels, token by token: the channels
-        (padding zero), the step (the raw step, B and C from `x_proj`, then the raw step through
-        `dt_proj`; zero on padding), B and C."""
+        (padding zero), the step's pre-activation (the raw step, B and C from `x_proj`, then the raw step
+        through `dt_proj`), B and C."""
         xs = convolved
         if valid is not None:
             xs = jnp.where(valid[:, :, None], xs, 0)
@@ -431,11 +436,7 @@ class Mamba(nn.Module):
                               axis=-1)
         if self.step_norm_eps is not None:
             raw, B, C = self.dt_layernorm(raw), self.b_layernorm(B), self.c_layernorm(C)
-        step = self.dt_proj(raw)
-        if valid is not None:
-            # A zero step neither decays nor writes the state.
-            step = jnp.where(valid[:, :, None], step, 0.0)
-        return xs, step, B, C
+        return xs, self.dt_proj(raw), B, C
 
 
 def _sequence_conv(mixed, segments, valid, taps, bias, *, dtype):
@@ -456,30 +457,30 @@ def _sequence_scan(xs, step, B, C, starts, A, D, *, chunk_size: int):
 
 
 class _StepProjection(nn.Module):
-    """`dt_proj`: the raw step widened to every channel, then its bias and
-    the softplus in at least fp32, where the reference adds the fp32 bias
-    inside its scan (modeling_mamba.py:467-468, 203-206). The reference's
-    init draws the kernel uniformly within rank ** -0.5 and the bias as the
-    inverse softplus of a step (init_mamba_weights, 344-357)."""
+    """`dt_proj`: the raw step widened to every channel, its pre-activation in the layer's dtype, and its
+    bias (`bias`), which the scan adds with the softplus in at least fp32
+    (`recurrence_algebra.selective_step`) as the reference adds its fp32 bias inside its scan
+    (modeling_mamba.py:467-468, 203-206) and mamba_ssm's kernels take `delta_bias` with `delta_softplus`:
+    the template forms the step as its walks read it, no fp32 step in memory (row 15339). The reference's
+    init draws the kernel uniformly within rank ** -0.5 and the bias as the inverse softplus of a step
+    (init_mamba_weights, 344-357)."""
 
     features: int
     rank: int
     dtype: Dtype | None = None
     precision: PrecisionLike = None
 
-    @nn.compact
-    def __call__(self, raw):
+    def setup(self):
         bound = self.rank ** -0.5
-        kernel = self.param(
+        self.kernel = self.param(
             'kernel', lambda key, shape: jax.random.uniform(key, shape, jnp.float32, -bound, bound),
             (self.rank, self.features))
-        bias = self.param('bias', inverse_softplus_step, (self.features,))
+        self.bias = self.param('bias', inverse_softplus_step, (self.features,))
+
+    def __call__(self, raw):
         dtype = self.dtype if self.dtype is not None else raw.dtype
         product = functools.partial(jnp.matmul, precision=self.precision)
-        widened = accumulated(product, raw.astype(dtype), kernel.astype(dtype))
-        wide = at_least_fp32(widened.dtype)
-        # Its bias added as a layer's is (`precision.biased`), its gradient summed as the skip's (row 14320).
-        return softplus(biased(widened.astype(wide), bias.astype(wide)))
+        return accumulated(product, raw.astype(dtype), self.kernel.astype(dtype))
 
 
 def log_index(key, shape):

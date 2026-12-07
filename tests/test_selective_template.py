@@ -45,7 +45,7 @@ from upstream_support import upstream_arm
 
 from dew.batch import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
-from dew.nn.kernels import generation, recurrence_chunk, targets
+from dew.nn.kernels import generation, recurrence_algebra, recurrence_chunk, targets
 from dew.nn.kernels.chunked_launch import Forked
 from dew.nn.kernels.templates import bundles, mosaic_sm90, report
 from dew.nn.kernels.templates.recurrence import selective
@@ -378,6 +378,80 @@ def test_the_template_is_as_exact_as_its_reference_over_packed_documents_interpr
     (`on_route`)."""
     with on_route(route):
         the_template_is_as_exact_as_its_reference("interpreted", packed=True)
+
+
+STEPPED = {"walk": None, "split": selective.Tiles(selective.CHUNK, 8, 3, blocked=True, affine=True)}
+"""The forwards a stepped call takes (`selective.Scan.stepped`): the channel walk, and the split float2 scan
+over token blocks with its blocked backward."""
+
+
+def stepped_draw(seed: int, packed: bool):
+    """`draw`'s inputs with the step's bf16 pre-activation and its fp32 bias `[D]` in the step's place, last
+    among them (`algebra.selective_step`), at the interpreted shape: steps about softplus(N(-3, 1))."""
+    (x, _, a, b, c, skip), starts, dy = draw(jnp.bfloat16, seed, *SHAPES["interpreted"], packed)
+    rng = np.random.default_rng([15339, seed])
+    pre = rng.standard_normal(x.shape).astype(np.float32).astype(jnp.bfloat16)
+    bias = (rng.standard_normal(x.shape[-1]) - 3.0).astype(np.float32)
+    return (x, pre, a, b, c, skip, bias), starts, dy
+
+
+@pytest.mark.parametrize("forward", list(STEPPED))
+@pytest.mark.parametrize("packed", [False, True], ids=["one row", "packed"])
+@pytest.mark.check1_shards(seeds=8, per_task=4)
+def test_a_stepped_call_is_as_exact_as_the_step_formed_before_it_interpreted(forward, packed):
+    """The template given the step's pre-activation and its bias (`selective_scan`'s `dt_bias`), its walks
+    forming the step as they read it (`Scan.stepped`, mamba_ssm's `delta_bias` with `delta_softplus`): its
+    output and every input's gradient, the pre-activation's and the bias's included, on par from float64 with
+    the portable scan's of the step formed before it (`algebra.selective_step`, check 1), on each forward it
+    takes (`STEPPED`), over one row and packed documents (row 15339)."""
+    tiles = STEPPED[forward]
+    planned = ({} if tiles is None else {"chunk": tiles.chunk, "plan": (tiles.positions, tiles.resident),
+                                         "blocked": tiles.blocked, "affine": tiles.affine})
+    template = taken_scan(jnp.bfloat16, **planned)
+    starts = stepped_draw(0, packed)[1]
+
+    def stepped(x, pre, a, b, c, skip, bias):
+        return template(x, pre, a, b, c, skip, starts=starts, dt_bias=bias)[0]
+
+    def formed(x, pre, a, b, c, skip, bias):
+        return portable(x, recurrence_algebra.selective_step(pre, bias), a, b, c, skip, starts=starts)[0]
+
+    def draws(seed):
+        inputs, _, dy = stepped_draw(seed, packed)
+        return (*inputs, dy)
+
+    reference = jax.jit(with_gradients(formed))
+    assert_as_exact(run_to_run(jax.jit(with_gradients(stepped)), ATOMIC), reference, draws,
+                    f"the selective template forming its step, {forward}{', packed' if packed else ''}",
+                    seeds=FEWEST_SEEDS, truth_fn=reference)
+
+
+def test_a_stepped_calls_bias_gradient_is_the_formed_steps_interpreted():
+    """A stepped call's bias gradient (`Scan.stepped`) is the formed step's (`algebra.selective_step`'s,
+    `precision.biased`'s fp32 sum over every token, row 14320) from the same step gradient: the template's
+    with `dt_bias` against the template's given the step `selective_step` formed, bit for bit where their
+    steps' gradients are, within check 1 of float64 at bf16 (row 15339)."""
+    template = taken_scan(jnp.bfloat16)
+
+    def stepped(x, pre, a, b, c, skip, bias):
+        return template(x, pre, a, b, c, skip, dt_bias=bias)[0]
+
+    def formed(x, pre, a, b, c, skip, bias):
+        return template(x, recurrence_algebra.selective_step(pre, bias), a, b, c, skip)[0]
+
+    def draws(seed):
+        inputs, _, dy = stepped_draw(seed, packed=False)
+        return (*inputs, dy)
+
+    def truth(x, pre, a, b, c, skip, bias):
+        return portable(x, recurrence_algebra.selective_step(pre, bias), a, b, c, skip)[0]
+
+    def bias_gradient(fn):
+        # The bias's gradient, the last of the inputs' (`with_gradients`).
+        return jax.jit(lambda *drawn: with_gradients(fn)(*drawn)[-1])
+
+    assert_as_exact(bias_gradient(stepped), bias_gradient(formed), draws, "a stepped call's bias gradient",
+                    seeds=FEWEST_SEEDS, truth_fn=bias_gradient(truth))
 
 
 def the_template_holds_its_hardest_regime(regime: str):
@@ -1195,6 +1269,38 @@ def test_the_channel_walks_backward_holds_three_programs_of_8_tokens_on_an_a100_
     assert not mosaic_failures([record]), mosaic_failures([record])
     (backward,) = [kernel for kernel in record['kernels'] if 'selective_scan_backward' in kernel['kernel']]
     assert backward['spilled'] == 0, backward
+
+
+MAMBA_STEP_TEMPORARIES = 18
+"""Mamba-2.8B's mixer training step's planned temporaries on an A100 at eight rows of 2048 tokens
+(`test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100`), in bf16 `[B, S, D]` tensors: its step
+formed in fp32 before the scan planned past it (row 15339)."""
+
+
+@COMPILES_ON_CPU
+@lowers('sm80')
+def test_mamba_2_8bs_training_step_holds_no_fp32_step_on_an_a100():
+    """Mamba-2.8B's mixer training step (2560 wide, 5120 channels of 16 states, a rank-160 step) at eight
+    rows of 2048 bf16 tokens, compiled for an A100: its planned temporaries within `MAMBA_STEP_TEMPORARIES`
+    bf16 `[B, S, D]` tensors, its step formed inside the scan's walks from its pre-activation and bias
+    (`selective.Scan.stepped`, mamba_ssm's `delta_bias` with `delta_softplus`): formed before the scan, the
+    step `[B, S, D]` in fp32 was held in both the walks' layouts for the backward (row 15339)."""
+    from kernel_compile import lowered_for
+
+    layer = Mamba(emb_features=2560, intermediate_size=5120, state_size=16, time_step_rank=160,
+                  dtype=jnp.bfloat16)
+    rows, length, channels = 8, 2048, 5120
+    x = jax.ShapeDtypeStruct((rows, length, 2560), jnp.bfloat16)
+    with generation.assumed('sm80'):
+        params = jax.eval_shape(layer.init, jax.random.key(0), x)
+
+    def step(params, x):
+        return jax.grad(lambda p, x: jnp.sum(jnp.asarray(layer.apply(p, x), jnp.float32)),
+                        argnums=(0, 1))(params, x)
+
+    held = lowered_for(step, (params, x), 'sm80').compile().memory_analysis().temp_size_in_bytes
+    tensors = held / (rows * length * channels * jnp.dtype(jnp.bfloat16).itemsize)
+    assert tensors <= MAMBA_STEP_TEMPORARIES, f"{tensors:.2f} bf16 [B, S, D] tensors of temporaries"
 
 
 def the_unforked_blocked_forward_holds_edge_cases(*, affine: bool = False) -> None:

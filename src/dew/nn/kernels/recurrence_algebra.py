@@ -34,6 +34,7 @@ from dew.nn.kernels.options import program
 from dew.nn.kernels.templates.product import Blocks, Exact, Support, Transposed
 from dew.nn.precision import (
     at_least_fp32,
+    biased,
     compensated_add,
     compensated_sum,
     exact_float32,
@@ -42,6 +43,8 @@ from dew.nn.precision import (
     power2,
     renormalized_add,
     rounding_alone,
+    softplus,
+    softplus_series,
     two_product,
     two_sum,
     uncontracted,
@@ -1568,6 +1571,26 @@ def system_gradient(lower, keys: TileLoad, columns: int, values: TileLoad, block
     d_l = _wy_inverse_adjoint(d_x, lower, dtype, issue, right_label="inverse_l", left_label="inverse_t")
     column_gate, column_low = (gate, low) if laid is None else laid
     return jnp.where(strict, d_l * decayed(gate, low, column_gate, column_low), 0.0).astype(dtype)
+
+
+def selective_step(pre, bias):
+    """Mamba's step from its pre-activation `pre` (`dt_proj`'s product, in its own dtype) and its bias `[D]`
+    (broadcast over `pre`'s leading axes): `softplus(pre + bias)`, `pre` widened to at least fp32 and the bias
+    added there as a layer adds it (`precision.biased`: its gradient summed over every token in fp32, row
+    14320), then Dew's one softplus, as mamba_ssm's kernels take `delta_bias` with `delta_softplus`. The one
+    form of the step every path takes: the portable scan's and a sequence-sharded layer's before their scan,
+    the template's inside its walks (`selective_step_value`, its value), whose backward pulls the step's
+    gradient back through this function's derivatives, the binder's (`precision.softplus`'s derived tangent,
+    `biased`'s), not a slope of its own (`selective._scan_backward`, row 15663)."""
+    wide = at_least_fp32(jnp.result_type(pre))
+    return softplus(biased(pre.astype(wide), jnp.asarray(bias).astype(wide)))
+
+
+def selective_step_value(pre, bias):
+    """`selective_step`'s value as a kernel's body forms it, which differentiates nothing: the pre-activation
+    in fp32 plus the fp32 bias (`biased`'s value), then `precision.softplus_series` (`precision.softplus`'s
+    value), the template's walks forming each token's step as they read it (`selective.Scan.stepped`)."""
+    return softplus_series(pre.astype(jnp.float32) + bias)
 
 
 def selective_decay(step, rate, kept=None):
