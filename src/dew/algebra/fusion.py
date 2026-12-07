@@ -430,13 +430,19 @@ def _elementwise(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
 def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     """Whether `equation` calls an entrywise function as JAX jits one it defines (`jax.nn.silu`) over values
     of `shape` and operands following its tiles (`_follows`): a `jit` of JAX's default inlining
-    (`Inline.AUTO`, which XLA inlines where it lowers), placed as its caller is (no compute type, placement,
-    layout, donation or compiler option of its own), of no effect or constant, every equation of its body
-    entrywise (`programs.entrywise`) over arrays alone (row 15741: the SiLU's call ended its product's
-    region where GELU's tanh form, traced inline, was its epilogue). A call kept apart past lowering
-    (`Inline.XLA_LATE`) or placed apart is its region's boundary."""
-    if (equation.primitive is not jcore.primitives.jit_p or equation.effects
-            or equation.ctx.compute_type is not None):
+    (`Inline.AUTO`, which XLA inlines where it lowers), placed as its caller is (no compute placement, XLA
+    metadata, sharding, layout, donation or compiler option of its own), of no effect or constant, every
+    equation of its body entrywise (`programs.entrywise`) over arrays alone (row 15741: the SiLU's call
+    ended its product's region where GELU's tanh form, traced inline, was its epilogue). A call kept apart
+    past lowering (`Inline.XLA_LATE`) or placed apart is its region's boundary."""
+    from dew.algebra.terms import equation_configs
+
+    if equation.primitive is not jcore.primitives.jit_p or equation.effects:
+        return False
+    # Placed as its caller is: no compute placement (a stream or host annotation JAX wraps the call in) and
+    # no XLA metadata of its own, read from the configs the equation was traced under.
+    if (equation_configs(equation.ctx)["compute_on_context_manager"] is not None
+            or equation.ctx.xla_metadata):
         return False
     params = equation.params
     shardings = (*params["in_shardings"], *params["out_shardings"])
