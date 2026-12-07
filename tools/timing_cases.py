@@ -200,15 +200,16 @@ def experts(cell: dict, implementation: str) -> tuple:
     shapes = ((count, width, hidden), (count, width, hidden), (count, hidden, width))
     stacks = tuple((jax.random.normal(key, shape) * shape[1] ** -0.5).astype(jnp.bfloat16)
                    for key, shape in zip(keys[1:], shapes, strict=True))
-    gathered = bool(cell.get("gathered"))
-    slots = jnp.asarray(order) if gathered else None
+    slots = jnp.asarray(order)
 
-    def layer(x, gate, up, down):
-        read = moe.Gathered(x, rows, slots) if gathered else x
-        return moe.gated_experts(read, gate, up, down, sizes, jnp.bfloat16, "auto", None, "swiglu", None,
-                                 scatter=slots)
+    def gathered(x, gate, up, down):
+        return moe.gated_experts(moe.Gathered(x, rows, slots), gate, up, down, sizes, jnp.bfloat16, "auto",
+                                 None, "swiglu", None, scatter=slots)
 
-    x = tokens if gathered else tokens[rows]
+    def sorted_rows(x, gate, up, down):
+        return moe.gated_experts(x, gate, up, down, sizes, jnp.bfloat16, "auto", None, "swiglu", None)
+
+    layer, x = (gathered, tokens) if cell.get("gathered") else (sorted_rows, tokens[rows])
     choices = {"grouped_matmul": "mosaic"} if implementation == "fused" else {}
     return _taken(cell, layer, (x, *stacks), rng, "gated_mlp", implementation,
                   {"gated_mlp": implementation, **choices})
