@@ -92,6 +92,20 @@ def _added_layout(staging, shape: tuple[int, ...]) -> plgpu_core.SomeLayout:
     return plgpu.Layout.WG_STRIDED(tuple(shape), vec_size=1)
 
 
+def _added_share(parts: list, place, start: int, interpret: bool) -> None:
+    """Every consumer's staged `parts` of one share of a tile's rows (`CpAsync.added_across`) summed in the
+    consumers' order and added into `place`'s rows from `start`, a warp's add 4 whole sectors
+    (`_added_layout`)."""
+    rows = parts[0].shape[0]
+    if interpret:
+        total = functools.reduce(operator.add, (part[...] for part in parts))
+        place.at[pl.ds(start, rows)][...] = place.at[pl.ds(start, rows)][...] + total
+        return
+    total = functools.reduce(operator.add, (plgpu.load(part, layout=_added_layout(part, part.shape),
+                                                       optimized=False) for part in parts))
+    plgpu.atomic_add(place.at[pl.ds(start, rows)], total, optimized=False)
+
+
 def _staging(block: tuple, swizzle: int | None) -> tuple:
     """A stream's tile's transforms: a tile's swizzled (its own, `swizzle` where a stream names one); a side
     vector's none, in whole 16-byte cp.async chunks, and a tile's none where it is read a row at a time
@@ -199,9 +213,26 @@ def _ring(pipeline: "Pipeline", steps: int | None, *, interpret: bool = False) -
                       for name, (shape, dtype) in pipeline.blocks.items())
     if pipeline.consumers == 1:
         return slots
+    return (*slots, _meeting(pipeline.consumers, interpret))
+
+
+def _meeting(consumers: int, interpret: bool):
+    """Where `consumers` meet (`_met`): their named hardware barrier, one BAR.SYNC on a GPU; interpreted, two
+    shared barriers they arrive at and wait on in turn."""
     if interpret:
-        return (*slots, plgpu.Barrier(num_arrivals=pipeline.consumers, num_barriers=2))
-    return (*slots, plgpu.CtaBarrier(num_arrivals=pipeline.consumers))
+        return plgpu.Barrier(num_arrivals=consumers, num_barriers=2)
+    return plgpu.CtaBarrier(num_arrivals=consumers)
+
+
+def _met(meets, interpret: bool) -> None:
+    """The consumers' rendezvous at `meets` (`_meeting`'s): on a GPU their named barrier; interpreted, the two
+    shared barriers in turn."""
+    if not interpret:
+        plgpu.barrier_arrive_and_wait(meets)
+        return
+    for barrier in (meets.at[0], meets.at[1]):
+        plgpu.barrier_arrive(barrier)
+        plgpu.barrier_wait(barrier)
 
 
 def _filled(pipeline: "Pipeline", sources: dict, slots: dict, slot, trip, interpret: bool, *,
@@ -358,12 +389,7 @@ class _Walk:
         two-consumer GEMM's samples where cuBLAS meets once on BAR.SYNC (M-NG-97, row 14427)."""
         if self.meets is None:
             return
-        if not self.interpret:
-            plgpu.barrier_arrive_and_wait(self.meets)
-            return
-        for barrier in (self.meets.at[0], self.meets.at[1]):
-            plgpu.barrier_arrive(barrier)
-            plgpu.barrier_wait(barrier)
+        _met(self.meets, self.interpret)
 
     def landed(self, count: int) -> None:
         """This step's copies landed, each consumer's share of them, the later steps' `count` in flight: one
@@ -1606,6 +1632,56 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             lax.fori_loop(0, piece.shape[0] // ADDED_ROWS, functools.partial(_reread_added, chunk, place), 0)
             mosaic.synced(interpret=False)
 
+    def added_across_allocations(self, shape: tuple[int, int], consumers: int, interpret: bool) -> dict:
+        """`added_across`' allocations for `pl.run_scoped` (collective across the consumers): every
+        consumer's fp32 part of a tile of `shape` in a staging of its own, in `ADDED_TILE`s, and where they
+        meet (`_meeting`). Each consumer's share of the rows a whole number of its warpgroup's reread step
+        (`ADDED_ROWS`, `_added_layout`), and its columns whole slices of the accumulator (`sliced_columns`),
+        which a staging narrower than the value chunks it in."""
+        if shape[0] % consumers or shape[0] // consumers % ADDED_ROWS:
+            raise ValueError(f"{consumers} consumers share a tile's {shape[0]} rows in no whole 16s each")
+        if shape[1] % self.sliced_columns:
+            raise ValueError(f"a staging of {shape[1]} columns holds no whole {self.sliced_columns}-column "
+                             "slices of an accumulator")
+        return {"staging": self.added_staging((consumers, *shape)), "meeting": _meeting(consumers, interpret)}
+
+    def added_staging(self, shape: tuple[int, ...]):
+        """`added`'s fp32 staging of `shape` in `ADDED_TILE`s, its fragment stores and its rereads each
+        passing shared memory's banks once, where its rows are whole `ADDED_ROWS` and its columns whole
+        tiles (`_added_layout`); the family's own elsewhere."""
+        if shape[-2] % ADDED_ROWS or shape[-1] % ADDED_TILE[1]:
+            return super().added_staging(shape)
+        # Mosaic GPU's transforms are protocol classes, which a type checker takes for no transform
+        # (`swizzling.TILING`'s).
+        tiled: tuple = (swizzling.TILING(ADDED_TILE),)
+        return plgpu.SMEM(shape, jnp.float32, transforms=tiled)
+
+    def added_across(self, value: jax.Array, view, scratch: dict, wg, consumers: int,
+                     interpret: bool) -> None:
+        """The consumers' fp32 parts of one tile (each one's `value`) summed and added into `view` (global
+        memory), the adds split among them, every consumer calling it at one point of its program: each stages
+        its part in its own staging (`added_across_allocations`); they meet; each sums its share of the
+        tile's rows across every consumer's staging in the consumers' order (`across.summed_across`' sum, the
+        same each run) and adds it (`_added_share`); they meet again before the staging is used again. A
+        chunk of the value's columns at a time where the staging holds fewer (`stores.chunked`). Every
+        consumer's warps add, where through `across.summed_across` the first's alone added while the others
+        waited for it."""
+        staging, meeting = scratch["staging"], scratch["meeting"]
+        share = value.shape[0] // consumers
+
+        meet = functools.partial(_met, meeting, interpret)
+        for piece, place in stores.chunked(value, view, staging.at[0]):
+            columns = pl.ds(0, piece.shape[1])
+            for consumer in range(consumers):
+                own = staging.at[consumer, :, columns]
+                pl.when(wg == consumer)(functools.partial(self.stage_output, piece, own))
+            meet()
+            for consumer in range(consumers):
+                parts = [staging.at[other, pl.ds(consumer * share, share), columns]
+                         for other in range(consumers)]
+                pl.when(wg == consumer)(functools.partial(_added_share, parts, place, consumer * share,
+                                                          interpret))
+            meet()
 
 
 @dataclasses.dataclass(frozen=True)
