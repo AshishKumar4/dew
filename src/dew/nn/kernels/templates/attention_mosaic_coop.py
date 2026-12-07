@@ -14,7 +14,14 @@ from jax import lax
 from jax.experimental import pallas as pl
 
 from dew.nn.kernels import launches, targets, tuning
-from dew.nn.kernels.templates import attention_algebra as algebra, mosaic, stacked, stores, swizzling
+from dew.nn.kernels.templates import (
+    attention_algebra as algebra,
+    mosaic,
+    mosaic_sm80,
+    stacked,
+    stores,
+    swizzling,
+)
 from dew.nn.kernels.templates.attention_mosaic_fused import (
     _statistics,
     dq_and_dkv,
@@ -61,8 +68,7 @@ def _coop_allocations(family: mosaic.Family, config: BackwardTiles, width: int, 
     columns = width // consumers
     chunk = stores.staged_columns(columns, (jnp.float32,))
     out_shape = (consumers, max(block_q, block_k), chunk)
-    out_stage = (family.staged_memory(out_shape, jnp.float32) if family.adds_through_shared
-                 else family.added_staging(out_shape))
+    out_stage = family.added_staging(out_shape)
     swizzle = (family.relay_swizzle if family.operands_in_registers
                else swizzling.swizzle_for(dtype, block_k // consumers, block_q, block_k))
     parts = staged_parts(dtype)
@@ -189,9 +195,10 @@ def _sixteen_step(walk: _Backward, share: int, resident: tuple, exchanged, expon
 
 def _load_shared_kv(family: mosaic.Family, k_ref, v_ref, k_smem, v_smem, loads, exchange: mosaic.Exchange,
                     row, k_first, key_head, block_k: int, share: int, consumers: int) -> None:
-    """Load a shared-keys program's key and value tiles into shared memory, each consumer loading its own
-    slice when operands live in registers (published via `exchange`), else consumer 0 issuing one TMA load."""
-    if family.operands_in_registers:
+    """Load a shared-keys program's key and value tiles into shared memory: each consumer copies its own
+    slice on CpAsync (where `loaded` takes no shared TMA barrier, published via `exchange`), else consumer 0
+    issues one whole TMA load on `loads` for every ring family (including `MmaFed`)."""
+    if isinstance(family, mosaic_sm80.CpAsync):
         own_k = block_k // consumers
         own = pl.ds(share * own_k, own_k)
         keys_view = (row, pl.ds(k_first + share * own_k, own_k), key_head)

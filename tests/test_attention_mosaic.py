@@ -707,6 +707,41 @@ def test_fast_fused_backward_prescales_ordinary_queries_before_launch():
     assert jnp.allclose(edge_grads.key[0, :, 0, 0].astype(jnp.float32), expected_dk, rtol=0.0, atol=0.0)
 
 
+@INTERPRETS
+def test_shared_keys_ring_family_with_register_operands_uses_single_tma_issuer():
+    """A ring family with register operands (`MmaFed` on sm120) must keep one TMA issuer (`share == 0`) for
+    shared-keys resident K/V loads rather than splitting two half-tile TMA copies onto one 1-arrival
+    mbarrier, and match the float64 reference interpreted."""
+    from ring_protocol import programs as ring_programs
+
+    with generation.assumed("sm120"):
+        sm120 = generation.gpu_target()
+    sm120_shared = attention_mosaic.BackwardTiles(
+        64, 64, 2, 2, fused=True, shared_keys=True, family="mma.sync.fed")
+    fed_spans = template.spans(128, 128, 1, causal=True)
+    fed_q = jax.ShapeDtypeStruct((1, 128, 4, 128), jnp.bfloat16)
+    fed_k = jax.ShapeDtypeStruct((1, 128, 2, 128), jnp.bfloat16)
+    fed_row = jax.ShapeDtypeStruct((1, 4, 128), jnp.float32)
+    fed_idx = jax.ShapeDtypeStruct((1, 4, 128), jnp.int32)
+    fed_split = template.Split(jax.ShapeDtypeStruct((1, 4, 128, 128), jnp.float32), fed_row, fed_row, fed_row)
+
+    def fed_backward(query, key, dout, res):
+        with generation.assumed("sm120"), _pinned(backward=sm120_shared):
+            return attention_mosaic.backward(query, key, key, fed_spans, None, dout, residuals=res,
+                                             accurate=False, interpret=False)
+
+    fed_threads, _ = ring_programs(fed_backward, fed_q, fed_k, fed_q, (fed_row, fed_row, fed_idx, fed_split),
+                                   threads=2)
+    load_issuers: dict[object, set[int]] = {}
+    for consumer, events in enumerate(fed_threads):
+        for event in events:
+            if event.kind == "load" and event.argument is not None:
+                load_issuers.setdefault(event.argument, set()).add(consumer)
+    assert load_issuers and all(len(roles) == 1 for roles in load_issuers.values()), load_issuers
+    _check_backward("causal", (1, 64, 2, 2), form=None, config=sm120_shared, interpret=True, width=128,
+                    value_width=128, target=sm120)
+
+
 DROPPING_FORWARDS = [(call, training, jnp.bfloat16) for call in CALLS
                      for training in (template.Kept.NONE, template.Kept.SPLIT)]
 DROPPING_FORWARDS += [("causal", training, jnp.float16)

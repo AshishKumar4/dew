@@ -14,7 +14,17 @@ import tokamax
 from dew import _cache
 from dew._facts import Held
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import assembled, band, cost, emission, mosaic, report, resources, swizzling
+from dew.nn.kernels.templates import (
+    assembled,
+    band,
+    cost,
+    emission,
+    mosaic,
+    mosaic_sm80,
+    report,
+    resources,
+    swizzling,
+)
 from dew.nn.kernels.templates.attention import Kind
 from dew.nn.kernels.templates.attention_mosaic_fused import dq_summed
 from dew.nn.kernels.templates.attention_mosaic_program import (
@@ -397,9 +407,9 @@ def derive_backward_rows(family: mosaic.Family, dtype, keys: int, queries: int,
 
 def shared_candidates(family: mosaic.Family, dtype, keys: int, queries: int, stages: int,
                       fits: Callable[[BackwardTiles], bool]) -> list[BackwardTiles]:
-    """Shared-keys fused backward candidates on a register-operand family whose consumers share keys
+    """Shared-keys fused backward candidates on `CpAsync` whose consumers share keys
     (`Family.shared_consumers`): at `stages`, plus a wider-tile single-stage candidate when `stages == 2`."""
-    if not (family.operands_in_registers and family.shared_consumers > family.consumers):
+    if not (isinstance(family, mosaic_sm80.CpAsync) and family.shared_consumers > family.consumers):
         return []
 
     def at(depth: int) -> BackwardTiles | None:
