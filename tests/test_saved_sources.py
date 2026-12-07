@@ -848,22 +848,21 @@ def test_a_removed_loops_own_modules_leave_its_adapter_and_its_other_targets_sta
         _unlooped(loaded.adapt(LoRA(rank=2, modules=("early_exit_gate",)), key=0))
 
 
-@pytest.mark.parametrize("looped", [True, False], ids=["looped", "unlooped"])
-def test_a_decision_adapter_run_and_the_runs_it_starts_train_its_factors_and_leave_its_base_unmoved(
-        tmp_path, monkeypatch, looped):
-    """A decision run training a LoRA adapter, over a fresh looped backbone (an implicit loop, its θ drawn
-    fresh) or its stack once, holds its backbone's base weights frozen apart (`FROZEN`): a training step
-    leaves every base weight as the checkpoint holds it and moves the adapter's factors; and so does a run
-    started from that run (`--pretrained <run>`, naming no adapter of its own), its backbone as the run's or
-    its loop removed (REMOVED) (row 15718: a task's bundle thawed its backbone, so a run started from an
-    adapter run trained its base)."""
+def test_a_looped_decision_adapter_run_and_the_runs_it_starts_train_its_factors_and_leave_its_base_unmoved(
+        tmp_path, monkeypatch):
+    """A decision run training a LoRA adapter over a fresh looped backbone (an implicit loop, its θ drawn
+    fresh) holds its backbone's base weights frozen apart (`FROZEN`): a training step leaves every base weight
+    as the checkpoint holds it and moves the adapter's factors; and so does a run started from that run
+    (`--pretrained <run>`, naming no adapter of its own), its backbone looped as the run's or its loop
+    removed (REMOVED). Its loop no family's layout writes, the run starts from its native release, its task's
+    bundle carrying the adapter (`PretrainedDecision.of`; row 15718: the bundle thawed its backbone, so the
+    run trained its base); an unlooped run's release is its family's, the factors merged."""
     from dew.config import REMOVED
     from dew.nn.backbones.decoder_stack import Loop
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     first = dataclasses.replace(decision(tmp_path, drawn=False), lora=LoRA(rank=2, modules=("q_proj",)),
-                                loop=Loop(2, implicit=True, step_norm=False) if looped else None,
-                                calibrate=False)
+                                loop=Loop(2, implicit=True, step_norm=False), calibrate=False)
 
     def leaves(tree) -> dict[str, np.ndarray]:
         return {jax.tree_util.keystr(path): np.asarray(leaf)
@@ -886,7 +885,7 @@ def test_a_decision_adapter_run_and_the_runs_it_starts_train_its_factors_and_lea
         assert factors and all(np.any(leaf != drawn[each]) for each, leaf in factors.items()), sorted(factors)
         return state
     stepped(first, "adapted", trainer={"checkpoint_final": True})
-    for loop in (None, REMOVED) if looped else (None,):
+    for loop in (None, REMOVED):
         later = DecisionRunConfig.cli(["--pretrained", str(tmp_path / "runs" / "adapted"), "--source.step",
                                        "latest"], default=dataclasses.replace(first, loop=loop, lora=None))
         backbone = later.prepare().objective.model.backbone
