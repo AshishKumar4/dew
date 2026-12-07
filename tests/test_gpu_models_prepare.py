@@ -194,3 +194,87 @@ def test_gpu_models_cells_prepare_and_match_arm_roles_across_devices(tmp_path, p
         check=False,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout[-1500:]}\nSTDERR:\n{proc.stderr[-1500:]}"
+
+
+CACHE_REUSE_WORKER = r"""
+import json
+import os
+import sys
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import model_flows
+import numpy as np
+from generation_support import node_target, node_topology
+from truths_ahead import PROGRAMS, SITE, CompiledTruths, compiled_truths, named
+
+from dew.training.ahead import AheadPrograms
+
+events = []
+jax.monitoring.register_event_listener(lambda event, **_: events.append(event))
+
+mode, store_path = sys.argv[1], Path(sys.argv[2])
+shape = jax.ShapeDtypeStruct((16, 16), jnp.bfloat16)
+programs = {"step": (lambda x: jnp.tanh(x @ x.T), (shape,))}
+held = {"step": {"constants": (), "tree": jax.tree.structure(shape)}}
+
+if mode == "gpu":
+    os.environ[model_flows.TOPOLOGY] = str(node_topology(store_path.parent / "topology.bin", gpu="sm90"))
+    target = node_target()
+    with compiled_truths(store_path, prepare=True, stamp="s", target=target) as store:
+        store.compile_site("cached-gpu-site", programs, held)
+        store.compile_site("cached-gpu-memory-only", programs, held, at_run="deferred")
+    ro = CompiledTruths(store_path, prepare=False, stamp="s")
+    loaded = AheadPrograms.load(ro.path("cached-gpu-site") / PROGRAMS)
+    site_doc = json.loads((ro.path("cached-gpu-site") / SITE).read_text())
+    mem_doc = json.loads((ro.path("cached-gpu-memory-only") / SITE).read_text())
+    print(json.dumps({
+        "eligible": sum(e == "/jax/compilation_cache/compile_requests_use_cache" for e in events),
+        "hits": sum(e == "/jax/compilation_cache/cache_hits" for e in events),
+        "misses": sum(e == "/jax/compilation_cache/cache_misses" for e in events),
+        "keys": sorted(loaded.programs),
+        "has_elf": {k: b"\x7fELF" in v.executable for k, v in loaded.programs.items()},
+        "trees": {k: [str(v.trees[0]), str(v.trees[1])] for k, v in loaded.programs.items()},
+        "memory": site_doc["memory"],
+        "at_run_memory": mem_doc["memory"],
+    }))
+elif mode == "cpu-prepare":
+    cpu_shape = jax.ShapeDtypeStruct((4, 4), jnp.float32)
+    cpu_key = named("step", (cpu_shape,))
+    cpu_programs = {cpu_key: (lambda x: x * 2.0 + 1.0, (cpu_shape,))}
+    cpu_held = {cpu_key: {"constants": (), "tree": jax.tree.structure(cpu_shape)}}
+    with compiled_truths(store_path, prepare=True, stamp="s") as store:
+        store.compile_site("cpu-site", cpu_programs, cpu_held, host=True)
+    print(json.dumps({"hits": sum(e == "/jax/compilation_cache/cache_hits" for e in events)}))
+else:
+    x = np.arange(16, dtype=np.float32).reshape(4, 4)
+    with compiled_truths(store_path, prepare=False, stamp="s") as store:
+        out = store.called("cpu-site", "step", (x,))
+    print(json.dumps({"ok": bool(np.array_equal(np.asarray(out), x * 2.0 + 1.0))}))
+"""
+
+
+def test_gpu_target_prepare_reuses_persistent_compilation_cache_and_keeps_cpu_uncached(tmp_path):
+    """Compile-only GPU prepares in `truths_ahead.CompiledTruths.compile_site` read and write JAX's
+    persistent compilation cache, serializing whole executables with identical memory analysis across
+    processes, while CPU (`host=True`) prepares stay uncached so serialized XLA:CPU executables keep
+    their kernels."""
+    from process_support import fresh
+
+    cache = tmp_path / "xla-cache"
+    first = fresh(CACHE_REUSE_WORKER, "gpu", str(tmp_path / "store1"), cache_dir=cache)
+    second = fresh(CACHE_REUSE_WORKER, "gpu", str(tmp_path / "store2"), cache_dir=cache)
+    assert first["eligible"] >= 2 and first["misses"] >= 1, first
+    assert second["eligible"] >= 2 and second["hits"] >= 2 and second["misses"] == 0, second
+    assert second["keys"] == first["keys"] == ["step"]
+    assert second["memory"] == first["memory"] and second["memory"]["step"]["output"] > 0
+    assert second["at_run_memory"] == first["at_run_memory"]
+    assert first["has_elf"] == {"step": True} and second["has_elf"] == {"step": True}
+    assert second["trees"] == first["trees"]
+
+    # Host CPU prepares remain uncached so serialized XLA:CPU executables load and run cleanly.
+    cpu_store = tmp_path / "cpu-store"
+    assert fresh(CACHE_REUSE_WORKER, "cpu-prepare", str(cpu_store), cache_dir=cache)["hits"] == 0
+    assert fresh(CACHE_REUSE_WORKER, "cpu-run", str(cpu_store), cache_dir=tmp_path / "other")["ok"]
+
