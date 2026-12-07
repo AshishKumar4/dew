@@ -171,6 +171,15 @@ class _Barrier:
     allocated: jax_core.Var
 
 
+class _Groups:
+    """The cp.async groups a warpgroup has in flight (`plgpu.copy_gmem_to_smem` with no barrier, an sm80
+    walk's), which its next `plgpu.wait_gmem_to_smem` drains: what lands on them kept as a barrier's is
+    (`_Counting.landing`), so what a walk's trip leaves in flight its next trip's wait reads (`_Arrivals`)."""
+
+
+_GROUPS = _Groups()
+
+
 @dataclasses.dataclass(frozen=True)
 class _Buffer:
     """A buffer a launch takes or makes as the count holds its kernel body's ref to it: its place `at` among
@@ -211,13 +220,13 @@ class _Arrivals:
     priced at 1.34 of its time, KDA's weighted at 3.69)."""
 
     def __init__(self):
-        self.landed: dict[_Barrier, tuple[Chain, ...]] = {}
-        self.arrived: dict[_Barrier, tuple[Chain, ...]] = {}
+        self.landed: dict[_Barrier | _Groups, tuple[Chain, ...]] = {}
+        self.arrived: dict[_Barrier | _Groups, tuple[Chain, ...]] = {}
 
     def left(self, landing: Mapping) -> None:
         """Collect what a loop's trip left unwaited (`landing`)."""
         for barrier, chain in landing.items():
-            if isinstance(barrier, _Barrier):
+            if isinstance(barrier, _Barrier | _Groups):
                 held = Work(chains=self.landed.get(barrier, ()))
                 self.landed[barrier] = (held + Work(chains=(chain,))).chains
 
@@ -674,7 +683,7 @@ class _Counting:
         # each barrier it will wait on: products committed to it, copies arriving on it (`waited`), by the
         # barrier's allocation where the count holds it (`_Barrier`).
         self.issued: list[float] = []
-        self.landing: dict[_Barrier | jax_core.Var, Chain] = {}
+        self.landing: dict[_Barrier | _Groups | jax_core.Var, Chain] = {}
         # The slots of each barrier its copies landed on, as their transforms name them (`_slot`): a wait on
         # one of them waits for a copy it issued at once, which no stage of the ring hides (row 12369).
         self.slots: dict[_Barrier | jax_core.Var, set[tuple]] = {}
@@ -722,6 +731,54 @@ class _Counting:
                 landed = landed.whole()
             arrived = () if landed is not None else self.shared.arrivals.arriving(barrier(0))
             self.add(Work(chains=(landed,) if landed is not None else arrived or (Chain(barriers=1),)))
+        elif primitive is gpu.wait_gmem_to_smem_p:
+            self.drained(equation.params["n"])
+
+    def grouped(self, depth: int, copied: float) -> None:
+        """A cp.async group committed (a copy into shared memory with no barrier, or an inlined body's copies
+        committed as one, `gathered.BlockCopies`) into a ring of `depth` slots, in flight until a wait drains
+        it (`drained`): the groups a wait drains together, issued one after another, wait one copy's latency
+        and their bytes."""
+        if (held := self.landing.get(_GROUPS)) is not None:
+            copied += held.copy_bytes + held.whole_copy_bytes
+            depth = min(depth, held.stages)
+        self.landing[_GROUPS] = (Chain(copies=1, copy_bytes=copied, stages=depth) if depth > 1
+                                 else Chain(whole_copies=1, whole_copy_bytes=copied))
+
+    def drained(self, pending: int) -> None:
+        """A wait for the thread's cp.async groups but the latest `pending` (`plgpu.wait_gmem_to_smem`, or
+        `gathered.WaitGroup` where a walk's consumers meet past it): where none stays pending, every group
+        this count committed (a ring's slots ahead, or its one slot's copy waited whole), else what an earlier
+        trip of its walk left in flight, none where nothing is (a wait closing a walk's scope past its drain).
+        Where some stay, none priced and the ledger cleared: one merged landing tells a prefetching walk's
+        `pending` newest groups from the rest by nothing (row 4123's walks unpriced as before)."""
+        landed = self.landing.pop(_GROUPS, None)
+        if pending:
+            return
+        arrived = () if landed is not None else self.shared.arrivals.arriving(_GROUPS)
+        if landed is not None or arrived:
+            self.add(Work(chains=(landed,) if landed is not None else arrived))
+
+    def inlined_groups(self, params: Mapping, invars: Sequence) -> None:
+        """An inlined body's cp.async groups: a block's copies committed as one (`gathered.BlockCopies`, over
+        `(source, slot)`, the slot's bytes into its ring, `transfer_work.slot_ring`), a wait for all but the
+        latest few (`gathered.WaitGroup`); any other's none."""
+        from dew.nn.kernels.templates import gathered  # it builds on the rings whose walks this counts
+
+        body = params["mgpu_fn"]
+        if isinstance(body, gathered.WaitGroup):
+            self.drained(body.pending)
+        elif isinstance(body, gathered.BlockCopies):
+            # Its slot viewed as `_inlined` views it, its transforms applied.
+            leading = params["pytree_args"].num_leaves
+            _, transforms = params["pytree_ref_transforms"].unflatten(
+                [variable.aval for variable in invars[leading:]])
+            slot = invars[1].aval
+            viewed = functools.reduce(lambda aval, transform: transform.transform_type(aval),
+                                      transforms or (), slot)
+            if isinstance(viewed, state_types.AbstractRef):
+                viewed = viewed.inner_aval
+            self.grouped(transfer_work.slot_ring(slot, transforms or ()), _bytes(viewed))
 
     def run(self, jaxpr: jax_core.Jaxpr, values: list, constants: Sequence = (),
             static: Sequence[bool] = (), constant_static: Sequence[bool] = ()) -> list:
@@ -979,6 +1036,7 @@ class _Counting:
                              * math.prod(lhs.shape[dimension] for dimension in contracted)))
         elif primitive is gpu.inline_mgpu_p:
             self.add(_inlined(params, equation.invars, values, self.lanes, self.residue))
+            self.inlined_groups(params, equation.invars)
         elif primitive is lax.cond_p:
             return self.cond(params["branches"], values, given)
         elif (region := _REGIONS.get(primitive)) is not None:
@@ -1111,6 +1169,9 @@ class _Counting:
             named = transfer_work.slot(
                 equation.invars[start:start + params["barrier_transforms_treedef"].num_leaves])
             self.slots.setdefault(barrier, set()).add(named)
+        elif equation.primitive is gpu.copy_gmem_to_smem_p:
+            # A cp.async copy, a group of its own (an sm80 walk's step, every stream's block one).
+            self.grouped(transfer_work.ring_slots(equation), copied)
         moved = copied / sharers
         surely = not equation.params.get("has_user_predicate") or _surely(values[-1])
         # A read counts only from a buffer the count names, its own whole the bytes its rereads pass.

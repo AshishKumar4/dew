@@ -16,7 +16,7 @@ from dew.nn import division, programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import emission, emitted, mosaic, operation_work
-from dew.nn.kernels.templates.cost import Stated, Work
+from dew.nn.kernels.templates.cost import Chain, Stated, Work
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
 
@@ -269,6 +269,70 @@ def _waits(body, *scratch, warpgroups: int = 1) -> tuple:
                           scratch_types=list(scratch))
     return tuple(role.fixed.chains for role in emission.emitted(jax.make_jaxpr(kernel)(), warpgroups,
                                                                  "wg").roles)
+
+
+def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():
+    """A wait for every cp.async group (`plgpu.wait_gmem_to_smem(0)`) waits out its one slot's copy whole,
+    its bytes; a wait leaving the newest group in flight (`wait_gmem_to_smem(1)`, a prefetching walk's) prices
+    none, never the pending group's landing as waited (the head review of fd38c0da6a9)."""
+    def drained(o_ref, tile):
+        plgpu.copy_gmem_to_smem(o_ref, tile, None)
+        plgpu.wait_gmem_to_smem(0)
+
+    def partial(o_ref, ring):
+        plgpu.copy_gmem_to_smem(o_ref, ring.at[0], None)
+        plgpu.copy_gmem_to_smem(o_ref, ring.at[1], None)
+        plgpu.wait_gmem_to_smem(1)
+
+    whole = Chain(whole_copies=1, whole_copy_bytes=512)
+    assert _waits(drained, plgpu.SMEM((128,), jnp.float32)) == ((whole,),)
+    assert _waits(partial, plgpu.SMEM((2, 128), jnp.float32)) == ((),)
+
+
+def test_a_one_slot_block_its_consumers_copy_in_shares_waits_out_each_share_whole():
+    """A one-slot block two consumers copy in shares by Dew's own swizzled copies (`gathered.BlockCopies`,
+    each share its group) and wait on alone before they meet (`gathered.WaitGroup(0)`), as an A100's walk of
+    several consumers does: each consumer waits out its share's copy whole, as one consumer's native copy of
+    the block waits out the block's (the head review of fd38c0da6a9)."""
+    from dew.nn.kernels.templates import gathered, swizzling
+
+    block = jax.ShapeDtypeStruct((64, 64), jnp.bfloat16)
+    staged = plgpu.SMEM(block.shape, block.dtype, transforms=swizzling.swizzle_transforms(block.dtype, 128))
+
+    def shared(o_ref, slot):
+        rows = pl.ds(pl.multiple_of(lax.axis_index("wg") * 32, 32), 32)
+        gathered.BlockCopies(128).copied(o_ref.at[rows], slot.at[rows])
+        plgpu.inline_mgpu()(gathered.WaitGroup(0))()
+
+    def alone(o_ref, slot):
+        plgpu.copy_gmem_to_smem(o_ref, slot, None)
+        plgpu.wait_gmem_to_smem(0)
+
+    def waits(body, warpgroups):
+        kernel = plgpu.kernel(body, out_type=block, num_threads=warpgroups, thread_name="wg",
+                              scratch_types=[staged])
+        return tuple(role.fixed.chains
+                     for role in emission.emitted(jax.make_jaxpr(kernel)(), warpgroups, "wg").roles)
+
+    assert waits(shared, 2) == ((Chain(whole_copies=1, whole_copy_bytes=4096),),) * 2
+    assert waits(alone, 1) == ((Chain(whole_copies=1, whole_copy_bytes=8192),),)
+
+
+@pytest.mark.parametrize(("part", "overlapped"),
+                         [("NVIDIA GH200 480GB", False), ("NVIDIA A100-SXM4-40GB", True)])
+def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measured_it(part, overlapped):
+    """A serial launch (its products and its issue in turn) prices two programs held on a multiprocessor below
+    the same two one at a time only on a die that measured their overlap (`Clocked.copy`, M-NA-154 on an
+    A100); elsewhere each its turns as before (the head review of fd38c0da6a9: a Hopper's WGMMA forward at two
+    resident programs priced at half its floor, unmeasured)."""
+    from dew.nn.kernels.templates import cost
+
+    target = generation.gpu_target(part)
+    programs = 2 * target.multiprocessors
+    work = Work(flops=programs * 4e9, operations=programs * 8e7)
+    one, two = (cost.launch_seconds(work, programs, target, resident=resident, serial=True)
+                for resident in (1, 2))
+    assert (two < one, two == one) == (overlapped, not overlapped)
 
 
 def _read_twice(product, z):

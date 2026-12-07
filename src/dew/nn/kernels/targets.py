@@ -390,6 +390,13 @@ class Clocked:
     its seconds a column (a 64 x N product of 16-bit operands 64 deep)."""
     barrier: float | None = None
     """Two warpgroups' round trip through a block's barriers (`templates.cost.chained`)."""
+    copy: tuple[float, float] | None = None
+    """A tile one warpgroup copies from the L2 into shared memory, waited on: its fixed seconds and seconds a
+    byte, the multiprocessor's and the L2's, which every part of the die shares; the latency of the copies a
+    walk waits on where the L2 serves them (`GpuTarget.copy_latency`, where its part measured none of its own
+    from device memory). Measured beside its serial programs' turns (M-NA-154): a serial launch's programs
+    priced overlapping each other's turns, and a lone one waiting out its whole copies, only on a die that
+    states it (`templates.cost.launch_seconds`)."""
 
 
 UNCLOCKED = Clocked()
@@ -678,9 +685,10 @@ class GpuTarget:
 
     @property
     def copy_latency(self) -> tuple[float, float] | None:
-        """A waited tile copy's fixed seconds and seconds a byte from device memory on the part
-        (`Measured.copy`); None where unmeasured."""
-        return None if self.part is None else self.part.copy
+        """A waited tile copy's fixed seconds and seconds a byte: from device memory on the part
+        (`Measured.copy`), else from the L2 on its die (`Clocked.copy`); None where neither was measured."""
+        measured = None if self.part is None else self.part.copy
+        return measured if measured is not None else self.clocks.copy
 
     @property
     def fixed_seconds(self) -> float | None:
@@ -795,8 +803,15 @@ TARGETS = {target.generation: target for target in (
               # An A100-SXM4-40GB's steps, its 80 GB part's alike (one GA100 at one 1410 MHz boost): on
               # XLA's path a loop iteration, 5.96 us (FS-STEP-SECONDS1-a100, its one-element loop's slope over
               # 64 to 1024 iterations, 0.4% from the line); in-kernel a dependent lane reduction's 225.3 ns
-              # (its two rounds 225.32 and 225.25).
-              clocked={'NVIDIA A100-SXM4': Clocked(step=5.96e-6, kernel_step=225.3e-9)},
+              # (its two rounds 225.32 and 225.25). A tile one warpgroup copies by cp.async from the L2,
+              # waited on: 41.1 ns and 18.22 ps a byte over 4 to 64 KiB (150, 281, 662 and 1236 ns, the line
+              # within 3.6% at 32 and 64 KiB, 21 to 23% off at 4 and 16; from device memory past an eviction
+              # 535.8 ns and 23.78 ps; two rounds within 0.4%, FS-CPASYNC-LAT-A100/20261206T225129Z). The L2
+              # serves the copies a walk waits on: d256 attention's dQ and dK/dV launches read 99.1% and 98.3%
+              # of their tiles' sectors from it, their DRAM reads 0.6 and 1.0% of their tiles' bytes
+              # (FS-ATTN-L2-A100/20261206T232519Z, NCU).
+              clocked={'NVIDIA A100-SXM4': Clocked(step=5.96e-6, kernel_step=225.3e-9,
+                                                   copy=(41.1e-9, 18.22e-12))},
               # tools/device_facts.py on an A100-SXM4-40GB: its stream FS-DEVICEFACTS2-a100's (1.555 TB/s by
               # its clocks), its launch FS-DEVICEFACTS4-a100's; its L2's warm read 2.827 TB/s over 256 KiB to
               # 16 MiB, 5.23 us fixed, 1.9 times its cold stream's 1.492 (M-FS-116-a100, two rounds within
