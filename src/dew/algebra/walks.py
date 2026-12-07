@@ -102,7 +102,7 @@ def evaluator(region: terms.Region[terms.Term], leaves: Sequence, known: Mapping
         # shape broadcast.
         args = terms.args_of(term, terms.Term.shaped)
         primitive, params = (None, {}) if args is None else region.params[terms.integer(args[2])]
-        if primitive is not jax.lax.broadcast_in_dim_p:
+        if args is None or primitive is not jax.lax.broadcast_in_dim_p:
             made = value(term)
             return made, jnp.shape(made)
         source, dimensions = value(args[0]), tuple(params["broadcast_dimensions"])
