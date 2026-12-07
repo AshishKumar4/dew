@@ -23,6 +23,7 @@ from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic import gpu as mgpu
+from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 
@@ -44,6 +45,26 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
+
+
+def _stages_adds(staging, value: jax.Array) -> bool:
+    """Whether `staging` (shared memory, or None) stages `value`'s atomic adds (`CpAsync.added`): the
+    value's rows in its dtype, its columns a whole number of the staging's, each chunk a whole number of
+    the warpgroup's floats (`_added_layout`)."""
+    if staging is None or staging.ndim != 2 or staging.dtype != value.dtype:
+        return False
+    rows, width = staging.shape
+    width = min(width, value.shape[1])
+    return (rows == value.shape[0] and value.shape[1] % width == 0
+            and rows * width % mgpu_utils.WARPGROUP_SIZE == 0)
+
+
+def _added_layout(shape: tuple[int, ...]) -> plgpu_core.SomeLayout:
+    """A staged chunk's layout for its atomic adds (`CpAsync.added`): row-major over the warpgroup's threads,
+    a float a lane, so a warp's 32 lanes add 32 consecutive floats of a row, whole 32-byte sectors (each
+    lane's `red.global.add.f32` its own word at sm80, which takes no vector: 4 floats a lane would spread a
+    warp's add over 16 sectors)."""
+    return plgpu.Layout.WG_STRIDED(tuple(shape), vec_size=1)
 
 
 def _staging(block: tuple, swizzle: int | None) -> tuple:
@@ -1528,12 +1549,28 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
 
     def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0) -> None:
         # Element-wise atomic adds into global memory (`red.global`; no TMA reduction before Hopper), so
-        # every other role's and program's adds into the view stay whole, no buffer between them.
-        del smem, pending
+        # every other role's and program's adds into the view stay whole. Through `smem` where it holds
+        # the value's rows in its dtype, a chunk of its columns at a time (`stores.chunked`): each chunk
+        # staged from the accumulator's fragments and reread a row's consecutive floats a warp
+        # (`_added_layout`), each warp's add 4 whole 32-byte sectors, where the fragments' own layout, 8 rows
+        # of a warp's 4 lanes' adjacent pairs, half-fills 8 sectors a warp's add.
+        del pending
         if interpret:
             view[...] = view[...] + value
-        else:
+            return
+        staging = smem.at[0] if smem is not None and smem.ndim == 3 else smem
+        if not _stages_adds(staging, value):
             plgpu.atomic_add(view, value, optimized=False)
+            return
+        for piece, place in stores.chunked(value, view, staging):
+            chunk = staging.at[:, pl.ds(0, piece.shape[1])]
+            self.stage_output(piece, chunk)
+            # Every thread's fragment staged before any reads another's, and every read done before the
+            # next chunk overwrites the staging.
+            mosaic.synced(interpret=False)
+            plgpu.atomic_add(place, plgpu.load(chunk, layout=_added_layout(piece.shape), optimized=False),
+                             optimized=False)
+            mosaic.synced(interpret=False)
 
 
 
