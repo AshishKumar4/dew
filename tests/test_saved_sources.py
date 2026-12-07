@@ -848,6 +848,36 @@ def test_a_removed_loops_own_modules_leave_its_adapter_and_its_other_targets_sta
         _unlooped(loaded.adapt(LoRA(rank=2, modules=("early_exit_gate",)), key=0))
 
 
+def test_a_decision_adapter_over_a_looped_backbone_trains_its_factors_and_leaves_its_base_unmoved(tmp_path,
+                                                                                                 monkeypatch):
+    """A decision run training a LoRA adapter over a fresh looped backbone (an implicit loop, its θ drawn
+    fresh) holds its backbone's base weights frozen apart (`FROZEN`): a training step leaves every base weight
+    as the checkpoint holds it and moves the adapter's factors (row 15718: the backbone's base sat under
+    `params`, and the step moved it)."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    run = dataclasses.replace(decision(tmp_path, drawn=False), loop=Loop(2, implicit=True, step_norm=False),
+                              lora=LoRA(rank=2, modules=("q_proj",)), calibrate=False)
+    started = run.prepare().objective.init(jax.random.key(0))
+    state, _ = trained(run, tmp_path, "adapted")
+
+    def leaves(tree) -> dict[str, np.ndarray]:
+        return {jax.tree_util.keystr(path): np.asarray(leaf)
+                for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
+
+    assert FROZEN in started and FROZEN in state.variables, (started.keys(), state.variables.keys())
+    base, held = leaves(started[FROZEN]), leaves(state.variables[FROZEN])
+    assert base and set(held) == set(base), sorted(set(held) ^ set(base))[:8]
+    assert not [name for name in leaves(state.variables["params"])
+                if "backbone" in name and "lora_" not in name and "loop_theta" not in name]
+    for name, leaf in base.items():
+        np.testing.assert_array_equal(held[name], leaf, err_msg=name)
+    factors = {name: leaf for name, leaf in leaves(state.variables["params"]).items() if "lora_B" in name}
+    first = leaves(started["params"])
+    assert factors and all(np.any(leaf != first[name]) for name, leaf in factors.items()), sorted(factors)
+
+
 def test_a_decision_run_whose_backbone_loops_starts_the_next_with_or_without_its_loop_and_refuses_its_export(
         tmp_path, monkeypatch):
     """A decision run whose backbone runs a loop no family's layout holds (an implicit loop over its whole
