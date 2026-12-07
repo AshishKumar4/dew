@@ -50,7 +50,7 @@ def _jitted():
 def _quotient(numerators: np.ndarray, total) -> np.ndarray:
     """`row_quotient` of float32 `numerators` by one `total` on XLA's CPU, in chunks of one shape."""
     found = []
-    with jax.enable_x64(True):
+    with jax.enable_x64(new_val=True):
         for start in range(0, len(numerators), CHUNK):
             chunk = numerators[start:start + CHUNK].astype(F32)
             padded = np.zeros(CHUNK, F32)
@@ -97,7 +97,7 @@ def test_the_exact_fma_rounds_once():
     z = np.where(rng.random(count) < 0.5, -near, rng.uniform(-1, 1, count) * near).astype(F32)
     expected = np.asarray([_fraction_fma(*triple) for triple in zip(x, y, z, strict=True)], F32)
     kept = (np.abs(expected) >= np.finfo(F32).tiny) | (expected == 0)
-    with jax.enable_x64(True):
+    with jax.enable_x64(new_val=True):
         found = np.asarray(jax.jit(exact_fma)(*map(jnp.asarray, (x[kept], y[kept], z[kept]))))
     assert np.array_equal(found.view(np.uint32), expected[kept].view(np.uint32))
 
@@ -106,7 +106,7 @@ def test_a_row_quotient_lands_a_subnormal_quotient_of_normal_operands_on_a_flush
     """Normal operands whose quotient is subnormal (2^-120 by 2^10 is 2^-130), on XLA's CPU, whose float32
     division flushes it to zero: the row quotient's bits are IEEE division's (row 15814)."""
     numerators = np.asarray([2.0 ** -120, -(2.0 ** -120), 2.0 ** -126, 3.0 * 2.0 ** -125, 2.0 ** -100], F32)
-    with jax.enable_x64(True):
+    with jax.enable_x64(new_val=True):
         flushed = np.asarray(jax.jit(lambda a: a / jnp.float32(2.0 ** 10))(jnp.asarray(numerators)))
     assert flushed[0] == 0, "XLA's CPU division no longer flushes: this witness no longer bites"
     assert _differing(numerators, 2.0 ** 10) == []
@@ -167,7 +167,7 @@ def test_a_row_quotient_takes_its_callers_reciprocal_once_a_row():
         return RECIPROCAL(total)
 
     numerators = np.asarray([[3.0, 5.0, 2.0 ** -140]], F32)
-    with jax.enable_x64(True):
+    with jax.enable_x64(new_val=True):
         found = np.asarray(row_quotient(jnp.asarray(numerators), jnp.asarray([[3.0]], jnp.float32),
                                         fma=exact_fma, reciprocal=reciprocal))
     assert seen == [(1, 1)], seen
