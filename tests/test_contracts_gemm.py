@@ -1118,6 +1118,42 @@ def test_a_portable_grouped_projection_holds_every_order(edge):
                     truth_fn=masked_grouped_product, plain_fn=masked_grouped_product)
 
 
+def test_a_portable_grouped_projections_tangent_takes_its_primals_promotion():
+    """`xla_products.portable_projection` of weak float32 rows (a Python number's array) beside a bf16 bank:
+    its primal computes in bf16 (flax's promotion of the operands themselves), and its tangent, its bound
+    meaning's derivative, is of that dtype, where a meaning promoting the dtypes alone made it float32,
+    which JAX refuses of a custom derivative."""
+    from dew.nn.kernels import xla_products
+
+    rows = jnp.full((4, 8), 1.0)
+    bank = jnp.ones((2, 8, 3), jnp.bfloat16)
+    value, tangent = jax.jvp(
+        lambda rows: xla_products.portable_projection(rows, bank, jnp.asarray([2, 2]), None, None),
+        (rows,), (jnp.full((4, 8), 0.5),))
+    assert value.dtype == tangent.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(np.asarray(tangent, np.float32), np.full((4, 3), 4.0, np.float32))
+
+
+def test_a_portable_grouped_projections_lone_direction_keeps_its_bf16_rounding():
+    """`xla_products.portable_projection` differentiated in its rows alone (its bank frozen), compiled, the
+    rows bf16 casts of float32 ones and the direction `1 + 2^-9`, which bf16 rounds to 1, summed into a
+    float32 output: its tangent the bf16 direction's product, 1 a row, the direction's rounding held
+    through the derivative's widening (its lone live tangent through the rule's barrier), where XLA's
+    excess-precision simplification may drop the round trip and read `1 + 2^-9`."""
+    from dew.nn.kernels import xla_products
+
+    bank = jnp.zeros((1, 8, 2), jnp.bfloat16).at[0, 0, 0].set(1.0)
+
+    @jax.jit
+    def tangent(rows, direction):
+        return jax.jvp(lambda rows: xla_products.portable_projection(
+            rows.astype(jnp.bfloat16), bank, jnp.asarray([4]), None, None, jnp.float32), (rows,), (direction,))[1]
+
+    found = tangent(jnp.ones((4, 8), jnp.float32), jnp.full((4, 8), 1.0 + 2.0 ** -9, jnp.float32))
+    assert found.dtype == jnp.float32
+    np.testing.assert_array_equal(np.asarray(found)[:, 0], np.ones(4, np.float32))
+
+
 @pytest.mark.parametrize("edge", EDGES)
 def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order(edge):
     """A custom VJP within a hook a mainloop runs on transposed tiles (`layout.transposed`, its pullback held

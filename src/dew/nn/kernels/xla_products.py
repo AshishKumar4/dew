@@ -11,13 +11,13 @@ from collections.abc import Callable
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax.linen.dtypes import promote_dtype
+from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.custom_derivatives import SymbolicZero
 
 from ... import _facts
 from ..derivative_kinds import KernelGlue, Protected
-from ..derivatives import Realization, Statement, bind, contracted, declared_tangent, with_tangents_formed_at
+from ..derivatives import Realization, Statement, bind, contracted, declared_tangent
 from ..precision import accumulated, at_least_fp32, ragged, rounded_operand, scaled_partial, stated_algorithm
 from . import generation, targets
 from .templates.product import SCALE_DEPTH
@@ -426,8 +426,10 @@ def _portable_projection_meaning(x: jax.Array, kernel: jax.Array, group_sizes: j
     kernel gradient its master's; its second the product of the two directions, a bilinear form's, which
     a typed replay of a program it is part of differentiates wide (row 15781). The rounding to the output
     is held (`optimization_barrier`): XLA's excess-precision simplification (`SimplifyFPConversions`) would
-    drop a round trip through bf16 a fusion forms."""
-    compute = jnp.dtype(dtype) if dtype is not None else jnp.result_type(x.dtype, kernel.dtype)
+    drop a round trip through bf16 a fusion forms. Its compute dtype is the primal's, flax's promotion of
+    the operands themselves (`canonicalize_dtype`: a weak float32 row beside a bf16 bank computes in bf16),
+    so its tangent is of its primal's dtype."""
+    compute = jnp.dtype(canonicalize_dtype(x, kernel, dtype=dtype))
     output = compute if out_dtype is None else jnp.dtype(out_dtype)
     work = at_least_fp32(jnp.result_type(output, x.dtype, kernel.dtype))
     inputs = jnp.asarray(rounded_operand(x.astype(work), compute))
@@ -437,11 +439,18 @@ def _portable_projection_meaning(x: jax.Array, kernel: jax.Array, group_sizes: j
 
 
 def _projection_formed(*tangents) -> tuple:
-    """The projection's tangents (`x`'s, the kernel's, the group sizes') as its derivative takes them: through
-    one barrier (`with_tangents_formed_at`, the kernel the parameter), so each keeps its dtype, an
-    activation's bf16 cotangent fused into no wider expression, and the transpose returns `x`'s cotangent
-    only with the kernel's gradient formed."""
-    return with_tangents_formed_at(tangents, (1,))
+    """The projection's tangents (`x`'s, the kernel's, the group sizes') as its derivative takes them: every
+    live floating one (a lone one too; a symbolic zero stays symbolic) through one barrier, so each keeps
+    its dtype before the derivative widens it, an activation's bf16 direction or cotangent fused into no
+    wider expression (XLA's excess-precision simplification, `SimplifyFPConversions`, drops a round trip
+    through bf16 a fusion forms), and, both live, the transpose returns `x`'s cotangent only with the
+    kernel's gradient formed."""
+    live = [index for index, tangent in enumerate(tangents)
+            if not isinstance(tangent, SymbolicZero) and jnp.issubdtype(tangent.dtype, jnp.inexact)]
+    if not live:
+        return tangents
+    held = dict(zip(live, jax.lax.optimization_barrier(tuple(tangents[index] for index in live)), strict=True))
+    return tuple(held.get(index, tangent) for index, tangent in enumerate(tangents))
 
 
 portable_projection = bind(
