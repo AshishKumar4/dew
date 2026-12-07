@@ -296,6 +296,63 @@ def test_a_walk_past_a_fit_finds_a_coarser_split_its_miss_forecast_short():
     assert compiled == [1, 4, 2]
 
 
+def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_them():
+    """A forward over eight rows naming a matrix product's output in each of a scan's four steps; a tanh
+    inside a jitted body two calls run, and named again on one call's result outside it; and a value of
+    another layout under a name a row value also carries: the jump's keep reads the scan's named value as
+    its four steps' bytes at a device's half of the rows, the product's multiply-adds as its making, the
+    tanh once a call (twice), its result named outside it no second value, and the name of mixed layouts
+    not at all, as a policy saving it would save the unpriced value too (row 15751 and its review)."""
+    from jax import ad_checkpoint
+
+    from dew.training.keeping import named_saves
+
+    def layer(hidden, weight):
+        return ad_checkpoint.checkpoint_name(hidden @ weight, "hidden"), None
+
+    inner = jax.jit(lambda x: ad_checkpoint.checkpoint_name(jnp.tanh(x), "squashed"))
+
+    def forward(rows, weights):
+        hidden, _ = jax.lax.scan(layer, rows, weights)
+        first = ad_checkpoint.checkpoint_name(inner(hidden), "squashed")
+        mixed = ad_checkpoint.checkpoint_name(hidden * 2, "mixed").sum() + ad_checkpoint.checkpoint_name(
+            weights[0], "mixed").sum()
+        return first.sum() + inner(hidden * 3).sum() + mixed
+
+    jaxpr = jax.make_jaxpr(forward)(jnp.ones((8, 16), jnp.float32), jnp.ones((4, 16, 16), jnp.float32)).jaxpr
+    found = named_saves(jaxpr, 8, 0.5)
+    assert found == {"hidden": (4 * 8 * 16 * 4 // 2, 4 * 2 * 8 * 16 * 16),
+                     "squashed": (2 * 8 * 16 * 4 // 2, 2 * 8 * 16)}, found
+
+
+def test_a_resumed_kept_save_list_restores_itself_and_climbs_from_its_base():
+    """A decoder at the save list a jump kept beside its rung (`minimal` and the attention output) as a
+    checkpoint records it: a fresh decoder restored from that record compiles that save list, not the bare
+    rung; one that does not fit climbs from its base, which holds less; and a record naming a residual this
+    Dew does not know, or recomputing by name beside its saves, leaves the decoder as it is (row 15751's
+    review: the record named no rung and the run resumed at none)."""
+    from dew.nn.backbones import decoder_recompute
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.residuals import Residual
+
+    base = REMAT_POLICIES["minimal"]
+    kept = RematPolicy(save=(*base.save, Residual.ATTENTION_OUTPUT), offload=base.offload)
+    decoder = lm(width=16).objective.model.clone(remat=None)
+    resumed = decoder_recompute.restored(decoder, remat_record(kept))
+    assert resumed.remat == kept, resumed.remat
+    # Its base or, where this decoder marks nothing that tells them apart (`more`), the rung above it.
+    climbed = decoder_recompute.more(resumed)
+    assert climbed is not None and climbed.remat != kept
+    assert DECODER_REMAT.index(climbed.remat) >= DECODER_REMAT.index(base), climbed.remat
+    record = remat_record(kept)
+    assert isinstance(record, dict)
+    saves = record["save"]
+    assert isinstance(saves, list)
+    for unknown in ({**record, "save": [*saves, "a_later_residual"]},
+                    {**record, "recompute": [str(Residual.DELTA_MEMORY)]}):
+        assert decoder_recompute.restored(decoder, unknown).remat is None, unknown
+
+
 def test_a_batch_that_does_not_fit_whole_is_split_before_anything_is_recomputed(monkeypatch):
     """With room for the step at two microbatches and not at one, the plan
     reads the batch in microbatches under no recomputation, and the run
