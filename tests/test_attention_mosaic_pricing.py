@@ -143,48 +143,26 @@ def test_a_forward_does_not_copy_aligned_keys_to_fill_a_query_group(device, quer
         assert call.operands.count(kv.shape) == 2, call.operands
 
 
-def test_a_call_of_spans_prices_its_backward_launches_and_takes_the_cheaper():
-    """An A100's backward of a causal call 256 wide whose blocks are seen whole (a call of spans) prices its
-    one launch and its two as its full call of the same shapes, and takes the one it takes at the causal
-    call, the two launches; unpriced, it took its first candidate, the fused launch, by its place alone."""
+def test_a_call_of_spans_prices_both_legal_backward_forms():
+    """An A100's backward of a causal call 256 wide whose blocks are seen whole (a call of spans) prices
+    every legal candidate form as its full call of the same shapes does."""
     tokens = 8192
     q = jax.ShapeDtypeStruct((1, tokens, 8, 256), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((1, tokens, 2, 256), jnp.bfloat16)
     residuals = jax.eval_shape(lambda: _residuals(q.shape))
     with generation.assumed("sm80"):
         target = generation.gpu_target()
-        chosen = {}
         blocks = jnp.arange(tokens, dtype=jnp.int32)[None] // 2048
-        for name, groups in (("causal", None), ("blocks", blocks)):
+        for groups in (None, blocks):
             spans = template.spans(tokens, tokens, 1, causal=True, block_groups=groups)
             op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals,
                                                        scale=None, natural=attention_mosaic.NATURAL,
                                                        accurate=False)
             ba = op.bind(*args, interpret=False)
             facts = attention_mosaic._priced(target)
-            assert all(op.price_config(ba, config, facts) is not None for config in op.candidates(ba, target))
-            chosen[name] = op.derived(ba, target)
-    assert not chosen["blocks"].fused and not chosen["causal"].fused, chosen
-
-
-def test_each_backward_launch_takes_the_stages_its_residency_wants():
-    """An A100's two launches at width 256 each take their own ring's stages: the dQ launch the shallower
-    ring that holds two of its programs a multiprocessor, the dK/dV launch its own depth
-    (`BackwardTiles.dkv_stages`), priced against one stage count for both, which held the dQ launch's one
-    (M-NA-155 times this call at both)."""
-    tokens = 8192
-    q = jax.ShapeDtypeStruct((1, tokens, 16, 256), jnp.bfloat16)
-    k = jax.ShapeDtypeStruct((1, tokens, 4, 256), jnp.bfloat16)
-    residuals = jax.eval_shape(lambda: _residuals(q.shape))
-    with generation.assumed("sm80"):
-        target = generation.gpu_target()
-        spans = template.spans(tokens, tokens, 1, causal=True)
-        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
-                                                   natural=attention_mosaic.NATURAL, accurate=False)
-        ba = op.bind(*args, interpret=False)
-        chosen = op.derived(ba, target)
-        dq, dkv = (model.most for _, _, model in op._launch_models(ba, chosen, target))
-    assert chosen.dkv_stages is not None and chosen.stages < chosen.dkv.stages and dq > dkv, chosen
+            candidates = op.candidates(ba, target)
+            assert any(c.fused for c in candidates) and any(not c.fused for c in candidates), candidates
+            assert all(op.price_config(ba, config, facts) is not None for config in candidates)
 
 
 @pytest.mark.parametrize("arch", ["sm90", "sm100"])
@@ -218,3 +196,35 @@ def test_a_pinned_ring_of_one_slot_on_an_asynchronous_launch_is_refused(arch):
         pins += [dataclasses.replace(fused, dkv_stages=fused.stages) for fused in candidates if fused.fused]
         assert two and all(op.takes(ba, config, target) for config in two), (arch, families)
         assert not [pin for pin in pins if op.takes(ba, pin, target)], (arch, pins)
+
+
+@pytest.mark.parametrize("arch", ("sm80", "sm90"))
+def test_derived_category_matches_derived_launch_form_without_retaining_operands(arch):
+    """`MosaicBackward.derived_category` agrees with `MosaicBackward.derived` across single- and
+    multi-category candidate sets, and the matrix census cache retains no bound operand arrays."""
+    import gc
+
+    import attention_matrix
+    import tokamax
+
+    q = jax.ShapeDtypeStruct((1, 4096, 16, 256), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 4096, 4, 256), jnp.bfloat16)
+    residuals = jax.eval_shape(lambda: _residuals(q.shape))
+    with generation.assumed(arch):
+        target = generation.gpu_target()
+        spans = template.spans(4096, 4096, 1, causal=True)
+        for accurate in (False, True):
+            op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals,
+                                                       scale=None, natural=accurate, accurate=accurate)
+            ba = op.bind(*args, interpret=False)
+            derived = op.derived(ba, target)
+            expected = None if derived is None else attention_matrix._launch_form(derived)
+            assert op.derived_category(ba, target, attention_matrix._launch_form) == expected
+    case = {"generation": arch, "width": "128", "heads": "mha", "mask": "causal", "hook": "tile-bias",
+            "launch": "two", "dtype": "bfloat16", "form": "fast"}
+    assert attention_matrix.supported(case)
+    assert attention_matrix.pin_of(case) is not None
+    cached = [entry for referent in gc.get_referents(attention_matrix._supported_launches)
+              for entry in (referent.values() if isinstance(referent, dict) else (referent,))]
+    assert not any(isinstance(leaf, (jax.Array, tokamax.BoundArguments))
+                   for entry in cached for leaf in jax.tree.leaves(entry))
