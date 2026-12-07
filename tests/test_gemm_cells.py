@@ -75,17 +75,40 @@ def test_a_scoreboards_products_run_the_template_where_at_parity_and_its_kind_el
     """A dense kind runs the template whole only where every product any receipt timed of it is at parity in
     time and temporaries and its step holds no more (kernel-templates.md §1); a kind
     with a product lagging keeps XLA's dot, its products at parity the template's over their timed rows,
-    its lagging ones and every product it did not time XLA's (`grouped_cells.Scoreboard`)."""
+    its lagging ones and every product it did not time XLA's (`grouped_cells.Scoreboard`); a held kind
+    (`grouped_cells.HELD_KINDS`) its scoreboard's route whatever lags."""
     untimed = (3 * 1024 + 64, 8 * 1024 + 64)
     for made, projections in board.times.items():
-        lags = any(timing.winner == "xla" for timing in grouped_cells.timings()
-                   if (timing.generation, timing.made) == (board.generation, made))
+        held = (board.generation, made) in grouped_cells.HELD_KINDS
+        lags = not held and any(timing.winner == "xla" for timing in grouped_cells.timings()
+                                if (timing.generation, timing.made) == (board.generation, made))
         kind = "xla" if lags else board.winner(made)
         assert _route(_dense_case(board.generation, made, untimed, board.rows)) == kind, made
         for name in projections:
             route = _route(_dense_case(board.generation, made, grouped_cells.PROJECTIONS[name], board.rows))
-            expected = "mosaic" if kind == "mosaic" or board.at_parity(made, name) else "xla"
+            expected = "mosaic" if board.at_parity(made, name) else "xla"
             assert route == expected, (made, name)
+
+
+def test_a_gh200s_4b_input_gradients_run_cublas_where_the_template_ran_behind_it():
+    """Qwen3.5-4B's input gradients on a GH200 at 12,288 tokens, which GEMM-15736-gh200-walked timed the
+    template 1.046-1.100x behind nvjet cuBLAS at (`grouped_cells.FOUR_B_GH200`): each runs XLA's dot, its
+    receipt's own cell, its matrix over its 12,288 rows, the query's forward among them. The input gradients'
+    kind is held (`HELD_KINDS`, row 15799), so the same products at rows no receipt timed keep the template,
+    the forward's kind XLA's as before; the up's at 24,576 tokens, where M-EM-36 timed the template ahead
+    (0.943x, `FOUR_B_CELLS`), still the template's."""
+    gradient, forward = grouped_cells.Made.INPUT_GRADIENT, grouped_cells.Made.FORWARD
+    for made, matrix in ((gradient, (2560, 9216)), (gradient, (9216, 2560)), (gradient, (2560, 8192)),
+                         (gradient, (2560, 4096)), (gradient, (4096, 2560)), (gradient, (2560, 10240)),
+                         (forward, (2560, 10240))):
+        timed = _dense_case("sm90", made, matrix, 12288)
+        assert (timed.kind.matrix, timed.kind.span) == (matrix, (12288, 12288)), (made, matrix)
+        assert _route(timed) == "xla", (made, matrix)
+        untimed = _dense_case("sm90", made, matrix, 6144)
+        kind = "mosaic" if made is gradient else "xla"
+        assert untimed.kind.matrix is None and _route(untimed) == kind, (made, matrix)
+    at_parity = _dense_case("sm90", gradient, (2560, 9216), 24576)
+    assert at_parity.kind.span == (24576, 24576) and _route(at_parity) == "mosaic"
 
 
 RECEIPTS = {f"{matrix[0]}x{matrix[1]} at {timed.fewest}": (timed, matrix)
