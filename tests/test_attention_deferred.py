@@ -49,13 +49,13 @@ def _grids(fn, *args) -> list[tuple]:
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "full"])
 @pytest.mark.parametrize("width", [64, 128])
 @pytest.mark.parametrize("tokens, persistent, multiprocessors, turns", [
-    (128, False, 132, None), (128, None, 1, None), (200, None, 3, None), (128, False, 132, False)],
-                         ids=["128-per-tile", "128-persistent", "200-persistent", "128-per-tile-unpaired"])
+    (128, False, 132, None), (128, None, 1, None), (200, None, 3, None), (128, False, 132, True)],
+                         ids=["128-per-tile", "128-persistent", "200-persistent", "128-per-tile-paired"])
 def test_a_deferring_forward_is_on_par_interpreted(tokens, persistent, multiprocessors, turns, width, causal):
     """The H100 forward pinned to defer its weighted values (`Tiles.ahead`), a program a query tile where its
     pin says so, else persistent: one program walking both heads' tiles in turn, or three walking four (the
-    first the longest and the shortest); its turns in pairs by default (`_PingPong`: a causal call's first
-    consumer passes the step past its reach, a turn all the same), or none where pinned (`Tiles.turns`),
+    first the longest and the shortest); unpaired by default or taking turns in pairs where pinned
+    (`Tiles.turns`: a causal call's first consumer passes the step past its reach, a turn all the same),
     under the interpreter: its output on par with the reference's (check 1), its persistent launches one
     program a multiprocessor, as many as its tiles at most."""
     spans = template.spans(tokens, tokens, ROWS, causal=causal)
@@ -102,15 +102,17 @@ def test_a_packed_forwards_tile_walking_no_key_is_zero_interpreted():
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("width, persistent, turns", [(64, None, None), (128, None, None), (128, False, None),
-                                                      (128, None, False)],
-                         ids=["64", "128", "128-per-tile", "128-unpaired"])
-def test_a_deferring_forward_compiles_unserialized_and_unspilled_on_an_h100(width, persistent, turns):
-    """Qwen3-8B's 32 heads over 8, 8,192 causal tokens, an H100's forward deferring its weighted values at 64
-    x 128 on two consumers, launched persistent by default or a program a query tile, its turns in pairs by
-    default or none where pinned: every launch compiled by ptxas spilling nothing and certified, its warpgroup
-    MMAs not serialized (`mosaic_failures`), where issuing the next logits ahead serialized them at width 128
-    (C7514) and spilled at 64 (C7511)."""
+@pytest.mark.parametrize("width, block_k, stages, persistent, turns", [
+    (64, 128, 3, None, None), (128, 128, 3, None, None), (128, 128, 3, False, None),
+    (128, 128, 3, None, True), (256, 64, 2, None, None)],
+                         ids=["64", "128", "128-per-tile", "128-paired", "256-s2"])
+def test_a_deferring_forward_compiles_unserialized_and_unspilled_on_an_h100(
+        width, block_k, stages, persistent, turns):
+    """An H100's forward deferring its weighted values on two consumers (64 x 128 on 3 stages at widths 64
+    and 128, and 64 x 64 on 2 stages at width 256), launched persistent by default or a program a query tile,
+    unpaired by default or with paired turns where pinned: every launch compiled by ptxas spilling nothing
+    and certified, its warpgroup MMAs not serialized (`mosaic_failures`), where issuing the next logits ahead
+    serialized them at width 128 (C7514) and spilled at 64 (C7511)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
@@ -122,12 +124,52 @@ def test_a_deferring_forward_compiles_unserialized_and_unspilled_on_an_h100(widt
         op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None,
                                                   natural=attention_mosaic.NATURAL)
         ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        config = op.completed(ba, attention_mosaic.Tiles(64, 128, 3, 2, family=WGMMA, ahead=True,
+        config = op.completed(ba, attention_mosaic.Tiles(64, block_k, stages, 2, family=WGMMA, ahead=True,
                                                          persistent=persistent, turns=turns))
         case = KernelCase("deferring forward", lambda: op.lowering(ba, config))
         found = compile_mosaic_kernels([case], "sm90")
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
+
+
+@COMPILES_ON_CPU
+def test_a_wide_h100_forward_derives_deferred_without_turns():
+    """An H100's 256-wide causal inference forward derives two ring stages with deferred weighted values
+    (`Tiles.ahead is True`) and unpaired consumers (`pairs_turns` false by default, true only when pinned),
+    while a two-stage borrowed-key (`in_key=True`) call leaves `ahead` unset and still refuses a forced
+    `ahead=True` pin."""
+    from dew.nn.kernels.templates import attention_mosaic_forward as fwd
+
+    tokens, heads, kv_heads, width = 8192, 16, 4, 256
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    with generation.assumed("sm90"):
+        query = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16)
+        key = jax.ShapeDtypeStruct((1, tokens, kv_heads, width), jnp.bfloat16)
+        op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL)
+        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+        target = generation.gpu_target("sm90")
+        config = op.derived(ba, target)
+        assert isinstance(config, attention_mosaic.Tiles), config
+        assert config.ahead is True, config
+        family = attention_mosaic.bundle_of(config, query.dtype, target=target)
+        assert fwd.ring_stages(family, config, tokens) == 2, config
+        assert not fwd.pairs_turns(family, config), config
+        assert fwd.pairs_turns(family, dataclasses.replace(config, turns=True)), config
+
+        borrowed_op, borrowed_args = attention_mosaic._forward_call(
+            query, key, key, spans, None, scale=None, natural=attention_mosaic.NATURAL, in_key=True)
+        borrowed_ba = borrowed_op.bind(*borrowed_args, residuals=template.Kept.NONE, interpret=False)
+        pin = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA)
+        completed = borrowed_op.completed(borrowed_ba, pin)
+        assert isinstance(completed, attention_mosaic.Tiles) and completed.ahead is None, completed
+        assert borrowed_op.legal(borrowed_ba, completed, target), completed
+        borrowed_derived = borrowed_op.derived(borrowed_ba, target)
+        assert isinstance(borrowed_derived, attention_mosaic.Tiles), borrowed_derived
+        assert borrowed_derived.ahead is None, borrowed_derived
+        forced = borrowed_op.completed(borrowed_ba, dataclasses.replace(pin, ahead=True))
+        assert isinstance(forced, attention_mosaic.Tiles), forced
+        assert not borrowed_op.legal(borrowed_ba, forced, target), forced
 
 
 @COMPILES_ON_CPU
