@@ -12,13 +12,13 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import generation, launches, targets, tuning
 from dew.nn.kernels.templates import (
     across,
     attention_algebra as algebra,
     mosaic,
+    mosaic_sm80,
     outputs,
     resources,
     stacked,
@@ -73,13 +73,15 @@ class FusedStaging:
     buffers: int
     streamed: int
     typed: bool
-    allocations: tuple[list, dict, list]
+    allocations: tuple[list, dict | mosaic_sm80.Pipeline, list]
     shared: bool
     """Whether its consumers share dQ by its columns (`dq_shared`'s admission of the call), which its
     allocations' layout holds and its launch's refs, steps and walk follow."""
     dq_chunk: int
     """Column strip width computed and added per dQ strip (`dq_strip_width`); equals `width` when
     unstripped."""
+    fused_across: bool = False
+    """Whether paired consumers sum and add dQ through one shared tiled staging (`CpAsync.added_across`)."""
 
 
 def dq_summed(family: mosaic.Family, consumers: int) -> bool:
@@ -178,9 +180,19 @@ def _coalesced_widths(block_q: int, block_k: int, dq_chunk: int) -> tuple[int | 
     return tuple(candidates)
 
 
+def _uses_added_across(family: mosaic.Family, consumers: int, block_q: int,
+                       add_width: int | None) -> bool:
+    """Whether a paired element-wise fused launch sums and adds dQ through one shared `(8, 8)`-tiled
+    staging (`CpAsync.added_across`) instead of `across.summing` plus single-consumer `CpAsync.added`."""
+    return (dq_summed(family, consumers) and add_width is not None
+            and isinstance(family, mosaic_sm80.CpAsync)
+            and block_q % consumers == 0 and (block_q // consumers) % 16 == 0 and add_width % 8 == 0)
+
+
 def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
                   head: int | None, reduced: int, grouped: bool, rounded: bool, anchored: bool = True,
-                  target: targets.GpuTarget | None = None, keys: int | None = None) -> FusedStaging:
+                  target: targets.GpuTarget | None = None, keys: int | None = None,
+                  interpret: bool = False) -> FusedStaging:
     """Resolve the fused launch's staging plan once against `target`'s `shared_limit` (defaulting to
     `generation.gpu_target()`): double-buffered chunked dQ add stage (full chunk width, else half width at
     unchanged shared memory via `double_stage_width`) when all active streamed statistics still fit, else
@@ -193,7 +205,7 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
     limit = (generation.gpu_target() if target is None else target).shared_limit
     reduces = fused_reduces(family, reduced)
 
-    def fits(allocs: tuple[list, dict, list]) -> bool:
+    def fits(allocs: tuple[list, dict | mosaic_sm80.Pipeline, list]) -> bool:
         return limit is None or resources.shared_bytes(
             family, launch_scope(family, allocs, reduced, reduces=reduces)) <= limit
     active = streamed_statistics_order(anchored=anchored) if family.copies_vectors else ()
@@ -206,7 +218,7 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
     can_double = held and stage_width < added and max(config.block_q, config.block_k) == config.block_q
     buffers, chosen_width = 1, stage_width
     add_width: int | None = None
-    allocs: tuple[list, dict, list] | None = None
+    allocs: tuple[list, dict | mosaic_sm80.Pipeline, list] | None = None
     streamed = 0
     if can_double:
         half = double_stage_width(stage_width, added)
@@ -226,29 +238,33 @@ def fused_staging(family: mosaic.Family, config: BackwardTiles, width: int, dtyp
         for candidate_add in _coalesced_widths(config.block_q, config.block_k, dq_chunk):
             trial = _fused_allocations(family, config, width, dtype, base_stages, shared=shared, streamed=0,
                                        typed=False, grouped=grouped, anchored=anchored, buffers=1,
-                                       stage_width=stage_width, add_width=candidate_add, dq_chunk=dq_chunk)
+                                       stage_width=stage_width, add_width=candidate_add, dq_chunk=dq_chunk,
+                                       interpret=interpret)
             add_width = candidate_add
             if fits(trial):
                 break
         allocs = _fused_allocations(family, config, width, dtype, stages, shared=shared, streamed=0,
                                     typed=False, grouped=grouped, anchored=anchored, buffers=1,
-                                    stage_width=stage_width, add_width=add_width, dq_chunk=dq_chunk)
+                                    stage_width=stage_width, add_width=add_width, dq_chunk=dq_chunk,
+                                    interpret=interpret)
     if allocs is None:
         streamed, allocs = _fit_streamed(
             family, limit, reduced, len(active),
             lambda count: _fused_allocations(family, config, width, dtype, stages, shared=shared,
                                              streamed=count, typed=False, grouped=grouped, anchored=anchored,
-                                             buffers=1, stage_width=stage_width, dq_chunk=dq_chunk))
+                                             buffers=1, stage_width=stage_width, dq_chunk=dq_chunk,
+                                             interpret=interpret))
     typed = False
     if not grouped and rounded:
         typed_allocs = _fused_allocations(family, config, width, dtype, stages, shared=shared,
                                           streamed=streamed, typed=True, grouped=grouped, anchored=anchored,
                                           buffers=buffers, stage_width=chosen_width, add_width=add_width,
-                                          dq_chunk=dq_chunk)
+                                          dq_chunk=dq_chunk, interpret=interpret)
         if fits(typed_allocs):
             typed, allocs = True, typed_allocs
+    fused_across = _uses_added_across(family, config.consumers, config.block_q, add_width)
     return FusedStaging(buffers=buffers, streamed=streamed, typed=typed, allocations=allocs, shared=shared,
-                        dq_chunk=dq_chunk)
+                        dq_chunk=dq_chunk, fused_across=fused_across)
 
 
 def streamed_statistics(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
@@ -300,19 +316,11 @@ def walked_sums(walk: _Backward, streams, views, reach: tuple, streamed: tuple, 
     return dk, dv
 
 
-def _add_staging(family: mosaic.Family, shape: tuple[int, ...]):
-    """An fp32 staging block for element-wise global atomic adds (`CpAsync.added`): 8 x 8 fp32 tiles on
-    register-operand GPU families so fragment stores and 4 x 8 warp rereads each pass shared memory's banks
-    once, falling back to `staged_memory` elsewhere."""
-    if family.operands_in_registers and shape[-2] % 16 == 0 and shape[-1] % 8 == 0:
-        return plgpu.SMEM(shape, jnp.float32, transforms=swizzling.swizzle_transforms(jnp.float32, 32)[:1])
-    return family.staged_memory(shape, jnp.float32)
-
-
 def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int, dtype, stages: int, *,
-                       shared: bool, stage_width: int, streamed: int = 0, typed: bool = False,
-                       grouped: bool = False, anchored: bool = True, buffers: int = 1,
-                       add_width: int | None = None, dq_chunk: int | None = None) -> tuple[list, dict, list]:
+                       shared: bool, stage_width: int, dq_chunk: int, streamed: int = 0,
+                       typed: bool = False, grouped: bool = False, anchored: bool = True, buffers: int = 1,
+                       add_width: int | None = None, interpret: bool = False
+                       ) -> tuple[list, dict | mosaic_sm80.Pipeline, list]:
     """The fused launch's allocations as `Family.scoped` takes them, in `_fused_launch`'s order: its
     consumers' resident keys and values; a tile's weights and score cotangents staged for the transposed
     products' left operands and dQ's (fp16's two parts each, `_sixteen_step`); dK's and dV's output stage
@@ -333,6 +341,7 @@ def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int,
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     held = family.adds_through_shared
     summed = dq_summed(family, consumers)
+    fused_across = _uses_added_across(family, consumers, block_q, add_width)
     # Double-buffer held chunked fp32 add stages (`stores.staged_columns`, or half-width via
     # `double_stage_width`) when `fused_staging` budgets `buffers == 2`, so `RingFamily.added` overlaps
     # consecutive chunks' TMA reduces via `stores.buffer_waits` without `wait_smem_to_gmem(0)` stalls
@@ -342,8 +351,8 @@ def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int,
     if held:
         staging = [family.staged_memory((consumers, buffers, rows, stage_width) if buffers > 1
                                         else (consumers, rows, stage_width), jnp.float32)]
-    elif add_width is not None:
-        staging = [_add_staging(family, (add_consumers, block_q, add_width))]
+    elif add_width is not None and not fused_across:
+        staging = [family.added_staging((add_consumers, block_q, add_width))]
     else:
         staging = []
     kv_swizzles = transposed_swizzles(config, "keys", "values")
@@ -365,13 +374,19 @@ def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int,
                   family.staged_memory((block_q, consumers * block_k), dtype, stated_swizzle)]
         swizzles = ({"queries": stated_swizzle}
                     if stated_swizzle is not None and not family.operands_in_registers else None)
+    if fused_across and isinstance(family, mosaic_sm80.CpAsync) and add_width is not None:
+        sum_allocs = tuple(family.added_across_allocations((block_q, add_width), consumers,
+                                                           interpret).values())
+    elif summed:
+        sum_allocs = tuple(across.summing((block_q, dq_chunk), consumers).values())
+    else:
+        sum_allocs = ()
     scoped = [family.staged_memory((*keys[0], width), dtype, keys[1]),
               family.staged_memory((consumers, block_k, width), dtype, kv_swizzles.get("values")),
               *staged,
               *staging,
               family.load_barriers(consumers), family.load_barriers(consumers),
-              *(across.summing((block_q, width if dq_chunk is None else dq_chunk), consumers).values()
-                if summed else ()),
+              *sum_allocs,
               *(family.exchange(consumers) if shared else ())]
     blocks = {"queries": ((block_q, width), dtype), "douts": ((block_q, width), dtype),
               **{name: ((block_q,), STATISTICS[name])
@@ -381,9 +396,10 @@ def _fused_allocations(family: mosaic.Family, config: BackwardTiles, width: int,
     elif held:
         after = []
     elif grouped:
-        reuse_dq = add_width is not None and add_consumers == consumers and block_q == block_k
+        reuse_dq = (add_width is not None and not fused_across
+                    and add_consumers == consumers and block_q == block_k)
         after = ([] if add_width is None or reuse_dq
-                 else [_add_staging(family, (consumers, block_k, add_width))])
+                 else [family.added_staging((consumers, block_k, add_width))])
     else:
         after = [family.staged_memory((consumers, block_k, width), jnp.float32)]
     # Every stream a step reads joined under one barrier pair (`rings.joined`, CUTLASS's PipelineTmaAsync):
@@ -576,22 +592,20 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     family = program.family
     summed = dq_summed(family, consumers)
     block_q, block_k = program.tiles.block_q, program.tiles.block_k
-    pair = consumers * block_k
-    q_steps = queries // block_q
+    pair, q_steps = consumers * block_k, queries // block_q
     stages = min(program.tiles.stages, q_steps)
     # A score hook's warpgroups' scratch, or fp16's running scale's (`staged_parts`).
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
     anchored = uses_anchor_key(family, walk.dropped)
+    grouped, group = heads != kv_heads, heads // kv_heads
     plan = fused_staging(family, program.tiles, width, query.dtype, stages, reduced=reduced,
-                         grouped=heads != kv_heads, rounded=walk.rounded, anchored=anchored,
+                         grouped=grouped, rounded=walk.rounded, anchored=anchored,
                          head=None if walk.registered is None else walk.registered.width,
-                         keys=bounding_keys(walk.spec.form, walk.spec.keys))
-    stats_streamed, typed, shared, dq_chunk = plan.streamed, plan.typed, plan.shared, plan.dq_chunk
+                         keys=bounding_keys(walk.spec.form, walk.spec.keys), interpret=walk.interpret)
     scoped, rings, after = plan.allocations
     # A step of consumers sharing dQ holds its scores unsplit (`_Backward.overlapped`).
-    walk = dataclasses.replace(walk, overlapped=not shared)
-    columns = width // consumers if shared else width
-    grouped, group = heads != kv_heads, heads // kv_heads
+    walk = dataclasses.replace(walk, overlapped=not plan.shared)
+    columns = width // consumers if plan.shared else width
     leaves, treedef = jax.tree.flatten((spans, drop))
     kv_shape = ((batch, kv_heads, keys_padded, width) if head_first(family, jnp.float32)
                 else (batch, keys_padded, kv_heads, width))
@@ -601,11 +615,11 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
         (q_ref, k_ref, v_ref, do_ref, *stat_refs), refs = refs[:9], refs[9:]
         (spans_of, drop_of), refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):]
         dq_ref, dk_ref, dv_ref, refs = _out_refs(refs, groups if grouped else None)
-        held = _held_refs(refs, summed=summed, shared=shared)
+        held = _held_refs(refs, summed=summed, fused_across=plan.fused_across, shared=plan.shared)
         row, head = family.program_index("batch"), family.program_index("heads")
         exchange = held.exchange(family, consumers)
         key_head = lax.div(head, group)
-        statistics, rows_of = _statistics(family, stat_refs, row, head, block_q, streamed=stats_streamed,
+        statistics, rows_of = _statistics(family, stat_refs, row, head, block_q, streamed=plan.streamed,
                                           anchored=anchored)
         views = {**_views_of(family, {"queries": q_ref, "douts": do_ref}, row, head, heads=heads),
                  **statistics}
@@ -615,7 +629,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
                    for index in range(consumers)]
         # Where every consumer walks every streamed tile, a spans map's empty reach takes no part (a full or
         # causal call's reaches end at one static tile, so their bounds hold it either way): `_streamed`.
-        streamed = _streamed(reaches, walked=(family.walks_streamed or shared) and spans is not None)
+        streamed = _streamed(reaches, walked=(family.walks_streamed or plan.shared) and spans is not None)
         kv_views = functools.partial(_kv_views, family, (k_ref, v_ref), (row, key_head), pair_first,
                                      (block_k, width))
 
@@ -625,7 +639,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
             resident, share = _resident(family, held, kv_views, role, index, columns=columns,
                                         exchange=exchange)
             lo, hi, whole = program.readers(k_first, q_steps, spans_of, row)
-            if shared:
+            if plan.shared:
                 # Where its program's consumers share dQ: every step any of them reads, each step's
                 # cotangents exchanged among them all, a tile none of its own keys sees masked whole
                 # (FlashAttention 3's two warpgroups over one key block).
@@ -634,9 +648,9 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
                                           shape=(block_q, block_k),
                                           draw=None if drop_of is None else drop_of.draw(row, head))
             adds = _adds_of(walk, dq_ref, held.out, (row, head), index, held.summing,
-                            (pl.ds(role * columns, columns), width) if shared else None)
+                            (pl.ds(role * columns, columns), width) if plan.shared else None)
             step = functools.partial(_fused_step, walk, resident, rows_of, held.staged.at[index], share,
-                                     coords_of, whole, adds, dq_chunk)
+                                     coords_of, whole, adds, plan.dq_chunk)
             shapes = ((block_k, width), (block_k, width))
             run = _walked_run(program, consumers, (pair_first, k_first), q_steps, spans_of)
             segments = functools.partial(program.segmented, step, run)
@@ -652,10 +666,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
             (after or (lambda fn: fn(held.out)))(finished)
 
         def consumer(index):
-            if shared:
-                mosaic.per_role(index, consumers, walk_of)
-            else:
-                walk_of(index, index)
+            mosaic.per_role(index, consumers, walk_of) if plan.shared else walk_of(index, index)
 
         def producer():
             family.stream(streams, views, *streamed)
@@ -665,7 +676,7 @@ def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings, after_walks=tuple(after))
     launch, dq_shape = _fused_kernel(walk, entry, (query, key, value), reduced,
-                                     grouped=grouped, typed=typed, shared=shared)
+                                     grouped=grouped, typed=plan.typed, shared=plan.shared)
     query, key, value, dout = (head_layout(family, arr) for arr in (query, key, value, dout))
     operands = (query, key, value, dout, peak, total, anchor, delta, key_index, *leaves)
     dq, dk, dv = _fused_called(launch, operands, (shapes, groups), copies=consumers if walk.interpret else 1,
@@ -742,11 +753,15 @@ def _out_refs(refs: Sequence, groups) -> tuple:
     return dq_ref, dk_ref, dv_ref, refs
 
 
-def _held_refs(refs: list, *, summed: bool, shared: bool) -> _Held:
+def _held_refs(refs: list, *, summed: bool, fused_across: bool, shared: bool) -> _Held:
     """A fused program's allocations, in `_fused_allocations`' order (`_Held`)."""
     exchanged, refs = (tuple(refs[-2:]), refs[:-2]) if shared else ((), refs)
-    summing, refs = ((dict(zip(("parts", "ready", "read"), refs[-3:], strict=True)), refs[:-3]) if summed
-                     else (None, refs))
+    if fused_across:
+        summing, refs = dict(zip(("staging", "meeting"), refs[-2:], strict=True)), refs[:-2]
+    elif summed:
+        summing, refs = dict(zip(("parts", "ready", "read"), refs[-3:], strict=True)), refs[:-3]
+    else:
+        summing = None
     k_smem, v_smem, staged, *rest, k_loaded, v_loaded = refs
     cotangents, *staging = rest if shared else (None, *rest)
     return _Held(k_smem, v_smem, staged, cotangents, staging[0] if staging else None, (k_loaded, v_loaded),
@@ -827,10 +842,20 @@ def _walked_run(program, consumers: int, firsts: tuple, q_steps: int, spans_of):
 
 def _dq_summed(walk: _Backward, dq_ref, out_smem, place: tuple, summing: dict, q_first, dq, *,
                columns: tuple[pl.Slice, int] | None = None) -> None:
-    """A query tile's dQ `dq`, a consumer's part, summed across the program's consumers in their order
-    (`across.summed_across` over `summing`, its parts and barriers) and the sum added once into dQ at its
-    queries from `q_first` by the first consumer (`_dq_added`, its own copy's interpreted), each consumer
-    calling it at every streamed step (`dq_summed`)."""
+    """A query tile's dQ `dq`, a consumer's part, summed across the program's consumers in their order and
+    added into dQ at its queries from `q_first`: through one shared `(8, 8)`-tiled staging across every
+    consumer (`CpAsync.added_across`) where `summing` holds it, else `across.summed_across` plus the first
+    consumer's `_dq_added`, each consumer calling it at every streamed step (`dq_summed`)."""
+    family = walk.program.family
+    if "staging" in summing and isinstance(family, mosaic_sm80.CpAsync):
+        row, head = place
+        rows = dq.shape[0]
+        share, width = (None, dq.shape[1]) if columns is None else columns
+        view = dq_ref.at[0, *head_slice(family, row, head, pl.ds(q_first, rows), dq_ref.dtype, width=width)]
+        if share is not None:
+            view = view.at[:, share]
+        family.added_across(dq, view, summing, lax.axis_index("wg"), walk.consumers, walk.interpret)
+        return
     across.summed_across(dq, summing, lax.axis_index("wg"), walk.consumers,
                          lambda total: _dq_added(walk, dq_ref, out_smem, place, 0, q_first, total,
                                                  columns=columns))

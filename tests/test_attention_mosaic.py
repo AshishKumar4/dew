@@ -619,6 +619,18 @@ def test_the_backward_is_on_par_at_head_widths_interpreted(width, value_width):
                     value_width=value_width)
 
 
+@INTERPRETS
+def test_paired_sm80_fused_backward_strips_wide_dq_across_consumers_interpreted():
+    """Paired two-consumer `mma.sync` fused backward at width 128 strips dQ into two 64-column strips
+    (`dq_strip_width`) and sums/adds each strip across both consumers (`CpAsync.added_across`), matching
+    the float64 reference across signed random inputs on both column strips."""
+    with generation.assumed("sm80"):
+        sm80 = generation.gpu_target()
+    pin = attention_mosaic.BackwardTiles(32, 32, 2, 2, fused=True, family="mma.sync")
+    _check_backward("causal", (1, 96, 2, 1), form=None, interpret=True, width=128, value_width=128,
+                    target=sm80, config=pin)
+
+
 DROPPING_FORWARDS = [(call, training, jnp.bfloat16) for call in CALLS
                      for training in (template.Kept.NONE, template.Kept.SPLIT)]
 DROPPING_FORWARDS += [("causal", training, jnp.float16)
