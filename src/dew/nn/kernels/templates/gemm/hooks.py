@@ -8,6 +8,7 @@ from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn.kernels import generation, targets
@@ -114,12 +115,13 @@ def consumer_form(jaxpr, sides: int) -> tuple:
     """What a consumer program of `sides` side arrays then the product's accumulator computes (`jaxpr`, as
     `fused_gemm` traces `consumer(values, acc)`): each equation's primitive, its operands (the accumulator,
     a side by its place, dtype and which of the accumulator's extents it spans, a constant by its type, an
-    earlier equation's output by its place, a literal by its value), its parameters (`terms.parameters_key`)
-    and its outputs' dtypes, in order, then
-    the values it returns (`('outputs', operands)`: a named residual, `checkpoint_name`'s fp32 product beside
-    its rounding, is an output a launch writes, train 1526's review F1); equations that only lay one
-    operand's entries out again (`programs.rearranges`) passed through to it. `fused_gemm` states the program
-    its calls run in (`programs.flattened`), as the kernel's body runs it."""
+    earlier equation's output by its place, a literal by its value's key), its parameters
+    (`terms.parameters_key`) and its outputs' dtypes, in order, then the values it returns (`('outputs',
+    operands)`: a named residual, `checkpoint_name`'s fp32 product beside its rounding, is an output a launch
+    writes); equations that only lay one operand's entries out again
+    (`programs.rearranges`) passed through to it. `fused_gemm` states the program its calls run in
+    (`programs.flattened`), as the kernel's body runs it, and a receipt's declared epilogue's the same way
+    (`fused_gemm.stated_epilogue`)."""
     *held, acc = jaxpr.invars
     accumulated = tuple(acc.aval.shape)
     named: dict[object, tuple] = {acc: ('acc',)}
@@ -152,7 +154,11 @@ def _program_form(jaxpr, named: dict) -> tuple:
     form = []
 
     def operand(var) -> tuple:
-        return ('literal', repr(var.val)) if isinstance(var, jcore.Literal) else named[var]
+        # A literal by its value's structural key (`terms.parameter_key`: its dtype, shape and bits), not
+        # its display.
+        if isinstance(var, jcore.Literal):
+            return 'literal', terms.parameter_key(np.asarray(var.val))
+        return named[var]
 
     for var in jaxpr.constvars:
         named[var] = ('constant', str(var.aval.dtype), tuple(var.aval.shape))

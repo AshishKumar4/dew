@@ -13,10 +13,6 @@ import pytest
 from dew.nn.kernels import generation, grouped_cells, grouped_matmul, selection
 
 
-def residuals(form: tuple) -> int:
-    """The fp32 sides a receipt's epilogue adds to the product's sums (`grouped_cells.EPILOGUED`)."""
-    return sum(1 for primitive, *_ in form if primitive == "add")
-
 def consumed(tile, *sides):
     """M-AL-7's epilogues (`grouped_cells.CONVERTED`, `ADDED`): each side added to a product's fp32 sums in
     turn, then their convert to bf16."""
@@ -32,9 +28,10 @@ def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[in
     `[in, out]` over `rows` tokens into `stored` (the receipts' own output dtype, `grouped_cells.STORED`,
     where None), its product declared at `precision` (the default, whatever the suite configures, where not
     given), its call asking each step's sums apart where that product is promoted (as `gemm._gemm_call`
-    passes it), a forward's or an input gradient's output written through an `epilogue` stating those
-    consumers (`grouped_cells.CONVERTED`, `ADDED`), each fp32 side it adds the product's own extents, where
-    given; its rows formed in its prologue by `prologue` where given (`_formed`)."""
+    passes it), a forward's or an input gradient's output written through a receipt's `epilogue`
+    (`grouped_cells.Epilogue`: `CONVERTED`, `ADDED`), stating what it computes, each fp32 side it adds the
+    product's own extents, where given; its rows formed in its prologue by `prologue` where given
+    (`_formed`)."""
     from dew.nn.kernels.templates.product import declared
 
     width_in, width_out = matrix
@@ -56,9 +53,9 @@ def _dense_case(generation_name: str, made: grouped_cells.Made, matrix: tuple[in
                 from dew.nn.kernels.templates.gemm.hooks import Hooks, StatedEpilogue
 
                 width = width_in if transposed else width_out
-                sides = (jax.ShapeDtypeStruct((rows, width), jnp.float32),) * residuals(epilogue)
+                sides = (jax.ShapeDtypeStruct((rows, width), jnp.float32),) * len(epilogue.sides)
                 stated = {"epilogue_operands": sides,
-                          "hooks": Hooks(epilogue=StatedEpilogue(consumed, epilogue),
+                          "hooks": Hooks(epilogue=StatedEpilogue(consumed, epilogue.form),
                                          epilogue_axes=(("rows", "columns"),) * len(sides))}
             if prologue is not None:
                 stated = _formed(rows, width_in, prologue)
@@ -205,7 +202,8 @@ def test_a_fused_products_prologue_states_a_norms_apply_only_where_its_producer_
     given = [given_hook(bound.arguments["hooks"].prologue)
              for call, _ in weighed for _, bound in call.bound.values()]
     forms = {each.form for each in given if isinstance(each, StatedPrologue)}
-    assert forms and all((form in grouped_cells.NORM_APPLIES) == normed for form in forms), forms
+    applies = {each.form for each in grouped_cells.NORM_APPLIES}
+    assert forms and all((form in applies) == normed for form in forms), forms
 
 
 def test_a_gh200s_template_cells_an_older_cublas_won_follow_their_retimed_receipts():
@@ -312,40 +310,47 @@ def test_an_epilogued_product_runs_its_receipts_winner_or_else_its_bare_products
         assert (_route(bare), _route(untimed), untimed.kind.epilogued) == (route, route, False), matrix
 
 
-def test_each_epilogue_cell_is_the_form_fused_gemm_states_for_its_consumer():
-    """A product's fp32 sums converted to bf16 (`CONVERTED`), two fp32 residuals added to them first
-    (`ADDED`), GELU's tanh form first (`GELU_TANH`, row 15741): each consumer as `fused_gemm` traces and
-    rewrites it states its cell's epilogue (`hooks.consumer_form`), its equations' parameters with it, so
-    the tanh form at a fifth power, its exponent alone apart, states another form and inherits no cell's
-    timing."""
+@pytest.mark.parametrize(("power", "fused"), [(3, True), (5, False)])
+def test_a_fused_up_with_gelus_tanh_form_runs_the_template_where_its_receipt_timed_it(power, fused):
+    """Qwen3.5-4B's MLP up on a GH200 at 12,288 rows, GELU's tanh form then a bf16 convert written after its
+    product (`fused_gemm.fused`): the epilogue the fused call states is the one its receipt declared
+    (`grouped_cells.GELU_TANH`, row 15741), so the launch its dispatcher weighs is the template's; the same
+    arithmetic at a fifth power, its exponent alone apart, is no receipt's and runs its bare product's route,
+    XLA's (`grouped_cells.EPILOGUED_FORMS_GH200`)."""
     from dew.nn.kernels import fused_gemm
-    from dew.nn.kernels.templates.gemm.hooks import consumer_form
+    from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue, given_hook
 
-    acc = jax.ShapeDtypeStruct((128, 256), jnp.float32)
+    def region(x, matrix):
+        acc = fused_gemm.product(x, matrix, out_dtype=jnp.float32)
+        cdf = 0.5 * (1.0 + jnp.tanh(np.sqrt(2 / np.pi).astype(acc.dtype) * (acc + 0.044715 * acc ** power)))
+        return (acc * cdf).astype(jnp.bfloat16)
 
-    def form(consumer, values=()):
-        named, _ = fused_gemm._named(consumer, values, acc)
-        return consumer_form(fused_gemm._rewritten_consumer(named, values, acc)[2], len(values))
+    rows, _, (width_in, width_out) = grouped_cells.EPILOGUED_FORMS_GH200[0]
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    with (generation.assumed("sm90"), generation.chosen(gemm_epilogue="fused"),
+          grouped_matmul.weighed() as weighed):
+        jax.eval_shape(lambda *a: fused_gemm.fused(region, *a), shaped((rows, width_in)),
+                       shaped((width_in, width_out)))
+    routes = {launch for call, launch in weighed
+              if any(isinstance(given_hook(bound.arguments["hooks"].epilogue), StatedEpilogue)
+                     for _, bound in call.bound.values())}
+    assert routes == ({grouped_matmul.MosaicGmm.name} if fused else {"xla"}), routes
 
-    def gelu(power):
-        # `jax.nn.gelu(approximate=True)`'s arithmetic, its cube's exponent `power`.
-        def consumer(values, acc):
-            scale = np.sqrt(2 / np.pi).astype(acc.dtype)
-            cdf = 0.5 * (1.0 + jnp.tanh(scale * (acc + 0.044715 * acc ** power)))
-            return (acc * cdf).astype(jnp.bfloat16)
 
-        return consumer
+def test_a_receipts_hook_states_its_own_form_whatever_scope_first_asks():
+    """A receipt's prologue and epilogue (`grouped_cells.Prologue`, `Epilogue`) first stated within a scope of
+    the caller's own (the algebra pass off, a norm kernel named, routes collected): each states the form the
+    receipts' own settings give, as the cells' declarations do, selecting and reporting no route (its norm
+    the portable arithmetic, no kernel's)."""
+    from dew.algebra import program
 
-    assert form(lambda values, acc: acc.astype(jnp.bfloat16)) == grouped_cells.CONVERTED
-    added = form(lambda values, acc: (acc + values[0] + values[1]).astype(jnp.bfloat16), (acc, acc))
-    assert added == grouped_cells.ADDED
-    gelu_tanh = form(lambda values, acc: jax.nn.gelu(acc, approximate=True).astype(jnp.bfloat16))
-    assert (gelu_tanh, form(gelu(3))) == (grouped_cells.GELU_TANH, grouped_cells.GELU_TANH)
-    fifth = (('integer_pow', (('acc',),), (('y', ('int', 5)),), 'float32'), *grouped_cells.GELU_TANH[1:])
-    assert form(gelu(5)) == fifth
-    # The fifth power at a timed GELU cell's matrix and rows: no receipt's, so XLA's as the bare product.
-    rows, _, matrix = grouped_cells.EPILOGUED_FORMS_GH200[0]
-    assert _route(_dense_case("sm90", grouped_cells.Made.FORWARD, matrix, rows, epilogue=fifth)) == "xla"
+    with program.passes(on=False), generation.chosen(rms_norm="pallas"), generation.routes() as routes:
+        prologues = {grouped_cells.Prologue(each.producer, each.values).form
+                     for each in grouped_cells.NORM_APPLIES}
+        epilogue = grouped_cells.Epilogue(grouped_cells.GELU_TANH.consumer).form
+    assert prologues == {each.form for each in grouped_cells.NORM_APPLIES}
+    assert epilogue == grouped_cells.GELU_TANH.form
+    assert not list(routes), list(routes)
 
 
 def test_a_promoted_products_route_is_its_precisions_not_a_receipts():

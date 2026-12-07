@@ -545,6 +545,34 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
                   'prologue_jvp': jvp}, formed
 
 
+def stated_epilogue(consumer, values: tuple, acc) -> tuple:
+    """What `consumer(values, acc)` computes as a fused call states its epilogue (`hooks.consumer_form`): its
+    names lifted (`_named`), rewritten and opened (`_rewritten_consumer`), as `_fused` reads a call's, at the
+    shapes and dtypes `values` and `acc` give. The one statement a live call's epilogue and a receipt's
+    declared one (`grouped_cells.Epilogue`) are both keyed by."""
+    named, _ = _named(consumer, values, acc)
+    return consumer_form(_rewritten_consumer(named, values, acc)[2], len(jax.tree.leaves(values)))
+
+
+def stated_prologue(producer, values: tuple) -> tuple:
+    """What `producer(values)` computes as a fused call states the prologue it stages (`hooks.prologue_form`):
+    its stage as `_split` takes it, as `_prologue` reads a call's, at the shapes and dtypes `values` give
+    (traced abstractly, `jax.eval_shape`). The one statement a live call's prologue and a receipt's declared
+    one (`grouped_cells.Prologue`) are both keyed by; a producer the kernels stage none of raises."""
+    leaves, treedef = jax.tree.flatten(values)
+    stated = []
+
+    def staged(*leaves):
+        split = _split(producer, jax.tree.unflatten(treedef, list(leaves)))
+        if isinstance(split, Refusal):
+            raise ValueError(f"{producer} stages no prologue: {split}")
+        _, _, _, axes, _, formed = split
+        stated.append(prologue_form(formed.stage, axes))
+
+    jax.eval_shape(staged, *leaves)
+    return stated[0]
+
+
 def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_core.Jaxpr]:
     """The consumer as the algebra pass rewrites it (docs/design/algebra.md §2), traced and rewritten once at
     the whole product `acc` beside its captured `values`, evaluated two ways from that one program: as
