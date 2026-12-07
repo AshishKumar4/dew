@@ -12,6 +12,7 @@ import pytest
 from armada_support import (
     armada_task,
     cached,
+    cached_cgroup_checkout,
     cached_checkout,
     cached_runs,
     commit,
@@ -241,12 +242,10 @@ def test_a_task_reuses_a_green_row_only_on_the_cpu_class_and_inputs_it_ran_on(ci
 def test_a_failed_exact_green_seal_travels_in_the_result_and_is_not_a_cache_hit(
         ci, tmp_path, monkeypatch, cache_worker, capsys):
     file = "tests/test_late_seal.py"
-    written(tmp_path, {"test_late_seal.py": "def test_real():\n    assert True\n"})
-    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
-    config = json.loads((ROOT / ".armada.json").read_bytes())
-    config["task"]["cpu"] = {"vendor": "GenuineIntel", "family": 6, "model": 143}
-    Path(".armada.json").write_text(json.dumps(config))
-    monkeypatch.setenv(ci.READ_TOKEN, "token")
+    out, _ = cached_cgroup_checkout(
+        ci, tmp_path, monkeypatch, cache_worker,
+        {"test_late_seal.py": "def test_real():\n    assert True\n"},
+    )
     commit(tmp_path, "ordinary row before lost seal")
     ci.run_keys.head_commit.cache_clear()
     monkeypatch.setenv("DEW_PUBLISH_RESULT_POINTERS", "1")

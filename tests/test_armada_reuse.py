@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from armada_support import ROOT, armada_task, cached_checkout, loaded, written
+from armada_support import ROOT, armada_task, cached_cgroup_checkout, cached_checkout, loaded, written
 
 
 @pytest.fixture
@@ -21,19 +21,15 @@ def ci(tmp_path, monkeypatch):
 def test_a_row_that_observed_cpu_is_reused_only_on_its_actual_placement(
         ci, tmp_path, monkeypatch, cache_worker):
     file = "tests/test_envelope.py"
-    written(tmp_path, {"test_envelope.py": "import os\nfrom pathlib import Path\n"
-                       "def test_quota():\n"
-                       "    assert (Path(os.environ['DEW_CGROUP_ROOT'])/'cpu.max').read_bytes()\n"})
-    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
-    config = json.loads((ROOT / ".armada.json").read_text())
-    config["task"]["cpu"] = {"vendor": "GenuineIntel", "family": 6, "model": 143}
-    Path(".armada.json").write_text(json.dumps(config))
-    monkeypatch.setenv(ci.READ_TOKEN, "token")
-    parent = tmp_path / ".cgroup"
-    parent.mkdir()
-    monkeypatch.setenv("DEW_CGROUP_ROOT", str(parent))
+    out, parent = cached_cgroup_checkout(
+        ci, tmp_path, monkeypatch, cache_worker,
+        {"test_envelope.py": "import os\nfrom pathlib import Path\n"
+                             "def test_quota():\n"
+                             "    assert (Path(os.environ['DEW_CGROUP_ROOT'])/'cpu.max').read_bytes()\n"},
+        cgroup={"cpu.max": "100000 100000"},
+    )
+    assert parent is not None
     quota = parent / "cpu.max"
-    quota.write_text("100000 100000")
     ci.task("3.12", [file], "", out, 120)
     common = ci.shared("3.12")
     assert ci.reused("3.12", file, "", common) is not None
@@ -50,6 +46,45 @@ def test_a_row_that_observed_cpu_is_reused_only_on_its_actual_placement(
     ci.task("3.12", [file], "", out, 120)
     same, = json.loads(out.read_text())["rows"]
     assert same["exitCode"] == 0 and same["cached"]
+
+
+def test_uniform_memory_limit_reuses_at_plan_time_while_cpu_still_defers_and_memory_change_invalidates(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A runner declaring `DEW_UNIFORM_LIMITS=limit:memory` lets memory-only records hit at plan time
+    while keeping `limit:cpu` deferred and still invalidating if `memory.max` changes."""
+    mem_file, cpu_file = "tests/test_mem_env.py", "tests/test_cpu_env.py"
+    out, cgroup = cached_cgroup_checkout(
+        ci, tmp_path, monkeypatch, cache_worker,
+        {
+            "test_mem_env.py": "import os\nfrom pathlib import Path\n"
+                               "def test_mem():\n"
+                               "    assert (Path(os.environ['DEW_CGROUP_ROOT'])/'memory.max').read_bytes()\n",
+            "test_cpu_env.py": "import os\nfrom pathlib import Path\n"
+                               "def test_cpu():\n"
+                               "    assert (Path(os.environ['DEW_CGROUP_ROOT'])/'cpu.max').read_bytes()\n",
+        },
+        cgroup={"memory.max": "max\n", "cpu.max": "100000 100000\n"},
+    )
+    assert cgroup is not None
+    ci.task("3.12", [mem_file], "", out, 120)
+    ci.task("3.12", [cpu_file], "", out, 120)
+    common = ci.shared("3.12")
+    both = [(mem_file, ""), (cpu_file, "")]
+    monkeypatch.delenv("DEW_UNIFORM_LIMITS", raising=False)
+    impact: dict = {}
+    assert not ci.reusable("3.12", both, common, {}, impact=impact)
+    assert sorted(impact["placement_deferred"]) == [f"3.12:{cpu_file}", f"3.12:{mem_file}"]
+    monkeypatch.setenv("DEW_UNIFORM_LIMITS", "limit:memory")
+    impact = {}
+    kept = ci.reusable("3.12", both, common, {}, impact=impact)
+    assert list(kept) == [(mem_file, "")]
+    assert impact["placement_deferred"] == [f"3.12:{cpu_file}"]
+    held_cls, held_key = kept[(mem_file, "")].split(":", 1)
+    assert ci.reused("3.12", mem_file, "", common, kept=(held_cls, held_key)) is not None
+    # A genuine memory limit change must still miss both planner reuse and kept-token validation.
+    (cgroup / "memory.max").write_text("4294967296\n")
+    assert not ci.reusable("3.12", [(mem_file, "")], common, {})
+    assert ci.reused("3.12", mem_file, "", common, kept=(held_cls, held_key)) is None
 
 
 def planned_checkout(ci, root: Path, monkeypatch, cache_worker,
@@ -110,8 +145,9 @@ def test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_e
 
 def test_an_inactive_cpu_class_listed_first_never_masks_the_active_class_miss_cause(
         ci, tmp_path, monkeypatch, cache_worker):
-    """When .armada.json or CLASSES lists an inactive CPU class ahead of the serving class, an edited file's
-    miss still reports the active class's changed input rather than the inactive class's missing shared epoch."""
+    """When .armada.json or CLASSES lists an inactive CPU class ahead of the serving class, an edited
+    file's miss still reports the active class's changed input rather than the inactive class's missing
+    shared epoch."""
     assert ci.CLASSES[0] == "GenuineIntel-6-106"
     verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker,
                                   "AuthenticAMD-25-17", "GenuineIntel-6-143")

@@ -204,14 +204,25 @@ def stopped_sites(python: str, sites: Sequence[tuple[str, str]]) -> dict[tuple[s
 
 
 PLACEMENT = "awaiting the executing task's resource limits"
+UNIFORM_LIMITS = "DEW_UNIFORM_LIMITS"
+"""Comma-separated limit names (`followed.LIMITS.values()`) the runner guarantees identical across the
+planner, kept-row tasks, and executing tasks (e.g. `limit:memory` where task cgroups set no MemoryMax).
+Any other observed limit defers reuse until the executing task runs on its actual cgroup."""
+
+
+def deferred_limits() -> set[str]:
+    """The observed cgroup limits that defer plan-time and kept-bundle reuse to the executing task."""
+    uniform = {item.strip() for item in os.environ.get(UNIFORM_LIMITS, "").split(",") if item.strip()}
+    return set(ci.run_keys.followed.LIMITS.values()) - uniform
 
 
 def usable_record(record, *, placed: bool, inline: bool, why: list[str] | None = None,
                   epoch: str | None = None) -> TypeGuard[dict]:
-    """A planner has no destination cgroup. An inline site owns its draws; a pooled row does not."""
+    """A planner has no destination cgroup, save any limit `UNIFORM_LIMITS` declares invariant across tasks.
+    An inline site owns its draws; a pooled row does not."""
     if record is None or record.get("depends") is None:
         return False
-    if not placed and any(limit in record["depends"] for limit in ci.run_keys.followed.LIMITS.values()):
+    if not placed and any(limit in record["depends"] for limit in deferred_limits()):
         if why is not None and epoch is not None and record.get("key") and ci.standing(record, epoch):
             why.append(PLACEMENT)
         return False
