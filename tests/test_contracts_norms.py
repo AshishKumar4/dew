@@ -329,6 +329,81 @@ def test_a_bound_meaning_of_a_pair_differentiates_its_moving_leaf_alone(jitted):
     np.testing.assert_array_equal(np.asarray(in_y(x, y)), np.asarray(x))
 
 
+def test_a_bound_meanings_frozen_leaf_of_an_infinite_partial_leaves_its_moving_tangent_finite():
+    """`dew.nn.derivatives.bind` of `x sqrt(b)` (its realization rounded to bfloat16) at `b` 0, `b` frozen (no
+    tangent reaches it): its tangent in `x` is the meaning's, `sqrt(0) dx`, zero, where the frozen leaf's zero
+    direction met its partial's infinity (0 inf, NaN); its value and its moving tangent the shared live-leaf
+    replay's (`derivatives.live_tangent`, row 15819), under `jax.jit` too."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    def rounded(x, b):
+        return (x * jnp.sqrt(b)).astype(jnp.bfloat16).astype(x.dtype)
+
+    bound = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=lambda x, b: x * jnp.sqrt(b)),
+                 Realization(rounded))
+    x, direction = normal_draw(3285, (5,), (5,))
+    frozen = jnp.zeros((5,), jnp.float32)
+    for staged in (lambda function: function, jax.jit):
+        tangent = staged(lambda x, d: jax.jvp(lambda moving: bound(moving, frozen), (x,), (d,))[1])(
+            x, direction)
+        np.testing.assert_array_equal(np.asarray(tangent), np.zeros((5,), np.float32))
+
+
+def test_a_bound_meanings_rule_with_no_direction_moving_returns_its_values_symbolic_zeros():
+    """`dew.nn.derivatives.bind`'s registered tangent rule (`jax.custom_jvp.jvp`, which JAX's own dispatch
+    calls only with a direction moving) handed every direction a symbolic zero, as a transform of the rule
+    may: its tangent is its value's symbolic zero, typed as the value's tangent, never an instantiated zero,
+    which met the next infinite factor past the rule (`0 (0.5 / 0)`, NaN; row 15819: the binder made
+    `zeros_like` where a kernel's portable tangent made symbolic zeros, `derivatives.live_tangent` now
+    both's), and its value the realization's."""
+    from jax.custom_derivatives import SymbolicZero
+
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    def rounded(x, b):
+        return (x * jnp.sqrt(b)).astype(jnp.bfloat16).astype(x.dtype)
+
+    bound = bind(Statement("test_a_bound_meaning_holds_every_order", meaning=lambda x, b: x * jnp.sqrt(b)),
+                 Realization(rounded))
+    (x,) = normal_draw(3286, (5,))
+    frozen = jnp.zeros((5,), jnp.float32)
+    zeros = tuple(SymbolicZero(jax.typeof(operand).to_tangent_aval()) for operand in (x, frozen))
+    value, tangent = bound.jvp((x, frozen), zeros)
+    np.testing.assert_array_equal(np.asarray(value), np.asarray(rounded(x, frozen)))
+    assert isinstance(tangent, SymbolicZero), tangent
+    assert tangent.aval == jax.typeof(value).to_tangent_aval(), tangent.aval
+
+
+def test_held_together_holds_every_floating_leaf_a_lone_one_too_in_its_own_dtype():
+    """`derivatives.held_together` (the rule's entry and exit, its tangents', a projection's schedule,
+    `xla_products.portable_projection`'s): a lone floating leaf through one barrier in its own dtype (a bf16
+    direction kept bf16 before a derivative widens it), several through one barrier together, a symbolic
+    zero and an integer leaf as they are, and trees with no floating leaf untouched, no barrier made (row
+    15835: the projection's copy of the rule's barrier)."""
+    from jax.core import ShapedArray
+    from jax.custom_derivatives import SymbolicZero
+
+    from dew.nn.derivatives import held_together
+
+    def barriers(function, *operands):
+        closed = jax.make_jaxpr(function)(*operands)
+        return [[str(var.aval.dtype) for var in equation.invars if isinstance(var.aval, ShapedArray)]
+                for equation in closed.jaxpr.eqns
+                if equation.primitive is jax.lax.optimization_barrier_p]
+
+    direction = jnp.ones((4,), jnp.bfloat16)
+    sizes = jnp.ones((2,), jnp.int32)
+    held = SymbolicZero(jax.typeof(jnp.ones((4, 3), jnp.float32)).to_tangent_aval())
+    # The projection's tangents, its kernel's a symbolic zero, which passes as it is: the program returns
+    # the arrays beside it.
+    assert barriers(lambda d, s: held_together(d, held, s)[::2], direction, sizes) == [["bfloat16"]]
+    assert barriers(lambda d, k: held_together(d, k), direction, jnp.ones((4, 3), jnp.float32)) == [
+        ["bfloat16", "float32"]]
+    assert barriers(lambda s: held_together(s), sizes) == []
+    found = held_together(held, sizes)
+    assert found[0] is held and found[1] is sizes
+
+
 def test_the_binder_binds_the_span_kind_its_arm_binds_or_refuses_another():
     """`dew.nn.derivatives.bind` binds each arm's value in the span kind it reports (`bound_kind`): a
     launch's `KernelGlue` and a straight-through law's `Surrogate`, refusing a protected one asked of

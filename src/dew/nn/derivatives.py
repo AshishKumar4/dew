@@ -76,6 +76,8 @@ __all__ = [
     "declared_derivative",
     "declared_tangent",
     "formed_together",
+    "held_together",
+    "live_tangent",
     "marked",
     "portable_formed",
     "straight_through",
@@ -111,7 +113,7 @@ def with_gradients_formed[Input, Gradients](d_input: Input, gradients: Gradients
     readers. A projection's rule holds its entry too (`with_cotangent_arrived`, `portable_formed`)."""
     if not any(_floating(leaf) for leaf in jax.tree.leaves(gradients)):
         return d_input, gradients
-    return _held(d_input, gradients)
+    return held_together(d_input, gradients)
 
 
 def with_cotangent_arrived[Cotangent, Operands](cotangent: Cotangent, operands: Operands
@@ -123,13 +125,22 @@ def with_cotangent_arrived[Cotangent, Operands](cotangent: Cotangent, operands: 
     layer: its temporaries' growth from two blocks to four 1.87 MB past what its forward saves, 0.23 MB under
     it with the entry; a four-layer Muon LM's measured need 6.34 MB joined and 4.27 MB parted with it, 7.76 MB
     either way without, so its planner could no longer part its stacks: row 6740's review in train 1113)."""
-    return _held(cotangent, operands)
+    return held_together(cotangent, operands)
 
 
-def _held(first, second):
-    """`first` and `second` through one `jax.lax.optimization_barrier`, their floating arrays alone."""
-    leaves, tree = jax.tree.flatten((first, second))
+def held_together(*trees) -> tuple:
+    """`trees` with their floating arrays (`_floating`: no symbolic zero, an inexact dtype) through one
+    `jax.lax.optimization_barrier`, a lone one too, every other leaf as it is; `trees` untouched where they
+    hold none. Each keeps its dtype where it enters (XLA's excess-precision simplification,
+    `SimplifyFPConversions`, drops a round trip through bf16 a fusion forms: a projection's bf16 direction
+    or cotangent fused into a wider expression), and, holding several, a transpose returns each's cotangent
+    only with the others' formed: the rule's entry and exit (`with_cotangent_arrived`,
+    `with_gradients_formed`), its tangents' (`with_tangents_formed`) and a projection's
+    (`dew.nn.kernels.xla_products.portable_projection`'s schedule, row 15835)."""
+    leaves, tree = jax.tree.flatten(trees)
     floating = [index for index, leaf in enumerate(leaves) if _floating(leaf)]
+    if not floating:
+        return trees
     held = jax.lax.optimization_barrier(tuple(leaves[index] for index in floating))
     for index, leaf in zip(floating, held, strict=True):
         leaves[index] = leaf
@@ -149,7 +160,7 @@ def with_tangents_formed[Input, Parameters](t_input: Input, t_parameters: Parame
     if not (any(_floating(leaf) for leaf in _leaves(t_input))
             and any(_floating(leaf) for leaf in _leaves(t_parameters))):
         return t_input, t_parameters
-    return _held(t_input, t_parameters)
+    return held_together(t_input, t_parameters)
 
 
 def with_gradients_formed_at(cotangents: tuple, parameters: Collection[int]) -> tuple:
@@ -195,6 +206,34 @@ def _floating(leaf) -> bool:
 
     dtype = getattr(leaf, "dtype", None)
     return not isinstance(leaf, SymbolicZero) and dtype is not None and jnp.issubdtype(dtype, jnp.inexact)
+
+
+def live_tangent(fn: Callable, operands, tangents, output, *, jvp: Callable = jax.jvp):
+    """`fn(*operands)`'s tangent along `tangents`, for a tangent rule declared with symbolic zeros: `operands`
+    a tree (a call's arguments) and `tangents` its leaves' directions (a tree like it, or its leaves), whose
+    `SymbolicZero` leaves hold their operands still (`held_tangent`); with none moving, `output`'s symbolic
+    zeros. A bound meaning's tangent (`bind`'s) and a kernel's portable one
+    (`dew.nn.kernels.generation.symbolic_tangent`) alike (row 15819)."""
+    directions = _leaves(tangents)
+    live = [not isinstance(direction, SymbolicZero) for direction in directions]
+    moving = [direction for direction, moves in zip(directions, live, strict=True) if moves]
+    return held_tangent(fn, operands, live, moving, output, jvp=jvp)
+
+
+def held_tangent(fn: Callable, operands, live: Sequence[bool], moving, output, *, jvp: Callable = jax.jvp):
+    """`fn`'s tangent at `operands` along `moving`, the directions of the leaves `live` masks alone, the
+    others held as constants (`programs.holes`): a zero direction would meet an infinite factor (inf * 0, NaN,
+    where a bias's own tangent was 1: rows 8757, 6740). With none live, `output`'s symbolic zeros in its
+    dtypes (`zero_from_primal`): an instantiated zero met the next infinite factor past the rule (a held
+    group of `dew.algebra.scan._portable_pairs`, its pairs zero, through a `sqrt`: 0 * (0.5 / 0), NaN; train
+    1484's K-F2). `jvp` is the derivative it takes (an unintercepted one, `_cache.unintercepted`, where its
+    caller's interceptions must not reach the meaning)."""
+    from jax.custom_derivatives import zero_from_primal
+
+    if not any(live):
+        return zero_from_primal(output, symbolic_zeros=True)
+    perturbed, fill = programs.holes(operands, live)
+    return jvp(lambda *values: fn(*fill(values)), tuple(perturbed), tuple(moving))[1]
 
 
 def portable_formed[Value](portable: Callable[..., Value], /) -> Callable[..., Value]:
@@ -425,17 +464,13 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         # tangents formed together, a frozen leaf's symbolic zero among them, which the schedule ties to
         # nothing (`with_tangents_formed`: a zero formed beside a moving direction shares a barrier its
         # transpose refuses, a frozen bias's gradient of `precision.biased`); the meaning differentiated over
-        # the leaves a tangent reaches alone, each frozen leaf its primal (`jax.jvp` takes no symbolic zero).
+        # the leaves a tangent reaches alone, each frozen leaf its primal, none moving its value's symbolic
+        # zeros (`live_tangent`).
         *static, primals, tangents = arguments
         value = bound(*_placed(static, primals, fixed))
-        formed = _leaves(scheduled(*tangents))
-        live = [not isinstance(along, SymbolicZero) for along in formed]
-        if not any(live):
-            return value, jax.tree.map(jnp.zeros_like, value)
-        moving, fill = programs.holes(tuple(primals), live)
         jvp = jax.jvp if realization.intercepted else _cache.unintercepted(jax.jvp)
-        return value, jvp(lambda *leaves: meaning(*_placed(static, fill(leaves), fixed)), tuple(moving),
-                          tuple(along for along, keep in zip(formed, live, strict=True) if keep))[1]
+        return value, live_tangent(lambda *leaves: meaning(*_placed(static, leaves, fixed)), tuple(primals),
+                                   scheduled(*tangents), value, jvp=jvp)
 
     bound = contracted("test_a_bound_meaning_holds_every_order")(
         declared_tangent(_tangent_kind(statement, realization), realization.value, differentiated,
