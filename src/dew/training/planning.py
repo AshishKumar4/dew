@@ -27,7 +27,6 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
 import jax.extend.core as jcore
-import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 from jax.experimental.profiler import get_profiled_instructions_proto
@@ -42,14 +41,7 @@ from dew.distributed.host import snapshot
 from dew.distributed.placement import Layout, MeshSpec, Placement, explicit_axes, placed_bytes
 from dew.mesh import FSDP_AXIS, LayoutRefused
 from dew.nn.backbones import decoder_stages
-from dew.nn.kernels.options import (
-    OuterProgram,
-    compiler_options,
-    owned_program,
-    program_key,
-    running,
-    shapes_of,
-)
+from dew.nn.kernels.options import OuterProgram, compiler_options, program_key, running, shapes_of
 from dew.nn.kernels.templates import compiling, report
 from dew.nn.protocols import (
     COPIES_SCOPE,
@@ -59,16 +51,15 @@ from dew.nn.protocols import (
     RecomputeStatement,
     StatesRecompute,
 )
-from dew.objectives.base import RECORD, Objective, Pooled, head_fused_of, head_tile_of
+from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, apart, together
 from dew.telemetry.compiles import Ledger
 from dew.telemetry.instrumentation import compiled_memory, weight_gathers
 from dew.telemetry.profile import Profiler, active_profile
 from dew.training import keeping
-from dew.training.ahead import handed
+from dew.training.ahead import handed, stepping_whole
 from dew.training.distributed import batch_divisor
-from dew.training.interval import latest
 from dew.training.memory import (
     LIMIT_EXIT,
     CodeBounded,
@@ -97,7 +88,6 @@ from dew.training.memory import (
     temporaries_factor,
     unlimited,
 )
-from dew.training.model_flops import TOKENS, TRAINING_FLOPS
 from dew.training.policy import Remat
 from dew.training.profiling import PGLE_CAPTURE
 
@@ -177,6 +167,9 @@ class Candidate:
     sampled: Callable[[], jax.stages.Lowered] | None = None
     """The same step summarizing what the run inspects at its commit, lowered on call
     (`dew.training.inspection`); None in a run that inspects nothing."""
+    commit: Callable[[], jax.stages.Lowered] | None = None
+    """The commit of the window its step's microbatches pool apart, lowered on call
+    (`dew.training._candidates.commit_program`); None where the step commits in its own program."""
     spent: Mapping[str, float] = dataclasses.field(default_factory=dict)
     """The seconds JAX recorded of its step's work so far, by kind (`dew.telemetry.compiles.EVENTS`: traced,
     lowered, compiled), its lowering's (`FitSearch.lowering`), which its probe adds its compile to
@@ -244,87 +237,14 @@ class SampledStep(NamedTuple):
     executable: jax.stages.Compiled
 
 
-def whole_step_program[L, E](objective: Objective[L, E], parted_work: bool = False) -> OuterProgram:
-    """`whole_step` over `objective`'s statistics (`Objective.reduce_loss`), the one program a split step
-    runs on its microbatches' outputs, compiled through Dew's compile point, which a run compiled ahead
-    compiles with its step (`dew.training.ahead`); `parted_work` where each microbatch counts its own
-    work (a sampled pass count's, `step_counts`)."""
-    return owned_program(functools.partial(whole_step, reduce=objective.reduce_loss,
-                                           shown=frozenset(objective.shown), parted_work=parted_work))
+class CommitStep(NamedTuple):
+    """The commit of the window a step's microbatches pool apart (`Candidate.commit`), compiled beside its
+    step under the plan's options and admitted with it: the program it compiled from, which its plan lets go
+    as it lets the step's go (`Planned.released`), and its executable, which the run calls once a step after
+    its microbatches (`dew.training.compiler.StepCompiler.runner`)."""
 
-
-def whole_step[L](outputs, reduce: Callable[[L], tuple[jax.Array, jax.Array]],
-                  shown: frozenset[str] = frozenset(), parted_work: bool = False):
-    """A step's outputs from those of the microbatches it was read in: its loss as an unsplit step logs it,
-    whatever the split (docs/design/training.md, the logged loss): where a microbatch of it commits, the
-    latest such commit's update's, pooled over its window; elsewhere its own batch's, its microbatches'
-    own statistics pooled (`Committed.own`) and reduced by `reduce` (`Objective.reduce_loss`); its
-    metrics pooled by their own statistics (`_pooled`), a metric the objective shows (`shown`, which a
-    run selects by) refused where it states none; finite and accepted where every microbatch was; and the
-    commits' counts,
-    tokens and norms summed, its inspection the latest part's that committed (`interval.latest`), as a
-    run's interval keeps the latest sampled commit: a step of two commits (a window a rejection left part
-    filled, then the closing part of a run's last batch) reports its second's summaries, never the two
-    added. A pure function, which a step compiles as a program of its own (`dew.training.compiler`) or
-    traces within its own (`dew.training.ahead`). Where each microbatch counted its own work
-    (`parted_work`, a sampled pass count's), the step's is their sum."""
-    losses, metrics, finite, accepted, committed = zip(*outputs, strict=True)
-    report = {name: (sum(part[name] for part in metrics) if parted_work and name == TRAINING_FLOPS
-                     else _pooled(name, [part[name] for part in metrics])) for name in metrics[-1]}
-    if len(metrics) > 1:
-        # A metric that states no pooling is one microbatch's, named so (`Aux.metrics`); a shown one, which
-        # a run selects its best and its plateau by under its name, is refused.
-        unpooled = sorted(name for name in shown & set(report) if not isinstance(report[name], Pooled))
-        if unpooled:
-            raise ValueError(f"the objective shows {', '.join(unpooled)}, which state no pooling over the "
-                             "microbatches a step is read in; state each as a Ratio or Moments "
-                             "(`Aux.metrics`), or read the step whole (split=1)")
-        report = {(name if name.startswith(RECORD) or name in (TRAINING_FLOPS, TOKENS)
-                   or isinstance(value, Pooled) else f"{name}/last_microbatch"): value
-                  for name, value in report.items()}
-    loss = losses[-1]
-    if committed[-1].own is not None:
-        owns = [part.own for part in committed]
-        # Pooled as a window pools them (`Transaction.prepare_attempt`): a loss stated as one scalar as the
-        # mean of its equal microbatches', statistics by their sums.
-        scalar = all(isinstance(part, jax.Array) and part.ndim == 0 for part in owns)
-        own = reduce(jax.tree.map(lambda *values: sum(values), *owns))[0]
-        own = own / len(owns) if scalar else own
-        # The latest part that commits logs its update's loss, its window pooled, whichever part it is: a
-        # window a rejection left part filled commits at an earlier part, and the later ones open the next.
-        loss = own.astype(loss.dtype)
-        for part, update in zip(committed, losses, strict=True):
-            loss = jnp.where(part.count > 0, update, loss)
-    summed = jax.tree.map(lambda *values: sum(values),
-                          *(dataclasses.replace(part, inspected=None, own=None, finite=None,
-                                                unfinite_layer=None, unfinite_state=None)
-                            for part in committed))
-    walked = [part.unfinite_layer for part in committed if part.unfinite_layer is not None]
-    # The state the step leaves is its last part's, whose committed state's report it keeps, a leaf's
-    # index no sum over parts (row 8269).
-    summed = dataclasses.replace(summed, unfinite_layer=functools.reduce(jnp.maximum, walked) if walked
-                                 else None, unfinite_state=committed[-1].unfinite_state)
-    sample = None
-    for part in committed:
-        if part.inspected is not None:
-            sample = (part.count, part.inspected) if sample is None else latest(
-                (part.count, part.inspected), sample)
-    # A pooled statistic leaves the step as its value, the number a caller reads (`Aux.metrics`).
-    report = {name: value.mean()[0] if isinstance(value, Pooled) else value for name, value in report.items()}
-    return (loss, report, jnp.all(jnp.stack(finite)), jnp.all(jnp.stack(accepted)),
-            dataclasses.replace(summed, inspected=None if sample is None else sample[1]))
-
-
-def _pooled(name: str, values: list):
-    """A step's metric `name` from its microbatches' `values`: a recording step's evaluations every
-    microbatch's in the order they ran (`RECORD`); a `Pooled` statistic by its own pooling
-    (`Pooled.pooled`); any other its last microbatch's (`Aux.metrics`), the model FLOPs and tokens among
-    them, which every microbatch counts of the whole batch it is read from (`step_counts`)."""
-    if name.startswith(RECORD):
-        return jnp.concatenate(values)
-    if isinstance(values[-1], Pooled):
-        return Pooled.pooled(values)
-    return values[-1]
+    lowered: jax.stages.Lowered | None
+    executable: jax.stages.Compiled
 
 
 TRACING_COLLECTIONS = 50_000
@@ -338,6 +258,7 @@ _HELD_GUARD = threading.Lock()
 
 _THRESHOLDS: list[int] = []
 """Python's collection thresholds as the first open block of `held_objects` found them."""
+
 
 @contextlib.contextmanager
 def held_objects() -> Iterator[None]:
@@ -745,6 +666,10 @@ class Planned:
     sampled: SampledStep | None = None
     """The step that also summarizes what the run inspects (`Candidate.sampled`), compiled under the
     plan's options and admitted with it (`FitSearch.measured`); None in a run that inspects nothing."""
+    commit: CommitStep | None = None
+    """The commit of the window the step's microbatches pool apart (`Candidate.commit`), compiled under the
+    plan's options and admitted with it (`FitSearch.measured`); None where the step commits in its own
+    program."""
 
     @property
     def judged(self) -> jax.stages.Compiled:
@@ -794,8 +719,9 @@ class Planned:
         releasing them lets every executable the search or a guided compile made of them go, the ones the
         run steps alone held."""
         sampled = None if self.sampled is None else self.sampled._replace(lowered=None)
+        commit = None if self.commit is None else self.commit._replace(lowered=None)
         return dataclasses.replace(self, candidate=dataclasses.replace(self.candidate, program=None),
-                                   sampled=sampled)
+                                   sampled=sampled, commit=commit)
 
 
 def released(trees) -> None:
@@ -867,8 +793,13 @@ class Trials:
 
             def once() -> None:
                 nonlocal current
+                stepped: list = []
                 for part in parts:
-                    current, *_ = planned.executable(current, held, self.batch, part)
+                    current, *stepped = planned.executable(current, held, self.batch, part)
+                if planned.commit is not None:
+                    # The window its microbatches pooled apart, committed as the run commits it.
+                    loss, _, finite, *_ = stepped
+                    current, *_ = planned.commit.executable(current, held, loss, finite)
                 jax.block_until_ready(current)
 
             return profile_of(once, runs)
@@ -1228,13 +1159,19 @@ class FitSearch[LossT, EffectsT]:
     where its start fit. Its plan records it (`settled`)."""
     chosen: jax.stages.CompilerOptions | None = None
     fits_at: dict[str, tuple[int, tuple[Candidate, jax.stages.Compiled, jax.stages.CompilerOptions | None],
-                             SampledStep | None]] = dataclasses.field(default_factory=dict)
+                             SampledStep | None, CommitStep | None]] = dataclasses.field(default_factory=dict)
     """Each rung a split fitted at, by its record (`rung`, as `misses` holds a rung: a rung's modules are
     Flax modules, which need not hash), the last that fitted there (a walk's descent ends at its fewest):
-    the split, its candidate, executable and the options it compiled under, and its sampled step. The plan
-    is the one at the rung `searched` settles on (`found`)."""
+    the split, its candidate, executable and the options it compiled under, its sampled step and its
+    commit. The plan is the one at the rung `searched` settles on (`found`)."""
     sampled: SampledStep | None = None
     """The last measured candidate's sampled step (`measured`), which summarizes what the run inspects."""
+    commit: CommitStep | None = None
+    """The last measured candidate's commit, where its microbatches pool its window apart (`measured`)."""
+    whole: set[tuple[int, str]] = dataclasses.field(default_factory=set)
+    """The splits, each at its rung (`rung`), whose commit apart did not fit (`measured`), each lowered since
+    with its commit in its step's program (`stepping_whole`), a relowering's past a spill among them; another
+    rung's (its Newton-Schulz groups, its options) tries its own apart."""
     ahead: AheadOfTime | None = None
     """A step compiled ahead (`dew.training.ahead`), run in place of the search's first compile where it
     is that program (`AheadOfTime.taken`), lowered as its own compile lowered it (`handed`: within its
@@ -1439,15 +1376,15 @@ class FitSearch[LossT, EffectsT]:
         from dew.nn.kernels.templates import report
 
         with spending() as spent:
-            lowered = report.lowered_aside(lambda: self.lower(split, self.narrow, self.ns_group,
-                                                              self.gathered, self.loop_gathered),
-                                           lambda: self.relowering(split),
+            lowered = report.lowered_aside(lambda: self.relowering(split), lambda: self.relowering(split),
                                            lambda candidate: candidate.program)
         return dataclasses.replace(lowered, spent=spent)
 
     def relowering(self, split: int) -> Candidate:
-        """The step at `split` lowered afresh past a kernel that spilled (`Relowered`)."""
-        return self.lower(split, self.narrow, self.ns_group, self.gathered, self.loop_gathered)
+        """The step at `split` lowered afresh past a kernel that spilled (`Relowered`), its commit in its own
+        program where its commit apart did not fit (`whole`)."""
+        with stepping_whole() if (split, self.rung()) in self.whole else contextlib.nullcontext():
+            return self.lower(split, self.narrow, self.ns_group, self.gathered, self.loop_gathered)
 
     def after(self, candidates: Sequence[int], index: int) -> int | None:
         """The split `forecast` asks after `candidates[index]` missed."""
@@ -1606,6 +1543,23 @@ class FitSearch[LossT, EffectsT]:
                 # admitted by the same memory plan).
                 judged = None if self.sampled is None else self.sampled.executable
                 fit, headroom, admitted = self.fitting(judged, candidate, options)
+            self.commit = None
+            if fit and candidate.commit is not None:
+                # The commit of the window its microbatches pool apart, compiled under the step's options and
+                # admitted by the same memory plan: the run holds it beside the step and calls it once a step,
+                # over the step's state, its window full and its optimizer's temporaries its own.
+                committing = candidate.commit()
+                compiled = compiled_if_it_fits(committing, options, self.refusals,
+                                               relower=functools.partial(self._recommitted, split))
+                committed, _, _ = self.fitting(compiled, candidate, options)
+                if compiled is None or not committed:
+                    # Where its commit apart does not fit beside the state as the devices hold it now, the
+                    # step commits in its own program, measured as any other (`stepping_whole`): its fit, its
+                    # forecast and a later placement's or rung's search read that program's need, never the
+                    # commit's alone (row 15740's review).
+                    self.whole.add((split, self.rung()))
+                    return self.measured(split, self.lowering(split))
+                self.commit = CommitStep(committing, compiled)
         seconds = time.perf_counter() - began
         # Its memory the executable's whose fit it states, the sampled step's where it stood for the step:
         # one measurement its refusal, its diagnostics and its splits' forecast all read.
@@ -1614,6 +1568,12 @@ class FitSearch[LossT, EffectsT]:
         probe = dataclasses.replace(probe, ahead=taken, compile_seconds=seconds, spent=spent,
                                     admitted=admitted)
         return options, candidate, executable, probe, judged
+
+    def _recommitted(self, split: int) -> jax.stages.Lowered:
+        """The commit lowered afresh past a kernel that spilled (`Relowered`), its step's beside it."""
+        again = self.relowering(split).commit
+        assert again is not None
+        return again()
 
     def fits_here(self, split: int) -> bool:
         if self.ruled_out(split):
@@ -1650,7 +1610,8 @@ class FitSearch[LossT, EffectsT]:
                 self.live[(self.rung(), split)] = live
         if fit:
             assert executable is not None
-            self.fits_at[self.rung()] = (split, (candidate, executable, self.chosen), self.sampled)
+            self.fits_at[self.rung()] = (split, (candidate, executable, self.chosen), self.sampled,
+                                         self.commit)
             return True
         self.held_alone(split, candidate)
         if self.resumed is not None:
@@ -2495,6 +2456,7 @@ class FitSearch[LossT, EffectsT]:
     def found(self, split: int) -> Planned:
         """The plan at `split` on the rung the search stands at, as it fitted there (`fits_at`)."""
         at = self.rung_now()
-        fitted, (candidate, executable, options), sampled = self.fits_at[self.rung()]
+        fitted, (candidate, executable, options), sampled, commit = self.fits_at[self.rung()]
         assert fitted == split, (fitted, split)
-        return Planned(split, candidate, executable, options, self.current(), at, sampled=sampled)
+        return Planned(split, candidate, executable, options, self.current(), at, sampled=sampled,
+                       commit=commit)

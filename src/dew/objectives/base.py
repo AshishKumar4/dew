@@ -124,7 +124,7 @@ def own_objective(name: str, held: Hashable, objective: Hashable) -> None:
 
 class Pooled:
     """A statistic a step pools over the microbatches it is read in before reading it (`Aux.metrics`,
-    `dew.training.planning.whole_step`): `pooled` combines its parts as the whole batch would have made it,
+    `dew.training.whole_step.whole_step`): `pooled` combines its parts as the whole batch would have made it,
     and `mean` reads it."""
 
     def joined(self, later: Pooled) -> Pooled:
@@ -664,7 +664,7 @@ class Aux(Generic[Effects]):
     None otherwise."""
     pooled: Mapping[str, Pooled] = struct.field(default_factory=dict)
     """The statistics behind the metrics stated as `Pooled`, by name, which the trainer pools across a
-    step's microbatches (`dew.training.planning.whole_step`); set from `metrics` as an Aux is made."""
+    step's microbatches (`dew.training.whole_step.whole_step`); set from `metrics` as an Aux is made."""
     amax: Variables | None = None
     """The `nvfp4_amax` collection a delayed-scaling NVFP4 recipe's projections sowed (`Step.amax`,
     `dew.nn.dense.NVFP4_AMAX`), named and nested as their histories (`dew.nn.dense.NVFP4_HISTORY`), each a

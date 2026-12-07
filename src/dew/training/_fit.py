@@ -629,9 +629,11 @@ class FitRun:
     def hold_step(self, signature: Hashable, step: tuple, executable: jax.stages.Compiled | None,
                   planned: Planned | None, program: Hashable) -> None:
         """Hold `step`, compiled for `signature` running `program` (`PhasePasses.program`), charged the device
-        code of its `executable` and its `planned` sampled step's as every process charges it (`compiled`)."""
-        sampled = None if planned is None or planned.sampled is None else planned.sampled.executable
-        self.compiled.hold(signature, step, max(from_every_process(code_bytes(executable, sampled))))
+        code of its `executable`, its `planned` sampled step's and its commit's as every process charges it
+        (`compiled`)."""
+        beside = () if planned is None else tuple(
+            each.executable for each in (planned.sampled, planned.commit) if each is not None)
+        self.compiled.hold(signature, step, max(from_every_process(code_bytes(executable, *beside))))
         self.programs.add(program)
 
     def placing(self, phases: PhasePasses) -> Reads:

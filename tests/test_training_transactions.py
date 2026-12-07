@@ -4,6 +4,8 @@ Replay and effect commits are Dew transaction policies; Optax and Flax oracle th
 """
 
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -12,11 +14,13 @@ import pytest
 from affine_run import Counting
 from flax import linen as nn, struct
 from flax.training import dynamic_scale as dynamic_scale_lib
+from placement_parity import layouts_agree, widened_start, x64
 from reference_error import as_given, assert_as_exact, widened
 
 from dew.batch import under
 from dew.objectives import Aux, EMASpec, Objective, Ratio
 from dew.optim import OptimConfig
+from dew.state import TrainState
 from dew.training import Trainer, TrainerAdvanced
 
 
@@ -204,6 +208,64 @@ def an_accumulating_step_updates_the_optimizer_in_its_commit_alone():
                         if instruction.op not in moving
                         and any(".mu" in read or ".nu" in read for read in instruction.reads))
     assert not speculated, speculated
+
+
+def _windowed(skip: bool, seed, *, split: int, steps: int) -> dict:
+    """`steps` steps of a one-layer LM over the batches `seed` draws, each read in `split` microbatches, from
+    the start `seed` draws (`placement_parity.widened_start`; in float64 where the process runs in it, a
+    check-1 truth): a run that commits each step's window in a program of its own (`Transaction.apart`,
+    `commit_program`, row 15740), or one that skips a step not finite (`skip`), whose step's last microbatch
+    commits it under a conditional. Its program's form and its commits asserted as it runs; returns its
+    weights, each step's loss, and the updates and tokens each step's commit counted."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.lm import LMObjective
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training.model_flops import prepare_counts
+
+    def built(wide: bool) -> tuple[Trainer, LMObjective]:
+        model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
+                                  max_seq_len=8, dtype=jnp.float64 if wide else jnp.float32)
+        objective = LMObjective(model, 8)
+        return Trainer(objective, optax.adamw(1e-2), key=jax.random.key(int(seed)), split=split,
+                       advanced=TrainerAdvanced(skip_nonfinite=skip,
+                                                param_dtype="float64" if wide else None)), objective
+
+    wide = x64()
+    train, objective = built(wide)
+    rows = split * jax.device_count()
+    drawn = np.random.default_rng([15740, int(seed)])
+    # Each batch's tokens counted as a run counts them (`prepare_counts`), which its commits report.
+    batches = [prepare_counts(objective, {"text": drawn.integers(0, 64, (rows, 9), dtype=np.int32)},
+                              count_model=False) for _ in range(steps)]
+    # The float32 run's own start, drawn narrow and widened where the run is a float64 truth.
+    state = widened_start(built(wide=False)[0] if wide else train)
+    assert isinstance(state, TrainState)
+    step = train.compile(state, batches[0])
+    ops = {instruction.op for instruction in hlo_instructions(train.executable.as_text()).values()}
+    assert ("conditional" in ops) is skip, (skip, sorted(ops))
+    assert (train._compiled.planned.commit is None) is skip
+    losses, updates, tokens = [], [], []
+    for batch in batches:
+        state, loss, _, _, _, committed = step(state, batch)
+        losses.append(np.asarray(loss))
+        updates.append(int(committed.count))
+        tokens.append(np.asarray(committed.tokens))
+    # Each step's window committed once, its tokens counted there.
+    assert updates == [1] * steps and all(np.sum(each) > 0 for each in tokens), (updates, tokens)
+    return {"params": state.variables["params"], "losses": np.stack(losses),
+            "updates": np.asarray(updates, np.int32), "tokens": np.stack(tokens)}
+
+
+def test_a_split_steps_window_commits_in_a_program_of_its_own():
+    """A step read in two microbatches, its window its step's, pooled by a shared mean: each microbatch's
+    program pools it with no conditional, whose predicate a GPU reads back to the host on every call, and
+    its window commits in a program of its own the host calls once both are pooled (`Transaction.apart`,
+    `commit_program`, row 15740), once a step, its tokens counted there. It trains on par from float64
+    (check 1, `layouts_agree`) with a run whose step's last microbatch commits it under a conditional (one
+    that skips a step not finite, every step finite here), the two programs XLA fuses apart each rounding a
+    sum of the same terms its own way, their losses on par and their counts alike."""
+    layouts_agree(functools.partial(_windowed, split=2, steps=3), lambda seed: (np.int32(seed),),
+                  "a split step's window committed in a program of its own", layout=False, reference=True)
 
 
 class Matrix(Objective[Ratio, None]):
