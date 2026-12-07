@@ -84,6 +84,11 @@ class Scan:
     blocked: bool = False
     affine: bool = False
     native_io: bool = False
+    stepped: bool = False
+    """Whether the walks take the step's pre-activation and form the step as they read it, its bias the
+    parameter tile's row past the skip (`algebra.selective_step_value`, `PARAMETER_ROWS`), as mamba_ssm's
+    kernels take `delta_bias` with `delta_softplus`: no fp32 step in memory, its residual the pre-activation
+    (row 15339)."""
     forward_resident: int = 1
     priced: bool = False
     """Whether the forward is traced to be priced (`Selective._forward_seconds`): the split forward's launch
@@ -137,8 +142,8 @@ and 0.927, JS-selbar2-h100-894dfdf30); on an A100 SXM4 1.389 and 1.998 against 2
 
 
 PARAMETER_ROWS = 8
-"""The rows a program's parameter tile takes past its rates: the skip's, padded to the 8-row tiles a stream's
-rows come in."""
+"""The rows a program's parameter tile takes past its rates: the skip's, then the step's bias
+(`Scan.stepped`), padded to the 8-row tiles a stream's rows come in."""
 
 STAGED = jnp.dtype(jnp.float32)
 """The dtype the forward stages `B` and `C` in, whatever the call's, XLA widening them once before the
@@ -308,12 +313,12 @@ def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = (
                     del index, carry
                     parameters, entering = slots["parameters"], slots["entering"]
                     return ([parameters[n, :] for n in range(states)], parameters[states, :],
-                            [entering[n, :] for n in range(states)]), accumulators
+                            parameters[states + 1, :], [entering[n, :] for n in range(states)]), accumulators
 
                 vector = jnp.zeros((block,), jnp.float32)
-                (rates, skip, h0), _ = family.walk(family.fed(given, once_views, 0, 1, wg), ((taken, 0, 1),),
-                                                   ([vector] * states, vector, [vector] * states), (),
-                                                   scan.interpret)
+                (rates, skip, bias, h0), _ = family.walk(
+                    family.fed(given, once_views, 0, 1, wg), ((taken, 0, 1),),
+                    ([vector] * states, vector, vector, [vector] * states), (), scan.interpret)
 
                 def step(index, slots, h, accumulators):
                     if documents is not None:
@@ -332,7 +337,8 @@ def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = (
                     def token(t, h):
                         if documents is not None:
                             h = documents.taken(index * chunk + t, h)
-                        step_ = dts[t, :].astype(jnp.float32)
+                        step_ = (algebra.selective_step_value(dts[t, :], bias) if scan.stepped
+                                 else dts[t, :].astype(jnp.float32))
                         value = xs[t, :].astype(jnp.float32)
                         kept = None if resets is None else 1.0 - resets[t, 0].astype(jnp.float32)
                         h = token_stage(h, rates, lambda n: bs[t, n], step_, value, kept)
@@ -535,11 +541,14 @@ def _blocked_walk(walk: _BlockedChannel, blocks: int, *, repair: bool) -> None:
     scan, refs, row, channel = walk.scan, walk.refs, walk.row, walk.channel
     states, parameters, carried, interpret = scan.states, refs["parameters"], refs["carried"], scan.interpret
     skip = parameters[states, channel]
+    bias = parameters[states + 1, channel] if scan.stepped else None
     y_ref, range_ref, flags_ref = refs["y"], refs["range"], refs["flags"]
 
     def block(k, carry):
         span = pl.ds(k * walk.positions, walk.positions)
         xs, dts = walk.load(refs["x"].at[row, channel, span]), walk.load(refs["dt"].at[row, channel, span])
+        if scan.stepped:
+            dts = algebra.selective_step_value(dts, bias)
         kept = walk.load(refs["resets"].at[row, span]) == 0 if scan.packed else None
         arguments = (walk, k, span, xs, dts, kept, skip)
         if repair:
@@ -1037,6 +1046,10 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
             k = blocks - 1 - i
             span = pl.ds(k * positions, positions)
             xs, dts, dys = (load(ref.at[row, channel, span]) for ref in (x_ref, dt_ref, dy_ref))
+            if scan.stepped:
+                # The step formed as the forward formed it (`Scan.stepped`); its gradient the step's, which
+                # the scan's rule pulls back through the step's own derivatives (`_scan_backward`).
+                dts = algebra.selective_step_value(dts, parameters_ref[states + 1, channel])
             kept = 1.0 - load(resets_ref.at[row, span]) if scan.packed else None
             documents, firsts = ((None, None) if walked is None else
                                  (walked(channel), load(resets_ref.at[row, span])))
@@ -1149,7 +1162,9 @@ def _backward_launched(entry, x, dt, b, c, parameters, entered, resets, dy, dfin
         raise ValueError(f"a backward block of {positions} tokens holds no whole chunks of {scan.chunk}")
     interpret = scan.interpret
     sized = jax.ShapeDtypeStruct
-    out_type = (sized(x.shape, x.dtype), sized(x.shape, dt.dtype),
+    # The step's gradient in the step's dtype: a stepped call's (`Scan.stepped`) its fp32 step's, which the
+    # scan's rule pulls back to the pre-activation's (`_pre_activation_back`).
+    out_type = (sized(x.shape, x.dtype), sized(x.shape, jnp.float32 if scan.stepped else dt.dtype),
                 sized((rows, states, channels), jnp.float32), sized((rows, channels), jnp.float32),
                 sized((rows, states, channels), jnp.float32))
     scratch = backward_scratch(states, positions, forked=scan.forked, blocked=scan.blocked)
@@ -1223,8 +1238,10 @@ def _exceptional_blocks(x, dt, a, b, c, skip, entering, positions):
 def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic.Family, chunk: int = CHUNK,
                    block: int = block_scan.THREADS, interpret: bool = False,
                    plan: tuple[int, int] | None = None, forked: Forked | None = None, blocked: bool = False,
-                   affine: bool = False, priced: bool = False):
-    """`dew.nn.mixers.mamba.selective_scan` on the template: `x`, `dt` `[B, S, D]` (after the softplus),
+                   affine: bool = False, priced: bool = False, dt_bias=None):
+    """`dew.nn.mixers.mamba.selective_scan` on the template: `x`, `dt` `[B, S, D]` (after the softplus, or
+    its pre-activation where `dt_bias` `[D]` is given, the walks forming `algebra.selective_step(dt,
+    dt_bias)` as they read it, `Scan.stepped`; an unforked call's alone),
     `A` `[D, N]`, `B`, `C` `[B, S, N]`, `D` `[D]`, `state` `[B, D, N]` or None, `starts` `[B, S]` or None.
     Returns `(y [B, S, D], final state [B, D, N])`, `y` in `x`'s dtype, the state in fp32 as it is held (a
     decode cache takes it unrounded). The sequence is padded to whole chunks with a zero step, which neither
@@ -1244,6 +1261,9 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
     positions, resident = plan or backward_plan(target, forked=forked is not None)
     rows, length, channels = x.shape
     states = A.shape[-1]
+    stepped = dt_bias is not None
+    if stepped and forked is not None:
+        raise ValueError("a forked call's walk takes its step formed (`algebra.selective_step`)")
     if blocked:
         if forked is not None:
             raise ValueError('a token-blocked selective scan cannot walk a fork table')
@@ -1266,12 +1286,17 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
         scan = Scan(rows, padded, channels, states, CHUNK, block, family, positions, resident, interpret,
                     packed=starts is not None, launch=report.launch_digest(),
                     owned=deterministic_ops_requested(), forward_resident=fwd_res, blocked=True,
-                    affine=affine, native_io=native_io, priced=priced)
-        x, dt, b, c = laid(x), laid(dt), laid(B), laid(C)
+                    affine=affine, native_io=native_io, stepped=stepped, priced=priced)
+        x, b, c = laid(x), laid(B), laid(C)
+        dt = _step_padded(jnp.moveaxis(dt, 1, -1), axis=2, size=padded, stepped=stepped)
         rates, skip = jnp.asarray(A, jnp.float32), jnp.asarray(D, jnp.float32)
-        flags = ((_exceptional_blocks(x, dt, rates, b, c, skip, entering, forward_len),)
-                 if affine and not native_io else ())
-        y, final = scanned(x, dt, rates, b, c, skip, entering, resets, scan, *flags)
+        flags = ()
+        if affine and not native_io:
+            # The flags read the step the walks form (`Scan.stepped`), its bias along the laid channels.
+            steps = (algebra.selective_step_value(dt, jnp.asarray(dt_bias, jnp.float32)[:, None]) if stepped
+                     else dt)
+            flags = (_exceptional_blocks(x, steps, rates, b, c, skip, entering, forward_len),)
+        y, final = scanned(x, dt, rates, b, c, skip, dt_bias, entering, resets, scan, *flags)
         return jnp.moveaxis(y[..., :length], -1, 1), jnp.swapaxes(final, 1, 2)
 
     if block_scan.THREADS * positions % chunk:
@@ -1302,52 +1327,80 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
                 else jnp.swapaxes(jnp.asarray(state, jnp.float32), 1, 2))
     scan = Scan(rows, padded, channels, states, chunk, block, family, positions, resident, interpret,
                 packed=starts is not None and forked is None, launch=report.launch_digest(),
-                owned=deterministic_ops_requested(), count=count, held=held, priced=priced)
-    y, final = scanned(pad(x), pad(dt), jnp.asarray(A, jnp.float32), pad(B), pad(C),
-                       jnp.asarray(D, jnp.float32), entering, resets, scan, *table)
+                owned=deterministic_ops_requested(), count=count, held=held, stepped=stepped, priced=priced)
+    y, final = scanned(pad(x), _step_padded(dt, 1, padded, stepped=stepped), jnp.asarray(A, jnp.float32),
+                       pad(B), pad(C), jnp.asarray(D, jnp.float32), dt_bias, entering, resets, scan, *table)
     return y[:, :length], jnp.swapaxes(final, 1, 2)
 
 
-def _parameters(A, D, channels: int):
+def _step_padded(dt, axis: int, size: int, *, stepped: bool):
+    """The step `dt` padded on the end of `axis` to `size` tokens, each a token that neither decays nor
+    writes: a zero step, or under `Scan.stepped` a pre-activation of `-inf`, whose step `softplus(-inf + b)`
+    is zero exactly and its slope zero (`algebra.selective_step`)."""
+    if not stepped or dt.shape[axis] == size:
+        return zero_padded(dt, axis=axis, size=size)
+    return jnp.pad(dt, [(0, size - dt.shape[axis]) if i == axis else (0, 0) for i in range(dt.ndim)],
+                   constant_values=-jnp.inf)
+
+
+def _parameters(A, D, bias, channels: int):
     """`forward`'s parameter tile: the rates `A` transposed (`algebra.selective_decay` takes each times the
-    step to its exponential), then the skip, padded to the stream's rows."""
-    padding = jnp.zeros((PARAMETER_ROWS - 1, channels), jnp.float32)
-    return jnp.concatenate([A.T, D[None], padding])
+    step to its exponential), then the skip and the step's bias (`Scan.stepped`; zeros where the step is
+    formed), padded to the stream's rows."""
+    bias = jnp.zeros((channels,), jnp.float32) if bias is None else jnp.asarray(bias, jnp.float32)
+    padding = jnp.zeros((PARAMETER_ROWS - 2, channels), jnp.float32)
+    return jnp.concatenate([A.T, D[None], bias[None], padding])
 
 
-def _outputs(x, dt, A, B, C, D, entering, resets, scan: Scan, table):
-    params = _parameters(A, D, scan.channels)
+def _outputs(x, dt, A, B, C, D, bias, entering, resets, scan: Scan, table):
+    params = _parameters(A, D, bias, scan.channels)
     if scan.blocked:
         return blocked_forward(x, dt, B, C, params, entering, resets, scan, *table)
     return forward(x, dt, B, C, params, entering, resets, scan, table[:3])
 
 
-def _scan_primal(x, dt, A, B, C, D, entering, resets, scan: Scan, *table):
-    return _outputs(x, dt, A, B, C, D, entering, resets, scan, table)[:2]
+def _scan_primal(x, dt, A, B, C, D, bias, entering, resets, scan: Scan, *table):
+    return _outputs(x, dt, A, B, C, D, bias, entering, resets, scan, table)[:2]
 
 
-def _scan_forward(x, dt, A, B, C, D, entering, resets, scan: Scan, *table):
+def _scan_forward(x, dt, A, B, C, D, bias, entering, resets, scan: Scan, *table):
     kept = dataclasses.replace(scan, entered=True)
-    y, final, entered, stored = _outputs(x, dt, A, B, C, D, entering, resets, kept, table)
-    return (y, final), (x, dt, A, B, C, D, entered, resets, table, stored)
+    y, final, entered, stored = _outputs(x, dt, A, B, C, D, bias, entering, resets, kept, table)
+    return (y, final), (x, dt, A, B, C, D, bias, entered, resets, table, stored)
+
+
+def _pre_activation_back(dt, bias, ddt, channel_axis: int):
+    """A stepped call's pre-activation's and bias's gradients (`Scan.stepped`) from its step's `ddt`, both
+    laid with the channels at `channel_axis`: pulled back through `algebra.selective_step`'s own
+    derivatives, the binder's (the softplus's derived tangent, `precision.biased`'s fp32 sum of the bias's
+    gradient over every token, row 14320), the step formed again in XLA beside them, fused with them; the
+    pre-activation's in its own dtype."""
+    def step(pre, given):
+        return jnp.moveaxis(algebra.selective_step(jnp.moveaxis(pre, channel_axis, -1), given), -1,
+                            channel_axis)
+
+    _, pulled = jax.vjp(step, dt, bias)
+    return pulled(ddt)
 
 
 def _scan_backward(scan: Scan, residuals, grads):
-    x, dt, A, B, C, D, entered, resets, table, stored = residuals
+    x, dt, A, B, C, D, bias, entered, resets, table, stored = residuals
     dy, dfinal = grads
     if scan.blocked:
         # Under the fast forms the backward replays the blocks the forward flagged (`blocked_forward`).
         if scan.native_io:
             table = (stored,)
-        params = _parameters(A, D, scan.channels)
+        params = _parameters(A, D, bias, scan.channels)
         with report.relaunched(scan.launch):
             dx, ddt, db, dc, da, dd, dstate, _ = backward(
                 x, dt, B, C, params, entered, resets, dy.astype(x.dtype), dfinal.astype(jnp.float32), scan,
                 table)
+        ddt, dbias = _pre_activation_back(dt, bias, ddt, 1) if scan.stepped else (ddt, None)
         inputs = (dx, ddt, db.astype(B.dtype), dc.astype(C.dtype), dstate)
-        (dx, ddt, db, dc, dstate), (da, dd) = derivatives.with_gradients_formed(
-            inputs, (da.sum(0).T.astype(A.dtype), dd.sum(0).astype(D.dtype)))
-        return (dx, ddt, da, db, dc, dd, dstate, None, *(None for _ in (() if scan.native_io else table)))
+        (dx, ddt, db, dc, dstate), (da, dd, dbias) = derivatives.with_gradients_formed(
+            inputs, (da.sum(0).T.astype(A.dtype), dd.sum(0).astype(D.dtype), dbias))
+        return (dx, ddt, da, db, dc, dd, dbias, dstate, None,
+                *(None for _ in (() if scan.native_io else table)))
 
     # A forked call's table as the backward reads it: given, stored (one slot of zeros where none is held),
     # then its documents' firsts, slots and stored slots, and each block's documents (`DocumentsBack`).
@@ -1368,26 +1421,31 @@ def _scan_backward(scan: Scan, residuals, grads):
 
     # Its kernel named for the launch that traced the forward (`report.relaunched`), as JAX traces it after
     # that launch's scope ended: a spill of it refuses the launch and steps its tokens down (`Selective`).
+    steps = _step_padded(jnp.moveaxis(dt, 1, -1), 2, padded, stepped=scan.stepped)
     with report.relaunched(scan.launch):
         dx, ddt, db, dc, da, dd, dstate, dgiven = backward(
-            leading(x), leading(dt), leading(B), leading(C), _parameters(A, D, scan.channels), entered,
+            leading(x), steps, leading(B), leading(C), _parameters(A, D, bias, scan.channels), entered,
             leading(resets[..., 0]), leading(dy.astype(x.dtype)), dfinal.astype(jnp.float32), scan, tabled)
 
     def trailing(t):
         """A gradient `[R, ..., T]` back as `[R, T, ...]`, the padding's tokens dropped."""
         return jnp.moveaxis(t[..., :scan.length], -1, 1)
 
-    # `A`'s and `D`'s gradients formed in their dtypes before the inputs' cotangents leave (row 6027).
-    inputs = (trailing(dx), trailing(ddt), trailing(db).astype(B.dtype),
-              trailing(dc).astype(C.dtype), dstate, dgiven)
-    (dx, ddt, db, dc, dstate, dgiven), (da, dd) = derivatives.with_gradients_formed(
-        inputs, (da.sum(0).T.astype(A.dtype), dd.sum(0).astype(D.dtype)))
-    return (dx, ddt, da, db, dc, dd, dstate, None, *(() if not table else (dgiven, *(None,) * 5)))
+    # A stepped call's step gradient pulled back as the walk laid it, its fp32 laid back in no pass of its
+    # own: the pre-activation's, in its own dtype, laid back.
+    ddt, dbias = _pre_activation_back(steps, bias, ddt, 1) if scan.stepped else (ddt, None)
+    ddt = trailing(ddt)
+    # `A`'s, `D`'s and the step bias's gradients formed in their dtypes before the inputs' cotangents leave
+    # (row 6027).
+    inputs = (trailing(dx), ddt, trailing(db).astype(B.dtype), trailing(dc).astype(C.dtype), dstate, dgiven)
+    (dx, ddt, db, dc, dstate, dgiven), (da, dd, dbias) = derivatives.with_gradients_formed(
+        inputs, (da.sum(0).T.astype(A.dtype), dd.sum(0).astype(D.dtype), dbias))
+    return (dx, ddt, da, db, dc, dd, dbias, dstate, None, *(() if not table else (dgiven, *(None,) * 5)))
 
 
 _scan = derivatives.bind(
     derivatives.Statement("test_the_selective_scan_holds_its_orders",
-                          law=derivatives.Reverse(_scan_forward, _scan_backward), nondiff_argnums=(8,)),
+                          law=derivatives.Reverse(_scan_forward, _scan_backward), nondiff_argnums=(9,)),
     derivatives.Realization(_scan_primal, kind=derivative_kinds.KernelGlue()))
 
 
@@ -1428,7 +1486,8 @@ class Selective(base.Template[Tiles]):
     device's facts (`derived`), its launches named for the compile's reports (`report.launching`), so a launch
     whose kernels spilled steps its backward's tokens down (`report.refused_at`). Its operands are
     `dew.nn.mixers.mamba.selective_scan`'s: `x`, `dt` `[B, S, D]`, `A` `[D, N]`, `B`, `C` `[B, S, N]`, `D`
-    `[D]`, the entering state `[B, D, N]` or None and documents' first tokens `[B, S]` or None."""
+    `[D]`, the entering state `[B, D, N]` or None and documents' first tokens `[B, S]` or None; with `dt_bias`
+    `[D]`, `dt` the step's pre-activation (`selective_scan`'s, `Scan.stepped`)."""
 
     name: ClassVar[str] = "mosaic_gpu"
     config_cls: ClassVar[type[Tiles]] = Tiles
@@ -1444,8 +1503,7 @@ class Selective(base.Template[Tiles]):
     revision: int = 4
 
     def _fwd(self, x, dt, A, B, C, D, state=None, starts=None, *, forked: Forked | None = None,
-             interpret: bool = False, config: Tiles,
-             return_residuals: bool = False):
+             dt_bias=None, interpret: bool = False, config: Tiles, return_residuals: bool = False):
         from dew.nn.kernels.templates import bundles
 
         del return_residuals
@@ -1454,7 +1512,8 @@ class Selective(base.Template[Tiles]):
         assert family is not None, "a bundle claims the device's family (`recurrence_chunk.selective_kernel`)"
         return selective_scan(x, dt, A, B, C, D, state, starts, family=family, chunk=config.chunk,
                               interpret=interpret, plan=(config.positions, config.resident),
-                              forked=forked, blocked=config.blocked, affine=config.affine), None
+                              forked=forked, blocked=config.blocked, affine=config.affine,
+                              dt_bias=dt_bias), None
 
     def derived(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> Tiles | None:
         """The call's config on `target`: the backward's tokens a thread and residency, its register model's
@@ -1551,13 +1610,16 @@ class Selective(base.Template[Tiles]):
         family = bundles.of(target.generation, arguments["x"].dtype)
         assert family is not None, f"no bundle of the template claims {target.generation} (`eligible`)"
 
-        def forward(*given):
+        # A stepped call priced as it runs, its walks forming its step (`Scan.stepped`).
+        bias = tuning.shapes(arguments.get("dt_bias"))
+
+        def forward(*given, dt_bias=None):
             return selective_scan(*given, family=family, chunk=tiles.chunk,
                                   plan=(tiles.positions, tiles.resident), blocked=tiles.blocked,
-                                  affine=tiles.affine, priced=True)
+                                  affine=tiles.affine, priced=True, dt_bias=dt_bias)
 
         with generation.assumed(target), report.launching(self, ba, tiles):
-            traced = jax.make_jaxpr(forward)(*operands)
+            traced = jax.make_jaxpr(forward)(*operands, **({} if bias is None else {"dt_bias": bias}))
         if not (found := emission.launched_kernels(traced.jaxpr)):
             return None
         held = self._forward_held(ba, tiles.chunk, target)
