@@ -372,21 +372,23 @@ def test_accurate_mosaic_backward_preserves_subnormal_reciprocal_on_this_gpu():
         pytest.skip("Mosaic bf16 backward requires sm80 or later")
     rows, length, heads, width = 1, 64, 1, 64
     scale = 1.0 / 8.0
-    spans = template.spans(length, length, rows, causal=False)
 
     def draw(_seed: int):
-        q = jnp.zeros((rows, length, heads, width), jnp.bfloat16).at[:, :, :, 0].set(1.0)
-        k = jnp.zeros((rows, length, heads, width), jnp.bfloat16)
-        v = (jnp.zeros((rows, length, heads, width), jnp.bfloat16)
-             .at[:, 1, :, 0].set(jnp.bfloat16(2.0 ** 100))
-             .at[:, 2, :, 0].set(jnp.bfloat16(-(2.0 ** 100))))
-        do = jnp.zeros((rows, length, heads, width), jnp.bfloat16).at[:, :, :, 0].set(1.0)
-        m = jnp.zeros((rows, heads, length), jnp.float32)
-        total = jnp.full((rows, heads, length), 2.0 ** 127, jnp.float32)
-        acc = jnp.zeros((rows, heads, length, width), jnp.float32)
+        q = np.zeros((rows, length, heads, width), jnp.bfloat16)
+        q[:, :, :, 0] = 1.0
+        k = np.zeros((rows, length, heads, width), jnp.bfloat16)
+        v = np.zeros((rows, length, heads, width), jnp.bfloat16)
+        v[:, 1, :, 0] = 2.0 ** 100
+        v[:, 2, :, 0] = -(2.0 ** 100)
+        do = np.zeros((rows, length, heads, width), jnp.bfloat16)
+        do[:, :, :, 0] = 1.0
+        m = np.zeros((rows, heads, length), np.float32)
+        total = np.full((rows, heads, length), 2.0 ** 127, np.float32)
+        acc = np.zeros((rows, heads, length, width), np.float32)
         return q, k, v, do, m, total, acc
 
     def ours(q, k, v, do, m, total, acc):
+        spans = template.spans(length, length, rows, causal=False)
         hooks = template.Hooks(initial=template.Initial(m, total, acc))
         residuals = attention_mosaic.forward(q, k, v, spans, hooks, scale=scale,
                                              residuals=template.Kept.SPLIT, interpret=False)[1:]

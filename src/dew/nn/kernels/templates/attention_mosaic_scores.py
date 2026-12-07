@@ -92,6 +92,10 @@ class _Backward:
     inverted: bool = False
     """Whether query-walked launches receive precomputed row statistics (`peak` already safe in the fast form
     and `total` already inverted as `1 / where(total == 0, 1, total)`), hoisted out of the inner tile loop."""
+    prescaled_queries: bool = False
+    """Whether a fast-form fused launch receives queries already taken by `spec.prescale` (`by_power`), so
+    its steps read them straight from shared memory without in-loop register prescaling and `walked_sums`
+    restores dK once by `1 / spec.prescale`."""
 
     def registers(self, *, dq: bool) -> int | None:
         """A consumer's registers in its launch at its program's tiles, the dQ launch's (`dq`) or a dK/dV
@@ -128,10 +132,10 @@ class _Backward:
 
     @property
     def scaled(self) -> bool:
-        """Whether the call's queries take a power of two for their logits (`by_power`): the fused launch's
-        in registers, the keys-first launch's a stream or a stage of its own (`_dkv_step`), dK the call's
-        own queries'."""
-        return self.spec.prescale != 1.0
+        """Whether the call's queries take a power of two inside the kernel for their logits (`by_power`):
+        in registers where the fused launch did not receive `prescaled_queries`, or the keys-first launch's
+        own stream or stage (`_dkv_step`)."""
+        return self.spec.prescale != 1.0 and not self.prescaled_queries
 
     @property
     def summed(self) -> tuple[bool, ...]:
@@ -213,7 +217,6 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
             # register operand, and a packed d256 backward spilled at a thread's every register (row 12844).
             coords = _read(coords)
     if masked is not None and _splits_scores(walk):
-        stages_weights = on_weights is not None or after_weights is not None
         # Read ahead of the products, or on a scaled walk bound after S's product (below).
         tile_coords = coords
 
@@ -224,26 +227,23 @@ def _tile_scores(walk: _Backward, slots: tuple, resident: tuple, rows: tuple,
                 on_weights(algebra.value_weights(exps, w, do_slot.dtype, walk.dropped))
             return w, sl, sn
 
-        if walk.scaled:
-            # Retire prescaled Q registers before scoping dP and free S before allocating dP so peak
-            # registers hold even at the deepest ring (0 spills at 231.6 KB SMEM), while overlapping dV
+        if walk.scaled or on_weights is not None:
+            # Free S before allocating dP so peak registers hold at the deepest ring while overlapping dV
             # with dP and `_score_cotangents` via `product_with`, dV's group in flight (rows 5272, 11998).
-            s = family.registers_product(by_power(family.left_of(q_slot), walk.spec.prescale), held)
-            tile_coords = _read(coords)
+            if walk.scaled:
+                s = family.registers_product(by_power(family.left_of(q_slot), walk.spec.prescale), held)
+                tile_coords = _read(coords)
+            else:
+                s = family.product(q_slot, held, shape)
             weights, slopes, seen = prepare_weights(s)
             if after_weights is not None and not whole_operands:
                 _, dp = family.product_with(do_slot, values_t, shape, after_weights)
             else:
                 dp = family.product(do_slot, values_t, shape)
-        elif stages_weights:
-            # S's weights made as dP runs on (`Issuer.summed_together`'s `then`).
+        else:
+            # S's weights made as dP runs on (`Issuer.summed_together`'s `then`), in shared-keys steps.
             (weights, slopes, seen), dp = (read() for read in family.summed_together(
                 (shape, shape), score_products, then=(prepare_weights, None)))
-            if after_weights is not None and not whole_operands:
-                after_weights()
-        else:
-            s, dp = (read() for read in family.summed_together((shape, shape), score_products))
-            weights, slopes, seen = prepare_weights(s)
             if after_weights is not None and not whole_operands:
                 after_weights()
         exponentials = weights
