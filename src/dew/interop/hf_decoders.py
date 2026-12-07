@@ -781,12 +781,14 @@ class ReleaseRecord:
     """A loaded source's record of how its release was read (`dew.interop.Pretrained.lineage`)."""
 
     config: Mapping[str, object]
+    released: Mapping[str, object] | None
 
     @property
     def lineage(self) -> Mapping[str, object]:
         """How the release was read beside its family's own reading of its own releases
-        (`release_record`)."""
-        return release_record(self.config)
+        (`release_record`): of the release's own config (`released`) where the source holds a view of it,
+        a wrapper's language model loaded alone, else of `config`."""
+        return release_record(self.config if self.released is None else self.released)
 
 
 def release_record(config: Mapping[str, object]) -> Mapping[str, object]:
