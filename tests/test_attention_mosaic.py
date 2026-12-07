@@ -717,7 +717,7 @@ def test_shared_keys_ring_family_with_register_operands_uses_single_tma_issuer()
     with generation.assumed("sm120"):
         sm120 = generation.gpu_target()
     sm120_shared = attention_mosaic.BackwardTiles(
-        64, 64, 2, 2, fused=True, shared_keys=True, family="mma.sync.fed")
+        32, 64, 2, 2, fused=True, shared_keys=True, family="mma.sync.fed")
     fed_spans = template.spans(128, 128, 1, causal=True)
     fed_q = jax.ShapeDtypeStruct((1, 128, 4, 128), jnp.bfloat16)
     fed_k = jax.ShapeDtypeStruct((1, 128, 2, 128), jnp.bfloat16)
