@@ -619,8 +619,18 @@ FOUR_B_GH200: dict[tuple[Made, tuple[int, int]], tuple[float, float]] = {
 (what the product makes, its matrix) to the template's and XLA's median milliseconds, the faster's cell, as
 each receipt's product is (`FOUR_B_CELLS`). The template ran behind at every one (1.031-1.100x), its walk
 behind nvjet cuBLAS's at these shapes: a defect of the template's, its cells XLA's until it wins them back
-(kernel-templates.md §7). A kind with a lagging product takes XLA's dot (`grouped_matmul._declared`), so the
-GH200's dense input gradients do, those at parity elsewhere their cells' template."""
+(kernel-templates.md §7). Its lagging input gradients declare their own cells alone (`HELD_KINDS`)."""
+
+HELD_KINDS: dict[tuple[str, Made], str] = {
+    ('sm90', Made.INPUT_GRADIENT): (
+        "row 15799: a projection none of whose products launches the template takes the binder's launch "
+        "arm (`derivatives.portable_formed`), which holds 6-31 MB a layer more than gemm's own reverse at a "
+        "rematerialized step's peak; with the GH200's input gradients XLA's whole, every sm90 dense kind "
+        "would be, and tests/step_memory.py's mamba and kpool_sparse_attention steps outgrew their bound"),
+}
+"""The kinds whose lagging receipts declare their own cells alone, the kind's route held where it was (a
+scoreboard's, else the template's) against the lagging rule (`grouped_matmul._declared`), each with why:
+an interim, each entry removed once its reason is fixed, the kind then following the rule."""
 
 
 MEASURED = _measured()

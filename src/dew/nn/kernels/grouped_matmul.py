@@ -38,6 +38,7 @@ from . import generation, selection, targets, tuning
 from .generation import INHERENT
 from .grouped_cells import (
     BEHIND,
+    HELD_KINDS,
     M_EM_2,
     MEASURED,
     REFERENCE,
@@ -218,14 +219,16 @@ each its own."""
 def _declared() -> dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]]:
     """`DECLARED`, from the receipts that hold its cells (`grouped_cells`): each scoreboard's kinds
     (`SCOREBOARDS`), the template's only where every product a receipt timed of that kind is at parity
-    (none lagging, `Timing.winner`, whichever receipt timed it), the A10's and L4's (`BEHIND`), the A100's
+    (none lagging, `Timing.winner`, whichever receipt timed it; a held kind's lagging products their own
+    cells alone, `HELD_KINDS`), the A10's and L4's (`BEHIND`), the A100's
     grouped forward (`M_EM_2`), products in one launch timed apart (`TOGETHER`), and every product a receipt
     timed (`grouped_cells.timings`, the one record its recognition reads too: a TPU v5e's among them) where
     its winner is not its kind's route."""
     cells: dict[tuple[str | None, Kind], tuple[selection.Kernel[GroupedCase], str]] = {}
     lagging, timed = {}, timings()
     for timing in timed:
-        if timing.winner == REFERENCE:
+        # A held kind's lagging products declare their own cells, its route left as it was (`HELD_KINDS`).
+        if timing.winner == REFERENCE and (timing.generation, timing.made) not in HELD_KINDS:
             lagging.setdefault((timing.generation, timing.made), timing)
     for board in SCOREBOARDS:
         for made in board.times:
