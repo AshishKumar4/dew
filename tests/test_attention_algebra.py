@@ -684,3 +684,98 @@ def test_the_merges_derivatives_of_its_gradient_are_on_par(draw, order, run):
                                 seeds=SECOND_ORDER_SEEDS, run=run)
 
 
+def test_backward_hoisted_row_stats_preserve_subnormals_and_leave_no_kernel_float_div():
+    """Hoisting `safe_peak` and `correctly_rounded_divide(1, safe_total)` out of query-walked backward
+    Mosaic kernels (`_Backward.inverted`) removes every floating-point `div` from the traced kernel body,
+    keeps IEEE subnormal reciprocals and subnormal totals across the XLA-to-Mosaic boundary even under
+    flushing backends (both `_prepared_rows` and `software_divide`), and matches the unhoisted tile algebra
+    on normal rows across accurate and dropped modes."""
+    from generation_support import _ON_CPU
+    from reference_error import equations
+
+    from dew.nn import division
+    from dew.nn.float_bits import stored_zero
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import (
+        attention_backward_algebra as bwd_algebra,
+        attention_mosaic,
+        attention_mosaic_backward as mosaic_bwd,
+    )
+
+    if _ON_CPU:
+        q = jax.ShapeDtypeStruct((1, 4096, 16, 256), jnp.bfloat16)
+        k = jax.ShapeDtypeStruct((1, 4096, 4, 256), jnp.bfloat16)
+        row = jax.ShapeDtypeStruct((1, 16, 4096), jnp.float32)
+        idx = jax.ShapeDtypeStruct((1, 16, 4096), jnp.int32)
+        split = template.Split(jax.ShapeDtypeStruct((1, 16, 4096, 256), jnp.float32), row, row, row)
+        spans = template.spans(4096, 4096, 1, causal=True)
+        with generation.assumed("sm90"):
+            jaxpr = jax.make_jaxpr(
+                lambda q, k, v, do, r: attention_mosaic.backward(q, k, v, spans, None, do, residuals=r,
+                                                                 accurate=False))(
+                q, k, k, q, (row, row, idx, split)).jaxpr
+        kernels = [eqn for eqn in equations(jaxpr)
+                   if eqn.primitive.name in ("pallas_call", "core_map", "mpmd_map")]
+        assert kernels, "expected a traced Mosaic GPU backward kernel"
+        float_divs = [
+            inner for kernel in kernels for inner in equations(kernel.params)
+            if inner.primitive.name == "div" and jnp.issubdtype(inner.outvars[0].aval.dtype, jnp.floating)
+        ]
+        assert not float_divs, float_divs
+
+    boundary_totals = jnp.array(
+        [0.0, 1.0, 3.5, 2.0 ** 126, 2.0 ** 127, 3.0 * (2.0 ** 126), np.float32(2.0 ** -149)],
+        jnp.float32,
+    )
+    expected_inv = np.array(
+        [1.0, 1.0, np.float32(np.float64(1.0) / np.float64(3.5)), np.float32(2.0 ** -126),
+         np.float32(2.0 ** -127), np.float32(np.float64(1.0) / np.float64(3.0 * (2.0 ** 126))),
+         np.float32(np.inf)],
+        np.float32,
+    )
+    boundary_peak = jnp.zeros_like(boundary_totals)
+    prepared_inv = jax.jit(lambda p, t: mosaic_bwd._prepared_rows(p, t, accurate=True)[1])(
+        boundary_peak, boundary_totals)
+    software_inv = jax.jit(lambda t: division.software_divide(
+        jnp.float32(1.0), jnp.where(stored_zero(t), jnp.float32(1.0), t)))(boundary_totals)
+    np.testing.assert_array_equal(np.asarray(prepared_inv, np.float32).view(np.uint32),
+                                  expected_inv.view(np.uint32))
+    np.testing.assert_array_equal(np.asarray(software_inv, np.float32).view(np.uint32),
+                                  expected_inv.view(np.uint32))
+
+    logits = jnp.array([[-1.5, 0.25, -jnp.inf, 0.0], [2.0, -3.0, 1.0, 0.5],
+                        [-jnp.inf, -jnp.inf, -jnp.inf, -jnp.inf], [0.0, 0.0, 0.0, 0.0]], jnp.float32)
+    products = jnp.array([[0.5, -1.0, 2.0, 0.25], [-0.25, 3.0, 0.5, -0.5],
+                          [jnp.inf, -jnp.inf, 0.0, 1.0], [1.0, -1.0, 0.5, -0.5]], jnp.float32)
+    peak = jnp.array([0.25, 2.0, -jnp.inf, 0.0], jnp.float32)
+    total = jnp.array([3.5, 1.0, 0.0, 2.0 ** 126], jnp.float32)
+    anchor = jnp.array([0.5, 0.25, 0.0, -0.25], jnp.float32)
+    delta = jnp.array([0.125, -0.5, 0.0, 0.75], jnp.float32)
+    seen = jnp.array([[True, True, False, True], [True, True, True, True],
+                      [False, False, False, False], [True, True, True, True]])
+    keep = jnp.array([[1.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0],
+                      [0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]], jnp.float32)
+    at_anchor = jnp.array([[True, False, False, False], [False, False, True, False],
+                           [False, False, False, False], [False, True, False, False]])
+    for accurate in (False, True):
+        row_peak, inv_total = mosaic_bwd._prepared_rows(peak, total, accurate=accurate)
+        raw_w = bwd_algebra.derived_weights(keys_first=False, accurate=accurate, inverted=False).mapped(
+            {"logits": logits, "peak": peak, "total": total})
+        inv_w = bwd_algebra.derived_weights(keys_first=False, accurate=accurate, inverted=True).mapped(
+            {"logits": logits, "peak": row_peak, "total": inv_total})
+        for expected, actual in zip(raw_w, inv_w, strict=True):
+            np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+        for dropped in (False, True):
+            tiles = {"logits": logits, "products": products, "peak": peak, "total": total,
+                     "anchor": anchor, "delta": delta, "seen": seen, "at_anchor": at_anchor,
+                     **({"keep": keep} if dropped else {})}
+            raw_c = bwd_algebra.derived_cotangents(
+                keys_first=False, dropped=dropped, masked=True, accurate=accurate, anchored=True,
+                inverted=False).mapped(tiles)
+            inv_c = bwd_algebra.derived_cotangents(
+                keys_first=False, dropped=dropped, masked=True, accurate=accurate, anchored=True,
+                inverted=True).mapped({**tiles, "peak": row_peak, "total": inv_total})
+            for expected, actual in zip(raw_c, inv_c, strict=True):
+                np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+

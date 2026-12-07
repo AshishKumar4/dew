@@ -421,12 +421,12 @@ def test_a_loop_passing_messages_trains_sampled_counts_exits_and_narrow_copies()
 def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes(watched):
     """A bf16 decoder passing messages over an exit-gated loop (`Loop.messages`, `exit_gate=True`), every
     block rematerialized (`full`), compiled ahead on two compile-only H100s splitting its rows: its live
-    memory past its arguments grows from three passes to seven by no more than a message-free loop's growth
-    plus the added passes' saved banks, rather than holding deferred fp32 merge intermediates or un-summed
-    bank cotangents live across its passes (row 11713); so too where the step watches its MLPs. Each a cell
-    of its own (row 11902: their six compiles in one cell took 360 s), its loop two layers of a block each,
-    two blocks as four layers of two are, each pass's body half theirs to compile (row 13685: four layers'
-    four compiles took 400 s a cell on armada)."""
+    memory past its arguments exceeds a message-free loop's at seven passes by no more than it does at three
+    (none where it holds less there) plus the added passes' saved banks, rather than holding deferred fp32
+    merge intermediates or un-summed bank cotangents live across its passes (row 11713); so too where the
+    step watches its MLPs. Each a cell of its own (row 11902: their six compiles in one cell took 360 s),
+    its loop two layers of a block each, two blocks as four layers of two are, each pass's body half theirs
+    to compile (row 13685: four layers' four compiles took 400 s a cell on armada)."""
     from step_memory import MIXER_HEAD, MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH, STEP_LAYOUT
     from token_support import token_rows
 
@@ -462,7 +462,6 @@ def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes(w
     # Three passes to seven, each program's later passes under one scan: two passes' one later pass is
     # traced alone, a scan of one being no program of its own (`looping._Passes.fixed`).
     plain_two, plain_six = live_past_args(3, None), live_past_args(7, None)
-    plain_growth = plain_six - plain_two
     # Four added passes each hold beyond a message-free loop's its saved bf16 bank [B/fsdp, S, blocks, D]
     # and that bank's one summed cotangent: two banks a pass.
     added_banks = 4 * (MIXER_ROWS // devices) * MIXER_LENGTH * 2 * MIXER_WIDTH * 2
@@ -470,10 +469,13 @@ def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes(w
     # own rules), its sampled step the one compiled.
     inspection = Inspection(modules=("*MLP",), every=1) if watched else None
     msg_two, msg_six = live_past_args(3, spec, inspection), live_past_args(7, spec, inspection)
-    msg_growth = msg_six - msg_two
-    assert msg_growth <= plain_growth + 2 * added_banks, (
-        f"cross-pass live growth {msg_growth} B, watching {inspection}, exceeded plain growth "
-        f"{plain_growth} B + 2 * added_banks {2 * added_banks} B "
+    # The seven passes' excess over a message-free loop's, held to the three passes' (none where those hold
+    # less) and the added passes' banks: a three-pass program the compiler lays out tighter than the plain
+    # one lends the seven-pass bound nothing (row 15892).
+    excess_two, excess_six = max(msg_two - plain_two, 0), msg_six - plain_six
+    assert excess_six <= excess_two + 2 * added_banks, (
+        f"cross-pass excess over plain at seven passes {excess_six} B, watching {inspection}, exceeded "
+        f"its excess at three {excess_two} B + 2 * added_banks {2 * added_banks} B "
         f"(msg: {msg_two} -> {msg_six}, plain: {plain_two} -> {plain_six})")
 
 
