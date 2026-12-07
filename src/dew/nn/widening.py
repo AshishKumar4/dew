@@ -386,7 +386,10 @@ def narrowed_products(jaxpr: jcore.Jaxpr, upcast: Mapping[jcore.Var, _Upcast] | 
                     params = {**found.upcast.params, "new_dtype": found.dtype}
                     if "sharding" in params:
                         params["sharding"] = None
-                    equations.append(found.upcast.replace(invars=[atom], outvars=[rounded], params=params))
+                    # The rounding back is the product's own: its context (placement, XLA metadata) and
+                    # source, never the upcast's, which may lie in its caller.
+                    equations.append(found.upcast.replace(invars=[atom], outvars=[rounded], params=params,
+                                                          ctx=equation.ctx, source_info=equation.source_info))
                     read.append(rounded)
                 params = {**equation.params, "preferred_element_type": made.dtype}
                 equation = equation.replace(invars=[*read, *equation.invars[2:]], params=params)

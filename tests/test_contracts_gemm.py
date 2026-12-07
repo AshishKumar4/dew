@@ -1879,6 +1879,38 @@ def test_narrowing_reaches_the_bodies_the_widening_keeps_and_leaves_a_kernels_an
                     "rule": {wide}}, read
 
 
+def test_a_products_narrowing_rounds_back_in_the_products_own_context():
+    """An exact upcast made in a caller's name scope and read by a product within a jit, in the product's
+    own: the narrowing rounds the binder back beside the product (`widening.narrowed_products`, row 15862),
+    the product reading bf16, and the cast takes the product's equation context and source, never the
+    caller's upcast's."""
+    from jax.core import ShapedArray
+    from jax.extend import core as jcore
+
+    from dew.nn import programs, widening
+
+    def inner(wide, w):
+        with jax.named_scope("product"):
+            return jax.lax.dot_general(wide, w.astype(jnp.float32), (((1,), (0,)), ((), ())))
+
+    def program(x, w):
+        with jax.named_scope("caller"):
+            wide = x.astype(jnp.float32)
+        return jax.jit(inner)(wide, w)
+
+    operand = jnp.ones((8, 8), jnp.bfloat16)
+    narrowed = widening.narrowed_products(jax.make_jaxpr(program)(operand, operand).jaxpr)
+    [call] = [equation for equation in narrowed.eqns if equation.primitive is jcore.primitives.jit_p]
+    body = list(programs.equations(call.params["jaxpr"]))
+    [product] = [equation for equation in body if equation.primitive is jax.lax.dot_general_p]
+    [cast] = [equation for equation in body if equation.primitive is jax.lax.convert_element_type_p
+              and equation.params["new_dtype"] == jnp.bfloat16]
+    read = [str(atom.aval.dtype) for atom in product.invars if isinstance(atom.aval, ShapedArray)]
+    assert read == ["bfloat16", "bfloat16"], product
+    assert "product" in str(product.source_info.name_stack), product.source_info.name_stack
+    assert (cast.source_info, cast.ctx) == (product.source_info, product.ctx), cast
+
+
 def test_a_widened_spans_kind_states_nothing_its_widened_body_does_not_hold():
     """A launch whose meaning marks its product of a token's row read by two routes as a protected span
     naming its operation (`Protected.computes`), which JAX differentiates as a call: the wide pullback enters
