@@ -123,13 +123,22 @@ ROW_BLOCKS = 12
 """The heuristic reverse's row blocks a program walks at least, so the two fp32
 partial rows it writes stay a small share of what it reads."""
 MAX_PROGRAMS = 1024
-ROW_BLOCK = 4096
-"""A SwiGLU launch's heuristic elements a program (apart or packed), a row's whole up to that many
-columns. Of the configs measured at Qwen3.5-0.8B's 24576 rows of 2 x 3584 (bf16, 2026-10-15), a whole row
-of 4096 with four warps was the fastest packed forward on an A100 80GB and an H100 and within 1% of the
-fastest reverse, level with the apart kernel's best (forward 0.323 against 0.315 ms on the A100, 0.181
-against 0.178 on the H100), where 512 columns, the largest power of two dividing the width, lost 3 to
-10%."""
+ROW_BLOCK = 2048
+"""A SwiGLU launch's heuristic elements a program (apart or packed), a row's whole up to that many columns
+(`row_block`): on a GH200 (bf16, four warps) faster than 4096 at every row width timed from 1024 to 17,408
+but those whose second 2048-column tile is at most half full (2560, 3072)."""
+
+
+def row_block(width: int) -> int:
+    """A `_Rows` launch's heuristic elements a program over rows `width` wide: `ROW_BLOCK`, or twice it
+    where a row's last tile of `ROW_BLOCK` (`_row_tile`'s columns) is at most half full and its last tile of
+    twice it fuller: a program that walks mostly masked columns costs its whole tile's time."""
+    def fill(block: int) -> float:
+        columns = _row_tile(width, block)[1]
+        return (width % columns or columns) / columns
+
+    narrow, wider = fill(ROW_BLOCK), fill(2 * ROW_BLOCK)
+    return 2 * ROW_BLOCK if narrow <= 0.5 and wider > narrow else ROW_BLOCK
 
 
 def _neighbours[C: (RowsConfig, ReverseConfig, BlockConfig)](config: C,
@@ -1384,7 +1393,7 @@ def _packed_backward(gate_up_ref, dy_ref, d_ref, *, block: int, interpret: bool)
 
 @dataclasses.dataclass(frozen=True)
 class _Rows(tuning.KernelOp):
-    """An elementwise launch over `[rows, width]` operands (`_tile_of`): a program a tile of `ROW_BLOCK`
+    """An elementwise launch over `[rows, width]` operands (`_tile_of`): a program a tile of `row_block`'s
     elements, the whole row up to that many columns and as many rows as the rest holds, four warps. Its
     picks' revision 2: a config's block a tile of elements, which a packed launch's revision 1 timed as a
     row's columns alone (row 12971)."""
@@ -1393,14 +1402,23 @@ class _Rows(tuning.KernelOp):
     revision: int = 2
 
     def _get_heuristics_config(self, ba) -> BlockConfig:
-        return BlockConfig(ROW_BLOCK, 4)
+        return BlockConfig(row_block(self._width(ba)), 4)
+
+    def _width(self, ba) -> int:
+        """The columns of a row the launch's programs tile (`_row_grid`'s width): its last operand's."""
+        return ba.arguments[self.ROWS[-1]].shape[-1]
 
     def keeps(self, ba, config: Hashable) -> bool:
         # Its block derived from its operands' shapes alone, read after their trace as during it.
         return self.offered_again(ba, config)
 
     def variants(self, ba) -> tuple[BlockConfig, ...]:
-        return _neighbours(ba.heuristics_config, block=(128, 4 * ROW_BLOCK), warps=WARPS)
+        # The tiles either side of each of `row_block`'s two, so a row taking `ROW_BLOCK` still offers four
+        # times it, as when its heuristic took twice it.
+        config = ba.heuristics_config
+        doubled = dataclasses.replace(config, block=2 * ROW_BLOCK)
+        steps = {'block': (128, 8 * ROW_BLOCK), 'warps': WARPS}
+        return tuple(dict.fromkeys((*_neighbours(config, **steps), *_neighbours(doubled, **steps))))
 
 
 def _launch(kernel, name: str, operands, outputs, grid: tuple[int, ...], config: BlockConfig,
@@ -1445,6 +1463,10 @@ class PackedSwigluForward(_Rows):
     """SwiGLU's forward launch over a packed projection's output, read in place (`_packed_forward`)."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('gate_up',)
+
+    def _width(self, ba) -> int:
+        # Its programs tile a row's up half (`_row_grid`'s width), the packed row's half.
+        return ba.arguments['gate_up'].shape[-1] // 2
 
     def _fwd(self, gate_up: jax.Array, *, interpret: bool, config: BlockConfig,
              return_residuals: bool = False):
