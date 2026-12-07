@@ -377,3 +377,24 @@ def a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses(without_deterministic_o
     with jax.set_mesh(Mesh(np.array([cpu]), ("data",))):
         jitted = jax.jit(jax.value_and_grad(seams))(x)
     assert {device for value in (*eager, *jitted) for device in value.devices()} == {cpu}
+
+
+def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padded_row():
+    """An activation after the fused norm whose derivative is a custom rule reading its input's shape (an
+    identity whose tangent is twice its direction, `jnp.full(y.shape, 2)`), on a row whose width (31) the
+    kernel's tile pads: its gradients are the rule's, the rule traced at the logical shape and retiled
+    (`norm_swiglu._tangents`), not replayed at the tile's shape against the logical one's arrays."""
+    @jax.custom_jvp
+    def doubled_slope(y):
+        return y
+
+    @doubled_slope.defjvp
+    def _(primals, tangents):
+        (y,), (dy,) = primals, tangents
+        return y, dy * jnp.full(y.shape, 2, y.dtype)
+
+    assert norm_swiglu.elementwise(doubled_slope, (2, 3, 31))
+    fused, plain = _fused_norm(doubled_slope)
+    compare((functools.partial(plain, jnp.float32), fused, functools.partial(plain, jnp.float64)),
+            lambda draw: norm_operands((2, 3, 31), jnp.float32, jnp.float32, draw), ("y", "x", "weight"),
+            SEEDS[(2, 3, 31)])

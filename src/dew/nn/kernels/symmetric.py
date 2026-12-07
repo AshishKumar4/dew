@@ -13,8 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax.typing import PrecisionLike
 
-from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import Realization, Statement, bind, contracted
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.precision import at_least_fp32, exact_products
@@ -251,28 +250,29 @@ def _symmetric_poly_bwd(precision: PrecisionLike, a: jax.Array, coeffs: jax.Arra
 
 
 def _launched_polynomial(precision: PrecisionLike, out_dtype, interpret_on_cpu: bool):
-    """The native polynomial, its value the SYRK launch's, its first reverse order its pullback
-    (`_symmetric_poly_bwd`) and every other order XLA's of its portable formula over its matrix widened
-    (`generation.linear_tangent`). Its pullback is declared, not bound to a meaning (`derivatives.bind`):
-    it forms each product before the square's coefficient scales it, exact at both ends of the range, where
-    any formula's own reverse mode scales first, the cotangent (`c2 (A @ A)`: `c2 = 2^100` under a cotangent
-    of `2^40 I` made `2^140`, the gradient `2^81 I`) or an operand (`(c2 A) @ A`: `c2 A` of a bf16
-    `2^-60 I` at `c2 = 2^-100` flushed to zero, half of the gradient `2^-59 I` lost)."""
-    def forward(a, coeffs):
+    """The native polynomial, its value the SYRK launch's, bound by its meaning, its portable formula over its
+    matrix widened (`derivatives.bind`), its launch stating its own first reverse order
+    (`_symmetric_poly_bwd`, `Realization.pulled`), every other order XLA's of the meaning: the pullback
+    forms each product before the square's coefficient scales it, exact at both ends of the range, where the
+    meaning's own reverse mode scales first, the cotangent (`c2 (A @ A)`: `c2 = 2^100` under a cotangent of
+    `2^40 I` made `2^140`, the gradient `2^81 I`) or an operand (`(c2 A) @ A`: `c2 A` of a bf16 `2^-60 I` at
+    `c2 = 2^-100` flushed to zero, half of the gradient `2^-59 I` lost)."""
+    def value(a, coeffs):
         return _syrk_run(a, coeffs, transpose=False, conjugate=False, precision=precision,
-                         out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu), ()
+                         out_dtype=out_dtype, interpret_on_cpu=interpret_on_cpu)
 
-    def backward(saved, operands, cotangent):
+    def pulled(saved, operands, cotangent, live):
         del saved
         a, coeffs = operands
-        return _symmetric_poly_bwd(precision, a, coeffs, cotangent)
+        gradients = _symmetric_poly_bwd(precision, a, coeffs, cotangent)
+        return tuple(gradients[index] for index in live)
 
     def portable(a, coeffs):
         return _syrk_portable(a.astype(at_least_fp32(a.dtype)), coeffs, transpose=False, conjugate=False,
                               precision=precision, out_dtype=out_dtype)
 
-    return contracted("test_a_symmetric_gram_and_polynomial_hold_every_order")(
-        generation.linear_tangent(forward, backward, portable, kind=KernelGlue()))
+    return bind(Statement("test_a_symmetric_gram_and_polynomial_hold_every_order", meaning=portable),
+                Realization(value, launch=True, pulled=pulled))
 
 
 def symmetric_polynomial(a: jax.Array, coeffs, *, precision: PrecisionLike = None, out_dtype=None,
