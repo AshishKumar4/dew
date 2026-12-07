@@ -16660,6 +16660,21 @@ null,
 1.414,
 4167688192
 ],
+"tests/test_contracts_gemm.py::test_a_bound_launch_holds_every_order[near the largest]": [
+0.931,
+0.861,
+4167688192
+],
+"tests/test_contracts_gemm.py::test_a_bound_launch_holds_every_order[near the least normal]": [
+0.97,
+2.181,
+4167688192
+],
+"tests/test_contracts_gemm.py::test_a_bound_launch_holds_every_order[normal]": [
+0.97,
+1.439,
+4167688192
+],
 "tests/test_contracts_gemm.py::test_a_broadcast_summing_its_gradient_wide_holds_every_order[near the largest]": [
 0.804,
 null,
@@ -16783,21 +16798,6 @@ null,
 "tests/test_contracts_gemm.py::test_a_once_rounded_biased_layer_holds_every_order[normal]": [
 2.333,
 5.399,
-4167688192
-],
-"tests/test_contracts_gemm.py::test_a_portable_formed_rule_holds_every_order[near the largest]": [
-0.931,
-0.861,
-4167688192
-],
-"tests/test_contracts_gemm.py::test_a_portable_formed_rule_holds_every_order[near the least normal]": [
-0.97,
-2.181,
-4167688192
-],
-"tests/test_contracts_gemm.py::test_a_portable_formed_rule_holds_every_order[normal]": [
-0.97,
-1.439,
 4167688192
 ],
 "tests/test_contracts_gemm.py::test_a_portable_grouped_projection_holds_every_order[near the least normal]": [

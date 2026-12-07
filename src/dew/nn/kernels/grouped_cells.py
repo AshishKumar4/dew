@@ -627,7 +627,7 @@ GH200_KINDS: dict[Made, str] = dict.fromkeys(
 """The GH200's dense kinds XLA's dot takes whole, each with why (`grouped_matmul._declared`): those the
 template runs behind at the products `GH200_DENSE` re-timed, their products it won its own cells. Its input
 gradients keep the template though it lags there too (row 15799): a projection none of whose products
-launches the template takes the binder's launch arm (`derivatives.portable_formed`), which holds more a
+launches the template takes the binder's launch arm (`derivatives.bind`'s), which holds more a
 layer than gemm's own reverse at a rematerialized step's peak, and with every sm90 dense kind XLA's,
 tests/step_memory.py's mamba and kpool_sparse_attention steps outgrew their bound; they join once it holds
 no more."""

@@ -170,7 +170,7 @@ def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.A
         return tuple(_merged(each, mixed[:, :, site], controller, spec, eps)
                      for site, (each, (_, _, *controller)) in enumerate(zip(reads, parameters, strict=True)))
     parameters = tuple((merge.depth.scale, merge.depth.kernel, *merge.controller()) for merge in merges)
-    return bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=merged),
+    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=merged),
                 Realization(merged, launch=True))(reads, bank, parameters)
 
 

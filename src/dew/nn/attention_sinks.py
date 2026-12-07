@@ -30,7 +30,7 @@ def sink_softmax(logits: jax.Array, sinks: jax.Array, dtype: Dtype | None = None
     def portable(logits, sinks):
         return _weights(logits, sinks, dtype)
 
-    return bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=portable),
+    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))(logits, sinks)
 
 

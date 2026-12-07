@@ -1397,15 +1397,22 @@ def test_a_frozen_fp8_product_holds_every_order(edge):
                     plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_portable_formed_rule_holds_every_order(edge):
-    """An XLA program whose last operand is a parameter through the rule (`derivatives.portable_formed`:
-    its value and every derivative XLA's of it, its reverse mode's cotangents leaving together): every order,
-    forward and reverse, under a nested jit and a scan, in the rows and the parameter, finite wherever
-    float64 is a normal float32 and wherever the program itself (its float64 run the truth) is, at values
-    near float32's ends."""
-    from dew.nn.derivatives import portable_formed
+def _launch(meaning):
+    """`meaning` bound as a launch of itself (`derivatives.bind`'s launch arm): its value and every
+    derivative XLA's of it, through the launch's rule."""
+    from dew.nn.derivatives import Realization, Statement, bind
 
+    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=meaning),
+                Realization(meaning, launch=True))
+
+
+@pytest.mark.parametrize("edge", EDGES)
+def test_a_bound_launch_holds_every_order(edge):
+    """An XLA program whose last operand is a parameter bound as a launch of itself (`derivatives.bind`'s
+    launch arm: its value and every derivative XLA's of it, its reverse mode's cotangents leaving together):
+    every order, forward and reverse, under a nested jit and a scan, in the rows and the parameter, finite
+    wherever float64 is a normal float32 and wherever the program itself (its float64 run the truth) is, at
+    values near float32's ends."""
     primals = normal_draw(6471, (4, 32, 64), (64,), scale=EDGES[edge])
     direction = normal_draw(6472, (4, 32, 64), (64,), scale=EDGES[edge])
     (cotangent,) = normal_draw(6473, (4, 32, 64))
@@ -1413,8 +1420,7 @@ def test_a_portable_formed_rule_holds_every_order(edge):
     def plain(rows, weight):
         return jnp.tanh(rows) * weight + rows * rows
 
-    assert_contract(portable_formed(plain), primals, direction, cotangent, f"a portable formed rule {edge}",
-                    plain_fn=plain)
+    assert_contract(_launch(plain), primals, direction, cotangent, f"a bound launch {edge}", plain_fn=plain)
 
 
 def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
@@ -1565,39 +1571,37 @@ def _second_order(meaning, tokens, matrix):
 
 @pytest.mark.parametrize("jitted", [False, True], ids=["eager", "jit"])
 def test_a_launchs_gathered_routes_sum_their_cotangents_wide(jitted):
-    """A launch bound by its meaning (`derivatives.portable_formed`) whose meaning reads one bf16 token's row
-    by two routes (a gather) into an fp32 product: the token's cotangent the routes' cotangents 256 and
-    -255.5 summed in float32 and rounded once, 0.5, as a kernel's pullback sums its routes (row 12396), where
+    """A launch bound by its meaning (`_launch`) whose meaning reads one bf16 token's row by two routes (a
+    gather) into an fp32 product: the token's cotangent the routes' cotangents 256 and -255.5 summed in
+    float32 and rounded once, 0.5, as a kernel's pullback sums its routes (row 12396), where
     the routes' cotangents each rounded to bf16 first (-255.5 to -256) summed 0 (row 15786: a launch's wide
     pullback, `widening.wide_pullback`)."""
-    from dew.nn.derivatives import portable_formed
 
     matrix = jnp.eye(4, dtype=jnp.bfloat16)
     staged = jax.jit if jitted else (lambda function: function)
-    pulled = staged(lambda tokens: _tokens_cotangent(portable_formed(_gathered_twice), tokens, matrix))(
+    pulled = staged(lambda tokens: _tokens_cotangent(_launch(_gathered_twice), tokens, matrix))(
         jnp.ones((1, 4), jnp.bfloat16))
     assert pulled.dtype == jnp.bfloat16
     assert float(pulled[0, 0]) == 0.5
 
 
 def test_a_launchs_second_order_sums_its_gathered_routes_wide_and_leaves_the_rest_typed():
-    """Forward over reverse through a launch bound by its meaning (`derivatives.portable_formed`): the
+    """Forward over reverse through a launch bound by its meaning (`_launch`): the
     tangent of a bf16 token's cotangent along its matrix, the token's row read by two routes whose
     cotangents are 256 and -255.5, sums those routes in float32 and rounds once, 0.5, as the launch's first
     order does (`generation.linear_tangent`'s `wide_orders`, its pulled rule's tangent through
     `widening.wide_pullback`, row 13588), where each rounded to bf16 first summed 0. A launch whose routes
     meet nowhere (one row each, no gather) has the second order JAX's own, bit for bit."""
-    from dew.nn.derivatives import portable_formed
 
     def apart(tokens, matrix):
         return jnp.dot(tokens.astype(jnp.float32), matrix.astype(jnp.float32))
 
     matrix = jnp.eye(4, dtype=jnp.bfloat16)
-    found = _second_order(portable_formed(_gathered_twice), jnp.ones((1, 4), jnp.bfloat16), matrix)
+    found = _second_order(_launch(_gathered_twice), jnp.ones((1, 4), jnp.bfloat16), matrix)
     assert found.dtype == jnp.bfloat16
     assert float(found[0, 0]) == 0.5, found
     rows = jnp.asarray([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], jnp.bfloat16)
-    np.testing.assert_array_equal(np.asarray(_second_order(portable_formed(apart), rows, matrix)),
+    np.testing.assert_array_equal(np.asarray(_second_order(_launch(apart), rows, matrix)),
                                   np.asarray(_second_order(apart, rows, matrix)))
 
 
@@ -1608,7 +1612,6 @@ def test_a_launchs_routes_sum_wide_through_a_declared_tangents_rule():
     -255.5 in float32 and round once, 0.5, the wide pullback entering the rule's span
     (`widening.WIDENED_CALLS`), where the span bound typed rounded -255.5 to -256 first and summed 0 (rows
     15786, 13588)."""
-    from dew.nn.derivatives import portable_formed
     from dew.nn.kernels import xla_products
 
     def projected(tokens, matrix):
@@ -1617,7 +1620,7 @@ def test_a_launchs_routes_sum_wide_through_a_declared_tangents_rule():
                                                 None, jnp.float32)
 
     tokens, matrix = jnp.ones((1, 4), jnp.bfloat16), jnp.eye(4, dtype=jnp.bfloat16)[None]
-    launched = portable_formed(projected)
+    launched = _launch(projected)
     first = jax.jit(functools.partial(_tokens_cotangent, launched))(tokens, matrix)
     second = _second_order(launched, tokens, matrix)
     assert (first.dtype, second.dtype) == (jnp.bfloat16, jnp.bfloat16)
@@ -1630,13 +1633,12 @@ def test_a_launchs_overlapping_maximum_windows_sum_their_cotangents_wide():
     float32 and rounded once, 0.5 (JAX's reverse of a windowed maximum, `select_and_scatter_add`, among the
     sums `widening.SUMS`), where each rounded to bf16 first summed 0; its selection compares the operand's
     exact upcast, choosing as it did (row 15786)."""
-    from dew.nn.derivatives import portable_formed
 
     def windows(x):
         return jax.lax.reduce_window(x, -jnp.inf, jax.lax.max, (2,), (1,), "VALID").astype(jnp.float32)
 
     x = jnp.asarray([1.0, 2.0, 1.0], jnp.bfloat16)
-    pulled = jax.jit(lambda x: jax.vjp(portable_formed(windows), x)[1](jnp.asarray([256.0, -255.5]))[0])(x)
+    pulled = jax.jit(lambda x: jax.vjp(_launch(windows), x)[1](jnp.asarray([256.0, -255.5]))[0])(x)
     assert pulled.dtype == jnp.bfloat16
     assert [float(value) for value in pulled] == [0.0, 0.5, 0.0], pulled
 
@@ -1648,8 +1650,6 @@ def test_a_launchs_widened_checkpoint_replays_the_custom_derivative_its_recomput
     `jax.jit` (row 15786)."""
     from contract_support import normal_drawn
 
-    from dew.nn.derivatives import portable_formed
-
     def meaning(x, w):
         return jax.checkpoint(lambda x: jax.nn.relu(x) * x)(x) * w
 
@@ -1657,7 +1657,7 @@ def test_a_launchs_widened_checkpoint_replays_the_custom_derivative_its_recomput
         return jax.jit(jax.grad(lambda x, w: function(x, w).sum(), argnums=(0, 1)))
 
     x, w = normal_drawn(15786, (8,), (8,))(0)
-    found, expected = summed(portable_formed(meaning))(x, w), summed(meaning)(x, w)
+    found, expected = summed(_launch(meaning))(x, w), summed(meaning)(x, w)
     # Float32 throughout: nothing to widen, so the gradient is JAX's to the bit.
     for mine, theirs in zip(found, expected, strict=True):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
@@ -1671,8 +1671,6 @@ def test_a_launchs_widened_branch_keeps_its_platforms_arms_unlowered():
     from jax.extend import core as jcore
     from jax.interpreters import ad, mlir
 
-    from dew.nn.derivatives import portable_formed
-
     gpu_only = jcore.Primitive("dew_test_gpu_only")
     gpu_only.def_abstract_eval(lambda x: x)
     ad.deflinear(gpu_only, lambda cotangent: [gpu_only.bind(cotangent)])
@@ -1683,7 +1681,7 @@ def test_a_launchs_widened_branch_keeps_its_platforms_arms_unlowered():
         return chosen * w
 
     x, w = jnp.arange(1.0, 5.0), jnp.full((4,), 3.0)
-    found = jax.jit(jax.grad(lambda x, w: portable_formed(meaning)(x, w).sum()))(x, w)
+    found = jax.jit(jax.grad(lambda x, w: _launch(meaning)(x, w).sum()))(x, w)
     np.testing.assert_array_equal(np.asarray(found), np.asarray(2.0 * x * w))
 
 
@@ -1699,7 +1697,6 @@ def test_a_launchs_collective_route_stays_typed_beside_a_local_route():
     from reference_error import equations
 
     from dew.nn import widening
-    from dew.nn.derivatives import portable_formed
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
 
@@ -1707,7 +1704,7 @@ def test_a_launchs_collective_route_stays_typed_beside_a_local_route():
         return x * w, w * 2
 
     def local(x, w):
-        made, kept = portable_formed(meaning)(x, w)
+        made, kept = _launch(meaning)(x, w)
         return jax.lax.psum(made.sum(), "data") + kept.sum()
 
     split = jax.shard_map(local, mesh=mesh, in_specs=(PartitionSpec("data"), PartitionSpec()),
@@ -1743,7 +1740,7 @@ def test_a_launchs_placed_parameter_gradient_is_constrained_where_its_formation_
     w = jax.ShapeDtypeStruct((16, 4), jnp.float32, sharding=split)
 
     def gradient(placed):
-        launched = bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=product),
+        launched = bind(Statement("test_a_bound_launch_holds_every_order", meaning=product),
                         Realization(product, launch=True, placed=placed))
         return lambda x, w: jax.grad(lambda w: launched(x, w).sum())(w)
 
@@ -1763,7 +1760,7 @@ def test_a_launchs_placed_parameter_gradient_is_constrained_where_its_formation_
     with pytest.raises(ValueError):
         constrained_into_formation((PartitionSpec("data"), None))
     # Refused with the parameter held still too: the input's cotangent alone is formed.
-    launched = bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=product),
+    launched = bind(Statement("test_a_bound_launch_holds_every_order", meaning=product),
                     Realization(product, launch=True, placed=(PartitionSpec("data"), None)))
     with pytest.raises(ValueError):
         jax.grad(lambda x: launched(x, jnp.ones((16, 4))).sum())(jnp.ones((8, 16)))
@@ -1775,8 +1772,6 @@ def test_a_launchs_widened_jit_keeps_its_shardings():
     (a sum of routes in its reverse): its widened jit is bound again with its own shardings
     (`programs._widened_call`), so its gradient is placed as JAX's own and holds its values (row 15786)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    from dew.nn.derivatives import portable_formed
 
     mesh = jax.make_mesh((2,), ("rows",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     whole = NamedSharding(mesh, PartitionSpec())
@@ -1790,7 +1785,7 @@ def test_a_launchs_widened_jit_keeps_its_shardings():
     with jax.set_mesh(mesh):
         x = jax.device_put(jnp.arange(1.0, 9.0), NamedSharding(mesh, PartitionSpec("rows")))
         w = jax.device_put(jnp.full((8,), 3.0), whole)
-        found, expected = summed(portable_formed(meaning))(x, w), summed(meaning)(x, w)
+        found, expected = summed(_launch(meaning))(x, w), summed(meaning)(x, w)
     assert found.sharding.spec == expected.sharding.spec, (found.sharding, expected.sharding)
     np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
 
@@ -1798,7 +1793,7 @@ def test_a_launchs_widened_jit_keeps_its_shardings():
 @pytest.mark.parametrize("inner", ["inline", "jit"])
 @pytest.mark.parametrize("staging", ["jax.jit", "dew.jit"])
 def test_a_launchs_wide_derivative_reads_its_upcasts_narrow_under_any_jit(staging, inner):
-    """A gated MLP launched by its meaning (`derivatives.portable_formed`), which rounds its hidden value and
+    """A gated MLP launched by its meaning (`_launch`), which rounds its hidden value and
     its output to bf16, its pullback wide (`widening.wide_pullback`), its gradients traced by JAX's jit and
     by Dew's: each product of its backward whose operands are bf16 values or their exact upcasts (the
     pre-activations and the output recomputed, the hidden value's cotangent, the down projection's weight
@@ -1812,7 +1807,6 @@ def test_a_launchs_wide_derivative_reads_its_upcasts_narrow_under_any_jit(stagin
     from reference_error import equations, with_gradients
 
     import dew
-    from dew.nn.derivatives import portable_formed
 
     def multiplied(left, right):
         return jax.lax.dot_general(left, right, (((left.ndim - 1,), (0,)), ((), ())),
@@ -1826,7 +1820,7 @@ def test_a_launchs_wide_derivative_reads_its_upcasts_narrow_under_any_jit(stagin
         return product(hidden, down).astype(jnp.bfloat16)
 
     def launched(x, gate, up, down):
-        return portable_formed(mlp)(x, (gate, up, down))
+        return _launch(mlp)(x, (gate, up, down))
 
     def plain(x, gate, up, down):
         return mlp(x, (gate, up, down))
@@ -1869,7 +1863,7 @@ def test_a_launchs_wide_derivative_reads_its_upcasts_narrow_under_any_jit(stagin
 
 def test_a_launchs_derivatives_read_its_meanings_own_roundings():
     """nGPT's hidden activations (`ngpt.normed_hidden`, a launch of its meaning,
-    `derivatives.portable_formed`), whose meaning rounds each gained gate to the gate's float16: a gate of 1
+    `derivatives.bind`'s launch arm), whose meaning rounds each gained gate to the gate's float16: a gate of 1
     by a gain of 2^-26 is 0 there, so the up projection's direction moves nothing it multiplies. Forward mode
     and the wide pullback read the meaning as typed (`widening.wide_pullback`): the frozen features' tangent
     and the up projection's cotangent there are 0, where a meaning retraced over float32 operands kept 2^-26
@@ -2011,7 +2005,7 @@ def test_a_widened_spans_kind_states_nothing_its_widened_body_does_not_hold():
 
     from dew.nn import programs
     from dew.nn.derivative_kinds import Protected, marked_call_p
-    from dew.nn.derivatives import marked, portable_formed
+    from dew.nn.derivatives import marked
 
     def product(rows, matrix):
         return jnp.dot(rows.astype(jnp.float32), matrix.astype(jnp.float32))
@@ -2023,7 +2017,7 @@ def test_a_widened_spans_kind_states_nothing_its_widened_body_does_not_hold():
     cotangent = jnp.zeros((2, 3), jnp.float32).at[:, 0].set(jnp.asarray([256.0, -255.5]))
 
     def pulled(tokens):
-        return jax.vjp(lambda tokens: portable_formed(meaning)(tokens, matrix), tokens)[1](cotangent)[0]
+        return jax.vjp(lambda tokens: _launch(meaning)(tokens, matrix), tokens)[1](cotangent)[0]
 
     assert float(jax.jit(pulled)(tokens)[0, 0]) == 0.5
     spans = set()

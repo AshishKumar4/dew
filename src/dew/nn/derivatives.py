@@ -80,7 +80,6 @@ __all__ = [
     "held_together",
     "live_tangent",
     "marked",
-    "portable_formed",
     "straight_through",
     "surrogate",
     "with_gradients_formed",
@@ -111,7 +110,7 @@ def with_gradients_formed[Input, Gradients](d_input: Input, gradients: Gradients
     Only floating arrays enter the barrier: an integer operand's zero cotangent (`float0`) and an unreached
     one (None) pass through as they are, and where no gradient is a floating array (an unhooked call's, a
     sinkless attention's) there is nothing to form and the cotangents leave as they are, fusing into their
-    readers. A projection's rule holds its entry too (`with_cotangent_arrived`, `portable_formed`)."""
+    readers. A launch's rule holds its entry too (`with_cotangent_arrived`, `bind`'s launch arm)."""
     if not any(_floating(leaf) for leaf in jax.tree.leaves(gradients)):
         return d_input, gradients
     return held_together(d_input, gradients)
@@ -273,13 +272,6 @@ def _reached(jaxpr: jax_core.Jaxpr, directions: int) -> list[bool]:
     return [programs.computed(atom) and atom in seen for atom in jaxpr.outvars]
 
 
-def portable_formed[Value](portable: Callable[..., Value], /) -> Callable[..., Value]:
-    """`portable` bound as a launch of its own meaning (`bind`, `Realization.launch`): its value and every
-    derivative XLA's of it, through the launch's rule (`_launched`)."""
-    return bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=portable),
-                Realization(portable, launch=True))
-
-
 def _launched[Value](meaning: Callable[..., Value], realization: Realization, kind: KernelGlue
                      ) -> Callable[..., Value]:
     """`realization`'s value, a launch of `meaning`, an XLA program whose last operand is a parameter, or a
@@ -346,7 +338,7 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
 
     forward = saving_nothing if realization.forward is None else realization.forward
     reverse = backward if realization.pulled is None else realization.pulled
-    return contracted("test_a_portable_formed_rule_holds_every_order")(linear_tangent(
+    return contracted("test_a_bound_launch_holds_every_order")(linear_tangent(
         forward, reverse, meaning, kind=KernelGlue(), live_cotangents=True,
         zero_cotangents=realization.zero_cotangents, primal=primal, nested=realization.nested,
         unread=realization.unread, live_forward=realization.live_forward, traced=realization.traced,
@@ -564,8 +556,8 @@ def _called(kind: Protected, statics: tuple[tuple[int, object], ...], plain: boo
 
 def bind(statement: Statement, realization: Realization) -> Callable:
     """The one maker of a custom derivative (docs/design/algebra.md §1.3): `realization`'s value with
-    `statement`'s derivatives, every order. A meaning's are JAX's of it (a launch's through
-    `portable_formed`'s rule); a derived tangent's the engine's generated form
+    `statement`'s derivatives, every order. A meaning's are JAX's of it (a launch's through its launch
+    rule, `_launched`); a derived tangent's the engine's generated form
     (`dew.algebra.tangents.derived_rule`); a straight-through law's its operand's tangent; a reverse law's
     its reverse program, forward mode refused."""
     fixed, law = statement.nondiff_argnums, statement.law

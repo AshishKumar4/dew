@@ -920,7 +920,7 @@ def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
     """A projection's product no launch takes, XLA's own (`xla`, any of its forms: a batched one's, DeepSeek
     V4's grouped `o_a_proj`), of its rows and its parameters, its kernel and its bias where it has one
     (added as `precision.biased` adds it, a span the algebra pass keeps as that one is), through the rule
-    as the template's is (`derivatives.portable_formed`'s launch, bound here with its placements,
+    as the template's is (`derivatives.bind`'s launch arm, bound here with its placements,
     `Realization.placed`): the input's cotangent returned only with the parameters' gradients formed, one
     barrier for both, each gradient formed where `placed` places its parameter (the kernel where the layout
     places it, `shard_placement`), so the partitioner reduce-scatters it there as a map's gather's
@@ -931,7 +931,7 @@ def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
                   preferred_element_type=preferred_element_type, **kwargs)
         return marked(Protected(), biased_value)(out, *bias) if bias else out
 
-    return bind(Statement("test_a_portable_formed_rule_holds_every_order", meaning=portable),
+    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True, placed=placed))
 
 

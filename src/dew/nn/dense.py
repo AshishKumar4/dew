@@ -78,7 +78,7 @@ def packed_ternary(module: nn.Module, name: str = "kernel") -> bool:
 
 def watched_or_owned(module: nn.Module) -> bool:
     """Whether `module`'s calls must run as Flax and a wrapper see them, no rule of Dew's standing in for its
-    computation (`dew.nn.derivatives.portable_formed`, which differentiates a function of arrays apart from
+    computation (`dew.nn.derivatives.bind`'s launch arm, which differentiates a function of arrays apart from
     the module's scope): a quantization scope of Dew's (`INTERCEPTED`) or a direct Qwix provider's
     (`providing`: any of its ops, at any path its rules name, may be a rule's), a Flax method interceptor
     installed (`intercepting`: a watch's), or its caller capturing its calls' outputs (`observed`)."""
