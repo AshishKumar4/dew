@@ -856,14 +856,18 @@ def test_a_routed_forked_training_step_compiles_spill_free(target):
 
 
 @lowers('sm90')
-def test_a_launchs_backward_kernel_carries_its_launch():
-    """The selective scan's training step lowered for an H100 (`kernel_compile.lowered_for`): its backward
-    kernel, which JAX traces on the pullback after the launch's scope ended, carries the launch that traced
-    its forward (`report.relaunched`), as every kernel of the launch does (the split float2 forward's repair
-    of flagged channels, `selective_repair`, beside its scan), so a compile that finds it spilling refuses
-    that launch and steps the backward's tokens down (row 3851)."""
+@pytest.mark.parametrize('split', [False, True], ids=['channel walk', 'split float2'])
+def test_a_launchs_backward_kernel_carries_its_launch(split):
+    """The selective scan's training step lowered for an H100 (`kernel_compile.lowered_for`), on its channel
+    walk and pinned to its split float2 forward: its backward kernel, which JAX traces on the pullback after
+    the launch's scope ended, carries the launch that traced its forward (`report.relaunched`), as every
+    kernel of the launch does, the split forward's repair of flagged channels (`selective_repair`) beside its
+    scan there, so a compile that finds it spilling refuses that launch and steps the backward's tokens down
+    (row 3851). Each forward's kernels are its own: the split's scan, repair and backward, the walk's scan and
+    backward alone (row 15664: a split forward losing its repair launch passed)."""
     from kernel_compile import lowered_for
 
+    from dew.nn.kernels import tuning
     from dew.nn.kernels.lowered import kernel_calls
 
     rows, length, channels, states = 1, 2048, 256, 16
@@ -872,14 +876,18 @@ def test_a_launchs_backward_kernel_carries_its_launch():
         *(jax.ShapeDtypeStruct((rows, length, states), jnp.bfloat16),) * 2,
         jax.ShapeDtypeStruct((channels,), jnp.float32))
 
+    pins = {selective.Selective: selective.Tiles(32, 8, 1, blocked=True, affine=True)} if split else {}
+
     def trained(*given):
         out, pull = jax.vjp(lambda *a: selective.SELECTIVE(*a)[0], *given)
         return pull(out)
 
-    lowered = lowered_for(trained, operands, 'sm90')
+    with tuning.pinned(pins):
+        lowered = lowered_for(trained, operands, 'sm90')
     launches = {call.name: call.launched for call in kernel_calls(lowered, unrun=True)
                 if call.kind == 'mosaic_gpu'}
-    assert {'selective_scan', 'selective_scan_backward'} <= set(launches), launches
+    kernels = {'selective_scan', 'selective_scan_backward', *(('selective_repair',) if split else ())}
+    assert set(launches) == kernels, launches
     assert launches['selective_scan'] is not None
     assert set(launches.values()) == {launches['selective_scan']}, launches
 
