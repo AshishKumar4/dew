@@ -94,6 +94,24 @@ def _shared_operand_pulled(rows, names: tuple, *, own_sum: bool):
     return pulled
 
 
+def test_an_operand_held_still_takes_no_infinite_factor_into_the_curvature():
+    """A kernel whose derivative runs its forward held still (`nested` off), its portable arithmetic
+    `x^2 + sqrt(side)` at a side of zeros no derivative takes (as an attention's prologue reads a side through
+    a square root): forward over reverse of the loss `sum(out^2)` along ones is `12 x^2`, the side's zero
+    direction held still rather than met by the square root's infinite factor at zero, `0 * inf`'s NaN."""
+    side = jnp.zeros((4,), jnp.float32)
+
+    def rooted(x):
+        return generation.linear_tangent(
+            lambda x, side: (jax.lax.stop_gradient(x * x + jnp.sqrt(side)), jax.lax.stop_gradient(x)),
+            lambda saved, operands, cotangent: (2 * saved * cotangent, jnp.zeros_like(operands[1])),
+            lambda x, side: x * x + jnp.sqrt(side), kind=KernelGlue(), nested=False)(x, side)
+
+    x = jnp.arange(1.0, 5.0, dtype=jnp.float32)
+    curvature = jax.jvp(jax.grad(lambda x: jnp.sum(rooted(x) ** 2)), (x,), (jnp.ones_like(x),))[1]
+    np.testing.assert_array_equal(np.asarray(curvature), np.asarray(12 * x ** 2))
+
+
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize(("rows", "summed", "names", "own_sum"), [
     ([2.0 ** 127, 2.0 ** 127, -(2.0 ** 127), -(2.0 ** 127)], 0.0, (None,), False),
