@@ -20,7 +20,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from multiprocessing.connection import Connection
 
 
@@ -47,8 +47,10 @@ class Isolated:
     def __exit__(self, failed: type[BaseException] | None, *_) -> None:
         try:
             if failed is None:
-                # An empty message ends the process's loop (`_serve`).
-                self._sent.send_bytes(b'')
+                # An empty message ends the process's loop (`_serve`); a process already ended (killed, or
+                # crashed, while `reused` kept it idle) reads none, its pipe closed, and is reaped below.
+                with suppress(BrokenPipeError):
+                    self._sent.send_bytes(b'')
             else:
                 # An exchange broken off (an interrupt, a failed call): the process may be mid-reply, and
                 # its reply is not read.
@@ -57,6 +59,11 @@ class Isolated:
             self._sent.close()
             self._read.close()
             self._process.wait()
+
+    @property
+    def running(self) -> bool:
+        """Whether the process still runs: not killed, crashed or ended."""
+        return self._process.poll() is None
 
     def call(self, function: Callable, *arguments):
         """`function(*arguments)` in the process, its value: `function` a module-level function, which the
@@ -93,9 +100,9 @@ def _launched(reads: tuple[str, ...]) -> tuple:
 @contextmanager
 def reused(name: str, reset: Callable[[], None], reads: tuple[str, ...]) -> Iterator[Isolated]:
     """A process of this module's (`Isolated`) kept for the session under `name`, held by one use at a time,
-    one kept idle: a use takes the idle one where it was started under what a process would start under now
-    (`_launched`: `reads` the prefixes of the environment variables its calls' results read as it starts,
-    its threads' counts among them), ends it where not, and else starts one; `reset` (a module-level
+    one kept idle: a use takes the idle one where it still runs, started under what a process would start
+    under now (`_launched`: `reads` the prefixes of the environment variables its calls' results read as it
+    starts, its threads' counts among them), ends it where not, and else starts one; `reset` (a module-level
     function) is called in it as the use begins, so the use reads it as a fresh process would. A use while
     another holds the process starts its own; given back, a process is kept idle unless one started alike
     is already, and evicts one started otherwise. A use that raises, or whose `reset` raises, ends its
@@ -107,9 +114,10 @@ def reused(name: str, reset: Callable[[], None], reads: tuple[str, ...]) -> Iter
     with _LEASES:
         idle = _IDLE.pop(slot, None)
     process = None
-    if idle is not None and idle[0] == launched:
+    if idle is not None and idle[0] == launched and idle[1].running:
         process = idle[1]
     elif idle is not None:
+        # Started otherwise, or dead while kept idle: reaped, its pipes closed.
         idle[1].__exit__(None, None, None)
     process = Isolated() if process is None else process
     try:
