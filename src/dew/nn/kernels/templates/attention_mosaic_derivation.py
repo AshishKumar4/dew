@@ -357,13 +357,11 @@ def backward_price_work(
     dq_prefix: str,
 ) -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
     """Trace `hookless`'s backward launch at `config` and return `(is_dq, work, programs, held, warps)` per
-    emitted kernel, cached across calls sharing the same hookless launch, operand shapes, config, target
-    and derivation contexts (`_cache.holding`)."""
-    leaves, structure = jax.tree.flatten(operands)
-    operand_specs = (structure, tuple((tuple(leaf.shape), str(leaf.dtype))
-                                      if hasattr(leaf, "dtype") and hasattr(leaf, "shape") else leaf
-                                      for leaf in leaves))
-    work_key = (hookless, operand_specs, config, target, derivation_contexts())
+    emitted kernel, cached across calls sharing the same hookless launch, typed operand signature
+    (`options.abstract_signature`), config, target and derivation contexts (`_cache.holding`, row 15913)."""
+    from dew.nn.kernels.options import abstract_signature
+
+    work_key = (hookless, abstract_signature(operands), config, target, derivation_contexts())
 
     def trace_work() -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
         identity = report._identity(hookless, ba, target)

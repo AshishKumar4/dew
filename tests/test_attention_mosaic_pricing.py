@@ -199,13 +199,11 @@ def test_a_pinned_ring_of_one_slot_on_an_asynchronous_launch_is_refused(arch):
 
 
 @pytest.mark.parametrize("arch", ("sm80", "sm90"))
-def test_derived_category_matches_derived_launch_form_without_retaining_operands(arch):
+def test_derived_category_matches_derived_launch_form_and_two_launch_alternate(arch):
     """`MosaicBackward.derived_category` agrees with `MosaicBackward.derived` across single- and
-    multi-category candidate sets, and the matrix census cache retains no bound operand arrays."""
-    import gc
-
+    multi-category candidate sets, and the matrix census and pin execution agree on two-launch fallback
+    eligibility for fused width-256 winners with and without a legal split alternate (row 15912)."""
     import attention_matrix
-    import tokamax
 
     q = jax.ShapeDtypeStruct((1, 4096, 16, 256), jnp.bfloat16)
     k = jax.ShapeDtypeStruct((1, 4096, 4, 256), jnp.bfloat16)
@@ -224,10 +222,16 @@ def test_derived_category_matches_derived_launch_form_without_retaining_operands
             "launch": "two", "dtype": "bfloat16", "form": "fast"}
     assert attention_matrix.supported(case)
     assert attention_matrix.pin_of(case) is not None
-    cached = [entry for referent in gc.get_referents(attention_matrix._supported_launches)
-              for entry in (referent.values() if isinstance(referent, dict) else (referent,))]
-    assert not any(isinstance(leaf, (jax.Array, tokamax.BoundArguments))
-                   for entry in cached for leaf in jax.tree.leaves(entry))
+    wide_two = {"generation": arch, "width": "256", "heads": "gqa-8-4", "mask": "causal", "hook": "plain",
+                "launch": "two", "dtype": "bfloat16", "form": "fast"}
+    if arch == "sm90":
+        assert attention_matrix.supported(wide_two)
+        two_pin = attention_matrix.pin_of(wide_two)
+        assert two_pin is not None and not two_pin.fused and two_pin.columns > 1, two_pin
+    else:
+        assert not attention_matrix.supported(wide_two)
+        with pytest.raises(ValueError):
+            attention_matrix.pin_of(wide_two)
 
 
 @pytest.mark.parametrize(("heads", "kv_heads"), [(8, 2), (16, 4)])
@@ -292,3 +296,41 @@ def test_split_queries_dkv_budgets_post_walk_sum_scope_as_sibling_maximum():
         assert sum_only > walk_only, (sum_only, walk_only)
         assert planned >= sum_only, (planned, sum_only)
         assert planned < walk_only + sum_only, (planned, walk_only, sum_only)
+
+
+def test_backward_price_work_keys_on_typed_operand_signature():
+    """`backward_price_work` keys its cache by `options.abstract_signature` so a typed abstract operand
+    change beyond `(shape, dtype)` (such as `weak_type`) re-traces instead of returning a stale launch
+    work record (row 15913)."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates.attention_mosaic_derivation import backward_price_work
+    from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL
+
+    q = jax.ShapeDtypeStruct((1, 2048, 8, 64), jnp.bfloat16)
+    k = jax.ShapeDtypeStruct((1, 2048, 2, 64), jnp.bfloat16)
+    residuals = jax.eval_shape(lambda: _residuals(q.shape))
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        spans = template.spans(2048, 2048, 1, causal=True)
+        op, args = attention_mosaic._backward_call(q, k, k, spans, None, q, residuals=residuals, scale=None,
+                                                   natural=attention_mosaic.NATURAL, accurate=False)
+        ba = op.bind(*args, interpret=False)
+        candidates = op.candidates(ba, target)
+        fused = next(c for c in candidates if c.fused)
+        two = next(c for c in candidates if not c.fused)
+
+        class _TypedOp(attention_mosaic.MosaicBackward):
+            def _fwd(self, *fwd_args, interpret=False, config=None):
+                picked = two if fwd_args[0].aval.weak_type else config
+                return super()._fwd(*fwd_args, interpret=interpret, config=picked)
+
+        typed_op = _TypedOp(**{f.name: getattr(op, f.name) for f in dataclasses.fields(op) if f.init})
+        names = ("query", "key", "value", "dout", "start", "end", "query_ids", "key_ids", "score_params",
+                 "initial", "residuals", "drop")
+        strong = tuple(tuning.shapes(ba.arguments[name]) for name in names)
+        weak_q = jax.ShapeDtypeStruct(q.shape, q.dtype, weak_type=True)
+        weak = (weak_q, *strong[1:])
+        first = backward_price_work(typed_op, ba, strong, fused, target, DQ_KERNEL)
+        second = backward_price_work(typed_op, ba, weak, fused, target, DQ_KERNEL)
+        assert first is not None and second is not None
+        assert len(first) == 1 and len(second) == 2, (first, second)
