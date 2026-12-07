@@ -13,14 +13,12 @@ from flax.typing import Dtype, PrecisionLike
 from jax.typing import DTypeLike
 
 from dew.nn.dense import Dense, DenseGeneral
-from dew.nn.derivative_kinds import Protected
-from dew.nn.derivatives import contracted
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.dropout import Dropout
 
 from . import activations
 from .conv import Conv
 from .flops import projection_flops
-from .kernels.generation import linear_tangent
 from .norms import GroupNorm, RMSNorm
 from .precision import EXACT_FLOAT32, at_least_fp32, float32_dot_general, float32_einsum
 from .rope import sinusoid_frequencies, sinusoids
@@ -88,7 +86,7 @@ def token_table(model: "nn.Module | HeadedModel") -> TokenTable | None:
 
 
 def table_rows(table: jax.Array, ids: jax.Array, dtype: Dtype) -> jax.Array:
-    """`table[ids]` in `dtype` (`_table_rows`) differentiated at every order (`generation.linear_tangent`):
+    """`table[ids]` in `dtype` (`_table_rows`) differentiated at every order (`bind`'s stated reverse):
     reverse mode adds each token's cotangent to its row in the table's dtype (`_table_rows_backward`), forward
     mode (`jax.jvp`, `jax.linearize`) takes the gather's own tangent, which a custom VJP alone refused (row
     1869, audit NN-06); the ids are not differentiable."""
@@ -101,18 +99,24 @@ def _rows(dtype: jnp.dtype) -> Callable:
     def forward(table, ids):
         return _table_rows(table, ids, dtype), (table, ids)
 
-    return contracted("test_an_embedding_lookup_holds_every_order")(
-        linear_tangent(forward, _table_rows_backward, lambda table, ids: _table_rows(table, ids, dtype),
-                       kind=Protected()))
+    def looked_up(table, ids):
+        return _table_rows(table, ids, dtype)
+
+    return bind(Statement("test_an_embedding_lookup_holds_every_order", meaning=looked_up),
+                Realization(looked_up, pulled=_table_rows_backward, forward=forward))
 
 
-def _table_rows_backward(saved: tuple[jax.Array, jax.Array], operands: tuple, cotangent: jax.Array
-                         ) -> tuple:
+def _table_rows_backward(saved: tuple[jax.Array, jax.Array], operands: tuple, cotangent: jax.Array,
+                         live: tuple[int, ...]) -> tuple:
+    """The cotangents of the table and the ids at `live`, those a reverse pass differentiates: a frozen
+    table's gradient is never formed."""
     del operands
     table, ids = saved
     # The ids are integers: their cotangent is float0's zero, as the lookup's own pullback gives it, typed as
     # the ids arrive, not as a reshard below holds them (an Explicit axis splitting them is in their type).
     untouched = jax.custom_derivatives.zero_from_primal(ids)
+    if 0 not in live:
+        return tuple(untouched for _ in live)
     # The gradient adds each token's cotangent to its row. Under a batch
     # split GSPMD scattered each device's tokens into a table-sized buffer
     # and summed the buffers across devices: a table's worth of traffic
@@ -126,10 +130,12 @@ def _table_rows_backward(saved: tuple[jax.Array, jax.Array], operands: tuple, co
     rows = cotangent.astype(table.dtype)
     placed = explicit_spec(ids)
     if placed is None:
-        return jnp.zeros_like(table).at[ids].add(rows), untouched
-    # Each device scatters its own rows and the sums are added across the axis.
-    summed = jax.sharding.NamedSharding(placed.mesh, jax.typeof(table).sharding.spec)
-    return jnp.zeros_like(table).at[ids].add(rows, out_sharding=summed), untouched
+        gradient = jnp.zeros_like(table).at[ids].add(rows)
+    else:
+        # Each device scatters its own rows and the sums are added across the axis.
+        summed = jax.sharding.NamedSharding(placed.mesh, jax.typeof(table).sharding.spec)
+        gradient = jnp.zeros_like(table).at[ids].add(rows, out_sharding=summed)
+    return tuple(gradient if index == 0 else untouched for index in live)
 
 
 def _whole(x: jax.Array) -> jax.Array:

@@ -16,7 +16,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import DTypeLike
 
-from dew.nn.derivatives import portable_formed
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32, l2_normed
 
 __all__ = ["NGPT"]
@@ -79,9 +79,9 @@ def stepped(residual: jax.Array, branch: jax.Array, alpha: jax.Array, scale: flo
     `slerp_alpha`). Every derivative is JAX's of the formula, each unit norm's the norm's own (`l2_normed`,
     range-safe where JAX's of `rsqrt` flushes), its reverse's reductions the algebra pass's to arrange (row
     11940: no rule of its own written to restructure them); `alpha`'s gradient formed before the residual's
-    cotangent leaves (`derivatives.portable_formed`), which XLA otherwise put off to the step's end with each
-    layer's rows it reduces (the attention-nGPT step of tests/test_step_memory_3.py: 12 MiB of fp32 rows from
-    two blocks to four)."""
+    cotangent leaves (a launch of its meaning, `derivatives.bind`), which XLA otherwise put off to the step's
+    end with each layer's rows it reduces (the attention-nGPT step of tests/test_step_memory_3.py: 12 MiB of
+    fp32 rows from two blocks to four)."""
     def portable(residual, branch, alpha):
         wide = at_least_fp32(jnp.result_type(residual, branch, alpha))
         start = l2_normed(residual, residual.dtype).astype(wide)
@@ -89,7 +89,8 @@ def stepped(residual: jax.Array, branch: jax.Array, alpha: jax.Array, scale: flo
         rate = jnp.abs(alpha.astype(wide) * scale)
         return l2_normed(start + rate * (end - start), residual.dtype)
 
-    return portable_formed(portable)(residual, branch, alpha)
+    return bind(Statement("test_ngpts_join_and_normed_hidden_hold_every_order", meaning=portable),
+                Realization(portable, launch=True))(residual, branch, alpha)
 
 
 def normed_hidden(gate: jax.Array, up: jax.Array, gate_gain: jax.Array, up_gain: jax.Array, factor: float,
@@ -97,9 +98,9 @@ def normed_hidden(gate: jax.Array, up: jax.Array, gate_gain: jax.Array, up_gain:
     """nGPT's hidden activations: the gate and up projections times their gains (`gain` at `factor`) in
     at least fp32, back in their dtype, their gated `product` in at least fp32, unit-normed in the gate's
     dtype (dory.py:188-194). Every derivative is JAX's of the formula, its norm's the norm's own (row 11940,
-    as `stepped`'s), the gains' gradients formed before the inputs' cotangents leave (`portable_formed`):
-    without it XLA reduced them at the backward's end, every layer's gated hidden held to it (the
-    attention-nGPT step's peak at four blocks, 8 MiB a layer, main 83c622ee9's red)."""
+    as `stepped`'s), the gains' gradients formed before the inputs' cotangents leave (a launch of its
+    meaning, `bind`): without it XLA reduced them at the backward's end, every layer's gated hidden held to
+    it (the attention-nGPT step's peak at four blocks, 8 MiB a layer, main 83c622ee9's red)."""
     def portable(gate, up, gains):
         gate_gain, up_gain = gains
         wide = at_least_fp32(jnp.result_type(gate, up))
@@ -107,7 +108,8 @@ def normed_hidden(gate: jax.Array, up: jax.Array, gate_gain: jax.Array, up_gain:
         upped = (up.astype(wide) * gain(up_gain, factor, wide)).astype(up.dtype).astype(wide)
         return l2_normed(product(gated, upped).astype(gate.dtype), gate.dtype)
 
-    return portable_formed(portable)(gate, up, (gate_gain, up_gain))
+    return bind(Statement("test_ngpts_join_and_normed_hidden_hold_every_order", meaning=portable),
+                Realization(portable, launch=True))(gate, up, (gate_gain, up_gain))
 
 
 def gain(scale: jax.Array, factor: float, dtype: DTypeLike | None) -> jax.Array:

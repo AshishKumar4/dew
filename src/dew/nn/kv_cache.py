@@ -52,7 +52,7 @@ from dew import _cache
 from dew.batch import prefix_sum
 from dew.mesh import LayoutRefused, logical_spec, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import contracted, with_gradients_formed_at
+from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.host_memory import fetched, fetched_at, on_host, placed_like, stored_at
 from dew.nn.kernels import decode_attention, generation
@@ -1575,11 +1575,14 @@ def _paged_forward(query, key, value, table, lengths, starts=None, sinks=None, *
                                          softcap=softcap, sinks=sinks, interpret=backend() != "gpu"), ()
 
 
-def _paged_backward(saved, operands, cotangent, *, softcap=None):
+def _paged_backward(saved, operands, cotangent, live, *, softcap=None):
+    """The cotangents of the operands' leaves at `live`, those a reverse pass differentiates, from the
+    gathered attention's pullback (`_gathered_attention`)."""
     # The query's and pools' cotangents leave only with the sinks' gradient formed (operand 6, the call's
     # parameter: `with_gradients_formed_at`).
     pulled = jax.vjp(functools.partial(_gathered_attention, softcap=softcap), *operands)[1](cotangent)
-    return with_gradients_formed_at(tuple(pulled), (6,))
+    formed = jax.tree.leaves(with_gradients_formed_at(tuple(pulled), (6,)))
+    return tuple(formed[index] for index in live)
 
 
 @functools.cache
@@ -1587,7 +1590,7 @@ def gpu_paged(softcap: float | None):
     """Dew's Pallas decode kernel over the pages (`decode_attention.attend_paged`) under the layer's
     `softcap`, over `(query, key, value, table, lengths, starts, sinks)`, the last two None where the
     step has none; its derivatives at every order are the gathered attention's
-    (`generation.linear_tangent`), the sinks' among them: reverse mode runs the backward of whichever
+    (`bind`'s stated reverse), the sinks' among them: reverse mode runs the backward of whichever
     kernel the dispatch takes for it (`_gathered_attention`), a call cuDNN's width and determinism limits
     turn down included, and forward mode takes the forward-mode path's tangent (`_gathered_tangent`),
     with no context of the caller's. An inactive row reads one slot, so its unused output stays
@@ -1597,12 +1600,13 @@ def gpu_paged(softcap: float | None):
 
 def _paged(forward: Callable, softcap: float | None) -> Callable:
     """A decode `forward` over the pages under `softcap`, its derivatives at every order the gathered
-    attention's (`generation.linear_tangent`: reverse mode `_paged_backward`, forward mode
-    `_gathered_tangent`), a kernel's glue."""
-    return contracted("test_the_paged_decode_kernel_holds_every_order")(
-        generation.linear_tangent(functools.partial(forward, softcap=softcap),
-                                  functools.partial(_paged_backward, softcap=softcap),
-                                  functools.partial(_gathered_tangent, softcap=softcap), kind=KernelGlue()))
+    attention's (`bind`'s stated reverse: reverse mode `_paged_backward`, forward mode and the orders
+    above the first `_gathered_tangent`), a kernel's glue."""
+    stepped = functools.partial(forward, softcap=softcap)
+    meaning = functools.partial(_gathered_tangent, softcap=softcap)
+    return bind(Statement("test_the_paged_decode_kernel_holds_every_order", meaning=meaning),
+                Realization(lambda *operands: stepped(*operands)[0], kind=KernelGlue(),
+                            pulled=functools.partial(_paged_backward, softcap=softcap), forward=stepped))
 
 
 def _template_forward(query, key, value, table, lengths, starts=None, sinks=None, bounds=None, *,
@@ -1650,7 +1654,7 @@ def _rows_ordered(scale: jax.Array, table: jax.Array) -> jax.Array:
 def template_paged(softcap: float | None):
     """The attention template's decode over the pages (`_template_forward`) under the layer's `softcap`,
     over `(query, key, value, table, lengths, starts, sinks)` as `gpu_paged` takes them, its derivatives at
-    every order the gathered attention's (`generation.linear_tangent`), as `gpu_paged`'s."""
+    every order the gathered attention's (`bind`'s stated reverse), as `gpu_paged`'s."""
     return _paged(_template_forward, softcap)
 
 
