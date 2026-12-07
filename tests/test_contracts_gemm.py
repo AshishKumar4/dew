@@ -1685,10 +1685,9 @@ def test_a_launchs_placed_parameter_gradient_is_constrained_where_its_formation_
     """A launch of `x w` bound by its meaning, its rows split over a data axis as fully sharded data
     parallelism splits them and its weight split over it as its layout places it, stating that placement
     (`Realization.placed`): the weight's gradient, a sum over the split rows, is constrained to that
-    placement where the gradients' formation tie reads it, so the partitioner reduce-scatters it to the
-    weight's placement before the tie rather than summing it whole and slicing it past (row 15877; a
-    projection's own witness, `test_projection_shards`, holds the compiled step); unplaced, no constraint
-    meets the tie. A placement of another count of parameter leaves is refused."""
+    placement before the gradients' formation tie reads it (row 15877; the compiled step a projection's
+    caller gates, `test_projection_shards`); unplaced, no constraint meets the tie. A placement of another
+    count of parameter leaves is refused."""
     from jax.extend import core as jcore
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
