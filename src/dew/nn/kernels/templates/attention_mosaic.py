@@ -2074,9 +2074,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                         target=target).products_overlap for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
             total = 0.0
-            for dq, work, programs, held in found:
+            for dq, work, programs, held, warps in found:
                 resident = residency[dq] if held is None else max(1, min(residency[dq], held))
-                total += cost.launch_seconds(work, programs, target, resident=resident, serial=serial[dq])
+                total += cost.launch_seconds(work, programs, target, resident=resident,
+                                             warps=warps, serial=serial[dq])
                 unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total

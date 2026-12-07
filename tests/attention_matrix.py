@@ -141,6 +141,15 @@ def _backward_op(case: dict[str, str]):
     return op, op.bind(*args, interpret=False), generation.gpu_target()
 
 
+def _two_launch_pin(op, ba, target, width: str, *, certified: bool = False):
+    """Two-launch fallback pin (`FED`) when legal on `target` (and certified when requested), else None."""
+    candidate = attention_mosaic.BackwardTiles(
+        64, 64, 2, 1, columns=2 if width == "256" else 1, family=WGMMA, **FED)
+    if op.legal(ba, candidate, target) and (not certified or report.certified(op, ba, candidate) == ()):
+        return candidate
+    return None
+
+
 def _routed(call: tuple[tuple[str, str], ...], certified: bool, need_two: bool):
     """What the Mosaic backward does with a call (`case` but its launch), under the call's generation:
     whether it declines it, and else its config and (only when `need_two` and `config.fused`) the two
@@ -158,13 +167,8 @@ def _routed(call: tuple[tuple[str, str], ...], certified: bool, need_two: bool):
         config = op.taken(ba) if certified else op.derived(ba, target)
         if config is None and certified:
             return True, None, None
-        two = None
-        if need_two and config is not None and config.fused:
-            candidate = attention_mosaic.BackwardTiles(
-                64, 64, 2, 1, columns=2 if case["width"] == "256" else 1, family=WGMMA, **FED)
-            if (op.legal(ba, candidate, target)
-                    and (not certified or report.certified(op, ba, candidate) == ())):
-                two = candidate
+        two = (_two_launch_pin(op, ba, target, case["width"], certified=certified)
+               if need_two and config is not None and config.fused else None)
         return False, config, two
 
 
@@ -229,9 +233,7 @@ def _supported_launches(call: tuple[tuple[str, str], ...]) -> frozenset[str]:
         winner = op.derived_category(ba, target, _launch_form)
         if winner is None or winner == "two":
             return frozenset({"two"})
-        two_pin = attention_mosaic.BackwardTiles(
-            64, 64, 2, 1, columns=2 if case["width"] == "256" else 1, family=WGMMA, **FED)
-        if op.legal(ba, two_pin, target):
+        if _two_launch_pin(op, ba, target, case["width"]) is not None:
             return frozenset({winner, "two"})
         return frozenset({winner})
 
@@ -322,6 +324,7 @@ CASES = (
     ('sm80', '64', 'gqa-8-2', 'documents', 'plain', 'two', 'bfloat16', 'fast'),
     ('sm80', '256', 'gqa-8-4', 'causal', 'plain', 'two', 'bfloat16', 'fast'),
     ('sm80', '256', 'mha', 'documents', 'plain', 'two', 'bfloat16', 'fast'),
+    ('sm80', '64', 'mha', 'causal', 'plain', 'one', 'bfloat16', 'fast'),
 )
 """The cells' cases, each its axis values in `AXES`' order: the cases ledger rows name and every pair of axis
 values the route serves (`kernel_matrix.covering("attention")`, regenerated where the axes or the route's
