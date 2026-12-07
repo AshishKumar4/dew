@@ -304,7 +304,7 @@ def _copied(source, destination, guarded: bool) -> None:
 
 
 def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, body: Callable, carry, *,
-              interpret: bool, prefetch: Callable | None = None):
+              interpret: bool, prefetch: Callable | None = None, releases: bool = False):
     """A walk of `trips` steps over `pipeline`'s streams, its stages' slots (`_ring`) a ring each
     step's blocks are copied into by cp.async (`copier`'s policy: `_Contiguous` blocks, `_Gathered` rows),
     `body(trip, slots, carry)` giving the next carry from the step's slots (each stream's by name).
@@ -324,7 +324,11 @@ def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, bo
     last product: `body(trip, slots, carry, prefetched, boundary)` returns `(next carry, next prefetched)`,
     `boundary()`, called once in the body's own trace, awaiting the next step's slots and reading theirs
     (the step's own standing in past the last step); a walk of trips known only as it runs, none of them,
-    fills no slot and reads none."""
+    fills no slot and reads none.
+
+    With `releases`, a one-slot walk (refilled past its step's body) hands a step its slots as
+    `rings.ReleasedSlots`: the step releasing every stream in its own trace refills them for the next trip
+    there, the consumers meeting first, so the copies run under the rest of the body."""
     known = isinstance(trips, int)
     stages = _depth(pipeline, trips if known else None)
     if prefetch is not None and stages == 1 and not (known and trips == 1):
@@ -332,7 +336,7 @@ def _streamed(pipeline: "Pipeline", copier: "_Contiguous | _Gathered", trips, bo
 
     def scoped(*refs):
         copies = len(pipeline.blocks)
-        walk = _Walk(pipeline, copier, trips, stages, interpret, prefetch,
+        walk = _Walk(pipeline, copier, trips, stages, interpret, prefetch, releases,
                      dict(zip(pipeline.blocks, refs[:copies], strict=True)),
                      refs[copies] if pipeline.consumers > 1 else None)
         walk.prologue()
@@ -359,6 +363,7 @@ class _Walk:
     stages: int
     interpret: bool
     prefetch: Callable | None
+    releases: bool
     slots: dict
     meets: Any
 
@@ -472,6 +477,21 @@ class _Walk:
 
         return boundary, called
 
+    def released(self, index, ahead, slot, fill_slot, refilled: list):
+        """The step's slots: `rings.ReleasedSlots` where the walk refills its one slot past the body and its
+        steps release (`releases`), whose last release (each in the body's own trace) meets the consumers and
+        fetches trip `ahead` there (`refilled` its record); else the slots by stream name."""
+        slots = self.at(slot)
+        if not self.releases or self.lead:
+            return slots
+
+        def refill() -> None:
+            refilled.append(True)
+            self.meet()
+            self.fetched(index, ahead, fill_slot)
+
+        return rings.ReleasedSlots(slots, refill)
+
     def step(self, body: Callable, index, state, *, wait: int, next_wait: int):
         """One step: its trip and the one it fetches carried (`wrapped`), as its slot and the one it fills
         are; its tests read the loop's `index`."""
@@ -482,19 +502,20 @@ class _Walk:
             self.landed(wait)
         if self.lead and not self.own:
             self.fetched(index, ahead, fill_slot)
+        refilled: list = []
         if self.prefetch is None:
-            carried = body(trip, self.at(slot), carried)
+            carried = body(trip, self.released(index, ahead, slot, fill_slot, refilled), carried)
         else:
             boundary, called = self.boundary(index, slot, prefetched, next_wait)
             carried, prefetched = body(trip, self.at(slot), carried, prefetched, boundary)
             if not called:
                 raise ValueError("a walk's body with a prefetch calls its boundary: the next step does not "
                                  "wait for its slots")
-        if not self.lead or self.own:
+        if (not self.lead or self.own) and not refilled:
             # Every consumer has read the slot before any refills it: past the body where the next fill
             # comes before the next meeting (a fetch after the body, or a one-slot walk's own fetch first).
             self.meet()
-        if not self.lead:
+        if not self.lead and not refilled:
             self.fetched(index, ahead, fill_slot)
         return (self.wrapped(trip), self.wrapped(ahead), carried, self.following(slot),
                 self.following(fill_slot), prefetched)
@@ -1518,7 +1539,10 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             assert prefetch is not None
             return prefetch(slots_of(slots))
 
-        def slots_of(slots: dict) -> rings.WholeSlots:
+        def slots_of(slots) -> rings.WholeSlots:
+            # A one-slot walk's own (`_streamed`'s `releases`), which refills them as the step releases them.
+            if isinstance(slots, rings.ReleasedSlots):
+                return slots
             return rings.WholeSlots(slots)
 
         # Each pipeline's step, its trips' steps (a trip's place in the walk), and its trips.
@@ -1561,7 +1585,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
                 {name: (streams.views[name][0], functools.partial(_at, streams.views[name][1], placed))
                  for name in names}))
             carry = _streamed(streams.pipeline, copier, trips, body, carry, interpret=interpret,
-                              prefetch=prefetched_of if prefetching else None)
+                              prefetch=prefetched_of if prefetching else None, releases=True)
         return carry
 
     def passed(self, streams, lo, hi, *, first: jax.Array | int = 0, between=None) -> None:
