@@ -48,6 +48,27 @@ def test_a_case_of_a_translated_config_is_read_back_as_the_case_it_builds(name):
             == to_record(models.build(case.architecture, **case.config), object))
 
 
+def test_a_case_of_fewer_layers_than_its_checkpoint_builds_the_checkpoints_first_layers():
+    """A case naming a checkpoint (`hf_config`) and fewer layers than it holds builds the model of its first
+    layers, its layer pattern cut with them (`first_layers`): Qwen 3.5's four layers, three linear and a
+    full attention, at two are its two linear ones; its whole pattern beside two layers was refused when
+    the model was built (row 15656)."""
+    import functools
+
+    import jax
+
+    from dew.interop.drawn import initialized
+    from dew.registry import models
+
+    step = load("benchmark_step")
+    whole, cut = (step.Case("causal_transformer", config, hf_config=str(FIXTURES / "qwen35-tiny"),
+                            dtype="float32", batch_size=2, seq_len=8) for config in ({}, {"num_layers": 2}))
+    model = models.build(cut.trunk, **cut.trunk_fields())
+    jax.eval_shape(functools.partial(initialized, model), jax.random.key(0))
+    pattern = tuple(whole.trunk_fields()["layer_types"])
+    assert len(pattern) == 4 and tuple(model.layer_types) == pattern[:2]
+
+
 @pytest.mark.parametrize("architecture, fixed_batch", [
     *[(case.architecture, False) for case in cpu_smoke_cases()], ("causal_transformer", True)])
 def test_a_cpu_smoke_case_measures_a_finite_step_through_the_trainer(architecture, fixed_batch, monkeypatch):
