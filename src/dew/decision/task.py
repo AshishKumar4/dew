@@ -1257,9 +1257,7 @@ class Decide(SavedRunTask, InItsForm):
         scores, exits, widths = self._forward(held, inputs, media=Images.joined(self.processor, seen),
                                               confidence_exit=confidence_exit)
         if counted is not None:
-            counted.add(shape, len(encoded), encoded)
-            if widths is not None:
-                counted.looped(shape, np.asarray(widths))
+            counted.add(shape, len(encoded), encoded, None if widths is None else np.asarray(widths))
         scores, exits = np.asarray(scores), None if exits is None else np.asarray(exits)
         return [RowScores(scores[index, :len(row.questions)],
                           None if exits is None else exits[index, :len(row.questions)])
@@ -1343,11 +1341,11 @@ class Decide(SavedRunTask, InItsForm):
         (`PassTokens`), the windows the mesh computes among them, and the rows each later pass of a stopping
         loop ran."""
         shape, rows = planned.shape, planned.rows
-        (logits, exits, widths), windows, batch, plan = self._forwarded(planned, variables, counted,
+        (logits, exits, widths), windows, batch, plan = self._forwarded(planned, variables,
                                                                         confidence_exit=confidence_exit)
         logits, exits = plan.host(logits), None if exits is None else plan.host(exits)
-        if counted is not None and widths is not None:
-            counted.looped(shape, np.asarray(widths))
+        if counted is not None:
+            counted.add(shape, plan.count, rows, None if widths is None else np.asarray(widths))
         found: list[RowScores] = [RowScores(np.empty(0))] * len(rows)
         for window, (_, standing) in enumerate(windows):
             owners = np.asarray(batch["question_rows"][window])
@@ -1356,8 +1354,7 @@ class Decide(SavedRunTask, InItsForm):
                 found[index] = RowScores(logits[window, own], None if exits is None else exits[window, own])
         return found
 
-    def _forwarded(self, planned: PlannedPass[Encoded], variables: Variables | None = None,
-                   counted: "PassTokens | None" = None, *,
+    def _forwarded(self, planned: PlannedPass[Encoded], variables: Variables | None = None, *,
                    confidence_exit: ConfidenceExit | None = None
                    ) -> tuple[tuple[jax.Array, jax.Array | None, jax.Array | None],
                               list[tuple[Batch, tuple[int, ...]]], Batch, RowPlan]:
@@ -1394,8 +1391,6 @@ class Decide(SavedRunTask, InItsForm):
         padded = RowPlan(None, len(windows), shape.rows, 0, 1).pad(inputs)
         held = self.variables if variables is None else variables
         plan = RowPlan.over(mesh_of(held), shape.rows)
-        if counted is not None:
-            counted.add(shape, plan.count, rows)
         # The places repeating a window to fill the pass's rows and its mesh's (`RowPlan.pad`), whose rows a
         # stopping loop stops as it stops a sure row: their answers are read by none.
         repeats = None if confidence_exit is None else plan.place(
@@ -1935,11 +1930,14 @@ def _confident_logits(model: DecisionModel, variables: Variables, inputs: Decisi
 
 class _Passes(NamedTuple):
     """One pass shape's passes so far (`PassTokens`): how many, the windows they computed, the declared
-    ones and those a mesh's devices padded them to (`RowPlan.count`), and their rows' real tokens."""
+    ones and those a mesh's devices padded them to (`RowPlan.count`), their rows' real tokens, and its
+    later passes of a stopping loop by the windows each ran (`widths`, `(windows, passes)` in order: 0
+    where every row had stopped, the shape's padded windows where it compacted none)."""
 
     passes: int = 0
     windows: int = 0
     real: int = 0
+    widths: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass
@@ -1951,32 +1949,36 @@ class PassTokens:
 
     shapes: dict[tuple[int, int], _Passes] = field(default_factory=dict)
     """Each shape's passes by what names it, its windows and their length (`rows`, `length`): an image pass's
-    question and option slots are its own collation's (`Decide._seen_pass`), which no metric names."""
-    widths: dict[tuple[int, int], collections.Counter[int]] = field(default_factory=dict)
-    """Each shape's later passes of a stopping loop by the windows each ran (`looped`): 0 where every row had
-    stopped, the shape's padded windows where it compacted none."""
+    question and option slots are its own collation's (`Decide._seen_pass`), which no metric names. Each a
+    record of its own, replaced whole by a pass once its later passes' widths are on the host (`add`), so a
+    reader on another thread reads every count of a shape at one moment (row 15917)."""
 
-    def add(self, shape: PassShape, windows: int, rows: Sequence[Encoded]) -> None:
-        """Count a pass at `shape` over `rows`, computed in `windows` windows."""
+    def add(self, shape: PassShape, windows: int, rows: Sequence[Encoded], widths: np.ndarray | None = None
+            ) -> None:
+        """Count a pass at `shape` over `rows`, computed in `windows` windows, its loop's later passes by
+        the windows each ran (`widths`, read on the host; None where its loop stopped no rows,
+        `DecisionModel.stopped_logits`)."""
         named = shape.rows, shape.length
         held = self.shapes.get(named, _Passes())
+        looped = collections.Counter(dict(held.widths))
+        looped.update(int(width) for width in (() if widths is None else widths))
         self.shapes[named] = _Passes(held.passes + 1, held.windows + windows,
-                                     held.real + sum(len(row.tokens) for row in rows))
+                                     held.real + sum(len(row.tokens) for row in rows),
+                                     tuple(sorted(looped.items())))
 
-    def looped(self, shape: PassShape, widths: np.ndarray) -> None:
-        """Count a pass at `shape` whose loop stopped its rows (`ConfidenceExit`), each later pass by the
-        windows it ran (`DecisionModel.stopped_logits`)."""
-        named = shape.rows, shape.length
-        counted = collections.Counter(self.widths.get(named, {}))
-        counted.update(int(width) for width in widths)
-        self.widths[named] = counted
+    @property
+    def widths(self) -> dict[tuple[int, int], collections.Counter[int]]:
+        """Each shape's later passes of a stopping loop by the windows each ran, where it ran any."""
+        return {named: collections.Counter(dict(held.widths)) for named, held in dict(self.shapes).items()
+                if held.widths}
 
     def metrics(self) -> dict[str, float]:
         """`served/real_token_share`, of every pass's tokens the share its rows held, and each shape's
         under `served/passes/<rows>x<length>/` beside its passes, and where its loop stopped its rows, its
         later passes by the windows each ran (`loop_width/<windows>`); none before a pass. Read from another
-        thread than the engine's that adds passes, it reads one moment's shapes (a copy taken at once)."""
-        shapes, widths = dict(self.shapes), dict(self.widths)
+        thread than the engine's that adds passes, it reads one moment's shapes (a copy taken at once, each
+        shape's counts one record)."""
+        shapes = dict(self.shapes)
         computed = {(rows, length): held.windows * length for (rows, length), held in shapes.items()}
         if not sum(computed.values()):
             return {}
@@ -1985,8 +1987,7 @@ class PassTokens:
             named = f"served/passes/{rows}x{length}"
             shares.update({f"{named}/real_token_share": held.real / computed[rows, length],
                            f"{named}/passes": float(held.passes)})
-            shares.update({f"{named}/loop_width/{width}": float(count)
-                           for width, count in sorted(widths.get((rows, length), {}).items())})
+            shares.update({f"{named}/loop_width/{width}": float(count) for width, count in held.widths})
         return {"served/real_token_share": sum(held.real for held in shapes.values())
                 / sum(computed.values()), **shares}
 
